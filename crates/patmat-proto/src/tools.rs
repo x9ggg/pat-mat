@@ -521,7 +521,9 @@ pub fn ordinary_mcp_tools() -> Value {
     ])
 }
 
-use crate::ipc::{ManagementOperation, ManagementScope};
+use crate::ipc::{
+    DEFAULT_STOP_TIMEOUT_SECONDS, MAX_STOP_TIMEOUT_SECONDS, ManagementOperation, ManagementScope,
+};
 
 /// Metadata descriptor for each of the 13 Phase 3 management MCP tools (Issue #35; ADR 0005).
 ///
@@ -567,7 +569,7 @@ pub const MANAGEMENT_TOOL_CATALOG: &[ManagementToolDescriptor] = &[
         name: "peek_agent",
         operation: ManagementOperation::PeekAgent,
         min_scope: ManagementScope::Full,
-        implemented: false,
+        implemented: true,
         sensitive_on_ambiguous_origin: true,
     },
     ManagementToolDescriptor {
@@ -588,14 +590,14 @@ pub const MANAGEMENT_TOOL_CATALOG: &[ManagementToolDescriptor] = &[
         name: "interrupt_agent",
         operation: ManagementOperation::InterruptAgent,
         min_scope: ManagementScope::Full,
-        implemented: false,
+        implemented: true,
         sensitive_on_ambiguous_origin: true,
     },
     ManagementToolDescriptor {
         name: "answer_dialog",
         operation: ManagementOperation::AnswerDialog,
         min_scope: ManagementScope::Full,
-        implemented: false,
+        implemented: true,
         sensitive_on_ambiguous_origin: true,
     },
     ManagementToolDescriptor {
@@ -744,6 +746,30 @@ fn phase3_management_mcp_tools() -> Vec<Value> {
     let kinds: Vec<Value> = spawn_kind_enum().into_iter().map(Value::from).collect();
     vec![
         json!({
+            "name": "peek_agent",
+            "description": "Read a bounded tail of a live Main Agent or bound Sub-Agent's terminal screen across local workspace sessions. Returns current turn, status, block reason, eligible structured answer options, and a short-lived one-time prompt_id when a recognized answerable dialog is active (login, directory trust, and hooks stay human-handled). Screen text is never persisted.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["to"],
+                "properties": {
+                    "to": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256,
+                        "description": "Target address: preferred instance:<instance_id>, herdr/<session>/<target>, hc/app/<target>, or a globally unique name/label when discovery is complete."
+                    },
+                    "lines": {
+                        "type": "integer",
+                        "minimum": PEEK_MIN_LINES,
+                        "maximum": PEEK_MAX_LINES,
+                        "default": PEEK_DEFAULT_LINES,
+                        "description": "Maximum trailing screen lines to return (default 30, max 200)."
+                    }
+                }
+            }
+        }),
+        json!({
             "name": "send_message",
             "description": "Dispatch a task message to a disambiguated Main Agent or bound Sub-Agent across local workspace sessions. Queues safely without interrupting busy parent turns; tracks Codex final output automatically (keeping explicit reply as fallback/authoritative override) and supports optional bounded wait_seconds.",
             "inputSchema": {
@@ -847,6 +873,74 @@ fn phase3_management_mcp_tools() -> Vec<Value> {
                         "maximum": 3600,
                         "default": 0,
                         "description": "Optional bounded wait in seconds for the first prompt's automatic or explicit result when prompt is provided (0 = async default, max 3600)."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "interrupt_agent",
+            "description": "Interrupt ONLY the targeted live agent instance and turn while preserving its session. Reports whether stop was confirmed (interrupted, exited, already_closed, abandoned, or unknown). Late or mismatched turn interrupts never harm a newer turn.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["to"],
+                "properties": {
+                    "to": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256,
+                        "description": "Target address: preferred instance:<instance_id>, herdr/<session>/<target>, hc/app/<target>, or a globally unique name/label when discovery is complete."
+                    },
+                    "turn": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional expected turn number (managed turn for sub-agents; host turn/sequence for Main Agents). Refuses to interrupt if the target moved to another turn."
+                    },
+                    "ask_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "description": "Optional expected ask/task ID to guard against interrupting a different or newer turn."
+                    },
+                    "abandon": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Explicitly close a turn stuck in stopping or awaiting_reply as abandoned (requires turn or ask_id; never fakes interrupted)."
+                    },
+                    "timeout_seconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_STOP_TIMEOUT_SECONDS,
+                        "default": DEFAULT_STOP_TIMEOUT_SECONDS,
+                        "description": "Seconds to wait for stop confirmation (default 5, max 30)."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "answer_dialog",
+            "description": "Answer a recognized blocking dialog on a live Main Agent or bound Sub-Agent using a short-lived one-time prompt_id from peek_agent and a structured choice from allowed_actions. Reads back real state (unblocked, still_blocked, or unknown). Arbitrary keys or free-form text are forbidden; login, directory trust, and hooks stay human-handled; screen text and answer inputs are never persisted.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["to", "prompt_id", "choice"],
+                "properties": {
+                    "to": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256,
+                        "description": "Target address: preferred instance:<instance_id>, herdr/<session>/<target>, hc/app/<target>, or a globally unique name/label when discovery is complete."
+                    },
+                    "prompt_id": {
+                        "type": "string",
+                        "pattern": "^prm_[0-9a-f]{32}$",
+                        "description": "Short-lived one-time prompt_id issued in daemon memory by peek_agent or a previous still_blocked answer_dialog."
+                    },
+                    "choice": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 32,
+                        "description": "Structured action from the prompt's allowed_actions (e.g. \"1\", \"2\", \"yes\", \"no\", \"always\", \"cancel\"). Arbitrary keys and free-form text are forbidden."
                     }
                 }
             }
@@ -1262,10 +1356,11 @@ mod tests {
     #[test]
     fn management_scope_gating_keeps_legacy_three_tools_and_never_advertises_unimplemented() {
         assert_eq!(MANAGEMENT_TOOL_CATALOG.len(), 13);
-        // LegacyBasic ALWAYS stays strictly locked to the original 3 baseline tools, while Full
-        // exposes ONLY currently implemented tools (`send_message` + `list_tasks` from #43,
-        // `start_agent` + `rename_agent` from #36, `cancel_task` from #40, and `resolve_delivery`
-        // from #42) and NEVER advertises unimplemented tools from #37/#38.
+        // LegacyBasic ALWAYS stays strictly locked to the original 3 baseline tools,
+        // while Full exposes ONLY currently implemented tools (`send_message` + `list_tasks` from
+        // #43, `cancel_task` from #40, `start_agent` + `rename_agent` from #36, `resolve_delivery`
+        // from #42, and `peek_agent` + `interrupt_agent` + `answer_dialog` from #37) and NEVER
+        // advertises unimplemented `#38` `close_agent`.
         assert_eq!(
             visible_management_tool_names_for_scope(ManagementScope::LegacyBasic),
             vec!["list_agents", "ask_agent", "get_result"]
@@ -1276,8 +1371,11 @@ mod tests {
                 "list_agents",
                 "ask_agent",
                 "get_result",
+                "peek_agent",
                 "send_message",
                 "start_agent",
+                "interrupt_agent",
+                "answer_dialog",
                 "rename_agent",
                 "list_tasks",
                 "cancel_task",
@@ -1296,14 +1394,28 @@ mod tests {
                 "list_agents",
                 "ask_agent",
                 "get_result",
+                "peek_agent",
                 "send_message",
                 "start_agent",
+                "interrupt_agent",
+                "answer_dialog",
                 "rename_agent",
                 "list_tasks",
                 "cancel_task",
                 "resolve_delivery"
             ]
         );
+        let answer_dialog = full_arr
+            .iter()
+            .find(|t| t["name"] == "answer_dialog")
+            .unwrap();
+        assert_eq!(
+            answer_dialog["inputSchema"]["required"],
+            json!(["to", "prompt_id", "choice"])
+        );
+        assert!(answer_dialog["inputSchema"]["properties"].get("keys").is_none());
+        assert!(answer_dialog["inputSchema"]["properties"].get("raw_keys").is_none());
+        assert!(answer_dialog["inputSchema"]["properties"].get("text").is_none());
         for t in full_arr {
             assert_eq!(t["inputSchema"]["type"], "object");
             assert_eq!(t["inputSchema"]["additionalProperties"], false);

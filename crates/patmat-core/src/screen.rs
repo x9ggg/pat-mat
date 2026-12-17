@@ -734,6 +734,27 @@ pub(crate) const DIRECTORY_TRUST_STRONG_PHRASES: &[&str] = &[
 /// `answer.rs` defense-in-depth still rejects both strong and weak phrases inside active modals.
 pub(crate) const DIRECTORY_TRUST_WEAK_PHRASES: &[&str] = &["folder access"];
 
+/// Hook dialog phrases that ALWAYS require human handling (shared by `screen` and `answer`).
+pub(crate) const HOOK_PROMPT_PHRASES: &[&str] = &[
+    "pre-tool hook",
+    "post-tool hook",
+    "pretooluse hook",
+    "posttooluse hook",
+    "userpromptsubmit hook",
+    "sessionstart hook",
+    "subagentstop hook",
+    "permissionrequest hook",
+    "hook blocked",
+    "hook failed",
+    "waiting for hook",
+    "hook confirmation",
+    "hook requires approval",
+    "approve hook",
+    "allow hook",
+    "allow this hook",
+    "run this hook",
+];
+
 /// True when `trimmed` is a standalone weak directory-trust modal title (e.g. `"Folder access"`,
 /// `"│ Folder access │"`, `"Folder access:"`), NOT embedded inside ordinary conversation prose.
 pub(crate) fn is_directory_trust_weak_title(trimmed: &str) -> bool {
@@ -1019,19 +1040,7 @@ fn detect_blocking_prompt(window: &[ParsedLine]) -> ScreenPromptKind {
     }
 
     // 3. Hook blocking prompts (always human-handled).
-    if contains_any(
-        &combined,
-        &[
-            "pre-tool hook",
-            "post-tool hook",
-            "hook blocked",
-            "hook failed",
-            "waiting for hook",
-            "hook confirmation",
-            "approve hook",
-            "allow this hook",
-        ],
-    ) {
+    if contains_any(&combined, HOOK_PROMPT_PHRASES) {
         return ScreenPromptKind::Hook;
     }
 
@@ -1726,6 +1735,11 @@ mod tests {
         let h = assess_screen(hook);
         assert_eq!(h.prompt_kind, ScreenPromptKind::Hook);
         assert!(!h.safe_to_submit());
+
+        let pre_tool_use_hook = "PreToolUse hook requires approval before executing shell hook script\nAllow hook `.claude/hooks/pre_tool.sh` to run?\n  ❯ 1. Yes\n    2. No\n";
+        let h2 = assess_screen(pre_tool_use_hook);
+        assert_eq!(h2.prompt_kind, ScreenPromptKind::Hook);
+        assert!(!h2.safe_to_submit());
 
         // Historical "Update available" banner above an active Approval dialog MUST classify as
         // Approval (NEVER Update!), preventing auto-skip from ever touching an approval prompt.

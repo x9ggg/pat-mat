@@ -311,13 +311,98 @@ impl Drop for MutationGuard<'_> {
     }
 }
 
+/// Authoritative caller identity bound to a RAM-only one-time `prompt_id` (Phase 2 #30 & Phase 3 #37).
+///
+/// Guarantees a `prompt_id` issued to one caller (a spawning parent agent, a specific desktop MCP
+/// connection/conversation, a specific bound CLI management session, or an explicit per-op CLI
+/// caller) can NEVER be consumed by another caller.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PromptOwner {
+    /// Original spawning parent agent instance (`patmat peek` / `patmat answer`).
+    ParentInstance(String),
+    /// Authenticated Desktop MCP management session & conversation (`peek_agent` / `answer_dialog`).
+    ManagementDesktop {
+        principal_id: String,
+        connection_id: String,
+        conversation_id: String,
+    },
+    /// Authenticated continuous kernel-bound CLI management session (`patmat manage peek|answer`).
+    ManagementCliSession {
+        principal_id: String,
+        session_id: String,
+    },
+    /// Explicit per-operation locally-authenticated management CLI (`patmat manage peek|answer`).
+    ManagementCli {
+        principal_id: String,
+    },
+}
+
+impl PromptOwner {
+    pub fn is_parent(&self) -> bool {
+        matches!(self, PromptOwner::ParentInstance(_))
+    }
+}
+
+/// Strictly RAM-only stopping-turn mutual exclusion state for Main Agents (Phase 3 #37).
+///
+/// Sub-agents use SQLite `managed_turns.state = 'stopping'`; Main Agents have no `managed_turns`
+/// row, so this table provides the exact same mutual exclusion during `interrupt_agent`:
+/// - Defers `queue.rs` dispatches while a Main Agent stop is in-flight or unconfirmed.
+/// - Prevents `peek_agent` from issuing new `prompt_id`s and `answer_dialog` from sending keys
+///   while a Main Agent is `stopping`.
+/// - Tracks targeted `(host_seq, ask_id)` so follow-up retries confirm stop without re-sending
+///   signals and explicit `--abandon` can clear a stuck unconfirmed stop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MainTurnStopEntry {
+    pub host_seq: Option<i64>,
+    pub ask_id: Option<String>,
+    pub started_at_ms: i64,
+}
+
+#[derive(Default)]
+pub struct MainTurnStopTable {
+    entries: Mutex<HashMap<String, MainTurnStopEntry>>,
+}
+
+impl MainTurnStopTable {
+    pub fn get(&self, instance_id: &str) -> Option<MainTurnStopEntry> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(instance_id)
+            .cloned()
+    }
+
+    pub fn is_stopping(&self, instance_id: &str) -> bool {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(instance_id)
+    }
+
+    /// Record `instance_id` as `stopping`. Returns `true` if it was ALREADY `stopping`.
+    pub fn enter_stopping(&self, instance_id: &str, entry: MainTurnStopEntry) -> bool {
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let existed = map.contains_key(instance_id);
+        map.entry(instance_id.to_string()).or_insert(entry);
+        existed
+    }
+
+    pub fn clear(&self, instance_id: &str) -> Option<MainTurnStopEntry> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(instance_id)
+    }
+}
+
 /// Strictly in-memory binding for a short-lived one-time blocking-prompt credential (`prm_<hex>`,
-/// Phase 2 Issue #30). NEVER persisted to SQLite, WAL, logs, or backups.
+/// Phase 2 Issue #30 & Phase 3 Issue #37). NEVER persisted to SQLite, WAL, logs, or backups.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PromptBinding {
     pub prompt_id: String,
-    pub parent_instance_id: String,
-    pub child_instance_id: String,
+    pub owner: PromptOwner,
+    pub target_instance_id: String,
     pub turn: Option<i64>,
     pub turn_state: Option<ManagedTurnState>,
     pub ask_id: Option<String>,
@@ -328,8 +413,9 @@ pub struct PromptBinding {
     pub screen_fingerprint: String,
     /// Host monotonic state counter (`state_change_seq` on `herdr`, `turn` on `hc`) when issued.
     pub host_seq: Option<i64>,
-    /// Bounded `read_screen` line window that observed this prompt (reused by `answer` so tall
-    /// terminals peeked with `--lines N` never truncate the modal on pre-send/readback).
+    /// Bounded `read_screen` line window that observed this prompt (reused by `answer` /
+    /// `answer_dialog` so tall terminals peeked with `--lines N` never truncate the modal on
+    /// pre-send/readback).
     pub read_lines: usize,
     pub issued_at: i64,
     pub expires_at: i64,
@@ -338,8 +424,8 @@ pub struct PromptBinding {
 /// Input parameters for issuing a short-lived one-time `prompt_id` in [`PromptRegistry`].
 #[derive(Clone, Debug)]
 pub struct IssuePromptRequest {
-    pub parent_instance_id: String,
-    pub child_instance_id: String,
+    pub owner: PromptOwner,
+    pub target_instance_id: String,
     pub turn: Option<i64>,
     pub turn_state: Option<ManagedTurnState>,
     pub ask_id: Option<String>,
@@ -357,8 +443,8 @@ pub struct IssuePromptRequest {
 #[derive(Clone, Copy, Debug)]
 pub struct ConsumePromptCheck<'a> {
     pub prompt_id: &'a str,
-    pub parent_instance_id: &'a str,
-    pub child_instance_id: &'a str,
+    pub owner: &'a PromptOwner,
+    pub target_instance_id: &'a str,
     pub canonical_choice: &'a str,
     pub live_turn: Option<i64>,
     pub live_turn_state: Option<ManagedTurnState>,
@@ -408,15 +494,15 @@ struct PromptRegistryInner {
 }
 
 impl PromptRegistryInner {
-    fn invalidate_child_active(&mut self, child_instance_id: &str) {
+    fn invalidate_child_active(&mut self, target_instance_id: &str) {
         let state = self
             .by_child
-            .entry(child_instance_id.to_string())
+            .entry(target_instance_id.to_string())
             .or_default();
         state.generation = state.generation.saturating_add(1);
         state.last_observation = None;
         for entry in self.by_id.values_mut() {
-            if entry.binding.child_instance_id == child_instance_id
+            if entry.binding.target_instance_id == target_instance_id
                 && entry.state == PromptEntryState::Active
             {
                 entry.state = PromptEntryState::Superseded;
@@ -486,9 +572,9 @@ impl PromptRegistry {
             req.screen_fingerprint.clone(),
             req.host_seq,
         );
-        let child_id = req.child_instance_id.clone();
+        let target_id = req.target_instance_id.clone();
         let generation = {
-            let st = inner.by_child.entry(child_id.clone()).or_default();
+            let st = inner.by_child.entry(target_id.clone()).or_default();
             if req.force_new_generation
                 || st.generation == 0
                 || st.last_observation.as_ref() != Some(&obs_key)
@@ -502,7 +588,7 @@ impl PromptRegistry {
         };
 
         for entry in inner.by_id.values_mut() {
-            if entry.binding.child_instance_id == child_id
+            if entry.binding.target_instance_id == target_id
                 && entry.state == PromptEntryState::Active
                 && entry.binding.prompt_generation < generation
             {
@@ -514,8 +600,8 @@ impl PromptRegistry {
         let expires_at = now_ms.saturating_add(ttl_ms.max(1));
         let binding = PromptBinding {
             prompt_id: prompt_id.clone(),
-            parent_instance_id: req.parent_instance_id,
-            child_instance_id: req.child_instance_id,
+            owner: req.owner,
+            target_instance_id: req.target_instance_id,
             turn: req.turn,
             turn_state: req.turn_state,
             ask_id: req.ask_id,
@@ -539,38 +625,37 @@ impl PromptRegistry {
     }
 
     /// Return the bounded `read_lines` window recorded when `prompt_id` was issued, strictly gated
-    /// on matching `(parent_instance_id, child_instance_id)` so non-owners learn nothing.
+    /// on matching `(owner, target_instance_id)` so non-owners learn nothing.
     pub fn read_lines_hint(
         &self,
         prompt_id: &str,
-        parent_instance_id: &str,
-        child_instance_id: &str,
+        owner: &PromptOwner,
+        target_instance_id: &str,
     ) -> Option<usize> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let entry = inner.by_id.get(prompt_id)?;
-        if entry.binding.parent_instance_id == parent_instance_id
-            && entry.binding.child_instance_id == child_instance_id
-        {
+        if &entry.binding.owner == owner && entry.binding.target_instance_id == target_instance_id {
             Some(entry.binding.read_lines)
         } else {
             None
         }
     }
 
-    /// Record that `child_instance_id` is no longer at a parent-answerable blocking dialog
+    /// Record that `target_instance_id` is no longer at an answerable blocking dialog
     /// (unblocked or switched to a human-only prompt), invalidating all prior active `prompt_id`s
-    /// for that child and bumping its `prompt_generation`.
-    pub fn observe_unblocked(&self, child_instance_id: &str, now_ms: i64) {
+    /// for that target and bumping its `prompt_generation`.
+    pub fn observe_unblocked(&self, target_instance_id: &str, now_ms: i64) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let has_active = inner.by_id.values().any(|e| {
-            e.binding.child_instance_id == child_instance_id && e.state == PromptEntryState::Active
+            e.binding.target_instance_id == target_instance_id
+                && e.state == PromptEntryState::Active
         });
         let had_obs = inner
             .by_child
-            .get(child_instance_id)
+            .get(target_instance_id)
             .is_some_and(|s| s.last_observation.is_some());
         if has_active || had_obs {
-            inner.invalidate_child_active(child_instance_id);
+            inner.invalidate_child_active(target_instance_id);
         }
         inner.prune(now_ms);
     }
@@ -601,21 +686,29 @@ impl PromptRegistry {
             }
         };
 
-        // 1. Ownership & child-target checks FIRST (never consume another parent's or child's prompt).
-        if binding.parent_instance_id != check.parent_instance_id {
-            return Err(PatmatError::new(
-                ErrorCode::NotParent,
-                "prompt_id does not belong to this parent agent; only the spawning parent can answer.",
-            )
-            .with_stage("auth")
-            .with_host(host_str)
-            .with_target(check.target_label)
-            .with_retry_safe(false));
+        // 1. Ownership & target-instance checks FIRST (never consume another caller's or target's prompt).
+        if &binding.owner != check.owner {
+            let (code, msg) = if check.owner.is_parent() {
+                (
+                    ErrorCode::NotParent,
+                    "prompt_id does not belong to this parent agent; only the spawning parent can answer.",
+                )
+            } else {
+                (
+                    ErrorCode::NotAuthorized,
+                    "prompt_id does not belong to this management caller; run `peek_agent` / `patmat manage peek` to obtain your own one-time prompt_id.",
+                )
+            };
+            return Err(PatmatError::new(code, msg)
+                .with_stage("auth")
+                .with_host(host_str)
+                .with_target(check.target_label)
+                .with_retry_safe(false));
         }
-        if binding.child_instance_id != check.child_instance_id {
+        if binding.target_instance_id != check.target_instance_id {
             return Err(PatmatError::new(
                 ErrorCode::TargetMismatch,
-                "prompt_id belongs to a different sub-agent; pass the matching child and prompt_id.",
+                "prompt_id belongs to a different agent instance; pass the matching target and prompt_id.",
             )
             .with_stage("auth")
             .with_host(host_str)
@@ -666,7 +759,7 @@ impl PromptRegistry {
         // 4. Generation match check.
         let current_gen = inner
             .by_child
-            .get(check.child_instance_id)
+            .get(check.target_instance_id)
             .map_or(0, |s| s.generation);
         if binding.prompt_generation != current_gen {
             if let Some(e) = inner.by_id.get_mut(check.prompt_id) {
@@ -674,7 +767,7 @@ impl PromptRegistry {
             }
             return Err(PatmatError::new(
                 ErrorCode::OperationConflict,
-                "prompt_id generation is stale; run `patmat peek` to inspect the current prompt.",
+                "prompt_id generation is stale; run `patmat peek` or `peek_agent` to inspect the current prompt.",
             )
             .with_stage("answer")
             .with_host(host_str)
@@ -690,10 +783,10 @@ impl PromptRegistry {
             || binding.turn_state != check.live_turn_state
             || binding.ask_id.as_deref() != check.live_ask_id
         {
-            inner.invalidate_child_active(check.child_instance_id);
+            inner.invalidate_child_active(check.target_instance_id);
             return Err(PatmatError::new(
                 ErrorCode::OperationConflict,
-                "sub-agent managed turn changed or is no longer open since prompt_id was issued; no keys were sent — run `patmat peek`.",
+                "target turn changed or is no longer open since prompt_id was issued; no keys were sent — inspect again before answering.",
             )
             .with_stage("answer")
             .with_host(host_str)
@@ -703,7 +796,7 @@ impl PromptRegistry {
 
         // 6. Live blocking prompt presence, human-only escalation, and content/cursor/seq drift check.
         if check.live_requires_human {
-            inner.invalidate_child_active(check.child_instance_id);
+            inner.invalidate_child_active(check.target_instance_id);
             return Err(PatmatError::new(
                 ErrorCode::Blocked,
                 "current blocking prompt requires direct human handling; no keys were sent.",
@@ -717,7 +810,7 @@ impl PromptRegistry {
         let (Some(live_kind), Some(live_fp)) =
             (check.live_prompt_kind, check.live_screen_fingerprint)
         else {
-            inner.invalidate_child_active(check.child_instance_id);
+            inner.invalidate_child_active(check.target_instance_id);
             return Err(PatmatError::new(
                 ErrorCode::OperationConflict,
                 "blocking prompt has disappeared since prompt_id was issued; no keys were sent.",
@@ -731,10 +824,10 @@ impl PromptRegistry {
             || binding.screen_fingerprint != live_fp
             || binding.host_seq != check.live_host_seq
         {
-            inner.invalidate_child_active(check.child_instance_id);
+            inner.invalidate_child_active(check.target_instance_id);
             return Err(PatmatError::new(
                 ErrorCode::OperationConflict,
-                "blocking prompt changed since prompt_id was issued; no keys were sent — run `patmat peek` to inspect the new prompt.",
+                "blocking prompt changed since prompt_id was issued; no keys were sent — inspect the new prompt before answering.",
             )
             .with_stage("answer")
             .with_host(host_str)
@@ -761,11 +854,11 @@ impl PromptRegistry {
             .with_retry_safe(false));
         }
 
-        // 8. Atomic one-time consumption + generation advance + supersede sibling prompts for child.
+        // 8. Atomic one-time consumption + generation advance + supersede sibling prompts for target.
         if let Some(e) = inner.by_id.get_mut(check.prompt_id) {
             e.state = PromptEntryState::Consumed;
         }
-        inner.invalidate_child_active(check.child_instance_id);
+        inner.invalidate_child_active(check.target_instance_id);
         inner.prune(check.now_ms);
         Ok(binding)
     }
@@ -815,8 +908,10 @@ pub struct DaemonState {
     pub hc: HcAdapter,
     pub instance_locks: InstanceLockTable,
     pub waiters: WaiterRegistry,
-    /// Strictly RAM-only registry for short-lived one-time blocking-prompt `prompt_id`s (#30).
+    /// Strictly RAM-only registry for short-lived one-time blocking-prompt `prompt_id`s (#30, #37).
     pub prompts: PromptRegistry,
+    /// Strictly RAM-only stopping-turn mutual exclusion guard for Main Agents (#37).
+    pub main_turn_stops: MainTurnStopTable,
     pub management: ManagementRuntime,
     pub dsh: DshManager,
     /// Per-target durable delivery queue scheduler (#39).
@@ -863,6 +958,7 @@ impl DaemonState {
             instance_locks: InstanceLockTable::default(),
             waiters: WaiterRegistry::default(),
             prompts: PromptRegistry::default(),
+            main_turn_stops: MainTurnStopTable::default(),
             management: ManagementRuntime::default(),
             dsh: DshManager::with_limiter(limiter),
             queue: DeliveryQueueScheduler::default(),
@@ -1129,10 +1225,21 @@ mod tests {
         let reg = PromptRegistry::default();
         let now = 1_700_000_000_000i64;
 
+        let owner_parent = PromptOwner::ParentInstance("i_parent".into());
+        let owner_other_parent = PromptOwner::ParentInstance("i_other_parent".into());
+        let owner_desktop = PromptOwner::ManagementDesktop {
+            principal_id: "mgr:claude-desktop".into(),
+            connection_id: "c_1".into(),
+            conversation_id: "v_1".into(),
+        };
+        let owner_cli = PromptOwner::ManagementCli {
+            principal_id: "mgr:cli:501".into(),
+        };
+
         let p_a1 = reg.issue(
             IssuePromptRequest {
-                parent_instance_id: "i_parent".into(),
-                child_instance_id: "i_child_a".into(),
+                owner: owner_parent.clone(),
+                target_instance_id: "i_child_a".into(),
                 turn: Some(1),
                 turn_state: Some(ManagedTurnState::Active),
                 ask_id: Some("ask-a1".into()),
@@ -1151,22 +1258,49 @@ mod tests {
         assert_eq!(p_a1.expires_at, now + 5_000);
         assert_eq!(p_a1.read_lines, 51);
         assert_eq!(
-            reg.read_lines_hint(&p_a1.prompt_id, "i_parent", "i_child_a"),
+            reg.read_lines_hint(&p_a1.prompt_id, &owner_parent, "i_child_a"),
             Some(51)
         );
         assert_eq!(
-            reg.read_lines_hint(&p_a1.prompt_id, "i_other_parent", "i_child_a"),
+            reg.read_lines_hint(&p_a1.prompt_id, &owner_other_parent, "i_child_a"),
             None
         );
         assert_eq!(
-            reg.read_lines_hint(&p_a1.prompt_id, "i_parent", "i_child_b"),
+            reg.read_lines_hint(&p_a1.prompt_id, &owner_desktop, "i_child_a"),
+            None
+        );
+        assert_eq!(
+            reg.read_lines_hint(&p_a1.prompt_id, &owner_parent, "i_child_b"),
             None
         );
 
+        // Dual-entry observation on the SAME unchanged dialog issues a distinct prompt_id for
+        // management at the SAME generation WITHOUT superseding the parent's prompt_id, while
+        // preventing cross-caller theft and guaranteeing at-most-one winner on concurrent race!
+        let p_a1_mgmt = reg.issue(
+            IssuePromptRequest {
+                owner: owner_desktop.clone(),
+                target_instance_id: "i_child_a".into(),
+                turn: Some(1),
+                turn_state: Some(ManagedTurnState::Active),
+                ask_id: Some("ask-a1".into()),
+                prompt_kind: ScreenPromptKind::Approval,
+                allowed_actions: vec!["1".into(), "2".into(), "cancel".into()],
+                screen_fingerprint: "fp_a1".into(),
+                host_seq: Some(10),
+                read_lines: 51,
+                force_new_generation: false,
+            },
+            now + 50,
+            5_000,
+            [0x12; 16],
+        );
+        assert_eq!(p_a1_mgmt.prompt_generation, 1);
+
         let p_b1 = reg.issue(
             IssuePromptRequest {
-                parent_instance_id: "i_parent".into(),
-                child_instance_id: "i_child_b".into(),
+                owner: owner_parent.clone(),
+                target_instance_id: "i_child_b".into(),
                 turn: Some(1),
                 turn_state: Some(ManagedTurnState::Active),
                 ask_id: Some("ask-b1".into()),
@@ -1183,12 +1317,12 @@ mod tests {
         );
         assert_eq!(p_b1.prompt_generation, 1);
 
-        // Wrong parent or cross-child target fails WITHOUT consuming `p_a1`.
+        // Wrong parent, wrong management caller, or cross-child target fails WITHOUT consuming `p_a1`.
         let err_parent = reg
             .validate_and_consume(ConsumePromptCheck {
                 prompt_id: &p_a1.prompt_id,
-                parent_instance_id: "i_other_parent",
-                child_instance_id: "i_child_a",
+                owner: &owner_other_parent,
+                target_instance_id: "i_child_a",
                 canonical_choice: "1",
                 live_turn: Some(1),
                 live_turn_state: Some(ManagedTurnState::Active),
@@ -1205,11 +1339,32 @@ mod tests {
             .unwrap_err();
         assert_eq!(err_parent.code, ErrorCode::NotParent);
 
+        let err_mgmt_steal = reg
+            .validate_and_consume(ConsumePromptCheck {
+                prompt_id: &p_a1_mgmt.prompt_id,
+                owner: &owner_cli,
+                target_instance_id: "i_child_a",
+                canonical_choice: "1",
+                live_turn: Some(1),
+                live_turn_state: Some(ManagedTurnState::Active),
+                live_ask_id: Some("ask-a1"),
+                live_prompt_kind: Some(ScreenPromptKind::Approval),
+                live_requires_human: false,
+                live_screen_fingerprint: Some("fp_a1"),
+                live_host_seq: Some(10),
+                now_ms: now + 100,
+                host: HostKind::Herdr,
+                target_label: "child-a",
+                human_handoff_summary: "handoff",
+            })
+            .unwrap_err();
+        assert_eq!(err_mgmt_steal.code, ErrorCode::NotAuthorized);
+
         let err_cross = reg
             .validate_and_consume(ConsumePromptCheck {
                 prompt_id: &p_a1.prompt_id,
-                parent_instance_id: "i_parent",
-                child_instance_id: "i_child_b",
+                owner: &owner_parent,
+                target_instance_id: "i_child_b",
                 canonical_choice: "1",
                 live_turn: Some(1),
                 live_turn_state: Some(ManagedTurnState::Active),
@@ -1226,12 +1381,12 @@ mod tests {
             .unwrap_err();
         assert_eq!(err_cross.code, ErrorCode::TargetMismatch);
 
-        // Valid consumption succeeds ONCE and bumps generation; immediate replay is rejected!
+        // Valid consumption succeeds ONCE, bumps generation, and supersedes sibling caller's prompt!
         let consumed = reg
             .validate_and_consume(ConsumePromptCheck {
                 prompt_id: &p_a1.prompt_id,
-                parent_instance_id: "i_parent",
-                child_instance_id: "i_child_a",
+                owner: &owner_parent,
+                target_instance_id: "i_child_a",
                 canonical_choice: "1",
                 live_turn: Some(1),
                 live_turn_state: Some(ManagedTurnState::Active),
@@ -1248,11 +1403,33 @@ mod tests {
             .unwrap();
         assert_eq!(consumed.prompt_id, p_a1.prompt_id);
 
+        // Sibling management prompt from the same generation is now superseded!
+        let sibling_loser = reg
+            .validate_and_consume(ConsumePromptCheck {
+                prompt_id: &p_a1_mgmt.prompt_id,
+                owner: &owner_desktop,
+                target_instance_id: "i_child_a",
+                canonical_choice: "1",
+                live_turn: Some(1),
+                live_turn_state: Some(ManagedTurnState::Active),
+                live_ask_id: Some("ask-a1"),
+                live_prompt_kind: Some(ScreenPromptKind::Approval),
+                live_requires_human: false,
+                live_screen_fingerprint: Some("fp_a1"),
+                live_host_seq: Some(10),
+                now_ms: now + 210,
+                host: HostKind::Herdr,
+                target_label: "child-a",
+                human_handoff_summary: "handoff",
+            })
+            .unwrap_err();
+        assert_eq!(sibling_loser.code, ErrorCode::OperationConflict);
+
         let replay = reg
             .validate_and_consume(ConsumePromptCheck {
                 prompt_id: &p_a1.prompt_id,
-                parent_instance_id: "i_parent",
-                child_instance_id: "i_child_a",
+                owner: &owner_parent,
+                target_instance_id: "i_child_a",
                 canonical_choice: "1",
                 live_turn: Some(1),
                 live_turn_state: Some(ManagedTurnState::Active),
@@ -1273,8 +1450,8 @@ mod tests {
         let consumed_b = reg
             .validate_and_consume(ConsumePromptCheck {
                 prompt_id: &p_b1.prompt_id,
-                parent_instance_id: "i_parent",
-                child_instance_id: "i_child_b",
+                owner: &owner_parent,
+                target_instance_id: "i_child_b",
                 canonical_choice: "2",
                 live_turn: Some(1),
                 live_turn_state: Some(ManagedTurnState::Active),
@@ -1294,8 +1471,8 @@ mod tests {
         // Expiry rejects cleanly with RequestExpired (exit 5).
         let p_exp = reg.issue(
             IssuePromptRequest {
-                parent_instance_id: "i_parent".into(),
-                child_instance_id: "i_child_a".into(),
+                owner: owner_parent.clone(),
+                target_instance_id: "i_child_a".into(),
                 turn: Some(1),
                 turn_state: Some(ManagedTurnState::Active),
                 ask_id: Some("ask-a1".into()),
@@ -1314,8 +1491,8 @@ mod tests {
         let expired = reg
             .validate_and_consume(ConsumePromptCheck {
                 prompt_id: &p_exp.prompt_id,
-                parent_instance_id: "i_parent",
-                child_instance_id: "i_child_a",
+                owner: &owner_parent,
+                target_instance_id: "i_child_a",
                 canonical_choice: "1",
                 live_turn: Some(1),
                 live_turn_state: Some(ManagedTurnState::Active),
@@ -1336,8 +1513,8 @@ mod tests {
         for target_state in [ManagedTurnState::Stopping, ManagedTurnState::Closed] {
             let p_ts = reg.issue(
                 IssuePromptRequest {
-                    parent_instance_id: "i_parent".into(),
-                    child_instance_id: "i_child_a".into(),
+                    owner: owner_parent.clone(),
+                    target_instance_id: "i_child_a".into(),
                     turn: Some(1),
                     turn_state: Some(ManagedTurnState::Active),
                     ask_id: Some("ask-a1".into()),
@@ -1359,8 +1536,8 @@ mod tests {
             let err = reg
                 .validate_and_consume(ConsumePromptCheck {
                     prompt_id: &p_ts.prompt_id,
-                    parent_instance_id: "i_parent",
-                    child_instance_id: "i_child_a",
+                    owner: &owner_parent,
+                    target_instance_id: "i_child_a",
                     canonical_choice: "1",
                     live_turn: Some(1),
                     live_turn_state: Some(target_state),

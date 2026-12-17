@@ -28,24 +28,30 @@ use patmat::desktop::{
 #[cfg(test)]
 use patmat::desktop::evaluate_origin_with_invariants;
 use patmat_core::address::{desktop_display_name, parse_management_target};
+use patmat_core::answer::normalize_structured_choice;
 use patmat_core::config::{PatmatConfig, PresetScope, parse_config_toml};
 use patmat_core::envelope::{normalize_body, sanitize_single_line};
 use patmat_core::error::{ErrorCode, ErrorRecovery, PatmatError};
 use patmat_core::ids::{IdKind, format_id, hex, is_id, validate_opaque_id};
 use patmat_core::presets::resolve_and_validate_presets;
-use patmat_core::projection::format_elapsed_compact;
+use patmat_core::projection::{
+    PEEK_MAX_LINES, PEEK_MIN_LINES, format_elapsed_compact, validate_peek_lines,
+};
 use patmat_core::queue::ResolveDeliveryAction;
 use patmat_proto::{
-    AskAgentParams, AskArgs, AskResult, CancelTaskArgs, CancelTaskResult, ClientKind,
-    GetResultArgs, GetResultResult, ListAgentsParams, ListAgentsResult, ListTasksArgs,
-    ListTasksParams, ListTasksResult, MAX_WAIT_SECONDS, ManageAuthorizeParams,
-    ManageAuthorizeResult, ManageCancelTaskParams, ManageCliOperation, ManageConnectionsParams,
-    ManageConnectionsResult, ManageGetResultParams, ManagePairArgs, ManagePairParams,
-    ManagePairResult, ManageResolveDeliveryParams, ManageRevokeArgs, ManageRevokeParams,
-    ManageRevokeResult, ManageUpgradeArgs, ManageUpgradeParams, ManageUpgradeResult,
-    ManagementAuth, ManagementScope, RenameAgentArgs, RenameAgentParams, RenameAgentResult,
-    ResolveDeliveryArgs, ResolveDeliveryResult, SendMessageArgs, SendMessageParams,
-    SessionDiscoveryStatus, StartAgentArgs, StartAgentParams, StartAgentResult, capability,
+    AnswerDialogArgs, AnswerDialogParams, AnswerDialogResult, AskAgentParams, AskArgs, AskResult,
+    CancelTaskArgs, CancelTaskResult, ClientKind, DEFAULT_STOP_TIMEOUT_SECONDS, GetResultArgs,
+    GetResultResult, InterruptAgentArgs, InterruptAgentParams, InterruptAgentResult,
+    ListAgentsParams, ListAgentsResult, ListTasksArgs, ListTasksParams, ListTasksResult,
+    MAX_STOP_TIMEOUT_SECONDS, MAX_WAIT_SECONDS, ManageAuthorizeParams, ManageAuthorizeResult,
+    ManageCancelTaskParams, ManageCliOperation, ManageConnectionsParams, ManageConnectionsResult,
+    ManageGetResultParams, ManagePairArgs, ManagePairParams, ManagePairResult,
+    ManageResolveDeliveryParams, ManageRevokeArgs, ManageRevokeParams, ManageRevokeResult,
+    ManageUpgradeArgs, ManageUpgradeParams, ManageUpgradeResult, ManagementAuth, ManagementScope,
+    PeekAgentArgs, PeekAgentParams, PeekAgentResult, RenameAgentArgs, RenameAgentParams,
+    RenameAgentResult, ResolveDeliveryArgs, ResolveDeliveryResult, SendMessageArgs,
+    SendMessageParams, SessionDiscoveryStatus, StartAgentArgs, StartAgentParams, StartAgentResult,
+    capability,
 };
 #[cfg(feature = "test-support")]
 use serde::Deserialize;
@@ -66,6 +72,9 @@ pub const AUTH_TIMEOUT_SECS: u32 = 60;
 
 const AUTH_IPC_TIMEOUT: Duration = Duration::from_secs(70);
 const MANAGE_WHO_IPC_TIMEOUT: Duration = Duration::from_secs(20);
+const MANAGE_PEEK_IPC_TIMEOUT: Duration = Duration::from_secs(20);
+const MANAGE_ANSWER_IPC_TIMEOUT: Duration = Duration::from_secs(30);
+const MANAGE_INTERRUPT_IPC_HEADROOM_SECS: u64 = 15;
 const MANAGE_ASK_IPC_TIMEOUT: Duration = Duration::from_secs(50);
 const MANAGE_START_IPC_TIMEOUT: Duration = Duration::from_secs(90);
 const MANAGE_RENAME_IPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -3151,6 +3160,95 @@ pub fn call_desktop_get_result(
     client.call_cancellable("get_result", &params, timeout, cancel, || false)
 }
 
+pub fn call_desktop_peek_agent(
+    auth: ManagementAuth,
+    args: PeekAgentArgs,
+) -> Result<PeekAgentResult, PatmatError> {
+    validate_peek_lines(args.lines)?;
+    let paths = RuntimePaths::resolve()?;
+    let mut client = DaemonClient::connect_or_start(&paths, ClientKind::ManageMcp)?;
+    client.require_capability(capability::MANAGEMENT_OBSERVE_CONTROL_V1, "peek_agent")?;
+    let params = PeekAgentParams { auth, args };
+    client.call_with_timeout("peek_agent", &params, MANAGE_PEEK_IPC_TIMEOUT)
+}
+
+pub fn call_desktop_interrupt_agent(
+    auth: ManagementAuth,
+    args: InterruptAgentArgs,
+    cancel: Option<&CancelToken>,
+) -> CancellableCall<InterruptAgentResult> {
+    let paths = match RuntimePaths::resolve() {
+        Ok(p) => p,
+        Err(e) => return CancellableCall::Err(e),
+    };
+    let mut client = match DaemonClient::connect_or_start(&paths, ClientKind::ManageMcp) {
+        Ok(c) => c,
+        Err(e) => return CancellableCall::Err(e),
+    };
+    if let Err(err) =
+        client.require_capability(capability::MANAGEMENT_OBSERVE_CONTROL_V1, "interrupt_agent")
+    {
+        return CancellableCall::Err(err);
+    }
+    let op_id = format_id(IdKind::Operation, random_16());
+    let timeout_secs = args
+        .timeout_seconds
+        .unwrap_or(DEFAULT_STOP_TIMEOUT_SECONDS)
+        .min(MAX_STOP_TIMEOUT_SECONDS)
+        .saturating_add(MANAGE_INTERRUPT_IPC_HEADROOM_SECS);
+    let params = InterruptAgentParams {
+        operation_id: op_id.clone(),
+        auth,
+        args,
+    };
+    match client.call_cancellable(
+        "interrupt_agent",
+        &params,
+        Duration::from_secs(timeout_secs),
+        cancel,
+        || false,
+    ) {
+        CancellableCall::Ok(res) => CancellableCall::Ok(res),
+        CancellableCall::Cancelled => CancellableCall::Cancelled,
+        CancellableCall::Err(err) => CancellableCall::Err(attach_uncertain_manage_control_op(
+            err,
+            &op_id,
+            "interrupt_agent",
+        )),
+    }
+}
+
+pub fn call_desktop_answer_dialog(
+    auth: ManagementAuth,
+    args: AnswerDialogArgs,
+) -> Result<AnswerDialogResult, PatmatError> {
+    if !is_id(IdKind::Prompt, args.prompt_id.trim()) {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidId,
+            "answer_dialog requires a valid daemon-issued prompt_id (prm_<32 hex>); call peek_agent first.",
+        )
+        .with_stage("input"));
+    }
+    let normalized_choice = normalize_structured_choice(&args.choice)?;
+    let clean_args = AnswerDialogArgs {
+        to: args.to.trim().to_string(),
+        prompt_id: args.prompt_id.trim().to_string(),
+        choice: normalized_choice,
+    };
+    let paths = RuntimePaths::resolve()?;
+    let mut client = DaemonClient::connect_or_start(&paths, ClientKind::ManageMcp)?;
+    client.require_capability(capability::MANAGEMENT_OBSERVE_CONTROL_V1, "answer_dialog")?;
+    let op_id = format_id(IdKind::Operation, random_16());
+    let params = AnswerDialogParams {
+        operation_id: op_id.clone(),
+        auth,
+        args: clean_args,
+    };
+    client
+        .call_with_timeout("answer_dialog", &params, MANAGE_ANSWER_IPC_TIMEOUT)
+        .map_err(|err| attach_uncertain_manage_control_op(err, &op_id, "answer_dialog"))
+}
+
 pub fn call_desktop_cancel_task(
     auth: ManagementAuth,
     args: CancelTaskArgs,
@@ -3195,7 +3293,7 @@ pub fn run_manage(args: &[String]) -> i32 {
     if args.is_empty() {
         let err = PatmatError::new(
             ErrorCode::Usage,
-            "usage: patmat manage <who|ask|send|start|rename|tasks|result|cancel|resolve-delivery|pair|upgrade|connections|revoke|session|desktop-plan> ...",
+            "usage: patmat manage <who|peek|ask|send|start|interrupt|answer|rename|tasks|result|cancel|resolve-delivery|pair|upgrade|connections|revoke|session|desktop-plan> ...",
         )
         .normalized();
         eprintln!("{}", err.cli_text());
@@ -3224,9 +3322,12 @@ pub fn run_manage(args: &[String]) -> i32 {
 
     match args[0].as_str() {
         "who" => run_manage_who(&args[1..]),
+        "peek" => run_manage_peek(&args[1..]),
         "ask" => run_manage_ask(&args[1..]),
         "send" => run_manage_send(&args[1..]),
         "start" => run_manage_start(&args[1..]),
+        "interrupt" => run_manage_interrupt(&args[1..]),
+        "answer" => run_manage_answer(&args[1..]),
         "rename" => run_manage_rename(&args[1..]),
         "tasks" => run_manage_tasks(&args[1..]),
         "result" => run_manage_result(&args[1..]),
@@ -3244,7 +3345,7 @@ pub fn run_manage(args: &[String]) -> i32 {
             let err = PatmatError::new(
                 ErrorCode::Usage,
                 format!(
-                    "manage: unknown subcommand {other} (expected who, ask, send, start, rename, tasks, result, cancel, resolve-delivery, pair, upgrade, connections, revoke, session, desktop-plan)"
+                    "manage: unknown subcommand {other} (expected who, peek, ask, send, start, interrupt, answer, rename, tasks, result, cancel, resolve-delivery, pair, upgrade, connections, revoke, session, desktop-plan)"
                 ),
             )
             .with_next_step("Run `patmat manage --help` for usage.")
@@ -3258,7 +3359,7 @@ pub fn run_manage(args: &[String]) -> i32 {
 fn print_manage_help(sub: &str) {
     let text = match sub {
         "manage" => "\
-usage: patmat manage <who|ask|send|start|rename|tasks|result|cancel|resolve-delivery|pair|upgrade|connections|revoke|session|desktop-plan> [options]
+usage: patmat manage <who|peek|ask|send|start|interrupt|answer|rename|tasks|result|cancel|resolve-delivery|pair|upgrade|connections|revoke|session|desktop-plan> [options]
 
 Explicit cross-session management CLI (works in plain terminals and inside herdr/Herdr app
 without borrowing any pane's agent identity). Every live operation requires local macOS user
@@ -3268,9 +3369,12 @@ ALWAYS require independent local user authentication.
 
 Subcommands:
   who               List live agents across all workspace sessions (per-session with parent-child, role, task, turn, elapsed)
+  peek              Read bounded recent screen output, current turn, status, and eligible dialog options of any live agent
   ask               Ask a live Main Agent or Sub-Agent across sessions (explicit reply, UTF-8 body on stdin)
   send              Send a management message/task to a live Main Agent or Sub-Agent (Codex auto-result + reply fallback)
   start             Independently launch a new Main Agent (never a sub-agent) on a chosen host, session, dir, CLI/preset, and optional first prompt
+  interrupt         Interrupt only the targeted live turn of a Main Agent or Sub-Agent without closing its session
+  answer            Answer a recognized blocking dialog using a one-shot daemon-issued prompt_id and structured choice
   rename            Safely rename a live Main Agent (preserves sub-agents, queue, asks, IDs; rejects sub-agent/stale/conflict; leaves long-term cards untouched)
   tasks             List in-flight and historical cross-entry tasks (summary by default; read full body with `result`)
   result            Query status/reply/auto-result of a task by `<id>` or `--operation`
@@ -3349,6 +3453,70 @@ Options:
 
 Common failures:
   exit 9 (auth_denied)  Local user authentication cancelled",
+
+        "peek" => "\
+usage: patmat manage peek <target> [--lines N] [--poll] [--json] [--help]
+
+Read bounded recent screen lines, live status, active turn, block reason, and eligible
+structured dialog actions for any live Main Agent or bound Sub-Agent across workspace sessions.
+Zero screen bodies are ever persisted to SQLite, WAL, backups, or logs.
+
+Options:
+  --lines N   Number of recent screen lines to return (default: 40, range: 1..=80)
+  --poll      Passive polling read (does not extend an active CLI management session idle timer)
+  --json      Emit structured JSON output
+  --          End option parsing; next argument is `<target>`
+  -h, --help  Show this help message (never triggers auth)
+
+Common failures:
+  exit 5 (ambiguous_target) Disambiguate target using session-qualified address
+  exit 9 (auth_denied)      Local user authentication cancelled",
+
+        "interrupt" => "\
+usage: patmat manage interrupt <target> [--turn N] [--ask ID] [--abandon] [--timeout SECONDS] [--json] [--help]
+
+Interrupt ONLY the targeted live turn of a Main Agent or bound Sub-Agent while preserving its
+underlying terminal/agent session. Late interrupts targeting an already-closed turn never harm
+a newer turn; unconfirmed stops report `unknown` cleanly.
+
+Options:
+  --turn N              Target a specific turn number (integer >= 1)
+  --ask, --ask-id ID    Target a specific active task/ask ID (`req_...`)
+  --abandon             Explicitly abandon an unconfirmed `stopping` turn (requires `--turn` or `--ask`)
+  --timeout SECONDS     Seconds to wait for stop confirmation (default: 5, range: 1..=30)
+  --json                Emit structured JSON output
+  --                    End option parsing; next argument is `<target>`
+  -h, --help            Show this help message (never triggers auth)
+
+Common failures:
+  exit 2 (invalid_argument) `--abandon` without `--turn` or `--ask`
+  exit 7 (operation_unknown) Interrupt sent, but idle/stop confirmation could not be verified
+  exit 9 (auth_denied)      Local user authentication cancelled
+  exit 11 (operation_conflict) Turn already closed, wrong turn/ask, or task still queued
+  exit 12 (client_unsupported) Target host/client (e.g. `dsh`) does not support pane interrupt",
+
+        "answer" => "\
+usage: patmat manage answer <target> --prompt-id ID --choice ACTION [--json] [--help]
+
+Respond to a recognized blocking dialog on a live Main Agent or bound Sub-Agent using a one-shot
+daemon-issued `prompt_id` from `patmat manage peek <target>` and a strictly constrained structured
+`--choice` from `allowed_actions`. Arbitrary keys/text are forbidden. Login, directory trust, and
+Hook dialogs remain strictly human-only. Neither dialog screens nor answer inputs are ever persisted.
+
+Options:
+  --prompt-id ID    One-shot daemon-issued prompt ID (`prm_<32 hex>`) from `patmat manage peek`
+  --choice ACTION   Structured action from `allowed_actions` (`1`..`9`, `yes`, `no`, `always`, `cancel`)
+  --json            Emit structured JSON output
+  --                End option parsing; next argument is `<target>`
+  -h, --help        Show this help message (never triggers auth)
+
+Common failures:
+  exit 2 (usage/invalid_argument) Missing/invalid flags or unsupported raw keys/text
+  exit 5 (request_expired)        `prompt_id` expired past TTL; re-run `patmat manage peek`
+  exit 7 (operation_unknown)      Key delivery or read-back could not be confirmed (`retry_safe=false`)
+  exit 9 (auth_denied)            Local user authentication cancelled or caller mismatch
+  exit 11 (operation_conflict)    Prompt already consumed, disappeared, superseded, or turn drifted
+  exit 13 (blocked)               Human-only dialog (login, directory trust, Hook, or unrecognized)",
 
         "ask" => "\
 usage: patmat manage ask <target> [-s SUBJECT] [--wait SECONDS] [--body-only | --json] [--help] <<'EOF'
@@ -3700,6 +3868,806 @@ fn run_manage_who(args: &[String]) -> i32 {
             }
             0
         }
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            err.exit_code
+        }
+    }
+}
+
+fn run_manage_peek(args: &[String]) -> i32 {
+    let want_json_hint = want_json_flag(args);
+    let mut as_json = false;
+    let mut passive = false;
+    let mut lines: Option<usize> = None;
+    let mut target: Option<String> = None;
+    let mut after_sep = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let cur = args[i].as_str();
+        if !after_sep {
+            match cur {
+                "--" => {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    print_manage_help("peek");
+                    return 0;
+                }
+                "--json" => {
+                    as_json = true;
+                    i += 1;
+                    continue;
+                }
+                "--poll" => {
+                    passive = true;
+                    i += 1;
+                    continue;
+                }
+                "--lines" => {
+                    let Some(raw) = args.get(i + 1) else {
+                        let err = PatmatError::new(
+                            ErrorCode::Usage,
+                            "manage peek: --lines requires an integer value",
+                        )
+                        .with_stage("input")
+                        .with_next_step("Run `patmat manage peek --help` for usage.");
+                        print_manage_err(&err, want_json_hint);
+                        return err.exit_code;
+                    };
+                    match parse_manage_peek_lines(raw) {
+                        Ok(n) => lines = Some(n),
+                        Err(err) => {
+                            print_manage_err(&err, want_json_hint);
+                            return err.exit_code;
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                s if s.starts_with("--lines=") => {
+                    let raw = &s["--lines=".len()..];
+                    match parse_manage_peek_lines(raw) {
+                        Ok(n) => lines = Some(n),
+                        Err(err) => {
+                            print_manage_err(&err, want_json_hint);
+                            return err.exit_code;
+                        }
+                    }
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    let err = PatmatError::new(
+                        ErrorCode::Usage,
+                        format!("manage peek: unknown argument {other}"),
+                    )
+                    .with_next_step("Run `patmat manage peek --help` for usage.");
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                }
+                _ => {}
+            }
+        }
+        if target.is_some() {
+            let err = PatmatError::new(
+                ErrorCode::Usage,
+                "usage: patmat manage peek <target> [--lines N] [--poll] [--json]",
+            )
+            .with_next_step("Run `patmat manage peek --help` for usage.");
+            print_manage_err(&err, want_json_hint);
+            return err.exit_code;
+        }
+        target = Some(cur.to_string());
+        i += 1;
+    }
+
+    let Some(to) = target.filter(|s| !s.trim().is_empty()) else {
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            "usage: patmat manage peek <target> [--lines N] [--poll] [--json]",
+        )
+        .with_next_step("Run `patmat manage peek --help` for usage.");
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    };
+    if let Err(err) = parse_management_target(&to) {
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    }
+
+    let paths = match RuntimePaths::resolve() {
+        Ok(p) => p,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    let mut client = match DaemonClient::connect_or_start(&paths, ClientKind::ManageCli) {
+        Ok(c) => c,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    if let Err(err) =
+        client.require_capability(capability::MANAGEMENT_OBSERVE_CONTROL_V1, "manage peek")
+    {
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    }
+
+    let peek_args = PeekAgentArgs { to, lines };
+    let (auth, _) = match authorize_cli_or_session(
+        &mut client,
+        ManageCliOperation::PeekAgent {
+            args: peek_args.clone(),
+        },
+        passive,
+    ) {
+        Ok(a) => a,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+
+    let params = PeekAgentParams {
+        auth,
+        args: peek_args,
+    };
+    match client.call_with_timeout::<_, PeekAgentResult>(
+        "peek_agent",
+        &params,
+        MANAGE_PEEK_IPC_TIMEOUT,
+    ) {
+        Ok(res) => {
+            if as_json {
+                let doc = json!({ "ok": true, "data": res, "warnings": res.warnings });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            } else {
+                println!("{}", res.render_text());
+                for w in &res.warnings {
+                    eprintln!("patmat: warning: {w}");
+                }
+            }
+            0
+        }
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            err.exit_code
+        }
+    }
+}
+
+fn parse_manage_peek_lines(raw: &str) -> Result<usize, PatmatError> {
+    let parsed = raw.parse::<usize>().map_err(|_| {
+        PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "manage peek: --lines must be an integer between {PEEK_MIN_LINES} and {PEEK_MAX_LINES} (got '{raw}')"
+            ),
+        )
+        .with_stage("input")
+    })?;
+    validate_peek_lines(Some(parsed))?;
+    Ok(parsed)
+}
+
+fn parse_manage_positive_turn(flag: &str, raw: &str) -> Result<i64, PatmatError> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("{flag} must be a positive integer >= 1 (got '{raw}')"),
+        )
+        .with_stage("input"));
+    }
+    let v: i64 = raw.parse().map_err(|_| {
+        PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("{flag} value '{raw}' is out of range"),
+        )
+        .with_stage("input")
+    })?;
+    if v < 1 {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("{flag} must be >= 1 (got {v})"),
+        )
+        .with_stage("input"));
+    }
+    Ok(v)
+}
+
+fn parse_manage_stop_timeout(raw: &str) -> Result<u64, PatmatError> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("--timeout must be an integer between 1 and {MAX_STOP_TIMEOUT_SECONDS}: {raw}"),
+        )
+        .with_stage("input"));
+    }
+    let secs: u64 = raw.parse().map_err(|_| {
+        PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("--timeout value {raw} is out of range (1..={MAX_STOP_TIMEOUT_SECONDS})"),
+        )
+        .with_stage("input")
+    })?;
+    if secs == 0 || secs > MAX_STOP_TIMEOUT_SECONDS {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("--timeout must be between 1 and {MAX_STOP_TIMEOUT_SECONDS} (got {secs})"),
+        )
+        .with_stage("input"));
+    }
+    Ok(secs)
+}
+
+fn run_manage_interrupt(args: &[String]) -> i32 {
+    let want_json_hint = want_json_flag(args);
+    let mut as_json = false;
+    let mut target: Option<String> = None;
+    let mut turn: Option<i64> = None;
+    let mut ask_id: Option<String> = None;
+    let mut abandon = false;
+    let mut timeout_seconds: Option<u64> = None;
+    let mut after_sep = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let cur = args[i].as_str();
+        if !after_sep {
+            if cur == "--" {
+                after_sep = true;
+                i += 1;
+                continue;
+            }
+            if cur == "-h" || cur == "--help" {
+                print_manage_help("interrupt");
+                return 0;
+            }
+            if cur == "--json" {
+                as_json = true;
+                i += 1;
+                continue;
+            }
+            if cur == "--abandon" {
+                abandon = true;
+                i += 1;
+                continue;
+            }
+            if cur == "--turn" {
+                if turn.is_some() {
+                    let err = PatmatError::new(
+                        ErrorCode::Usage,
+                        "manage interrupt: duplicate --turn option",
+                    );
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                }
+                let Some(raw) = args.get(i + 1) else {
+                    let err = PatmatError::new(ErrorCode::Usage, "--turn needs a value");
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                };
+                match parse_manage_positive_turn("--turn", raw) {
+                    Ok(v) => turn = Some(v),
+                    Err(err) => {
+                        print_manage_err(&err, want_json_hint);
+                        return err.exit_code;
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(val) = cur.strip_prefix("--turn=") {
+                if turn.is_some() {
+                    let err = PatmatError::new(
+                        ErrorCode::Usage,
+                        "manage interrupt: duplicate --turn option",
+                    );
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                }
+                match parse_manage_positive_turn("--turn", val) {
+                    Ok(v) => turn = Some(v),
+                    Err(err) => {
+                        print_manage_err(&err, want_json_hint);
+                        return err.exit_code;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            if cur == "--ask" || cur == "--ask-id" {
+                if ask_id.is_some() {
+                    let err = PatmatError::new(
+                        ErrorCode::Usage,
+                        "manage interrupt: duplicate --ask/--ask-id option",
+                    );
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                }
+                let Some(raw) = args.get(i + 1).filter(|s| !s.trim().is_empty()) else {
+                    let err = PatmatError::new(ErrorCode::Usage, format!("{cur} needs a value"));
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                };
+                if let Err(err) = validate_opaque_id(raw.trim()) {
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                }
+                ask_id = Some(raw.trim().to_string());
+                i += 2;
+                continue;
+            }
+            if let Some(val) = cur
+                .strip_prefix("--ask=")
+                .or_else(|| cur.strip_prefix("--ask-id="))
+            {
+                if ask_id.is_some() {
+                    let err = PatmatError::new(
+                        ErrorCode::Usage,
+                        "manage interrupt: duplicate --ask/--ask-id option",
+                    );
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                }
+                if let Err(err) = validate_opaque_id(val.trim()) {
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                }
+                ask_id = Some(val.trim().to_string());
+                i += 1;
+                continue;
+            }
+            if cur == "--timeout" || cur == "--timeout-seconds" {
+                if timeout_seconds.is_some() {
+                    let err = PatmatError::new(
+                        ErrorCode::Usage,
+                        "manage interrupt: duplicate --timeout option",
+                    );
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                }
+                let Some(raw) = args.get(i + 1) else {
+                    let err = PatmatError::new(ErrorCode::Usage, format!("{cur} needs a value"));
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                };
+                match parse_manage_stop_timeout(raw) {
+                    Ok(secs) => timeout_seconds = Some(secs),
+                    Err(err) => {
+                        print_manage_err(&err, want_json_hint);
+                        return err.exit_code;
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(val) = cur
+                .strip_prefix("--timeout=")
+                .or_else(|| cur.strip_prefix("--timeout-seconds="))
+            {
+                if timeout_seconds.is_some() {
+                    let err = PatmatError::new(
+                        ErrorCode::Usage,
+                        "manage interrupt: duplicate --timeout option",
+                    );
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                }
+                match parse_manage_stop_timeout(val) {
+                    Ok(secs) => timeout_seconds = Some(secs),
+                    Err(err) => {
+                        print_manage_err(&err, want_json_hint);
+                        return err.exit_code;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            if cur.starts_with('-') {
+                let err = PatmatError::new(
+                    ErrorCode::Usage,
+                    format!("manage interrupt: unknown argument {cur}"),
+                )
+                .with_next_step("Run `patmat manage interrupt --help` for usage.");
+                print_manage_err(&err, want_json_hint);
+                return err.exit_code;
+            }
+        }
+        if target.is_some() {
+            let err = PatmatError::new(
+                ErrorCode::Usage,
+                "usage: patmat manage interrupt <target> [--turn N] [--ask ID] [--abandon] [--timeout SECONDS] [--json]",
+            )
+            .with_next_step("Run `patmat manage interrupt --help` for usage.");
+            print_manage_err(&err, want_json_hint);
+            return err.exit_code;
+        }
+        target = Some(cur.to_string());
+        i += 1;
+    }
+
+    let Some(to) = target.filter(|s| !s.trim().is_empty()) else {
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            "usage: patmat manage interrupt <target> [--turn N] [--ask ID] [--abandon] [--timeout SECONDS] [--json]",
+        )
+        .with_next_step("Run `patmat manage interrupt --help` for usage.");
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    };
+    if let Err(err) = parse_management_target(&to) {
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    }
+    if abandon && turn.is_none() && ask_id.is_none() {
+        let err = PatmatError::new(
+            ErrorCode::InvalidArgument,
+            "manage interrupt --abandon requires --turn N or --ask ID to prevent abandoning the wrong turn.",
+        )
+        .with_stage("input");
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    }
+
+    let paths = match RuntimePaths::resolve() {
+        Ok(p) => p,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    let mut client = match DaemonClient::connect_or_start(&paths, ClientKind::ManageCli) {
+        Ok(c) => c,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    if let Err(err) =
+        client.require_capability(capability::MANAGEMENT_OBSERVE_CONTROL_V1, "manage interrupt")
+    {
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    }
+
+    let interrupt_args = InterruptAgentArgs {
+        to,
+        turn,
+        ask_id,
+        abandon,
+        timeout_seconds,
+    };
+    let (auth, _) = match authorize_cli_or_session(
+        &mut client,
+        ManageCliOperation::InterruptAgent {
+            args: interrupt_args.clone(),
+        },
+        false,
+    ) {
+        Ok(a) => a,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+
+    let op_id = format_id(IdKind::Operation, random_16());
+    let timeout_secs = interrupt_args
+        .timeout_seconds
+        .unwrap_or(DEFAULT_STOP_TIMEOUT_SECONDS)
+        .min(MAX_STOP_TIMEOUT_SECONDS)
+        .saturating_add(MANAGE_INTERRUPT_IPC_HEADROOM_SECS);
+    let params = InterruptAgentParams {
+        operation_id: op_id.clone(),
+        auth,
+        args: interrupt_args,
+    };
+    install_manage_wait_sigint();
+    match client.call_cancellable::<_, InterruptAgentResult>(
+        "interrupt_agent",
+        &params,
+        Duration::from_secs(timeout_secs),
+        None,
+        manage_interrupted,
+    ) {
+        CancellableCall::Ok(res) => match &res.error {
+            None => {
+                if as_json {
+                    let doc = json!({ "ok": true, "data": res, "warnings": res.warnings });
+                    println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                } else {
+                    println!("{}", res.render_text());
+                    for w in &res.warnings {
+                        eprintln!("patmat: warning: {w}");
+                    }
+                }
+                0
+            }
+            Some(err) => {
+                let err = err.clone().normalized();
+                if as_json {
+                    let doc = json!({ "ok": false, "data": res, "error": err });
+                    println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                } else {
+                    println!("{}", res.render_text());
+                }
+                eprintln!("{}", err.cli_text());
+                err.exit_code
+            }
+        },
+        CancellableCall::Err(err) => {
+            let err = attach_uncertain_manage_control_op(err, &op_id, "manage interrupt");
+            print_manage_err(&err, as_json);
+            err.exit_code
+        }
+        CancellableCall::Cancelled => {
+            eprintln!(
+                "patmat: interrupted while waiting for manage interrupt confirmation (operation_id={op_id}); inspect target with `patmat manage peek`."
+            );
+            130
+        }
+    }
+}
+
+fn run_manage_answer(args: &[String]) -> i32 {
+    let want_json_hint = want_json_flag(args);
+    let mut as_json = false;
+    let mut target: Option<String> = None;
+    let mut prompt_id: Option<String> = None;
+    let mut choice: Option<String> = None;
+    let mut after_sep = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let cur = args[i].as_str();
+        if !after_sep {
+            match cur {
+                "--" => {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    print_manage_help("answer");
+                    return 0;
+                }
+                "--json" => {
+                    as_json = true;
+                    i += 1;
+                    continue;
+                }
+                "--prompt-id" => {
+                    let Some(raw) = args.get(i + 1) else {
+                        let err = PatmatError::new(
+                            ErrorCode::Usage,
+                            "manage answer: --prompt-id requires a value (prm_<32 hex>)",
+                        )
+                        .with_stage("input")
+                        .with_next_step("Run `patmat manage answer --help` for usage.");
+                        print_manage_err(&err, want_json_hint);
+                        return err.exit_code;
+                    };
+                    prompt_id = Some(raw.clone());
+                    i += 2;
+                    continue;
+                }
+                s if s.starts_with("--prompt-id=") => {
+                    prompt_id = Some(s["--prompt-id=".len()..].to_string());
+                    i += 1;
+                    continue;
+                }
+                "--choice" => {
+                    let Some(raw) = args.get(i + 1) else {
+                        let err = PatmatError::new(
+                            ErrorCode::Usage,
+                            "manage answer: --choice requires a structured action from `patmat manage peek` allowed_actions",
+                        )
+                        .with_stage("input")
+                        .with_next_step("Run `patmat manage answer --help` for usage.");
+                        print_manage_err(&err, want_json_hint);
+                        return err.exit_code;
+                    };
+                    choice = Some(raw.clone());
+                    i += 2;
+                    continue;
+                }
+                s if s.starts_with("--choice=") => {
+                    choice = Some(s["--choice=".len()..].to_string());
+                    i += 1;
+                    continue;
+                }
+                "--keys" | "--raw-keys" | "--text" | "--input" | "-k" => {
+                    // Static error: NEVER echo rejected arbitrary keys/text input values.
+                    let err = PatmatError::new(
+                        ErrorCode::Usage,
+                        "manage answer: raw keys/text input is not supported; pass a structured --choice from `patmat manage peek` allowed_actions.",
+                    )
+                    .with_stage("input")
+                    .with_next_step("Run `patmat manage answer --help` for usage.");
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                }
+                s if s.starts_with("--keys=")
+                    || s.starts_with("--raw-keys=")
+                    || s.starts_with("--text=")
+                    || s.starts_with("--input=") =>
+                {
+                    let err = PatmatError::new(
+                        ErrorCode::Usage,
+                        "manage answer: raw keys/text input is not supported; pass a structured --choice from `patmat manage peek` allowed_actions.",
+                    )
+                    .with_stage("input")
+                    .with_next_step("Run `patmat manage answer --help` for usage.");
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                }
+                other if other.starts_with('-') => {
+                    // Strip any `=<value>` payload so sensitive values can never echo to stderr/JSON.
+                    let flag_name = other.split('=').next().unwrap_or(other);
+                    let err = PatmatError::new(
+                        ErrorCode::Usage,
+                        format!("manage answer: unknown argument {flag_name}"),
+                    )
+                    .with_stage("input")
+                    .with_next_step("Run `patmat manage answer --help` for usage.");
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                }
+                _ => {}
+            }
+        }
+        if target.is_some() {
+            let err = PatmatError::new(
+                ErrorCode::Usage,
+                "usage: patmat manage answer <target> --prompt-id ID --choice ACTION [--json]",
+            )
+            .with_stage("input")
+            .with_next_step("Run `patmat manage answer --help` for usage.");
+            print_manage_err(&err, want_json_hint);
+            return err.exit_code;
+        }
+        target = Some(cur.to_string());
+        i += 1;
+    }
+
+    let Some(to) = target.filter(|s| !s.trim().is_empty()) else {
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            "usage: patmat manage answer <target> --prompt-id ID --choice ACTION [--json]",
+        )
+        .with_stage("input")
+        .with_next_step("Run `patmat manage answer --help` for usage.");
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    };
+    if let Err(err) = parse_management_target(&to) {
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    }
+    let Some(prompt_id) = prompt_id.filter(|s| !s.trim().is_empty()) else {
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            "manage answer requires --prompt-id <prm_...> obtained from `patmat manage peek <target>`",
+        )
+        .with_stage("input")
+        .with_next_step("Run `patmat manage peek <target>` first to obtain a one-time prompt_id.");
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    };
+    if !is_id(IdKind::Prompt, prompt_id.trim()) {
+        let err = PatmatError::new(
+            ErrorCode::InvalidId,
+            "manage answer requires a valid daemon-issued prompt_id (prm_<32 hex>)",
+        )
+        .with_stage("input");
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    }
+    let Some(raw_choice) = choice else {
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            "manage answer requires --choice <action> from `patmat manage peek` allowed_actions",
+        )
+        .with_stage("input")
+        .with_next_step("Run `patmat manage answer --help` for usage.");
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    };
+    let canonical_choice = match normalize_structured_choice(&raw_choice) {
+        Ok(c) => c,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+
+    let paths = match RuntimePaths::resolve() {
+        Ok(p) => p,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    let mut client = match DaemonClient::connect_or_start(&paths, ClientKind::ManageCli) {
+        Ok(c) => c,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    if let Err(err) =
+        client.require_capability(capability::MANAGEMENT_OBSERVE_CONTROL_V1, "manage answer")
+    {
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    }
+
+    let answer_args = AnswerDialogArgs {
+        to,
+        prompt_id: prompt_id.trim().to_string(),
+        choice: canonical_choice,
+    };
+    let (auth, _) = match authorize_cli_or_session(
+        &mut client,
+        ManageCliOperation::AnswerDialog {
+            args: answer_args.clone(),
+        },
+        false,
+    ) {
+        Ok(a) => a,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+
+    let op_id = format_id(IdKind::Operation, random_16());
+    let params = AnswerDialogParams {
+        operation_id: op_id.clone(),
+        auth,
+        args: answer_args,
+    };
+    match client
+        .call_with_timeout::<_, AnswerDialogResult>(
+            "answer_dialog",
+            &params,
+            MANAGE_ANSWER_IPC_TIMEOUT,
+        )
+        .map_err(|err| attach_uncertain_manage_control_op(err, &op_id, "manage answer"))
+    {
+        Ok(res) => match &res.error {
+            None => {
+                if as_json {
+                    let doc = json!({ "ok": true, "data": res, "warnings": res.warnings });
+                    println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                } else {
+                    println!("{}", res.render_text());
+                    for w in &res.warnings {
+                        eprintln!("patmat: warning: {w}");
+                    }
+                }
+                0
+            }
+            Some(err) => {
+                let err = err.clone().normalized();
+                if as_json {
+                    let doc = json!({ "ok": false, "data": res, "error": err });
+                    println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                } else {
+                    println!("{}", res.render_text());
+                }
+                eprintln!("{}", err.cli_text());
+                err.exit_code
+            }
+        },
         Err(err) => {
             print_manage_err(&err, as_json);
             err.exit_code
@@ -6675,6 +7643,27 @@ fn attach_uncertain_manage_op(err: PatmatError, op_id: &str) -> PatmatError {
         .with_next_step(format!(
             "Run `patmat manage result --operation {op_id}` before deciding whether to resend."
         ));
+    }
+    err
+}
+
+fn attach_uncertain_manage_control_op(
+    err: PatmatError,
+    op_id: &str,
+    operation: &str,
+) -> PatmatError {
+    if err.code == ErrorCode::IpcError {
+        return PatmatError::new(
+            ErrorCode::OperationUnknown,
+            format!(
+                "IPC connection failed during {operation} (operation_id={op_id}); inspect target state with peek_agent / `patmat manage peek` before retrying."
+            ),
+        )
+        .with_stage("ipc")
+        .with_operation_id(op_id)
+        .with_retry_safe(false)
+        .with_next_step("Inspect the target with `peek_agent` or `patmat manage peek <target>` before retrying.")
+        .normalized();
     }
     err
 }

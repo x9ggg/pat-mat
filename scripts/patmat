@@ -47,7 +47,7 @@ patmat: messenger between coding agents on herdr and in the Herdr app
                                           answer a parent-answerable blocking dialog on a sub-agent using a one-time prompt_id from peek (never persisted; login/trust/hook stay human-handled)
   patmat presets [--scope main|sub|all] [--validate] [--json]
                                           list and validate Main Agent and sub-agent launch presets (~/.config/patmat/config.toml)
-  patmat manage <who|ask|result|cancel|pair|upgrade|connections|revoke|session|desktop-plan>
+  patmat manage <who|peek|ask|send|start|interrupt|answer|rename|tasks|result|cancel|resolve-delivery|pair|upgrade|connections|revoke|session|desktop-plan>
                                           explicit cross-session management CLI (works in plain terminals and inside Herdr)
   patmat install [--dry-run] [--json]     install into every supported CLI on this machine (Claude Code, Codex, Grok, Antigravity); safe to rerun
   patmat uninstall [--dry-run] [--purge-data] [--json]

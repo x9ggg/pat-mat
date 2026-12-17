@@ -71,7 +71,7 @@ use crate::daemon::handlers::who::collect_preserved_live_panes;
 use crate::daemon::queue::{
     DispatchOutcome, defer_unreachable_after_enqueue, try_dispatch_item_now,
 };
-use crate::daemon::state::DaemonState;
+use crate::daemon::state::{DaemonState, PromptOwner};
 use crate::manage::{
     AUTH_TIMEOUT_SECS, CliProcessBinding, PreparedCredentialFile, PreparedCredentialRemoval,
     VerifiedDesktopOrigin, build_registration_guidance, generate_desktop_credential,
@@ -573,6 +573,7 @@ pub(crate) struct VerifiedManagementCaller {
     pub conversation_id: String,
     pub address: String,
     pub cli_grant_id: Option<String>,
+    pub cli_session_id: Option<String>,
     desktop_client: Option<VerifiedDesktopCaller>,
     pub management_scope: ManagementScope,
     pub provenance_ambiguous: bool,
@@ -580,6 +581,62 @@ pub(crate) struct VerifiedManagementCaller {
 }
 
 impl VerifiedManagementCaller {
+    /// Derive the caller-specific RAM-only [`PromptOwner`] key for one-shot `prompt_id` binding (#37).
+    pub(crate) fn prompt_owner(&self) -> PromptOwner {
+        if self.desktop_client.is_some() {
+            PromptOwner::ManagementDesktop {
+                principal_id: self.principal_id.clone(),
+                connection_id: self.connection_id.clone(),
+                conversation_id: self.conversation_id.clone(),
+            }
+        } else if let Some(ref sid) = self.cli_session_id {
+            PromptOwner::ManagementCliSession {
+                principal_id: self.principal_id.clone(),
+                session_id: sid.clone(),
+            }
+        } else {
+            PromptOwner::ManagementCli {
+                principal_id: self.principal_id.clone(),
+            }
+        }
+    }
+
+    /// Re-verify under the per-target lock that a desktop pairing/connection was not revoked,
+    /// rotated, or disconnected while queued on `target_lock` (F7).
+    pub(crate) fn verify_desktop_still_active(
+        &self,
+        state: &DaemonState,
+        op_label: &str,
+    ) -> Result<(), PatmatError> {
+        let Some(ref d) = self.desktop_client else {
+            return Ok(());
+        };
+        let store = state.store();
+        let valid_client = match store.get_management_client(&d.client_id) {
+            Ok(Some(rec)) => {
+                rec.revoked_at.is_none()
+                    && rec.paired_at == d.paired_at
+                    && constant_time_eq(&rec.credential_hash, &d.credential_hash)
+            }
+            _ => false,
+        };
+        let valid_conn = match store.get_management_connection(&self.connection_id) {
+            Ok(Some(c)) => c.client_id == d.client_id && c.disconnected_at.is_none(),
+            _ => false,
+        };
+        if !valid_client || !valid_conn {
+            return Err(PatmatError::new(
+                ErrorCode::CredentialRevoked,
+                format!(
+                    "desktop client {} was revoked or re-paired before {op_label}; no host action taken.",
+                    d.client_id
+                ),
+            )
+            .with_stage("auth"));
+        }
+        Ok(())
+    }
+
     pub(super) fn desktop_admission_check(&self) -> Option<DesktopAdmissionCheck<'_>> {
         self.desktop_client.as_ref().map(|d| DesktopAdmissionCheck {
             client_id: &d.client_id,
@@ -609,6 +666,9 @@ fn cli_verb_for_operation(op: ManagementOperation) -> &'static str {
         ManagementOperation::StartAgent => "start",
         ManagementOperation::RenameAgent => "rename",
         ManagementOperation::ListTasks => "tasks",
+        ManagementOperation::PeekAgent => "peek",
+        ManagementOperation::InterruptAgent => "interrupt",
+        ManagementOperation::AnswerDialog => "answer",
         ManagementOperation::GetResult => "result",
         ManagementOperation::Connections => "connections",
         ManagementOperation::Pair => "pair",
@@ -830,6 +890,29 @@ fn derive_cli_auth_binding(
                 PatmatError::new(ErrorCode::InternalError, e.to_string()).with_stage("auth")
             })?;
             Ok(("tasks", sha256_hex(&canonical), None))
+        }
+        ManageCliOperation::PeekAgent { args } => {
+            let summary = sanitize_non_empty(&args.to, "target")?;
+            let canonical = serde_json::to_vec(args).map_err(|e| {
+                PatmatError::new(ErrorCode::InternalError, e.to_string()).with_stage("auth")
+            })?;
+            Ok(("peek", sha256_hex(&canonical), Some(summary)))
+        }
+        ManageCliOperation::InterruptAgent { args } => {
+            let summary = sanitize_non_empty(&args.to, "target")?;
+            let canonical = serde_json::to_vec(args).map_err(|e| {
+                PatmatError::new(ErrorCode::InternalError, e.to_string()).with_stage("auth")
+            })?;
+            Ok(("interrupt", sha256_hex(&canonical), Some(summary)))
+        }
+        ManageCliOperation::AnswerDialog { args } => {
+            // Zero-persistence invariant (#37): target_summary carries ONLY sanitized target
+            // address — NEVER choice input or prompt_id.
+            let summary = sanitize_non_empty(&args.to, "target")?;
+            let canonical = serde_json::to_vec(args).map_err(|e| {
+                PatmatError::new(ErrorCode::InternalError, e.to_string()).with_stage("auth")
+            })?;
+            Ok(("answer", sha256_hex(&canonical), Some(summary)))
         }
         ManageCliOperation::Result { args } => {
             let id = args.id.as_deref().filter(|s| !s.is_empty());
@@ -1512,6 +1595,7 @@ pub(crate) fn authorize_management_operation(
                 conversation_id,
                 address,
                 cli_grant_id: Some(grant_id.clone()),
+                cli_session_id: None,
                 desktop_client: None,
                 management_scope: ManagementScope::Full,
                 provenance_ambiguous: false,
@@ -1575,6 +1659,7 @@ pub(crate) fn authorize_management_operation(
                 conversation_id,
                 address,
                 cli_grant_id: None,
+                cli_session_id: Some(session_id.clone()),
                 desktop_client: None,
                 management_scope: ManagementScope::Full,
                 provenance_ambiguous: false,
@@ -1662,6 +1747,7 @@ pub(crate) fn authorize_management_operation(
                 conversation_id: effective_conv_id,
                 address,
                 cli_grant_id: None,
+                cli_session_id: None,
                 desktop_client: Some(VerifiedDesktopCaller {
                     client_id: client_id.clone(),
                     credential_hash: client_rec.credential_hash,
@@ -2247,19 +2333,19 @@ pub fn handle_manage_revoke(
 // Cross-Session Discovery (`list_agents`) & Ask (`ask_agent`), Q23
 // ---------------------------------------------------------------------------
 
-pub(super) struct DiscoveredAgent {
-    pub(super) session: WorkspaceSession,
-    pub(super) session_id: String,
-    pub(super) host_agent: HostAgent,
-    pub(super) instance_rec: Option<InstanceRecord>,
-    pub(super) candidate: ManagementCandidate,
-    pub(super) entry: ManagementAgentEntry,
+pub(crate) struct DiscoveredAgent {
+    pub session: WorkspaceSession,
+    pub session_id: String,
+    pub host_agent: HostAgent,
+    pub instance_rec: Option<InstanceRecord>,
+    pub candidate: ManagementCandidate,
+    pub entry: ManagementAgentEntry,
 }
 
-pub(super) struct DiscoverySnapshot {
-    pub(super) agents: Vec<DiscoveredAgent>,
-    pub(super) unavailable_sessions: Vec<UnavailableSessionInfo>,
-    pub(super) sessions: Vec<ManagementSessionEntry>,
+pub(crate) struct DiscoverySnapshot {
+    pub agents: Vec<DiscoveredAgent>,
+    pub unavailable_sessions: Vec<UnavailableSessionInfo>,
+    pub sessions: Vec<ManagementSessionEntry>,
 }
 
 struct ParentRef {
@@ -2499,7 +2585,7 @@ fn build_stored_session_entry(
     }
 }
 
-pub(super) fn discover_all_workspace_agents(state: &DaemonState, now_ms: i64) -> DiscoverySnapshot {
+pub(crate) fn discover_all_workspace_agents(state: &DaemonState, now_ms: i64) -> DiscoverySnapshot {
     let mut discovered_agents = Vec::new();
     let mut unavailable = Vec::new();
     let mut session_entries = Vec::new();
@@ -3182,7 +3268,7 @@ pub fn handle_list_agents(
     serde_json::to_value(result).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
 }
 
-pub(super) fn classify_missing_management_target(
+pub(crate) fn classify_missing_management_target(
     query: &ManagementTargetQuery,
     raw: &str,
     sessions: &[ManagementSessionEntry],

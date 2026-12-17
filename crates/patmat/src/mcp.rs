@@ -35,12 +35,12 @@ use patmat_core::projection::{PEEK_MAX_LINES, PEEK_MIN_LINES, validate_peek_line
 use patmat_core::queue::ResolveDeliveryAction;
 use patmat_core::roster::RosterScope;
 use patmat_proto::{
-    AnswerArgs, AskArgs, CancelTaskArgs, CardArgs, ClientKind, DismissArgs, GetResultArgs,
-    ListTasksArgs, MAX_STOP_TIMEOUT_SECONDS, MAX_WAIT_SECONDS, ManagementAuth, PeekArgs,
-    ReleaseReservationArgs, RenameAgentArgs, ReplyArgs, RequestRecord, ResolveDeliveryArgs,
-    SendMessageArgs, SpawnArgs, StartAgentArgs, SteerArgs, StopArgs, TellArgs, WhoArgs,
-    management_mcp_tools_for_scope,
-    management_tool_descriptor, ordinary_mcp_tools, rpc_code,
+    AnswerArgs, AnswerDialogArgs, AskArgs, CancelTaskArgs, CardArgs, ClientKind, DismissArgs,
+    GetResultArgs, InterruptAgentArgs, ListTasksArgs, MAX_STOP_TIMEOUT_SECONDS, MAX_WAIT_SECONDS,
+    ManagementAuth, PeekAgentArgs, PeekArgs, ReleaseReservationArgs, RenameAgentArgs, ReplyArgs,
+    RequestRecord, ResolveDeliveryArgs, SendMessageArgs, SpawnArgs, StartAgentArgs, SteerArgs,
+    StopArgs, TellArgs, WhoArgs, management_mcp_tools_for_scope, management_tool_descriptor,
+    ordinary_mcp_tools, rpc_code,
 };
 #[cfg(test)]
 use patmat_proto::management_mcp_tools;
@@ -55,9 +55,11 @@ use crate::cli::{
 use crate::client::{CancelToken, CancellableCall};
 use crate::doctor::{DoctorOptions, run_doctor};
 use crate::manage::{
-    DesktopMcpSession, call_desktop_ask_agent, call_desktop_cancel_task, call_desktop_get_result,
-    call_desktop_list_agents, call_desktop_list_tasks, call_desktop_rename_agent,
-    call_desktop_resolve_delivery, call_desktop_send_message, call_desktop_start_agent,
+    DesktopMcpSession, call_desktop_answer_dialog, call_desktop_ask_agent,
+    call_desktop_cancel_task, call_desktop_get_result, call_desktop_interrupt_agent,
+    call_desktop_list_agents, call_desktop_list_tasks, call_desktop_peek_agent,
+    call_desktop_rename_agent, call_desktop_resolve_delivery, call_desktop_send_message,
+    call_desktop_start_agent,
     desktop_mcp_auth_state, format_list_agents_text, format_list_tasks_text,
     format_manage_ask_line, format_manage_send_line, format_rename_agent_text,
     format_start_agent_text, read_credential_file,
@@ -811,8 +813,10 @@ struct ManagementToolCall {
     parsed: ParsedManagementTool,
 }
 
+#[derive(Debug)]
 enum ParsedManagementTool {
     ListAgents,
+    PeekAgent(PeekAgentArgs),
     AskAgent {
         args: AskArgs,
         wait_seconds: u64,
@@ -825,6 +829,8 @@ enum ParsedManagementTool {
         args: Box<StartAgentArgs>,
         wait_seconds: u64,
     },
+    InterruptAgent(InterruptAgentArgs),
+    AnswerDialog(AnswerDialogArgs),
     RenameAgent(RenameAgentArgs),
     ListTasks(ListTasksArgs),
     GetResult(GetResultArgs),
@@ -1026,6 +1032,7 @@ fn prepare_management_tool_call(
             | ParsedManagementTool::SendMessage { wait_seconds, .. }
             if wait_seconds > 0
     ) || matches!(parsed, ParsedManagementTool::StartAgent { .. })
+        || matches!(parsed, ParsedManagementTool::InterruptAgent(_))
         || matches!(
             parsed,
             ParsedManagementTool::GetResult(ref a) if a.wait_seconds > 0
@@ -2367,6 +2374,242 @@ fn parse_management_tool_arguments(
             }
             Ok(ParsedManagementTool::ListAgents)
         }
+        "peek_agent" => {
+            const ALLOWED: &[&str] = &["to", "lines"];
+            for k in map.keys() {
+                if !ALLOWED.contains(&k.as_str()) {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("peek_agent: unknown argument {k}"),
+                    )
+                    .with_stage("mcp"));
+                }
+            }
+            let to = match map.get("to").and_then(Value::as_str) {
+                Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+                _ => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "peek_agent requires a non-empty string \"to\"",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            let lines = match map.get("lines") {
+                None | Some(Value::Null) => None,
+                Some(Value::Number(n)) => {
+                    let Some(u) = n.as_u64() else {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "peek_agent: lines must be an integer between {PEEK_MIN_LINES} and {PEEK_MAX_LINES}"
+                            ),
+                        )
+                        .with_stage("mcp"));
+                    };
+                    let parsed = usize::try_from(u).map_err(|_| {
+                        PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "peek_agent: lines must be between {PEEK_MIN_LINES} and {PEEK_MAX_LINES}"
+                            ),
+                        )
+                        .with_stage("mcp")
+                    })?;
+                    validate_peek_lines(Some(parsed))?;
+                    Some(parsed)
+                }
+                Some(_) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "peek_agent: lines must be an integer between {PEEK_MIN_LINES} and {PEEK_MAX_LINES}"
+                        ),
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            Ok(ParsedManagementTool::PeekAgent(PeekAgentArgs { to, lines }))
+        }
+        "interrupt_agent" => {
+            const ALLOWED: &[&str] = &["to", "turn", "ask_id", "abandon", "timeout_seconds"];
+            for k in map.keys() {
+                if !ALLOWED.contains(&k.as_str()) {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("interrupt_agent: unknown argument {k}"),
+                    )
+                    .with_stage("mcp"));
+                }
+            }
+            let to = match map.get("to").and_then(Value::as_str) {
+                Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+                _ => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "interrupt_agent requires a non-empty string \"to\"",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            let turn = match map.get("turn") {
+                None | Some(Value::Null) => None,
+                Some(Value::Number(n)) => {
+                    let Some(u) = n.as_u64() else {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            "interrupt_agent: turn must be an integer >= 1",
+                        )
+                        .with_stage("mcp"));
+                    };
+                    if u == 0 || u > i64::MAX as u64 {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            "interrupt_agent: turn must be an integer >= 1",
+                        )
+                        .with_stage("mcp"));
+                    }
+                    Some(u as i64)
+                }
+                Some(_) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "interrupt_agent: turn must be an integer >= 1",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            let ask_id = match map.get("ask_id") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if s.trim().is_empty() => None,
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    validate_opaque_id(trimmed)?;
+                    Some(trimmed.to_string())
+                }
+                Some(_) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "interrupt_agent: ask_id must be a string",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            let abandon = match map.get("abandon") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "interrupt_agent: abandon must be a boolean",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            if abandon && turn.is_none() && ask_id.is_none() {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "interrupt_agent: \"abandon\" requires \"turn\" or \"ask_id\"",
+                )
+                .with_stage("mcp"));
+            }
+            let timeout_seconds = match map.get("timeout_seconds") {
+                None | Some(Value::Null) => None,
+                Some(Value::Number(n)) => {
+                    let Some(u) = n.as_u64() else {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "interrupt_agent: timeout_seconds must be an integer between 1 and {MAX_STOP_TIMEOUT_SECONDS}"
+                            ),
+                        )
+                        .with_stage("mcp"));
+                    };
+                    if u == 0 || u > MAX_STOP_TIMEOUT_SECONDS {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "interrupt_agent: timeout_seconds must be between 1 and {MAX_STOP_TIMEOUT_SECONDS}"
+                            ),
+                        )
+                        .with_stage("mcp"));
+                    }
+                    Some(u)
+                }
+                Some(_) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "interrupt_agent: timeout_seconds must be an integer between 1 and {MAX_STOP_TIMEOUT_SECONDS}"
+                        ),
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            Ok(ParsedManagementTool::InterruptAgent(InterruptAgentArgs {
+                to,
+                turn,
+                ask_id,
+                abandon,
+                timeout_seconds,
+            }))
+        }
+        "answer_dialog" => {
+            const ALLOWED: &[&str] = &["to", "prompt_id", "choice"];
+            for k in map.keys() {
+                if matches!(k.as_str(), "keys" | "raw_keys" | "text" | "input") {
+                    // Static error: NEVER echo rejected arbitrary keys/text input values.
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "answer_dialog: raw keys/text input is not supported; pass a structured \"choice\" from peek_agent allowed_actions.",
+                    )
+                    .with_stage("mcp"));
+                }
+                if !ALLOWED.contains(&k.as_str()) {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("answer_dialog: unknown argument {k}"),
+                    )
+                    .with_stage("mcp"));
+                }
+            }
+            let to = match map.get("to").and_then(Value::as_str) {
+                Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+                _ => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "answer_dialog requires a non-empty string \"to\"",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            let prompt_id = match map.get("prompt_id").and_then(Value::as_str) {
+                Some(s) if is_id(IdKind::Prompt, s.trim()) => s.trim().to_string(),
+                _ => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidId,
+                        "answer_dialog requires a valid string \"prompt_id\" (prm_<32 hex>)",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            let raw_choice = match map.get("choice").and_then(Value::as_str) {
+                Some(s) => s,
+                None => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "answer_dialog requires a non-empty string \"choice\" from peek_agent allowed_actions",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            let choice = normalize_structured_choice(raw_choice)?;
+            Ok(ParsedManagementTool::AnswerDialog(AnswerDialogArgs {
+                to,
+                prompt_id,
+                choice,
+            }))
+        }
         "ask_agent" => {
             let mut to: Option<String> = None;
             let mut subject: Option<String> = None;
@@ -2997,6 +3240,61 @@ fn execute_management_tool(call: ManagementToolCall, cancel: Option<&CancelToken
             }
             Err(err) => ToolOutcome::err(&err),
         },
+        ParsedManagementTool::PeekAgent(args) => match call_desktop_peek_agent(call.auth, args) {
+            Ok(res) => {
+                let text = res.render_text();
+                let warnings = res.warnings.clone();
+                let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                ToolOutcome::ok(text, data, warnings)
+            }
+            Err(err) => ToolOutcome::err(&err),
+        },
+        ParsedManagementTool::InterruptAgent(args) => {
+            match call_desktop_interrupt_agent(call.auth, args, cancel) {
+                CancellableCall::Ok(res) => {
+                    let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                    match res.error {
+                        None => {
+                            let text = append_mcp_warnings(res.render_text(), &res.warnings);
+                            ToolOutcome::ok(text, data, res.warnings)
+                        }
+                        Some(ref err) => {
+                            let err = err.clone().normalized();
+                            let text = append_mcp_warnings(
+                                format!("{}\n{}", res.render_text(), err.cli_text()),
+                                &res.warnings,
+                            );
+                            ToolOutcome::err_with_data(text, data, &err)
+                        }
+                    }
+                }
+                CancellableCall::Err(err) => ToolOutcome::err(&err),
+                CancellableCall::Cancelled => ToolOutcome::err(
+                    &PatmatError::new(
+                        ErrorCode::OperationUnknown,
+                        "interrupt_agent wait cancelled by client; inspect target with peek_agent before retrying.",
+                    )
+                    .with_stage("wait")
+                    .with_retry_safe(false)
+                    .normalized(),
+                ),
+            }
+        }
+        ParsedManagementTool::AnswerDialog(args) => {
+            match call_desktop_answer_dialog(call.auth, args) {
+                Ok(res) => {
+                    let text = res.render_text();
+                    let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                    if let Some(ref err) = res.error {
+                        let err = err.clone().normalized();
+                        ToolOutcome::err_with_data(format!("{text}\n{}", err.cli_text()), data, &err)
+                    } else {
+                        ToolOutcome::ok(text, data, res.warnings)
+                    }
+                }
+                Err(err) => ToolOutcome::err(&err),
+            }
+        }
         ParsedManagementTool::AskAgent { args, wait_seconds } => {
             let ask_res = match call_desktop_ask_agent(call.auth.clone(), args) {
                 Ok(r) => r,
@@ -3881,7 +4179,7 @@ mod tests {
         assert!(st.abandon);
         assert_eq!(st.timeout_seconds, Some(10));
 
-        // Management MCP MUST reject steer & stop.
+        // Management MCP MUST reject ordinary parent-only `steer` & `stop`.
         assert!(parse_management_tool_arguments("steer", Map::new()).is_err());
         assert!(parse_management_tool_arguments("stop", Map::new()).is_err());
 
@@ -3921,6 +4219,85 @@ mod tests {
         bad_extra.insert("action".into(), json!("confirm_received"));
         bad_extra.insert("unknown".into(), json!(1));
         assert!(parse_management_tool_arguments("resolve_delivery", bad_extra).is_err());
+    }
+
+    #[test]
+    fn management_observe_control_argument_validation() {
+        // peek_agent: valid & bounds
+        let mut peek_ok = Map::new();
+        peek_ok.insert("to".into(), json!("herdr:work/api"));
+        peek_ok.insert("lines".into(), json!(25));
+        let Ok(ParsedManagementTool::PeekAgent(pa)) =
+            parse_management_tool_arguments("peek_agent", peek_ok)
+        else {
+            panic!("expected ParsedManagementTool::PeekAgent");
+        };
+        assert_eq!(pa.to, "herdr:work/api");
+        assert_eq!(pa.lines, Some(25));
+
+        let mut peek_bad_lines = Map::new();
+        peek_bad_lines.insert("to".into(), json!("api"));
+        peek_bad_lines.insert("lines".into(), json!(999));
+        assert!(parse_management_tool_arguments("peek_agent", peek_bad_lines).is_err());
+
+        // interrupt_agent: abandon requires turn or ask_id; timeout bounded
+        let mut int_bad_abandon = Map::new();
+        int_bad_abandon.insert("to".into(), json!("api"));
+        int_bad_abandon.insert("abandon".into(), json!(true));
+        assert!(parse_management_tool_arguments("interrupt_agent", int_bad_abandon).is_err());
+
+        let mut int_ok = Map::new();
+        int_ok.insert("to".into(), json!("api"));
+        int_ok.insert("turn".into(), json!(2));
+        int_ok.insert("abandon".into(), json!(true));
+        int_ok.insert("timeout_seconds".into(), json!(5));
+        let Ok(ParsedManagementTool::InterruptAgent(ia)) =
+            parse_management_tool_arguments("interrupt_agent", int_ok)
+        else {
+            panic!("expected ParsedManagementTool::InterruptAgent");
+        };
+        assert_eq!(ia.to, "api");
+        assert_eq!(ia.turn, Some(2));
+        assert!(ia.abandon);
+        assert_eq!(ia.timeout_seconds, Some(5));
+
+        // answer_dialog: rejects keys/text/arbitrary choice without echoing canary input
+        let mut ans_keys = Map::new();
+        ans_keys.insert("to".into(), json!("api"));
+        ans_keys.insert(
+            "prompt_id".into(),
+            json!("prm_0123456789abcdef0123456789abcdef"),
+        );
+        ans_keys.insert("choice".into(), json!("yes"));
+        ans_keys.insert("keys".into(), json!("CANARY_RAW_KEYS_SECRET"));
+        let err = parse_management_tool_arguments("answer_dialog", ans_keys).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        assert!(!err.message.contains("CANARY_RAW_KEYS_SECRET"));
+
+        let mut ans_arb = Map::new();
+        ans_arb.insert("to".into(), json!("api"));
+        ans_arb.insert(
+            "prompt_id".into(),
+            json!("prm_0123456789abcdef0123456789abcdef"),
+        );
+        ans_arb.insert("choice".into(), json!("CANARY_ARB_CHOICE_SECRET"));
+        let err = parse_management_tool_arguments("answer_dialog", ans_arb).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        assert!(!err.message.contains("CANARY_ARB_CHOICE_SECRET"));
+
+        let mut ans_ok = Map::new();
+        ans_ok.insert("to".into(), json!("api"));
+        ans_ok.insert(
+            "prompt_id".into(),
+            json!("prm_0123456789abcdef0123456789abcdef"),
+        );
+        ans_ok.insert("choice".into(), json!("y"));
+        let Ok(ParsedManagementTool::AnswerDialog(ad)) =
+            parse_management_tool_arguments("answer_dialog", ans_ok)
+        else {
+            panic!("expected ParsedManagementTool::AnswerDialog");
+        };
+        assert_eq!(ad.choice, "yes");
     }
 
     #[test]

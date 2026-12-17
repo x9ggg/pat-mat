@@ -1058,27 +1058,23 @@ text = "Always cite file paths."
             "list_agents",
             "ask_agent",
             "get_result",
+            "peek_agent",
             "send_message",
             "start_agent",
+            "interrupt_agent",
+            "answer_dialog",
             "rename_agent",
             "list_tasks",
             "cancel_task",
             "resolve_delivery"
         ]
     );
-    // Unimplemented tools from #37/#38 stay strictly `-32602`.
-    for unimpl in [
-        "peek_agent",
-        "interrupt_agent",
-        "answer_dialog",
-        "close_agent",
-    ] {
-        assert_eq!(
-            claude.call_tool(99, unimpl, json!({}))["error"]["code"],
-            -32602,
-            "tool {unimpl} must remain unimplemented"
-        );
-    }
+    // Unimplemented tool from #38 stays strictly `-32602`.
+    assert_eq!(
+        claude.call_tool(99, "close_agent", json!({}))["error"]["code"],
+        -32602,
+        "tool close_agent must remain unimplemented"
+    );
 
     // 3. Multi-session herdr without `session` MUST fail closed (`ambiguous_target`).
     let ambig = claude.call_tool(

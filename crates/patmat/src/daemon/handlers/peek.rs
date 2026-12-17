@@ -38,8 +38,8 @@ use sha2::{Digest, Sha256};
 use crate::daemon::dsh;
 use crate::daemon::handlers::me::live_agent_matches_instance;
 use crate::daemon::handlers::who::collect_preserved_live_panes;
-use crate::daemon::state::{DaemonState, IssuePromptRequest, effective_prompt_ttl_ms};
-use crate::sys::{PeerCreds, now_utc_ms, random_16};
+use crate::daemon::state::{DaemonState, IssuePromptRequest, PromptOwner, effective_prompt_ttl_ms};
+use crate::sys::{PeerCreds, daemon_now_ms, now_utc_ms, random_16};
 
 /// Compute lowercase SHA-256 hex digest strictly in memory (used for RAM-only prompt fingerprints).
 pub(crate) fn sha256_hex_bytes(bytes: &[u8]) -> String {
@@ -1029,19 +1029,23 @@ pub fn handle_peek(
         &live_child.status,
     );
     let dialog_analysis = analyze_blocking_dialog(&snap.raw_ansi, &screen, &live_child.status);
-    let answerable_meta = match dialog_analysis {
+    let (answerable_meta, block_reason) = match dialog_analysis {
         DialogAnalysis::ParentAnswerable(parsed) => {
             let fingerprint = sha256_hex_bytes(&parsed.canonical_material);
-            Some((parsed.prompt_kind, parsed.allowed_actions, fingerprint))
+            let reason = parsed.prompt_kind.as_str().to_string();
+            (
+                Some((parsed.prompt_kind, parsed.allowed_actions, fingerprint)),
+                Some(reason),
+            )
         }
-        DialogAnalysis::RequiresHuman { .. } => {
+        DialogAnalysis::RequiresHuman { reason, .. } => {
             if let Some(ref mut blk) = extracted.blocking {
                 blk.requires_human = true;
                 blk.parent_answerable = false;
             }
-            None
+            (None, Some(reason.to_string()))
         }
-        DialogAnalysis::NotBlocked => None,
+        DialogAnalysis::NotBlocked => (None, None),
     };
     let read_coverage = snap.coverage;
     let read_degradation = snap.degradation;
@@ -1120,27 +1124,29 @@ pub fn handle_peek(
     };
     let handoff = build_human_handoff_path(&caller.session, &live_child.pane_id, &address);
 
-    // 7. RAM-only one-time `prompt_id` issuance (#30, #43 AC1): ONLY when `parent_answerable == true`,
-    //    `!requires_human`, the managed turn is NOT `stopping`/`closed` (MF-1), AND the open turn
-    //    is NOT owned by a management caller (parent may inspect progress/screen on management turns
-    //    without receiving a parent-answerable prompt token or interfering!).
+    // 7. RAM-only one-time `prompt_id` issuance (#30, #37, #43 AC1): ONLY when
+    //    `parent_answerable == true`, `!requires_human`, the managed turn is NOT
+    //    `stopping`/`closed` (MF-1), AND the open turn is NOT owned by a management caller
+    //    (parent may inspect progress/screen on management turns without receiving a
+    //    parent-answerable prompt token OR invalidating management's active prompt token!).
+    let prompt_now = daemon_now_ms(&state.paths);
     let management_turn_open = turn_state.is_some_and(ManagedTurnState::is_open)
         && ask_id.as_deref().is_some_and(|aid| {
             let store = state.store();
             store.is_ask_management_initiated(aid).unwrap_or(false)
         });
-    let turn_allows_prompt = !management_turn_open
-        && !matches!(
-            turn_state,
-            Some(ManagedTurnState::Stopping | ManagedTurnState::Closed)
-        );
+    let turn_open_for_prompt = !matches!(
+        turn_state,
+        Some(ManagedTurnState::Stopping | ManagedTurnState::Closed)
+    );
+    let turn_allows_prompt = !management_turn_open && turn_open_for_prompt;
     let issued_prompt = if turn_allows_prompt {
         if let Some((prompt_kind, allowed_actions, screen_fingerprint)) = answerable_meta {
             let ttl_ms = effective_prompt_ttl_ms(&state.paths);
             Some(state.prompts.issue(
                 IssuePromptRequest {
-                    parent_instance_id: caller_inst.instance_id.clone(),
-                    child_instance_id: child_inst.instance_id.clone(),
+                    owner: PromptOwner::ParentInstance(caller_inst.instance_id.clone()),
+                    target_instance_id: child_inst.instance_id.clone(),
                     turn,
                     turn_state,
                     ask_id: ask_id.clone(),
@@ -1151,20 +1157,25 @@ pub fn handle_peek(
                     read_lines,
                     force_new_generation: false,
                 },
-                sync_now,
+                prompt_now,
                 ttl_ms,
                 random_16(),
             ))
         } else {
             state
                 .prompts
-                .observe_unblocked(&child_inst.instance_id, sync_now);
+                .observe_unblocked(&child_inst.instance_id, prompt_now);
             None
         }
-    } else {
+    } else if !turn_open_for_prompt || answerable_meta.is_none() {
+        // Only clear/supersede active prompt tokens when the turn is actually stopping/closed
+        // or the dialog actually disappeared / escalated to human-only; NEVER clear an active
+        // management caller's prompt token merely because the parent observed its sub-agent!
         state
             .prompts
-            .observe_unblocked(&child_inst.instance_id, sync_now);
+            .observe_unblocked(&child_inst.instance_id, prompt_now);
+        None
+    } else {
         None
     };
 
@@ -1198,6 +1209,8 @@ pub fn handle_peek(
             kind: b.kind,
             requires_human: b.requires_human,
             parent_answerable: can_answer,
+            management_answerable: None,
+            reason: block_reason,
             line_start: b.line_start,
             line_end: b.line_end,
             location: b.location,
