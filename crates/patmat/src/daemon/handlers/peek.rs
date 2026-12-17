@@ -155,10 +155,7 @@ pub(crate) fn host_tokens_match_projection(
         return false;
     }
     let expected_started = proj.started_at.filter(|&v| v > 0).map(|v| v.to_string());
-    if token_as_string(tokens, "turn_started_at") != expected_started {
-        return false;
-    }
-    true
+    token_as_string(tokens, "turn_started_at") == expected_started
 }
 
 /// Mirror the daemon's authoritative progress projection (or cleared state) into an in-memory
