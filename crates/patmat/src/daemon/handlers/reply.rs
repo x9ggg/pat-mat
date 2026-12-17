@@ -916,6 +916,7 @@ pub fn persisted_to_request_record(p: &PersistedAskRecord) -> RequestRecord {
 
 /// Synthesize a [`RequestRecord`] from a durable `delivery_queue` row (e.g. a queued, replaced,
 /// cancelled, or target-gone `tell` notice) so original IDs resolve clearly in `get_result` (#40 AC2).
+#[allow(clippy::too_many_arguments)]
 pub fn queue_item_to_request_record(
     item: &patmat_store::DeliveryQueueItem,
     from_address: String,

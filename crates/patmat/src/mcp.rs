@@ -2570,7 +2570,8 @@ fn execute_ordinary_tool(call: OrdinaryToolCall, cancel: Option<&CancelToken>) -
         ParsedTool::Ask { args, wait_seconds } => {
             let ask_res = match call_ask_rich(ClientKind::Mcp, call.thread_override.clone(), args) {
                 Ok(r) => r,
-                Err((err, pending_item)) => {
+                Err(boxed) => {
+                    let (err, pending_item) = *boxed;
                     let err = err.normalized();
                     if let Some(pending) = pending_item {
                         let data = json!({ "existing": pending });
@@ -2657,7 +2658,8 @@ fn execute_ordinary_tool(call: OrdinaryToolCall, cancel: Option<&CancelToken>) -
                 let data = serde_json::to_value(&res).unwrap_or(Value::Null);
                 ToolOutcome::ok(text, data, res.warnings)
             }
-            Err((err, pending_item)) => {
+            Err(boxed) => {
+                let (err, pending_item) = *boxed;
                 if let Some(pending) = pending_item {
                     let data = json!({ "existing": pending });
                     let text = format!("{}\n{}", pending.render_text(), err.cli_text());

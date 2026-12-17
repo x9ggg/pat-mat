@@ -284,6 +284,10 @@ case "${1:-}" in
         ;;
       prompt)
         target=$1 text=$2
+        if [ -f "$state/deliver_hold_${target}" ]; then
+          printf '%s\n' "$text" >"$state/deliver_entered_${target}"
+          while [ -f "$state/deliver_hold_${target}" ]; do sleep 0.02; done
+        fi
         mode="ok"
         if [ -f "$state/prompt_mode_${target}" ]; then
           mode=$(cat "$state/prompt_mode_${target}")
@@ -1347,7 +1351,13 @@ fn ac3_subagent_single_active_turn_management_queue_and_verifiable_busy_reason()
     assert!(rep1.status.success());
 
     assert!(
-        wait_until(Duration::from_secs(6), || child_delivs().len() == 2),
+        wait_until(Duration::from_secs(6), || {
+            child_delivs().len() == 2
+                && Store::open_readonly(&sb.state_dir)
+                    .ok()
+                    .and_then(|s| s.get_queue_item(&m1_id).ok().flatten())
+                    .is_some_and(|q| q.state == QueueItemState::Delivered)
+        }),
         "closing Turn 1 must automatically trigger queued M1 as Turn 2; got {:?}",
         child_delivs()
     );
@@ -1358,7 +1368,7 @@ fn ac3_subagent_single_active_turn_management_queue_and_verifiable_busy_reason()
             .contains("MGMT_TASK_M1")
     );
     {
-        let store = sb.open_store();
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
         let t2 = store
             .get_open_managed_turn(&child_inst_id)
             .unwrap()
@@ -1406,7 +1416,13 @@ fn ac3_subagent_single_active_turn_management_queue_and_verifiable_busy_reason()
     //    can now cleanly open Turn 4!
     sb.set_herdr_agent_status(&child_pane, "idle");
     assert!(
-        wait_until(Duration::from_secs(6), || child_delivs().len() == 3),
+        wait_until(Duration::from_secs(6), || {
+            child_delivs().len() == 3
+                && Store::open_readonly(&sb.state_dir)
+                    .ok()
+                    .and_then(|s| s.get_queue_item(&m2_id).ok().flatten())
+                    .is_some_and(|q| q.state == QueueItemState::Delivered)
+        }),
         "M2 must auto-deliver as Turn 3 once sub1 returns idle; got {:?}",
         child_delivs()
     );
@@ -1417,7 +1433,7 @@ fn ac3_subagent_single_active_turn_management_queue_and_verifiable_busy_reason()
             .contains("MGMT_TASK_M2")
     );
     {
-        let store = sb.open_store();
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
         let t3 = store
             .get_open_managed_turn(&child_inst_id)
             .unwrap()
@@ -2482,4 +2498,886 @@ fn issue41_active_members_at_send_claim_exclude_inactive_and_match_ownership() {
         assert_eq!(v3["batch_size"], 2);
         assert_eq!(v3["batch_index"], 2);
     }
+}
+
+/// Issue #40 AC1 + AC2:
+/// - Same ordinary sender instance -> same target shares ONE unstarted pending slot across `ask`
+///   and `tell` (CLI `--json`/text AND ordinary MCP): duplicates return exit 11
+///   (`pending_slot_occupied`) with existing `id`, `body`, and `waited_ms` without mutating it.
+/// - Different ordinary senders and multiple management commands NEVER overwrite or collide with
+///   the sender's slot.
+/// - All 4 explicit replace combinations (`ask->tell`, `tell->tell`, `tell->ask`, `ask->ask`) work
+///   atomically via `--replace`/`--replace-id` and MCP `replace`/`replace_id`, waking original
+///   `result --wait` waiters immediately with exit 14 (`replaced`, `replaced_by == new_id`) and
+///   resolving original IDs clearly.
+/// - Running parent -> sub-agent task cannot be cancelled (`cannot_cancel`, exit 11) and guides to
+///   `patmat stop`.
+#[test]
+fn issue40_ac1_ac2_shared_slot_dedup_replace_combos_isolation_and_subagent_interrupt() {
+    let sb = QueueSandbox::new();
+    sb.install_mock_herdr();
+    sb.seed_herdr_agents(herdr_five_peers());
+    sb.set_cli_auth_mode("approve");
+
+    let sock = sb.mock_state.join("herdr.sock");
+    let sock_s = sock.to_string_lossy().into_owned();
+    let web_env = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p1"),
+        ("HERDR_SOCKET_PATH", sock_s.as_str()),
+    ];
+    let api_env = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p3"),
+        ("HERDR_SOCKET_PATH", sock_s.as_str()),
+    ];
+
+    let draft_ansi =
+        fs::read(fixtures_dir().join("codex_nonempty_cjk_multiline_draft.ansi")).unwrap();
+    let idle_ansi = fs::read(fixtures_dir().join("codex_empty_dim_placeholder.ansi")).unwrap();
+    atomic_write(&sb.mock_state.join("screen_w1:p2"), &draft_ansi);
+
+    let base_ms: i64 = 1_798_100_000_000;
+    sb.set_test_clock_ms(base_ms);
+
+    // 1. Enqueue `web`'s initial `ask` to `db`.
+    let ask1 = sb.run_with_stdin(
+        &["ask", "db", "-s", "SlotInit", "--json"],
+        &web_env,
+        "ORIGINAL_ASK_BODY",
+    );
+    assert_eq!(ask1.status.code(), Some(0));
+    let ask1_j: Value = serde_json::from_slice(&ask1.stdout).unwrap();
+    let ask1_id = ask1_j["data"]["id"].as_str().unwrap().to_string();
+    assert_eq!(ask1_j["data"]["delivery"], "queued");
+
+    // Advance deterministic clock by 7 seconds.
+    sb.set_test_clock_ms(base_ms + 7_000);
+
+    // 2a. Duplicate `ask` from same sender `web` -> `db` WITHOUT `--replace` MUST return exit 11
+    //     (`pending_slot_occupied`) with original id, body, and wait time, WITHOUT mutating it!
+    let dup_ask = sb.run_with_stdin(
+        &["ask", "db", "-s", "DupAsk", "--json"],
+        &web_env,
+        "SHOULD_NOT_OVERWRITE_1",
+    );
+    assert_eq!(dup_ask.status.code(), Some(11));
+    let dup_ask_j: Value = serde_json::from_slice(&dup_ask.stdout).unwrap();
+    assert_eq!(dup_ask_j["error"]["code"], "pending_slot_occupied");
+    assert_eq!(dup_ask_j["data"]["existing"]["id"], ask1_id);
+    assert_eq!(dup_ask_j["data"]["existing"]["body"], "ORIGINAL_ASK_BODY");
+    assert_eq!(dup_ask_j["data"]["existing"]["waited_ms"], 7_000);
+    assert_eq!(dup_ask_j["data"]["existing"]["waited_display"], "7s");
+
+    // 2b. Duplicate `tell` from same sender `web` -> `db` shares the SAME pending slot!
+    let dup_tell = sb.run_with_stdin(
+        &["tell", "db", "--json"],
+        &web_env,
+        "SHOULD_NOT_OVERWRITE_2",
+    );
+    assert_eq!(dup_tell.status.code(), Some(11));
+    let dup_tell_j: Value = serde_json::from_slice(&dup_tell.stdout).unwrap();
+    assert_eq!(dup_tell_j["error"]["code"], "pending_slot_occupied");
+    assert_eq!(dup_tell_j["data"]["existing"]["id"], ask1_id);
+    assert_eq!(dup_tell_j["data"]["existing"]["body"], "ORIGINAL_ASK_BODY");
+    assert_eq!(dup_tell_j["data"]["existing"]["waited_ms"], 7_000);
+
+    // 2c. Ordinary MCP duplicate `tell` also returns `pending_slot_occupied` + `existing`.
+    let mcp_dup_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "tell",
+            "arguments": { "to": "db", "body": "MCP_SHOULD_NOT_OVERWRITE" }
+        }
+    });
+    let mcp_dup = sb.run_with_stdin(&["mcp"], &web_env, &format!("{mcp_dup_req}\n"));
+    assert!(mcp_dup.status.success());
+    let mcp_dup_j: Value = serde_json::from_slice(&mcp_dup.stdout).unwrap();
+    assert_eq!(mcp_dup_j["result"]["isError"], true);
+    assert_eq!(
+        mcp_dup_j["result"]["structuredContent"]["error"]["code"],
+        "pending_slot_occupied"
+    );
+    assert_eq!(
+        mcp_dup_j["result"]["structuredContent"]["data"]["existing"]["id"],
+        ask1_id
+    );
+    assert_eq!(
+        mcp_dup_j["result"]["structuredContent"]["data"]["existing"]["body"],
+        "ORIGINAL_ASK_BODY"
+    );
+
+    // 3. Different sender (`api`) AND multiple management commands (`M1`, `M2`) do NOT collide!
+    let api_ask = sb.run_with_stdin(
+        &["ask", "db", "-s", "ApiPeer", "--json"],
+        &api_env,
+        "API_PEER_UNTOUCHED",
+    );
+    assert_eq!(api_ask.status.code(), Some(0));
+    let api_ask_id = serde_json::from_slice::<Value>(&api_ask.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let m1 = sb.run_with_stdin(
+        &["manage", "ask", "herdr/dev/db", "-s", "Mgmt1", "--json"],
+        &[],
+        "MGMT_CMD_1",
+    );
+    assert_eq!(m1.status.code(), Some(0));
+    let m2 = sb.run_with_stdin(
+        &["manage", "ask", "herdr/dev/db", "-s", "Mgmt2", "--json"],
+        &[],
+        "MGMT_CMD_2",
+    );
+    assert_eq!(m2.status.code(), Some(0));
+
+    // 4. Arm `result --wait 10` on `ask1_id`, then test ALL 4 explicit replace combos:
+    //    Combo 1: `ask -> tell` (`--replace --replace-id <ask1_id>`)
+    let spawn_waiter = |id: String| {
+        let bin = sb.patmat_bin();
+        let path_env = sb.path_env();
+        let home = sb.home_dir.clone();
+        let mock_state = sb.mock_state.clone();
+        let state_dir = sb.state_dir.clone();
+        let sock_path = sb.socket_path.clone();
+        let sock_env = sock_s.clone();
+        thread::spawn(move || {
+            let t0 = Instant::now();
+            let out = Command::new(bin)
+                .args(["result", &id, "--wait", "10", "--json"])
+                .env_clear()
+                .env("PATH", path_env)
+                .env("HOME", home)
+                .env("MOCK_STATE", mock_state)
+                .env("PATMAT_TEST_MODE", "1")
+                .env("PATMAT_STATE_DIR", state_dir)
+                .env("PATMAT_SOCKET", sock_path)
+                .env("HERDR_ENV", "1")
+                .env("HERDR_PANE_ID", "w1:p1")
+                .env("HERDR_SOCKET_PATH", sock_env)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            (out, t0.elapsed())
+        })
+    };
+
+    let w_ask1 = spawn_waiter(ask1_id.clone());
+    thread::sleep(Duration::from_millis(120));
+
+    let rep1 = sb.run_with_stdin(
+        &["tell", "db", "--replace", "--replace-id", &ask1_id, "--json"],
+        &web_env,
+        "REPLACED_WITH_TELL_1",
+    );
+    assert_eq!(
+        rep1.status.code(),
+        Some(0),
+        "ask->tell replace failed: {}",
+        String::from_utf8_lossy(&rep1.stderr)
+    );
+    let rep1_j: Value = serde_json::from_slice(&rep1.stdout).unwrap();
+    let tell1_id = rep1_j["data"]["id"].as_str().unwrap().to_string();
+    assert_eq!(rep1_j["data"]["replaced_id"], ask1_id);
+
+    let (w_ask1_out, w_ask1_elapsed) = w_ask1.join().unwrap();
+    assert!(
+        w_ask1_elapsed < Duration::from_secs(5),
+        "ask1 waiter must wake promptly on replace, took {w_ask1_elapsed:?}"
+    );
+    assert_eq!(w_ask1_out.status.code(), Some(14));
+    let w_ask1_j: Value = serde_json::from_slice(&w_ask1_out.stdout).unwrap();
+    assert_eq!(w_ask1_j["error"]["code"], "replaced");
+    assert_eq!(w_ask1_j["data"]["queue_state"], "replaced");
+    assert_eq!(w_ask1_j["data"]["replaced_by"], tell1_id);
+
+    // Combo 2: `tell -> tell` via ordinary MCP (`replace: true`), waking `tell1_id` waiter!
+    let w_tell1 = spawn_waiter(tell1_id.clone());
+    thread::sleep(Duration::from_millis(120));
+
+    let mcp_rep_tell = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "tell",
+            "arguments": { "to": "db", "body": "REPLACED_WITH_TELL_2", "replace": true }
+        }
+    });
+    let rep2 = sb.run_with_stdin(&["mcp"], &web_env, &format!("{mcp_rep_tell}\n"));
+    assert!(rep2.status.success());
+    let rep2_j: Value = serde_json::from_slice(&rep2.stdout).unwrap();
+    assert_eq!(rep2_j["result"]["isError"], false, "mcp tell->tell replace failed: {rep2_j}");
+    let tell2_id = rep2_j["result"]["structuredContent"]["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        rep2_j["result"]["structuredContent"]["data"]["replaced_id"],
+        tell1_id
+    );
+
+    let (w_tell1_out, w_tell1_elapsed) = w_tell1.join().unwrap();
+    assert!(
+        w_tell1_elapsed < Duration::from_secs(5),
+        "tell1 waiter must wake promptly on replace, took {w_tell1_elapsed:?}"
+    );
+    assert_eq!(w_tell1_out.status.code(), Some(14));
+    let w_tell1_j: Value = serde_json::from_slice(&w_tell1_out.stdout).unwrap();
+    assert_eq!(w_tell1_j["error"]["code"], "replaced");
+    assert_eq!(w_tell1_j["data"]["queue_state"], "replaced");
+    assert_eq!(w_tell1_j["data"]["replaced_by"], tell2_id);
+
+    // Combo 3: `tell -> ask` via CLI (`--replace`)
+    let rep3 = sb.run_with_stdin(
+        &["ask", "db", "-s", "ReplacedAsk2", "--replace", "--json"],
+        &web_env,
+        "REPLACED_WITH_ASK_2",
+    );
+    assert_eq!(rep3.status.code(), Some(0));
+    let rep3_j: Value = serde_json::from_slice(&rep3.stdout).unwrap();
+    let ask2_id = rep3_j["data"]["id"].as_str().unwrap().to_string();
+    assert_eq!(rep3_j["data"]["replaced_id"], tell2_id);
+
+    let res_tell2 = sb.run_no_stdin(&["result", &tell2_id, "--json"], &web_env);
+    assert_eq!(res_tell2.status.code(), Some(14));
+    let res_tell2_j: Value = serde_json::from_slice(&res_tell2.stdout).unwrap();
+    assert_eq!(res_tell2_j["error"]["code"], "replaced");
+    assert_eq!(res_tell2_j["data"]["replaced_by"], ask2_id);
+
+    // Combo 4: `ask -> ask` via ordinary MCP (`replace: true, replace_id: ask2_id`)
+    let mcp_rep_ask = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "ask",
+            "arguments": {
+                "to": "db",
+                "subject": "FinalAsk3",
+                "body": "FINAL_WEB_ASK_3",
+                "replace": true,
+                "replace_id": ask2_id
+            }
+        }
+    });
+    let rep4 = sb.run_with_stdin(&["mcp"], &web_env, &format!("{mcp_rep_ask}\n"));
+    assert!(rep4.status.success());
+    let rep4_j: Value = serde_json::from_slice(&rep4.stdout).unwrap();
+    assert_eq!(rep4_j["result"]["isError"], false, "mcp ask->ask replace failed: {rep4_j}");
+    let ask3_id = rep4_j["result"]["structuredContent"]["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        rep4_j["result"]["structuredContent"]["data"]["replaced_id"],
+        ask2_id
+    );
+
+    let res_ask2 = sb.run_no_stdin(&["result", &ask2_id, "--json"], &web_env);
+    assert_eq!(res_ask2.status.code(), Some(14));
+    let res_ask2_j: Value = serde_json::from_slice(&res_ask2.stdout).unwrap();
+    assert_eq!(res_ask2_j["error"]["code"], "replaced");
+    assert_eq!(res_ask2_j["data"]["replaced_by"], ask3_id);
+
+    // Clear `db`'s draft -> `api_ask`, `M1`, `M2`, and ONLY `FINAL_WEB_ASK_3` deliver!
+    // ZERO replaced payloads (`ORIGINAL_ASK_BODY`, `REPLACED_WITH_TELL_1`, `REPLACED_WITH_TELL_2`,
+    // `REPLACED_WITH_ASK_2`) may EVER be delivered!
+    atomic_write(&sb.mock_state.join("screen_w1:p2"), &idle_ansi);
+    assert!(
+        wait_until(Duration::from_secs(8), || {
+            let ds = sb.herdr_deliveries();
+            ds.iter().any(|d| {
+                d["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("FINAL_WEB_ASK_3"))
+            }) && ds.iter().any(|d| {
+                d["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("MGMT_CMD_2"))
+            })
+        }),
+        "expected final active items to deliver; got {:?}",
+        sb.herdr_deliveries()
+    );
+    thread::sleep(Duration::from_millis(120));
+    let all_text: String = sb
+        .herdr_deliveries()
+        .into_iter()
+        .filter_map(|d| d["text"].as_str().map(str::to_string))
+        .collect::<Vec<_>>()
+        .join("\n===DELIV===\n");
+    assert!(all_text.contains("API_PEER_UNTOUCHED") && all_text.contains(&api_ask_id));
+    assert!(all_text.contains("MGMT_CMD_1") && all_text.contains("MGMT_CMD_2"));
+    assert!(all_text.contains("FINAL_WEB_ASK_3"));
+    for forbidden in [
+        "ORIGINAL_ASK_BODY",
+        "REPLACED_WITH_TELL_1",
+        "REPLACED_WITH_TELL_2",
+        "REPLACED_WITH_ASK_2",
+    ] {
+        assert!(
+            !all_text.contains(forbidden),
+            "replaced payload {forbidden} MUST NEVER be delivered! delivered={all_text}"
+        );
+    }
+
+    // 5. Parent -> child sub-agent running task: `patmat cancel` MUST refuse (`cannot_cancel`,
+    //    exit 11, NEVER claims cancelled) and guide to `patmat stop`!
+    let sp = sb.run_no_stdin(
+        &[
+            "spawn",
+            "claude",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "sub40",
+            "--no-prompt",
+            "--json",
+        ],
+        &web_env,
+    );
+    assert_eq!(sp.status.code(), Some(0));
+    let sub_ask = sb.run_with_stdin(&["ask", "sub40", "--json"], &web_env, "SUB_RUNNING_TASK");
+    assert_eq!(sub_ask.status.code(), Some(0));
+    let sub_ask_j: Value = serde_json::from_slice(&sub_ask.stdout).unwrap();
+    let sub_ask_id = sub_ask_j["data"]["id"].as_str().unwrap().to_string();
+    assert_eq!(sub_ask_j["data"]["delivery"], "delivered");
+
+    let cancel_running = sb.run_no_stdin(&["cancel", &sub_ask_id, "--json"], &web_env);
+    assert_eq!(cancel_running.status.code(), Some(11));
+    let cr_j: Value = serde_json::from_slice(&cancel_running.stdout).unwrap();
+    assert_eq!(cr_j["error"]["code"], "cannot_cancel");
+    assert_eq!(cr_j["error"]["delivery"], "delivered");
+    assert_eq!(cr_j["error"]["retry_safe"], false);
+    assert!(
+        cr_j["error"]["next_step"]
+            .as_str()
+            .unwrap_or("")
+            .contains("patmat stop"),
+        "parent cancel of running child turn must guide to `patmat stop`: {cr_j}"
+    );
+}
+
+/// Issue #40 AC2 + AC4:
+/// - Store write-failure commit fault injection during `replace` and `cancel` returns exit 10
+///   (`store_failure`), rolls back atomically leaving the original queued item intact, and allows
+///   subsequent real operations to succeed cleanly.
+/// - Deterministic pre-claim gate (`cancel-before-send`, `replace-before-send`) verifies cancelled
+///   and replaced items are NEVER delivered (exact host delivery count verified).
+/// - Deterministic in-flight delivery hold (`sending`), running (`delivered`), and `delivery_unknown`
+///   refuse cancel/replace (`cannot_cancel`, exit 11, `retry_safe == false`, never claiming
+///   cancelled; guides to interrupt when running / `resolve_delivery` when unknown).
+/// - Multi-threaded `Barrier` concurrency race (`cancel` vs `--replace` vs `start-sending`) proves
+///   EXACTLY ONE outcome wins and host delivery count matches the winning outcome.
+#[test]
+fn issue40_ac2_ac4_atomic_concurrency_non_cancellable_states_and_store_commit_faults() {
+    let sb = QueueSandbox::new();
+    sb.install_mock_herdr();
+    sb.seed_herdr_agents(standard_herdr_three());
+
+    let sock = sb.mock_state.join("herdr.sock");
+    let sock_s = sock.to_string_lossy().into_owned();
+    let web_env = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p1"),
+        ("HERDR_SOCKET_PATH", sock_s.as_str()),
+    ];
+
+    let draft_ansi =
+        fs::read(fixtures_dir().join("codex_nonempty_cjk_multiline_draft.ansi")).unwrap();
+    let idle_ansi = fs::read(fixtures_dir().join("codex_empty_dim_placeholder.ansi")).unwrap();
+    atomic_write(&sb.mock_state.join("screen_w1:p2"), &draft_ansi);
+
+    // 1. Store write-failure commit fault injection on `replace` AND `cancel`:
+    let orig = sb.run_with_stdin(
+        &["ask", "db", "-s", "FaultTest", "--json"],
+        &web_env,
+        "INTACT_ORIGINAL_BODY",
+    );
+    assert_eq!(orig.status.code(), Some(0));
+    let orig_id = serde_json::from_slice::<Value>(&orig.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1a. Inject commit fault on `replace` -> exit 10 (`store_failure`), full rollback!
+    atomic_write(
+        &sb.state_dir.join("test_queue_fault.json"),
+        br#"{"fail_op":"replace"}"#,
+    );
+    let rep_fault = sb.run_with_stdin(
+        &["ask", "db", "-s", "ShouldRollback", "--replace", "--json"],
+        &web_env,
+        "SHOULD_ROLLBACK_BODY",
+    );
+    assert_eq!(rep_fault.status.code(), Some(10));
+    let rf_j: Value = serde_json::from_slice(&rep_fault.stdout).unwrap();
+    assert_eq!(rf_j["error"]["code"], "store_failure");
+    {
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
+        let q = store.get_queue_item(&orig_id).unwrap().unwrap();
+        assert_eq!(q.state, QueueItemState::Queued);
+        assert_eq!(
+            store
+                .list_pending_queue_items_for_target(&q.target_instance_id)
+                .unwrap()
+                .len(),
+            1,
+            "failed replace must leave zero partial rows"
+        );
+    }
+
+    // 1b. Inject commit fault on `cancel` -> exit 10 (`store_failure`), full rollback!
+    atomic_write(
+        &sb.state_dir.join("test_queue_fault.json"),
+        br#"{"fail_op":"cancel"}"#,
+    );
+    let can_fault = sb.run_no_stdin(&["cancel", &orig_id, "--json"], &web_env);
+    assert_eq!(can_fault.status.code(), Some(10));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&can_fault.stdout).unwrap()["error"]["code"],
+        "store_failure"
+    );
+    {
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
+        assert_eq!(
+            store.get_queue_item(&orig_id).unwrap().unwrap().state,
+            QueueItemState::Queued
+        );
+    }
+
+    // 1c. Real cancel succeeds cleanly & zero host deliveries happen when draft clears!
+    let can_ok = sb.run_no_stdin(&["cancel", &orig_id, "--json"], &web_env);
+    assert_eq!(can_ok.status.code(), Some(0));
+    let can_j: Value = serde_json::from_slice(&can_ok.stdout).unwrap();
+    assert_eq!(can_j["data"]["queue_state"], "cancelled");
+    assert_eq!(can_j["data"]["claim_state"], "confirmed_not_sent");
+    let res_can = sb.run_no_stdin(&["result", &orig_id, "--json"], &web_env);
+    assert_eq!(res_can.status.code(), Some(14));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&res_can.stdout).unwrap()["error"]["code"],
+        "cancelled"
+    );
+
+    // 2. Deterministic `cancel-before-send` via `test_pause_before_claim.gate`:
+    let gate_path = sb.state_dir.join("test_pause_before_claim.gate");
+    let marker_path = sb.state_dir.join("test_paused_before_claim.marker");
+    let cbs = sb.run_with_stdin(
+        &["ask", "db", "-s", "CancelBeforeSend", "--json"],
+        &web_env,
+        "NEVER_SEND_CANCELLED",
+    );
+    assert_eq!(cbs.status.code(), Some(0));
+    let cbs_id = serde_json::from_slice::<Value>(&cbs.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let _ = fs::remove_file(&marker_path);
+    atomic_write(&gate_path, cbs_id.as_bytes());
+    atomic_write(&sb.mock_state.join("screen_w1:p2"), &idle_ansi);
+    assert!(
+        wait_until(Duration::from_secs(6), || {
+            fs::read_to_string(&marker_path)
+                .ok()
+                .is_some_and(|s| s.trim() == cbs_id)
+        }),
+        "worker must reach pre-claim gate for {cbs_id}"
+    );
+    // Cancel strictly BEFORE send claim, then release gate!
+    let cbs_can = sb.run_no_stdin(&["cancel", &cbs_id, "--json"], &web_env);
+    assert_eq!(cbs_can.status.code(), Some(0));
+    let _ = fs::remove_file(&gate_path);
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        sb.herdr_deliveries().len(),
+        0,
+        "cancel-before-send MUST produce zero host deliveries"
+    );
+
+    // 3. Deterministic `replace-before-send` via `test_pause_before_claim.gate`:
+    atomic_write(&sb.mock_state.join("screen_w1:p2"), &draft_ansi);
+    let rbs_old = sb.run_with_stdin(
+        &["ask", "db", "-s", "ReplaceBeforeSendOld", "--json"],
+        &web_env,
+        "NEVER_SEND_OLD_REPLACE",
+    );
+    assert_eq!(rbs_old.status.code(), Some(0));
+    let rbs_old_id = serde_json::from_slice::<Value>(&rbs_old.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let _ = fs::remove_file(&marker_path);
+    atomic_write(&gate_path, rbs_old_id.as_bytes());
+    atomic_write(&sb.mock_state.join("screen_w1:p2"), &idle_ansi);
+    assert!(
+        wait_until(Duration::from_secs(6), || {
+            fs::read_to_string(&marker_path)
+                .ok()
+                .is_some_and(|s| s.trim() == rbs_old_id)
+        }),
+        "worker must reach pre-claim gate for {rbs_old_id}"
+    );
+    // Replace strictly BEFORE send claim, then release gate!
+    let rbs_new = sb.run_with_stdin(
+        &[
+            "ask",
+            "db",
+            "-s",
+            "ReplaceBeforeSendNew",
+            "--replace",
+            "--replace-id",
+            &rbs_old_id,
+            "--json",
+        ],
+        &web_env,
+        "SEND_ONLY_NEW_REPLACE",
+    );
+    assert_eq!(rbs_new.status.code(), Some(0));
+    let _ = fs::remove_file(&gate_path);
+    assert!(
+        wait_until(Duration::from_secs(6), || sb.herdr_deliveries().len() == 1),
+        "only replacement item must deliver once; got {:?}",
+        sb.herdr_deliveries()
+    );
+    thread::sleep(Duration::from_millis(150));
+    let d_rbs = sb.herdr_deliveries();
+    assert_eq!(d_rbs.len(), 1);
+    assert!(d_rbs[0]["text"].as_str().unwrap().contains("SEND_ONLY_NEW_REPLACE"));
+    assert!(!d_rbs[0]["text"].as_str().unwrap().contains("NEVER_SEND_OLD_REPLACE"));
+
+    // 4. Deterministic `send-before-cancel` & `send-before-replace` while `sending` AND `delivered`:
+    let hold_path = sb.mock_state.join("deliver_hold_w1:p2");
+    let entered_path = sb.mock_state.join("deliver_entered_w1:p2");
+    let _ = fs::remove_file(&entered_path);
+    atomic_write(&hold_path, b"1");
+
+    let send_thread = {
+        let bin = sb.patmat_bin();
+        let path_env = sb.path_env();
+        let home = sb.home_dir.clone();
+        let mock_state = sb.mock_state.clone();
+        let state_dir = sb.state_dir.clone();
+        let sock_path = sb.socket_path.clone();
+        let sock_env = sock_s.clone();
+        thread::spawn(move || {
+            let mut child = Command::new(bin)
+                .args(["ask", "db", "-s", "InFlightSending", "--json"])
+                .env_clear()
+                .env("PATH", path_env)
+                .env("HOME", home)
+                .env("MOCK_STATE", mock_state)
+                .env("PATMAT_TEST_MODE", "1")
+                .env("PATMAT_STATE_DIR", state_dir)
+                .env("PATMAT_SOCKET", sock_path)
+                .env("HERDR_ENV", "1")
+                .env("HERDR_PANE_ID", "w1:p1")
+                .env("HERDR_SOCKET_PATH", sock_env)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(b"INFLIGHT_SENDING_BODY")
+                .unwrap();
+            drop(child.stdin.take());
+            child.wait_with_output().unwrap()
+        })
+    };
+
+    assert!(
+        wait_until(Duration::from_secs(6), || entered_path.exists()),
+        "in-flight delivery must enter mock herdr prompt hold"
+    );
+    let inflight_id = {
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
+        store
+            .connection()
+            .query_row(
+                "SELECT message_id FROM delivery_queue WHERE state = 'sending' ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .expect("sending row must exist while held inside host prompt")
+    };
+
+    // Cancel while `sending` -> MUST NOT report cancelled (`cannot_cancel`, `delivery = sending`)!
+    let can_sending = sb.run_no_stdin(&["cancel", &inflight_id, "--json"], &web_env);
+    assert_eq!(can_sending.status.code(), Some(11));
+    let cs_j: Value = serde_json::from_slice(&can_sending.stdout).unwrap();
+    assert_eq!(cs_j["error"]["code"], "cannot_cancel");
+    assert_eq!(cs_j["error"]["delivery"], "sending");
+    assert_eq!(cs_j["error"]["retry_safe"], false);
+
+    // Replace while `sending` -> MUST NOT report replaced (`cannot_cancel`, `delivery = sending`)!
+    let rep_sending = sb.run_with_stdin(
+        &[
+            "ask",
+            "db",
+            "-s",
+            "ReplaceSending",
+            "--replace",
+            "--replace-id",
+            &inflight_id,
+            "--json",
+        ],
+        &web_env,
+        "CANNOT_REPLACE_SENDING",
+    );
+    assert_eq!(rep_sending.status.code(), Some(11));
+    let rs_j: Value = serde_json::from_slice(&rep_sending.stdout).unwrap();
+    assert_eq!(rs_j["error"]["code"], "cannot_cancel");
+    assert_eq!(rs_j["error"]["delivery"], "sending");
+    assert_eq!(rs_j["error"]["retry_safe"], false);
+
+    // Release hold -> finishes `delivered` (running, no reply yet)!
+    let _ = fs::remove_file(&hold_path);
+    let inflight_out = send_thread.join().unwrap();
+    assert_eq!(inflight_out.status.code(), Some(0));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&inflight_out.stdout).unwrap()["data"]["delivery"],
+        "delivered"
+    );
+
+    // Cancel while `delivered` (running) -> `cannot_cancel`, guides to interrupt!
+    let can_deliv = sb.run_no_stdin(&["cancel", &inflight_id, "--json"], &web_env);
+    assert_eq!(can_deliv.status.code(), Some(11));
+    let cd_j: Value = serde_json::from_slice(&can_deliv.stdout).unwrap();
+    assert_eq!(cd_j["error"]["code"], "cannot_cancel");
+    assert_eq!(cd_j["error"]["delivery"], "delivered");
+    assert_eq!(cd_j["error"]["retry_safe"], false);
+    assert!(
+        cd_j["error"]["next_step"]
+            .as_str()
+            .unwrap_or("")
+            .contains("interrupt"),
+        "cancel of running task must guide to interrupt: {cd_j}"
+    );
+
+    // 5. Real 3-way multi-threaded `Barrier` concurrency race (`cancel` vs `--replace` vs
+    //    `start-sending`) on a fresh target (`other` / `w1:p3`): EXACTLY ONE outcome wins and
+    //    host delivery count matches the winning outcome!
+    atomic_write(&sb.mock_state.join("screen_w1:p3"), &draft_ansi);
+    let race_init = sb.run_with_stdin(
+        &["ask", "other", "-s", "BarrierRace", "--json"],
+        &web_env,
+        "BARRIER_ORIG_BODY",
+    );
+    assert_eq!(race_init.status.code(), Some(0));
+    let race_id = serde_json::from_slice::<Value>(&race_init.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let barrier = Arc::new(Barrier::new(3));
+    let t_cancel = {
+        let b = Arc::clone(&barrier);
+        let bin = sb.patmat_bin();
+        let path_env = sb.path_env();
+        let home = sb.home_dir.clone();
+        let mock_state = sb.mock_state.clone();
+        let state_dir = sb.state_dir.clone();
+        let sock_path = sb.socket_path.clone();
+        let sock_env = sock_s.clone();
+        let id_c = race_id.clone();
+        thread::spawn(move || {
+            b.wait();
+            Command::new(bin)
+                .args(["cancel", &id_c, "--json"])
+                .env_clear()
+                .env("PATH", path_env)
+                .env("HOME", home)
+                .env("MOCK_STATE", mock_state)
+                .env("PATMAT_TEST_MODE", "1")
+                .env("PATMAT_STATE_DIR", state_dir)
+                .env("PATMAT_SOCKET", sock_path)
+                .env("HERDR_ENV", "1")
+                .env("HERDR_PANE_ID", "w1:p1")
+                .env("HERDR_SOCKET_PATH", sock_env)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap()
+        })
+    };
+    let t_replace = {
+        let b = Arc::clone(&barrier);
+        let bin = sb.patmat_bin();
+        let path_env = sb.path_env();
+        let home = sb.home_dir.clone();
+        let mock_state = sb.mock_state.clone();
+        let state_dir = sb.state_dir.clone();
+        let sock_path = sb.socket_path.clone();
+        let sock_env = sock_s.clone();
+        let id_c = race_id.clone();
+        thread::spawn(move || {
+            b.wait();
+            let mut child = Command::new(bin)
+                .args([
+                    "ask",
+                    "other",
+                    "-s",
+                    "BarrierReplace",
+                    "--replace",
+                    "--replace-id",
+                    &id_c,
+                    "--json",
+                ])
+                .env_clear()
+                .env("PATH", path_env)
+                .env("HOME", home)
+                .env("MOCK_STATE", mock_state)
+                .env("PATMAT_TEST_MODE", "1")
+                .env("PATMAT_STATE_DIR", state_dir)
+                .env("PATMAT_SOCKET", sock_path)
+                .env("HERDR_ENV", "1")
+                .env("HERDR_PANE_ID", "w1:p1")
+                .env("HERDR_SOCKET_PATH", sock_env)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(b"BARRIER_REPLACE_BODY")
+                .unwrap();
+            drop(child.stdin.take());
+            child.wait_with_output().unwrap()
+        })
+    };
+    let t_clear = {
+        let b = Arc::clone(&barrier);
+        let screen_p3 = sb.mock_state.join("screen_w1:p3");
+        let idle = idle_ansi.clone();
+        thread::spawn(move || {
+            b.wait();
+            atomic_write(&screen_p3, &idle);
+        })
+    };
+
+    let out_cancel = t_cancel.join().unwrap();
+    let out_replace = t_replace.join().unwrap();
+    t_clear.join().unwrap();
+
+    // Wait for `race_id` to leave `queued`/`sending` (and any replacement to finish delivering).
+    assert!(
+        wait_until(Duration::from_secs(6), || {
+            Store::open_readonly(&sb.state_dir)
+                .ok()
+                .and_then(|s| s.get_queue_item(&race_id).ok().flatten())
+                .is_some_and(|q| {
+                    matches!(
+                        q.state,
+                        QueueItemState::Cancelled
+                            | QueueItemState::Replaced
+                            | QueueItemState::Delivered
+                    )
+                })
+        }),
+        "raced item must reach terminal state"
+    );
+    thread::sleep(Duration::from_millis(250));
+
+    let cancel_won = out_cancel.status.code() == Some(0);
+    let replace_won = out_replace.status.code() == Some(0);
+    assert!(
+        !(cancel_won && replace_won),
+        "cancel and replace MUST NEVER both succeed!"
+    );
+
+    let p3_delivs: Vec<Value> = sb
+        .herdr_deliveries()
+        .into_iter()
+        .filter(|d| d["pane"].as_str() == Some("w1:p3"))
+        .collect();
+    let final_state = Store::open_readonly(&sb.state_dir)
+        .unwrap()
+        .get_queue_item(&race_id)
+        .unwrap()
+        .unwrap()
+        .state;
+    match final_state {
+        QueueItemState::Cancelled => {
+            assert!(cancel_won && !replace_won);
+            assert_eq!(
+                p3_delivs.len(),
+                0,
+                "cancelled winner must have zero deliveries on w1:p3"
+            );
+        }
+        QueueItemState::Replaced => {
+            assert!(replace_won && !cancel_won);
+            assert!(
+                wait_until(Duration::from_secs(6), || {
+                    sb.herdr_deliveries()
+                        .into_iter()
+                        .filter(|d| d["pane"].as_str() == Some("w1:p3"))
+                        .count()
+                        == 1
+                }),
+                "replaced winner must deliver replacement once"
+            );
+            let p3_after: Vec<Value> = sb
+                .herdr_deliveries()
+                .into_iter()
+                .filter(|d| d["pane"].as_str() == Some("w1:p3"))
+                .collect();
+            assert_eq!(p3_after.len(), 1);
+            assert!(
+                p3_after[0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("BARRIER_REPLACE_BODY")
+            );
+            assert!(
+                !p3_after[0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("BARRIER_ORIG_BODY")
+            );
+        }
+        QueueItemState::Delivered => {
+            assert!(!cancel_won && !replace_won);
+            assert_eq!(p3_delivs.len(), 1);
+            assert!(
+                p3_delivs[0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("BARRIER_ORIG_BODY")
+            );
+        }
+        other => panic!("unexpected final state for raced item: {other:?}"),
+    }
+
+    // 6. Trigger `delivery_unknown` (`stalled_advance`) on `db` (`w1:p2`): `cancel` MUST refuse
+    //    with `cannot_cancel`, `delivery = unknown`, `retry_safe = false` and guide to
+    //    `resolve_delivery`!
+    fs::write(sb.mock_state.join("prompt_mode_w1:p2"), "stalled_advance").unwrap();
+    let unk = sb.run_with_stdin(
+        &["ask", "db", "-s", "UnknownCancelTest", "--json"],
+        &web_env,
+        "TRIGGER_UNKNOWN",
+    );
+    assert_eq!(unk.status.code(), Some(7));
+    let unk_id = serde_json::from_slice::<Value>(&unk.stdout).unwrap()["error"]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let can_unk = sb.run_no_stdin(&["cancel", &unk_id, "--json"], &web_env);
+    assert_eq!(can_unk.status.code(), Some(11));
+    let cu_j: Value = serde_json::from_slice(&can_unk.stdout).unwrap();
+    assert_eq!(cu_j["error"]["code"], "cannot_cancel");
+    assert_eq!(cu_j["error"]["delivery"], "unknown");
+    assert_eq!(cu_j["error"]["retry_safe"], false);
 }

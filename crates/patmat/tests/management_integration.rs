@@ -7193,3 +7193,875 @@ fn issue48_redacted_diagnostic_logs_contain_zero_secrets_bodies_or_screens() {
         }
     }
 }
+
+/// Issue #40 AC3 + AC4 (`management_integration`):
+/// - Ordinary senders CANNOT cancel another sender's or management's queued item (`not_authorized`).
+/// - Legacy desktop pairings (`legacy_basic`) CANNOT list or invoke `cancel_task` (`not_authorized`).
+/// - Upgraded `Full` desktop MCP (`claude-desktop`, `codex-desktop`) and explicit management CLI
+///   (`patmat manage cancel`) cancel ANY unstarted queued item; cancelling a running (delivered)
+///   item refuses with `cannot_cancel` guiding to `interrupt_agent`.
+/// - Ambiguous-origin `Full` desktop (`deepseek-desktop`) invoking `cancel_task` triggers local
+///   user confirmation (`deny` -> zero side effects; `approve` -> cancels).
+/// - Disconnect does NOT cancel queued items; pairing revocation cancels ONLY that authorization's
+///   unstarted `queued` items (atomic rollback verified via `revoke_db_commit` fault injection),
+///   wakes waiters (`cancel_reason = "credential_revoked"`), leaves other clients/CLI/peer items
+///   untouched, and re-pairing NEVER resurrects old cancelled items.
+/// - Covers BOTH orderings deterministically:
+///   1. Revoke-before-send (`test_pause_before_claim.gate`): revoked item NEVER acquires send
+///      claim (0 deliveries); next client's item delivers cleanly.
+///   2. Send-before-revoke (`deliver_hold_<pane>`): in-flight item continues & completes
+///      delivery, remains queryable by OTHER trusted entries (`manage result` & `codex-desktop`),
+///      while only the revoked client's unstarted behind-in-queue item is cancelled.
+/// - Dual-entry concurrent race (`Barrier`: CLI `manage cancel` vs desktop MCP `cancel_task`) +
+///   store commit fault on management `cancel_task`: single winner, clean rollback, exact 0 sends.
+#[test]
+fn issue40_ac3_ac4_cancel_task_auth_revocation_vs_disconnect_dual_entry_and_both_orderings() {
+    use patmat_store::Store;
+    use std::sync::{Arc, Barrier};
+
+    let sb = desktop_common::DesktopSandbox::new();
+    let hosts = sb.seed_two_host_roster();
+    sb.approve_cli_auth();
+
+    // Add deterministic in-flight prompt hold hook locally in this test's mock `herdr`.
+    let herdr_path = sb.bin_dir().join("herdr");
+    let orig_herdr = fs::read_to_string(&herdr_path).unwrap();
+    let patched_herdr = orig_herdr.replace(
+        "      prompt)\n        target=$1 text=$2",
+        "      prompt)\n        target=$1 text=$2\n        if [ -f \"$state/deliver_hold_${target}\" ]; then\n          printf '%s\\n' \"$text\" >\"$state/deliver_entered_${target}\"\n          while [ -f \"$state/deliver_hold_${target}\" ]; do sleep 0.02; done\n        fi",
+    );
+    fs::write(&herdr_path, patched_herdr).unwrap();
+
+    let wait_cond = |timeout: Duration, mut pred: Box<dyn FnMut() -> bool>| -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if pred() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        pred()
+    };
+
+    let claude_ident = patmat::desktop::profile_for_client("claude-desktop")
+        .unwrap()
+        .expected_identity();
+    let codex_ident = patmat::desktop::profile_for_client("codex-desktop")
+        .unwrap()
+        .expected_identity();
+    let deepseek_ident = patmat::desktop::profile_for_client("deepseek-desktop")
+        .unwrap()
+        .expected_identity();
+
+    let claude_app = sb.create_mock_app(
+        "Claude",
+        claude_ident.bundle_id,
+        claude_ident.team_id,
+        claude_ident.signing_policy,
+    );
+    let codex_app = sb.create_mock_app(
+        "ChatGPT",
+        codex_ident.bundle_id,
+        codex_ident.team_id,
+        codex_ident.signing_policy,
+    );
+    let deepseek_app = sb.create_mock_app(
+        "DeepSeek Harness",
+        deepseek_ident.bundle_id,
+        deepseek_ident.team_id,
+        deepseek_ident.signing_policy,
+    );
+
+    let claude_chain = phase3_claude_disclaimer_chain(&claude_app, &sb.patmat_bin());
+    let can_codex = fs::canonicalize(&codex_app).unwrap_or_else(|_| codex_app.clone());
+    let codex_chain = {
+        use patmat::desktop::codex as cdx;
+        let codex_cli = desktop_common::mock_process_node_with_role(
+            2002,
+            2001,
+            2_500_000,
+            can_codex.join(cdx::CODEX_CLI_APP_REL_PATH),
+            true,
+            desktop_common::mock_signed_sig_with_bundle(
+                cdx::CODEX_CLI_APP_BUNDLE_ID,
+                cdx::CODEX_CLI_APP_SIGNING_ID,
+                cdx::CODEX_TEAM_ID,
+                patmat::desktop::SigningPolicy::AppleGenericDeveloperId,
+                false,
+            ),
+            Some(patmat::desktop::ProcessArgvRole::CodexCliAppServer),
+        );
+        let aperitif = desktop_common::mock_process_node_with_role(
+            2001,
+            1000,
+            2_000_000,
+            can_codex.join(cdx::CODEX_APERITIF_HELPER_REL_PATH),
+            true,
+            desktop_common::mock_signed_sig_with_bundle(
+                cdx::CODEX_APERITIF_HELPER_BUNDLE_ID,
+                cdx::CODEX_APERITIF_HELPER_SIGNING_ID,
+                cdx::CODEX_TEAM_ID,
+                patmat::desktop::SigningPolicy::AppleGenericDeveloperId,
+                false,
+            ),
+            Some(patmat::desktop::ProcessArgvRole::CodexAperitifNodeService),
+        );
+        desktop_common::mock_helper_launch_chain(
+            &can_codex,
+            cdx::CODEX_BUNDLE_ID,
+            cdx::CODEX_TEAM_ID,
+            vec![codex_cli, aperitif],
+            &sb.patmat_bin(),
+        )
+    };
+    let can_ds = fs::canonicalize(&deepseek_app).unwrap_or_else(|_| deepseek_app.clone());
+    let deepseek_chain = desktop_common::mock_direct_launch_chain(
+        &can_ds,
+        deepseek_ident.bundle_id,
+        deepseek_ident.team_id,
+        &sb.patmat_bin(),
+    );
+    sb.set_mock_chains(&[
+        ("claude-desktop", claude_chain.clone()),
+        ("codex-desktop", codex_chain.clone()),
+        ("deepseek-desktop", deepseek_chain.clone()),
+    ]);
+
+    // Pair all 3 desktop clients; upgrade `codex-desktop` and `deepseek-desktop` to `full`,
+    // keeping `claude-desktop` initially at `legacy_basic` to prove legacy rejection!
+    assert!(sb.pair_desktop("claude-desktop", &claude_app).status.success());
+    assert!(sb.pair_desktop("codex-desktop", &codex_app).status.success());
+    assert!(sb.pair_desktop("deepseek-desktop", &deepseek_app).status.success());
+    assert!(
+        sb.run_cmd(&["manage", "upgrade", "codex-desktop", "--json"], &[], None)
+            .status
+            .success()
+    );
+    assert!(
+        sb.run_cmd(&["manage", "upgrade", "deepseek-desktop", "--json"], &[], None)
+            .status
+            .success()
+    );
+
+    let sock_a = hosts.herdr_alpha_socket.clone();
+    let web_env = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p1"),
+        ("HERDR_SOCKET_PATH", sock_a.as_str()),
+    ];
+    let db_env = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p2"),
+        ("HERDR_SOCKET_PATH", sock_a.as_str()),
+    ];
+
+    let draft_screen = "› unsent draft holding queue\n";
+    let idle_screen = "\x1b[1m›\x1b[0m \x1b[2mAsk to do anything\x1b[0m\n  ? for shortcuts\n";
+    fs::write(sb.mock_state().join("screen_w1:p2"), draft_screen).unwrap();
+
+    // 1. Auth boundaries:
+    //    - Peer `web` queues `peer_q`; management CLI queues `cli_q`.
+    //    - `db` (another ordinary peer) CANNOT cancel `peer_q` or `cli_q` (`not_authorized`, exit 9).
+    //    - `web` CANNOT cancel `cli_q` (`not_authorized`, exit 9).
+    let peer_q_out = sb.run_cmd(
+        &["ask", "db", "-s", "PeerQueued", "--json"],
+        &web_env,
+        Some("PEER_QUEUED_BODY"),
+    );
+    assert_eq!(peer_q_out.status.code(), Some(0));
+    let peer_q_id = serde_json::from_slice::<Value>(&peer_q_out.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let cli_q_out = sb.run_cmd(
+        &["manage", "ask", "herdr/alpha/db", "-s", "CliQueued", "--json"],
+        &[],
+        Some("CLI_QUEUED_BODY"),
+    );
+    assert_eq!(cli_q_out.status.code(), Some(0));
+    let cli_q_id = serde_json::from_slice::<Value>(&cli_q_out.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let db_can_peer = sb.run_cmd(&["cancel", &peer_q_id, "--json"], &db_env, None);
+    assert_eq!(db_can_peer.status.code(), Some(9));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&db_can_peer.stdout).unwrap()["error"]["code"],
+        "not_authorized"
+    );
+    let web_can_cli = sb.run_cmd(&["cancel", &cli_q_id, "--json"], &web_env, None);
+    assert_eq!(web_can_cli.status.code(), Some(9));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&web_can_cli.stdout).unwrap()["error"]["code"],
+        "not_authorized"
+    );
+
+    // 2. Legacy pairing (`claude-desktop` at `legacy_basic`) CANNOT list or call `cancel_task`!
+    {
+        let mut legacy_mcp = sb.spawn_manage_mcp("claude-desktop", &[]);
+        let _ = legacy_mcp.initialize();
+        let legacy_tools: Vec<String> = legacy_mcp.tools_list(2)["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(legacy_tools, vec!["list_agents", "ask_agent", "get_result"]);
+        let legacy_call =
+            legacy_mcp.call_tool(3, "cancel_task", json!({ "id": peer_q_id }), None);
+        assert_eq!(legacy_call["result"]["isError"], true);
+        assert_eq!(
+            legacy_call["result"]["structuredContent"]["error"]["code"],
+            "not_authorized"
+        );
+        legacy_mcp.close_and_wait();
+    }
+
+    // 3. Ambiguous-origin `Full` desktop (`deepseek-desktop`) calling `cancel_task`:
+    //    `deny` -> `auth_denied` + item remains `queued`; `approve` -> cancels `peer_q_id`!
+    {
+        let mut ds_mcp = sb.spawn_manage_mcp("deepseek-desktop", &[]);
+        let _ = ds_mcp.initialize();
+        fs::write(
+            sb.state_dir().join("test_sensitive_auth_policy.json"),
+            r#"{"mode":"deny"}"#,
+        )
+        .unwrap();
+        let denied = ds_mcp.call_tool(2, "cancel_task", json!({ "id": peer_q_id }), None);
+        assert_eq!(denied["result"]["isError"], true);
+        assert_eq!(
+            denied["result"]["structuredContent"]["error"]["code"],
+            "auth_denied"
+        );
+        assert_eq!(
+            Store::open_readonly(sb.state_dir())
+                .unwrap()
+                .get_queue_item(&peer_q_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            patmat_core::QueueItemState::Queued
+        );
+
+        fs::write(
+            sb.state_dir().join("test_sensitive_auth_policy.json"),
+            r#"{"mode":"approve"}"#,
+        )
+        .unwrap();
+        let approved = ds_mcp.call_tool(3, "cancel_task", json!({ "id": peer_q_id }), None);
+        assert_eq!(approved["result"]["isError"], false, "approved deepseek cancel failed: {approved}");
+        assert_eq!(
+            approved["result"]["structuredContent"]["data"]["queue_state"],
+            "cancelled"
+        );
+        ds_mcp.close_and_wait();
+    }
+
+    // 4. Explicit management CLI (`patmat manage cancel`) + store commit fault rollback:
+    fs::write(
+        sb.state_dir().join("test_queue_fault.json"),
+        r#"{"fail_op":"cancel"}"#,
+    )
+    .unwrap();
+    let cli_can_fault = sb.run_cmd(&["manage", "cancel", &cli_q_id, "--json"], &[], None);
+    assert_eq!(cli_can_fault.status.code(), Some(10));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&cli_can_fault.stdout).unwrap()["error"]["code"],
+        "store_failure"
+    );
+    assert_eq!(
+        Store::open_readonly(sb.state_dir())
+            .unwrap()
+            .get_queue_item(&cli_q_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        patmat_core::QueueItemState::Queued
+    );
+    let cli_can_ok = sb.run_cmd(&["manage", "cancel", &cli_q_id, "--json"], &[], None);
+    assert_eq!(cli_can_ok.status.code(), Some(0));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&cli_can_ok.stdout).unwrap()["data"]["queue_state"],
+        "cancelled"
+    );
+
+    // 5. Upgrade `claude-desktop` to `Full`, verify disconnect does NOT cancel queued items,
+    //    revoke commit fault rolls back cleanly, real revoke cancels ONLY `claude-desktop`'s
+    //    queued items (waking waiters with `credential_revoked`), and re-pair NEVER resurrects!
+    assert!(
+        sb.run_cmd(&["manage", "upgrade", "claude-desktop", "--json"], &[], None)
+            .status
+            .success()
+    );
+
+    let cd_q1_id = {
+        let mut cd_mcp = sb.spawn_manage_mcp("claude-desktop", &[]);
+        let _ = cd_mcp.initialize();
+        let r = cd_mcp.call_tool(
+            2,
+            "ask_agent",
+            json!({
+                "to": "herdr/alpha/db",
+                "subject": "ClaudeQueued1",
+                "body": "CLAUDE_QUEUED_TO_REVOKE"
+            }),
+            None,
+        );
+        assert_eq!(r["result"]["isError"], false, "claude ask_agent failed: {r}");
+        let id = r["result"]["structuredContent"]["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            r["result"]["structuredContent"]["data"]["delivery"],
+            "queued"
+        );
+        // Disconnect `claude-desktop` MCP cleanly -> MUST NOT cancel `cd_q1_id`!
+        cd_mcp.close_and_wait();
+        id
+    };
+    assert_eq!(
+        Store::open_readonly(sb.state_dir())
+            .unwrap()
+            .get_queue_item(&cd_q1_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        patmat_core::QueueItemState::Queued,
+        "disconnect MUST NOT cancel queued management item"
+    );
+
+    // Also queue a `claude-desktop` item on `herdr/beta/qa` (which is held by draft, then
+    // cleared while `claude-desktop` is DISCONNECTED -> proves disconnect allows delivery!).
+    fs::write(sb.mock_state().join("screen_w1:p3"), draft_screen).unwrap();
+    let cd_disc_id = {
+        let mut cd_mcp = sb.spawn_manage_mcp("claude-desktop", &[]);
+        let _ = cd_mcp.initialize();
+        let r = cd_mcp.call_tool(
+            2,
+            "ask_agent",
+            json!({
+                "to": "herdr/beta/qa",
+                "subject": "DisconnectDelivers",
+                "body": "DISCONNECT_STILL_DELIVERS"
+            }),
+            None,
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let id = r["result"]["structuredContent"]["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        cd_mcp.close_and_wait();
+        id
+    };
+    fs::write(sb.mock_state().join("screen_w1:p3"), idle_screen).unwrap();
+    assert!(
+        wait_cond(
+            Duration::from_secs(6),
+            Box::new(|| {
+                sb.deliveries().iter().any(|d| {
+                    d["text"]
+                        .as_str()
+                        .is_some_and(|t| t.contains("DISCONNECT_STILL_DELIVERS"))
+                })
+            }),
+        ),
+        "disconnected client's queued item MUST still deliver when target becomes idle"
+    );
+    let _ = cd_disc_id;
+
+    // Queue `codex-desktop`'s item `cx_q1` and peer `web`'s item `peer_keep` on `db` alongside `cd_q1_id`.
+    let cx_q1_id = {
+        let mut cx_mcp = sb.spawn_manage_mcp("codex-desktop", &[]);
+        let _ = cx_mcp.initialize();
+        let r = cx_mcp.call_tool(
+            2,
+            "ask_agent",
+            json!({
+                "to": "herdr/alpha/db",
+                "subject": "CodexUntouched",
+                "body": "CODEX_UNTOUCHED_BY_CLAUDE_REVOKE"
+            }),
+            None,
+        );
+        assert_eq!(r["result"]["isError"], false, "codex ask_agent failed: {r}");
+        let id = r["result"]["structuredContent"]["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        cx_mcp.close_and_wait();
+        id
+    };
+    let peer_keep_id = {
+        let out = sb.run_cmd(
+            &["ask", "db", "-s", "PeerKeep", "--json"],
+            &web_env,
+            Some("PEER_UNTOUCHED_BY_REVOKE"),
+        );
+        assert_eq!(out.status.code(), Some(0));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    // 5a. Revoke commit fault injection (`revoke_db_commit`) -> exit 10 + full rollback!
+    fs::write(
+        sb.state_dir().join("test_pair_fault.json"),
+        r#"{"fail_stage":"revoke_db_commit"}"#,
+    )
+    .unwrap();
+    let rev_fault = sb.revoke_desktop("claude-desktop");
+    assert_eq!(rev_fault.status.code(), Some(10));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&rev_fault.stdout).unwrap()["error"]["code"],
+        "store_failure"
+    );
+    assert_eq!(
+        Store::open_readonly(sb.state_dir())
+            .unwrap()
+            .get_queue_item(&cd_q1_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        patmat_core::QueueItemState::Queued,
+        "failed revoke commit MUST roll back queued item cancellation"
+    );
+
+    // 5b. Arm `patmat manage result <cd_q1_id> --wait 10` waiter, then run real revoke!
+    let wait_rev = {
+        let bin = sb.patmat_bin();
+        let path_env = sb.path_env();
+        let home = sb.home_dir().to_path_buf();
+        let mock_state = sb.mock_state().to_path_buf();
+        let state_dir = sb.state_dir().to_path_buf();
+        let sock_path = sb.socket_path().to_path_buf();
+        let id_c = cd_q1_id.clone();
+        thread::spawn(move || {
+            let t0 = Instant::now();
+            let out = Command::new(bin)
+                .args(["manage", "result", &id_c, "--wait", "10", "--json"])
+                .env_clear()
+                .env("PATH", path_env)
+                .env("HOME", home)
+                .env("MOCK_STATE", mock_state)
+                .env("PATMAT_TEST_MODE", "1")
+                .env("PATMAT_STATE_DIR", state_dir)
+                .env("PATMAT_SOCKET", sock_path)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            (out, t0.elapsed())
+        })
+    };
+    assert!(sb.wait_for_waiters(1, Duration::from_secs(6)));
+
+    let rev_ok = sb.revoke_desktop("claude-desktop");
+    assert_eq!(rev_ok.status.code(), Some(0));
+    let rev_j: Value = serde_json::from_slice(&rev_ok.stdout).unwrap();
+    assert_eq!(rev_j["data"]["cancelled_tasks"], 1);
+    assert_eq!(rev_j["data"]["cancelled_task_ids"], json!([cd_q1_id]));
+
+    let (wait_rev_out, wait_rev_elapsed) = wait_rev.join().unwrap();
+    assert!(
+        wait_rev_elapsed < Duration::from_secs(5),
+        "manage result --wait must wake promptly on pairing revocation"
+    );
+    assert_eq!(wait_rev_out.status.code(), Some(14));
+    let wr_j: Value = serde_json::from_slice(&wait_rev_out.stdout).unwrap();
+    assert_eq!(wr_j["error"]["code"], "cancelled");
+    assert_eq!(wr_j["data"]["queue_state"], "cancelled");
+    assert_eq!(wr_j["data"]["cancel_reason"], "credential_revoked");
+
+    // `cx_q1_id` and `peer_keep_id` remain `queued` untouched!
+    {
+        let st = Store::open_readonly(sb.state_dir()).unwrap();
+        assert_eq!(
+            st.get_queue_item(&cx_q1_id).unwrap().unwrap().state,
+            patmat_core::QueueItemState::Queued
+        );
+        assert_eq!(
+            st.get_queue_item(&peer_keep_id).unwrap().unwrap().state,
+            patmat_core::QueueItemState::Queued
+        );
+    }
+
+    // Re-pair + upgrade `claude-desktop` -> MUST NEVER resurrect `cd_q1_id`!
+    assert!(sb.pair_desktop("claude-desktop", &claude_app).status.success());
+    assert!(
+        sb.run_cmd(&["manage", "upgrade", "claude-desktop", "--json"], &[], None)
+            .status
+            .success()
+    );
+    assert_eq!(
+        Store::open_readonly(sb.state_dir())
+            .unwrap()
+            .get_queue_item(&cd_q1_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        patmat_core::QueueItemState::Cancelled
+    );
+
+    // Cancel `cx_q1_id` and `peer_keep_id` via `codex-desktop` MCP `cancel_task` to keep queue
+    // clean for the two ordering tests.
+    {
+        let mut cx_mcp = sb.spawn_manage_mcp("codex-desktop", &[]);
+        let _ = cx_mcp.initialize();
+        let c1 = cx_mcp.call_tool(2, "cancel_task", json!({ "id": cx_q1_id }), None);
+        assert_eq!(c1["result"]["isError"], false);
+        let c2 = cx_mcp.call_tool(3, "cancel_task", json!({ "id": peer_keep_id }), None);
+        assert_eq!(c2["result"]["isError"], false);
+        cx_mcp.close_and_wait();
+    }
+
+    // 6. ORDERING 1 — Revoke-before-send (`test_pause_before_claim.gate`):
+    //    Enqueue `cd_rbs` (from `claude-desktop`) ahead of `cx_after` (from `codex-desktop`).
+    //    Pause worker strictly BEFORE send claim of `cd_rbs`, run `manage revoke claude-desktop`,
+    //    release gate -> `cd_rbs` NEVER acquires send claim (ZERO delivery!), `cx_after` delivers!
+    let cd_rbs_id = {
+        let mut cd_mcp = sb.spawn_manage_mcp("claude-desktop", &[]);
+        let _ = cd_mcp.initialize();
+        let r = cd_mcp.call_tool(
+            2,
+            "ask_agent",
+            json!({
+                "to": "herdr/alpha/db",
+                "subject": "RevokeBeforeSend",
+                "body": "NEVER_DELIVER_REVOKE_BEFORE_SEND"
+            }),
+            None,
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let id = r["result"]["structuredContent"]["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        cd_mcp.close_and_wait();
+        id
+    };
+    let cx_after_id = {
+        let mut cx_mcp = sb.spawn_manage_mcp("codex-desktop", &[]);
+        let _ = cx_mcp.initialize();
+        let r = cx_mcp.call_tool(
+            2,
+            "ask_agent",
+            json!({
+                "to": "herdr/alpha/db",
+                "subject": "AfterRevokedHead",
+                "body": "DELIVER_AFTER_REVOKED_HEAD"
+            }),
+            None,
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let id = r["result"]["structuredContent"]["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        cx_mcp.close_and_wait();
+        id
+    };
+
+    let gate_path = sb.state_dir().join("test_pause_before_claim.gate");
+    let marker_path = sb.state_dir().join("test_paused_before_claim.marker");
+    let _ = fs::remove_file(&marker_path);
+    fs::write(&gate_path, &cd_rbs_id).unwrap();
+    let delivs_before_rbs = sb.deliveries().len();
+    fs::write(sb.mock_state().join("screen_w1:p2"), idle_screen).unwrap();
+    assert!(
+        wait_cond(
+            Duration::from_secs(6),
+            Box::new(|| {
+                fs::read_to_string(&marker_path)
+                    .ok()
+                    .is_some_and(|s| s.trim() == cd_rbs_id)
+            }),
+        ),
+        "worker must pause at pre-claim gate for {cd_rbs_id}"
+    );
+    let rev_rbs = sb.revoke_desktop("claude-desktop");
+    assert_eq!(rev_rbs.status.code(), Some(0));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&rev_rbs.stdout).unwrap()["data"]["cancelled_task_ids"],
+        json!([cd_rbs_id])
+    );
+    let _ = fs::remove_file(&gate_path);
+
+    assert!(
+        wait_cond(
+            Duration::from_secs(6),
+            Box::new(|| sb.deliveries().len() == delivs_before_rbs + 1),
+        ),
+        "only cx_after must deliver after revoked head is cancelled"
+    );
+    thread::sleep(Duration::from_millis(150));
+    let rbs_delivs = sb.deliveries();
+    assert_eq!(rbs_delivs.len(), delivs_before_rbs + 1);
+    let rbs_txt = rbs_delivs.last().unwrap()["text"].as_str().unwrap();
+    assert!(rbs_txt.contains("DELIVER_AFTER_REVOKED_HEAD") && rbs_txt.contains(&cx_after_id));
+    assert!(!rbs_txt.contains("NEVER_DELIVER_REVOKE_BEFORE_SEND"));
+    assert!(!rbs_txt.contains("CLAUDE_QUEUED_TO_REVOKE"));
+
+    // 7. ORDERING 2 — Send-before-revoke (`deliver_hold_w1:p2`):
+    //    Re-pair `claude-desktop` (Full), hold `db` prompt in-flight (`state = 'sending'`),
+    //    enqueue a second `claude-desktop` item `cd_behind` (`state = 'queued'`), then revoke!
+    //    - `cd_behind` MUST be cancelled (`cancelled_task_ids == [cd_behind]`).
+    //    - `cd_inflight` MUST NOT be cancelled; once released it finishes `delivered`, `db`
+    //      replies, and OTHER trusted entries (`patmat manage result` AND `codex-desktop`) query
+    //      the completed reply!
+    //    - Also verify `patmat manage cancel <running_id>` refuses with `cannot_cancel` guiding to
+    //      `interrupt_agent`!
+    assert!(sb.pair_desktop("claude-desktop", &claude_app).status.success());
+    assert!(
+        sb.run_cmd(&["manage", "upgrade", "claude-desktop", "--json"], &[], None)
+            .status
+            .success()
+    );
+    let hold_path = sb.mock_state().join("deliver_hold_w1:p2");
+    let entered_path = sb.mock_state().join("deliver_entered_w1:p2");
+    let _ = fs::remove_file(&entered_path);
+    fs::write(&hold_path, "1").unwrap();
+    let delivs_before_sbr = sb.deliveries().len();
+
+    let mut cd_mcp_sbr = sb.spawn_manage_mcp("claude-desktop", &[]);
+    let _ = cd_mcp_sbr.initialize();
+    cd_mcp_sbr.send_tool_call(
+        2,
+        "ask_agent",
+        json!({
+            "to": "herdr/alpha/db",
+            "subject": "SendBeforeRevokeInflight",
+            "body": "INFLIGHT_CONTINUES_AFTER_REVOKE"
+        }),
+        None,
+    );
+    assert!(
+        wait_cond(Duration::from_secs(6), Box::new(|| entered_path.exists())),
+        "in-flight send must enter mock herdr prompt hold"
+    );
+    let cd_inflight_id: String = Store::open_readonly(sb.state_dir())
+        .unwrap()
+        .connection()
+        .query_row(
+            "SELECT message_id FROM delivery_queue WHERE state = 'sending' ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .expect("sending row must exist during hold");
+
+    // Enqueue a second unstarted `claude-desktop` item directly via another MCP session while
+    // `cd_inflight_id` is `sending` (it stays `queued` behind `cd_inflight_id`? Wait: `ask_agent`
+    // acquires `target_lock`, so enqueue `cd_behind` on `herdr/beta/qa` held by draft!).
+    fs::write(sb.mock_state().join("screen_w1:p3"), draft_screen).unwrap();
+    let cd_behind_id = {
+        let mut cd_mcp_2 = sb.spawn_manage_mcp("claude-desktop", &[]);
+        let _ = cd_mcp_2.initialize();
+        let r = cd_mcp_2.call_tool(
+            2,
+            "ask_agent",
+            json!({
+                "to": "herdr/beta/qa",
+                "subject": "UnstartedBehindRevoke",
+                "body": "NEVER_DELIVER_UNSTARTED_ON_REVOKE"
+            }),
+            None,
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let id = r["result"]["structuredContent"]["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        cd_mcp_2.close_and_wait();
+        id
+    };
+
+    // Revoke `claude-desktop` WHILE `cd_inflight_id` is `sending` and `cd_behind_id` is `queued`!
+    let rev_sbr = sb.revoke_desktop("claude-desktop");
+    assert_eq!(rev_sbr.status.code(), Some(0));
+    let rev_sbr_j: Value = serde_json::from_slice(&rev_sbr.stdout).unwrap();
+    assert_eq!(rev_sbr_j["data"]["cancelled_tasks"], 1);
+    assert_eq!(rev_sbr_j["data"]["cancelled_task_ids"], json!([cd_behind_id]));
+
+    // Release in-flight hold + `qa` draft: ONLY `cd_inflight_id` completes delivery!
+    let _ = fs::remove_file(&hold_path);
+    fs::write(sb.mock_state().join("screen_w1:p3"), idle_screen).unwrap();
+    let _ = cd_mcp_sbr.recv();
+    cd_mcp_sbr.close_and_wait();
+
+    assert!(
+        wait_cond(
+            Duration::from_secs(6),
+            Box::new(|| {
+                Store::open_readonly(sb.state_dir())
+                    .ok()
+                    .and_then(|s| s.get_queue_item(&cd_inflight_id).ok().flatten())
+                    .is_some_and(|q| q.state == patmat_core::QueueItemState::Delivered)
+            }),
+        ),
+        "in-flight task must finish delivered after send-before-revoke"
+    );
+    thread::sleep(Duration::from_millis(150));
+    let sbr_delivs = sb.deliveries();
+    assert_eq!(
+        sbr_delivs.len(),
+        delivs_before_sbr + 1,
+        "only in-flight item delivers; cancelled unstarted item MUST NOT deliver"
+    );
+    assert!(
+        sbr_delivs
+            .last()
+            .unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .contains("INFLIGHT_CONTINUES_AFTER_REVOKE")
+    );
+
+    // Management CLI cancelling the running (delivered, unanswered) task -> `cannot_cancel`
+    // guiding to `interrupt_agent`!
+    let can_running = sb.run_cmd(&["manage", "cancel", &cd_inflight_id, "--json"], &[], None);
+    assert_eq!(can_running.status.code(), Some(11));
+    let cr_j: Value = serde_json::from_slice(&can_running.stdout).unwrap();
+    assert_eq!(cr_j["error"]["code"], "cannot_cancel");
+    assert_eq!(cr_j["error"]["delivery"], "delivered");
+    assert!(
+        cr_j["error"]["next_step"]
+            .as_str()
+            .unwrap_or("")
+            .contains("interrupt_agent"),
+        "management cancel of running task must guide to `interrupt_agent`: {cr_j}"
+    );
+
+    // `db` replies to `cd_inflight_id`, and OTHER trusted entries (`manage result` AND
+    // `codex-desktop` MCP `get_result`) query the completed work seamlessly!
+    let rep_inf = sb.run_cmd(
+        &["reply", &cd_inflight_id, "--json"],
+        &db_env,
+        Some("INFLIGHT_WORK_COMPLETED_OK"),
+    );
+    assert_eq!(rep_inf.status.code(), Some(0));
+
+    let cli_res = sb.run_cmd(&["manage", "result", &cd_inflight_id, "--json"], &[], None);
+    assert_eq!(cli_res.status.code(), Some(0));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&cli_res.stdout).unwrap()["data"]["reply"]["body"],
+        "INFLIGHT_WORK_COMPLETED_OK"
+    );
+    {
+        let mut cx_mcp = sb.spawn_manage_mcp("codex-desktop", &[]);
+        let _ = cx_mcp.initialize();
+        let cx_res = cx_mcp.call_tool(
+            2,
+            "get_result",
+            json!({ "id": cd_inflight_id, "wait_seconds": 0 }),
+            None,
+        );
+        assert_eq!(cx_res["result"]["isError"], false, "codex get_result failed: {cx_res}");
+        assert_eq!(
+            cx_res["result"]["structuredContent"]["data"]["reply"]["body"],
+            "INFLIGHT_WORK_COMPLETED_OK"
+        );
+        cx_mcp.close_and_wait();
+    }
+
+    // 8. Dual-entry concurrent race (`Barrier`: CLI `manage cancel` vs `codex-desktop` MCP
+    //    `cancel_task`) on the same queued item -> EXACTLY ONE succeeds, zero deliveries!
+    fs::write(sb.mock_state().join("screen_w1:p2"), draft_screen).unwrap();
+    let dual_id = {
+        let mut cx_mcp = sb.spawn_manage_mcp("codex-desktop", &[]);
+        let _ = cx_mcp.initialize();
+        let r = cx_mcp.call_tool(
+            2,
+            "ask_agent",
+            json!({
+                "to": "herdr/alpha/db",
+                "subject": "DualEntryCancel",
+                "body": "NEVER_DELIVER_DUAL_CANCELLED"
+            }),
+            None,
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let id = r["result"]["structuredContent"]["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        cx_mcp.close_and_wait();
+        id
+    };
+
+    let dual_barrier = Arc::new(Barrier::new(2));
+    let t_cli = {
+        let b = Arc::clone(&dual_barrier);
+        let bin = sb.patmat_bin();
+        let path_env = sb.path_env();
+        let home = sb.home_dir().to_path_buf();
+        let mock_state = sb.mock_state().to_path_buf();
+        let state_dir = sb.state_dir().to_path_buf();
+        let sock_path = sb.socket_path().to_path_buf();
+        let id_c = dual_id.clone();
+        thread::spawn(move || {
+            b.wait();
+            Command::new(bin)
+                .args(["manage", "cancel", &id_c, "--json"])
+                .env_clear()
+                .env("PATH", path_env)
+                .env("HOME", home)
+                .env("MOCK_STATE", mock_state)
+                .env("PATMAT_TEST_MODE", "1")
+                .env("PATMAT_STATE_DIR", state_dir)
+                .env("PATMAT_SOCKET", sock_path)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap()
+        })
+    };
+    let mut cx_race = sb.spawn_manage_mcp("codex-desktop", &[]);
+    let _ = cx_race.initialize();
+    let t_mcp = {
+        let b = Arc::clone(&dual_barrier);
+        let id_c = dual_id.clone();
+        thread::spawn(move || {
+            b.wait();
+            let res = cx_race.call_tool(2, "cancel_task", json!({ "id": id_c }), None);
+            cx_race.close_and_wait();
+            res
+        })
+    };
+
+    let cli_race_out = t_cli.join().unwrap();
+    let mcp_race_res = t_mcp.join().unwrap();
+    let cli_ok = cli_race_out.status.code() == Some(0);
+    let mcp_ok = mcp_race_res["result"]["isError"] == false;
+    assert_eq!(
+        (cli_ok as u8) + (mcp_ok as u8),
+        1,
+        "EXACTLY ONE entry must win dual-entry cancel race! cli={:?} mcp={mcp_race_res}",
+        String::from_utf8_lossy(&cli_race_out.stdout)
+    );
+    if !cli_ok {
+        assert_eq!(cli_race_out.status.code(), Some(11));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&cli_race_out.stdout).unwrap()["error"]["code"],
+            "cannot_cancel"
+        );
+    }
+    if !mcp_ok {
+        assert_eq!(
+            mcp_race_res["result"]["structuredContent"]["error"]["code"],
+            "cannot_cancel"
+        );
+    }
+
+    let delivs_before_clear = sb.deliveries().len();
+    fs::write(sb.mock_state().join("screen_w1:p2"), idle_screen).unwrap();
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        sb.deliveries().len(),
+        delivs_before_clear,
+        "dual-entry cancelled item MUST produce zero deliveries"
+    );
+
+    sb.stop_daemon();
+}

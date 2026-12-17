@@ -2413,16 +2413,16 @@ pub(crate) fn call_ask_rich(
     client_kind: ClientKind,
     thread_override: Option<String>,
     args: AskArgs,
-) -> Result<AskResult, (PatmatError, Option<PendingSlotInfo>)> {
-    let claims = collect_caller_claims(thread_override).map_err(|e| (e, None))?;
-    let paths = RuntimePaths::resolve().map_err(|e| (e, None))?;
+) -> Result<AskResult, Box<(PatmatError, Option<PendingSlotInfo>)>> {
+    let claims = collect_caller_claims(thread_override).map_err(|e| Box::new((e, None)))?;
+    let paths = RuntimePaths::resolve().map_err(|e| Box::new((e, None)))?;
     let mut client =
         DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)
-            .map_err(|e| (e, None))?;
+            .map_err(|e| Box::new((e, None)))?;
     if args.requires_queue_control_cap() {
         client
             .require_capability(capability::QUEUE_CONTROL_V1, "ask --replace")
-            .map_err(|e| (e, None))?;
+            .map_err(|e| Box::new((e, None)))?;
     }
     let op_id = format_id(IdKind::Operation, random_16());
     let params = OrdinaryParams {
@@ -2432,7 +2432,13 @@ pub(crate) fn call_ask_rich(
     };
     client
         .call_with_timeout_rich("ask", &params, ASK_IPC_TIMEOUT)
-        .map_err(|(e, data)| (attach_uncertain_op_id(e, &op_id), extract_pending_slot_info(data)))
+        .map_err(|boxed| {
+            let (e, data) = *boxed;
+            Box::new((
+                attach_uncertain_op_id(e, &op_id),
+                extract_pending_slot_info(data),
+            ))
+        })
 }
 
 #[allow(dead_code)]
@@ -2441,7 +2447,7 @@ pub(crate) fn call_ask(
     thread_override: Option<String>,
     args: AskArgs,
 ) -> Result<AskResult, PatmatError> {
-    call_ask_rich(client_kind, thread_override, args).map_err(|(e, _)| e)
+    call_ask_rich(client_kind, thread_override, args).map_err(|boxed| boxed.0)
 }
 
 pub(crate) fn call_cancel_task(
@@ -2833,7 +2839,8 @@ fn run_ask(args: &[String]) -> i32 {
         },
     ) {
         Ok(res) => res,
-        Err((err, pending_item)) => {
+        Err(boxed) => {
+            let (err, pending_item) = *boxed;
             let err = err.normalized();
             if let Some(pending) = pending_item {
                 if mode.is_json() {
@@ -3562,16 +3569,16 @@ pub(crate) fn call_tell_rich(
     client_kind: ClientKind,
     thread_override: Option<String>,
     args: TellArgs,
-) -> Result<TellResult, (PatmatError, Option<PendingSlotInfo>)> {
-    let claims = collect_caller_claims(thread_override).map_err(|e| (e, None))?;
-    let paths = RuntimePaths::resolve().map_err(|e| (e, None))?;
+) -> Result<TellResult, Box<(PatmatError, Option<PendingSlotInfo>)>> {
+    let claims = collect_caller_claims(thread_override).map_err(|e| Box::new((e, None)))?;
+    let paths = RuntimePaths::resolve().map_err(|e| Box::new((e, None)))?;
     let mut client =
         DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)
-            .map_err(|e| (e, None))?;
+            .map_err(|e| Box::new((e, None)))?;
     if args.requires_queue_control_cap() {
         client
             .require_capability(capability::QUEUE_CONTROL_V1, "tell --replace")
-            .map_err(|e| (e, None))?;
+            .map_err(|e| Box::new((e, None)))?;
     }
     let op_id = format_id(IdKind::Operation, random_16());
     let params = OrdinaryParams {
@@ -3581,7 +3588,13 @@ pub(crate) fn call_tell_rich(
     };
     client
         .call_with_timeout_rich("tell", &params, TELL_IPC_TIMEOUT)
-        .map_err(|(e, data)| (attach_uncertain_op_id(e, &op_id), extract_pending_slot_info(data)))
+        .map_err(|boxed| {
+            let (e, data) = *boxed;
+            Box::new((
+                attach_uncertain_op_id(e, &op_id),
+                extract_pending_slot_info(data),
+            ))
+        })
 }
 
 #[allow(dead_code)]
@@ -3590,7 +3603,7 @@ pub(crate) fn call_tell(
     thread_override: Option<String>,
     args: TellArgs,
 ) -> Result<TellResult, PatmatError> {
-    call_tell_rich(client_kind, thread_override, args).map_err(|(e, _)| e)
+    call_tell_rich(client_kind, thread_override, args).map_err(|boxed| boxed.0)
 }
 
 /// If an IPC transport failure occurred after a mutation may already have been sent to the daemon,
@@ -3838,7 +3851,8 @@ fn run_tell(args: &[String]) -> i32 {
             }
             0
         }
-        Err((err, pending_item)) => {
+        Err(boxed) => {
+            let (err, pending_item) = *boxed;
             let err = err.normalized();
             if let Some(pending) = pending_item {
                 if as_json {

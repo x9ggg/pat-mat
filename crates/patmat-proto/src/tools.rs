@@ -30,9 +30,8 @@ pub fn spawn_kind_enum() -> Vec<&'static str> {
     out
 }
 
-/// Ordinary in-host MCP tools (Phase 1 9 tools + Phase 2 #21 `me` + Phase 2 #23 `list_presets`
-/// + Phase 2 #28 `peek` + Phase 2 #29 `steer`/`stop` + Phase 2 #30 `answer` + Phase 3 #40
-/// `cancel_task` = 16 tools).
+/// Ordinary in-host MCP tools (Phase 1 9 tools + Phase 2 #21 `me`, #23 `list_presets`, #28 `peek`,
+/// #29 `steer`/`stop`, #30 `answer`, and Phase 3 #40 `cancel_task` = 16 tools).
 pub fn ordinary_mcp_tools() -> Value {
     let kinds: Vec<Value> = spawn_kind_enum().into_iter().map(Value::from).collect();
     json!([

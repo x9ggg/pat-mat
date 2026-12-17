@@ -1070,14 +1070,14 @@ impl DaemonClient {
         method: &str,
         params: &P,
         timeout: Duration,
-    ) -> Result<R, (PatmatError, Option<Value>)> {
+    ) -> Result<R, Box<(PatmatError, Option<Value>)>> {
         match self.call_cancellable_inner(method, params, timeout, None, || false) {
             RichCancellableCall::Ok(r) => Ok(r),
-            RichCancellableCall::Err(e, data) => Err((e, data)),
-            RichCancellableCall::Cancelled => Err((
+            RichCancellableCall::Err(e, data) => Err(Box::new((e, data))),
+            RichCancellableCall::Cancelled => Err(Box::new((
                 PatmatError::new(ErrorCode::IpcError, "IPC request interrupted").with_stage("ipc"),
                 None,
-            )),
+            ))),
         }
     }
 

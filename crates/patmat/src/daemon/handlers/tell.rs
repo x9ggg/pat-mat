@@ -469,6 +469,39 @@ pub fn handle_tell(
         .map_err(|e| RpcError::application(&e))?;
     }
 
+    // 6c. Fast preflight for explicit `--replace` / `--replace-id` BEFORE waiting on `target_lock`
+    //     so replacing an item whose delivery already started (`sending`) returns `cannot_cancel`
+    //     immediately instead of stalling behind the in-flight host call (#40 AC2).
+    if parsed.args.replace || parsed.args.replace_id.is_some() {
+        let store = state.store();
+        let is_parent = store
+            .get_spawn_relation_any(&target_inst.instance_id)
+            .ok()
+            .flatten()
+            .is_some_and(|r| r.ended_at.is_none() && r.parent_instance_id == caller_inst.instance_id);
+        let target_addr_preview = target_inst
+            .current_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|n| format!("{n}@{}", target_inst.pane_id))
+            .unwrap_or_else(|| target_inst.pane_id.clone());
+        store
+            .preflight_ordinary_replace(
+                &caller_inst.instance_id,
+                &target_inst.instance_id,
+                &target_addr_preview,
+                host_kind,
+                PendingSlotPolicy {
+                    enforce_ordinary_slot: true,
+                    replace: parsed.args.replace || parsed.args.replace_id.is_some(),
+                    replace_id: parsed.args.replace_id.as_deref(),
+                },
+                is_parent,
+                daemon_now_ms(&state.paths),
+            )
+            .map_err(|e| RpcError::application(&e))?;
+    }
+
     // 7. Serialize deliveries to the target instance (no SQLite tx held across host calls).
     let target_lock = state.instance_locks.lock_for(&target_inst.instance_id);
     let target_guard = Some(target_lock.lock().unwrap_or_else(|e| e.into_inner()));

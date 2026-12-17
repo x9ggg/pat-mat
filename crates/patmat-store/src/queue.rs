@@ -286,6 +286,9 @@ pub struct QueueCrashRecoveryReport {
     pub paused_targets: Vec<String>,
 }
 
+/// Tuple `(state, host_code, evidence_json)` loaded from `deliveries`.
+pub type DeliveryEvidenceRow = (String, Option<String>, Option<String>);
+
 /// Optional queue observability tuple attached to `PersistedAskRecord`:
 /// `(queue_state, defer_reason, last_attempt_at, target_paused_reason)`.
 pub(crate) type AskQueueSummary = (
@@ -904,7 +907,7 @@ fn load_queue_item_by_operation_id_in_conn(
 }
 
 fn load_item_subject_and_body_in_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     item: &DeliveryQueueItem,
 ) -> Result<(Option<String>, String), PatmatError> {
     if matches!(
@@ -1176,7 +1179,7 @@ fn transition_queued_item_terminal_in_tx(
 }
 
 fn load_and_classify_non_cancellable_in_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     schema_version: i64,
     item: &DeliveryQueueItem,
     is_management_caller: bool,
@@ -1244,7 +1247,7 @@ fn load_and_classify_non_cancellable_in_tx(
 /// (`BEGIN IMMEDIATE`) across `ask` and `tell` (Issue #40 AC1/AC2).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_and_prepare_ordinary_slot_in_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     schema_version: i64,
     from_instance_id: &str,
     target_instance_id: &str,
@@ -1518,7 +1521,7 @@ pub(crate) fn cancel_queued_items_for_revoked_client_in_tx(
 }
 
 fn classify_missing_or_legacy_for_cancel_in_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     schema_version: i64,
     id: &str,
     authority: CancelAuthority<'_>,
@@ -1526,7 +1529,16 @@ fn classify_missing_or_legacy_for_cancel_in_tx(
 ) -> Result<PatmatError, PatmatError> {
     let is_mgmt = matches!(authority, CancelAuthority::ManagementFull { .. });
     // Check `asks` (pre-v3 or already persisted without queue row).
-    let ask_row: Option<(String, String, String, String, String, String, Option<String>)> = tx
+    type LegacyAskRow = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+    );
+    let ask_row: Option<LegacyAskRow> = tx
         .query_row(
             "SELECT a.operation_id, a.from_type, a.from_id, a.to_instance_id, a.to_address,
                     ws.host, d.state
@@ -1930,6 +1942,38 @@ fn upsert_target_paused_in_tx(
 }
 
 impl Store {
+    /// Fast read-only preflight before acquiring the per-target delivery mutex for explicit
+    /// `--replace` / `--replace-id`: if the targeted item is already `sending`, `delivery_unknown`,
+    /// `delivered`, or otherwise non-queued, fail immediately with the truthful `CannotCancel`
+    /// error instead of blocking behind an in-flight host delivery call (#40 AC2).
+    #[allow(clippy::too_many_arguments)]
+    pub fn preflight_ordinary_replace(
+        &self,
+        from_instance_id: &str,
+        target_instance_id: &str,
+        target_address: &str,
+        target_host: HostKind,
+        policy: PendingSlotPolicy<'_>,
+        is_parent_target: bool,
+        now_ms: i64,
+    ) -> Result<(), PatmatError> {
+        if !(policy.replace || policy.replace_id.is_some()) {
+            return Ok(());
+        }
+        check_and_prepare_ordinary_slot_in_tx(
+            &self.conn,
+            self.schema_version,
+            from_instance_id,
+            target_instance_id,
+            target_address,
+            target_host,
+            policy,
+            is_parent_target,
+            now_ms,
+        )?;
+        Ok(())
+    }
+
     /// Load one durable queue item by `message_id`.
     pub fn get_queue_item(
         &self,
@@ -3967,7 +4011,7 @@ impl Store {
     pub fn get_delivery_evidence(
         &self,
         message_id: &str,
-    ) -> Result<Option<(String, Option<String>, Option<String>)>, PatmatError> {
+    ) -> Result<Option<DeliveryEvidenceRow>, PatmatError> {
         self.conn
             .query_row(
                 "SELECT state, host_code, evidence_json FROM deliveries WHERE message_id = ?1",
