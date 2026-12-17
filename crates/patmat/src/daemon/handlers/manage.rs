@@ -32,16 +32,20 @@ use patmat_core::ids::{
     validate_opaque_id,
 };
 use patmat_core::projection::WaitingOn;
-use patmat_core::queue::{QueueItemState, QueueMessageKind, QueueOriginClass};
+use patmat_core::queue::{
+    QueueItemState, QueueMessageKind, QueueOriginClass, SendClaimState,
+    format_management_client_auth_scope,
+};
 use patmat_core::results::{AutoResultKind, ResultAvailability, ResultMode, ResultSource, TaskKind};
 use patmat_core::transport::TransportChannel;
 use patmat_host::{
     HostAdapter, HostAddress, HostAgent, WorkspaceSession, process::is_process_descendant,
 };
 use patmat_proto::{
-    AgentReachability, AskAgentParams, AskFromInfo, AskResult, AskToInfo, CliManagementSessionInfo,
-    ClientKind, GetResultResult, ListAgentsParams, ListAgentsResult, ListTasksParams,
-    ListTasksResult, MAX_WAIT_SECONDS, ManageAuthorizeParams, ManageAuthorizeResult,
+    AgentReachability, AskAgentParams, AskFromInfo, AskResult, AskToInfo, CancelTaskResult,
+    CliManagementSessionInfo, ClientKind, GetResultResult, ListAgentsParams, ListAgentsResult,
+    ListTasksParams, ListTasksResult, MAX_WAIT_SECONDS, ManageAuthorizeParams,
+    ManageAuthorizeResult, ManageCancelTaskParams,
     ManageCliOperation, ManageConnectionInfo, ManageConnectionsParams, ManageConnectionsResult,
     ManageGetResultParams, ManagePairParams, ManagePairResult, ManageRevokeParams,
     ManageRevokeResult, ManageUpgradeParams, ManageUpgradeResult, ManagementAgentEntry,
@@ -50,15 +54,16 @@ use patmat_proto::{
     rpc_code,
 };
 use patmat_store::{
-    AskAdmission, DesktopAdmissionCheck, InstanceRecord, ManagementClientRecord, NewAskParams,
-    NewTaskMetaParams, PersistedAskRecord, QueueEnqueueMeta, SessionRecord, TaskHistoryFilter,
+    AskAdmission, CancelAuthority, CancelSelector, DesktopAdmissionCheck, InstanceRecord,
+    ManagementClientRecord, NewAskParams, NewTaskMetaParams, PersistedAskRecord, QueueEnqueueMeta,
+    SessionRecord, TaskHistoryFilter,
     constant_time_eq, sha256_bytes, sha256_hex,
 };
 use serde_json::Value;
 
 use crate::daemon::auto_result;
 use crate::daemon::dsh;
-use crate::daemon::handlers::get_result;
+use crate::daemon::handlers::get_result::{self, build_queue_tell_result};
 use crate::daemon::handlers::isolation;
 use crate::daemon::handlers::reply::persisted_to_request_record;
 use crate::daemon::handlers::who::collect_preserved_live_panes;
@@ -930,6 +935,32 @@ fn derive_cli_auth_binding(
                 PatmatError::new(ErrorCode::InternalError, e.to_string()).with_stage("auth")
             })?;
             Ok(("revoke", sha256_hex(&canonical), Some(summary)))
+        }
+        ManageCliOperation::CancelTask { args } => {
+            let id = args.id.as_deref().filter(|s| !s.is_empty());
+            let op_id = args.operation_id.as_deref().filter(|s| !s.is_empty());
+            let summary = match (id, op_id) {
+                (Some(req_id), None) => sanitize_non_empty(req_id, "id")?,
+                (None, Some(oid)) => sanitize_non_empty(oid, "operation_id")?,
+                (Some(_), Some(_)) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "cancel_task authorization accepts either id or operation_id, not both",
+                    )
+                    .with_stage("auth"));
+                }
+                (None, None) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "cancel_task authorization requires either id or operation_id",
+                    )
+                    .with_stage("auth"));
+                }
+            };
+            let canonical = serde_json::to_vec(args).map_err(|e| {
+                PatmatError::new(ErrorCode::InternalError, e.to_string()).with_stage("auth")
+            })?;
+            Ok(("cancel_task", sha256_hex(&canonical), Some(summary)))
         }
     }
 }
@@ -2188,19 +2219,19 @@ pub fn handle_manage_revoke(
     let rem_cell = RefCell::new(removal);
 
     let now = now_utc_ms();
-    let (revoked_at, disconnected_connections, credential_removed) = {
+    let outcome = {
         let mut store = state.store();
         #[cfg(feature = "test-support")]
         {
             if inject_commit_fault {
-                store.revoke_management_client_coordinated_with_commit_fault(
+                store.revoke_management_client_with_queue_coordinated_with_commit_fault(
                     &parsed.args.client_id,
                     now,
                     || rem_cell.borrow_mut().stage_remove(),
                     || rem_cell.borrow_mut().restore(),
                 )
             } else {
-                store.revoke_management_client_coordinated(
+                store.revoke_management_client_with_queue_coordinated(
                     &parsed.args.client_id,
                     now,
                     || rem_cell.borrow_mut().stage_remove(),
@@ -2210,7 +2241,7 @@ pub fn handle_manage_revoke(
         }
         #[cfg(not(feature = "test-support"))]
         {
-            store.revoke_management_client_coordinated(
+            store.revoke_management_client_with_queue_coordinated(
                 &parsed.args.client_id,
                 now,
                 || rem_cell.borrow_mut().stage_remove(),
@@ -2223,16 +2254,24 @@ pub fn handle_manage_revoke(
     rem_cell.into_inner().finish_committed();
     drop(_client_guard);
 
-    // Wake all active management waiters ONLY AFTER commit succeeds so any waiter owned by the
-    // revoked client re-checks registration state and exits with `credential_revoked` (Q22).
+    // Wake blocked waiters for cancelled tasks and all active management waiters ONLY AFTER commit
+    // succeeds, and nudge affected target workers so subsequent queued items proceed (#40 AC3/Q22).
+    for task_id in &outcome.cancelled_task_ids {
+        state.waiters.notify_ask(task_id);
+    }
     state.waiters.notify_all();
+    for target_id in &outcome.affected_target_instance_ids {
+        state.queue.nudge_target(target_id);
+    }
 
     let res = ManageRevokeResult {
         operation_id: parsed.operation_id,
         client_id: parsed.args.client_id,
-        revoked_at,
-        disconnected_connections,
-        credential_removed,
+        revoked_at: outcome.revoked_at,
+        disconnected_connections: outcome.disconnected_connections,
+        credential_removed: outcome.credential_removed,
+        cancelled_tasks: outcome.cancelled_task_ids.len(),
+        cancelled_task_ids: outcome.cancelled_task_ids,
     };
     serde_json::to_value(res).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
 }
@@ -3803,7 +3842,7 @@ fn handle_management_dispatch(
     //    re-verification of desktop pairing generation & active connection (F7).
     let admit_now = daemon_now_ms(&state.paths);
     let auth_scope = match caller.desktop_client.as_ref() {
-        Some(d) => format!("management_client:{}", d.client_id),
+        Some(d) => format_management_client_auth_scope(&d.client_id, d.paired_at),
         None => format!("management_cli:{}", caller.principal_id),
     };
     let (message_kind, task_kind, result_mode) = if is_send_message {
@@ -3820,7 +3859,7 @@ fn handle_management_dispatch(
         )
     };
     let target_cwd = fresh_target.raw.get("cwd").and_then(Value::as_str);
-    let target_codex_sid = auto_result::extract_codex_session_id_from_target(
+    let target_session_sid = auto_result::extract_transcript_session_id_from_target(
         &fresh_target.kind,
         Some(&target_inc),
         Some(&fresh_target.raw),
@@ -3848,7 +3887,7 @@ fn handle_management_dispatch(
         target_cwd,
         target_kind: Some(&fresh_target.kind),
         target_name: Some(&target_display),
-        codex_session_id: target_codex_sid.as_deref(),
+        codex_session_id: target_session_sid.as_deref(),
         input_marker: None,
         transcript_path: None,
         transcript_baseline_offset: None,
@@ -4034,6 +4073,8 @@ fn handle_management_dispatch(
                 defer_reason: None,
                 last_attempt_at: None,
                 target_paused_reason: None,
+                replaced_by: None,
+                cancel_reason: None,
                 task_kind: Some(task_kind.as_str().to_string()),
                 result_mode: Some(result_mode.as_str().to_string()),
                 result_source: Some(ResultSource::None.as_str().to_string()),
@@ -4049,6 +4090,7 @@ fn handle_management_dispatch(
                 record,
                 to_brief,
                 warnings: Vec::new(),
+                replaced_id: None,
             };
             serde_json::to_value(res)
                 .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
@@ -4096,6 +4138,8 @@ fn handle_management_dispatch(
                 defer_reason: defer_reason.map(|r| r.as_str().to_string()),
                 last_attempt_at,
                 target_paused_reason,
+                replaced_by: None,
+                cancel_reason: None,
                 task_kind: Some(task_kind.as_str().to_string()),
                 result_mode: Some(result_mode.as_str().to_string()),
                 result_source: Some(ResultSource::None.as_str().to_string()),
@@ -4111,6 +4155,7 @@ fn handle_management_dispatch(
                 record,
                 to_brief,
                 warnings: Vec::new(),
+                replaced_id: None,
             };
             serde_json::to_value(res)
                 .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
@@ -4294,6 +4339,7 @@ fn replay_manage_ask_outcome(
                         record,
                         to_brief,
                         warnings: Vec::new(),
+                        replaced_id: None,
                     };
                     return serde_json::to_value(res)
                         .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()));
@@ -4317,6 +4363,163 @@ fn replay_manage_ask_outcome(
         err = err.with_request_id(rid);
     }
     Err(RpcError::application(&err))
+}
+
+// ---------------------------------------------------------------------------
+// Management `cancel_task` (Phase 3 Issue #40: Full scope + explicit management CLI)
+// ---------------------------------------------------------------------------
+
+pub fn handle_manage_cancel_task(
+    state: &DaemonState,
+    client_kind: ClientKind,
+    ipc_conn_id: u64,
+    peer: PeerCreds,
+    transport: TransportChannel,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let _mut_guard = state
+        .try_enter_mutation()
+        .map_err(|e| RpcError::application(&e))?;
+
+    let parsed: ManageCancelTaskParams = serde_json::from_value(params).map_err(|e| {
+        RpcError::new(
+            rpc_code::INVALID_PARAMS,
+            format!("invalid management cancel_task parameters: {e}"),
+        )
+    })?;
+    if !is_id(IdKind::Operation, &parsed.operation_id) {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::InvalidArgument,
+                format!("invalid operation_id: {}", parsed.operation_id),
+            )
+            .with_stage("admission"),
+        ));
+    }
+
+    let lookup_id = parsed.args.id.as_deref().filter(|s| !s.is_empty());
+    let lookup_op = parsed
+        .args
+        .operation_id
+        .as_deref()
+        .filter(|s| !s.is_empty());
+    let selector = match (lookup_id, lookup_op) {
+        (Some(id), None) => {
+            validate_opaque_id(id).map_err(|e| RpcError::application(&e))?;
+            CancelSelector::MessageId(id)
+        }
+        (None, Some(op_id)) => {
+            if !is_id(IdKind::Operation, op_id) {
+                return Err(RpcError::application(
+                    &PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("invalid operation_id: {op_id}"),
+                    )
+                    .with_stage("input"),
+                ));
+            }
+            CancelSelector::OperationId(op_id)
+        }
+        (Some(_), Some(_)) => {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "cancel_task accepts either id or operation_id, not both",
+                )
+                .with_stage("input"),
+            ));
+        }
+        (None, None) => {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "cancel_task requires either id or operation_id",
+                )
+                .with_stage("input"),
+            ));
+        }
+    };
+
+    let canonical_args = serde_json::to_vec(&parsed.args)
+        .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
+    let expected_summary = lookup_id
+        .or(lookup_op)
+        .and_then(|s| sanitize_single_line(s).ok())
+        .filter(|s| !s.is_empty());
+    let caller = authorize_management_operation(
+        state,
+        client_kind,
+        ipc_conn_id,
+        peer,
+        transport,
+        &parsed.auth,
+        ManagementAuthRequest {
+            operation: ManagementOperation::CancelTask,
+            canonical_args: &canonical_args,
+            expected_target_summary: expected_summary.as_deref(),
+            wait_ask_id: None,
+            targets_subagent: false,
+        },
+    )
+    .map_err(|e| RpcError::application(&e))?;
+
+    let desktop_check = caller
+        .desktop_client
+        .as_ref()
+        .map(|d| DesktopAdmissionCheck {
+            client_id: &d.client_id,
+            expected_credential_hash: &d.credential_hash,
+            expected_paired_at: d.paired_at,
+            connection_id: &caller.connection_id,
+        });
+    let authority = CancelAuthority::ManagementFull {
+        actor_id: &caller.principal_id,
+        desktop_check: desktop_check.as_ref(),
+    };
+    let cancel_now = now_utc_ms();
+    #[cfg(feature = "test-support")]
+    let inject_fault =
+        crate::daemon::queue::take_test_queue_commit_fault(&state.paths, "cancel");
+    let cancelled = {
+        let mut store = state.store();
+        #[cfg(feature = "test-support")]
+        {
+            if inject_fault {
+                store.cancel_queue_item_with_commit_fault(selector, authority, cancel_now)
+            } else {
+                store.cancel_queue_item(selector, authority, cancel_now)
+            }
+        }
+        #[cfg(not(feature = "test-support"))]
+        {
+            store.cancel_queue_item(selector, authority, cancel_now)
+        }
+    }
+    .map_err(|e| RpcError::application(&e))?;
+
+    state.waiters.notify_ask(&cancelled.message_id);
+    state.queue.nudge_target(&cancelled.target_instance_id);
+
+    let res = CancelTaskResult {
+        id: cancelled.message_id,
+        operation_id: cancelled.operation_id,
+        message_kind: cancelled.message_kind.as_str().to_string(),
+        origin_class: cancelled.origin_class.as_str().to_string(),
+        from_type: cancelled.from_type,
+        from_id: cancelled.from_id,
+        target_host: cancelled.target_host,
+        target_session_id: cancelled.target_session_id,
+        target_instance_id: cancelled.target_instance_id,
+        target_address: cancelled.target_address,
+        subject: cancelled.subject,
+        delivery: DeliveryState::Failed.as_str().to_string(),
+        queue_state: QueueItemState::Cancelled.as_str().to_string(),
+        claim_state: SendClaimState::ConfirmedNotSent.as_str().to_string(),
+        cancelled_at: cancelled.cancelled_at,
+        cancelled_by: cancelled.cancelled_by,
+        reason: cancelled.reason,
+    };
+    serde_json::to_value(res).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
 }
 
 // ---------------------------------------------------------------------------
@@ -4438,6 +4641,13 @@ pub fn handle_manage_get_result(
             {
                 Some(rec) => rec,
                 None => {
+                    if let Ok(Some(item)) = store.get_queue_item(id) {
+                        if item.message_kind == QueueMessageKind::Tell
+                            && item.state != QueueItemState::Delivered
+                        {
+                            return serialize_manage_result(build_queue_tell_result(&store, &item));
+                        }
+                    }
                     return Err(RpcError::application(&classify_missing_manage_id(
                         &store, id,
                     )));
@@ -4794,26 +5004,34 @@ fn evaluate_manage_terminal(
                 record: persisted_to_request_record(ask),
                 error: None,
             }),
-            AutoResultKind::NoOutput => Some(GetResultResult {
-                record: persisted_to_request_record(ask),
-                error: Some(
-                    PatmatError::new(
-                        ErrorCode::NoReply,
-                        format!(
-                            "Codex turn for {} on {} finished with no new assistant output (no_output); explicit `patmat reply {}` remains open.",
-                            ask.id, ask.to_address, ask.id
-                        ),
-                    )
-                    .with_stage("result")
-                    .with_host(ask.to_host.as_str())
-                    .with_target(&ask.to_address)
-                    .with_request_id(&ask.id)
-                    .with_operation_id(&ask.operation_id)
-                    .with_recovery(ErrorRecovery::Waitable)
-                    .with_retry_safe(true)
-                    .normalized(),
-                ),
-            }),
+            AutoResultKind::NoOutput => {
+                let cli_label = match ask.task_meta.as_ref().and_then(|m| m.target_kind.as_deref()) {
+                    Some("codex") => "Codex",
+                    Some("agy") => "AGY",
+                    Some("claude") => "Claude",
+                    _ => "Task",
+                };
+                Some(GetResultResult {
+                    record: persisted_to_request_record(ask),
+                    error: Some(
+                        PatmatError::new(
+                            ErrorCode::NoReply,
+                            format!(
+                                "{cli_label} turn for {} on {} finished with no new assistant output (no_output); explicit `patmat reply {}` remains open.",
+                                ask.id, ask.to_address, ask.id
+                            ),
+                        )
+                        .with_stage("result")
+                        .with_host(ask.to_host.as_str())
+                        .with_target(&ask.to_address)
+                        .with_request_id(&ask.id)
+                        .with_operation_id(&ask.operation_id)
+                        .with_recovery(ErrorRecovery::Waitable)
+                        .with_retry_safe(true)
+                        .normalized(),
+                    ),
+                })
+            }
             AutoResultKind::Interrupted => Some(GetResultResult {
                 record: persisted_to_request_record(ask),
                 error: Some(
@@ -4866,29 +5084,93 @@ fn evaluate_manage_terminal(
         };
     }
     if ask.delivery == "failed" {
-        let code = match ask.delivery_host_code.as_deref() {
-            Some("agent_blocked" | "blocked") => ErrorCode::Blocked,
-            Some("target_gone" | "stale_instance")
-                if ask.queue_state.as_deref() == Some("ended_target_gone") =>
-            {
-                ErrorCode::TargetGone
+        if ask.queue_state.as_deref() == Some("replaced") {
+            let by_suffix = ask
+                .replaced_by
+                .as_deref()
+                .map(|new_id| format!(" by {new_id}"))
+                .unwrap_or_default();
+            let err = PatmatError::new(
+                ErrorCode::Replaced,
+                format!(
+                    "Ask {} to {} was replaced before delivery{by_suffix}; confirmed not delivered.",
+                    ask.id, ask.to_address
+                ),
+            )
+            .with_stage("delivery")
+            .with_host(ask.to_host.as_str())
+            .with_target(&ask.to_address)
+            .with_request_id(&ask.id)
+            .with_operation_id(&ask.operation_id)
+            .with_delivery(DeliveryCertainty::Failed)
+            .normalized();
+            return Some(GetResultResult {
+                record: persisted_to_request_record(ask),
+                error: Some(err),
+            });
+        }
+        if ask.queue_state.as_deref() == Some("cancelled") {
+            let reason = ask
+                .cancel_reason
+                .as_deref()
+                .or(ask.delivery_host_code.as_deref())
+                .unwrap_or("cancelled");
+            let msg = if reason == "credential_revoked" {
+                format!(
+                    "Ask {} to {} was cancelled before delivery because management authorization was revoked; confirmed not delivered.",
+                    ask.id, ask.to_address
+                )
+            } else {
+                format!(
+                    "Ask {} to {} was cancelled before delivery ({reason}); confirmed not delivered.",
+                    ask.id, ask.to_address
+                )
+            };
+            let err = PatmatError::new(ErrorCode::Cancelled, msg)
+                .with_stage("delivery")
+                .with_host(ask.to_host.as_str())
+                .with_target(&ask.to_address)
+                .with_request_id(&ask.id)
+                .with_operation_id(&ask.operation_id)
+                .with_delivery(DeliveryCertainty::Failed)
+                .normalized();
+            return Some(GetResultResult {
+                record: persisted_to_request_record(ask),
+                error: Some(err),
+            });
+        }
+        let ended_queued_target_gone = ask.queue_state.as_deref() == Some("ended_target_gone")
+            && matches!(
+                ask.delivery_host_code.as_deref(),
+                Some("target_gone" | "stale_instance")
+            );
+        let code = if ended_queued_target_gone {
+            ErrorCode::TargetGone
+        } else {
+            match ask.delivery_host_code.as_deref() {
+                Some("agent_blocked" | "blocked") => ErrorCode::Blocked,
+                _ => ErrorCode::DeliveryFailed,
             }
-            _ => ErrorCode::DeliveryFailed,
         };
-        let err = PatmatError::new(
-            code,
+        let msg = if ended_queued_target_gone {
+            format!(
+                "Target {} exited or was replaced before delivery of ask {}; confirmed not delivered.",
+                ask.to_address, ask.id
+            )
+        } else {
             format!(
                 "Delivery of ask {} to {} failed; confirmed not delivered.",
                 ask.id, ask.to_address
-            ),
-        )
-        .with_stage("delivery")
-        .with_host(ask.to_host.as_str())
-        .with_target(&ask.to_address)
-        .with_request_id(&ask.id)
-        .with_operation_id(&ask.operation_id)
-        .with_delivery(DeliveryCertainty::Failed)
-        .with_next_step(GUIDANCE_FAILED);
+            )
+        };
+        let err = PatmatError::new(code, msg)
+            .with_stage("delivery")
+            .with_host(ask.to_host.as_str())
+            .with_target(&ask.to_address)
+            .with_request_id(&ask.id)
+            .with_operation_id(&ask.operation_id)
+            .with_delivery(DeliveryCertainty::Failed)
+            .with_next_step(GUIDANCE_FAILED);
         return Some(GetResultResult {
             record: persisted_to_request_record(ask),
             error: Some(err),
@@ -5053,6 +5335,8 @@ mod tests {
             to: "herdr/alpha/db@w1:p2".into(),
             subject: Some("Check".into()),
             body: "hello".into(),
+            replace: false,
+            replace_id: None,
         };
         let (verb, digest, summary) = derive_cli_auth_binding(&ManageCliOperation::Ask {
             args: ask_args.clone(),
@@ -5068,6 +5352,8 @@ mod tests {
                 to: "   ".into(),
                 subject: None,
                 body: "x".into(),
+                replace: false,
+                replace_id: None,
             },
         };
         assert_eq!(

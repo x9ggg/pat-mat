@@ -360,14 +360,20 @@ pub fn handle_peek_agent(
     // 2b. `dsh` runs over ACP stdio (never pane screen/keys): return non-screen status safely
     //     without issuing any pane `prompt_id` or invoking `read_screen`.
     if target.is_dsh(state) {
-        let (turn, turn_state, terminal_outcome, ask_id, turn_origin, elapsed_ms) =
-            load_target_turn_context(
-                state,
-                &target.inst.instance_id,
-                target.parent_instance_id.is_some(),
-                host_seq,
-                now,
-            );
+        let TargetTurnContext {
+            turn,
+            turn_state,
+            terminal_outcome,
+            ask_id,
+            turn_origin,
+            elapsed_ms,
+        } = load_target_turn_context(
+            state,
+            &target.inst.instance_id,
+            target.parent_instance_id.is_some(),
+            host_seq,
+            now,
+        );
         let screen = ScreenAssessment {
             input_state: InputState::Unknown,
             prompt_kind: ScreenPromptKind::None,
@@ -582,8 +588,14 @@ pub fn handle_peek_agent(
         });
         (t, ts, out, origin, aid, el, wo, prog)
     } else {
-        let (t, ts, out, aid, origin, el) =
-            load_target_turn_context(state, &target.inst.instance_id, false, host_seq, sync_now);
+        let TargetTurnContext {
+            turn: t,
+            turn_state: ts,
+            terminal_outcome: out,
+            ask_id: aid,
+            turn_origin: origin,
+            elapsed_ms: el,
+        } = load_target_turn_context(state, &target.inst.instance_id, false, host_seq, sync_now);
         let wo = if ts == Some(ManagedTurnState::Stopping) {
             WaitingOn::Child
         } else if extracted.blocking.is_some() || target.disc.host_agent.status == "blocked" {
@@ -764,20 +776,22 @@ pub fn handle_peek_agent(
     serde_json::to_value(result).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
 }
 
+struct TargetTurnContext {
+    turn: Option<i64>,
+    turn_state: Option<ManagedTurnState>,
+    terminal_outcome: Option<ManagedTurnOutcome>,
+    ask_id: Option<String>,
+    turn_origin: Option<String>,
+    elapsed_ms: Option<i64>,
+}
+
 fn load_target_turn_context(
     state: &DaemonState,
     instance_id: &str,
     is_subagent: bool,
     host_seq: Option<i64>,
     now_ms: i64,
-) -> (
-    Option<i64>,
-    Option<ManagedTurnState>,
-    Option<ManagedTurnOutcome>,
-    Option<String>,
-    Option<String>,
-    Option<i64>,
-) {
+) -> TargetTurnContext {
     if is_subagent {
         let store = state.store();
         let latest = store
@@ -785,23 +799,23 @@ fn load_target_turn_context(
             .ok()
             .flatten();
         let ask_id = latest.as_ref().map(|m| m.ask_id.clone());
-        let origin = ask_id
+        let turn_origin = ask_id
             .as_deref()
             .and_then(|aid| store.get_ask_origin_type(aid).ok().flatten());
-        let elapsed = latest.as_ref().map(|m| {
+        let elapsed_ms = latest.as_ref().map(|m| {
             m.closed_at
                 .unwrap_or(now_ms)
                 .saturating_sub(m.started_at)
                 .max(0)
         });
-        (
-            latest.as_ref().map(|m| m.turn),
-            latest.as_ref().map(|m| m.state),
-            latest.as_ref().and_then(|m| m.terminal_outcome),
+        TargetTurnContext {
+            turn: latest.as_ref().map(|m| m.turn),
+            turn_state: latest.as_ref().map(|m| m.state),
+            terminal_outcome: latest.as_ref().and_then(|m| m.terminal_outcome),
             ask_id,
-            origin,
-            elapsed,
-        )
+            turn_origin,
+            elapsed_ms,
+        }
     } else {
         let stopping_entry = state.main_turn_stops.get(instance_id);
         let turn_state = stopping_entry.as_ref().map(|_| ManagedTurnState::Stopping);
@@ -816,12 +830,19 @@ fn load_target_turn_context(
             .as_ref()
             .map(|a| a.ask_id.clone())
             .or_else(|| stopping_entry.as_ref().and_then(|s| s.ask_id.clone()));
-        let origin = active_ask.as_ref().map(|a| a.from_type.clone());
-        let elapsed = active_ask
+        let turn_origin = active_ask.as_ref().map(|a| a.from_type.clone());
+        let elapsed_ms = active_ask
             .as_ref()
             .map(|a| now_ms.saturating_sub(a.created_at).max(0));
         let turn = host_seq.or_else(|| stopping_entry.and_then(|s| s.host_seq));
-        (turn, turn_state, None, ask_id, origin, elapsed)
+        TargetTurnContext {
+            turn,
+            turn_state,
+            terminal_outcome: None,
+            ask_id,
+            turn_origin,
+            elapsed_ms,
+        }
     }
 }
 

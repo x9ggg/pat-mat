@@ -1254,14 +1254,14 @@ fn ac1_dual_entry_peek_and_turn_scoped_interrupt_herdr_and_hc() {
             "send_message",
             "interrupt_agent",
             "answer_dialog",
-            "list_tasks"
+            "list_tasks",
+            "cancel_task"
         ]
     );
     for unimpl in [
         "start_agent",
         "rename_agent",
         "close_agent",
-        "cancel_task",
         "resolve_delivery",
     ] {
         let resp = claude_mcp.call_tool(3, unimpl, json!({}));

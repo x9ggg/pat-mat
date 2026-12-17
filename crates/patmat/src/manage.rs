@@ -37,15 +37,15 @@ use patmat_core::projection::{
 };
 use patmat_proto::{
     AnswerDialogArgs, AnswerDialogParams, AnswerDialogResult, AskAgentParams, AskArgs, AskResult,
-    ClientKind, DEFAULT_STOP_TIMEOUT_SECONDS, GetResultArgs, GetResultResult, InterruptAgentArgs,
-    InterruptAgentParams, InterruptAgentResult, ListAgentsParams, ListAgentsResult, ListTasksArgs,
-    ListTasksParams, ListTasksResult, MAX_STOP_TIMEOUT_SECONDS, MAX_WAIT_SECONDS,
-    ManageAuthorizeParams, ManageAuthorizeResult, ManageCliOperation, ManageConnectionsParams,
-    ManageConnectionsResult, ManageGetResultParams, ManagePairArgs, ManagePairParams,
-    ManagePairResult, ManageRevokeArgs, ManageRevokeParams, ManageRevokeResult, ManageUpgradeArgs,
-    ManageUpgradeParams, ManageUpgradeResult, ManagementAuth, ManagementScope, PeekAgentArgs,
-    PeekAgentParams, PeekAgentResult, SendMessageArgs, SendMessageParams, SessionDiscoveryStatus,
-    capability,
+    CancelTaskArgs, CancelTaskResult, ClientKind, DEFAULT_STOP_TIMEOUT_SECONDS, GetResultArgs,
+    GetResultResult, InterruptAgentArgs, InterruptAgentParams, InterruptAgentResult,
+    ListAgentsParams, ListAgentsResult, ListTasksArgs, ListTasksParams, ListTasksResult,
+    MAX_STOP_TIMEOUT_SECONDS, MAX_WAIT_SECONDS, ManageAuthorizeParams, ManageAuthorizeResult,
+    ManageCancelTaskParams, ManageCliOperation, ManageConnectionsParams, ManageConnectionsResult,
+    ManageGetResultParams, ManagePairArgs, ManagePairParams, ManagePairResult, ManageRevokeArgs,
+    ManageRevokeParams, ManageRevokeResult, ManageUpgradeArgs, ManageUpgradeParams,
+    ManageUpgradeResult, ManagementAuth, ManagementScope, PeekAgentArgs, PeekAgentParams,
+    PeekAgentResult, SendMessageArgs, SendMessageParams, SessionDiscoveryStatus, capability,
 };
 #[cfg(feature = "test-support")]
 use serde::Deserialize;
@@ -3205,6 +3205,24 @@ pub fn call_desktop_answer_dialog(
         .map_err(|err| attach_uncertain_manage_control_op(err, &op_id, "answer_dialog"))
 }
 
+pub fn call_desktop_cancel_task(
+    auth: ManagementAuth,
+    args: CancelTaskArgs,
+) -> Result<CancelTaskResult, PatmatError> {
+    let paths = RuntimePaths::resolve()?;
+    let mut client = DaemonClient::connect_or_start(&paths, ClientKind::ManageMcp)?;
+    client.require_capability(capability::QUEUE_CONTROL_V1, "cancel_task")?;
+    let op_id = format_id(IdKind::Operation, random_16());
+    let params = ManageCancelTaskParams {
+        operation_id: op_id.clone(),
+        auth,
+        args,
+    };
+    client
+        .call_with_timeout("cancel_task", &params, MANAGE_ADMIN_IPC_TIMEOUT)
+        .map_err(|err| attach_uncertain_manage_op(err, &op_id))
+}
+
 // ---------------------------------------------------------------------------
 // Explicit Management CLI (`patmat manage ...`, rulings Q21, Q22, Q23)
 // ---------------------------------------------------------------------------
@@ -3213,7 +3231,7 @@ pub fn run_manage(args: &[String]) -> i32 {
     if args.is_empty() {
         let err = PatmatError::new(
             ErrorCode::Usage,
-            "usage: patmat manage <who|peek|ask|send|interrupt|answer|tasks|result|pair|upgrade|connections|revoke|session|desktop-plan> ...",
+            "usage: patmat manage <who|peek|ask|send|interrupt|answer|tasks|result|cancel|pair|upgrade|connections|revoke|session|desktop-plan> ...",
         )
         .normalized();
         eprintln!("{}", err.cli_text());
@@ -3249,6 +3267,7 @@ pub fn run_manage(args: &[String]) -> i32 {
         "answer" => run_manage_answer(&args[1..]),
         "tasks" => run_manage_tasks(&args[1..]),
         "result" => run_manage_result(&args[1..]),
+        "cancel" | "cancel-task" | "cancel_task" => run_manage_cancel(&args[1..]),
         "pair" => run_manage_pair(&args[1..]),
         "upgrade" => run_manage_upgrade(&args[1..]),
         "connections" => run_manage_connections(&args[1..]),
@@ -3259,7 +3278,7 @@ pub fn run_manage(args: &[String]) -> i32 {
             let err = PatmatError::new(
                 ErrorCode::Usage,
                 format!(
-                    "manage: unknown subcommand {other} (expected who, peek, ask, send, interrupt, answer, tasks, result, pair, upgrade, connections, revoke, session, desktop-plan)"
+                    "manage: unknown subcommand {other} (expected who, peek, ask, send, interrupt, answer, tasks, result, cancel, pair, upgrade, connections, revoke, session, desktop-plan)"
                 ),
             )
             .with_next_step("Run `patmat manage --help` for usage.")
@@ -3273,7 +3292,7 @@ pub fn run_manage(args: &[String]) -> i32 {
 fn print_manage_help(sub: &str) {
     let text = match sub {
         "manage" => "\
-usage: patmat manage <who|peek|ask|send|interrupt|answer|tasks|result|pair|upgrade|connections|revoke|session|desktop-plan> [options]
+usage: patmat manage <who|peek|ask|send|interrupt|answer|tasks|result|cancel|pair|upgrade|connections|revoke|session|desktop-plan> [options]
 
 Explicit cross-session management CLI (works in plain terminals and inside herdr/Herdr app
 without borrowing any pane's agent identity). Every live operation requires local macOS user
@@ -3290,6 +3309,7 @@ Subcommands:
   answer        Answer a recognized blocking dialog using a one-shot daemon-issued prompt_id and structured choice
   tasks         List in-flight and historical cross-entry tasks (summary by default; read full body with `result`)
   result        Query status/reply/auto-result of a task by `<id>` or `--operation`
+  cancel        Cancel any unstarted queued task by `<id>` or `--operation`
   pair          Pair a macOS Desktop app for `patmat-manage` MCP access
   upgrade       Explicitly confirm upgrading one paired Desktop client from legacy 3-tool scope to Phase 3 scope
   connections   List paired/revoked Desktop management clients, scope, and active connections
@@ -3301,6 +3321,26 @@ Run `patmat manage <subcommand> --help` for options, `--` rules, and common fail
 Common failures:
   exit 2 (usage)        `--yes` / `-y` passed (forbidden for management auth)
   exit 9 (auth_denied)  Local user authentication cancelled or failed",
+
+        "cancel" => "\
+usage: patmat manage cancel <id> [--json] [--help]
+       patmat manage cancel --operation <operation_id> [--json] [--help]
+
+Cancel any unstarted queued task (`ask` or `tell`) before delivery begins.
+Uses an active bound CLI management session or requires local user authentication.
+Once delivery has started (`sending`), outcome is unknown, or the task is running, cancellation
+fails cleanly without falsely reporting cancelled and guides to interrupt instead.
+
+Options:
+  --operation OP_ID  Cancel by `op_<hex>` operation ID instead of message `<id>`
+  --json             Emit structured JSON output
+  --                 End option parsing; next argument is `<id>`
+  -h, --help         Show this help message (never triggers auth)
+
+Common failures:
+  exit 5 (unknown_id)     Task ID not found
+  exit 9 (auth_denied)    Local user authentication cancelled
+  exit 11 (cannot_cancel) Delivery already started, unknown, running, or already terminal",
 
         "who" => "\
 usage: patmat manage who [--poll] [--json] [--help]
@@ -4665,6 +4705,8 @@ fn run_manage_dispatch(args: &[String], is_send: bool) -> i32 {
                 to: to.clone(),
                 subject: subject.clone(),
                 body: body.clone(),
+                replace: false,
+                replace_id: None,
             },
         }
     };
@@ -4702,7 +4744,13 @@ fn run_manage_dispatch(args: &[String], is_send: bool) -> i32 {
         let params = AskAgentParams {
             operation_id: op_id.clone(),
             auth: dispatch_auth,
-            args: AskArgs { to, subject, body },
+            args: AskArgs {
+                to,
+                subject,
+                body,
+                replace: false,
+                replace_id: None,
+            },
         };
         client
             .call_with_timeout("ask_agent", &params, MANAGE_ASK_IPC_TIMEOUT)
@@ -5986,10 +6034,181 @@ fn run_manage_revoke(args: &[String]) -> i32 {
                 let doc = json!({ "ok": true, "data": res, "warnings": [] });
                 println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
             } else {
-                println!(
-                    "Revoked {} (disconnected {} active connection(s), credential_removed={}).",
-                    res.client_id, res.disconnected_connections, res.credential_removed
-                );
+                if res.cancelled_tasks > 0 {
+                    println!(
+                        "Revoked {} (disconnected {} active connection(s), credential_removed={}, cancelled_tasks={}).",
+                        res.client_id,
+                        res.disconnected_connections,
+                        res.credential_removed,
+                        res.cancelled_tasks
+                    );
+                } else {
+                    println!(
+                        "Revoked {} (disconnected {} active connection(s), credential_removed={}).",
+                        res.client_id, res.disconnected_connections, res.credential_removed
+                    );
+                }
+            }
+            0
+        }
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            err.exit_code
+        }
+    }
+}
+
+fn run_manage_cancel(args: &[String]) -> i32 {
+    let want_json_hint = want_json_flag(args);
+    let mut as_json = false;
+    let mut id: Option<String> = None;
+    let mut operation_id: Option<String> = None;
+    let mut after_sep = false;
+    let mut i = 0;
+    while i < args.len() {
+        if !after_sep {
+            match args[i].as_str() {
+                "--" => {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    print_manage_help("cancel");
+                    return 0;
+                }
+                "--json" => {
+                    as_json = true;
+                    i += 1;
+                    continue;
+                }
+                "--operation" => {
+                    if i + 1 >= args.len() || args[i + 1].is_empty() {
+                        let err = PatmatError::new(ErrorCode::Usage, "--operation needs a value");
+                        print_manage_err(&err, want_json_hint);
+                        return err.exit_code;
+                    }
+                    if operation_id.is_some() {
+                        let err = PatmatError::new(
+                            ErrorCode::Usage,
+                            "manage cancel: duplicate --operation flag",
+                        );
+                        print_manage_err(&err, want_json_hint);
+                        return err.exit_code;
+                    }
+                    operation_id = Some(args[i + 1].clone());
+                    i += 2;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    let err = PatmatError::new(
+                        ErrorCode::Usage,
+                        format!("manage cancel: unknown argument {other}"),
+                    )
+                    .with_next_step("Run `patmat manage cancel --help` for usage.");
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                }
+                _ => {}
+            }
+        }
+        if id.is_some() {
+            let err = PatmatError::new(
+                ErrorCode::Usage,
+                "usage: patmat manage cancel <id> [--json] | patmat manage cancel --operation <op_id> [--json]",
+            );
+            print_manage_err(&err, want_json_hint);
+            return err.exit_code;
+        }
+        id = Some(args[i].clone());
+        i += 1;
+    }
+
+    match (id.as_deref(), operation_id.as_deref()) {
+        (Some(req_id), None) => {
+            if let Err(err) = validate_opaque_id(req_id) {
+                print_manage_err(&err, as_json);
+                return err.exit_code;
+            }
+        }
+        (None, Some(op_id)) => {
+            if !is_id(IdKind::Operation, op_id) {
+                let err = PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("manage cancel: invalid operation_id {op_id}"),
+                )
+                .with_stage("input");
+                print_manage_err(&err, as_json);
+                return err.exit_code;
+            }
+        }
+        (Some(_), Some(_)) => {
+            let err = PatmatError::new(
+                ErrorCode::Usage,
+                "manage cancel: specify either <id> or --operation <op_id>, not both",
+            );
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+        (None, None) => {
+            let err = PatmatError::new(
+                ErrorCode::Usage,
+                "usage: patmat manage cancel <id> [--json] | patmat manage cancel --operation <op_id> [--json]",
+            );
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    }
+
+    let cancel_args = CancelTaskArgs { id, operation_id };
+    let paths = match RuntimePaths::resolve() {
+        Ok(p) => p,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    let mut client = match DaemonClient::connect_or_start(&paths, ClientKind::ManageCli) {
+        Ok(c) => c,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    if let Err(err) = client.require_capability(capability::QUEUE_CONTROL_V1, "manage cancel") {
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    }
+    let (auth, _) = match authorize_cli_or_session(
+        &mut client,
+        ManageCliOperation::CancelTask {
+            args: cancel_args.clone(),
+        },
+        false,
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+
+    let op_id = format_id(IdKind::Operation, random_16());
+    let params = ManageCancelTaskParams {
+        operation_id: op_id.clone(),
+        auth,
+        args: cancel_args,
+    };
+    match client
+        .call_with_timeout::<_, CancelTaskResult>("cancel_task", &params, MANAGE_ADMIN_IPC_TIMEOUT)
+        .map_err(|err| attach_uncertain_manage_op(err, &op_id))
+    {
+        Ok(res) => {
+            if as_json {
+                let doc = json!({ "ok": true, "data": res, "warnings": [] });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            } else {
+                println!("{}", res.cli_line());
             }
             0
         }

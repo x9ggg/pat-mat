@@ -238,16 +238,16 @@ pub(crate) struct PendingManagedTurn {
     pub turn: i64,
 }
 
-/// Atomically enforce ADR 0006 single-layer sub-agent isolation and single-open-turn constraints
-/// inside `admit_ask_inner`'s `BEGIN IMMEDIATE` transaction BEFORE creating `operations`/`asks`.
+/// Atomically enforce ADR 0006 single-layer sub-agent isolation inside an `ask` admission
+/// transaction (`BEGIN IMMEDIATE`) BEFORE pending-slot inspection or turn allocation.
 ///
-/// Returns `Ok(Some(PendingManagedTurn))` iff this ask is a parent -> own-child managed turn
-/// on `schema_version >= 2`; returns `Ok(None)` for ordinary peer/management asks or v1 stores.
-pub(crate) fn prepare_managed_turn_in_tx(
+/// Returns `Ok(Some(parent_instance_id))` iff `req.to_instance_id` is an active sub-agent owned
+/// by `req.from_id`; returns `Ok(None)` iff `req.to_instance_id` is an ordinary main agent.
+pub(crate) fn enforce_ask_isolation_in_tx(
     tx: &Transaction<'_>,
     schema_version: i64,
     req: &NewAskParams<'_>,
-) -> Result<Option<PendingManagedTurn>, PatmatError> {
+) -> Result<Option<String>, PatmatError> {
     // 1. Sub-agents (including unbound `spawn_reservations`) are strictly forbidden from initiating any `ask`.
     if req.from_type == "agent" {
         let caller_is_child: bool = tx
@@ -337,6 +337,17 @@ pub(crate) fn prepare_managed_turn_in_tx(
         .with_target(req.to_address));
     }
 
+    Ok(Some(parent_id))
+}
+
+/// Enforce single-open-turn / pending-management / paused-queue constraints and allocate the next
+/// strictly monotonic managed turn number for a verified parent -> own-child ask.
+pub(crate) fn allocate_managed_turn_in_tx(
+    tx: &Transaction<'_>,
+    schema_version: i64,
+    req: &NewAskParams<'_>,
+    parent_id: &str,
+) -> Result<Option<PendingManagedTurn>, PatmatError> {
     if schema_version < 2 {
         return Ok(None);
     }
@@ -367,9 +378,26 @@ pub(crate) fn prepare_managed_turn_in_tx(
 
     Ok(Some(PendingManagedTurn {
         child_instance_id: req.to_instance_id.to_string(),
-        parent_instance_id: parent_id,
+        parent_instance_id: parent_id.to_string(),
         turn: next_turn,
     }))
+}
+
+/// Atomically enforce ADR 0006 single-layer sub-agent isolation and single-open-turn constraints
+/// inside `admit_ask_inner`'s `BEGIN IMMEDIATE` transaction BEFORE creating `operations`/`asks`.
+///
+/// Returns `Ok(Some(PendingManagedTurn))` iff this ask is a parent -> own-child managed turn
+/// on `schema_version >= 2`; returns `Ok(None)` for ordinary peer/management asks or v1 stores.
+#[allow(dead_code)]
+pub(crate) fn prepare_managed_turn_in_tx(
+    tx: &Transaction<'_>,
+    schema_version: i64,
+    req: &NewAskParams<'_>,
+) -> Result<Option<PendingManagedTurn>, PatmatError> {
+    let Some(parent_id) = enforce_ask_isolation_in_tx(tx, schema_version, req)? else {
+        return Ok(None);
+    };
+    allocate_managed_turn_in_tx(tx, schema_version, req, &parent_id)
 }
 
 /// Insert the prepared `managed_turns` row inside `admit_ask_inner` right after `asks` is inserted.

@@ -235,6 +235,9 @@ case "${1:-}" in
         jq -cn --arg p "$target" --arg t "$text" '{pane:$p, text:$t}' >>"$state/deliveries"
         printf '{"result":{"ok":true}}\n'
         ;;
+      read)
+        printf '\033[1m›\033[0m \033[2mAsk to do anything\033[0m\n  ? for shortcuts\n'
+        ;;
       start)
         name=$1; kind=""; pane=""; shift
         while [ $# -gt 0 ]; do
