@@ -246,6 +246,64 @@ test_mcp_me_and_who_filters() {
   assert_eq "invalid_argument" "$(printf '%s\n' "$out" | sed -n '3p' | jq -r '.result.structuredContent.error.code')"
 }
 
+test_mcp_restricted_private_relay_and_host_forbid_and_redacted_log() {
+  seed_mcp_herdr
+  cat >"$PATMAT_CONFIG_DIR/config.toml" <<'EOF'
+[relay]
+enabled = true
+allowed_hosts = ["herdr"]
+EOF
+  chmod 600 "$PATMAT_CONFIG_DIR/config.toml"
+
+  PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" "$PATMAT" daemon start --json >/dev/null
+  local mac_key
+  mac_key=$(jq -r '.mac_key_hex' "$PATMAT_STATE_DIR/relay/relay.json")
+  [ "${#mac_key}" -eq 64 ] || fail "expected 64-hex relay mac_key_hex"
+
+  local log_file="$TEST_SANDBOX/mcp-relay.log"
+  local sentinel="MCP_RELAY_BODY_SENTINEL_7c2e9f1a"
+  local ask_out ask_id rep_out res_out
+  ask_out=$(printf '%s\n' \
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"ask\",\"arguments\":{\"to\":\"db\",\"subject\":\"RelayCheck\",\"body\":\"$sentinel\"}}}" \
+    | PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+      PATMAT_TEST_RESTRICT_DIRECT_IPC=1 PATMAT_MCP_LOG="$log_file" "$PATMAT" mcp)
+  assert_eq "false" "$(jq -r '.result.isError' <<<"$ask_out")" "restricted MCP ask over host-permitted relay must succeed"
+  ask_id=$(jq -r '.result.structuredContent.data.id' <<<"$ask_out")
+  [ -n "$ask_id" ] && [ "$ask_id" != "null" ] || fail "expected ask id from restricted MCP relay ask"
+
+  rep_out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p2 \
+    PATMAT_TEST_RESTRICT_DIRECT_IPC=1 "$PATMAT" reply "$ask_id" <<<"Reply_$sentinel")
+  assert_contains "$rep_out" "Delivered reply $ask_id"
+
+  res_out=$(printf '%s\n' \
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"get_result\",\"arguments\":{\"id\":\"$ask_id\",\"wait_seconds\":2}}}" \
+    | PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+      PATMAT_TEST_RESTRICT_DIRECT_IPC=1 PATMAT_MCP_LOG="$log_file" "$PATMAT" mcp)
+  assert_eq "false" "$(jq -r '.result.isError' <<<"$res_out")"
+  assert_eq "Reply_$sentinel" "$(jq -r '.result.structuredContent.data.reply.body' <<<"$res_out")"
+
+  local mcp_log daemon_log
+  mcp_log=$(cat "$log_file")
+  daemon_log=$(cat "$PATMAT_STATE_DIR/logs/daemon.log")
+  assert_not_contains "$mcp_log" "$sentinel" "MCP log must not leak message body"
+  assert_not_contains "$mcp_log" "$mac_key" "MCP log must not leak relay HMAC key"
+  assert_not_contains "$daemon_log" "$sentinel" "daemon log must not leak message body"
+  assert_not_contains "$daemon_log" "$mac_key" "daemon log must not leak relay HMAC key"
+
+  # Restart with relay forbidden (removed config) -> restricted MCP MUST fail explicitly with not_authorized.
+  PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" "$PATMAT" daemon stop --json >/dev/null
+  rm -f "$PATMAT_CONFIG_DIR/config.toml"
+  PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" "$PATMAT" daemon start --json >/dev/null
+
+  local forbid_out
+  forbid_out=$(printf '%s\n' \
+    '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"who","arguments":{}}}' \
+    | PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+      PATMAT_TEST_RESTRICT_DIRECT_IPC=1 "$PATMAT" mcp)
+  assert_eq "true" "$(jq -r '.result.isError' <<<"$forbid_out")" "restricted MCP when host forbids relay must fail"
+  assert_eq "not_authorized" "$(jq -r '.result.structuredContent.error.code' <<<"$forbid_out")"
+}
+
 echo "Running MCP server tests..."
 run_test "mcp_resilience_and_protocol" test_mcp_resilience_and_protocol
 run_test "mcp_tools_list_env_gating" test_mcp_tools_list_env_gating
@@ -255,6 +313,7 @@ run_test "mcp_codex_thread_id_and_hc_spawn_block" test_mcp_codex_thread_id_and_h
 run_test "mcp_log_file_and_version" test_mcp_log_file_and_version
 run_test "mcp_and_cli_result_query_and_wait" test_mcp_and_cli_result_query_and_wait
 run_test "mcp_me_and_who_filters" test_mcp_me_and_who_filters
+run_test "mcp_restricted_private_relay_and_host_forbid_and_redacted_log" test_mcp_restricted_private_relay_and_host_forbid_and_redacted_log
 
 printf 'MCP tests: %d run, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
 [ "$TESTS_FAILED" -eq 0 ]

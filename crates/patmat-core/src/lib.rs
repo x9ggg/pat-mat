@@ -22,6 +22,7 @@ pub mod roster;
 pub mod screen;
 pub mod service;
 pub mod spawn;
+pub mod transport;
 pub mod worktree;
 
 pub use answer::{
@@ -43,6 +44,7 @@ pub use readiness::{
     ContextInjectionStrategy, ContextInjectionSummary, StartupIdentityStage, StartupReadinessKind,
 };
 pub use screen::{InputState, ScreenAssessment, ScreenPromptKind};
+pub use transport::{HostRelayPolicy, NetworkConfig, RelayConfig, TransportChannel};
 
 /// Product version shared by the shim, the Rust executable, the daemon and MCP `serverInfo`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

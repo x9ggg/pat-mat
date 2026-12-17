@@ -3,14 +3,16 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_core::ids::hex;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 /// Verified kernel-reported peer credentials for a connected Unix socket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,6 +154,47 @@ impl FlockGuard {
             .with_stage("daemon"));
         }
     }
+}
+
+/// Fill 32 bytes from the OS CSPRNG (for 256-bit HMAC keys and bearer tokens).
+pub fn random_32() -> [u8; 32] {
+    let mut buf = [0u8; 32];
+    getrandom::fill(&mut buf).expect("OS CSPRNG failure");
+    buf
+}
+
+/// Standard RFC 2104 HMAC-SHA256 over `data` using `key`.
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let hashed = Sha256::digest(key);
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut o_key_pad = [0x5cu8; BLOCK_SIZE];
+    let mut i_key_pad = [0x36u8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        o_key_pad[i] ^= key_block[i];
+        i_key_pad[i] ^= key_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(i_key_pad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(o_key_pad);
+    outer.update(inner_hash);
+    outer.finalize().into()
+}
+
+/// Lowercase 64-char hex HMAC-SHA256 tag.
+pub fn hmac_sha256_hex(key: &[u8], data: &[u8]) -> String {
+    hex(&hmac_sha256(key, data))
 }
 
 /// Fill 16 bytes from the OS CSPRNG.
@@ -331,6 +374,79 @@ pub fn is_peer_disconnected(fd: libc::c_int) -> bool {
     false
 }
 
+/// Non-blocking check returning `true` iff `lease_path` is a private `0600` same-UID regular
+/// non-symlink file currently exclusively `flock`-locked by a live requester process (Issue #48).
+///
+/// The OS kernel automatically releases `flock` when the requester exits, cancels, or is `SIGKILL`ed,
+/// so a non-blocking `LOCK_EX | LOCK_NB` acquisition succeeding immediately proves the requester is gone.
+pub fn is_relay_lease_held(lease_path: &Path, expected_uid: u32) -> bool {
+    let Ok(meta) = fs::symlink_metadata(lease_path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink()
+        || !meta.file_type().is_file()
+        || meta.uid() != expected_uid
+        || (meta.permissions().mode() & 0o077) != 0
+    {
+        return false;
+    }
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(lease_path)
+    else {
+        return false;
+    };
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        // Acquired lock => requester no longer holds it; release immediately on drop.
+        return false;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK)
+}
+
+/// Transport-agnostic requester disconnect / expiry probe passed into waiting daemon handlers
+/// (`get_result --wait`, pending `spawn` wait) so Direct IPC, Loopback HTTP, and Private File-Relay
+/// all release daemon waiter slots immediately upon client exit or cancellation (Issue #48).
+#[derive(Clone, Debug)]
+pub enum PeerDisconnectProbe {
+    /// Connected stream socket (Unix domain socket or loopback TCP socket).
+    SocketFd(libc::c_int),
+    /// Private file-relay requester `flock` lease file + expiry deadline.
+    RelayLease {
+        lease_path: PathBuf,
+        expected_uid: u32,
+        expires_at_ms: i64,
+    },
+}
+
+impl PeerDisconnectProbe {
+    pub fn is_disconnected(&self, paths: &crate::paths::RuntimePaths) -> bool {
+        match self {
+            PeerDisconnectProbe::SocketFd(fd) => is_peer_disconnected(*fd),
+            PeerDisconnectProbe::RelayLease {
+                lease_path,
+                expected_uid,
+                expires_at_ms,
+            } => {
+                if daemon_now_ms(paths) > *expires_at_ms {
+                    return true;
+                }
+                !is_relay_lease_held(lease_path, *expected_uid)
+            }
+        }
+    }
+
+    /// Return the underlying socket FD when this probe is a connected direct socket (`None` on relay).
+    pub fn raw_socket_fd(&self) -> Option<libc::c_int> {
+        match self {
+            PeerDisconnectProbe::SocketFd(fd) => Some(*fd),
+            PeerDisconnectProbe::RelayLease { .. } => None,
+        }
+    }
+}
+
 /// Non-blocking probe checking whether a write-end pipe/socket fd (e.g. `STDOUT_FILENO`) has no
 /// remaining reader (`POLLHUP` / `POLLERR` / `POLLNVAL`).
 pub fn is_write_fd_closed(fd: libc::c_int) -> bool {
@@ -398,5 +514,32 @@ mod tests {
         assert!(wait_until(Duration::from_secs(1), || {
             is_write_fd_closed(wfd.as_raw_fd())
         }));
+    }
+
+    #[test]
+    fn hmac_sha256_matches_rfc4231_test_vectors() {
+        // RFC 4231 Test Case 1
+        let key1 = [0x0bu8; 20];
+        let data1 = b"Hi There";
+        assert_eq!(
+            hmac_sha256_hex(&key1, data1),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+
+        // RFC 4231 Test Case 2
+        let key2 = b"Jefe";
+        let data2 = b"what do ya want for nothing?";
+        assert_eq!(
+            hmac_sha256_hex(key2, data2),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+
+        // RFC 4231 Test Case 6 (key > 64-byte block size)
+        let key6 = [0xaau8; 131];
+        let data6 = b"Test Using Larger Than Block-Size Key - Hash Key First";
+        assert_eq!(
+            hmac_sha256_hex(&key6, data6),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
     }
 }
