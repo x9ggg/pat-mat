@@ -231,7 +231,7 @@ All live runs executed strictly inside disposable `/private/tmp/pm34*` sandboxes
 
 Because production `target/release/patmat-rs` resolves `~/.config/patmat/`, `~/.local/state/patmat/`, and `/private/tmp/patmat-<uid>/patmatd.sock` via `getpwuid(geteuid())` rather than `$HOME`, real release-artifact acceptance **must** be executed by the user inside a clean, separate macOS user account or VM (guaranteeing zero contact with the primary user's daemon, socket, and state):
 
-1. In the clean OS account / VM, clone or unpack the target release candidate checkout (explicitly pinning `PATMAT_REF` to the target commit/tag, i.e. **`30dfadd3efa8ad81fe1bd7e662cee5cac67a8a45`** for the current hardened candidate, or a subsequent tagged release) and verify the built `target/release/patmat-rs` SHA-256 (**`6002e4c018c0b6b6aa91038411bf4a37a1b38ba083d228229a26aa56d849c15a`**, `11,821,744` bytes for the `30dfadd3` same-toolchain local release build; prior `622c4af` baseline reference was `4f9a77967acdeee81ad489c9d1936ffebc1a7c47c348c53f5f326e276298bb97`).
+1. In the clean OS account / VM, clone or unpack the target release candidate checkout (explicitly pinning `PATMAT_REF` to the locked closeout code candidate **`47e089ff1587bc500753111ff722365033036c76`** on `phase2-integration`, superseding `30dfadd3` / `5a39c626`, or a subsequent tagged release) and verify the built `target/release/patmat-rs` SHA-256 (**`41544e0628692a3240596d204b7579b47fefb2e3229c625fe2e62f30690d8582`**, `11,821,008` bytes for the `47e089ff` `build_revision="47e089f"` same-toolchain local release build; corresponding `target/debug/patmat-rs` `--features test-support` hash is `305385dcb36f2e044a94b789dad230cd918e1bdb5241e4bbc79abb76fdee3a84`, `28,889,592` bytes; prior `30dfadd3` release reference was `6002e4c018c0b6b6aa91038411bf4a37a1b38ba083d228229a26aa56d849c15a`, and prior `622c4af` baseline reference was `4f9a77967acdeee81ad489c9d1936ffebc1a7c47c348c53f5f326e276298bb97`).
 2. Run `./scripts/patmat install --dry-run` before building and confirm zero writes (`~/.config/patmat`, `~/.local/state/patmat`, and CLI configs untouched).
 3. Install from the target checkout (either `./scripts/patmat install` directly, or `PATMAT_HOME="$PWD" PATMAT_REF="<target-ref>" ./install.sh` explicitly bound to the target checkout and ref, ensuring `~/.local/bin` is on `PATH`), then verify startup and status in distinct passive vs. active steps:
    - Passive pre-start check: `patmat doctor --no-start` (confirm clean install provenance, daemon stopped, zero runtime dir writes).
@@ -350,3 +350,96 @@ No live `herdr`/`hc`/paid-model runs were executed during the `30dfadd3` offline
 - **Kimi (`#25`) Live CLI**: **`UNVERIFIED`** (offline `kimi_adapter_integration` `5/5` passed on `30dfadd3`; live binary absent on host).
 - **`claude 2.1.346`, `grok 1.0.112`, `agy 1.5.32` Live CLIs**: **`DEFERRED BY USER`** (`Herdr.app 0.1.21` GUI visual re-render intentionally undisturbed).
 - **`dsh 0.2.2-rc.5` Ordinary `spawn`**: **`WONT-FIX / DISABLED`** (exit `12`, `client_unsupported`).
+
+---
+
+## 11. Post-Review Closeout Hardening Incremental Ledger (`5a39c626` -> `47e089ff`, `2026-12-17`)
+
+Following follow-up closeout triage of the `30dfadd3` / `5a39c626` optional review findings and cross-surface parity checks, a bounded closeout hardening round (Units A, B, C + dual-axis review fixes + joint `gemini`/`gpt-6.3-astra` follow-up fixes) landed locally on `phase2-integration` as locked code candidate **`47e089ff1587bc500753111ff722365033036c76`** (`12` files changed, `+3,659 / -339` above `5a39c6260d9ed4d3f11f23d652f23d36792c8a3b`; supersedes `30dfadd3` / `5a39c626`; local-only, not pushed). All historical provenance in Sections `1–7`, `8.1`, `9`, and `10` remains preserved intact.
+
+### 11.1 Scope, Unit Summary, Review Closure & Explicit Deferrals
+
+- **Base**: `5a39c6260d9ed4d3f11f23d652f23d36792c8a3b` (`phase2-integration`) · **Locked Code Candidate**: **`47e089ff1587bc500753111ff722365033036c76`** (`build_revision="47e089f"`) · **`main` untouched**: `938b06b012809a35070fd282dcced12afa94f1ad`
+- **Frozen Baseline (`20e05b0`)**: `0` diffs across `docs/specs/*`, `docs/adr/*`, `GLOSSARY.md`, `crates/patmat-store/src/migrations/0001_initial.sql`; migrations strictly `0001_initial.sql` & `0002_phase2.sql`, `SCHEMA_VERSION = 2`.
+
+| Unit | Closed IDs | Modified Files | Scope Summary |
+|---|---|---|---|
+| **Unit A** | `F1`, `B1` | `crates/patmat/src/install/{config,mod,plan}.rs`, `crates/patmat/tests/install_preview_protect_integration.rs`, `tests/test_install_doctor.sh` | Require exact known Phase 1 (`v0.1.0`/`938b06b`) pointer digest in `patch_pointer_install` `LegacyWithoutManifest` (custom `## pat&mat` sections preserved untouched; body-only `patmat card` remains unclaimed); never backfill missing/mismatched `section_sha256` on `RecordNoop`; require matching `entry.kind` + `logical_paths_match` before inheriting/updating manifest ownership across `RecordNoop`, `WriteConfigFile`, `HerdrIntegrationInstall`, and `CopyCardsMod`; tailor `PreservedUserModified` messaging by `OwnershipEvidence`. |
+| **Unit B** | `F3`, `B2`, `F2`, `B3` (Rust) | `crates/patmat-store/src/lib.rs`, `crates/patmat/src/install/{plan,mod}.rs`, `crates/patmat/tests/retention_and_help_integration.rs` | Extract `classify_wal_metadata` / `inspect_personal_data_readonly_with_wal_meta` (only `NotFound` or 0-byte regular `-wal` maps to `Clean`; non-`NotFound` errors, symlinks, and non-regular `-wal` degrade conservatively to `Unavailable` with explicit warning while keeping `?mode=ro&immutable=1` zero-write); return partial candidates + `(complete, warning)` in metadata-only `scan_credential_candidates_metadata_only` (never reading credential contents and never falsely reporting `Complete`/`0`/`"no active pairings found"`); pass `pairings_completeness: SnapshotCompleteness` into `build_purged_left_in_place` with symlink-aware external target preservation copy; reuse pre-deletion `exec_plan.plan.left_in_place` verbatim on `--purge-data` apply; degrade dangling/non-directory `env.patmat_state_dir` symlinks to `Unavailable` (`state_present = true`). |
+| **Unit C** | `F5(b)`, `F5(a)`, `B3` (Bash), `B4` | `scripts/patmat` (`preview_basic_no_binary` only), `docs/privacy-and-retention.md`, `docs/troubleshooting.md`, `tests/test_install_preview_protect.sh`, `tests/test_retention_and_help.sh` | Reject non-empty `PATMAT_INSTALL_STATE_DIR` outside `PATMAT_TEST_MODE=1` on unbuilt `uninstall --purge-data --dry-run` (`install_state_dir/unsupported_env_override`, `install_failed`, exit `1`) across `jq`, no-`jq`, and plain text; conservatively emit `desktop_app_configs` (`completeness: "unavailable"`, no fabricated `count`) when DB, WAL, `credentials/`, related symlinks, or an uninspectable `data_state_dir` exist; emit `preserves_symlink: true`, `target`, symlink-only unlink wording, and external target credentials reminder when `config_dir` / `data_state_dir` are symlinks; keep `pairings_present="false"` with `completeness: "unavailable"` on dangling/uninspectable `data_state_dir`; calibrate `docs/privacy-and-retention.md` and `docs/troubleshooting.md` to exact Rust & Bash behavior. |
+| **Unit D.2** | Dual-axis review closure (`#15`/`#16` -> `#20` -> `#22`/`#23`) | `docs/{privacy-and-retention,troubleshooting}.md`, `crates/patmat/src/install/{plan,mod}.rs`, `scripts/patmat`, `crates/patmat/tests/retention_and_help_integration.rs`, `tests/test_retention_and_help.sh` | Closed all Spec-axis findings (`MF-1`, `MF-2`, `SF-1`, `NIT-1`–`NIT-3`) and Standards-axis targeted findings (`SF-1`, `SF-3`, `SF-4`); both independent reviewers issued final **`APPROVE` (`0` MUST-FIX)**. |
+| **Post-Review Follow-Up** | Joint `gemini` dual-axis review + `gpt-6.3-astra` high verification (`5` settled fixes) | `crates/patmat/src/install/{mod,plan}.rs`, `crates/patmat/tests/{install_preview_protect,retention_and_help}_integration.rs`, `scripts/patmat`, `docs/privacy-and-retention.md`, `tests/test_{retention_and_help,install_preview_protect,install_doctor}.sh` | (1) Preserve `p.target` and `p.managed_section` verbatim on `RecordNoop` (`preserve_existing_ownership`) so missing/mismatched deletion credentials are never backfilled on reinstall, with `2` Rust integration tests (`skill:claude`/`skill:codex` and `permission:agy`); (2) distinguish nested `credentials/` symlink vs top-level `state_dir` symlink across Rust (`build_purged_left_in_place`, `personal:state`, non-purge `pairings_next`), Bash (`preview_basic_no_binary` jq/no-jq/text), `docs/privacy-and-retention.md` §5 item 4, and Rust/Bash tests; (3) propagate and assert exit codes across `test_retention_and_help.sh`, `test_install_preview_protect.sh`, and `test_install_doctor.sh` (parent-shell `setup_no_jq_bin`, `run_unbuilt_purge_trio` `|| return $?`, explicit `rc` checks); (4) encode RFC 8259 control characters `U+0001`–`U+001F` in `scripts/patmat::json_escape` using pure macOS Bash 3.2 builtins (octal `printf -v`) + no-`jq` `U+0001` round-trip test; (5) refine `docs/privacy-and-retention.md` non-purge vs `--purge-data` `preview_level: "basic"` `completeness: "unavailable"` scope. |
+
+- **Explicitly Deferred Items (NOT Touched in Closeout)**:
+  - **`F4`**: `delivery_failed` error code on `spawn --prompt` hitting `input_state=unknown` intentionally unchanged (deferred; behavior documented accurately in `docs/troubleshooting.md` and §11.4).
+  - **`F6`**: `crates/patmat-core/src/readiness.rs:676` (`fresh_hc_placeholder_allowed`) intentionally untouched.
+  - **`F7`**: Broad handler deduplication, `getpwuid` deduplication, long-argument refactors, and legacy test refactors intentionally deferred.
+  - **Standards non-blocking deferrals**: pre-existing `scripts/patmat` no-`jq` per-CLI `data.items` parity (`#16` SF-2), `manifest.rs` predicate helper dedup (`#16` NIT-1), `tests/helpers.sh` `no-jq-bin` dedup (`#16` NIT-2), and test `chmod 000` RAII drop guard (`#16` NIT-3).
+
+### 11.2 Unit D.1 Verification Gate Matrix & Updated Binary Registry (`47e089ff1587bc500753111ff722365033036c76`)
+
+Directly executed on the byte-identical final post-review tree (`2026-12-17 CST`, **`0` retries**, **`0` failed, `0` ignored**), with release & debug (`test-support`) binaries rebuilt at locked commit **`47e089ff1587bc500753111ff722365033036c76`** (`build_revision="47e089f"`):
+
+| Gate | Command | Result |
+|---|---|---|
+| Diff Whitespace Check | `git diff --check 30dfadd3` | **PASS** (exit `0`) |
+| Frozen Baseline Check | `git diff --exit-code 20e05b0 -- docs/specs/ docs/adr/ GLOSSARY.md crates/patmat-store/src/migrations/0001_initial.sql` | **PASS** (exit `0`; migrations strictly `0001_initial.sql`, `0002_phase2.sql`; `SCHEMA_VERSION = 2`) |
+| Rustfmt | `cargo fmt --all -- --check` | **PASS** (exit `0`) |
+| Real MSRV (`1.85.0`) | `cargo +1.85.0 check --workspace --all-targets --all-features --locked` | **PASS** (exit `0`, `2.36s`) |
+| Clippy (default) | `cargo clippy --workspace --all-targets --locked -- -D warnings` | **PASS** (exit `0`, `2.29s`) |
+| Clippy (`--all-features`) | `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | **PASS** (exit `0`, `2.23s`) |
+| ShellCheck | `shellcheck -x -S warning scripts/patmat install.sh tests/run.sh tests/helpers.sh tests/test_*.sh` | **PASS** (exit `0`) |
+| Bash 3.2 Syntax | `/bin/bash -n` on all `17` scripts (`scripts/patmat`, `install.sh`, `tests/run.sh`, `tests/helpers.sh`, `13` `tests/test_*.sh`) | **PASS** (exit `0`) |
+| **Full Offline Test Suite** | `/bin/bash tests/run.sh` | **PASS** (`ALL TESTS PASSED.`, exit `0`, **`396.288s`** / `6m36.288s`, **`0` retries**, **`735` unique tests / `1,113` total executions, `0` failed, `0` ignored**) |
+| — Rust Pass 1 (default) | `cargo test --workspace --locked` | **`378` passed, `0` failed, `0` ignored** (`patmat` lib `30`, `patmat-rs` bin `144`, `patmat-core` `102`, `patmat-host` `34`, `patmat-proto` `13`, `patmat-store` `55`; doc-tests `0`) |
+| — Rust Pass 2 (`--all-features`) | `cargo test --workspace --locked --all-features` | **`651` unique Rust tests passed, `0` failed, `0` ignored** (`6` unit `378` + `30` integration `273`; **`1,029` total Rust executions across both passes**) |
+| — Bash Suites (`13` scripts) | `tests/test_*.sh` | **`84` cases run, `0` failed** (`contracts` `8`, `daemon` `7`, `hc` `6`, `herdr` `9`, `install_doctor` `10`, `install_preview_protect` `6`, `install_sh` `4`, `mcp` `8`, `presets` `2`, `retention_and_help` `3`, `routing_contract` `9`, `spawn_dismiss` `9`, `steer_stop` `3`) |
+| Release Build & Version | `cargo build --release --locked && ./target/release/patmat-rs version` | **PASS** (exit `0`, read-only output: `patmat 0.1.0`) |
+
+| Artifact (`47e089ff1587bc500753111ff722365033036c76`) | Build Command | Size (bytes) | SHA-256 | Notes |
+|---|---|---|---|---|
+| `target/release/patmat-rs` | `cargo build --release --locked` | `11,821,008` | `41544e0628692a3240596d204b7579b47fefb2e3229c625fe2e62f30690d8582` | Rebuilt at `47e089ff` (`build_revision="47e089f"`); read-only `./target/release/patmat-rs version` -> `patmat 0.1.0` (never run against user state/daemon) |
+| `target/debug/patmat-rs` (`test-support`) | `cargo build --locked --package patmat --bin patmat-rs --features test-support` | `28,889,592` | `305385dcb36f2e044a94b789dad230cd918e1bdb5241e4bbc79abb76fdee3a84` | Rebuilt at `47e089ff` (`build_revision="47e089f"`); full `/bin/bash tests/run.sh` (`735` unique / `1,113` execs, `0` retries) verified on the byte-identical tree immediately prior to commit |
+
+### 11.3 Independent Dual-Axis `/code-review` Summary (Unit D.2)
+
+- **Spec Compliance Axis (`review-spec`, read-only)**:
+  - Initial pass (`#15`) audited all Units A–C requirements and cross-unit Rust/Bash/Docs parity, identifying `2` `MUST-FIX` (`MF-1`: `desktop_app_configs` compiled vs unbuilt and non-purge vs `--purge-data` doc scope in `docs/privacy-and-retention.md:128` and `docs/troubleshooting.md:126`; `MF-2`: compiled production builds reject non-empty `PATMAT_INSTALL_STATE_DIR` even with `PATMAT_TEST_MODE=1` outside `test-support` in `docs/troubleshooting.md:120`), `1` `SHOULD-FIX` (`SF-1`: dangling/non-directory `env.patmat_state_dir` symlink in `crates/patmat/src/install/plan.rs`), and `3` `NIT` (`NIT-1` `"{} candidate(s)"`, `NIT-2` Bash symlink `desktop_cfg_next`, `NIT-3` `HerdrIntegrationInstall` guard).
+  - All `6` items were closed and covered by regression tests (`retention_and_help_integration.rs` cases 8(c)–8(d), `test_retention_and_help.sh` cases 5d–5e); re-verification (`#22`) issued **`APPROVE` (`0` `MUST-FIX`, `0` `SHOULD-FIX`, `0` `NIT`)**.
+- **Standards Axis (`review-standards`, read-only)**:
+  - Initial pass (`#16`) audited Rust safety/invariants, macOS Bash 3.2 portability, ShellCheck, no-`jq` JSON escaping, test hygiene, and frozen/deferred scope boundaries -> **`APPROVE` (`0` `MUST-FIX`)**, with `4` `SHOULD-FIX` and `3` `NIT`.
+  - Targeted fixes closed `SF-1` (`state_uninspectable` non-symlink `data_state_dir` handling in `scripts/patmat`), `SF-3` (`pairings_present="false"` with `completeness: "unavailable"` on dangling/uninspectable `data_state_dir`), and `SF-4` (`HerdrIntegrationInstall` mismatched-entry guard in `crates/patmat/src/install/mod.rs`); `SF-2` and `NIT-1`–`NIT-3` were explicitly deferred to keep the closeout diff minimal. Re-verification (`#23`) confirmed **`APPROVE` (`0` `MUST-FIX`)**.
+- **Post-Review Joint Cross-Verification (`gemini` dual-axis review + `gpt-6.3-astra` high)**:
+  - A follow-up read-only cross-review of the unstaged closeout diff surfaced `5` targeted hardening fixes agreed across both reviewers (preserving `RecordNoop` `target`/`managed_section`, distinguishing nested `credentials/` vs top-level `state_dir` symlinks across Rust/Bash/docs/tests, hardening Bash test exit-code propagation, escaping `U+0001`–`U+001F` control chars in pure Bash 3.2 `json_escape`, and refining `docs/privacy-and-retention.md` basic-preview `completeness: "unavailable"` scope), while intentionally preserving all deferred boundaries (`F4`, `F6`, `F7`, `#16` `SF-2`/`NIT-1`–`NIT-3`, and existing `state_symlink_dangling` naming). All `5` fixes were implemented and verified in a clean-context full offline run (`735` unique tests / `1,113` executions, `0` failed, `0` ignored, `0` retries).
+
+### 11.4 Erratum for Section 10.4 (`post_start_once` vs `spawn --prompt` on `hc 0.1.23`)
+
+Without modifying historical Section 10.4 text verbatim, this erratum clarifies the exact contract when an ANSI-stripped host (`hc 0.1.23`, `supports_screen_ansi=false`) displays a plain-text placeholder (`input_state="unknown"`):
+- **`spawn --prompt`** fails closed with **exit `6`**, `error.code="delivery_failed"`, `readiness="unknown"`, `input_state="unknown"`, `stage="initial_prompt_failed"`, `retry_safe=true`, preserving child identity/address and `operation_id` with `0` host sends (`F4` intentionally keeps `delivery_failed` deferred).
+- **No-prompt `spawn` with preset `post_start_once`** exits **`0`** and skips `post_start_once` with **`after_start.state="failed"`** and **`error_code="not_ready"`** (it does **not** return exit `6` / `delivery_failed`).
+- `docs/troubleshooting.md` (Section 2 error table) has been aligned with this exact distinction.
+
+### 11.5 Hygiene, `11/11` Real User Config Read-Only SHA-256 Audit & Unverified Boundaries (Unit D.4)
+
+Directly observed post-verification on `2026-12-17 CST`:
+- **Git repository & worktrees**: locked code candidate `47e089ff1587bc500753111ff722365033036c76` committed locally on `phase2-integration` above `5a39c6260d9ed4d3f11f23d652f23d36792c8a3b`, followed by this `#34` ledger commit (local-only; not pushed); `main` untouched (`938b06b012809a35070fd282dcced12afa94f1ad`); `0` `.git/CHERRY_PICK_HEAD`, `.git/MERGE_HEAD`, or `.git/sequencer`. `git worktree list` confirms **`0` remaining session worktrees** (`90d9e5f5-*` / `swarm-*`; only the main repository checkout + `12` pre-existing unrelated `d621f360-*` worktrees).
+- **Temp files & test daemons**: `0` residual test daemons started during this session; disposable `selftest` `--keep-on-fail` temp dirs (`patmat-selftest-*` / `pmst-*`) created by our `tests/run.sh` runs (`5` new dirs in the final follow-up run) were removed leaving **`0` session temp leftovers** (pre-existing `/private/tmp/patmat-<uid>` and earlier unrelated processes/dirs untouched).
+- **Context budgets**: `SKILL.md = 264B` (`<= 320B`), `AGENTS.md = 107B` (`<= 200B`), `SETUP.md` absent.
+- **`11/11` Real User Dotfiles Read-Only SHA-256 Verification (vs §9 Baseline)**: **`11/11` IDENTICAL** (strictly read-only `shasum -a 256` / existence checks; `0` modifications):
+  - `~/.config/patmat/config.toml`: `ABSENT` (**IDENTICAL**)
+  - `~/.local/state/patmat/state.sqlite3`: `1e592ee96bd5bee8020254e07765abac3184876bc987d79dedcefe9186bc3b0e` (**IDENTICAL**)
+  - `~/.codex/config.toml`: `1e7396aac74aa4519b826f81de009309130c6f8cc6b2b1353537f4b0f90c797f` (**IDENTICAL**)
+  - `~/.claude.json`: `b76bb79a03fdc8efb247156b5ff6a27161d2b794acfe27323c49f20ddc3eebd0` (**IDENTICAL**)
+  - `~/.claude/settings.json`: `d603d9b990df0c5927063f08d0292c5559d1875379bef252097ec271afb98acb` (**IDENTICAL**)
+  - `~/.gemini/antigravity/mcp_config.json`: `614f30590ce9fcad639eb173cc7dedefa55ffe556a714d85a7124a7fe16e6cca` (**IDENTICAL**)
+  - `~/.gemini/antigravity-cli/settings.json`: `87c9c3ade2f1354b4c079e0375a2e88758afaa369d0413f611a4b889c7908dec` (**IDENTICAL**)
+  - `~/.config/herdr/config.toml`: `8229703480fe1b059159611a96d93c4a1d3fde1779e92c0eb5269e9fff66d031` (**IDENTICAL**)
+  - `~/.config/herdr-core/config.toml`: `ABSENT` (**IDENTICAL**)
+  - `~/.config/herdr-app/config.json`: `ABSENT` (**IDENTICAL**)
+  - `~/Library/Application Support/Claude/claude_desktop_config.json`: `a17877b12cd8dc2070a78a7e8e7234f028237c516f5423de7bf78bd337af94c2` (**IDENTICAL**)
+- **Unchanged Explicit Unverified / Non-Substituted Boundaries**:
+  - **Gate 5 Affected Isolated Live Retests (§10.5 Scenarios 1–6)**: **`RETEST_REQUIRED`** (no live `herdr`/`hc`/paid-model runs executed in this closeout round; historical `622c4af` live results are never substituted).
+  - **Independent OS Account / VM Release-Artifact Acceptance (`#34` AC1, §8.2)**: **`PENDING_USER_ENV`** (checklist in §8.2 updated to locked candidate `47e089ff` / Release SHA-256 `41544e06…`).
+  - **Kimi (`#25`) Live CLI**: **`UNVERIFIED`** (`kimi_adapter_integration` `5/5` offline-verified; live binary absent on host).
+  - **`claude 2.1.346`, `grok 1.0.112`, `agy 1.5.32` Live CLIs**: **`DEFERRED BY USER`** (`Herdr.app 0.1.21` GUI intentionally undisturbed).
+  - **`dsh 0.2.2-rc.5` Ordinary `spawn`**: **`WONT-FIX / DISABLED`** (exit `12`, `client_unsupported`).
