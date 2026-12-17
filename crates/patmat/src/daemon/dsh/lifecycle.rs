@@ -663,6 +663,16 @@ pub struct DshCloseOutcome {
     pub instance_id: Option<String>,
 }
 
+/// Exported `(acp_session_id, ndjson_bytes, truncated)` snapshot for a live `dsh` instance.
+pub type DshTurnEventsExport = (String, Vec<u8>, bool);
+
+/// Outcome of publishing a newly launched formal `dsh` session into `DshManager`.
+type PublishedFormalSession = (
+    DshHostBinding,
+    Arc<ManagedDshSession>,
+    Option<Arc<ManagedDshSession>>,
+);
+
 /// Daemon-wide registry of live host-bound `dsh --profile acp` instances, authenticated selftest
 /// run contexts (F3), per-run resource ownership (F10b), and real delivery audit (F10a).
 pub struct DshManager {
@@ -728,7 +738,7 @@ impl DshManager {
         &self,
         instance_id: &str,
         expected_sid: Option<&str>,
-    ) -> Result<Option<(String, Vec<u8>, bool)>, &'static str> {
+    ) -> Result<Option<DshTurnEventsExport>, &'static str> {
         let all: Vec<Arc<ManagedDshSession>> = {
             let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             map.values().cloned().collect()
@@ -2460,7 +2470,10 @@ impl DshManager {
                 "dsh runs strictly via `--profile acp` over the Daemon ACP adapter and does not accept arbitrary CLI flags.",
             )
             .with_stage("validation")
-            .with_host(session.host.as_str()));
+            .with_host(session.host.as_str())
+            .with_next_step(
+                "Remove raw CLI flags after `--` and retry launching `dsh` via ACP defaults.",
+            ));
         }
         let cwd_path = Path::new(&spec.cwd);
         if !cwd_path.is_absolute() || !cwd_path.is_dir() {
@@ -2469,7 +2482,8 @@ impl DshManager {
                 format!("dsh cwd must be an existing absolute directory: {}", spec.cwd),
             )
             .with_stage("validation")
-            .with_host(session.host.as_str()));
+            .with_host(session.host.as_str())
+            .with_next_step("Pass an existing absolute directory path via `--cwd`."));
         }
 
         // Resolve non-colliding `full_name` against augmented live roster (host + live `dsh`).
@@ -3314,14 +3328,7 @@ impl DshManager {
         dsh_home: String,
         herdr_tab_id: Option<String>,
         capacity_reservation: KnownDshInstanceReservation<'_>,
-    ) -> Result<
-        (
-            DshHostBinding,
-            Arc<ManagedDshSession>,
-            Option<Arc<ManagedDshSession>>,
-        ),
-        Box<(AcpClient, PatmatError)>,
-    > {
+    ) -> Result<PublishedFormalSession, Box<(AcpClient, PatmatError)>> {
         let ws = WorkspaceSession {
             host: binding.host,
             session_name: binding.session_name.clone(),

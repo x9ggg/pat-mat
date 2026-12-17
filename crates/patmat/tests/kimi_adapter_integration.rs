@@ -1023,8 +1023,8 @@ role = "kimi extension worker"
     );
     assert!(kimi_c2.get("verified_version").is_none() || kimi_c2["verified_version"].is_null());
 
-    // MCP `tools/list` exposes `kimi`, `kimi-code`, `kimi-cli` (and still excludes `dsh`), and
-    // `list_presets` matches CLI tri-state.
+    // MCP `tools/list` exposes `kimi`, `kimi-code`, `kimi-cli`, and formal `dsh` (#45), while
+    // excluding shells like `bash`, and `list_presets` matches CLI tri-state.
     let mcp_out = sb.run_with_stdin(
         &["mcp"],
         &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")],
@@ -1056,7 +1056,8 @@ role = "kimi extension worker"
     assert!(spawn_enum.contains(&"kimi"));
     assert!(spawn_enum.contains(&"kimi-code"));
     assert!(spawn_enum.contains(&"kimi-cli"));
-    assert!(!spawn_enum.contains(&"dsh"));
+    assert!(spawn_enum.contains(&"dsh"));
+    assert!(!spawn_enum.contains(&"bash"));
 
     let mcp_kimi = frames[1]["result"]["structuredContent"]["data"]["clients"]
         .as_array()

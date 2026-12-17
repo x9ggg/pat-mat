@@ -67,4 +67,4 @@
 1. **Paid Live Grok Build (`grok 1.0.112`) Turn Verification**: Local binary `grok 1.0.112` was inspected read-only; no live paid Grok API turns were executed. Live Grok end-to-end auto-result confirmation against real `grok` model calls is handed off to `#46`/`#52`/`#53`.
 2. **Paid Live DeepSeek (`dsh 0.2.2-rc.5`) + Real Live `herdr`/`hc` Host Continuity**: Local binary `dsh 0.2.2-rc.5` was verified read-only (including synthetic in-memory credential-provider check in `dsh_acp_integration`); no live paid DeepSeek API calls and no real interactive `herdr`/`hc` desktop/daemon restart continuity run were executed in this sandbox. Handed off to `#46`/`#52`/`#53`.
 3. **DeepSeek Desktop**: Remains tracked and verified independently of `dsh` CLI ACP execution.
-4. **Scope Boundary Preserved**: `#38`'s `close_agent` remains `implemented: false` in `MANAGEMENT_TOOL_CATALOG`.
+4. **Scope Boundary Preserved**: `#45` did not alter `#38`'s `close_agent` implementation or catalog entry (`#38` was integrated separately onto `phase3-integration` at `3f0d03b`).

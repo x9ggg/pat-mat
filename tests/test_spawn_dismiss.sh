@@ -317,7 +317,7 @@ test_mcp_spawn_dismiss_structured_content_and_codex_thread_switch() {
   # id 1: thread-B (bob, w1:p2) spawns a child
   # id 2: thread-A (alice, w1:p1) attempts dismiss --force -> MUST FAIL with not_parent (exit_code 9)
   # id 3: thread-B (bob, w1:p2) dismisses its own child -> MUST SUCCEED
-  # id 4: spawn dsh -> client_unsupported (exit_code 12)
+  # id 4: spawn bash -> unsupported_kind (exit_code 2)
   PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HOME="$MOCK_HOME" \
     HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
     "$PATMAT" mcp <"$in_fifo" >"$out_fifo" &

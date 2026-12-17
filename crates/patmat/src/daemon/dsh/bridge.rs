@@ -1186,6 +1186,14 @@ pub fn probe_detached_bridge(
     })
 }
 
+/// Live I/O streams and reattach state returned by [`reattach_detached_bridge`].
+pub type ReattachedBridgeIo = (
+    Box<dyn Read + Send>,
+    Box<dyn Write + Send>,
+    UnixStream,
+    BridgeReattachResponse,
+);
+
 /// Perform authenticated generation-fenced `{"op":"reattach"}` to a surviving `dsh-bridge`,
 /// returning the live reader (preserving any buffered frames!), writer, and full state seed.
 pub fn reattach_detached_bridge(
@@ -1193,15 +1201,7 @@ pub fn reattach_detached_bridge(
     expected_uid: u32,
     daemon_generation: u64,
     expected_acp_session_id: &str,
-) -> Result<
-    (
-        Box<dyn Read + Send>,
-        Box<dyn Write + Send>,
-        UnixStream,
-        BridgeReattachResponse,
-    ),
-    PatmatError,
-> {
+) -> Result<ReattachedBridgeIo, PatmatError> {
     if !verify_bridge_socket_safe(reattach_socket, expected_uid) {
         return Err(PatmatError::new(
             ErrorCode::AuthDenied,

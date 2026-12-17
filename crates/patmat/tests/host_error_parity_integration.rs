@@ -858,11 +858,19 @@ fn collect_parity_matrix(is_herdr: bool) -> Vec<(&'static str, ErrorShape, Error
     let mcp = sb.mcp_call(&alice_env, "card", json!({"full_name": "bob"}));
     results.push(("card_name_conflict", cli_shape, extract_mcp_error(&mcp)));
 
-    // 9. client_unsupported on `spawn dsh` (exit 12, Phase 1 boundary preserved)
-    let cli = sb.run_no_stdin(&["spawn", "dsh", "--cwd", "/tmp", "--json"], &alice_env);
+    // 9. invalid_argument on `spawn dsh` with arbitrary CLI args (exit 2 on BOTH hosts;
+    //    dsh runs strictly via `--profile acp` after Issue #45)
+    let cli = sb.run_no_stdin(
+        &["spawn", "dsh", "--cwd", "/tmp", "--json", "--", "--raw-flag"],
+        &alice_env,
+    );
     let (cli_shape, _) = extract_cli_json_error(&cli);
-    let mcp = sb.mcp_call(&alice_env, "spawn", json!({"kind": "dsh", "cwd": "/tmp"}));
-    results.push(("spawn_dsh_disabled", cli_shape, extract_mcp_error(&mcp)));
+    let mcp = sb.mcp_call(
+        &alice_env,
+        "spawn",
+        json!({"kind": "dsh", "cwd": "/tmp", "args": ["--raw-flag"]}),
+    );
+    results.push(("spawn_dsh_raw_args_rejected", cli_shape, extract_mcp_error(&mcp)));
 
     // 10. child_working (exit 13) & not_parent (exit 9)
     fs::write(sb.mock_state.join("spawn_child_status"), "working").unwrap();
@@ -969,9 +977,9 @@ fn dual_host_error_parity_matrix_cli_json_and_mcp() {
     assert_eq!(conflict.code, "operation_conflict");
     assert_eq!(conflict.exit_code, 11);
 
-    let dsh = by_name("spawn_dsh_disabled");
-    assert_eq!(dsh.code, "client_unsupported");
-    assert_eq!(dsh.exit_code, 12);
+    let dsh = by_name("spawn_dsh_raw_args_rejected");
+    assert_eq!(dsh.code, "invalid_argument");
+    assert_eq!(dsh.exit_code, 2);
 
     let gone = by_name("spawn_exited_immediately");
     assert_eq!(gone.code, "target_gone");

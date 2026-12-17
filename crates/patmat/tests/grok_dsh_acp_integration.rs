@@ -43,8 +43,8 @@
 //!      and fresh `daemon run` restarts on BOTH `herdr` AND `hc`, BOTH `IndependentMainAgent` AND
 //!      `ManagedSubAgent`!
 //!    - Proves `CompletedWhileDetached` AND `BlockedWhileDetached`: original `dsh_pid` &
-//!      `wrapper_pid` survive `daemon stop`, reattach verifies original PID/process + `acp_session_id`
-//!      + turn/input continuity, auto-result / pending approval resumes cleanly, and `FAKE_ACP_LOG`
+//!      `wrapper_pid` survive `daemon stop`, reattach verifies original PID/process, `acp_session_id`,
+//!      and turn/input continuity, auto-result / pending approval resumes cleanly, and `FAKE_ACP_LOG`
 //!      proves **EXACT 1 `prompt_received`** (single deliverer, zero re-dispatch).
 //!    - Proves explicit `ContinuityGap` with `allow_silent_redispatch == false` (never recreates or
 //!      re-dispatches, and cleanup leaves replacement instances untouched) for: tampered
