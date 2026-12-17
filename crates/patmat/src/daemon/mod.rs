@@ -471,6 +471,7 @@ pub fn run_foreground_with_options(opts: DaemonRunOptions) -> Result<(), PatmatE
         state.queue.resume_unpaused_targets(&state);
     }
     auto_result::start_auto_result_observer(Arc::clone(&state));
+    handlers::manage_close::start_parent_exit_monitor(Arc::clone(&state));
 
     // 4b. Initialize optional host-permitted private file-relay & loopback-only HTTP entry BEFORE
     //     binding the primary IPC socket so `relay.json`, `loopback.token`, and `loopback.addr`

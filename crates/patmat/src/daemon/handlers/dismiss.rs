@@ -764,6 +764,11 @@ pub fn handle_dismiss(
             {
                 return Ok(Some((qid, false)));
             }
+            if let Some(uid) =
+                store.find_unresolved_management_unknown_for_child(&child_rec.instance_id)?
+            {
+                return Ok(Some((uid, false)));
+            }
             Ok(None)
         })();
         if let Some((mgmt_id, is_open_turn)) = mgmt_block_res.map_err(fail_op)? {

@@ -665,6 +665,7 @@ fn cli_verb_for_operation(op: ManagementOperation) -> &'static str {
         ManagementOperation::SendMessage => "send",
         ManagementOperation::StartAgent => "start",
         ManagementOperation::RenameAgent => "rename",
+        ManagementOperation::CloseAgent => "close",
         ManagementOperation::ListTasks => "tasks",
         ManagementOperation::PeekAgent => "peek",
         ManagementOperation::InterruptAgent => "interrupt",
@@ -884,6 +885,15 @@ fn derive_cli_auth_binding(
                 PatmatError::new(ErrorCode::InternalError, e.to_string()).with_stage("auth")
             })?;
             Ok(("rename", sha256_hex(&canonical), Some(summary)))
+        }
+        ManageCliOperation::CloseAgent { args } => {
+            // Zero-persistence invariant (#38): target_summary carries ONLY sanitized target
+            // address — NEVER snapshot tokens or any screen/draft data.
+            let summary = sanitize_non_empty(&args.to, "target")?;
+            let canonical = serde_json::to_vec(args).map_err(|e| {
+                PatmatError::new(ErrorCode::InternalError, e.to_string()).with_stage("auth")
+            })?;
+            Ok(("close", sha256_hex(&canonical), Some(summary)))
         }
         ManageCliOperation::ListTasks { args } => {
             let canonical = serde_json::to_vec(args).map_err(|e| {
@@ -3227,7 +3237,7 @@ fn collect_session_agents(
 }
 
 pub fn handle_list_agents(
-    state: &DaemonState,
+    state: &Arc<DaemonState>,
     client_kind: ClientKind,
     ipc_conn_id: u64,
     peer: PeerCreds,
@@ -3257,7 +3267,16 @@ pub fn handle_list_agents(
     )
     .map_err(|e| RpcError::application(&e))?;
 
-    let snapshot = discover_all_workspace_agents(state, daemon_now_ms(&state.paths));
+    let mut snapshot = discover_all_workspace_agents(state, daemon_now_ms(&state.paths));
+    let exited_sids: Vec<String> = snapshot
+        .sessions
+        .iter()
+        .filter(|s| s.status == SessionDiscoveryStatus::Exited)
+        .filter_map(|s| s.session_id.clone())
+        .collect();
+    if super::manage_close::cleanup_confirmed_exited_parents(state, &exited_sids) {
+        snapshot = discover_all_workspace_agents(state, daemon_now_ms(&state.paths));
+    }
     let discovery_complete = snapshot.unavailable_sessions.is_empty();
     let result = ListAgentsResult {
         agents: snapshot.agents.into_iter().map(|d| d.entry).collect(),
@@ -3768,6 +3787,31 @@ fn handle_management_dispatch(
                     ),
                 )
                 .with_stage("auth"),
+            ));
+        }
+    }
+
+    // Re-verify inside target lock that a concurrent `close_agent` / exit did not end this
+    // target instance while we waited on `target_lock` (prevents enqueueing onto ended instances
+    // even if the host is momentarily unreachable, #38 AC4).
+    {
+        let store = state.store();
+        let still_live = store
+            .get_instance(&target_inst.instance_id)
+            .map_err(|e| RpcError::application(&e))?
+            .is_some_and(|rec| rec.ended_at.is_none());
+        if !still_live {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::StaleInstance,
+                    format!(
+                        "{} is no longer live; the message was not delivered.",
+                        target_disc.entry.address
+                    ),
+                )
+                .with_stage("delivery")
+                .with_host(host_kind.as_str())
+                .with_target(&target_disc.entry.address),
             ));
         }
     }
@@ -5800,6 +5844,31 @@ fn evaluate_manage_terminal(
                 error: Some(manage_no_reply_error(ask, true)),
             }),
         };
+    }
+    if ask
+        .task_meta
+        .as_ref()
+        .is_some_and(|m| m.result_availability == patmat_core::ResultAvailability::Exited)
+    {
+        let err = PatmatError::new(
+            ErrorCode::NoReply,
+            format!(
+                "Target {} exited or was closed before replying to {}.",
+                ask.to_address, ask.id
+            ),
+        )
+        .with_stage("result")
+        .with_host(ask.to_host.as_str())
+        .with_target(&ask.to_address)
+        .with_request_id(&ask.id)
+        .with_operation_id(&ask.operation_id)
+        .with_recovery(ErrorRecovery::Terminal)
+        .with_retry_safe(false)
+        .normalized();
+        return Some(GetResultResult {
+            record: persisted_to_request_record(ask),
+            error: Some(err),
+        });
     }
     if ask.delivery == "unknown" {
         match ask

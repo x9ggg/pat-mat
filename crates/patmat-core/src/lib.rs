@@ -8,6 +8,7 @@ pub mod agy_transcript;
 pub mod answer;
 pub mod bundle;
 pub mod claude_transcript;
+pub mod close;
 pub mod codex_transcript;
 pub mod config;
 pub mod doctor;
@@ -33,6 +34,10 @@ pub mod worktree;
 pub use answer::{
     ALLOWED_DIALOG_KEY_NAMES, AnswerStatus, DialogAnalysis, ParsedAnswerableDialog,
     analyze_blocking_dialog, normalize_structured_choice, validate_dialog_keys,
+};
+pub use close::{
+    AffectedTaskOutcomeKind, CloseImpactReason, CloseItemOutcomeKind, CloseStatus,
+    SingleAgentCloseCheckInput, SingleAgentCloseEvaluation, evaluate_single_agent_close_safety,
 };
 pub use config::{
     CardConfig, CardRequirementMode, ConcurrencyConfig, DefaultFullNameRule, NamingConfig,

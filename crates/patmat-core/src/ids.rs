@@ -41,6 +41,8 @@ pub enum IdKind {
     Prompt,
     /// `rly_` ephemeral private file-relay request identifier (Phase 3 #48).
     Relay,
+    /// `cls_` short-lived RAM-only close impact confirmation snapshot identifier (Phase 3 #38).
+    CloseSnapshot,
 }
 
 impl IdKind {
@@ -55,6 +57,7 @@ impl IdKind {
             IdKind::Reservation => "res_",
             IdKind::Prompt => "prm_",
             IdKind::Relay => "rly_",
+            IdKind::CloseSnapshot => "cls_",
         }
     }
 }

@@ -38,11 +38,15 @@ pub const RESERVED_CONTROL_SLOTS: usize = 4;
 pub const MAX_ACTIVE_WAITERS: usize = MAX_IPC_CONNECTIONS - RESERVED_CONTROL_SLOTS;
 /// Default short-lived TTL for in-memory one-time `prompt_id` credentials (Phase 2 #30: 120s).
 pub const DEFAULT_PROMPT_TTL_MS: i64 = 120_000;
+/// Default short-lived TTL for in-memory one-time close impact confirmation snapshots (Phase 3 #38: 120s).
+pub const DEFAULT_CLOSE_SNAPSHOT_TTL_MS: i64 = 120_000;
 /// Grace window for retaining consumed/expired prompt tombstones strictly in RAM so immediate
 /// replay attempts get crisp diagnostics before eviction.
 const PROMPT_TOMBSTONE_RETENTION_MS: i64 = 60_000;
 /// Upper bound on total entries tracked inside `PromptRegistry` RAM.
 const MAX_IN_MEMORY_PROMPTS: usize = 512;
+/// Upper bound on total entries tracked inside `CloseSnapshotRegistry` RAM.
+const MAX_IN_MEMORY_CLOSE_SNAPSHOTS: usize = 512;
 
 /// Per-instance coordination locks so mutations targeting or originating from the same instance
 /// serialize without holding a SQLite transaction across host subprocesses (rulings Q8, Q15).
@@ -882,6 +886,295 @@ pub fn effective_prompt_ttl_ms(#[allow(unused_variables)] paths: &RuntimePaths) 
     DEFAULT_PROMPT_TTL_MS
 }
 
+/// Strictly RAM-only binding for a short-lived one-time `close_agent` impact snapshot token
+/// (`cls_<32 hex>`, Phase 3 Issue #38; ADR 0005 Q21). NEVER persisted to SQLite, WAL, logs, or
+/// backups, and carries ZERO screen or draft text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloseSnapshotBinding {
+    pub snapshot_id: String,
+    pub owner: PromptOwner,
+    pub target_instance_id: String,
+    pub target_incarnation_kind: String,
+    pub target_incarnation_value: String,
+    pub impact_digest: String,
+    pub issued_at: i64,
+    pub expires_at: i64,
+}
+
+/// Live target state verified atomically before consuming a one-time `confirm_snapshot_id`.
+#[derive(Clone, Copy, Debug)]
+pub struct CloseSnapshotConsumeCheck<'a> {
+    pub snapshot_id: &'a str,
+    pub owner: &'a PromptOwner,
+    pub live_target_instance_id: &'a str,
+    pub live_incarnation_kind: &'a str,
+    pub live_incarnation_value: &'a str,
+    pub live_impact_digest: &'a str,
+    pub now_ms: i64,
+    pub host: HostKind,
+    pub target_label: &'a str,
+}
+
+/// Outcome of validating a caller-supplied `confirm_snapshot_id` against live target state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CloseSnapshotConsumeOutcome {
+    /// Exact match on caller, target instance, incarnation, TTL, and impact digest; atomically consumed.
+    Consumed(Box<CloseSnapshotBinding>),
+    /// Caller, target instance, incarnation, and TTL matched, but the live impact scope changed;
+    /// the old snapshot is superseded so the handler can issue a fresh impact preview.
+    ImpactChanged,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseSnapshotState {
+    Active,
+    Consumed,
+    Superseded,
+}
+
+#[derive(Clone, Debug)]
+struct CloseSnapshotEntry {
+    binding: CloseSnapshotBinding,
+    state: CloseSnapshotState,
+}
+
+#[derive(Default)]
+struct CloseSnapshotRegistryInner {
+    by_id: HashMap<String, CloseSnapshotEntry>,
+}
+
+impl CloseSnapshotRegistryInner {
+    fn prune(&mut self, now_ms: i64) {
+        let cutoff = now_ms.saturating_sub(PROMPT_TOMBSTONE_RETENTION_MS);
+        self.by_id
+            .retain(|_, entry| entry.binding.expires_at >= cutoff);
+        while self.by_id.len() > MAX_IN_MEMORY_CLOSE_SNAPSHOTS {
+            let oldest_key = self
+                .by_id
+                .iter()
+                .min_by_key(|(_, e)| {
+                    let prio = match e.state {
+                        CloseSnapshotState::Active => 1u8,
+                        CloseSnapshotState::Consumed | CloseSnapshotState::Superseded => 0u8,
+                    };
+                    (prio, e.binding.issued_at)
+                })
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest_key {
+                self.by_id.remove(&k);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+/// Strictly RAM-only registry for short-lived one-time `close_agent` impact confirmation snapshots
+/// (`cls_<32 hex>`, Phase 3 Issue #38).
+#[derive(Default)]
+pub struct CloseSnapshotRegistry {
+    inner: Mutex<CloseSnapshotRegistryInner>,
+}
+
+impl CloseSnapshotRegistry {
+    /// Issue a fresh `cls_<32 hex>` snapshot token bound to `(owner, target_instance_id,
+    /// target_incarnation, impact_digest)`, superseding any stale active snapshots for the same
+    /// `(owner, target_instance_id)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue(
+        &self,
+        owner: PromptOwner,
+        target_instance_id: String,
+        target_incarnation_kind: String,
+        target_incarnation_value: String,
+        impact_digest: String,
+        now_ms: i64,
+        ttl_ms: i64,
+        random_bytes: [u8; 16],
+    ) -> CloseSnapshotBinding {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.prune(now_ms);
+        for entry in inner.by_id.values_mut() {
+            if entry.state == CloseSnapshotState::Active
+                && entry.binding.owner == owner
+                && entry.binding.target_instance_id == target_instance_id
+            {
+                entry.state = CloseSnapshotState::Superseded;
+            }
+        }
+        let snapshot_id = format_id(IdKind::CloseSnapshot, random_bytes);
+        let binding = CloseSnapshotBinding {
+            snapshot_id: snapshot_id.clone(),
+            owner,
+            target_instance_id,
+            target_incarnation_kind,
+            target_incarnation_value,
+            impact_digest,
+            issued_at: now_ms,
+            expires_at: now_ms.saturating_add(ttl_ms.max(1)),
+        };
+        inner.by_id.insert(
+            snapshot_id,
+            CloseSnapshotEntry {
+                binding: binding.clone(),
+                state: CloseSnapshotState::Active,
+            },
+        );
+        binding
+    }
+
+    /// Invalidate all active snapshots targeting `target_instance_id` (called when target closes or ends).
+    pub fn invalidate_target(&self, target_instance_id: &str, now_ms: i64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in inner.by_id.values_mut() {
+            if entry.state == CloseSnapshotState::Active
+                && entry.binding.target_instance_id == target_instance_id
+            {
+                entry.state = CloseSnapshotState::Superseded;
+            }
+        }
+        inner.prune(now_ms);
+    }
+
+    /// Atomically validate ownership, target instance, incarnation, TTL, one-time state, and
+    /// live `impact_digest`. NEVER consumes another caller's snapshot and NEVER permits closing a
+    /// replacement instance or a drifted impact scope.
+    pub fn validate_and_consume(
+        &self,
+        check: CloseSnapshotConsumeCheck<'_>,
+    ) -> Result<CloseSnapshotConsumeOutcome, PatmatError> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let host_str = check.host.as_str();
+
+        let (binding, entry_state) = match inner.by_id.get(check.snapshot_id) {
+            Some(entry) => (entry.binding.clone(), entry.state),
+            None => {
+                return Err(PatmatError::new(
+                    ErrorCode::UnknownId,
+                    "unknown or expired confirm_snapshot_id; run close_agent without confirm_snapshot_id to inspect the current impact scope.",
+                )
+                .with_stage("confirmation")
+                .with_host(host_str)
+                .with_target(check.target_label)
+                .with_retry_safe(false));
+            }
+        };
+
+        // 1. Caller ownership check FIRST (never consume another caller's snapshot).
+        if &binding.owner != check.owner {
+            return Err(PatmatError::new(
+                ErrorCode::NotAuthorized,
+                "confirm_snapshot_id does not belong to this management caller; inspect the target impact scope from your own session first.",
+            )
+            .with_stage("auth")
+            .with_host(host_str)
+            .with_target(check.target_label)
+            .with_retry_safe(false));
+        }
+
+        // 2. Target instance & incarnation binding check (rejects replacement/next instances!).
+        if binding.target_instance_id != check.live_target_instance_id
+            || binding.target_incarnation_kind != check.live_incarnation_kind
+            || binding.target_incarnation_value != check.live_incarnation_value
+        {
+            if let Some(e) = inner.by_id.get_mut(check.snapshot_id) {
+                if e.state == CloseSnapshotState::Active {
+                    e.state = CloseSnapshotState::Superseded;
+                }
+            }
+            return Err(PatmatError::new(
+                ErrorCode::StaleInstance,
+                "confirm_snapshot_id belongs to a different or replaced agent instance; refusing to close the replacement instance.",
+            )
+            .with_stage("identity")
+            .with_host(host_str)
+            .with_target(check.target_label)
+            .with_retry_safe(false));
+        }
+
+        // 3. One-time replay / supersession check.
+        match entry_state {
+            CloseSnapshotState::Consumed => {
+                return Err(PatmatError::new(
+                    ErrorCode::OperationConflict,
+                    "confirm_snapshot_id has already been consumed; re-inspect the target before closing.",
+                )
+                .with_stage("confirmation")
+                .with_host(host_str)
+                .with_target(check.target_label)
+                .with_retry_safe(false));
+            }
+            CloseSnapshotState::Superseded => {
+                return Err(PatmatError::new(
+                    ErrorCode::OperationConflict,
+                    "confirm_snapshot_id is no longer current (superseded by a newer impact snapshot or state change); re-inspect before force closing.",
+                )
+                .with_stage("confirmation")
+                .with_host(host_str)
+                .with_target(check.target_label)
+                .with_retry_safe(false));
+            }
+            CloseSnapshotState::Active => {}
+        }
+
+        // 4. Expiry check.
+        if check.now_ms > binding.expires_at {
+            if let Some(e) = inner.by_id.get_mut(check.snapshot_id) {
+                e.state = CloseSnapshotState::Superseded;
+            }
+            return Err(PatmatError::new(
+                ErrorCode::RequestExpired,
+                "confirm_snapshot_id has expired; inspect the target impact scope again before force closing.",
+            )
+            .with_stage("confirmation")
+            .with_host(host_str)
+            .with_target(check.target_label)
+            .with_retry_safe(false));
+        }
+
+        // 5. Impact scope drift check: any change invalidates the old snapshot and requires re-verification!
+        if binding.impact_digest != check.live_impact_digest {
+            if let Some(e) = inner.by_id.get_mut(check.snapshot_id) {
+                e.state = CloseSnapshotState::Superseded;
+            }
+            inner.prune(check.now_ms);
+            return Ok(CloseSnapshotConsumeOutcome::ImpactChanged);
+        }
+
+        // 6. Atomic one-time consumption.
+        if let Some(e) = inner.by_id.get_mut(check.snapshot_id) {
+            e.state = CloseSnapshotState::Consumed;
+        }
+        for entry in inner.by_id.values_mut() {
+            if entry.state == CloseSnapshotState::Active
+                && entry.binding.target_instance_id == check.live_target_instance_id
+            {
+                entry.state = CloseSnapshotState::Superseded;
+            }
+        }
+        inner.prune(check.now_ms);
+        Ok(CloseSnapshotConsumeOutcome::Consumed(Box::new(binding)))
+    }
+}
+
+/// Effective short-lived TTL for daemon-issued `confirm_snapshot_id`s.
+/// In `test-support` + `test_mode`, honors `state_dir/test_close_config.json`
+/// `{"snapshot_ttl_ms": N}`; release builds always use [`DEFAULT_CLOSE_SNAPSHOT_TTL_MS`].
+pub fn effective_close_snapshot_ttl_ms(#[allow(unused_variables)] paths: &RuntimePaths) -> i64 {
+    #[cfg(feature = "test-support")]
+    if paths.test_mode {
+        let cfg_path = paths.state_dir.join("test_close_config.json");
+        if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(ms) = v.get("snapshot_ttl_ms").and_then(|x| x.as_i64()) {
+                    return ms.max(20);
+                }
+            }
+        }
+    }
+    DEFAULT_CLOSE_SNAPSHOT_TTL_MS
+}
+
 /// Daemon runtime state shared across IPC worker threads.
 pub struct DaemonState {
     pub daemon_id: String,
@@ -910,6 +1203,8 @@ pub struct DaemonState {
     pub waiters: WaiterRegistry,
     /// Strictly RAM-only registry for short-lived one-time blocking-prompt `prompt_id`s (#30, #37).
     pub prompts: PromptRegistry,
+    /// Strictly RAM-only registry for short-lived one-time `close_agent` impact snapshots (#38).
+    pub close_snapshots: CloseSnapshotRegistry,
     /// Strictly RAM-only stopping-turn mutual exclusion guard for Main Agents (#37).
     pub main_turn_stops: MainTurnStopTable,
     pub management: ManagementRuntime,
@@ -958,6 +1253,7 @@ impl DaemonState {
             instance_locks: InstanceLockTable::default(),
             waiters: WaiterRegistry::default(),
             prompts: PromptRegistry::default(),
+            close_snapshots: CloseSnapshotRegistry::default(),
             main_turn_stops: MainTurnStopTable::default(),
             management: ManagementRuntime::default(),
             dsh: DshManager::with_limiter(limiter),
@@ -1554,5 +1850,174 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.code, ErrorCode::OperationConflict);
         }
+    }
+
+    #[test]
+    fn close_snapshot_registry_enforces_owner_single_use_expiry_and_digest_match() {
+        let reg = CloseSnapshotRegistry::default();
+        let owner_a = PromptOwner::ManagementDesktop {
+            principal_id: "claude-desktop".into(),
+            connection_id: "conn_a".into(),
+            conversation_id: "conv_a".into(),
+        };
+        let owner_b = PromptOwner::ManagementDesktop {
+            principal_id: "codex-desktop".into(),
+            connection_id: "conn_b".into(),
+            conversation_id: "conv_b".into(),
+        };
+        let now = 2_000_000;
+
+        let s1 = reg.issue(
+            owner_a.clone(),
+            "i_target_1".into(),
+            "pane_pid".into(),
+            "101".into(),
+            "digest_v1".into(),
+            now,
+            10_000,
+            [0x11; 16],
+        );
+        assert!(s1.snapshot_id.starts_with("cls_"));
+
+        // Different owner cannot consume `s1`.
+        let err_owner = reg
+            .validate_and_consume(CloseSnapshotConsumeCheck {
+                snapshot_id: &s1.snapshot_id,
+                owner: &owner_b,
+                live_target_instance_id: "i_target_1",
+                live_incarnation_kind: "pane_pid",
+                live_incarnation_value: "101",
+                live_impact_digest: "digest_v1",
+                now_ms: now + 100,
+                host: HostKind::Herdr,
+                target_label: "lead",
+            })
+            .unwrap_err();
+        assert_eq!(err_owner.code, ErrorCode::NotAuthorized);
+
+        // Replacement incarnation MUST be rejected as stale instance.
+        let err_stale = reg
+            .validate_and_consume(CloseSnapshotConsumeCheck {
+                snapshot_id: &s1.snapshot_id,
+                owner: &owner_a,
+                live_target_instance_id: "i_target_1",
+                live_incarnation_kind: "pane_pid",
+                live_incarnation_value: "202",
+                live_impact_digest: "digest_v1",
+                now_ms: now + 200,
+                host: HostKind::Herdr,
+                target_label: "lead",
+            })
+            .unwrap_err();
+        assert_eq!(err_stale.code, ErrorCode::StaleInstance);
+
+        // Re-issue for owner_a; test impact digest drift returns ImpactChanged & supersedes snapshot.
+        let s2 = reg.issue(
+            owner_a.clone(),
+            "i_target_1".into(),
+            "pane_pid".into(),
+            "101".into(),
+            "digest_v1".into(),
+            now + 300,
+            10_000,
+            [0x22; 16],
+        );
+        assert_eq!(
+            reg.validate_and_consume(CloseSnapshotConsumeCheck {
+                snapshot_id: &s2.snapshot_id,
+                owner: &owner_a,
+                live_target_instance_id: "i_target_1",
+                live_incarnation_kind: "pane_pid",
+                live_incarnation_value: "101",
+                live_impact_digest: "digest_v2",
+                now_ms: now + 400,
+                host: HostKind::Herdr,
+                target_label: "lead",
+            })
+            .unwrap(),
+            CloseSnapshotConsumeOutcome::ImpactChanged
+        );
+        // Once superseded by drift, even matching digest later is rejected.
+        let err_sup = reg
+            .validate_and_consume(CloseSnapshotConsumeCheck {
+                snapshot_id: &s2.snapshot_id,
+                owner: &owner_a,
+                live_target_instance_id: "i_target_1",
+                live_incarnation_kind: "pane_pid",
+                live_incarnation_value: "101",
+                live_impact_digest: "digest_v1",
+                now_ms: now + 450,
+                host: HostKind::Herdr,
+                target_label: "lead",
+            })
+            .unwrap_err();
+        assert_eq!(err_sup.code, ErrorCode::OperationConflict);
+
+        // Matching snapshot succeeds exactly once; replay is rejected.
+        let s3 = reg.issue(
+            owner_a.clone(),
+            "i_target_1".into(),
+            "pane_pid".into(),
+            "101".into(),
+            "digest_v2".into(),
+            now + 500,
+            10_000,
+            [0x33; 16],
+        );
+        let consumed = reg
+            .validate_and_consume(CloseSnapshotConsumeCheck {
+                snapshot_id: &s3.snapshot_id,
+                owner: &owner_a,
+                live_target_instance_id: "i_target_1",
+                live_incarnation_kind: "pane_pid",
+                live_incarnation_value: "101",
+                live_impact_digest: "digest_v2",
+                now_ms: now + 600,
+                host: HostKind::Herdr,
+                target_label: "lead",
+            })
+            .unwrap();
+        assert!(matches!(consumed, CloseSnapshotConsumeOutcome::Consumed(_)));
+
+        let err_replay = reg
+            .validate_and_consume(CloseSnapshotConsumeCheck {
+                snapshot_id: &s3.snapshot_id,
+                owner: &owner_a,
+                live_target_instance_id: "i_target_1",
+                live_incarnation_kind: "pane_pid",
+                live_incarnation_value: "101",
+                live_impact_digest: "digest_v2",
+                now_ms: now + 700,
+                host: HostKind::Herdr,
+                target_label: "lead",
+            })
+            .unwrap_err();
+        assert_eq!(err_replay.code, ErrorCode::OperationConflict);
+
+        // Expiry is strictly enforced.
+        let s4 = reg.issue(
+            owner_a.clone(),
+            "i_target_1".into(),
+            "pane_pid".into(),
+            "101".into(),
+            "digest_v3".into(),
+            now + 800,
+            100,
+            [0x44; 16],
+        );
+        let err_exp = reg
+            .validate_and_consume(CloseSnapshotConsumeCheck {
+                snapshot_id: &s4.snapshot_id,
+                owner: &owner_a,
+                live_target_instance_id: "i_target_1",
+                live_incarnation_kind: "pane_pid",
+                live_incarnation_value: "101",
+                live_impact_digest: "digest_v3",
+                now_ms: now + 950,
+                host: HostKind::Herdr,
+                target_label: "lead",
+            })
+            .unwrap_err();
+        assert_eq!(err_exp.code, ErrorCode::RequestExpired);
     }
 }

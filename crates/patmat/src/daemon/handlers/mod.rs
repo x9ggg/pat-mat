@@ -14,6 +14,7 @@ pub mod doctor;
 pub mod get_result;
 pub mod isolation;
 pub mod manage;
+pub mod manage_close;
 pub mod manage_control;
 pub mod manage_lifecycle;
 pub mod me;
@@ -59,6 +60,7 @@ fn is_allowed_for_management_client(method: Method) -> bool {
             | Method::SendMessage
             | Method::StartAgent
             | Method::RenameAgent
+            | Method::CloseAgent
             | Method::ListTasks
             | Method::PeekAgent
             | Method::InterruptAgent
@@ -230,7 +232,7 @@ pub fn dispatch_on_transport(
                 &PatmatError::new(
                     ErrorCode::NotAuthorized,
                     format!(
-                        "method '{}' is not permitted on management connections; use management endpoints (`list_agents`, `ask_agent`, `send_message`, `list_tasks`, `peek_agent`, `interrupt_agent`, `answer_dialog`, `start_agent`, `rename_agent`, `get_result`, `cancel_task`, `resolve_delivery`, `manage_*`).",
+                        "method '{}' is not permitted on management connections; use management endpoints (`list_agents`, `ask_agent`, `send_message`, `list_tasks`, `peek_agent`, `interrupt_agent`, `answer_dialog`, `start_agent`, `rename_agent`, `close_agent`, `get_result`, `cancel_task`, `resolve_delivery`, `manage_*`).",
                         method.as_str()
                     ),
                 )
@@ -366,6 +368,14 @@ pub fn dispatch_on_transport(
             req.params,
         ),
         Method::RenameAgent => manage_lifecycle::handle_rename_agent(
+            state,
+            client_kind,
+            ipc_conn_id,
+            peer,
+            transport,
+            req.params,
+        ),
+        Method::CloseAgent => manage_close::handle_close_agent(
             state,
             client_kind,
             ipc_conn_id,

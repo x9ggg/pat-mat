@@ -1042,8 +1042,7 @@ text = "Always cite file paths."
     );
     ds_legacy.close();
 
-    // 2. Full desktop MCP exposes exact 9 implemented tools (`start_agent` & `rename_agent` from
-    //    #36 alongside #43 + #40 + #42; unimplemented #37/#38 tools remain strictly hidden).
+    // 2. Full desktop MCP exposes all 13 implemented Phase 3 management tools.
     let mut claude = sb.spawn_manage_mcp("claude-desktop");
     let _ = claude.initialize();
     let full_names: Vec<String> = claude.tools_list(2)["result"]["tools"]
@@ -1064,16 +1063,17 @@ text = "Always cite file paths."
             "interrupt_agent",
             "answer_dialog",
             "rename_agent",
+            "close_agent",
             "list_tasks",
             "cancel_task",
             "resolve_delivery"
         ]
     );
-    // Unimplemented tool from #38 stays strictly `-32602`.
+    // Unknown tool stays strictly `-32602`.
     assert_eq!(
-        claude.call_tool(99, "close_agent", json!({}))["error"]["code"],
+        claude.call_tool(99, "nonexistent_tool", json!({}))["error"]["code"],
         -32602,
-        "tool close_agent must remain unimplemented"
+        "unknown tool must return -32602"
     );
 
     // 3. Multi-session herdr without `session` MUST fail closed (`ambiguous_target`).
