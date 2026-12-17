@@ -33,14 +33,14 @@ use patmat_core::queue::{
 };
 use patmat_host::{Envelope, HostAddress, HostAgent, VerifiedInstance, WorkspaceSession};
 use patmat_proto::{AskResult, SessionSummary, TellResult};
-use patmat_store::{DeliveryQueueItem, QueueClaimResult, turns::ManagedTurnRecord};
+use patmat_store::{DeliveryQueueItem, QueueBatchClaimResult, turns::ManagedTurnRecord};
 use serde_json::Value;
 
 use crate::daemon::dsh;
 use crate::daemon::handlers::ask::classify_deliver_err_certainty;
 use crate::daemon::handlers::reply::persisted_to_request_record;
 use crate::daemon::state::DaemonState;
-use crate::sys::now_utc_ms;
+use crate::sys::{daemon_now_ms, now_utc_ms};
 
 const WORKER_POLL_TEST_MS: u64 = 40;
 const WORKER_POLL_PROD_MS: u64 = 350;
@@ -211,18 +211,16 @@ fn worker_loop(
     if !state.is_stopping() {
         let has_work = {
             let store = state.store();
-            let paused = store
-                .get_target_queue_state(&target_instance_id)
-                .ok()
-                .flatten()
-                .and_then(|s| s.paused_reason)
-                .is_some();
-            !paused
-                && store
-                    .peek_head_queued_item(&target_instance_id)
-                    .ok()
-                    .flatten()
-                    .is_some()
+            match store.get_target_queue_state(&target_instance_id) {
+                Ok(Some(s)) if s.paused_reason.is_some() => false,
+                Ok(_) => match store.peek_head_queued_item(&target_instance_id) {
+                    Ok(Some(_)) => true,
+                    Ok(None) => false,
+                    // Transient SQLite busy/error: assume work may exist so queued items never strand.
+                    Err(_) => true,
+                },
+                Err(_) => true,
+            }
         };
         if has_work {
             state.queue.nudge_target(&target_instance_id);
@@ -244,18 +242,21 @@ fn poll_target_once(state: &DaemonState, target_instance_id: &str) -> WorkerPoll
 
     let head = {
         let store = state.store();
-        if let Ok(Some(tqs)) = store.get_target_queue_state(target_instance_id) {
-            if tqs.paused_reason.is_some() {
+        match store.get_target_queue_state(target_instance_id) {
+            Ok(Some(tqs)) if tqs.paused_reason.is_some() => {
                 return WorkerPollOutcome::StopWorker;
             }
+            Ok(_) => {}
+            Err(_) => return WorkerPollOutcome::Backoff,
         }
         match store.peek_head_queued_item(target_instance_id) {
             Ok(Some(item)) => item,
-            _ => return WorkerPollOutcome::StopWorker,
+            Ok(None) => return WorkerPollOutcome::StopWorker,
+            Err(_) => return WorkerPollOutcome::Backoff,
         }
     };
 
-    match dispatch_head_under_lock(state, &head, None, target_guard, Vec::new()) {
+    match dispatch_batch_under_lock(state, &head, None, None, target_guard, Vec::new()) {
         DispatchOutcome::Delivered { .. } | DispatchOutcome::Failed(_) => {
             WorkerPollOutcome::ContinueImmediately
         }
@@ -427,8 +428,14 @@ pub fn try_dispatch_item_now(
         };
     }
 
-    let outcome =
-        dispatch_head_under_lock(state, &item, Some(prefetched_target), target_guard, warnings);
+    let outcome = dispatch_batch_under_lock(
+        state,
+        &item,
+        Some(message_id),
+        Some(prefetched_target),
+        target_guard,
+        warnings,
+    );
     match &outcome {
         DispatchOutcome::Queued {
             target_paused_reason: None,
@@ -455,9 +462,10 @@ pub fn try_dispatch_item_now(
     outcome
 }
 
-fn dispatch_head_under_lock(
+fn dispatch_batch_under_lock(
     state: &DaemonState,
     head: &DeliveryQueueItem,
+    required_head_message_id: Option<&str>,
     prefetched_target: Option<HostAgent>,
     mut target_guard: Option<MutexGuard<'_, ()>>,
     warnings: Vec<String>,
@@ -800,111 +808,128 @@ fn dispatch_head_under_lock(
         };
     }
 
-    // 4. Transaction B: atomically claim send right in SQLite BEFORE invoking host!
-    let claim_now = now_utc_ms();
+    // 4. Transaction B: atomically claim exact active compatible batch in SQLite BEFORE host call!
+    let claim_now = daemon_now_ms(&state.paths);
     let claim_res = {
         let mut store = state.store();
-        store.claim_queue_item_sending(&head.message_id, claim_now)
+        store.claim_next_delivery_batch(
+            &head.target_instance_id,
+            required_head_message_id,
+            claim_now,
+        )
     };
-    let (claimed_item, opened_turn, claimed_prefix) = match claim_res {
-        Ok(QueueClaimResult::Claimed {
-            item,
-            opened_turn,
-            claimed_first_prompt_prefix,
-        }) => (*item, opened_turn, claimed_first_prompt_prefix),
-        Ok(QueueClaimResult::TargetPaused(tqs)) => {
-            let mut store = state.store();
-            let _ = store.defer_queue_item(
-                &head.message_id,
-                false,
-                DeliveryDeferReason::TargetPaused,
-                tqs.paused_reason.as_deref(),
-                Some(DeliveryDeferReason::TargetPaused.human_summary()),
-                false,
-                claim_now,
-            );
-            return DispatchOutcome::Queued {
-                defer_reason: Some(DeliveryDeferReason::TargetPaused),
-                last_attempt_at: Some(claim_now),
-                target_paused_reason: tqs.paused_reason,
-                to_brief,
-            };
-        }
-        Ok(QueueClaimResult::NotHead) => {
-            let mut store = state.store();
-            let _ = store.defer_queue_item(
-                &head.message_id,
-                false,
-                DeliveryDeferReason::QueueAhead,
-                None,
-                Some(DeliveryDeferReason::QueueAhead.human_summary()),
-                false,
-                claim_now,
-            );
-            return DispatchOutcome::Queued {
-                defer_reason: Some(DeliveryDeferReason::QueueAhead),
-                last_attempt_at: Some(claim_now),
-                target_paused_reason: None,
-                to_brief,
-            };
-        }
-        Ok(QueueClaimResult::TurnBusy(_)) => {
-            let mut store = state.store();
-            let _ = store.defer_queue_item(
-                &head.message_id,
-                false,
-                DeliveryDeferReason::TurnActive,
-                Some("turn_active"),
-                Some(DeliveryDeferReason::TurnActive.human_summary()),
-                false,
-                claim_now,
-            );
-            return DispatchOutcome::Queued {
-                defer_reason: Some(DeliveryDeferReason::TurnActive),
-                last_attempt_at: Some(claim_now),
-                target_paused_reason: None,
-                to_brief,
-            };
-        }
-        Ok(QueueClaimResult::TargetEnded { ended_ask_ids }) => {
-            for id in ended_ask_ids {
-                state.waiters.notify_ask(&id);
+    let (claimed_items, batch_marker, rendered_payload, opened_turn, claimed_prefix) =
+        match claim_res {
+            Ok(QueueBatchClaimResult::Claimed {
+                items,
+                batch_marker,
+                rendered_payload,
+                opened_turn,
+                claimed_first_prompt_prefix,
+                ..
+            }) => (
+                items,
+                batch_marker,
+                rendered_payload,
+                opened_turn,
+                claimed_first_prompt_prefix,
+            ),
+            Ok(QueueBatchClaimResult::TargetPaused(tqs)) => {
+                let mut store = state.store();
+                let _ = store.defer_queue_item(
+                    &head.message_id,
+                    false,
+                    DeliveryDeferReason::TargetPaused,
+                    tqs.paused_reason.as_deref(),
+                    Some(DeliveryDeferReason::TargetPaused.human_summary()),
+                    false,
+                    claim_now,
+                );
+                return DispatchOutcome::Queued {
+                    defer_reason: Some(DeliveryDeferReason::TargetPaused),
+                    last_attempt_at: Some(claim_now),
+                    target_paused_reason: tqs.paused_reason,
+                    to_brief,
+                };
             }
-            return DispatchOutcome::Failed(
-                PatmatError::new(
-                    ErrorCode::TargetGone,
-                    format!(
-                        "Target {} exited before delivery of {}; confirmed not delivered.",
-                        head.target_address, head.message_id
-                    ),
-                )
-                .with_stage("delivery")
-                .with_host(head.target_host.as_str())
-                .with_target(&head.target_address)
-                .with_request_id(&head.message_id)
-                .with_operation_id(&head.operation_id)
-                .with_delivery(DeliveryCertainty::Failed)
-                .normalized(),
-            );
-        }
-        Ok(QueueClaimResult::NotQueued) => {
-            return DispatchOutcome::Failed(
-                PatmatError::new(
-                    ErrorCode::OperationUnknown,
-                    format!(
-                        "item {} was already claimed or finished; not dispatching again",
-                        head.message_id
-                    ),
-                )
-                .with_stage("delivery")
-                .with_host(head.target_host.as_str())
-                .with_target(&head.target_address)
-                .with_request_id(&head.message_id)
-                .with_operation_id(&head.operation_id),
-            );
-        }
-        Err(e) => return DispatchOutcome::StoreFailure(e),
-    };
+            Ok(QueueBatchClaimResult::NotHead) => {
+                let mut store = state.store();
+                let _ = store.defer_queue_item(
+                    &head.message_id,
+                    false,
+                    DeliveryDeferReason::QueueAhead,
+                    None,
+                    Some(DeliveryDeferReason::QueueAhead.human_summary()),
+                    false,
+                    claim_now,
+                );
+                return DispatchOutcome::Queued {
+                    defer_reason: Some(DeliveryDeferReason::QueueAhead),
+                    last_attempt_at: Some(claim_now),
+                    target_paused_reason: None,
+                    to_brief,
+                };
+            }
+            Ok(QueueBatchClaimResult::TurnBusy(_)) => {
+                let mut store = state.store();
+                let _ = store.defer_queue_item(
+                    &head.message_id,
+                    false,
+                    DeliveryDeferReason::TurnActive,
+                    Some("turn_active"),
+                    Some(DeliveryDeferReason::TurnActive.human_summary()),
+                    false,
+                    claim_now,
+                );
+                return DispatchOutcome::Queued {
+                    defer_reason: Some(DeliveryDeferReason::TurnActive),
+                    last_attempt_at: Some(claim_now),
+                    target_paused_reason: None,
+                    to_brief,
+                };
+            }
+            Ok(QueueBatchClaimResult::TargetEnded { ended_ask_ids }) => {
+                for id in ended_ask_ids {
+                    state.waiters.notify_ask(&id);
+                }
+                return DispatchOutcome::Failed(
+                    PatmatError::new(
+                        ErrorCode::TargetGone,
+                        format!(
+                            "Target {} exited before delivery of {}; confirmed not delivered.",
+                            head.target_address, head.message_id
+                        ),
+                    )
+                    .with_stage("delivery")
+                    .with_host(head.target_host.as_str())
+                    .with_target(&head.target_address)
+                    .with_request_id(&head.message_id)
+                    .with_operation_id(&head.operation_id)
+                    .with_delivery(DeliveryCertainty::Failed)
+                    .normalized(),
+                );
+            }
+            Ok(QueueBatchClaimResult::NotQueued) => {
+                return DispatchOutcome::Failed(
+                    PatmatError::new(
+                        ErrorCode::OperationUnknown,
+                        format!(
+                            "item {} was already claimed or finished; not dispatching again",
+                            head.message_id
+                        ),
+                    )
+                    .with_stage("delivery")
+                    .with_host(head.target_host.as_str())
+                    .with_target(&head.target_address)
+                    .with_request_id(&head.message_id)
+                    .with_operation_id(&head.operation_id),
+                );
+            }
+            Err(e) => return DispatchOutcome::StoreFailure(e),
+        };
+
+    let head_claimed = &claimed_items[0];
+    let batch_size = claimed_items.len();
 
     // Deterministic test-only crash hook right AFTER SQLite send claim (BEFORE host send) so
     // crash-recovery tests can prove `sending` -> `delivery_unknown` + target paused.
@@ -915,26 +940,26 @@ fn dispatch_head_under_lock(
             let _ = std::fs::remove_file(&crash_flag);
             let _ = std::fs::write(
                 state.paths.state_dir.join("test_crashed_after_claim.marker"),
-                &claimed_item.message_id,
+                &head_claimed.message_id,
             );
             std::process::exit(99);
         }
     }
 
-    // Apply claimed `first_prompt_prefix` cleanly if present.
+    // Apply claimed `first_prompt_prefix` cleanly if present (single-item sub-agent ask only).
     let final_envelope_text = match claimed_prefix.as_deref() {
-        Some(prefix) => match apply_first_prompt_prefix(&claimed_item.rendered_envelope, prefix) {
+        Some(prefix) => match apply_first_prompt_prefix(&rendered_payload, prefix) {
             Ok(text) => text,
             Err(e) => {
                 let err = e
-                    .with_host(claimed_item.target_host.as_str())
-                    .with_target(&claimed_item.target_address)
-                    .with_request_id(&claimed_item.message_id)
-                    .with_operation_id(&claimed_item.operation_id)
+                    .with_host(head_claimed.target_host.as_str())
+                    .with_target(&head_claimed.target_address)
+                    .with_request_id(&head_claimed.message_id)
+                    .with_operation_id(&head_claimed.operation_id)
                     .with_delivery(DeliveryState::Failed);
                 let mut store = state.store();
                 let _ = store.finish_queue_item_failed(
-                    &claimed_item,
+                    head_claimed,
                     QueueItemState::Failed,
                     ExecutionState::Unknown,
                     Some(err.code.as_str()),
@@ -945,11 +970,11 @@ fn dispatch_head_under_lock(
                     now_utc_ms(),
                 );
                 drop(store);
-                state.waiters.notify_ask(&claimed_item.message_id);
+                state.waiters.notify_ask(&head_claimed.message_id);
                 return DispatchOutcome::Failed(err);
             }
         },
-        None => claimed_item.rendered_envelope.clone(),
+        None => rendered_payload,
     };
 
     // 5. External host delivery ONCE (NO SQLite lock held, NEVER auto-retried on unknown!).
@@ -969,7 +994,7 @@ fn dispatch_head_under_lock(
         }),
     };
     let envelope = Envelope {
-        marker: claimed_item.input_marker.clone(),
+        marker: batch_marker,
         text: final_envelope_text,
         seq_before,
         target_label: target_display.clone(),
@@ -982,19 +1007,24 @@ fn dispatch_head_under_lock(
     let delivery_result = dsh::deliver_or_host(state, adapter, &verified_target, &envelope);
     let finish_now = now_utc_ms();
 
-    // 6. Transaction C: persist observed outcome, pause target on `delivery_unknown`, or re-queue
-    //    ONLY on explicit `receipt = false` deferrable host protection refusals.
+    // 6. Transaction C: persist observed outcome atomically across ALL claimed batch members,
+    //    pause target on `delivery_unknown`, or re-queue ONLY on explicit `receipt = false`
+    //    deferrable host protection refusals.
     match delivery_result {
         Err(err) => {
             let deliv_state = classify_deliver_err_certainty(&err);
             if deliv_state == DeliveryState::Failed {
                 // Explicit pre-dispatch deferrable protection refusal (proven NOT sent).
                 if let Some(defer_reason) =
-                    defer_reason_from_error_code(claimed_item.target_host, err.code)
+                    defer_reason_from_error_code(head_claimed.target_host, err.code)
                 {
+                    let ids: Vec<&str> = claimed_items
+                        .iter()
+                        .map(|it| it.message_id.as_str())
+                        .collect();
                     let mut store = state.store();
-                    let _ = store.defer_queue_item(
-                        &claimed_item.message_id,
+                    let _ = store.defer_queue_batch(
+                        &ids,
                         true,
                         defer_reason,
                         Some(err.code.as_str()),
@@ -1019,36 +1049,47 @@ fn dispatch_head_under_lock(
                 } else {
                     QueueItemState::Failed
                 };
-                let err = err
-                    .with_request_id(&claimed_item.message_id)
-                    .with_operation_id(&claimed_item.operation_id)
-                    .with_delivery(DeliveryState::Failed);
-                let err_json = Some(err.to_persisted_json().to_string());
-                let ev_json = serde_json::json!({
-                    "host": claimed_item.target_host.as_str(),
+                let per_item_errs: Vec<PatmatError> = claimed_items
+                    .iter()
+                    .map(|it| {
+                        err.clone()
+                            .with_request_id(&it.message_id)
+                            .with_operation_id(&it.operation_id)
+                            .with_delivery(DeliveryState::Failed)
+                    })
+                    .collect();
+                let outcome_jsons: Vec<Option<String>> = per_item_errs
+                    .iter()
+                    .map(|e| Some(e.to_persisted_json().to_string()))
+                    .collect();
+                let base_ev = serde_json::json!({
+                    "host": head_claimed.target_host.as_str(),
                     "receipt": false,
                     "error_code": err.code.as_str(),
                     "delivery": DeliveryState::Failed.as_str(),
-                })
-                .to_string();
+                });
+                let ev_jsons = build_batch_evidence_jsons(&base_ev, batch_size);
+                let head_err = per_item_errs[0].clone();
                 let tx_res = {
                     let mut store = state.store();
-                    store.finish_queue_item_failed(
-                        &claimed_item,
+                    store.finish_queue_batch_failed(
+                        &claimed_items,
                         term_state,
                         ExecutionState::Unknown,
-                        Some(err.code.as_str()),
-                        &err.message,
-                        &ev_json,
-                        err_json.as_deref(),
+                        Some(head_err.code.as_str()),
+                        &head_err.message,
+                        &ev_jsons,
+                        &outcome_jsons,
                         claimed_prefix.is_some(),
                         finish_now,
                     )
                 };
-                state.waiters.notify_ask(&claimed_item.message_id);
+                for it in &claimed_items {
+                    state.waiters.notify_ask(&it.message_id);
+                }
                 if let Err(e) = tx_res {
                     return DispatchOutcome::StoreFailure(tx_c_store_error(
-                        &claimed_item,
+                        head_claimed,
                         DeliveryState::Failed,
                         &e.message,
                     ));
@@ -1058,8 +1099,8 @@ fn dispatch_head_under_lock(
                         let mut store = state.store();
                         store
                             .end_target_and_terminate_queue(
-                                &claimed_item.target_instance_id,
-                                err.code.as_str(),
+                                &head_claimed.target_instance_id,
+                                head_err.code.as_str(),
                                 finish_now,
                             )
                             .unwrap_or_default()
@@ -1068,76 +1109,96 @@ fn dispatch_head_under_lock(
                         state.waiters.notify_ask(&id);
                     }
                 }
-                return DispatchOutcome::Failed(err);
+                return DispatchOutcome::Failed(head_err);
             }
 
             // Uncertain error -> delivery_unknown + PAUSE ONLY THIS TARGET!
-            let err = err
-                .with_request_id(&claimed_item.message_id)
-                .with_operation_id(&claimed_item.operation_id)
-                .with_delivery(DeliveryState::Unknown);
-            let err_json = Some(err.to_persisted_json().to_string());
-            let ev_json = serde_json::json!({
-                "host": claimed_item.target_host.as_str(),
+            let per_item_errs: Vec<PatmatError> = claimed_items
+                .iter()
+                .map(|it| {
+                    err.clone()
+                        .with_request_id(&it.message_id)
+                        .with_operation_id(&it.operation_id)
+                        .with_delivery(DeliveryState::Unknown)
+                })
+                .collect();
+            let outcome_jsons: Vec<Option<String>> = per_item_errs
+                .iter()
+                .map(|e| Some(e.to_persisted_json().to_string()))
+                .collect();
+            let base_ev = serde_json::json!({
+                "host": head_claimed.target_host.as_str(),
                 "receipt": false,
                 "error_code": err.code.as_str(),
                 "delivery": DeliveryState::Unknown.as_str(),
-            })
-            .to_string();
+            });
+            let ev_jsons = build_batch_evidence_jsons(&base_ev, batch_size);
+            let head_err = per_item_errs[0].clone();
             let tx_res = {
                 let mut store = state.store();
-                store.finish_queue_item_unknown_and_pause_target(
-                    &claimed_item,
+                store.finish_queue_batch_unknown_and_pause_target(
+                    &claimed_items,
                     ExecutionState::Unknown,
-                    Some(err.code.as_str()),
-                    &err.message,
-                    &ev_json,
-                    err_json.as_deref(),
+                    Some(head_err.code.as_str()),
+                    &head_err.message,
+                    &ev_jsons,
+                    &outcome_jsons,
                     claimed_prefix.is_some(),
                     finish_now,
                 )
             };
-            state.waiters.notify_ask(&claimed_item.message_id);
+            for it in &claimed_items {
+                state.waiters.notify_ask(&it.message_id);
+            }
             if let Err(e) = tx_res {
                 return DispatchOutcome::StoreFailure(tx_c_store_error(
-                    &claimed_item,
+                    head_claimed,
                     DeliveryState::Unknown,
                     &e.message,
                 ));
             }
-            DispatchOutcome::Unknown(err)
+            DispatchOutcome::Unknown(head_err)
         }
         Ok(ev) => {
             let class = ev.classification;
-            let evidence_json =
-                serde_json::to_string(&class.evidence).unwrap_or_else(|_| "{}".into());
+            let ev_jsons = build_batch_evidence_jsons(&class.evidence, batch_size);
 
             if class.delivery == DeliveryState::Delivered {
-                let outcome_json = build_delivered_outcome_json(
-                    state,
-                    &claimed_item,
-                    &ws,
-                    class.execution,
-                    &to_brief,
-                    opened_turn.as_ref(),
-                    &warnings,
-                );
+                let outcome_jsons: Vec<Option<String>> = claimed_items
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, it)| {
+                        let item_warnings: &[String] = if idx == 0 { &warnings } else { &[] };
+                        let item_turn = if idx == 0 { opened_turn.as_ref() } else { None };
+                        build_delivered_outcome_json(
+                            state,
+                            it,
+                            &ws,
+                            class.execution,
+                            &to_brief,
+                            item_turn,
+                            item_warnings,
+                        )
+                    })
+                    .collect();
                 let tx_res = {
                     let mut store = state.store();
-                    store.finish_queue_item_delivered(
-                        &claimed_item,
+                    store.finish_queue_batch_delivered(
+                        &claimed_items,
                         class.execution,
                         class.host_code.as_deref(),
-                        &evidence_json,
-                        outcome_json.as_deref(),
+                        &ev_jsons,
+                        &outcome_jsons,
                         claimed_prefix.is_some(),
                         finish_now,
                     )
                 };
-                state.waiters.notify_ask(&claimed_item.message_id);
+                for it in &claimed_items {
+                    state.waiters.notify_ask(&it.message_id);
+                }
                 if let Err(e) = tx_res {
                     return DispatchOutcome::StoreFailure(tx_c_store_error(
-                        &claimed_item,
+                        head_claimed,
                         DeliveryState::Delivered,
                         &e.message,
                     ));
@@ -1148,7 +1209,7 @@ fn dispatch_head_under_lock(
                     let sync_now = now_utc_ms();
                     state
                         .prompts
-                        .observe_unblocked(&claimed_item.target_instance_id, sync_now);
+                        .observe_unblocked(&head_claimed.target_instance_id, sync_now);
                     let proj_status = match class.execution {
                         ExecutionState::Blocked => "blocked",
                         ExecutionState::Started => "working",
@@ -1159,7 +1220,7 @@ fn dispatch_head_under_lock(
                         state,
                         adapter,
                         &ws,
-                        &claimed_item.target_instance_id,
+                        &head_claimed.target_instance_id,
                         &fresh_target.pane_id,
                         proj_status,
                         None,
@@ -1180,12 +1241,16 @@ fn dispatch_head_under_lock(
                 // Explicit `receipt = false` from host! Check if transient protection refusal
                 // (e.g. `hc send` native busy/draft/blocked, or `herdr` `agent_blocked`).
                 if let Some(defer_reason) = classify_deferrable_host_rejection(
-                    claimed_item.target_host,
+                    head_claimed.target_host,
                     class.host_code.as_deref(),
                 ) {
+                    let ids: Vec<&str> = claimed_items
+                        .iter()
+                        .map(|it| it.message_id.as_str())
+                        .collect();
                     let mut store = state.store();
-                    let _ = store.defer_queue_item(
-                        &claimed_item.message_id,
+                    let _ = store.defer_queue_batch(
+                        &ids,
                         true,
                         defer_reason,
                         class.host_code.as_deref(),
@@ -1207,41 +1272,55 @@ fn dispatch_head_under_lock(
                 } else {
                     QueueItemState::Failed
                 };
-                let err = class
-                    .into_error(
-                        claimed_item.target_host.as_str(),
-                        &claimed_item.target_address,
-                        &claimed_item.message_id,
-                        &claimed_item.operation_id,
-                    )
-                    .unwrap_or_else(|| {
-                        PatmatError::new(ErrorCode::DeliveryFailed, "host rejected delivery")
-                            .with_stage("delivery")
-                            .with_host(claimed_item.target_host.as_str())
-                            .with_target(&claimed_item.target_address)
-                            .with_request_id(&claimed_item.message_id)
-                            .with_operation_id(&claimed_item.operation_id)
-                            .with_delivery(DeliveryState::Failed)
-                    });
-                let err_json = Some(err.to_persisted_json().to_string());
+                let per_item_errs: Vec<PatmatError> = claimed_items
+                    .iter()
+                    .map(|it| {
+                        class
+                            .into_error(
+                                it.target_host.as_str(),
+                                &it.target_address,
+                                &it.message_id,
+                                &it.operation_id,
+                            )
+                            .unwrap_or_else(|| {
+                                PatmatError::new(
+                                    ErrorCode::DeliveryFailed,
+                                    "host rejected delivery",
+                                )
+                                .with_stage("delivery")
+                                .with_host(it.target_host.as_str())
+                                .with_target(&it.target_address)
+                                .with_request_id(&it.message_id)
+                                .with_operation_id(&it.operation_id)
+                                .with_delivery(DeliveryState::Failed)
+                            })
+                    })
+                    .collect();
+                let outcome_jsons: Vec<Option<String>> = per_item_errs
+                    .iter()
+                    .map(|e| Some(e.to_persisted_json().to_string()))
+                    .collect();
+                let head_err = per_item_errs[0].clone();
                 let tx_res = {
                     let mut store = state.store();
-                    store.finish_queue_item_failed(
-                        &claimed_item,
+                    store.finish_queue_batch_failed(
+                        &claimed_items,
                         term_state,
                         class.execution,
                         class.host_code.as_deref(),
-                        &err.message,
-                        &evidence_json,
-                        err_json.as_deref(),
+                        &head_err.message,
+                        &ev_jsons,
+                        &outcome_jsons,
                         claimed_prefix.is_some(),
                         finish_now,
                     )
                 };
-                state.waiters.notify_ask(&claimed_item.message_id);
+                for it in &claimed_items {
+                    state.waiters.notify_ask(&it.message_id);
+                }
                 if let Err(e) = tx_res {
                     return DispatchOutcome::StoreFailure(tx_c_store_error(
-                        &claimed_item,
+                        head_claimed,
                         DeliveryState::Failed,
                         &e.message,
                     ));
@@ -1251,7 +1330,7 @@ fn dispatch_head_under_lock(
                         let mut store = state.store();
                         store
                             .end_target_and_terminate_queue(
-                                &claimed_item.target_instance_id,
+                                &head_claimed.target_instance_id,
                                 class.host_code.as_deref().unwrap_or("target_gone"),
                                 finish_now,
                             )
@@ -1261,51 +1340,78 @@ fn dispatch_head_under_lock(
                         state.waiters.notify_ask(&id);
                     }
                 }
-                return DispatchOutcome::Failed(err);
+                return DispatchOutcome::Failed(head_err);
             }
 
             // `DeliveryState::Unknown` -> persist evidence & PAUSE ONLY THIS TARGET!
-            let err = class
-                .into_error(
-                    claimed_item.target_host.as_str(),
-                    &claimed_item.target_address,
-                    &claimed_item.message_id,
-                    &claimed_item.operation_id,
-                )
-                .unwrap_or_else(|| {
-                    PatmatError::new(ErrorCode::DeliveryUnknown, class.message.clone())
-                        .with_stage("delivery")
-                        .with_host(claimed_item.target_host.as_str())
-                        .with_target(&claimed_item.target_address)
-                        .with_request_id(&claimed_item.message_id)
-                        .with_operation_id(&claimed_item.operation_id)
-                        .with_delivery(DeliveryState::Unknown)
-                });
-            let err_json = Some(err.to_persisted_json().to_string());
+            let per_item_errs: Vec<PatmatError> = claimed_items
+                .iter()
+                .map(|it| {
+                    class
+                        .into_error(
+                            it.target_host.as_str(),
+                            &it.target_address,
+                            &it.message_id,
+                            &it.operation_id,
+                        )
+                        .unwrap_or_else(|| {
+                            PatmatError::new(ErrorCode::DeliveryUnknown, class.message.clone())
+                                .with_stage("delivery")
+                                .with_host(it.target_host.as_str())
+                                .with_target(&it.target_address)
+                                .with_request_id(&it.message_id)
+                                .with_operation_id(&it.operation_id)
+                                .with_delivery(DeliveryState::Unknown)
+                        })
+                })
+                .collect();
+            let outcome_jsons: Vec<Option<String>> = per_item_errs
+                .iter()
+                .map(|e| Some(e.to_persisted_json().to_string()))
+                .collect();
+            let head_err = per_item_errs[0].clone();
             let tx_res = {
                 let mut store = state.store();
-                store.finish_queue_item_unknown_and_pause_target(
-                    &claimed_item,
+                store.finish_queue_batch_unknown_and_pause_target(
+                    &claimed_items,
                     class.execution,
                     class.host_code.as_deref(),
-                    &err.message,
-                    &evidence_json,
-                    err_json.as_deref(),
+                    &head_err.message,
+                    &ev_jsons,
+                    &outcome_jsons,
                     claimed_prefix.is_some(),
                     finish_now,
                 )
             };
-            state.waiters.notify_ask(&claimed_item.message_id);
+            for it in &claimed_items {
+                state.waiters.notify_ask(&it.message_id);
+            }
             if let Err(e) = tx_res {
                 return DispatchOutcome::StoreFailure(tx_c_store_error(
-                    &claimed_item,
+                    head_claimed,
                     DeliveryState::Unknown,
                     &e.message,
                 ));
             }
-            DispatchOutcome::Unknown(err)
+            DispatchOutcome::Unknown(head_err)
         }
     }
+}
+
+fn build_batch_evidence_jsons(base_evidence: &Value, batch_size: usize) -> Vec<String> {
+    if batch_size <= 1 {
+        return vec![serde_json::to_string(base_evidence).unwrap_or_else(|_| "{}".into())];
+    }
+    (0..batch_size)
+        .map(|idx| {
+            let mut v = base_evidence.clone();
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("batch_size".into(), Value::from(batch_size as i64));
+                obj.insert("batch_index".into(), Value::from((idx + 1) as i64));
+            }
+            serde_json::to_string(&v).unwrap_or_else(|_| "{}".into())
+        })
+        .collect()
 }
 
 fn defer_reason_from_error_code(host: HostKind, code: ErrorCode) -> Option<DeliveryDeferReason> {

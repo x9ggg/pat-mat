@@ -42,9 +42,10 @@ pub use projection::{
     WaitingOn,
 };
 pub use queue::{
-    DeliveryDeferReason, InputProtectionDecision, QueueItemState, QueueMessageKind,
-    QueueOriginClass, SendClaimState, SubagentBusyReason, classify_deferrable_host_rejection,
-    evaluate_target_input_protection, is_confirmed_target_gone_code,
+    BatchSelectionCandidate, DeliveryDeferReason, InputProtectionDecision, PlannedDeliveryBatch,
+    QueueItemState, QueueMessageKind, QueueOriginClass, SendClaimState, SubagentBusyReason,
+    classify_deferrable_host_rejection, evaluate_target_input_protection,
+    is_confirmed_target_gone_code, is_peer_batch_merge_eligible, plan_compatible_delivery_batch,
 };
 pub use readiness::{
     ContextInjectionStrategy, ContextInjectionSummary, StartupIdentityStage, StartupReadinessKind,

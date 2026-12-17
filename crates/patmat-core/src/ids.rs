@@ -114,6 +114,10 @@ pub fn derive_message_prefix(
     }
     if out.is_empty() || !out.bytes().any(|b| b.is_ascii_alphanumeric()) {
         "agent".to_string()
+    } else if !is_management && out == "mgr" {
+        // Reserve the `mgr-` message ID prefix exclusively for daemon-verified management
+        // callers so a peer renaming its card to `mgr` can never forge a management ID (#41 AC2).
+        "peer-mgr".to_string()
     } else {
         out
     }
@@ -200,6 +204,19 @@ mod tests {
         assert_eq!(
             derive_message_prefix(Some("web"), Some("w1:p1"), true),
             "mgr"
+        );
+        // Ordinary peers cannot hijack the reserved `mgr` management ID prefix via card rename (#41 AC2).
+        assert_ne!(
+            derive_message_prefix(Some("mgr"), Some("w1:p1"), false),
+            "mgr"
+        );
+        assert_ne!(
+            derive_message_prefix(Some("MGR"), Some("w1:p1"), false),
+            "mgr"
+        );
+        assert_eq!(
+            derive_message_prefix(Some("mgr"), Some("w1:p1"), false),
+            "peer-mgr"
         );
         let long = "a".repeat(50);
         assert_eq!(derive_message_prefix(Some(&long), None, false).len(), 32);
