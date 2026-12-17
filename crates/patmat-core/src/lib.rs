@@ -25,6 +25,7 @@ pub mod roster;
 pub mod screen;
 pub mod service;
 pub mod spawn;
+pub mod transport;
 pub mod worktree;
 
 pub use answer::{
@@ -43,9 +44,10 @@ pub use projection::{
     WaitingOn,
 };
 pub use queue::{
-    DeliveryDeferReason, InputProtectionDecision, QueueItemState, QueueMessageKind,
-    QueueOriginClass, SendClaimState, SubagentBusyReason, classify_deferrable_host_rejection,
-    evaluate_target_input_protection, is_confirmed_target_gone_code,
+    BatchSelectionCandidate, DeliveryDeferReason, InputProtectionDecision, PlannedDeliveryBatch,
+    QueueItemState, QueueMessageKind, QueueOriginClass, SendClaimState, SubagentBusyReason,
+    classify_deferrable_host_rejection, evaluate_target_input_protection,
+    is_confirmed_target_gone_code, is_peer_batch_merge_eligible, plan_compatible_delivery_batch,
 };
 pub use results::{
     AutoAfterExplicitDecision, AutoResultKind, ExplicitAfterAutoDecision, ResultAvailability,
@@ -58,6 +60,7 @@ pub use readiness::{
     ContextInjectionStrategy, ContextInjectionSummary, StartupIdentityStage, StartupReadinessKind,
 };
 pub use screen::{InputState, ScreenAssessment, ScreenPromptKind};
+pub use transport::{HostRelayPolicy, NetworkConfig, RelayConfig, TransportChannel};
 
 /// Product version shared by the shim, the Rust executable, the daemon and MCP `serverInfo`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

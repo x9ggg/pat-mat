@@ -11,8 +11,8 @@ use patmat_core::evidence::{ExecutionState, ManagedTurnState};
 use patmat_core::identity::HostKind;
 use patmat_core::ids::format_message_id;
 use patmat_core::queue::{
-    DeliveryDeferReason, QueueItemState, QueueMessageKind, QueueOriginClass, SendClaimState,
-    SubagentBusyReason,
+    BatchSelectionCandidate, DeliveryDeferReason, QueueItemState, QueueMessageKind,
+    QueueOriginClass, SendClaimState, SubagentBusyReason, plan_compatible_delivery_batch,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
@@ -108,6 +108,34 @@ pub enum QueueClaimResult {
     /// Target instance was already ended (`ended_at IS NOT NULL`); queued items terminated.
     TargetEnded { ended_ask_ids: Vec<String> },
     /// Item is not in `queued` state (already claimed, delivered, failed, or unknown).
+    NotQueued,
+}
+
+/// Result of atomically claiming the next compatible FIFO delivery batch (`BEGIN IMMEDIATE`)
+/// for a target instance at send-claim time (Phase 3 Issue #41; ADR 0008).
+///
+/// Guarantees exact 1:1 equivalence between SQLite send-claim ownership (`state = 'sending'`,
+/// `claim_state = 'claimed'`) and the actual active members merged into `rendered_payload`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QueueBatchClaimResult {
+    /// Send right atomically claimed for every member in `items` (`len >= 1`).
+    Claimed {
+        items: Vec<DeliveryQueueItem>,
+        batch_marker: String,
+        rendered_payload: String,
+        merged: bool,
+        opened_turn: Option<turns::ManagedTurnRecord>,
+        claimed_first_prompt_prefix: Option<String>,
+    },
+    /// Target's queue is paused (e.g. `delivery_unknown`); must NOT dispatch until resolved (#42).
+    TargetPaused(TargetQueueState),
+    /// Earlier pending item(s) exist ahead of the requested head message for this target.
+    NotHead,
+    /// Target is a sub-agent currently busy with an active managed turn for another ask.
+    TurnBusy(SubagentBusyReason),
+    /// Target instance was already ended (`ended_at IS NOT NULL`); queued items terminated.
+    TargetEnded { ended_ask_ids: Vec<String> },
+    /// No active `queued` head item is currently claimable for this target.
     NotQueued,
 }
 
@@ -797,20 +825,20 @@ pub(crate) fn recover_queue_on_startup_in_tx(
             )
         })?;
 
-        upsert_target_paused_in_tx(
-            tx,
-            &target_inst,
-            &target_host,
-            &target_sess,
-            "delivery_unknown",
-            &msg_id,
-            Some("interrupted_during_send"),
-            now_ms,
-        )?;
-        report.paused_unknown += 1;
         if !report.paused_targets.contains(&target_inst) {
+            upsert_target_paused_in_tx(
+                tx,
+                &target_inst,
+                &target_host,
+                &target_sess,
+                "delivery_unknown",
+                &msg_id,
+                Some("interrupted_during_send"),
+                now_ms,
+            )?;
             report.paused_targets.push(target_inst);
         }
+        report.paused_unknown += 1;
     }
 
     report.recovered_unsent = tx
@@ -1357,8 +1385,416 @@ impl Store {
         })
     }
 
-    /// Record a deferral on a queued item (either pre-claim from `queued`, OR post-claim from
-    /// `sending` ONLY when host explicitly proved `receipt = false`!).
+    /// Atomically claim the next compatible FIFO delivery batch in ONE SQLite `BEGIN IMMEDIATE`
+    /// transaction strictly BEFORE invoking the host (Phase 3 Issue #41; ADR 0008).
+    ///
+    /// Guarantees:
+    /// - Evaluates ONLY actual currently active pending items (`state IN ('queued', 'sending')`)
+    ///   at exact send-claim time, so cancelled/replaced/terminated items are never included.
+    /// - Merges adjacent compatible ordinary peer messages (`origin_class == 'peer'`, `ask`/`tell`)
+    ///   up to `MAX_RENDERED_MESSAGE_BYTES` while strictly NEVER crossing management, parent, or
+    ///   system instructions (and never merging for sub-agents or pending `first_prompt_prefix`).
+    /// - Atomically sets `state = 'sending'` and `claim_state = 'claimed'` for EVERY member of the
+    ///   returned batch so SQLite send-claim ownership matches exact batch membership 1:1.
+    pub fn claim_next_delivery_batch(
+        &mut self,
+        target_instance_id: &str,
+        required_head_message_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<QueueBatchClaimResult, PatmatError> {
+        if self.schema_version < 3 {
+            return Ok(QueueBatchClaimResult::NotQueued);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("claim_next_delivery_batch tx: {e}"),
+                )
+            })?;
+
+        // 1. Verify target instance is still live (`ended_at IS NULL`).
+        let ended_at: Option<Option<i64>> = tx
+            .query_row(
+                "SELECT ended_at FROM instances WHERE instance_id = ?1",
+                params![target_instance_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("check target live in batch claim {target_instance_id}: {e}"),
+                )
+            })?;
+        if !matches!(ended_at, Some(None)) {
+            let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
+            let ended_ask_ids = terminate_queued_items_for_ended_target_in_tx(
+                &tx,
+                self.schema_version,
+                target_instance_id,
+                "target_gone",
+                answered_ms,
+                now_ms,
+            )?;
+            tx.commit().map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("commit ended target cleanup in batch claim: {e}"),
+                )
+            })?;
+            return Ok(QueueBatchClaimResult::TargetEnded { ended_ask_ids });
+        }
+
+        // 2. Check per-target pause state (e.g. `delivery_unknown`).
+        if let Some(tqs) =
+            load_target_queue_state_in_conn(&tx, self.schema_version, target_instance_id)?
+        {
+            if tqs.paused_reason.is_some() {
+                return Ok(QueueBatchClaimResult::TargetPaused(tqs));
+            }
+        }
+
+        // 3. Load ALL actual active pending items (`queued` or `sending`) in strict FIFO order.
+        let mut pending: Vec<DeliveryQueueItem> = {
+            let sql = format!(
+                "SELECT {SELECT_QUEUE_ITEM_COLS}
+                 FROM delivery_queue
+                 WHERE target_instance_id = ?1 AND state IN ('queued', 'sending')
+                 ORDER BY seq ASC"
+            );
+            let mut stmt = tx.prepare(&sql).map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("prepare active pending items in batch claim: {e}"),
+                )
+            })?;
+            let rows = stmt
+                .query_map(params![target_instance_id], decode_queue_item_row)
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("query active pending items in batch claim: {e}"),
+                    )
+                })?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("read active pending items in batch claim: {e}"),
+                )
+            })?
+        };
+
+        if pending.is_empty() {
+            return Ok(QueueBatchClaimResult::NotQueued);
+        }
+
+        if pending[0].state != QueueItemState::Queued {
+            if let Some(req_id) = required_head_message_id {
+                if pending
+                    .iter()
+                    .any(|it| it.message_id == req_id && it.state == QueueItemState::Queued)
+                {
+                    return Ok(QueueBatchClaimResult::NotHead);
+                }
+            }
+            return Ok(QueueBatchClaimResult::NotQueued);
+        }
+
+        if let Some(req_id) = required_head_message_id {
+            if pending[0].message_id != req_id {
+                if pending
+                    .iter()
+                    .any(|it| it.message_id == req_id && it.state == QueueItemState::Queued)
+                {
+                    return Ok(QueueBatchClaimResult::NotHead);
+                }
+                return Ok(QueueBatchClaimResult::NotQueued);
+            }
+        }
+
+        // 4. For sub-agents, enforce single active managed turn & lazily open turn for head
+        //    (sub-agents never batch-merge).
+        let mut opened_turn: Option<turns::ManagedTurnRecord> = None;
+        let target_parent: Option<(String, Option<i64>)> = tx
+            .query_row(
+                "SELECT parent_instance_id, ended_at FROM spawn_relations WHERE child_instance_id = ?1",
+                params![target_instance_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("check subagent spawn_relation in batch claim: {e}"),
+                )
+            })?;
+        let target_is_subagent = target_parent.is_some();
+        if let Some((parent_id, rel_ended)) = target_parent {
+            if rel_ended.is_some() {
+                let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
+                let ended_ask_ids = terminate_queued_items_for_ended_target_in_tx(
+                    &tx,
+                    self.schema_version,
+                    target_instance_id,
+                    "stale_instance",
+                    answered_ms,
+                    now_ms,
+                )?;
+                tx.commit().map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("commit ended subagent cleanup in batch claim: {e}"),
+                    )
+                })?;
+                return Ok(QueueBatchClaimResult::TargetEnded { ended_ask_ids });
+            }
+            let head_id = pending[0].message_id.clone();
+            let head_kind = pending[0].message_kind;
+            let open_turn: Option<(String, i64, String, String, String)> = tx
+                .query_row(
+                    "SELECT mt.ask_id, mt.turn, mt.state, a.from_type, a.from_id
+                     FROM managed_turns mt
+                     JOIN asks a ON a.id = mt.ask_id
+                     WHERE mt.child_instance_id = ?1 AND mt.state != 'closed'
+                     LIMIT 1",
+                    params![target_instance_id],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("check subagent open turn in batch claim: {e}"),
+                    )
+                })?;
+            match open_turn {
+                Some((open_ask_id, turn_no, st_raw, from_type, from_id))
+                    if open_ask_id != head_id =>
+                {
+                    return Ok(QueueBatchClaimResult::TurnBusy(
+                        SubagentBusyReason::OpenTurn {
+                            ask_id: open_ask_id,
+                            turn: turn_no,
+                            turn_state: ManagedTurnState::parse(&st_raw)
+                                .unwrap_or(ManagedTurnState::Active),
+                            initiator_type: from_type,
+                            initiator_id: from_id,
+                        },
+                    ));
+                }
+                Some((open_ask_id, turn_no, st_raw, _, _)) => {
+                    opened_turn = Some(turns::ManagedTurnRecord {
+                        ask_id: open_ask_id,
+                        child_instance_id: target_instance_id.to_string(),
+                        parent_instance_id: parent_id,
+                        turn: turn_no,
+                        state: ManagedTurnState::parse(&st_raw)
+                            .unwrap_or(ManagedTurnState::Active),
+                        terminal_outcome: None,
+                        started_at: now_ms,
+                        updated_at: now_ms,
+                        closed_at: None,
+                    });
+                }
+                None if matches!(head_kind, QueueMessageKind::Ask | QueueMessageKind::SendMessage) => {
+                    let next_turn: i64 = tx
+                        .query_row(
+                            "SELECT COALESCE(MAX(turn), 0) + 1 FROM managed_turns WHERE child_instance_id = ?1",
+                            params![target_instance_id],
+                            |row| row.get(0),
+                        )
+                        .map_err(|e| {
+                            store_err(
+                                ErrorCode::StoreFailure,
+                                format!("allocate turn on batch claim: {e}"),
+                            )
+                        })?;
+                    let pending_turn = turns::PendingManagedTurn {
+                        child_instance_id: target_instance_id.to_string(),
+                        parent_instance_id: parent_id.clone(),
+                        turn: next_turn,
+                    };
+                    turns::insert_managed_turn_in_tx(&tx, &head_id, &pending_turn, now_ms)?;
+                    opened_turn = Some(turns::ManagedTurnRecord {
+                        ask_id: head_id,
+                        child_instance_id: target_instance_id.to_string(),
+                        parent_instance_id: parent_id,
+                        turn: next_turn,
+                        state: ManagedTurnState::Active,
+                        terminal_outcome: None,
+                        started_at: now_ms,
+                        updated_at: now_ms,
+                        closed_at: None,
+                    });
+                }
+                None => {}
+            }
+        }
+
+        // 5. Inspect pending `first_prompt_prefix` before batch planning (items carrying a
+        //    pending prefix never batch-merge).
+        let pending_prefix_payload: Option<String> = if matches!(
+            pending[0].message_kind,
+            QueueMessageKind::Ask | QueueMessageKind::SendMessage
+        ) {
+            tx.query_row(
+                "SELECT payload FROM after_start_states
+                 WHERE child_instance_id = ?1
+                   AND mode = ?2
+                   AND state = 'pending'",
+                params![
+                    target_instance_id,
+                    AfterStartMode::FirstPromptPrefix.as_str()
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("load pending first_prompt_prefix in batch claim: {e}"),
+                )
+            })?
+        } else {
+            None
+        };
+
+        // 6. Plan exact compatible active FIFO prefix inside the IMMEDIATE write transaction.
+        let plan = {
+            let candidates: Vec<BatchSelectionCandidate<'_>> = pending
+                .iter()
+                .map(|it| BatchSelectionCandidate {
+                    message_id: &it.message_id,
+                    origin_class: it.origin_class,
+                    message_kind: it.message_kind,
+                    state: it.state,
+                    created_at: it.created_at,
+                    input_marker: &it.input_marker,
+                    rendered_envelope: &it.rendered_envelope,
+                })
+                .collect();
+            match plan_compatible_delivery_batch(
+                &candidates,
+                target_is_subagent,
+                pending_prefix_payload.is_some(),
+                now_ms,
+            )? {
+                Some(p) => p,
+                None => return Ok(QueueBatchClaimResult::NotQueued),
+            }
+        };
+        pending.truncate(plan.member_count);
+
+        // 7. Atomically claim send right for EVERY exact member of the planned batch.
+        for item in &mut pending {
+            let changed = tx
+                .execute(
+                    "UPDATE delivery_queue
+                     SET state = 'sending',
+                         claim_state = 'claimed',
+                         attempt_count = attempt_count + 1,
+                         defer_reason = NULL,
+                         claimed_at = ?1,
+                         last_attempt_at = ?1,
+                         updated_at = ?1
+                     WHERE message_id = ?2 AND state = 'queued'",
+                    params![now_ms, item.message_id],
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("claim batch delivery_queue {}: {e}", item.message_id),
+                    )
+                })?;
+            if changed != 1 {
+                return Err(store_err(
+                    ErrorCode::StoreFailure,
+                    format!(
+                        "batch claim invariant violation: expected 1 updated row for {}, got {changed}",
+                        item.message_id
+                    ),
+                ));
+            }
+            tx.execute(
+                "UPDATE deliveries SET state = 'sending', started_at = ?1
+                 WHERE message_id = ?2 AND state = 'queued'",
+                params![now_ms, item.message_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("claim batch deliveries row {}: {e}", item.message_id),
+                )
+            })?;
+
+            item.state = QueueItemState::Sending;
+            item.claim_state = SendClaimState::Claimed;
+            item.attempt_count += 1;
+            item.defer_reason = None;
+            item.claimed_at = Some(now_ms);
+            item.last_attempt_at = Some(now_ms);
+            item.updated_at = now_ms;
+        }
+
+        // 8. Claim pending `first_prompt_prefix` atomically when single-item ask claimed.
+        let claimed_first_prompt_prefix = if pending.len() == 1 {
+            if let Some(payload) = pending_prefix_payload {
+                let p_changed = tx
+                    .execute(
+                        "UPDATE after_start_states
+                         SET state = 'sending', updated_at = ?1
+                         WHERE child_instance_id = ?2
+                           AND mode = ?3
+                           AND state = 'pending'",
+                        params![
+                            now_ms,
+                            target_instance_id,
+                            AfterStartMode::FirstPromptPrefix.as_str()
+                        ],
+                    )
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("claim first_prompt_prefix in batch claim: {e}"),
+                        )
+                    })?;
+                if p_changed == 1 { Some(payload) } else { None }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("commit claim_next_delivery_batch: {e}"),
+            )
+        })?;
+
+        Ok(QueueBatchClaimResult::Claimed {
+            items: pending,
+            batch_marker: plan.marker,
+            rendered_payload: plan.rendered_text,
+            merged: plan.merged,
+            opened_turn,
+            claimed_first_prompt_prefix,
+        })
+    }
+
+    /// Record a deferral on a single queued item (delegates to [`Store::defer_queue_batch`]).
     #[allow(clippy::too_many_arguments)]
     pub fn defer_queue_item(
         &mut self,
@@ -1370,91 +1806,126 @@ impl Store {
         reset_first_prompt_prefix: bool,
         now_ms: i64,
     ) -> Result<bool, PatmatError> {
-        if self.schema_version < 3 {
-            return Ok(false);
+        let updated = self.defer_queue_batch(
+            &[message_id],
+            from_sending,
+            reason,
+            error_code,
+            error_message,
+            reset_first_prompt_prefix,
+            now_ms,
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// Record a deferral atomically across one or more batch items (either pre-claim from
+    /// `queued`, OR post-claim from `sending` ONLY when host explicitly proved `receipt = false`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn defer_queue_batch(
+        &mut self,
+        message_ids: &[&str],
+        from_sending: bool,
+        reason: DeliveryDeferReason,
+        error_code: Option<&str>,
+        error_message: Option<&str>,
+        reset_first_prompt_prefix: bool,
+        now_ms: i64,
+    ) -> Result<usize, PatmatError> {
+        if self.schema_version < 3 || message_ids.is_empty() {
+            return Ok(0);
         }
         let clean_msg = error_message.map(sanitize_persisted_error_message);
         let clean_code = error_code.map(sanitize_persisted_error_message);
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("defer_queue_item tx: {e}")))?;
-
-        let target_info: Option<(String, String, String, String)> = tx
-            .query_row(
-                "SELECT target_instance_id, target_host, target_session_id, state
-                 FROM delivery_queue WHERE message_id = ?1",
-                params![message_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .optional()
             .map_err(|e| {
-                store_err(
-                    ErrorCode::StoreFailure,
-                    format!("load queue item for defer {message_id}: {e}"),
-                )
+                store_err(ErrorCode::StoreFailure, format!("defer_queue_batch tx: {e}"))
             })?;
-        let Some((target_inst, target_host, target_sess, cur_state)) = target_info else {
-            return Ok(false);
-        };
+
         let expected_state = if from_sending { "sending" } else { "queued" };
-        if cur_state != expected_state {
-            return Ok(false);
+        let new_claim_state = SendClaimState::ConfirmedNotSent.as_str();
+        let mut updated_count = 0usize;
+        let mut target_meta: Option<(String, String, String)> = None;
+
+        for &message_id in message_ids {
+            let target_info: Option<(String, String, String, String)> = tx
+                .query_row(
+                    "SELECT target_instance_id, target_host, target_session_id, state
+                     FROM delivery_queue WHERE message_id = ?1",
+                    params![message_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("load queue item for batch defer {message_id}: {e}"),
+                    )
+                })?;
+            let Some((target_inst, target_host, target_sess, cur_state)) = target_info else {
+                continue;
+            };
+            if cur_state != expected_state {
+                continue;
+            }
+            if target_meta.is_none() {
+                target_meta = Some((target_inst, target_host, target_sess));
+            }
+
+            let changed = tx
+                .execute(
+                    "UPDATE delivery_queue
+                     SET state = 'queued',
+                         claim_state = CASE WHEN ?1 THEN ?2 ELSE claim_state END,
+                         defer_reason = ?3,
+                         last_error_code = ?4,
+                         last_error_message = ?5,
+                         last_attempt_at = ?6,
+                         updated_at = ?6
+                     WHERE message_id = ?7 AND state = ?8",
+                    params![
+                        from_sending,
+                        new_claim_state,
+                        reason.as_str(),
+                        clean_code,
+                        clean_msg,
+                        now_ms,
+                        message_id,
+                        expected_state,
+                    ],
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("update deferred queue item {message_id}: {e}"),
+                    )
+                })?;
+            if changed == 1 {
+                updated_count += 1;
+                if from_sending {
+                    tx.execute(
+                        "UPDATE deliveries
+                         SET state = 'queued', host_code = ?1, started_at = NULL
+                         WHERE message_id = ?2 AND state = 'sending'",
+                        params![clean_code, message_id],
+                    )
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("reset deferred delivery {message_id}: {e}"),
+                        )
+                    })?;
+                }
+            }
         }
 
-        let new_claim_state = if from_sending {
-            SendClaimState::ConfirmedNotSent.as_str()
-        } else {
-            // Preserve `unclaimed` or `confirmed_not_sent` cleanly.
-            SendClaimState::ConfirmedNotSent.as_str()
-        };
-
-        let changed = tx
-            .execute(
-                "UPDATE delivery_queue
-                 SET state = 'queued',
-                     claim_state = CASE WHEN ?1 THEN ?2 ELSE claim_state END,
-                     defer_reason = ?3,
-                     last_error_code = ?4,
-                     last_error_message = ?5,
-                     last_attempt_at = ?6,
-                     updated_at = ?6
-                 WHERE message_id = ?7 AND state = ?8",
-                params![
-                    from_sending,
-                    new_claim_state,
-                    reason.as_str(),
-                    clean_code,
-                    clean_msg,
-                    now_ms,
-                    message_id,
-                    expected_state,
-                ],
-            )
-            .map_err(|e| {
-                store_err(
-                    ErrorCode::StoreFailure,
-                    format!("update deferred queue item {message_id}: {e}"),
-                )
-            })?;
-        if changed != 1 {
-            return Ok(false);
+        if updated_count == 0 {
+            return Ok(0);
         }
 
-        if from_sending {
-            tx.execute(
-                "UPDATE deliveries
-                 SET state = 'queued', host_code = ?1, started_at = NULL
-                 WHERE message_id = ?2 AND state = 'sending'",
-                params![clean_code, message_id],
-            )
-            .map_err(|e| {
-                store_err(
-                    ErrorCode::StoreFailure,
-                    format!("reset deferred delivery {message_id}: {e}"),
-                )
-            })?;
-            if reset_first_prompt_prefix {
+        if let Some((target_inst, target_host, target_sess)) = target_meta {
+            if from_sending && reset_first_prompt_prefix {
                 tx.execute(
                     "UPDATE after_start_states
                      SET state = 'pending', error_code = ?1, updated_at = ?2
@@ -1475,51 +1946,48 @@ impl Store {
                     )
                 })?;
             }
-        }
 
-        if reason == DeliveryDeferReason::TargetUnreachable {
-            let unreach = clean_code
-                .as_deref()
-                .unwrap_or("target_unreachable");
-            tx.execute(
-                "INSERT INTO target_queue_states (
-                    target_instance_id, target_host, target_session_id,
-                    paused_reason, paused_item_id, paused_at,
-                    unreachable_reason, last_attempt_at, last_error_code, updated_at
-                 ) VALUES (?1, ?2, ?3, NULL, NULL, NULL, ?4, ?5, ?6, ?5)
-                 ON CONFLICT(target_instance_id) DO UPDATE SET
-                    unreachable_reason = excluded.unreachable_reason,
-                    last_attempt_at = excluded.last_attempt_at,
-                    last_error_code = excluded.last_error_code,
-                    updated_at = excluded.updated_at",
-                params![
-                    target_inst,
-                    target_host,
-                    target_sess,
-                    unreach,
-                    now_ms,
-                    clean_code,
-                ],
-            )
-            .map_err(|e| {
-                store_err(
-                    ErrorCode::StoreFailure,
-                    format!("upsert unreachable target_queue_state {target_inst}: {e}"),
+            if reason == DeliveryDeferReason::TargetUnreachable {
+                let unreach = clean_code.as_deref().unwrap_or("target_unreachable");
+                tx.execute(
+                    "INSERT INTO target_queue_states (
+                        target_instance_id, target_host, target_session_id,
+                        paused_reason, paused_item_id, paused_at,
+                        unreachable_reason, last_attempt_at, last_error_code, updated_at
+                     ) VALUES (?1, ?2, ?3, NULL, NULL, NULL, ?4, ?5, ?6, ?5)
+                     ON CONFLICT(target_instance_id) DO UPDATE SET
+                        unreachable_reason = excluded.unreachable_reason,
+                        last_attempt_at = excluded.last_attempt_at,
+                        last_error_code = excluded.last_error_code,
+                        updated_at = excluded.updated_at",
+                    params![
+                        target_inst,
+                        target_host,
+                        target_sess,
+                        unreach,
+                        now_ms,
+                        clean_code,
+                    ],
                 )
-            })?;
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("upsert unreachable target_queue_state {target_inst}: {e}"),
+                    )
+                })?;
+            }
         }
 
         tx.commit().map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
-                format!("commit defer_queue_item: {e}"),
+                format!("commit defer_queue_batch: {e}"),
             )
         })?;
-        Ok(true)
+        Ok(updated_count)
     }
 
-    /// Transaction C (Delivered): atomically finalize `delivery_queue`, `deliveries`, `asks` (if
-    /// ask), `operations`, optional `first_prompt_prefix`, and clear `unreachable_reason`.
+    /// Transaction C (Delivered) for a single item (delegates to [`Store::finish_queue_batch_delivered`]).
     #[allow(clippy::too_many_arguments)]
     pub fn finish_queue_item_delivered(
         &mut self,
@@ -1531,76 +1999,137 @@ impl Store {
         claimed_first_prompt_prefix: bool,
         now_ms: i64,
     ) -> Result<(), PatmatError> {
-        validate_persisted_evidence_json(evidence_json)?;
-        if let Some(raw) = outcome_json {
-            validate_persisted_outcome_json(raw)?;
+        self.finish_queue_batch_delivered(
+            std::slice::from_ref(item),
+            execution_state,
+            host_code,
+            &[evidence_json.to_string()],
+            &[outcome_json.map(str::to_string)],
+            claimed_first_prompt_prefix,
+            now_ms,
+        )
+    }
+
+    /// Transaction C (Delivered) for a claimed batch: atomically finalize EVERY batch member's
+    /// `delivery_queue`, `deliveries`, `asks`, `operations`, optional `first_prompt_prefix`, and
+    /// clear `unreachable_reason` in ONE `BEGIN IMMEDIATE` transaction (Phase 3 #41).
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_queue_batch_delivered(
+        &mut self,
+        items: &[DeliveryQueueItem],
+        execution_state: ExecutionState,
+        host_code: Option<&str>,
+        evidence_jsons: &[String],
+        outcome_jsons: &[Option<String>],
+        claimed_first_prompt_prefix: bool,
+        now_ms: i64,
+    ) -> Result<(), PatmatError> {
+        if items.is_empty()
+            || evidence_jsons.len() != items.len()
+            || outcome_jsons.len() != items.len()
+        {
+            return Err(store_err(
+                ErrorCode::InvalidArgument,
+                "finish_queue_batch_delivered requires non-empty aligned batch slices",
+            ));
         }
+        let target_inst = &items[0].target_instance_id;
+        for (idx, item) in items.iter().enumerate() {
+            if &item.target_instance_id != target_inst {
+                return Err(store_err(
+                    ErrorCode::InvalidArgument,
+                    "finish_queue_batch_delivered items must belong to one target instance",
+                ));
+            }
+            validate_persisted_evidence_json(&evidence_jsons[idx])?;
+            if let Some(raw) = outcome_jsons[idx].as_deref() {
+                validate_persisted_outcome_json(raw)?;
+            }
+        }
+
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| {
                 store_err(
                     ErrorCode::StoreFailure,
-                    format!("finish_queue_item_delivered tx: {e}"),
+                    format!("finish_queue_batch_delivered tx: {e}"),
                 )
             })?;
 
-        let clear_body = item.message_kind == QueueMessageKind::Tell;
-        tx.execute(
-            "UPDATE delivery_queue
-             SET state = 'delivered',
-                 claim_state = 'sent',
-                 defer_reason = NULL,
-                 last_error_code = NULL,
-                 last_error_message = NULL,
-                 rendered_envelope = CASE WHEN ?1 THEN '' ELSE rendered_envelope END,
-                 updated_at = ?2,
-                 finished_at = ?2
-             WHERE message_id = ?3",
-            params![clear_body, now_ms, item.message_id],
-        )
-        .map_err(|e| {
-            store_err(
-                ErrorCode::StoreFailure,
-                format!("finish queue delivered {}: {e}", item.message_id),
-            )
-        })?;
-
-        tx.execute(
-            "UPDATE deliveries
-             SET state = 'delivered', host_code = ?1, evidence_json = ?2, finished_at = ?3
-             WHERE message_id = ?4",
-            params![host_code, evidence_json, now_ms, item.message_id],
-        )
-        .map_err(|e| {
-            store_err(
-                ErrorCode::StoreFailure,
-                format!("update delivery delivered {}: {e}", item.message_id),
-            )
-        })?;
-
-        if matches!(
-            item.message_kind,
-            QueueMessageKind::Ask | QueueMessageKind::SendMessage
-        ) {
+        for (idx, item) in items.iter().enumerate() {
+            let evidence_json = &evidence_jsons[idx];
+            let outcome_json = outcome_jsons[idx].as_deref();
+            let clear_body = item.message_kind == QueueMessageKind::Tell;
             tx.execute(
-                "UPDATE asks SET execution = ?1, execution_evidence_json = ?2 WHERE id = ?3",
-                params![execution_state.as_str(), evidence_json, item.message_id],
+                "UPDATE delivery_queue
+                 SET state = 'delivered',
+                     claim_state = 'sent',
+                     defer_reason = NULL,
+                     last_error_code = NULL,
+                     last_error_message = NULL,
+                     rendered_envelope = CASE WHEN ?1 THEN '' ELSE rendered_envelope END,
+                     updated_at = ?2,
+                     finished_at = ?2
+                 WHERE message_id = ?3",
+                params![clear_body, now_ms, item.message_id],
             )
             .map_err(|e| {
                 store_err(
                     ErrorCode::StoreFailure,
-                    format!("update ask execution delivered {}: {e}", item.message_id),
+                    format!("finish queue delivered {}: {e}", item.message_id),
                 )
             })?;
-            if execution_state == ExecutionState::TurnEnded {
-                turns::mark_turn_awaiting_reply_in_tx(
-                    &tx,
-                    self.schema_version,
-                    &item.message_id,
-                    now_ms,
-                )?;
+
+            tx.execute(
+                "UPDATE deliveries
+                 SET state = 'delivered', host_code = ?1, evidence_json = ?2, finished_at = ?3
+                 WHERE message_id = ?4",
+                params![host_code, evidence_json, now_ms, item.message_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("update delivery delivered {}: {e}", item.message_id),
+                )
+            })?;
+
+            if matches!(
+                item.message_kind,
+                QueueMessageKind::Ask | QueueMessageKind::SendMessage
+            ) {
+                tx.execute(
+                    "UPDATE asks SET execution = ?1, execution_evidence_json = ?2 WHERE id = ?3",
+                    params![execution_state.as_str(), evidence_json, item.message_id],
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("update ask execution delivered {}: {e}", item.message_id),
+                    )
+                })?;
+                if execution_state == ExecutionState::TurnEnded {
+                    turns::mark_turn_awaiting_reply_in_tx(
+                        &tx,
+                        self.schema_version,
+                        &item.message_id,
+                        now_ms,
+                    )?;
+                }
             }
+
+            tx.execute(
+                "UPDATE operations
+                 SET state = 'completed', request_id = ?1, outcome_json = ?2, updated_at = ?3
+                 WHERE operation_id = ?4",
+                params![item.message_id, outcome_json, now_ms, item.operation_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("complete op {}: {e}", item.operation_id),
+                )
+            })?;
         }
 
         if claimed_first_prompt_prefix {
@@ -1611,7 +2140,7 @@ impl Store {
                 params![
                     AfterStartState::Confirmed.as_str(),
                     now_ms,
-                    item.target_instance_id,
+                    target_inst,
                     AfterStartMode::FirstPromptPrefix.as_str()
                 ],
             )
@@ -1624,23 +2153,10 @@ impl Store {
         }
 
         tx.execute(
-            "UPDATE operations
-             SET state = 'completed', request_id = ?1, outcome_json = ?2, updated_at = ?3
-             WHERE operation_id = ?4",
-            params![item.message_id, outcome_json, now_ms, item.operation_id],
-        )
-        .map_err(|e| {
-            store_err(
-                ErrorCode::StoreFailure,
-                format!("complete op {}: {e}", item.operation_id),
-            )
-        })?;
-
-        tx.execute(
             "UPDATE target_queue_states
              SET unreachable_reason = NULL, last_attempt_at = ?1, last_error_code = NULL, updated_at = ?1
              WHERE target_instance_id = ?2",
-            params![now_ms, item.target_instance_id],
+            params![now_ms, target_inst],
         )
         .map_err(|e| {
             store_err(
@@ -1652,14 +2168,14 @@ impl Store {
         tx.commit().map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
-                format!("commit finish_queue_item_delivered: {e}"),
+                format!("commit finish_queue_batch_delivered: {e}"),
             )
         })?;
         Ok(())
     }
 
-    /// Transaction C (Permanent explicit failure with `receipt = false`): finalize item as
-    /// `failed` (or `ended_target_gone`), release undelivered managed turn, and reset prefix.
+    /// Transaction C (Permanent explicit failure with `receipt = false`) for a single item
+    /// (delegates to [`Store::finish_queue_batch_failed`]).
     #[allow(clippy::too_many_arguments)]
     pub fn finish_queue_item_failed(
         &mut self,
@@ -1673,9 +2189,56 @@ impl Store {
         claimed_first_prompt_prefix: bool,
         now_ms: i64,
     ) -> Result<(), PatmatError> {
-        validate_persisted_evidence_json(evidence_json)?;
-        if let Some(raw) = outcome_json {
-            validate_persisted_outcome_json(raw)?;
+        self.finish_queue_batch_failed(
+            std::slice::from_ref(item),
+            terminal_queue_state,
+            execution_state,
+            host_code,
+            error_message,
+            &[evidence_json.to_string()],
+            &[outcome_json.map(str::to_string)],
+            claimed_first_prompt_prefix,
+            now_ms,
+        )
+    }
+
+    /// Transaction C (Permanent explicit failure with `receipt = false`) for a claimed batch:
+    /// atomically finalize EVERY batch member as `failed` (or `ended_target_gone`), release
+    /// undelivered managed turns, and reset any claimed prefix.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_queue_batch_failed(
+        &mut self,
+        items: &[DeliveryQueueItem],
+        terminal_queue_state: QueueItemState,
+        execution_state: ExecutionState,
+        host_code: Option<&str>,
+        error_message: &str,
+        evidence_jsons: &[String],
+        outcome_jsons: &[Option<String>],
+        claimed_first_prompt_prefix: bool,
+        now_ms: i64,
+    ) -> Result<(), PatmatError> {
+        if items.is_empty()
+            || evidence_jsons.len() != items.len()
+            || outcome_jsons.len() != items.len()
+        {
+            return Err(store_err(
+                ErrorCode::InvalidArgument,
+                "finish_queue_batch_failed requires non-empty aligned batch slices",
+            ));
+        }
+        let target_inst = &items[0].target_instance_id;
+        for (idx, item) in items.iter().enumerate() {
+            if &item.target_instance_id != target_inst {
+                return Err(store_err(
+                    ErrorCode::InvalidArgument,
+                    "finish_queue_batch_failed items must belong to one target instance",
+                ));
+            }
+            validate_persisted_evidence_json(&evidence_jsons[idx])?;
+            if let Some(raw) = outcome_jsons[idx].as_deref() {
+                validate_persisted_outcome_json(raw)?;
+            }
         }
         let clean_msg = sanitize_persisted_error_message(error_message);
         let clean_code = host_code.map(sanitize_persisted_error_message);
@@ -1685,83 +2248,101 @@ impl Store {
             .map_err(|e| {
                 store_err(
                     ErrorCode::StoreFailure,
-                    format!("finish_queue_item_failed tx: {e}"),
+                    format!("finish_queue_batch_failed tx: {e}"),
                 )
             })?;
 
-        let clear_body = item.message_kind == QueueMessageKind::Tell;
-        tx.execute(
-            "UPDATE delivery_queue
-             SET state = ?1,
-                 claim_state = 'confirmed_not_sent',
-                 defer_reason = NULL,
-                 last_error_code = ?2,
-                 last_error_message = ?3,
-                 rendered_envelope = CASE WHEN ?4 THEN '' ELSE rendered_envelope END,
-                 updated_at = ?5,
-                 finished_at = ?5
-             WHERE message_id = ?6",
-            params![
-                terminal_queue_state.as_str(),
-                clean_code,
-                clean_msg,
-                clear_body,
-                now_ms,
-                item.message_id,
-            ],
-        )
-        .map_err(|e| {
-            store_err(
-                ErrorCode::StoreFailure,
-                format!("finish queue failed {}: {e}", item.message_id),
-            )
-        })?;
+        let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
+        let failed_expires_at = now_ms.saturating_add(answered_ms);
 
-        tx.execute(
-            "UPDATE deliveries
-             SET state = 'failed', host_code = ?1, evidence_json = ?2, finished_at = ?3
-             WHERE message_id = ?4",
-            params![clean_code, evidence_json, now_ms, item.message_id],
-        )
-        .map_err(|e| {
-            store_err(
-                ErrorCode::StoreFailure,
-                format!("update delivery failed {}: {e}", item.message_id),
-            )
-        })?;
-
-        if matches!(
-            item.message_kind,
-            QueueMessageKind::Ask | QueueMessageKind::SendMessage
-        ) {
-            let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
-            let failed_expires_at = now_ms.saturating_add(answered_ms);
+        for (idx, item) in items.iter().enumerate() {
+            let evidence_json = &evidence_jsons[idx];
+            let outcome_json = outcome_jsons[idx].as_deref();
+            let clear_body = item.message_kind == QueueMessageKind::Tell;
             tx.execute(
-                "UPDATE asks SET execution = ?1, execution_evidence_json = ?2 WHERE id = ?3",
-                params![execution_state.as_str(), evidence_json, item.message_id],
+                "UPDATE delivery_queue
+                 SET state = ?1,
+                     claim_state = 'confirmed_not_sent',
+                     defer_reason = NULL,
+                     last_error_code = ?2,
+                     last_error_message = ?3,
+                     rendered_envelope = CASE WHEN ?4 THEN '' ELSE rendered_envelope END,
+                     updated_at = ?5,
+                     finished_at = ?5
+                 WHERE message_id = ?6",
+                params![
+                    terminal_queue_state.as_str(),
+                    clean_code,
+                    clean_msg,
+                    clear_body,
+                    now_ms,
+                    item.message_id,
+                ],
             )
             .map_err(|e| {
                 store_err(
                     ErrorCode::StoreFailure,
-                    format!("update ask execution failed {}: {e}", item.message_id),
+                    format!("finish queue failed {}: {e}", item.message_id),
                 )
             })?;
+
             tx.execute(
-                "UPDATE asks SET expires_at = ?1
-                 WHERE id = ?2 AND NOT EXISTS (SELECT 1 FROM replies WHERE ask_id = ?2)",
-                params![failed_expires_at, item.message_id],
+                "UPDATE deliveries
+                 SET state = 'failed', host_code = ?1, evidence_json = ?2, finished_at = ?3
+                 WHERE message_id = ?4",
+                params![clean_code, evidence_json, now_ms, item.message_id],
             )
             .map_err(|e| {
                 store_err(
                     ErrorCode::StoreFailure,
-                    format!("update failed ask expiry {}: {e}", item.message_id),
+                    format!("update delivery failed {}: {e}", item.message_id),
                 )
             })?;
-            turns::release_failed_undelivered_turn_in_tx(
-                &tx,
-                self.schema_version,
-                &item.message_id,
-            )?;
+
+            if matches!(
+                item.message_kind,
+                QueueMessageKind::Ask | QueueMessageKind::SendMessage
+            ) {
+                tx.execute(
+                    "UPDATE asks SET execution = ?1, execution_evidence_json = ?2 WHERE id = ?3",
+                    params![execution_state.as_str(), evidence_json, item.message_id],
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("update ask execution failed {}: {e}", item.message_id),
+                    )
+                })?;
+                tx.execute(
+                    "UPDATE asks SET expires_at = ?1
+                     WHERE id = ?2 AND NOT EXISTS (SELECT 1 FROM replies WHERE ask_id = ?2)",
+                    params![failed_expires_at, item.message_id],
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("update failed ask expiry {}: {e}", item.message_id),
+                    )
+                })?;
+                turns::release_failed_undelivered_turn_in_tx(
+                    &tx,
+                    self.schema_version,
+                    &item.message_id,
+                )?;
+            }
+
+            tx.execute(
+                "UPDATE operations
+                 SET state = 'failed', request_id = ?1, outcome_json = ?2, updated_at = ?3
+                 WHERE operation_id = ?4",
+                params![item.message_id, outcome_json, now_ms, item.operation_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("fail op {}: {e}", item.operation_id),
+                )
+            })?;
         }
 
         if claimed_first_prompt_prefix {
@@ -1772,7 +2353,7 @@ impl Store {
                 params![
                     clean_code,
                     now_ms,
-                    item.target_instance_id,
+                    target_inst,
                     AfterStartMode::FirstPromptPrefix.as_str()
                 ],
             )
@@ -1784,30 +2365,17 @@ impl Store {
             })?;
         }
 
-        tx.execute(
-            "UPDATE operations
-             SET state = 'failed', request_id = ?1, outcome_json = ?2, updated_at = ?3
-             WHERE operation_id = ?4",
-            params![item.message_id, outcome_json, now_ms, item.operation_id],
-        )
-        .map_err(|e| {
-            store_err(
-                ErrorCode::StoreFailure,
-                format!("fail op {}: {e}", item.operation_id),
-            )
-        })?;
-
         tx.commit().map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
-                format!("commit finish_queue_item_failed: {e}"),
+                format!("commit finish_queue_batch_failed: {e}"),
             )
         })?;
         Ok(())
     }
 
-    /// Transaction C (`delivery_unknown`): mark item uncertain (`claim_state = 'uncertain_sent'`),
-    /// preserve evidence for #42, AND pause ONLY this target's queue (`target_queue_states`).
+    /// Transaction C (`delivery_unknown`) for a single item
+    /// (delegates to [`Store::finish_queue_batch_unknown_and_pause_target`]).
     #[allow(clippy::too_many_arguments)]
     pub fn finish_queue_item_unknown_and_pause_target(
         &mut self,
@@ -1820,9 +2388,54 @@ impl Store {
         claimed_first_prompt_prefix: bool,
         now_ms: i64,
     ) -> Result<(), PatmatError> {
-        validate_persisted_evidence_json(evidence_json)?;
-        if let Some(raw) = outcome_json {
-            validate_persisted_outcome_json(raw)?;
+        self.finish_queue_batch_unknown_and_pause_target(
+            std::slice::from_ref(item),
+            execution_state,
+            host_code,
+            error_message,
+            &[evidence_json.to_string()],
+            &[outcome_json.map(str::to_string)],
+            claimed_first_prompt_prefix,
+            now_ms,
+        )
+    }
+
+    /// Transaction C (`delivery_unknown`) for a claimed batch: mark EVERY batch member uncertain
+    /// (`claim_state = 'uncertain_sent'`), preserve evidence for #42, AND pause ONLY this target's
+    /// queue referencing the batch head (`items[0].message_id`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_queue_batch_unknown_and_pause_target(
+        &mut self,
+        items: &[DeliveryQueueItem],
+        execution_state: ExecutionState,
+        host_code: Option<&str>,
+        error_message: &str,
+        evidence_jsons: &[String],
+        outcome_jsons: &[Option<String>],
+        claimed_first_prompt_prefix: bool,
+        now_ms: i64,
+    ) -> Result<(), PatmatError> {
+        if items.is_empty()
+            || evidence_jsons.len() != items.len()
+            || outcome_jsons.len() != items.len()
+        {
+            return Err(store_err(
+                ErrorCode::InvalidArgument,
+                "finish_queue_batch_unknown_and_pause_target requires non-empty aligned batch slices",
+            ));
+        }
+        let head = &items[0];
+        for (idx, item) in items.iter().enumerate() {
+            if item.target_instance_id != head.target_instance_id {
+                return Err(store_err(
+                    ErrorCode::InvalidArgument,
+                    "finish_queue_batch_unknown_and_pause_target items must belong to one target instance",
+                ));
+            }
+            validate_persisted_evidence_json(&evidence_jsons[idx])?;
+            if let Some(raw) = outcome_jsons[idx].as_deref() {
+                validate_persisted_outcome_json(raw)?;
+            }
         }
         let clean_msg = sanitize_persisted_error_message(error_message);
         let clean_code = host_code.map(sanitize_persisted_error_message);
@@ -1832,54 +2445,71 @@ impl Store {
             .map_err(|e| {
                 store_err(
                     ErrorCode::StoreFailure,
-                    format!("finish_queue_item_unknown tx: {e}"),
+                    format!("finish_queue_batch_unknown tx: {e}"),
                 )
             })?;
 
-        tx.execute(
-            "UPDATE delivery_queue
-             SET state = 'delivery_unknown',
-                 claim_state = 'uncertain_sent',
-                 defer_reason = NULL,
-                 last_error_code = ?1,
-                 last_error_message = ?2,
-                 updated_at = ?3,
-                 finished_at = ?3
-             WHERE message_id = ?4",
-            params![clean_code, clean_msg, now_ms, item.message_id],
-        )
-        .map_err(|e| {
-            store_err(
-                ErrorCode::StoreFailure,
-                format!("finish queue unknown {}: {e}", item.message_id),
-            )
-        })?;
-
-        tx.execute(
-            "UPDATE deliveries
-             SET state = 'unknown', host_code = ?1, evidence_json = ?2, finished_at = ?3
-             WHERE message_id = ?4",
-            params![clean_code, evidence_json, now_ms, item.message_id],
-        )
-        .map_err(|e| {
-            store_err(
-                ErrorCode::StoreFailure,
-                format!("update delivery unknown {}: {e}", item.message_id),
-            )
-        })?;
-
-        if matches!(
-            item.message_kind,
-            QueueMessageKind::Ask | QueueMessageKind::SendMessage
-        ) {
+        for (idx, item) in items.iter().enumerate() {
+            let evidence_json = &evidence_jsons[idx];
+            let outcome_json = outcome_jsons[idx].as_deref();
             tx.execute(
-                "UPDATE asks SET execution = ?1, execution_evidence_json = ?2 WHERE id = ?3",
-                params![execution_state.as_str(), evidence_json, item.message_id],
+                "UPDATE delivery_queue
+                 SET state = 'delivery_unknown',
+                     claim_state = 'uncertain_sent',
+                     defer_reason = NULL,
+                     last_error_code = ?1,
+                     last_error_message = ?2,
+                     updated_at = ?3,
+                     finished_at = ?3
+                 WHERE message_id = ?4",
+                params![clean_code, clean_msg, now_ms, item.message_id],
             )
             .map_err(|e| {
                 store_err(
                     ErrorCode::StoreFailure,
-                    format!("update ask execution unknown {}: {e}", item.message_id),
+                    format!("finish queue unknown {}: {e}", item.message_id),
+                )
+            })?;
+
+            tx.execute(
+                "UPDATE deliveries
+                 SET state = 'unknown', host_code = ?1, evidence_json = ?2, finished_at = ?3
+                 WHERE message_id = ?4",
+                params![clean_code, evidence_json, now_ms, item.message_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("update delivery unknown {}: {e}", item.message_id),
+                )
+            })?;
+
+            if matches!(
+                item.message_kind,
+                QueueMessageKind::Ask | QueueMessageKind::SendMessage
+            ) {
+                tx.execute(
+                    "UPDATE asks SET execution = ?1, execution_evidence_json = ?2 WHERE id = ?3",
+                    params![execution_state.as_str(), evidence_json, item.message_id],
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("update ask execution unknown {}: {e}", item.message_id),
+                    )
+                })?;
+            }
+
+            tx.execute(
+                "UPDATE operations
+                 SET state = 'unknown', request_id = ?1, outcome_json = ?2, updated_at = ?3
+                 WHERE operation_id = ?4",
+                params![item.message_id, outcome_json, now_ms, item.operation_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("mark unknown op {}: {e}", item.operation_id),
                 )
             })?;
         }
@@ -1893,7 +2523,7 @@ impl Store {
                     AfterStartState::Unknown.as_str(),
                     clean_code,
                     now_ms,
-                    item.target_instance_id,
+                    head.target_instance_id,
                     AfterStartMode::FirstPromptPrefix.as_str()
                 ],
             )
@@ -1905,26 +2535,13 @@ impl Store {
             })?;
         }
 
-        tx.execute(
-            "UPDATE operations
-             SET state = 'unknown', request_id = ?1, outcome_json = ?2, updated_at = ?3
-             WHERE operation_id = ?4",
-            params![item.message_id, outcome_json, now_ms, item.operation_id],
-        )
-        .map_err(|e| {
-            store_err(
-                ErrorCode::StoreFailure,
-                format!("mark unknown op {}: {e}", item.operation_id),
-            )
-        })?;
-
         upsert_target_paused_in_tx(
             &tx,
-            &item.target_instance_id,
-            item.target_host.as_str(),
-            &item.target_session_id,
+            &head.target_instance_id,
+            head.target_host.as_str(),
+            &head.target_session_id,
             "delivery_unknown",
-            &item.message_id,
+            &head.message_id,
             clean_code.as_deref(),
             now_ms,
         )?;
@@ -1932,7 +2549,7 @@ impl Store {
         tx.commit().map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
-                format!("commit finish_queue_item_unknown: {e}"),
+                format!("commit finish_queue_batch_unknown: {e}"),
             )
         })?;
         Ok(())
@@ -3016,6 +3633,377 @@ mod tests {
             .unwrap()
             .count();
         assert_eq!(fk_violations, 0);
+    }
+
+    #[test]
+    fn batch_claim_merges_active_peers_respects_management_boundary_and_excludes_inactive_items() {
+        use patmat_core::envelope::{
+            render_ask_envelope, render_management_ask_envelope, render_tell_envelope,
+        };
+
+        let mut fx = setup_queue_fixture();
+        let target_a = fx.target_a.clone();
+        let t0 = fx.t0;
+
+        let enqueue_peer_ask_real = |fx: &mut QueueFixture, op: &str, body: &str, b: u8, ts: i64| {
+            let meta = QueueEnqueueMeta {
+                message_kind: QueueMessageKind::Ask,
+                origin_class: QueueOriginClass::Peer,
+                from_type: "agent",
+                from_id: &fx.sender.instance_id,
+                auth_scope: "agent_instance:peer",
+                auth_connection_id: None,
+                auth_conversation_id: None,
+                target_host: HostKind::Herdr,
+                target_session_id: &fx.sess.session_id,
+                target_instance_id: &target_a.instance_id,
+                target_pane_id: &target_a.pane_id,
+                target_address: "db@w1:p2",
+                target_display: "db",
+                subject: Some("sub"),
+            };
+            match fx
+                .store
+                .admit_ask_with_queue(
+                    &NewAskParams {
+                        operation_id: op,
+                        principal_id: &fx.sender.instance_id,
+                        canonical_args: body.as_bytes(),
+                        from_type: "agent",
+                        from_id: &fx.sender.instance_id,
+                        from_connection_id: None,
+                        from_conversation_id: None,
+                        from_address: "lead@w1:p1",
+                        from_session_id: Some(&fx.sess.session_id),
+                        from_pane_id: Some("w1:p1"),
+                        to_instance_id: &target_a.instance_id,
+                        to_session_id: &fx.sess.session_id,
+                        to_pane_id: &target_a.pane_id,
+                        to_address: "db@w1:p2",
+                        subject: "sub",
+                        subject_source: SubjectSource::Explicit,
+                        body,
+                        id_prefix: "lead",
+                        now_ms: ts,
+                    },
+                    &meta,
+                    || Ok([b; 16]),
+                    |id| {
+                        let r = render_ask_envelope(
+                            id,
+                            "lead",
+                            "claude · ~/lead · w1:p1",
+                            "lead@w1:p1",
+                            "sub",
+                            SubjectSource::Explicit,
+                            body,
+                        )?;
+                        Ok((r.marker, r.text))
+                    },
+                )
+                .unwrap()
+            {
+                AskAdmission::Admitted { ask_id } => ask_id,
+                _ => panic!("unexpected replay"),
+            }
+        };
+
+        let enqueue_peer_tell_real = |fx: &mut QueueFixture, op: &str, body: &str, b: u8, ts: i64| {
+            let meta = QueueEnqueueMeta {
+                message_kind: QueueMessageKind::Tell,
+                origin_class: QueueOriginClass::Peer,
+                from_type: "agent",
+                from_id: &fx.sender.instance_id,
+                auth_scope: "agent_instance:peer",
+                auth_connection_id: None,
+                auth_conversation_id: None,
+                target_host: HostKind::Herdr,
+                target_session_id: &fx.sess.session_id,
+                target_instance_id: &target_a.instance_id,
+                target_pane_id: &target_a.pane_id,
+                target_address: "db@w1:p2",
+                target_display: "db",
+                subject: None,
+            };
+            match fx
+                .store
+                .admit_notice_with_queue(
+                    op,
+                    &fx.sender.instance_id,
+                    body.as_bytes(),
+                    &fx.sender.instance_id,
+                    &target_a.instance_id,
+                    "lead",
+                    ts,
+                    &meta,
+                    || Ok([b; 16]),
+                    |id| {
+                        let r = render_tell_envelope(id, "lead", "claude · ~/lead · w1:p1", body)?;
+                        Ok((r.marker, r.text))
+                    },
+                )
+                .unwrap()
+            {
+                NoticeAdmission::Admitted { message_id } => message_id,
+                _ => panic!("unexpected replay"),
+            }
+        };
+
+        let enqueue_mgmt_real = |fx: &mut QueueFixture, op: &str, body: &str, b: u8, ts: i64| {
+            let meta = QueueEnqueueMeta {
+                message_kind: QueueMessageKind::Ask,
+                origin_class: QueueOriginClass::Management,
+                from_type: "management",
+                from_id: "mgr:cli:501",
+                auth_scope: "management_cli:mgr:cli:501",
+                auth_connection_id: Some("c_1"),
+                auth_conversation_id: Some("v_1"),
+                target_host: HostKind::Herdr,
+                target_session_id: &fx.sess.session_id,
+                target_instance_id: &target_a.instance_id,
+                target_pane_id: &target_a.pane_id,
+                target_address: "db@w1:p2",
+                target_display: "db",
+                subject: Some("admin"),
+            };
+            match fx
+                .store
+                .admit_management_ask_with_queue(
+                    &NewAskParams {
+                        operation_id: op,
+                        principal_id: "mgr:cli:501",
+                        canonical_args: body.as_bytes(),
+                        from_type: "management",
+                        from_id: "mgr:cli:501",
+                        from_connection_id: Some("c_1"),
+                        from_conversation_id: Some("v_1"),
+                        from_address: "mgr:cli:501#c_1",
+                        from_session_id: None,
+                        from_pane_id: None,
+                        to_instance_id: &target_a.instance_id,
+                        to_session_id: &fx.sess.session_id,
+                        to_pane_id: &target_a.pane_id,
+                        to_address: "db@w1:p2",
+                        subject: "admin",
+                        subject_source: SubjectSource::Explicit,
+                        body,
+                        id_prefix: "mgr",
+                        now_ms: ts,
+                    },
+                    None,
+                    &meta,
+                    || Ok([b; 16]),
+                    |id| {
+                        let r = render_management_ask_envelope(
+                            id,
+                            "mgr:cli:501#c_1",
+                            "admin",
+                            SubjectSource::Explicit,
+                            body,
+                        )?;
+                        Ok((r.marker, r.text))
+                    },
+                )
+                .unwrap()
+            {
+                AskAdmission::Admitted { ask_id } => ask_id,
+                _ => panic!("unexpected replay"),
+            }
+        };
+
+        let p1 = enqueue_peer_ask_real(
+            &mut fx,
+            "op_41000000000000000000000000000001",
+            "PEER_ASK_1",
+            0x01,
+            t0 + 1_000,
+        );
+        let p_cancelled = enqueue_peer_tell_real(
+            &mut fx,
+            "op_41000000000000000000000000000002",
+            "PEER_CANCELLED",
+            0x02,
+            t0 + 2_000,
+        );
+        let p2 = enqueue_peer_tell_real(
+            &mut fx,
+            "op_41000000000000000000000000000003",
+            "PEER_TELL_2",
+            0x03,
+            t0 + 3_000,
+        );
+        let m1 = enqueue_mgmt_real(
+            &mut fx,
+            "op_41000000000000000000000000000004",
+            "MGMT_BOUNDARY",
+            0x04,
+            t0 + 4_000,
+        );
+        let p3 = enqueue_peer_ask_real(
+            &mut fx,
+            "op_41000000000000000000000000000005",
+            "PEER_ASK_3",
+            0x05,
+            t0 + 5_000,
+        );
+        let p4 = enqueue_peer_tell_real(
+            &mut fx,
+            "op_41000000000000000000000000000006",
+            "PEER_TELL_4",
+            0x06,
+            t0 + 6_000,
+        );
+
+        // Simulate `p_cancelled` transitioning to `cancelled` BEFORE send-claim time.
+        fx.store
+            .connection()
+            .execute(
+                "UPDATE delivery_queue SET state = 'cancelled', claim_state = 'confirmed_not_sent' WHERE message_id = ?1",
+                params![p_cancelled],
+            )
+            .unwrap();
+
+        // Batch 1: claims ONLY active `[p1, p2]` (excludes cancelled, stops before m1).
+        let claim1 = fx
+            .store
+            .claim_next_delivery_batch(&target_a.instance_id, None, t0 + 10_000)
+            .unwrap();
+        let (items1, payload1, merged1) = match claim1 {
+            QueueBatchClaimResult::Claimed {
+                items,
+                rendered_payload,
+                merged,
+                ..
+            } => (items, rendered_payload, merged),
+            other => panic!("expected Claimed batch 1, got {other:?}"),
+        };
+        assert!(merged1);
+        assert_eq!(items1.len(), 2);
+        assert_eq!(items1[0].message_id, p1);
+        assert_eq!(items1[1].message_id, p2);
+        assert!(payload1.contains("PEER_ASK_1"));
+        assert!(payload1.contains("PEER_TELL_2"));
+        assert!(!payload1.contains("PEER_CANCELLED"));
+        assert!(!payload1.contains("MGMT_BOUNDARY"));
+        assert!(payload1.contains("waited=9s"));
+        assert!(payload1.contains("waited=7s"));
+
+        // Send-claim ownership matches exact batch membership 1:1 in SQLite!
+        assert_eq!(fx.store.get_queue_item(&p1).unwrap().unwrap().state, QueueItemState::Sending);
+        assert_eq!(fx.store.get_queue_item(&p2).unwrap().unwrap().state, QueueItemState::Sending);
+        assert_eq!(fx.store.get_queue_item(&p_cancelled).unwrap().unwrap().state, QueueItemState::Cancelled);
+        assert_eq!(fx.store.get_queue_item(&m1).unwrap().unwrap().state, QueueItemState::Queued);
+        assert_eq!(fx.store.get_queue_item(&p3).unwrap().unwrap().state, QueueItemState::Queued);
+        assert_eq!(fx.store.get_queue_item(&p4).unwrap().unwrap().state, QueueItemState::Queued);
+
+        // Finalize Batch 1 delivered -> tell envelope cleared, both ops completed.
+        fx.store
+            .finish_queue_batch_delivered(
+                &items1,
+                ExecutionState::Started,
+                None,
+                &[
+                    r#"{"receipt":true,"batch_size":2,"batch_index":1}"#.into(),
+                    r#"{"receipt":true,"batch_size":2,"batch_index":2}"#.into(),
+                ],
+                &[None, None],
+                false,
+                t0 + 10_100,
+            )
+            .unwrap();
+        assert_eq!(fx.store.get_queue_item(&p1).unwrap().unwrap().state, QueueItemState::Delivered);
+        let q_p2 = fx.store.get_queue_item(&p2).unwrap().unwrap();
+        assert_eq!(q_p2.state, QueueItemState::Delivered);
+        assert!(q_p2.rendered_envelope.is_empty(), "tell body scrubbed after batch delivery");
+
+        // Batch 2: management `m1` MUST be claimed strictly individually (never merged with p3/p4).
+        let claim2 = fx
+            .store
+            .claim_next_delivery_batch(&target_a.instance_id, None, t0 + 11_000)
+            .unwrap();
+        let (items2, payload2, merged2) = match claim2 {
+            QueueBatchClaimResult::Claimed {
+                items,
+                rendered_payload,
+                merged,
+                ..
+            } => (items, rendered_payload, merged),
+            other => panic!("expected Claimed batch 2, got {other:?}"),
+        };
+        assert!(!merged2);
+        assert_eq!(items2.len(), 1);
+        assert_eq!(items2[0].message_id, m1);
+        assert!(payload2.contains("MGMT_BOUNDARY"));
+        assert!(!payload2.contains("[pat&mat batch"));
+        assert_eq!(fx.store.get_queue_item(&p3).unwrap().unwrap().state, QueueItemState::Queued);
+
+        fx.store
+            .finish_queue_batch_delivered(
+                &items2,
+                ExecutionState::Started,
+                None,
+                &[r#"{"receipt":true}"#.into()],
+                &[None],
+                false,
+                t0 + 11_100,
+            )
+            .unwrap();
+
+        // Batch 3: `[p3, p4]` after management instruction merge cleanly.
+        let claim3 = fx
+            .store
+            .claim_next_delivery_batch(&target_a.instance_id, None, t0 + 12_000)
+            .unwrap();
+        let (items3, merged3) = match claim3 {
+            QueueBatchClaimResult::Claimed { items, merged, .. } => (items, merged),
+            other => panic!("expected Claimed batch 3, got {other:?}"),
+        };
+        assert!(merged3);
+        assert_eq!(items3.len(), 2);
+        assert_eq!(items3[0].message_id, p3);
+        assert_eq!(items3[1].message_id, p4);
+
+        // Defer Batch 3 back from `sending` -> BOTH revert cleanly to `queued` + `confirmed_not_sent`.
+        let deferred = fx
+            .store
+            .defer_queue_batch(
+                &[p3.as_str(), p4.as_str()],
+                true,
+                DeliveryDeferReason::InputNotEmpty,
+                Some("input_not_empty"),
+                Some("draft present"),
+                false,
+                t0 + 12_200,
+            )
+            .unwrap();
+        assert_eq!(deferred, 2);
+        for id in [&p3, &p4] {
+            let q = fx.store.get_queue_item(id).unwrap().unwrap();
+            assert_eq!(q.state, QueueItemState::Queued);
+            assert_eq!(q.claim_state, SendClaimState::ConfirmedNotSent);
+            assert_eq!(q.defer_reason, Some(DeliveryDeferReason::InputNotEmpty));
+        }
+
+        // Re-claim Batch 3 and crash before Transaction C -> BOTH recover as `delivery_unknown`
+        // + `uncertain_sent`, and target is paused referencing batch head `p3`!
+        let _ = fx
+            .store
+            .claim_next_delivery_batch(&target_a.instance_id, None, t0 + 13_000)
+            .unwrap();
+        let dir_path = fx.dir.path().to_path_buf();
+        drop(fx.store);
+        let recovered = Store::open(&dir_path, t0 + 14_000).unwrap();
+        for id in [&p3, &p4] {
+            let q = recovered.get_queue_item(id).unwrap().unwrap();
+            assert_eq!(q.state, QueueItemState::DeliveryUnknown);
+            assert_eq!(q.claim_state, SendClaimState::UncertainSent);
+        }
+        let tqs = recovered
+            .get_target_queue_state(&target_a.instance_id)
+            .unwrap()
+            .expect("target must be paused after mid-batch crash");
+        assert_eq!(tqs.paused_reason.as_deref(), Some("delivery_unknown"));
+        assert_eq!(tqs.paused_item_id.as_deref(), Some(p3.as_str()));
     }
 }
 

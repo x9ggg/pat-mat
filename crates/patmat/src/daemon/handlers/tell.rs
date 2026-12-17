@@ -30,7 +30,7 @@ use crate::daemon::queue::{
     DispatchOutcome, defer_unreachable_after_enqueue, try_dispatch_item_now,
 };
 use crate::daemon::state::DaemonState;
-use crate::sys::{PeerCreds, now_utc_ms, random_16};
+use crate::sys::{PeerCreds, daemon_now_ms, now_utc_ms, random_16};
 
 pub fn handle_tell(
     state: &DaemonState,
@@ -609,6 +609,7 @@ pub fn handle_tell(
 
     // 10. Transaction A: admit notice + deliveries(queued) + delivery_queue(queued) atomically
     //     (ZERO ask rows created; write failure aborts with exit 10 and zero host delivery).
+    let admit_now = daemon_now_ms(&state.paths);
     let auth_scope = format!("agent_instance:{}", caller_inst.instance_id);
     let origin_class = if target_is_subagent {
         QueueOriginClass::Parent
@@ -641,7 +642,7 @@ pub fn handle_tell(
                 &caller_inst.instance_id,
                 &target_inst.instance_id,
                 &id_prefix,
-                now,
+                admit_now,
                 &queue_meta,
                 || Ok(random_16()),
                 |allocated_id| {

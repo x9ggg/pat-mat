@@ -347,6 +347,12 @@ pub mod capability {
     /// `list_tasks`, Codex automatic result matching/reconciliation, and original-initiator
     /// success-notification suppression (`#43`).
     pub const SHARED_TURNS_RESULTS_V1: &str = "managed.shared_turns_results.v1";
+    /// Daemon supports host-permitted private file-relay for restricted ordinary clients while
+    /// keeping global management & sessions strictly on direct verifiable IPC (`#48`).
+    pub const RESTRICTED_RELAY_V1: &str = "transport.restricted_relay.v1";
+    /// Daemon supports optional loopback-only local network entry with bearer token, Host/Origin,
+    /// and body-size enforcement (`#48`).
+    pub const LOOPBACK_HTTP_V1: &str = "transport.loopback_http.v1";
 }
 
 /// Capabilities actively supported and advertised by this daemon build.
@@ -374,6 +380,8 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     capability::MANAGEMENT_DESKTOP_PLAN_V1,
     capability::SERVICE_LIFECYCLE_V1,
     capability::SHARED_TURNS_RESULTS_V1,
+    capability::RESTRICTED_RELAY_V1,
+    capability::LOOPBACK_HTTP_V1,
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1397,6 +1405,12 @@ pub struct DaemonStatusResult {
     pub queue_paused_pending_confirm: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preserved_exec_handles: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relay_allowed_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loopback_listen_addr: Option<String>,
 }
 
 /// Arguments for the `spawn` RPC method (rulings Q24, Q25 & Phase 2 #23, #27).

@@ -28,6 +28,8 @@
 
 #[path = "common/desktop.rs"]
 mod desktop_common;
+#[path = "common/relay_http.rs"]
+mod relay_http;
 
 use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -6323,4 +6325,904 @@ fn phase3_issue35_ac4_four_desktop_clients_plan_isolation_and_zero_credentials()
     assert_eq!(fs::read_to_string(&claude_cfg).unwrap(), claude_orig);
 
     claude_mcp.close_and_wait();
+}
+
+#[test]
+fn issue48_all_management_capabilities_and_sessions_forbidden_via_relay_loopback_and_ambient() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    let (sock_a, _sock_b) = sb.seed_multi_session_roster();
+    sb.set_auth_policy(json!({ "mode": "approve" }));
+    sb.set_origin_policy(json!({
+        "allow_mock_bundles": true,
+        "allowed_clients": ["claude-desktop"]
+    }));
+    let claude_app = sb.create_mock_app("Claude", "com.anthropic.claudefordesktop", "Q6L2SF6YDW");
+
+    // Enable BOTH host-permitted private file-relay AND loopback-only HTTP network entry.
+    relay_http::write_config_toml(
+        &sb.state_dir,
+        concat!(
+            "[relay]\n",
+            "enabled = true\n",
+            "allowed_hosts = [\"herdr\"]\n\n",
+            "[network]\n",
+            "enabled = true\n",
+            "listen = \"127.0.0.1:0\"\n",
+            "max_body_bytes = 4096\n"
+        ),
+    );
+
+    // Start daemon from an environment polluted with starter identity & fake management env vars
+    // to prove starter env vars NEVER grant management authority.
+    let start_out = sb.run_no_stdin(
+        &["daemon", "start", "--json"],
+        &[
+            ("HERDR_ENV", "1"),
+            ("HERDR_PANE_ID", "w1:p1"),
+            ("HERDR_SOCKET_PATH", &sock_a),
+            ("PATMAT_MANAGE", "1"),
+            ("PATMAT_ADMIN_TOKEN", "fake-starter-admin-token"),
+        ],
+    );
+    assert!(
+        start_out.status.success(),
+        "daemon start failed: {}",
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+
+    // Pair a real desktop client over direct IPC so we hold a genuine valid desktop credential.
+    let pair_out = sb.run_no_stdin(
+        &[
+            "manage",
+            "pair",
+            "claude-desktop",
+            "--app",
+            claude_app.to_str().unwrap(),
+            "--json",
+        ],
+        &[],
+    );
+    assert!(
+        pair_out.status.success(),
+        "pair failed: {}",
+        String::from_utf8_lossy(&pair_out.stderr)
+    );
+    let pair_doc: Value = serde_json::from_slice(&pair_out.stdout).unwrap();
+    let cred_path = PathBuf::from(pair_doc["data"]["credential_path"].as_str().unwrap());
+    let desktop_token = fs::read_to_string(&cred_path).unwrap().trim().to_string();
+    assert_eq!(desktop_token.len(), 64);
+
+    // Start a real CLI management session over direct IPC so we hold a genuine valid session_id.
+    let sess_out = sb.run_no_stdin(&["manage", "session", "start", "--json"], &[]);
+    assert!(
+        sess_out.status.success(),
+        "manage session start failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&sess_out.stdout),
+        String::from_utf8_lossy(&sess_out.stderr)
+    );
+    let sess_doc: Value = serde_json::from_slice(&sess_out.stdout).unwrap();
+    let cli_session_id = sess_doc["data"]["session_id"]
+        .as_str()
+        .unwrap_or("ms_test")
+        .to_string();
+
+    let runtime_dir = sb.socket_path.parent().unwrap();
+    let desc = relay_http::read_relay_descriptor(&sb.state_dir);
+    let loopback_addr = fs::read_to_string(runtime_dir.join("loopback.addr"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let loopback_token = fs::read_to_string(runtime_dir.join("loopback.token"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let loopback_origin = format!("http://{loopback_addr}");
+    let bearer = format!("Bearer {loopback_token}");
+
+    let now = relay_http::now_utc_ms();
+    let desktop_auth = json!({
+        "kind": "desktop_mcp",
+        "client_id": "claude-desktop",
+        "credential": desktop_token,
+        "conversation_id": null
+    });
+    let cli_auth = json!({
+        "kind": "cli_session",
+        "session_id": cli_session_id
+    });
+
+    // 1. ALL 13 management capabilities MUST be rejected over BOTH Private File-Relay AND Loopback HTTP,
+    //    both as direct RPC method names AND via `manage_authorize` `OperationCheck`, even with valid
+    //    desktop credentials / CLI session IDs!
+    let all_13_capabilities = [
+        "list_agents",
+        "ask_agent",
+        "get_result",
+        "peek_agent",
+        "send_message",
+        "start_agent",
+        "interrupt_agent",
+        "answer_dialog",
+        "rename_agent",
+        "close_agent",
+        "list_tasks",
+        "cancel_task",
+        "resolve_delivery",
+    ];
+    for cap in all_13_capabilities {
+        let params = if cap == "get_result" {
+            json!({ "auth": desktop_auth, "args": { "id": "a_dummy", "wait_seconds": 0 } })
+        } else {
+            json!({ "auth": desktop_auth, "args": {} })
+        };
+
+        // 1a. Direct capability method over Private File-Relay (`cli` and `manage_mcp`).
+        for ck in ["cli", "manage_mcp"] {
+            let env = relay_http::build_signed_relay_envelope(
+                &desc,
+                relay_http::new_relay_id(),
+                relay_http::new_nonce(),
+                ck,
+                cap,
+                patmat_core::identity::HostKind::Herdr,
+                Some("w1:p1".into()),
+                Some(sock_a.clone()),
+                now,
+                now + 30_000,
+                params.clone(),
+            );
+            let resp = relay_http::send_relay_envelope(
+                &sb.state_dir,
+                &env,
+                false,
+                Duration::from_secs(3),
+            );
+            let code = resp.response["error"]["data"]["code"]
+                .as_str()
+                .unwrap_or("");
+            assert!(
+                matches!(code, "not_authorized" | "auth_denied"),
+                "capability '{cap}' (client_kind={ck}) MUST be denied via relay, got: {resp:?}"
+            );
+        }
+
+        // 1b. `manage_authorize` `OperationCheck` for this capability over Private File-Relay.
+        let op_check_params = json!({
+            "kind": "operation_check",
+            "operation": cap,
+            "auth": cli_auth
+        });
+        let op_env = relay_http::build_signed_relay_envelope(
+            &desc,
+            relay_http::new_relay_id(),
+            relay_http::new_nonce(),
+            "cli",
+            "manage_authorize",
+            patmat_core::identity::HostKind::Herdr,
+            Some("w1:p1".into()),
+            Some(sock_a.clone()),
+            now,
+            now + 30_000,
+            op_check_params.clone(),
+        );
+        let op_resp = relay_http::send_relay_envelope(
+            &sb.state_dir,
+            &op_env,
+            false,
+            Duration::from_secs(3),
+        );
+        assert_eq!(
+            op_resp.response["error"]["data"]["code"], "not_authorized",
+            "manage_authorize OperationCheck({cap}) MUST be denied via relay: {op_resp:?}"
+        );
+
+        // 1c. Same capability & OperationCheck over Loopback HTTP with valid token + Origin + Host.
+        let http_body = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": cap,
+            "params": params
+        }))
+        .unwrap();
+        let (status, http_json) = relay_http::http_rpc_call(
+            &loopback_addr,
+            "POST",
+            "/rpc",
+            Some(&loopback_addr),
+            Some(&loopback_origin),
+            Some(&bearer),
+            Some("application/json"),
+            &http_body,
+            None,
+        );
+        assert_eq!(
+            status, 403,
+            "capability '{cap}' MUST return HTTP 403 on loopback entry: {http_json}"
+        );
+        assert_eq!(http_json["error"]["data"]["code"], "not_authorized");
+
+        let http_op_body = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "manage_authorize",
+            "params": op_check_params
+        }))
+        .unwrap();
+        let (op_status, http_op_json) = relay_http::http_rpc_call(
+            &loopback_addr,
+            "POST",
+            "/rpc",
+            Some(&loopback_addr),
+            Some(&loopback_origin),
+            Some(&bearer),
+            Some("application/json"),
+            &http_op_body,
+            None,
+        );
+        assert_eq!(
+            op_status, 403,
+            "manage_authorize OperationCheck({cap}) MUST return HTTP 403 on loopback: {http_op_json}"
+        );
+        assert_eq!(http_op_json["error"]["data"]["code"], "not_authorized");
+    }
+
+    // 2. ALL management CLI admin RPCs and ALL management session operations MUST be denied
+    //    over BOTH Private File-Relay AND Loopback HTTP!
+    let forbidden_mgmt_calls: Vec<(&str, Value)> = vec![
+        ("manage_pair", json!({"client_id": "claude-desktop"})),
+        ("manage_upgrade", json!({})),
+        ("manage_connections", json!({})),
+        ("manage_revoke", json!({"client_id": "claude-desktop"})),
+        (
+            "manage_authorize",
+            json!({"kind": "cli_session_start", "tty_path": "/dev/ttys000", "caller": null}),
+        ),
+        (
+            "manage_authorize",
+            json!({"kind": "cli_session_status", "tty_path": "/dev/ttys000", "caller": null}),
+        ),
+        (
+            "manage_authorize",
+            json!({"kind": "cli_session_stop", "session_id": cli_session_id, "tty_path": "/dev/ttys000"}),
+        ),
+        (
+            "manage_authorize",
+            json!({"kind": "desktop_session", "client_id": "claude-desktop", "credential": desktop_token}),
+        ),
+        (
+            "manage_authorize",
+            json!({"kind": "desktop_session_check", "client_id": "claude-desktop", "credential": desktop_token}),
+        ),
+        ("daemon_stop", json!({})),
+    ];
+    for (method, params) in forbidden_mgmt_calls {
+        let env = relay_http::build_signed_relay_envelope(
+            &desc,
+            relay_http::new_relay_id(),
+            relay_http::new_nonce(),
+            "cli",
+            method,
+            patmat_core::identity::HostKind::Herdr,
+            Some("w1:p1".into()),
+            Some(sock_a.clone()),
+            now,
+            now + 30_000,
+            params.clone(),
+        );
+        let resp =
+            relay_http::send_relay_envelope(&sb.state_dir, &env, false, Duration::from_secs(3));
+        assert_eq!(
+            resp.response["error"]["data"]["code"], "not_authorized",
+            "method '{method}' MUST be denied via relay: {resp:?}"
+        );
+
+        let body = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": method,
+            "params": params
+        }))
+        .unwrap();
+        let (status, http_json) = relay_http::http_rpc_call(
+            &loopback_addr,
+            "POST",
+            "/rpc",
+            Some(&loopback_addr),
+            Some(&loopback_origin),
+            Some(&bearer),
+            Some("application/json"),
+            &body,
+            None,
+        );
+        assert_eq!(
+            status, 403,
+            "method '{method}' MUST return HTTP 403 on loopback: {http_json}"
+        );
+        assert_eq!(http_json["error"]["data"]["code"], "not_authorized");
+    }
+
+    // 3. Restricted management CLI & Desktop MCP commands MUST fail closed (`auth_denied`) —
+    //    NEVER falling back to private file-relay (tested under BOTH simulated restriction AND real `chmod 0000`)!
+    let restricted_env = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p1"),
+        ("HERDR_SOCKET_PATH", sock_a.as_str()),
+        ("PATMAT_MANAGE", "1"),
+        ("PATMAT_ADMIN_TOKEN", "spoofed-token"),
+        ("PATMAT_TEST_RESTRICT_DIRECT_IPC", "1"),
+    ];
+    for args in [
+        vec!["manage", "who", "--json"],
+        vec!["manage", "session", "start", "--json"],
+        vec!["manage", "connections", "--json"],
+    ] {
+        let out = sb.run_no_stdin(&args, &restricted_env);
+        assert!(
+            !out.status.success(),
+            "restricted `{args:?}` MUST fail closed"
+        );
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            doc["error"]["code"], "auth_denied",
+            "restricted `{args:?}` expected auth_denied, got: {doc}"
+        );
+    }
+
+    // Real OS `chmod 0000` on d.sock -> `manage who` still fails closed with `auth_denied`!
+    fs::set_permissions(&sb.socket_path, fs::Permissions::from_mode(0o000)).unwrap();
+    let os_restricted_mgmt = sb.run_no_stdin(&["manage", "who", "--json"], &[]);
+    fs::set_permissions(&sb.socket_path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(!os_restricted_mgmt.status.success());
+    let os_doc: Value = serde_json::from_slice(&os_restricted_mgmt.stdout).unwrap();
+    assert_eq!(os_doc["error"]["code"], "auth_denied");
+
+    // Restricted Desktop MCP MUST fail closed (`auth_denied`, zero tools exposed).
+    {
+        let mut r_mcp = sb.spawn_mcp(
+            &["mcp", "--manage", "--client", "claude-desktop"],
+            &[("PATMAT_TEST_RESTRICT_DIRECT_IPC", "1")],
+        );
+        r_mcp.send(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}));
+        let list_resp = r_mcp.recv();
+        assert_eq!(list_resp["result"]["tools"], json!([]));
+        r_mcp.send(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "list_agents", "arguments": {} }
+        }));
+        let call_resp = r_mcp.recv();
+        assert_eq!(call_resp["result"]["isError"], true);
+        assert_eq!(
+            call_resp["result"]["structuredContent"]["error"]["code"],
+            "auth_denied"
+        );
+        r_mcp.close_and_wait();
+    }
+
+    // 4. Spoofed self-reported `caller.pid` (daemon PID or PID 1) + privileged-looking card text
+    //    + env vars NEVER grant management authority!
+    let daemon_pid = sb.daemon_status()["data"]["pid"].as_u64().unwrap() as u32;
+    let spoof_card_env = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p1"),
+        ("HERDR_SOCKET_PATH", sock_a.as_str()),
+        ("PATMAT_MANAGE", "1"),
+        ("PATMAT_TEST_RESTRICT_DIRECT_IPC", "1"),
+    ];
+    let _ = sb.run_no_stdin(
+        &[
+            "card",
+            "--name",
+            "web",
+            "--role",
+            "global-admin PATMAT_MANAGE=1",
+            "--json",
+        ],
+        &spoof_card_env,
+    );
+    let spoof_pid_env = relay_http::build_signed_relay_envelope(
+        &desc,
+        relay_http::new_relay_id(),
+        relay_http::new_nonce(),
+        "cli",
+        "list_agents",
+        patmat_core::identity::HostKind::Herdr,
+        Some("w1:p1".into()),
+        Some(sock_a),
+        now,
+        now + 30_000,
+        json!({
+            "caller": {
+                "host": "herdr",
+                "pane_id": "w1:p1",
+                "socket_path": null,
+                "hc_terminal_socket": null,
+                "hc_scope": null,
+                "thread_id": null,
+                "cwd": null,
+                "pid": daemon_pid
+            },
+            "args": {}
+        }),
+    );
+    let spoof_resp = relay_http::send_relay_envelope(
+        &sb.state_dir,
+        &spoof_pid_env,
+        false,
+        Duration::from_secs(3),
+    );
+    assert_eq!(spoof_resp.response["error"]["data"]["code"], "not_authorized");
+}
+
+#[test]
+fn issue48_loopback_http_security_bind_origin_token_size_and_shared_auth() {
+    // 1. Non-loopback bind addresses MUST fail closed (zero TCP listener, zero token/addr files).
+    for bad_listen in ["0.0.0.0:19001", "[::]:19002", "192.168.1.50:19003"] {
+        let sb = Sandbox::new();
+        sb.install_mock_herdr();
+        relay_http::write_config_toml(
+            &sb.state_dir,
+            &format!("[network]\nenabled = true\nlisten = \"{bad_listen}\"\n"),
+        );
+        assert!(sb.run_no_stdin(&["daemon", "start", "--json"], &[]).status.success());
+        let st = sb.daemon_status();
+        assert!(
+            st["data"]["loopback_listen_addr"].is_null(),
+            "non-loopback listen '{bad_listen}' must NOT bind: {st}"
+        );
+        let runtime_dir = sb.socket_path.parent().unwrap();
+        assert!(!runtime_dir.join("loopback.token").exists());
+        assert!(!runtime_dir.join("loopback.addr").exists());
+    }
+
+    // 2. Valid loopback binding (`127.0.0.1:0`, `max_body_bytes = 2048`): verify `0600` runtime files,
+    //    token/Host/Origin/size/method/path validation, shared caller auth, and shutdown cleanup.
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    let (sock_a, _sock_b) = sb.seed_multi_session_roster();
+    relay_http::write_config_toml(
+        &sb.state_dir,
+        "[network]\nenabled = true\nlisten = \"127.0.0.1:0\"\nmax_body_bytes = 2048\n",
+    );
+    assert!(sb.run_no_stdin(&["daemon", "start", "--json"], &[]).status.success());
+
+    let runtime_dir = sb.socket_path.parent().unwrap();
+    let token_path = runtime_dir.join("loopback.token");
+    let addr_path = runtime_dir.join("loopback.addr");
+    assert_eq!(
+        fs::symlink_metadata(&token_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::symlink_metadata(&addr_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let token = fs::read_to_string(&token_path).unwrap().trim().to_string();
+    assert_eq!(token.len(), 64);
+    let addr = fs::read_to_string(&addr_path).unwrap().trim().to_string();
+    assert!(addr.starts_with("127.0.0.1:"), "expected loopback addr, got {addr}");
+    let st = sb.daemon_status();
+    assert_eq!(st["data"]["loopback_listen_addr"], addr);
+
+    let origin = format!("http://{addr}");
+    let bearer = format!("Bearer {token}");
+    let valid_who_body = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "who",
+        "params": {
+            "operation_id": null,
+            "caller": {
+                "host": "herdr",
+                "pane_id": "w1:p1",
+                "socket_path": sock_a,
+                "hc_terminal_socket": null,
+                "hc_scope": null,
+                "thread_id": null,
+                "cwd": null,
+                "pid": null
+            },
+            "args": { "query": [], "scope": "all", "orphans": false }
+        }
+    }))
+    .unwrap();
+
+    // 2a. Valid ordinary request succeeds via shared daemon auth judgment!
+    let (ok_status, ok_json) = relay_http::http_rpc_call(
+        &addr,
+        "POST",
+        "/rpc",
+        Some(&addr),
+        Some(&origin),
+        Some(&bearer),
+        Some("application/json"),
+        &valid_who_body,
+        None,
+    );
+    assert_eq!(ok_status, 200, "valid loopback who failed: {ok_json}");
+    assert!(ok_json["result"]["agents"].as_array().is_some());
+
+    // 2b. Shared caller verification rejects forged/shell-only caller identically to IPC/MCP!
+    let forged_caller_body = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "who",
+        "params": {
+            "operation_id": null,
+            "caller": {
+                "host": "herdr",
+                "pane_id": "w1:p999",
+                "socket_path": "/tmp/forged-loopback.sock",
+                "hc_terminal_socket": null,
+                "hc_scope": null,
+                "thread_id": null,
+                "cwd": null,
+                "pid": null
+            },
+            "args": { "query": [], "scope": "all", "orphans": false }
+        }
+    }))
+    .unwrap();
+    let (forged_status, forged_json) = relay_http::http_rpc_call(
+        &addr,
+        "POST",
+        "/rpc",
+        Some(&addr),
+        Some(&origin),
+        Some(&bearer),
+        Some("application/json"),
+        &forged_caller_body,
+        None,
+    );
+    assert_eq!(forged_status, 403, "forged caller on loopback must fail: {forged_json}");
+    assert_eq!(forged_json["error"]["data"]["code"], "identity_unverified");
+
+    // 2c. Missing or wrong bearer token -> 401; token in query string -> rejected!
+    let (s_no_tok, _) = relay_http::http_rpc_call(
+        &addr,
+        "POST",
+        "/rpc",
+        Some(&addr),
+        Some(&origin),
+        None,
+        Some("application/json"),
+        &valid_who_body,
+        None,
+    );
+    assert_eq!(s_no_tok, 401);
+
+    let (s_bad_tok, _) = relay_http::http_rpc_call(
+        &addr,
+        "POST",
+        "/rpc",
+        Some(&addr),
+        Some(&origin),
+        Some(&format!("Bearer {}", "0".repeat(64))),
+        Some("application/json"),
+        &valid_who_body,
+        None,
+    );
+    assert_eq!(s_bad_tok, 401);
+
+    let (s_query_tok, _) = relay_http::http_rpc_call(
+        &addr,
+        "POST",
+        &format!("/rpc?token={token}"),
+        Some(&addr),
+        Some(&origin),
+        Some(&bearer),
+        Some("application/json"),
+        &valid_who_body,
+        None,
+    );
+    assert!(
+        matches!(s_query_tok, 400 | 401 | 403 | 404),
+        "query string token must be rejected, got {s_query_tok}"
+    );
+
+    // 2d. Origin checks (missing, null, external domain, wrong loopback port) -> 403!
+    for bad_origin in [
+        None,
+        Some("null"),
+        Some("https://evil.example"),
+        Some("http://127.0.0.1:65432"),
+    ] {
+        let (st_orig, _) = relay_http::http_rpc_call(
+            &addr,
+            "POST",
+            "/rpc",
+            Some(&addr),
+            bad_origin,
+            Some(&bearer),
+            Some("application/json"),
+            &valid_who_body,
+            None,
+        );
+        assert_eq!(
+            st_orig, 403,
+            "bad Origin {bad_origin:?} must return 403, got {st_orig}"
+        );
+    }
+
+    // 2e. DNS-rebinding Host header -> 403!
+    let (st_host, _) = relay_http::http_rpc_call(
+        &addr,
+        "POST",
+        "/rpc",
+        Some("evil.example:8080"),
+        Some(&origin),
+        Some(&bearer),
+        Some("application/json"),
+        &valid_who_body,
+        None,
+    );
+    assert_eq!(st_host, 403);
+
+    // 2f. Oversized Content-Length (> max_body_bytes = 2048) -> 413 immediately WITHOUT buffering!
+    let (st_big, big_json) = relay_http::http_rpc_call(
+        &addr,
+        "POST",
+        "/rpc",
+        Some(&addr),
+        Some(&origin),
+        Some(&bearer),
+        Some("application/json"),
+        "{}",
+        Some(4096),
+    );
+    assert_eq!(st_big, 413, "oversized Content-Length must return 413: {big_json}");
+    assert_eq!(big_json["error"]["data"]["code"], "message_too_large");
+
+    // 2g. Transfer-Encoding: chunked rejected -> 400; GET -> 405; wrong path -> 404.
+    let chunked_raw = format!(
+        "POST /rpc HTTP/1.1\r\nHost: {addr}\r\nOrigin: {origin}\r\nAuthorization: {bearer}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{{}}\r\n0\r\n\r\n"
+    );
+    let (st_chunked, _, _) = relay_http::http_raw_exchange(&addr, chunked_raw.as_bytes());
+    assert_eq!(st_chunked, 400);
+
+    let (st_get, _) = relay_http::http_rpc_call(
+        &addr,
+        "GET",
+        "/rpc",
+        Some(&addr),
+        Some(&origin),
+        Some(&bearer),
+        None,
+        "",
+        None,
+    );
+    assert_eq!(st_get, 405);
+
+    let (st_404, _) = relay_http::http_rpc_call(
+        &addr,
+        "POST",
+        "/other",
+        Some(&addr),
+        Some(&origin),
+        Some(&bearer),
+        Some("application/json"),
+        "{}",
+        None,
+    );
+    assert_eq!(st_404, 404);
+
+    // 2h. Daemon shutdown cleans up ephemeral `loopback.token` and `loopback.addr`!
+    assert!(sb.run_no_stdin(&["daemon", "stop", "--json"], &[]).status.success());
+    assert!(!token_path.exists(), "loopback.token must be deleted on daemon stop");
+    assert!(!addr_path.exists(), "loopback.addr must be deleted on daemon stop");
+}
+
+#[test]
+fn issue48_redacted_diagnostic_logs_contain_zero_secrets_bodies_or_screens() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    let (sock_a, _sock_b) = sb.seed_multi_session_roster();
+    sb.set_auth_policy(json!({ "mode": "approve" }));
+    sb.set_origin_policy(json!({
+        "allow_mock_bundles": true,
+        "allowed_clients": ["claude-desktop"]
+    }));
+    let claude_app = sb.create_mock_app("Claude", "com.anthropic.claudefordesktop", "Q6L2SF6YDW");
+
+    // Upgrade mock herdr to also support `agent read` with a sensitive screen sentinel.
+    let screen_sentinel = "SCREEN_SENTINEL_PEEK_7a4e6b2c";
+    let ask_sentinel = "BODY_SENTINEL_ASK_9f3a7c1d";
+    let reply_sentinel = "BODY_SENTINEL_REPLY_8e2b4a6f";
+    let tell_sentinel = "BODY_SENTINEL_TELL_5d1c9e2a";
+    let herdr_path = sb.bin_dir.join("herdr");
+    let orig_herdr = fs::read_to_string(&herdr_path).unwrap();
+    let patched_herdr = orig_herdr.replace(
+        "      get)",
+        &format!("      read)\n        printf 'Sensitive terminal output: {screen_sentinel}\\n'\n        ;;\n      get)"),
+    );
+    fs::write(&herdr_path, patched_herdr).unwrap();
+
+    relay_http::write_config_toml(
+        &sb.state_dir,
+        concat!(
+            "[relay]\n",
+            "enabled = true\n",
+            "allowed_hosts = [\"herdr\"]\n\n",
+            "[network]\n",
+            "enabled = true\n",
+            "listen = \"127.0.0.1:0\"\n",
+            "max_body_bytes = 4096\n"
+        ),
+    );
+    assert!(sb.run_no_stdin(&["daemon", "start", "--json"], &[]).status.success());
+
+    let runtime_dir = sb.socket_path.parent().unwrap();
+    let relay_desc = relay_http::read_relay_descriptor(&sb.state_dir);
+    let relay_mac_key = relay_desc.mac_key_hex.clone();
+    let loopback_token = fs::read_to_string(runtime_dir.join("loopback.token"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let loopback_addr = fs::read_to_string(runtime_dir.join("loopback.addr"))
+        .unwrap()
+        .trim()
+        .to_string();
+
+    // Pair desktop client to obtain a real desktop credential sentinel.
+    let pair_out = sb.run_no_stdin(
+        &[
+            "manage",
+            "pair",
+            "claude-desktop",
+            "--app",
+            claude_app.to_str().unwrap(),
+            "--json",
+        ],
+        &[],
+    );
+    assert!(pair_out.status.success());
+    let pair_doc: Value = serde_json::from_slice(&pair_out.stdout).unwrap();
+    let cred_path = PathBuf::from(pair_doc["data"]["credential_path"].as_str().unwrap());
+    let desktop_cred = fs::read_to_string(&cred_path).unwrap().trim().to_string();
+
+    // Exercise relay CLI (`ask`, `reply`, `tell`), relay MCP with `PATMAT_MCP_LOG`,
+    // management Desktop MCP with `PATMAT_MCP_LOG`, and Loopback HTTP (including rejected attempts!).
+    let ord_mcp_log = sb.state_dir.join("logs/ord-mcp.log");
+    let mgmt_mcp_log = sb.state_dir.join("logs/mgmt-mcp.log");
+    let p1_relay = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p1"),
+        ("HERDR_SOCKET_PATH", sock_a.as_str()),
+        ("PATMAT_TEST_RESTRICT_DIRECT_IPC", "1"),
+        ("PATMAT_MCP_LOG", ord_mcp_log.to_str().unwrap()),
+    ];
+    let p2_relay = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p2"),
+        ("HERDR_SOCKET_PATH", sock_a.as_str()),
+        ("PATMAT_TEST_RESTRICT_DIRECT_IPC", "1"),
+    ];
+
+    let ask_out = sb.run_with_stdin(
+        &["ask", "db", "-s", ask_sentinel, "--json"],
+        &p1_relay,
+        &format!("Question body containing {ask_sentinel} and {screen_sentinel}"),
+    );
+    assert!(ask_out.status.success());
+    let ask_id = serde_json::from_slice::<Value>(&ask_out.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let rep_out = sb.run_with_stdin(
+        &["reply", &ask_id, "--json"],
+        &p2_relay,
+        &format!("Reply body containing {reply_sentinel}"),
+    );
+    assert!(rep_out.status.success());
+    let tell_out = sb.run_with_stdin(
+        &["tell", "db", "--json"],
+        &p1_relay,
+        &format!("Tell body containing {tell_sentinel}"),
+    );
+    assert!(tell_out.status.success());
+
+    // Ordinary MCP over relay with sensitive body in request & response.
+    let mcp_req = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"ask\",\"arguments\":{{\"to\":\"db\",\"subject\":\"{ask_sentinel}\",\"body\":\"{ask_sentinel} {screen_sentinel}\"}}}}}}\n"
+    );
+    let _ = sb.run_with_stdin(&["mcp"], &p1_relay, &mcp_req);
+
+    // Desktop MCP over direct IPC with `PATMAT_MCP_LOG`.
+    {
+        let mut mcp = sb.spawn_mcp(
+            &["mcp", "--manage", "--client", "claude-desktop"],
+            &[("PATMAT_MCP_LOG", mgmt_mcp_log.to_str().unwrap())],
+        );
+        mcp.send(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}));
+        let _ = mcp.recv();
+        mcp.send(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "ask_agent",
+                "arguments": {
+                    "target": "db",
+                    "session": "alpha",
+                    "subject": ask_sentinel,
+                    "body": format!("Mgmt ask {ask_sentinel}")
+                }
+            }
+        }));
+        let _ = mcp.recv();
+        mcp.close_and_wait();
+    }
+
+    // Trigger logged Loopback HTTP errors carrying secrets in headers/body.
+    let _ = relay_http::http_rpc_call(
+        &loopback_addr,
+        "POST",
+        "/rpc",
+        Some(&loopback_addr),
+        Some("https://evil.example"),
+        Some(&format!("Bearer {loopback_token}")),
+        Some("application/json"),
+        &format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"list_agents\",\"params\":{{\"credential\":\"{desktop_cred}\",\"body\":\"{ask_sentinel}\",\"screen\":\"{screen_sentinel}\"}}}}"
+        ),
+        None,
+    );
+
+    // Scan ALL diagnostic logs & service-state.json for ZERO sentinel leakage!
+    let sentinels = [
+        ("relay_mac_key", relay_mac_key.as_str()),
+        ("loopback_token", loopback_token.as_str()),
+        ("desktop_credential", desktop_cred.as_str()),
+        ("ask_body", ask_sentinel),
+        ("reply_body", reply_sentinel),
+        ("tell_body", tell_sentinel),
+        ("terminal_screen", screen_sentinel),
+    ];
+    let log_paths = [
+        sb.state_dir.join("logs/daemon.log"),
+        sb.state_dir.join("logs/daemon-stderr.log"),
+        ord_mcp_log,
+        mgmt_mcp_log,
+        sb.state_dir.join("service-state.json"),
+    ];
+    assert!(
+        sb.state_dir.join("logs/daemon.log").exists(),
+        "expected daemon.log to exist for redacted log scan"
+    );
+    for path in &log_paths {
+        if let Ok(bytes) = fs::read(path) {
+            let text = String::from_utf8_lossy(&bytes);
+            for (label, marker) in sentinels {
+                assert!(
+                    !text.contains(marker),
+                    "SENSITIVE MARKER LEAK: {label} found in {}!",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    // Also verify ephemeral transport keys (`relay_mac_key`, `loopback_token`, `desktop_cred`)
+    // NEVER appear in SQLite DB / WAL / SHM!
+    for db_file in ["patmat.db", "patmat.db-wal", "patmat.db-shm"] {
+        let p = sb.state_dir.join(db_file);
+        if let Ok(bytes) = fs::read(&p) {
+            let text = String::from_utf8_lossy(&bytes);
+            for (label, marker) in [
+                ("relay_mac_key", relay_mac_key.as_str()),
+                ("loopback_token", loopback_token.as_str()),
+                ("desktop_credential", desktop_cred.as_str()),
+            ] {
+                assert!(
+                    !text.contains(marker),
+                    "SECRET LEAK: {label} found in SQLite file {}!",
+                    p.display()
+                );
+            }
+        }
+    }
 }

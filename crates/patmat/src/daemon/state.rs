@@ -830,6 +830,9 @@ pub struct DaemonState {
     last_error: Mutex<Option<LastDaemonError>>,
     queue_resume_gate: Mutex<Option<QueueResumeGateRecord>>,
     reattach_decisions: Mutex<Vec<ReattachDecision>>,
+    relay_enabled: AtomicBool,
+    relay_allowed_hosts: Mutex<Vec<String>>,
+    loopback_listen_addr: Mutex<Option<String>>,
 }
 
 impl DaemonState {
@@ -872,6 +875,9 @@ impl DaemonState {
             last_error: Mutex::new(None),
             queue_resume_gate: Mutex::new(None),
             reattach_decisions: Mutex::new(Vec::new()),
+            relay_enabled: AtomicBool::new(false),
+            relay_allowed_hosts: Mutex::new(Vec::new()),
+            loopback_listen_addr: Mutex::new(None),
         }
     }
 
@@ -963,6 +969,38 @@ impl DaemonState {
 
     pub fn preserved_exec_handle_count(&self) -> usize {
         ExecutionReattachRegistry::count_surviving_readonly(&self.paths)
+    }
+
+    pub fn set_relay_status(&self, enabled: bool, allowed_hosts: Vec<String>) {
+        self.relay_enabled.store(enabled, Ordering::SeqCst);
+        *self
+            .relay_allowed_hosts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = allowed_hosts;
+    }
+
+    pub fn relay_status(&self) -> (bool, Vec<String>) {
+        (
+            self.relay_enabled.load(Ordering::SeqCst),
+            self.relay_allowed_hosts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        )
+    }
+
+    pub fn set_loopback_listen_addr(&self, addr: Option<String>) {
+        *self
+            .loopback_listen_addr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = addr;
+    }
+
+    pub fn loopback_listen_addr(&self) -> Option<String> {
+        self.loopback_listen_addr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn try_acquire_waiter_slot(&self) -> Result<WaiterSlotGuard<'_>, PatmatError> {

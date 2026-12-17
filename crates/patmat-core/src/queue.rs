@@ -13,6 +13,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::envelope::{PeerBatchItem, render_peer_batch_envelope};
 use crate::error::{DeliveryCertainty, ErrorCode, ErrorRecovery, PatmatError};
 use crate::evidence::ManagedTurnState;
 use crate::host::normalize_host_agent_status;
@@ -560,6 +561,141 @@ impl SubagentBusyReason {
     }
 }
 
+/// True when a queued item is eligible to merge with adjacent compatible ordinary peer messages
+/// into a single safe host input (Phase 3 Issue #41; ADR 0008).
+///
+/// Management instructions, parent-to-subagent turns, system notifications, sub-agent targets,
+/// and items carrying a pending `first_prompt_prefix` NEVER merge.
+pub fn is_peer_batch_merge_eligible(
+    origin_class: QueueOriginClass,
+    message_kind: QueueMessageKind,
+    target_is_subagent: bool,
+    has_first_prompt_prefix: bool,
+) -> bool {
+    !target_is_subagent
+        && !has_first_prompt_prefix
+        && origin_class == QueueOriginClass::Peer
+        && matches!(message_kind, QueueMessageKind::Ask | QueueMessageKind::Tell)
+}
+
+/// Active pending queue row view passed to [`plan_compatible_delivery_batch`] at send-claim time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatchSelectionCandidate<'a> {
+    pub message_id: &'a str,
+    pub origin_class: QueueOriginClass,
+    pub message_kind: QueueMessageKind,
+    pub state: QueueItemState,
+    pub created_at: i64,
+    pub input_marker: &'a str,
+    pub rendered_envelope: &'a str,
+}
+
+/// Deterministic batch plan produced at send-claim time from the exact active FIFO prefix.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedDeliveryBatch {
+    /// Exact number of leading active items claimed together (`>= 1`).
+    pub member_count: usize,
+    /// Host delivery marker (`item.input_marker` for single, `[pat&mat batch ...]` for merged).
+    pub marker: String,
+    /// Final host envelope text (single envelope when `member_count == 1`, merged peer batch when `>= 2`).
+    pub rendered_text: String,
+    /// True when 2+ adjacent compatible peer items were merged into one safe host input.
+    pub merged: bool,
+}
+
+/// Select the exact leading compatible FIFO prefix to claim at send-claim time (Phase 3 #41).
+///
+/// Guarantees:
+/// - Never claims when `active_pending` is empty or the head is not `Queued`.
+/// - Always takes at least the head item (`member_count >= 1`).
+/// - Only merges contiguous `Queued` ordinary peer (`origin_class == Peer`, `Ask | Tell`) items
+///   on non-subagent targets without a pending `first_prompt_prefix`.
+/// - NEVER crosses a `Management`, `Parent`, or `System` instruction, preserving strict FIFO
+///   order before and after management instructions.
+/// - Stops cleanly before exceeding `MAX_RENDERED_MESSAGE_BYTES` without skipping over items.
+pub fn plan_compatible_delivery_batch(
+    active_pending: &[BatchSelectionCandidate<'_>],
+    target_is_subagent: bool,
+    has_first_prompt_prefix: bool,
+    claim_now_ms: i64,
+) -> Result<Option<PlannedDeliveryBatch>, PatmatError> {
+    let Some(head) = active_pending.first() else {
+        return Ok(None);
+    };
+    if head.state != QueueItemState::Queued {
+        return Ok(None);
+    }
+
+    if !is_peer_batch_merge_eligible(
+        head.origin_class,
+        head.message_kind,
+        target_is_subagent,
+        has_first_prompt_prefix,
+    ) {
+        return Ok(Some(PlannedDeliveryBatch {
+            member_count: 1,
+            marker: head.input_marker.to_string(),
+            rendered_text: head.rendered_envelope.to_string(),
+            merged: false,
+        }));
+    }
+
+    let mut selected: Vec<PeerBatchItem<'_>> = vec![PeerBatchItem {
+        message_id: head.message_id,
+        kind: head.message_kind,
+        wait_ms: claim_now_ms.saturating_sub(head.created_at).max(0),
+        rendered_envelope: head.rendered_envelope,
+    }];
+    let mut best_merged: Option<(String, String)> = None;
+
+    for cand in &active_pending[1..] {
+        if cand.state != QueueItemState::Queued {
+            break;
+        }
+        if !is_peer_batch_merge_eligible(
+            cand.origin_class,
+            cand.message_kind,
+            target_is_subagent,
+            has_first_prompt_prefix,
+        ) {
+            break;
+        }
+        selected.push(PeerBatchItem {
+            message_id: cand.message_id,
+            kind: cand.message_kind,
+            wait_ms: claim_now_ms.saturating_sub(cand.created_at).max(0),
+            rendered_envelope: cand.rendered_envelope,
+        });
+        match render_peer_batch_envelope(&selected) {
+            Ok(rendered) => {
+                best_merged = Some((rendered.marker, rendered.text));
+            }
+            Err(_) => {
+                // Exceeded `MAX_RENDERED_MESSAGE_BYTES` or failed defensive envelope check;
+                // stop strictly here to preserve FIFO order without dropping or skipping items.
+                selected.pop();
+                break;
+            }
+        }
+    }
+
+    if let Some((marker, rendered_text)) = best_merged {
+        Ok(Some(PlannedDeliveryBatch {
+            member_count: selected.len(),
+            marker,
+            rendered_text,
+            merged: true,
+        }))
+    } else {
+        Ok(Some(PlannedDeliveryBatch {
+            member_count: 1,
+            marker: head.input_marker.to_string(),
+            rendered_text: head.rendered_envelope.to_string(),
+            merged: false,
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -759,5 +895,186 @@ mod tests {
             qerr.request_id(),
             Some("mgr-0123456789abcdef0123456789abcdef")
         );
+    }
+
+    #[test]
+    fn batch_planner_merges_adjacent_peers_never_crosses_management_and_respects_byte_budget() {
+        use crate::envelope::{
+            MAX_BODY_BYTES, SubjectSource, render_ask_envelope, render_management_ask_envelope,
+            render_tell_envelope,
+        };
+
+        let p1_env = render_ask_envelope(
+            "web-11111111111111111111111111111111",
+            "web",
+            "claude · ~/web · w1:p1",
+            "web@w1:p1",
+            "Q1",
+            SubjectSource::Explicit,
+            "peer ask 1",
+        )
+        .unwrap();
+        let p2_env = render_tell_envelope(
+            "api-22222222222222222222222222222222",
+            "api",
+            "codex · ~/api · w1:p3",
+            "peer tell 2",
+        )
+        .unwrap();
+        let m1_env = render_management_ask_envelope(
+            "mgr-33333333333333333333333333333333",
+            "mgr:cli:501#c_11111111111111111111111111111111",
+            "M1",
+            SubjectSource::Explicit,
+            "management task 1",
+        )
+        .unwrap();
+        let p3_env = render_ask_envelope(
+            "web-44444444444444444444444444444444",
+            "web",
+            "claude · ~/web · w1:p1",
+            "web@w1:p1",
+            "Q3",
+            SubjectSource::Explicit,
+            "peer ask 3",
+        )
+        .unwrap();
+        let p4_env = render_tell_envelope(
+            "api-55555555555555555555555555555555",
+            "api",
+            "codex · ~/api · w1:p3",
+            "peer tell 4",
+        )
+        .unwrap();
+
+        let items = [
+            BatchSelectionCandidate {
+                message_id: "web-11111111111111111111111111111111",
+                origin_class: QueueOriginClass::Peer,
+                message_kind: QueueMessageKind::Ask,
+                state: QueueItemState::Queued,
+                created_at: 10_000,
+                input_marker: &p1_env.marker,
+                rendered_envelope: &p1_env.text,
+            },
+            BatchSelectionCandidate {
+                message_id: "api-22222222222222222222222222222222",
+                origin_class: QueueOriginClass::Peer,
+                message_kind: QueueMessageKind::Tell,
+                state: QueueItemState::Queued,
+                created_at: 15_000,
+                input_marker: &p2_env.marker,
+                rendered_envelope: &p2_env.text,
+            },
+            BatchSelectionCandidate {
+                message_id: "mgr-33333333333333333333333333333333",
+                origin_class: QueueOriginClass::Management,
+                message_kind: QueueMessageKind::Ask,
+                state: QueueItemState::Queued,
+                created_at: 16_000,
+                input_marker: &m1_env.marker,
+                rendered_envelope: &m1_env.text,
+            },
+            BatchSelectionCandidate {
+                message_id: "web-44444444444444444444444444444444",
+                origin_class: QueueOriginClass::Peer,
+                message_kind: QueueMessageKind::Ask,
+                state: QueueItemState::Queued,
+                created_at: 17_000,
+                input_marker: &p3_env.marker,
+                rendered_envelope: &p3_env.text,
+            },
+            BatchSelectionCandidate {
+                message_id: "api-55555555555555555555555555555555",
+                origin_class: QueueOriginClass::Peer,
+                message_kind: QueueMessageKind::Tell,
+                state: QueueItemState::Queued,
+                created_at: 19_000,
+                input_marker: &p4_env.marker,
+                rendered_envelope: &p4_env.text,
+            },
+        ];
+
+        // Wave 1: merges [p1, p2], stops BEFORE management m1.
+        let b1 = plan_compatible_delivery_batch(&items, false, false, 20_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(b1.member_count, 2);
+        assert!(b1.merged);
+        assert!(b1.rendered_text.contains("waited=10s"));
+        assert!(b1.rendered_text.contains("waited=5s"));
+        assert!(!b1.rendered_text.contains("management task 1"));
+
+        // Wave 2: m1 is delivered strictly individually (never merged with p3/p4).
+        let b2 = plan_compatible_delivery_batch(&items[2..], false, false, 21_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(b2.member_count, 1);
+        assert!(!b2.merged);
+        assert_eq!(b2.rendered_text, m1_env.text);
+
+        // Wave 3: merges [p3, p4] after management instruction.
+        let b3 = plan_compatible_delivery_batch(&items[3..], false, false, 22_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(b3.member_count, 2);
+        assert!(b3.merged);
+        assert!(b3.rendered_text.contains("peer ask 3"));
+        assert!(b3.rendered_text.contains("peer tell 4"));
+
+        // Sub-agent target or pending first_prompt_prefix NEVER merges.
+        let sub = plan_compatible_delivery_batch(&items, true, false, 20_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sub.member_count, 1);
+        assert!(!sub.merged);
+        let pref = plan_compatible_delivery_batch(&items, false, true, 20_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pref.member_count, 1);
+        assert!(!pref.merged);
+
+        // Byte-budget overflow stops strictly FIFO without skipping big2 to pull in small3!
+        let big_body = "x".repeat(MAX_BODY_BYTES - 1_000);
+        let big1 = render_tell_envelope(
+            "web-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "web",
+            "claude · ~/web · w1:p1",
+            &big_body,
+        )
+        .unwrap();
+        let big2 = render_tell_envelope(
+            "api-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "api",
+            "codex · ~/api · w1:p3",
+            &big_body,
+        )
+        .unwrap();
+        let sized = [
+            BatchSelectionCandidate {
+                message_id: "web-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                origin_class: QueueOriginClass::Peer,
+                message_kind: QueueMessageKind::Tell,
+                state: QueueItemState::Queued,
+                created_at: 1_000,
+                input_marker: &big1.marker,
+                rendered_envelope: &big1.text,
+            },
+            BatchSelectionCandidate {
+                message_id: "api-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                origin_class: QueueOriginClass::Peer,
+                message_kind: QueueMessageKind::Tell,
+                state: QueueItemState::Queued,
+                created_at: 2_000,
+                input_marker: &big2.marker,
+                rendered_envelope: &big2.text,
+            },
+            items[0],
+        ];
+        let b_big = plan_compatible_delivery_batch(&sized, false, false, 5_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(b_big.member_count, 1);
+        assert!(!b_big.merged);
     }
 }
