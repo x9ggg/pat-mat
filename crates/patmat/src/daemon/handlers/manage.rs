@@ -3556,7 +3556,7 @@ pub fn handle_ask_agent(
     //    atomic v3 `delivery_queue` row (#39 AC1), AND atomic re-verification of desktop pairing
     //    generation & active connection (F7).
     let op_id = &parsed.operation_id;
-    let admit_now = now_utc_ms();
+    let admit_now = daemon_now_ms(&state.paths);
     let auth_scope = match caller.desktop_client.as_ref() {
         Some(d) => format!("management_client:{}", d.client_id),
         None => format!("management_cli:{}", caller.principal_id),

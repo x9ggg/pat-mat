@@ -42,7 +42,7 @@ use crate::daemon::queue::{
     DispatchOutcome, defer_unreachable_after_enqueue, try_dispatch_item_now,
 };
 use crate::daemon::state::DaemonState;
-use crate::sys::{PeerCreds, now_utc_ms, random_16};
+use crate::sys::{PeerCreds, daemon_now_ms, now_utc_ms, random_16};
 
 /// Extract the verified native `herdr:codex` session UUID when present on a raw `herdr` agent JSON.
 fn herdr_codex_native_session_id(raw: &Value) -> Option<&str> {
@@ -911,7 +911,7 @@ pub fn handle_ask(
 
     // 10. Transaction A: durably admit operation + ask + deliveries(queued) + delivery_queue(queued)
     //     in ONE atomic SQLite transaction before reporting acceptance or starting delivery (#39 AC1).
-    let admit_now = now_utc_ms();
+    let admit_now = daemon_now_ms(&state.paths);
     let auth_scope = format!("agent_instance:{}", caller_inst.instance_id);
     let origin_class = if target_is_subagent {
         QueueOriginClass::Parent

@@ -1431,17 +1431,28 @@ fn f9_cli_and_formal_mcp_ask_failure_parity_and_late_reply_recovery() {
     assert_eq!(sb.deliveries().len(), deliv_before_a);
     assert_eq!(count_herdr_prompt_calls(&sb), prompts_before_a);
 
-    // Switch target `db` back to `idle` and wait for both queued asks to drain automatically.
+    // Switch target `db` back to `idle` and wait for both queued asks to drain merged in 1 host
+    // input (#41 compatible peer batching).
+    let cli_pre_id = cli_pre["data"]["id"].as_str().unwrap().to_string();
+    let mcp_pre_id = mcp_pre["structuredContent"]["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     seed_three_herdr_agents(&sb);
     let wait_drain_deadline = Instant::now() + Duration::from_secs(5);
-    while sb.deliveries().len() < deliv_before_a + 2 && Instant::now() < wait_drain_deadline {
+    while sb.deliveries().len() < deliv_before_a + 1 && Instant::now() < wait_drain_deadline {
         thread::sleep(Duration::from_millis(30));
     }
+    let delivs_after_a = sb.deliveries();
     assert_eq!(
-        sb.deliveries().len(),
-        deliv_before_a + 2,
-        "queued blocked asks must deliver automatically once db returns to idle"
+        delivs_after_a.len(),
+        deliv_before_a + 1,
+        "queued blocked peer asks must merge and deliver automatically in 1 host input once db returns to idle"
     );
+    let merged_a = delivs_after_a[deliv_before_a]["text"].as_str().unwrap();
+    assert!(merged_a.contains("[pat&mat batch count=2 origin=peer]"));
+    assert!(merged_a.contains(&cli_pre_id));
+    assert!(merged_a.contains(&mcp_pre_id));
 
     // (b) Post-persistence permanent rejection (admitted in Tx A, host prompt returns `rejected`):
     //     BOTH CLI and formal stdio MCP attach the durable `RequestRecord` in `data` and

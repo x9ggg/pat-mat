@@ -16,8 +16,8 @@ pub use cards::{
 pub use patmat_core::evidence::{ManagedTurnOutcome, ManagedTurnState};
 pub use projections::{CardProjectionRecord, ProjectionUpdateOutcome};
 pub use queue::{
-    DeliveryQueueItem, QueueClaimResult, QueueCrashRecoveryReport, QueueEnqueueMeta,
-    TargetQueueState,
+    DeliveryQueueItem, QueueBatchClaimResult, QueueClaimResult, QueueCrashRecoveryReport,
+    QueueEnqueueMeta, TargetQueueState,
 };
 pub use reservations::{
     NewSpawnReservationParams, SpawnAdmission, SpawnCapacitySnapshot, SpawnReservationDetail,
