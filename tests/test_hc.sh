@@ -117,6 +117,12 @@ test_hc_spawn_allowlist_blocks_arbitrary_commands() {
 test_hc_deliver_turn_advance_and_shell_exit_guard() {
   install_mock_hc
   seed_hc_terminals
+  # Add a second idle terminal `api2` (t2b) so Step 2 tests shell-exit guard independently
+  # after Step 1 pauses `api` (t2) on `delivery_unknown` (Phase 3 #39 AC4).
+  local tmp="$TEST_SANDBOX/terminals.tmp"
+  jq '.result.terminals += [{"address":"t2b","name":"t2b","state":"live","reported":true,"turn":1,"pid":10022,"created_ms":1700000002200,"cwd":"/tmp/api2","foreground":{"name":"codex","cwd":"/tmp/api2"},"status":{"app":"codex","state":"idle"},"labels":{"patmat.name":"api2","patmat.short":"后端2"}}]' \
+    "$MOCK_STATE/terminals.json" >"$tmp"
+  mv "$tmp" "$MOCK_STATE/terminals.json"
 
   local out rc=0
   # Board #43 Q3: started:false is ALWAYS delivery_unknown (exit 7) even if follow-up turn advances, with 0 retries
@@ -129,12 +135,20 @@ test_hc_deliver_turn_advance_and_shell_exit_guard() {
   assert_not_contains "$out" "Delivered tell"
   assert_eq 1 "$(grep -c '^send ' "$MOCK_STATE/log")" "hc send must never auto-retry on started:false"
 
-  # Recipient that exits back to zsh mid-delivery must abort with exit 7 instead of retrying
+  # Phase 3 #39 AC4: subsequent tell to paused `api` queues (`target_paused`) with 0 host sends!
+  : >"$MOCK_STATE/log"
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=0 HC_TERMINAL_ID=t1 \
+    "$PATMAT" tell api <<<'while paused' 2>&1)
+  assert_contains "$out" "Queued tell"
+  assert_contains "$out" "target_paused"
+  assert_eq 0 "$(grep -c '^send ' "$MOCK_STATE/log" || true)" "paused target must not invoke hc send"
+
+  # Recipient (`api2`, unpaused) that exits back to zsh mid-delivery must abort with exit 7 instead of retrying
   : >"$MOCK_STATE/log"
   rc=0
   printf 'not_started_exits_to_shell\n' >"$MOCK_STATE/send_mode"
   out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=0 HC_TERMINAL_ID=t1 \
-    "$PATMAT" tell api <<<'hello' 2>&1) || rc=$?
+    "$PATMAT" tell api2 <<<'hello' 2>&1) || rc=$?
   assert_eq 7 "$rc" "delivery into exited shell must exit 7 (delivery_unknown)"
   assert_contains "$out" "no longer running an agent"
   assert_eq 1 "$(grep -c '^send ' "$MOCK_STATE/log")" "hc send must not retry after exit to shell"
