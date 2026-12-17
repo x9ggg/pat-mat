@@ -26,11 +26,16 @@ use patmat_core::doctor::{
 };
 use patmat_core::error::{DeliveryCertainty, ErrorCode, PatmatError};
 use patmat_core::identity::{CallerClaims, select_entry};
+use patmat_core::service::{
+    LoginItemState, PASSIVE_OPERATIONS, ServiceLifecycleRecord, ServiceRunState, WAKE_OPERATIONS,
+    format_uptime_compact,
+};
 use patmat_host::process::HostExecEnv;
 use patmat_proto::{ClientKind, DoctorDaemonResult, DoctorParams, PROTO_VERSION};
 
 use crate::client::DaemonClient;
 use crate::daemon::handlers::doctor::DoctorDaemonPayload;
+use crate::daemon::reattach::ExecutionReattachRegistry;
 use crate::install::config::{
     inspect_agy_allows_patmat, inspect_codex_mcp, inspect_herdr_sidebar, inspect_pointer,
     sha256_hex,
@@ -41,6 +46,10 @@ use crate::install::plan::{
     resolve_git_ref_readonly, resolve_install_state_dir_from_process,
 };
 use crate::paths::RuntimePaths;
+use crate::service::{
+    QueueResumeGateStore, ServiceStateStore, probe_login_autostart_readonly,
+    read_last_daemon_error_readonly,
+};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -234,6 +243,8 @@ pub fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
         may_start_host: !opts.no_start,
         checks,
         troubleshooting_doc,
+        wake_operations: WAKE_OPERATIONS.iter().map(|s| (*s).to_string()).collect(),
+        passive_operations: PASSIVE_OPERATIONS.iter().map(|s| (*s).to_string()).collect(),
     }
 }
 
@@ -381,7 +392,10 @@ fn check_install_layer(
                     .parent()
                     .filter(|p| p.ends_with("scripts"))
                     .and_then(Path::parent)
-                    .is_some_and(|r| !is_executable_file(&r.join("target/release/patmat-rs")));
+                    .is_some_and(|r| {
+                        !is_executable_file(&r.join("bin/patmat-rs"))
+                            && !is_executable_file(&r.join("target/release/patmat-rs"))
+                    });
 
             let mut chk = if source_conflict {
                 let exp = expected_shim_canon.as_ref().unwrap();
@@ -1970,25 +1984,25 @@ fn check_daemon_layer(
         return None;
     }
 
+    let state_rec = ServiceStateStore::load_readonly(paths).ok().flatten();
+    let preserved_handles = ExecutionReattachRegistry::count_surviving_readonly(paths);
+
     let client_res = if no_start {
         if !paths.socket_path.exists() {
-            checks.push(
-                DoctorCheck::new(
-                    DoctorLayer::Daemon,
-                    "daemon",
-                    CheckStatus::Warn,
-                    format!(
-                        "patmat daemon is not running (not started because --no-start was set; socket {}).",
-                        paths.socket_path.display()
-                    ),
-                )
-                .with_code("daemon_stopped")
-                .with_path(paths.socket_path.to_string_lossy().into_owned())
-                .with_wakes_service(false)
-                .with_next_step(
-                    "Run patmat doctor (without --no-start) or patmat daemon run to start the daemon.",
-                ),
+            let (msg, next) = describe_stopped_daemon(
+                paths,
+                state_rec.as_ref(),
+                preserved_handles,
+                false,
             );
+            checks.push(
+                DoctorCheck::new(DoctorLayer::Daemon, "daemon", CheckStatus::Warn, msg)
+                    .with_code("daemon_stopped")
+                    .with_path(paths.socket_path.to_string_lossy().into_owned())
+                    .with_wakes_service(false)
+                    .with_next_step(next),
+            );
+            append_passive_service_checks(checks, paths, None, state_rec.as_ref());
             return None;
         }
         // Socket exists: try connecting without auto-starting.
@@ -1999,23 +2013,20 @@ fn check_daemon_layer(
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
                 ) =>
             {
-                checks.push(
-                    DoctorCheck::new(
-                        DoctorLayer::Daemon,
-                        "daemon",
-                        CheckStatus::Warn,
-                        format!(
-                            "patmat daemon is not running (stale socket at {}; not started because --no-start was set).",
-                            paths.socket_path.display()
-                        ),
-                    )
-                    .with_code("daemon_stopped")
-                    .with_path(paths.socket_path.to_string_lossy().into_owned())
-                    .with_wakes_service(false)
-                    .with_next_step(
-                        "Run patmat doctor (without --no-start) or patmat daemon run to recover the stale socket.",
-                    ),
+                let (msg, next) = describe_stopped_daemon(
+                    paths,
+                    state_rec.as_ref(),
+                    preserved_handles,
+                    true,
                 );
+                checks.push(
+                    DoctorCheck::new(DoctorLayer::Daemon, "daemon", CheckStatus::Warn, msg)
+                        .with_code("daemon_stopped")
+                        .with_path(paths.socket_path.to_string_lossy().into_owned())
+                        .with_wakes_service(false)
+                        .with_next_step(next),
+                );
+                append_passive_service_checks(checks, paths, None, state_rec.as_ref());
                 return None;
             }
             _ => DaemonClient::connect_existing(paths, client_kind),
@@ -2041,6 +2052,7 @@ fn check_daemon_layer(
                 c = c.with_next_step(next);
             }
             checks.push(c);
+            append_passive_service_checks(checks, paths, None, state_rec.as_ref());
             return None;
         }
     };
@@ -2066,18 +2078,31 @@ fn check_daemon_layer(
                 c = c.with_next_step(next);
             }
             checks.push(c);
+            append_passive_service_checks(checks, paths, None, state_rec.as_ref());
             return None;
         }
     };
     let dr = &payload.base;
 
+    let uptime_part = dr
+        .uptime_ms
+        .map(|ms| format!(" uptime={}", format_uptime_compact(ms)))
+        .unwrap_or_default();
+    let mode_part = dr
+        .start_mode
+        .map(|m| format!(" mode={}", m.as_str()))
+        .unwrap_or_default();
+    let gen_part = dr
+        .generation
+        .map(|g| format!(" gen={g}"))
+        .unwrap_or_default();
     checks.push(
         DoctorCheck::new(
             DoctorLayer::Daemon,
             "daemon",
             CheckStatus::Pass,
             format!(
-                "patmat daemon running: id={} pid={} proto={} schema={} socket={}",
+                "patmat daemon running: id={} pid={} proto={} schema={}{uptime_part}{gen_part}{mode_part} socket={}",
                 dr.daemon_id, dr.pid, dr.proto, dr.schema_version, dr.socket
             ),
         )
@@ -2085,6 +2110,7 @@ fn check_daemon_layer(
         .with_path(dr.socket.clone())
         .with_wakes_service(!no_start),
     );
+    append_passive_service_checks(checks, paths, Some(dr), state_rec.as_ref());
 
     // Distinct presentation of SQL query failures vs `delivery_unknown` records vs clean 0 rows
     // (Issue #12 AC1, Q17, P2 risk #2).
@@ -2133,6 +2159,141 @@ fn check_daemon_layer(
     }
 
     Some(payload)
+}
+
+fn describe_stopped_daemon(
+    paths: &RuntimePaths,
+    state_rec: Option<&ServiceLifecycleRecord>,
+    preserved_handles: usize,
+    stale_socket: bool,
+) -> (String, String) {
+    let handles_note = if preserved_handles > 0 {
+        format!("; {preserved_handles} independent execution handle(s) preserved")
+    } else {
+        String::new()
+    };
+    let ver_note = state_rec
+        .and_then(|r| r.version.as_deref())
+        .map(|v| format!("; last version {v}"))
+        .unwrap_or_default();
+
+    if state_rec.is_some_and(|r| r.paused_by_manual_stop) {
+        (
+            format!(
+                "patmat daemon is stopped (paused by manual `daemon stop`; service manager will not auto-relaunch{ver_note}{handles_note}; not started because --no-start was set; socket {}).",
+                paths.socket_path.display()
+            ),
+            "Run `patmat daemon start`, any active `patmat` command, or re-login to resume scheduling; passive checks never wake the service.".to_string(),
+        )
+    } else if stale_socket || state_rec.is_some_and(|r| r.state == ServiceRunState::Running) {
+        (
+            format!(
+                "patmat daemon is not running (unclean exit / stale socket at {}{ver_note}{handles_note}; not started because --no-start was set).",
+                paths.socket_path.display()
+            ),
+            "Run `patmat daemon start` or `patmat doctor` (without --no-start) to recover the stale socket.".to_string(),
+        )
+    } else {
+        (
+            format!(
+                "patmat daemon is not running (not started because --no-start was set{ver_note}{handles_note}; socket {}).",
+                paths.socket_path.display()
+            ),
+            "Run `patmat daemon start` or `patmat doctor` (without --no-start) to start the daemon."
+                .to_string(),
+        )
+    }
+}
+
+fn append_passive_service_checks(
+    checks: &mut Vec<DoctorCheck>,
+    paths: &RuntimePaths,
+    live_daemon: Option<&DoctorDaemonResult>,
+    state_rec: Option<&ServiceLifecycleRecord>,
+) {
+    let login = probe_login_autostart_readonly(paths);
+    let (login_status, login_code) = match login.state {
+        LoginItemState::Enabled => (CheckStatus::Pass, None),
+        LoginItemState::NotInstalled | LoginItemState::Unmanaged => {
+            (CheckStatus::NotApplicable, Some("login_autostart_not_installed"))
+        }
+        LoginItemState::Disabled => (CheckStatus::Warn, Some("login_autostart_disabled")),
+        LoginItemState::Degraded => (CheckStatus::Warn, Some("login_autostart_degraded")),
+    };
+    let mut login_chk =
+        DoctorCheck::new(DoctorLayer::Daemon, "login_autostart", login_status, login.summary)
+            .with_wakes_service(false);
+    if let Some(code) = login_code {
+        login_chk = login_chk.with_code(code);
+    }
+    if let Some(unit) = login.unit_path {
+        login_chk = login_chk.with_path(unit);
+    }
+    if let Some(next) = login.next_step {
+        login_chk = login_chk.with_next_step(next);
+    }
+    checks.push(login_chk);
+
+    let last_error = live_daemon
+        .and_then(|d| d.last_error.clone())
+        .or_else(|| read_last_daemon_error_readonly(paths, state_rec));
+    if let Some(le) = last_error {
+        let mut err_chk = DoctorCheck::new(
+            DoctorLayer::Daemon,
+            "last_error",
+            CheckStatus::Warn,
+            format!("Last daemon error ({}): {}", le.code, le.summary),
+        )
+        .with_code(le.code)
+        .with_wakes_service(false);
+        if let Some(next) = le.next_step {
+            err_chk = err_chk.with_next_step(next);
+        }
+        checks.push(err_chk);
+    } else {
+        checks.push(
+            DoctorCheck::new(
+                DoctorLayer::Daemon,
+                "last_error",
+                CheckStatus::Pass,
+                "no recent daemon errors recorded",
+            )
+            .with_wakes_service(false),
+        );
+    }
+
+    let queue_gate = QueueResumeGateStore::load_readonly(&paths.state_dir, paths.uid)
+        .ok()
+        .flatten();
+    let paused = live_daemon
+        .and_then(|d| d.queue_paused_pending_confirm)
+        .unwrap_or_else(|| queue_gate.as_ref().is_some_and(|g| g.paused));
+    if paused {
+        let pending = queue_gate
+            .as_ref()
+            .map(|g| {
+                format!(
+                    " (queued={}, delivery_unknown={})",
+                    g.pending_snapshot.queued_count, g.pending_snapshot.delivery_unknown_count
+                )
+            })
+            .unwrap_or_default();
+        checks.push(
+            DoctorCheck::new(
+                DoctorLayer::Daemon,
+                "queue_resume_gate",
+                CheckStatus::Warn,
+                format!(
+                    "Old queued work is paused after uninstall/reinstall{pending}; confirmed-unsent items await explicit user confirmation and delivery_unknown items stay isolated."
+                ),
+            )
+            .with_code("queue_paused_pending_confirm")
+            .with_wakes_service(false)
+            .with_next_step(
+                "Inspect pending items before explicitly confirming queue resumption; delivery_unknown items are never auto-resent.",
+            ),
+        );
+    }
 }
 
 fn inspect_runtime_paths_readonly(paths: &RuntimePaths) -> Result<(), PatmatError> {

@@ -11,6 +11,9 @@ use patmat_core::projection::{WaitingOn, format_elapsed_compact};
 use patmat_core::readiness::{ContextInjectionSummary, StartupIdentityStage};
 use patmat_core::roster::{RosterMatchKind, RosterScope, tilde_path};
 use patmat_core::screen::{InputState, ScreenAssessment, ScreenPromptKind};
+use patmat_core::service::{
+    DaemonStartMode, DaemonStopReason, LastDaemonError, PassiveHostSummary,
+};
 use patmat_core::{ErrorCode, PatmatError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -328,6 +331,9 @@ pub mod capability {
     /// Client/library exposes four-desktop-client discovery, isolation, and credential-free
     /// registration plans & verification status (`#35`).
     pub const MANAGEMENT_DESKTOP_PLAN_V1: &str = "management.desktop_plan.v1";
+    /// Daemon supports Phase 3 per-user service lifecycle state, manual-stop pause semantics,
+    /// execution-side reattach descriptors, and pre-reinstall queue pause gates (`#47`).
+    pub const SERVICE_LIFECYCLE_V1: &str = "service.lifecycle.v1";
 }
 
 /// Capabilities actively supported and advertised by this daemon build.
@@ -352,6 +358,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     capability::MANAGEMENT_PHASE3_AUTH_V1,
     capability::MANAGEMENT_CLI_SESSION_V1,
     capability::MANAGEMENT_DESKTOP_PLAN_V1,
+    capability::SERVICE_LIFECYCLE_V1,
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1152,6 +1159,13 @@ impl RequestRecord {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonStopParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<DaemonStopReason>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DaemonStatusResult {
     pub daemon_id: String,
@@ -1168,6 +1182,22 @@ pub struct DaemonStatusResult {
     pub active_waiters: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uptime_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_mode: Option<DaemonStartMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_by_manual_stop: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_hosts: Vec<PassiveHostSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<LastDaemonError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_paused_pending_confirm: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserved_exec_handles: Option<usize>,
 }
 
 /// Arguments for the `spawn` RPC method (rulings Q24, Q25 & Phase 2 #23, #27).
@@ -1907,6 +1937,20 @@ pub struct DoctorDaemonResult {
     pub identity_checks: Vec<patmat_core::doctor::DoctorCheck>,
     pub delivery_summary: DoctorDeliverySummary,
     pub management_clients: Vec<DoctorManagementClientInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uptime_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_mode: Option<DaemonStartMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<LastDaemonError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_paused_pending_confirm: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserved_exec_handles: Option<usize>,
 }
 
 /// Management authorization payload attached to management IPC requests (rulings Q21, Q22, Q23).

@@ -99,7 +99,7 @@ pub fn dispatch(
         )),
         Method::Ping => control::handle_ping(),
         Method::DaemonStatus => control::handle_status(state),
-        Method::DaemonStop => control::handle_stop(state),
+        Method::DaemonStop => control::handle_stop(state, req.params),
         Method::Me => me::handle_me(state, client_kind, peer, req.params),
         Method::Who => who::handle_who(state, client_kind, peer, req.params),
         Method::Card => card::handle_card(state, client_kind, peer, req.params),
