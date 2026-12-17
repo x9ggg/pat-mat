@@ -1194,7 +1194,7 @@ fn ac1_management_mcp_cli_surface_legacy_isolation_and_ambiguous_confirmation() 
     );
     ds_full.close();
 
-    // 3. Unambiguous Full `claude-desktop` sees exactly 5 implemented tools and can invoke
+    // 3. Unambiguous Full `claude-desktop` sees exactly 6 implemented tools and can invoke
     //    `send_message` & `list_tasks` without extra confirmation while `close_agent` stays -32602.
     fs::write(
         sb.state_dir.join("test_sensitive_auth_policy.json"),
@@ -1218,7 +1218,8 @@ fn ac1_management_mcp_cli_surface_legacy_isolation_and_ambiguous_confirmation() 
             "send_message",
             "start_agent",
             "rename_agent",
-            "list_tasks"
+            "list_tasks",
+            "cancel_task"
         ]
     );
     assert_eq!(

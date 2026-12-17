@@ -2087,6 +2087,8 @@ fn deliver_initial_prompt_turn1(
             defer_reason: None,
             last_attempt_at: None,
             target_paused_reason: None,
+            replaced_by: None,
+            cancel_reason: None,
             task_kind: Some(TaskKind::ParentSpawnPrompt.as_str().to_string()),
             result_mode: Some(ResultMode::AutoResult.as_str().to_string()),
             result_source: Some(ResultSource::None.as_str().to_string()),

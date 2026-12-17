@@ -20,7 +20,9 @@ use patmat_core::evidence::{AcceptanceState, AnswerState, DeliveryState, Executi
 use patmat_core::identity::{HostKind, Incarnation};
 use patmat_core::ids::{IdKind, derive_message_prefix, format_id, is_id};
 use patmat_core::presets::resolve_main_agent_with_preset;
-use patmat_core::queue::{QueueItemState, QueueMessageKind, QueueOriginClass};
+use patmat_core::queue::{
+    QueueItemState, QueueMessageKind, QueueOriginClass, format_management_client_auth_scope,
+};
 use patmat_core::readiness::{
     StartupIdentityStage, StartupObservation, compose_first_prompt_body,
     evaluate_startup_readiness, validate_after_start_payload,
@@ -1532,10 +1534,9 @@ fn dispatch_start_agent_first_prompt(
         let admit_now = daemon_now_ms(&state.paths);
         let ask_op_id = format_id(IdKind::Operation, random_16());
         let id_prefix = derive_message_prefix(Some(&caller.principal_id), None, true);
-        let auth_scope = if caller.desktop_admission_check().is_some() {
-            format!("management_client:{}", caller.principal_id)
-        } else {
-            format!("management_cli:{}", caller.principal_id)
+        let auth_scope = match caller.desktop_admission_check() {
+            Some(d) => format_management_client_auth_scope(d.client_id, d.expected_paired_at),
+            None => format!("management_cli:{}", caller.principal_id),
         };
         let target_codex_sid = auto_result::extract_codex_session_id_from_target(
             canonical_kind,
@@ -1721,6 +1722,8 @@ fn dispatch_start_agent_first_prompt(
                 elapsed_ms: Some(now_utc_ms().saturating_sub(admit_now).max(0)),
                 completed_at: None,
                 notification_suppressed: None,
+                cancel_reason: None,
+                replaced_by: None,
             }
         };
 
@@ -2257,6 +2260,8 @@ fn dispatch_start_agent_first_prompt(
         elapsed_ms: Some(now_utc_ms().saturating_sub(admit_now).max(0)),
         completed_at: None,
         notification_suppressed: None,
+        cancel_reason: None,
+        replaced_by: None,
     };
     let ask_outcome_json = match stage_err.as_ref() {
         Some(err) => Some(err.to_persisted_json().to_string()),
@@ -2839,7 +2844,7 @@ pub fn handle_rename_agent(
     // Reject same-name impostor / collision against any OTHER live agent in the same session!
     let live_roster = adapter
         .roster(&target_disc.session, live_now)
-        .map_err(&fail_op)?;
+        .map_err(fail_op)?;
     if live_roster.iter().any(|a| {
         a.listed
             && a.pane_id != fresh_live.pane_id
@@ -2912,7 +2917,7 @@ pub fn handle_rename_agent(
 
     let updated_live = adapter
         .update_card(&verified_target, &patch)
-        .map_err(&fail_op)?;
+        .map_err(fail_op)?;
 
     let post_same_inc = updated_live.incarnation.as_ref().is_some_and(|inc| {
         inc.kind == target_inst.incarnation_kind && inc.value == target_inst.incarnation_value
@@ -3004,7 +3009,7 @@ pub fn handle_rename_agent(
                     serde_json::to_string(&out).unwrap_or_else(|_| "{}".into())
                 },
             )
-            .map_err(|e| fail_op(e))?
+            .map_err(fail_op)?
     };
 
     let mut final_res = result_base;

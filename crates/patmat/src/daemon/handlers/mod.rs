@@ -6,6 +6,7 @@
 
 pub mod answer;
 pub mod ask;
+pub mod cancel_task;
 pub mod card;
 pub mod control;
 pub mod dismiss;
@@ -59,6 +60,7 @@ fn is_allowed_for_management_client(method: Method) -> bool {
             | Method::RenameAgent
             | Method::ListTasks
             | Method::GetResult
+            | Method::CancelTask
     )
 }
 
@@ -82,6 +84,7 @@ pub fn is_allowed_on_private_relay(method: Method, params: &Value, client_kind: 
             | Method::Reply
             | Method::Tell
             | Method::GetResult
+            | Method::CancelTask
             | Method::Spawn
             | Method::Steer
             | Method::Stop
@@ -222,7 +225,7 @@ pub fn dispatch_on_transport(
                 &PatmatError::new(
                     ErrorCode::NotAuthorized,
                     format!(
-                        "method '{}' is not permitted on management connections; use management endpoints (`list_agents`, `ask_agent`, `send_message`, `list_tasks`, `get_result`, `manage_*`).",
+                        "method '{}' is not permitted on management connections; use management endpoints (`list_agents`, `ask_agent`, `send_message`, `list_tasks`, `get_result`, `cancel_task`, `manage_*`).",
                         method.as_str()
                     ),
                 )
@@ -373,6 +376,22 @@ pub fn dispatch_on_transport(
             transport,
             req.params,
         ),
+        Method::CancelTask => {
+            if matches!(client_kind, ClientKind::ManageCli | ClientKind::ManageMcp)
+                || req.params.get("auth").is_some()
+            {
+                manage::handle_manage_cancel_task(
+                    state,
+                    client_kind,
+                    ipc_conn_id,
+                    peer,
+                    transport,
+                    req.params,
+                )
+            } else {
+                cancel_task::handle_ordinary_cancel_task(state, client_kind, peer, req.params)
+            }
+        }
         Method::Selftest => {
             let Some(raw_fd) = disconnect.raw_socket_fd() else {
                 return RpcResponse::err(
