@@ -5,18 +5,32 @@
 //! records in SQLite without holding a DB transaction across host calls, and preserves the exact
 //! baseline host-normalized agent objects.
 
+use std::collections::HashMap;
+
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::identity::HostKind;
+use patmat_core::roster::{RosterAgentMeta, RosterScope, RosterSearchContext, search_roster};
 use patmat_host::herdr::{HERDR_SPAWN_TERMINAL_KIND, herdr_codex_spawn_terminal_incarnation};
 use patmat_host::process::{is_process_descendant, process_start_time_and_ppid};
 use patmat_host::{HostAgent, TransientLiveAgent};
 use patmat_proto::{
-    ClientKind, OrdinaryParams, RpcError, SessionSummary, WhoArgs, WhoResult, rpc_code,
+    ClientKind, OrdinaryParams, ProgressProjectionInfo, RpcError, SessionSummary,
+    SpawnCapacitySummary, SpawnReservationSummary, WhoArgs, WhoCandidateSummary, WhoMatch,
+    WhoNoMatchInfo, WhoResult, rpc_code,
 };
-use patmat_store::Store;
+use patmat_store::{InstanceReconcileStatus, InstanceRecord, LongTermCardKey, Store};
 use serde_json::Value;
 
 use crate::daemon::dsh;
+use crate::daemon::handlers::card::{
+    RosterRestoreCandidate, apply_long_term_cards_for_roster, effective_current_name,
+    has_patmat_card, has_stale_ephemeral_card_fields, load_patmat_config_or_warn,
+};
+use crate::daemon::handlers::peek::{
+    apply_projection_tokens_to_raw, has_any_progress_tokens, scrub_stale_progress_with_lock,
+    sync_subagent_progress_with_lock,
+};
+use crate::daemon::handlers::reservations::{to_capacity_summary, to_reservation_summary};
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
 
@@ -167,6 +181,36 @@ pub fn handle_who(
         ));
     };
 
+    // Validate query terms before touching host or store.
+    let mut normalized_query = Vec::with_capacity(parsed.args.query.len());
+    for raw in &parsed.args.query {
+        if raw.contains('\0') {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "who query term must not contain NUL bytes",
+                )
+                .with_stage("input"),
+            ));
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "who query terms must be non-empty",
+                )
+                .with_stage("input"),
+            ));
+        }
+        for token in trimmed.split_whitespace() {
+            normalized_query.push(token.to_string());
+        }
+    }
+    let scope = parsed.args.scope;
+    let orphans_only = parsed.args.orphans;
+    let has_filters = !normalized_query.is_empty() || scope != RosterScope::All;
+
     let now = now_utc_ms();
     let adapter = state.adapter(host_kind);
 
@@ -190,17 +234,34 @@ pub fn handle_who(
                 .map(|inc| (pane, agent, inc))
         })
     });
-    let agents = {
+    let (
+        mut agents,
+        meta_by_pane,
+        bound_child_ids,
+        caller_instance_id,
+        caller_is_sub_agent,
+        restore_warnings,
+        capacity_summary,
+        orphan_reservations,
+    ) = {
         let sess_lock = state.session_reconcile_lock(&caller.session);
         let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
 
         let snapshot = adapter
             .roster_snapshot(&caller.session, now)
             .map_err(|e| RpcError::application(&e))?;
-        let agents = dsh::augment_roster(state, &caller.session, snapshot.agents);
+        let mut agents = dsh::augment_roster(state, &caller.session, snapshot.agents);
+
+        let mut inst_by_pane: HashMap<String, InstanceRecord> = HashMap::new();
+        let mut status_by_pane: HashMap<String, InstanceReconcileStatus> = HashMap::new();
+        let mut active_relations = Vec::new();
+        let mut unreleased_reservations = Vec::new();
+        let mut parent_pane_by_inst: HashMap<String, String> = HashMap::new();
+        let mut restore_candidates: Vec<RosterRestoreCandidate> = Vec::new();
+        let mut sess_id_opt: Option<String> = None;
 
         let mut store = state.store();
-        if let Ok(sess_rec) = store.upsert_workspace_session(
+        let sess_rec_opt = match store.upsert_workspace_session(
             caller.session.host,
             &caller.session.session_name,
             &caller.session.endpoint,
@@ -208,6 +269,12 @@ pub fn handle_who(
             now,
             random_16,
         ) {
+            Ok(rec) => Some(rec),
+            Err(e) if has_filters => return Err(RpcError::application(&e)),
+            Err(_) => None,
+        };
+        if let Some(sess_rec) = sess_rec_opt {
+            sess_id_opt = Some(sess_rec.session_id.clone());
             let preserved_panes = collect_preserved_live_panes(
                 &store,
                 caller.session.host,
@@ -231,10 +298,29 @@ pub fn handle_who(
                     live_panes.push(caller_pane);
                 }
             }
-            let _ = store.mark_missing_instances_ended(&sess_rec.session_id, &live_panes, now);
+            let mut archived_asks = Vec::new();
+            match store.mark_missing_instances_ended_and_archive_turns(
+                &sess_rec.session_id,
+                &live_panes,
+                now,
+            ) {
+                Ok((_, mut ended_asks)) => archived_asks.append(&mut ended_asks),
+                Err(e) => {
+                    if has_filters {
+                        return Err(RpcError::application(&e));
+                    }
+                }
+            }
+            // Phase 2 #31: transition active reservations whose child disappeared from roster to
+            // `orphan` (keeping quota occupied without auto-killing or prematurely releasing).
+            let _ = store.mark_missing_active_reservations_orphan(
+                &sess_rec.session_id,
+                &live_panes,
+                now,
+            );
             for a in &agents {
                 if let Some(inc) = &a.incarnation {
-                    let _ = store.reconcile_instance(
+                    match store.reconcile_instance_full(
                         &sess_rec.session_id,
                         &a.pane_id,
                         &a.kind,
@@ -242,12 +328,52 @@ pub fn handle_who(
                         a.name.as_deref(),
                         now,
                         random_16,
-                    );
+                    ) {
+                        Ok((rec, status, mut rep_archived)) => {
+                            archived_asks.append(&mut rep_archived);
+                            inst_by_pane.insert(a.pane_id.clone(), rec);
+                            status_by_pane.insert(a.pane_id.clone(), status);
+                        }
+                        Err(e) if has_filters => return Err(RpcError::application(&e)),
+                        Err(_) => {}
+                    }
+                } else if caller.session.host == HostKind::Herdr {
+                    // Pre-turn-1 spawned `codex` child (`host_terminal` / `agent_session: null`):
+                    // bind it to its existing authoritative SQLite instance so `--mine`, `--peers`,
+                    // and sub-agent isolation stay accurate before turn 1 completes. If the same
+                    // pane now reports a different `terminal_id` or reverted from an upgraded
+                    // session, end the replaced instance and release its reservation immediately.
+                    if let Some(placeholder) = herdr_codex_spawn_terminal_incarnation(a) {
+                        match store.get_live_instance_on_pane(&sess_rec.session_id, &a.pane_id) {
+                            Ok(Some(existing)) => {
+                                if existing.kind == "codex"
+                                    && existing.incarnation_kind == placeholder.kind
+                                    && existing.incarnation_value == placeholder.value
+                                {
+                                    inst_by_pane.insert(a.pane_id.clone(), existing);
+                                } else if let Ok(mut rep_archived) = store
+                                    .end_instance_archive_turns_and_release_reservation(
+                                        &existing.instance_id,
+                                        now,
+                                    )
+                                {
+                                    state.prompts.observe_unblocked(&existing.instance_id, now);
+                                    archived_asks.append(&mut rep_archived);
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) if has_filters => return Err(RpcError::application(&e)),
+                            Err(_) => {}
+                        }
+                    }
                 }
+            }
+            for ask_id in archived_asks {
+                state.waiters.notify_ask(&ask_id);
             }
             if let Some((caller_pane, caller_agent, caller_inc)) = transient_shell_caller {
                 if !agents.iter().any(|a| a.pane_id == caller_pane) {
-                    let _ = store.reconcile_instance(
+                    match store.reconcile_instance_with_status(
                         &sess_rec.session_id,
                         caller_pane,
                         &caller_agent.kind,
@@ -255,21 +381,439 @@ pub fn handle_who(
                         caller_agent.name.as_deref(),
                         now,
                         random_16,
-                    );
+                    ) {
+                        Ok((rec, status)) => {
+                            inst_by_pane.insert(caller_pane.to_string(), rec);
+                            status_by_pane.insert(caller_pane.to_string(), status);
+                        }
+                        Err(e) if has_filters => return Err(RpcError::application(&e)),
+                        Err(_) => {}
+                    }
                 }
             }
+            let live_inst_ids: Vec<&str> = inst_by_pane
+                .values()
+                .map(|r| r.instance_id.as_str())
+                .collect();
+            let _ = store.restore_live_orphan_reservations_active(
+                &sess_rec.session_id,
+                &live_inst_ids,
+                now,
+            );
+
+            // Collect eligible Main Agent long-term card restore candidates (Issue #22).
+            // Sub-agents (authoritatively verified via `spawn_relations` / `spawn_reservations`)
+            // NEVER read or restore `long_term_cards`.
+            for (idx, a) in agents.iter().enumerate() {
+                let Some(inc) = a.incarnation.as_ref() else {
+                    continue;
+                };
+                if !a.listed || !a.identity_verified || inc.kind == "dsh_acp" {
+                    continue;
+                }
+                let Some(inst) = inst_by_pane.get(&a.pane_id) else {
+                    continue;
+                };
+                let Some(status) = status_by_pane.get(&a.pane_id) else {
+                    continue;
+                };
+                let is_sub = store
+                    .is_sub_agent_instance(&inst.instance_id, &sess_rec.session_id, &a.pane_id)
+                    .unwrap_or(true);
+                if is_sub {
+                    continue;
+                }
+                let is_replaced = status.is_replaced();
+                let eligible_blank = !has_patmat_card(caller.session.host, a)
+                    && !store
+                        .has_completed_card_operation(&inst.instance_id, None)
+                        .unwrap_or(true);
+                if !is_replaced && !eligible_blank {
+                    continue;
+                }
+                let cwd = a
+                    .raw
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        if caller.pane_id.as_deref() == Some(a.pane_id.as_str()) {
+                            parsed
+                                .caller
+                                .cwd
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        } else {
+                            None
+                        }
+                    });
+                let ltc = cwd
+                    .as_deref()
+                    .and_then(|c| LongTermCardKey::resolve_from_cwd(c, &a.kind).ok())
+                    .and_then(|k| store.get_long_term_card(&k).ok().flatten())
+                    .filter(|rec| status.is_new() || inst.first_seen_at >= rec.created_at);
+                if ltc.is_some()
+                    || (is_replaced
+                        && (has_stale_ephemeral_card_fields(a)
+                            || effective_current_name(caller.session.host, a).is_some()))
+                {
+                    restore_candidates.push(RosterRestoreCandidate {
+                        index: idx,
+                        instance: inst.clone(),
+                        status: status.clone(),
+                        cwd,
+                        long_term_card: ltc,
+                    });
+                }
+            }
+
+            let rels_res = store.list_active_spawn_relations_in_session(&sess_rec.session_id);
+            match rels_res {
+                Ok(rels) => {
+                    for (rel, _) in &rels {
+                        if let Some(pane) = inst_by_pane.values().find_map(|rec| {
+                            (rec.instance_id == rel.parent_instance_id).then(|| rec.pane_id.clone())
+                        }) {
+                            parent_pane_by_inst.insert(rel.parent_instance_id.clone(), pane);
+                        } else if let Ok(Some(parent_rec)) =
+                            store.get_instance(&rel.parent_instance_id)
+                        {
+                            parent_pane_by_inst
+                                .insert(rel.parent_instance_id.clone(), parent_rec.pane_id);
+                        }
+                    }
+                    active_relations = rels;
+                }
+                Err(e) if has_filters => return Err(RpcError::application(&e)),
+                Err(_) => {}
+            }
+
+            if let Ok(unrel) = store.list_unreleased_reservations(Some(&sess_rec.session_id), false)
+            {
+                for (res, _) in &unrel {
+                    if !parent_pane_by_inst.contains_key(&res.parent_instance_id) {
+                        if let Some(pane) = inst_by_pane.values().find_map(|rec| {
+                            (rec.instance_id == res.parent_instance_id).then(|| rec.pane_id.clone())
+                        }) {
+                            parent_pane_by_inst.insert(res.parent_instance_id.clone(), pane);
+                        } else if let Ok(Some(parent_rec)) =
+                            store.get_instance(&res.parent_instance_id)
+                        {
+                            parent_pane_by_inst
+                                .insert(res.parent_instance_id.clone(), parent_rec.pane_id);
+                        }
+                    }
+                }
+                unreleased_reservations = unrel;
+            }
         }
-        agents
+        drop(store);
+
+        // Apply long-term card restores & stale-card cleanup AFTER releasing SQLite lock (still
+        // serialized under `session_reconcile_lock` so concurrent renames never collide).
+        let restore_warnings = apply_long_term_cards_for_roster(
+            state,
+            adapter,
+            &caller.session,
+            &mut agents,
+            &mut inst_by_pane,
+            restore_candidates,
+            now,
+        );
+
+        let mut bound_child_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut child_to_parent: HashMap<String, String> = HashMap::new();
+        for (rel, _) in active_relations {
+            bound_child_ids.insert(rel.child_instance_id.clone());
+            child_to_parent.insert(rel.child_instance_id, rel.parent_instance_id);
+        }
+        let mut unbound_pane_to_parent: HashMap<String, String> = HashMap::new();
+        for (res, _) in unreleased_reservations {
+            if let Some(cid) = res.child_instance_id {
+                child_to_parent
+                    .entry(cid)
+                    .or_insert_with(|| res.parent_instance_id.clone());
+            } else if let Some(pane) = res.pane_id {
+                unbound_pane_to_parent
+                    .entry(pane)
+                    .or_insert_with(|| res.parent_instance_id.clone());
+            }
+        }
+
+        let caller_instance_id = caller
+            .pane_id
+            .as_deref()
+            .and_then(|p| inst_by_pane.get(p))
+            .map(|rec| rec.instance_id.clone());
+        let caller_is_sub_agent = caller_instance_id
+            .as_deref()
+            .is_some_and(|cid| child_to_parent.contains_key(cid))
+            || caller.pane_id.as_deref().is_some_and(|p| {
+                unbound_pane_to_parent
+                    .get(p)
+                    .is_some_and(|pid| caller_instance_id.as_deref() != Some(pid.as_str()))
+            });
+
+        let mut meta_by_pane: HashMap<String, RosterAgentMeta> = HashMap::new();
+        for a in &agents {
+            let inst_id = inst_by_pane
+                .get(&a.pane_id)
+                .map(|rec| rec.instance_id.clone());
+            let parent_instance_id = inst_id
+                .as_deref()
+                .and_then(|cid| child_to_parent.get(cid))
+                .cloned()
+                .or_else(|| {
+                    unbound_pane_to_parent
+                        .get(&a.pane_id)
+                        .filter(|pid| inst_id.as_deref() != Some(pid.as_str()))
+                        .cloned()
+                });
+            let parent_pane_id = parent_instance_id
+                .as_deref()
+                .and_then(|pid| parent_pane_by_inst.get(pid))
+                .cloned();
+            let is_sub_agent = parent_instance_id.is_some();
+            meta_by_pane.insert(
+                a.pane_id.clone(),
+                RosterAgentMeta {
+                    pane_id: a.pane_id.clone(),
+                    instance_id: inst_id,
+                    is_sub_agent,
+                    parent_instance_id,
+                    parent_pane_id,
+                },
+            );
+        }
+
+        let (cfg, _) = load_patmat_config_or_warn(&state.paths);
+        let (capacity_summary, orphan_reservations): (
+            Option<SpawnCapacitySummary>,
+            Vec<SpawnReservationSummary>,
+        ) = if caller_is_sub_agent {
+            (None, Vec::new())
+        } else {
+            let store = state.store();
+            let cap = store
+                .get_spawn_capacity(caller_instance_id.as_deref(), &cfg.concurrency)
+                .ok()
+                .map(|s| to_capacity_summary(&s));
+            let raw_orphans = store
+                .list_unreleased_reservations(None, true)
+                .unwrap_or_default();
+            let mut summaries: Vec<SpawnReservationSummary> = raw_orphans
+                .iter()
+                .map(|(rec, parent_ended)| {
+                    to_reservation_summary(
+                        rec,
+                        *parent_ended,
+                        caller_instance_id.as_deref(),
+                        sess_id_opt.as_deref(),
+                        Some(&agents),
+                        Some(&snapshot.transient_live),
+                    )
+                })
+                .collect();
+            if orphans_only && scope == RosterScope::Mine {
+                summaries.retain(|s| s.owned_by_caller);
+            }
+            (cap, summaries)
+        };
+
+        (
+            agents,
+            meta_by_pane,
+            bound_child_ids,
+            caller_instance_id,
+            caller_is_sub_agent,
+            restore_warnings,
+            capacity_summary,
+            orphan_reservations,
+        )
     };
 
-    let result = WhoResult {
-        agents: agents.into_iter().map(|a| a.raw).collect(),
-        me: caller.pane_id,
-        session: SessionSummary {
-            host: caller.session.host,
-            name: Some(caller.session.session_name),
-            endpoint: Some(caller.session.endpoint),
-        },
+    let mut warnings = restore_warnings;
+    if !orphans_only && !orphan_reservations.is_empty() {
+        let cap_note = match capacity_summary.as_ref() {
+            Some(c) => format!(" (global {}/{})", c.global_used, c.global_limit),
+            None => String::new(),
+        };
+        warnings.push(format!(
+            "{} unreleased orphan spawn reservation(s) currently hold quota{cap_note}; inspect with `patmat who --orphans` or release manually with `patmat dismiss --reservation <id>` after checking the terminal.",
+            orphan_reservations.len()
+        ));
+    }
+
+    // 4. Phase 2 #28: AFTER releasing `session_reconcile_lock` (preserving Level 1 -> Level 3 lock
+    //    hierarchy), synchronize daemon-owned monotonic compact progress projections one-way for
+    //    live sub-agents and scrub stale progress tokens left behind on reused Main Agent panes.
+    let mut progress_by_pane: HashMap<String, ProgressProjectionInfo> = HashMap::new();
+    for agent in &mut agents {
+        let Some(meta) = meta_by_pane.get(&agent.pane_id) else {
+            continue;
+        };
+        if meta.is_sub_agent {
+            let Some(inst_id) = meta.instance_id.as_deref() else {
+                continue;
+            };
+            if !bound_child_ids.contains(inst_id) {
+                continue;
+            }
+            if let Some(proj) = sync_subagent_progress_with_lock(
+                state,
+                adapter,
+                &caller.session,
+                inst_id,
+                &agent.pane_id,
+                &agent.status,
+                None,
+                None,
+                Some(&agent.raw),
+                now,
+            ) {
+                apply_projection_tokens_to_raw(&mut agent.raw, Some(&proj));
+                progress_by_pane.insert(agent.pane_id.clone(), proj);
+            } else if has_any_progress_tokens(&agent.raw) {
+                apply_projection_tokens_to_raw(&mut agent.raw, None);
+            }
+        } else if has_any_progress_tokens(&agent.raw) {
+            let lock_key = meta
+                .instance_id
+                .as_deref()
+                .unwrap_or(agent.pane_id.as_str());
+            scrub_stale_progress_with_lock(
+                state,
+                adapter,
+                &caller.session,
+                lock_key,
+                &agent.pane_id,
+                now,
+            );
+            apply_projection_tokens_to_raw(&mut agent.raw, None);
+        }
+    }
+
+    let raw_agents: Vec<Value> = agents.into_iter().map(|a| a.raw).collect();
+
+    let result = if !has_filters {
+        WhoResult {
+            agents: raw_agents,
+            me: caller.pane_id,
+            session: SessionSummary {
+                host: caller.session.host,
+                name: Some(caller.session.session_name),
+                endpoint: Some(caller.session.endpoint),
+            },
+            scope: RosterScope::All,
+            query: Vec::new(),
+            matches: Vec::new(),
+            ambiguous: false,
+            no_match: None,
+            orphans_only,
+            capacity: if orphans_only || !orphan_reservations.is_empty() {
+                capacity_summary
+            } else {
+                None
+            },
+            orphan_reservations,
+            warnings,
+        }
+    } else {
+        let outcome = search_roster(
+            &raw_agents,
+            &meta_by_pane,
+            &RosterSearchContext {
+                host: caller.session.host,
+                session_name: &caller.session.session_name,
+                caller_pane_id: caller.pane_id.as_deref(),
+                caller_instance_id: caller_instance_id.as_deref(),
+                caller_is_sub_agent,
+                scope,
+                query: &normalized_query,
+            },
+        );
+        let matched_agents: Vec<Value> = outcome
+            .entries
+            .iter()
+            .map(|e| raw_agents[e.index].clone())
+            .collect();
+        let matches: Vec<WhoMatch> = outcome
+            .entries
+            .into_iter()
+            .map(|e| {
+                let progress = progress_by_pane.get(&e.pane_id).cloned();
+                WhoMatch {
+                    pane_id: e.pane_id,
+                    full_name: e.full_name,
+                    short: e.short,
+                    qualified_address: e.qualified_address,
+                    session_address: e.session_address,
+                    agent: e.kind,
+                    status: e.status,
+                    cwd: e.cwd,
+                    role: e.role,
+                    doing: e.doing,
+                    agent_role: if e.is_sub_agent {
+                        "sub_agent".to_string()
+                    } else {
+                        "main".to_string()
+                    },
+                    parent_pane_id: e.parent_pane_id,
+                    is_me: e.is_me,
+                    duplicate_name: e.duplicate_name,
+                    match_kind: e.match_kind,
+                    matched_fields: e.matched_fields,
+                    progress,
+                }
+            })
+            .collect();
+        let no_match = outcome.no_match.map(|nm| WhoNoMatchInfo {
+            reason: nm.reason,
+            missing_info: nm.missing_info,
+            candidates: nm
+                .candidates
+                .into_iter()
+                .map(|c| WhoCandidateSummary {
+                    pane_id: c.pane_id,
+                    qualified_address: c.qualified_address,
+                    short: c.short,
+                    agent: c.kind,
+                    cwd: c.cwd,
+                    role: c.role,
+                    doing: c.doing,
+                    missing_card_fields: c.missing_card_fields,
+                })
+                .collect(),
+            auto_dispatched: nm.auto_dispatched,
+        });
+        WhoResult {
+            agents: matched_agents,
+            me: caller.pane_id,
+            session: SessionSummary {
+                host: caller.session.host,
+                name: Some(caller.session.session_name),
+                endpoint: Some(caller.session.endpoint),
+            },
+            scope,
+            query: normalized_query,
+            matches,
+            ambiguous: outcome.ambiguous,
+            no_match,
+            orphans_only,
+            capacity: if orphans_only
+                || scope == RosterScope::Mine
+                || !orphan_reservations.is_empty()
+            {
+                capacity_summary
+            } else {
+                None
+            },
+            orphan_reservations,
+            warnings,
+        }
     };
     serde_json::to_value(result).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
 }
@@ -308,6 +852,7 @@ mod tests {
             log_dir: state_dir.join("logs"),
             backups_dir: state_dir.join("backups"),
             credentials_dir: state_dir.join("credentials"),
+            config_dir: state_dir.join("config"),
             socket_path: runtime_dir.join("d.sock"),
             state_dir,
             runtime_dir,
@@ -422,7 +967,7 @@ esac
             let params = serde_json::to_value(OrdinaryParams {
                 caller: claims_who,
                 operation_id: None,
-                args: WhoArgs {},
+                args: WhoArgs::default(),
             })
             .unwrap();
             handle_who(
@@ -631,7 +1176,7 @@ esac
         let params = serde_json::to_value(OrdinaryParams {
             caller: claims,
             operation_id: None,
-            args: WhoArgs {},
+            args: WhoArgs::default(),
         })
         .unwrap();
         let _ = handle_who(
@@ -786,7 +1331,7 @@ esac
             let params = serde_json::to_value(OrdinaryParams {
                 caller: peer_claims.clone(),
                 operation_id: None,
-                args: WhoArgs {},
+                args: WhoArgs::default(),
             })
             .unwrap();
             let val = handle_who(
@@ -1075,7 +1620,7 @@ esac
             let params = serde_json::to_value(OrdinaryParams {
                 caller: claims.clone(),
                 operation_id: None,
-                args: WhoArgs {},
+                args: WhoArgs::default(),
             })
             .unwrap();
             handle_who(
@@ -1153,5 +1698,120 @@ esac
                 }
             }
         }
+    }
+
+    #[test]
+    fn filtered_who_peers_and_mine_fail_closed_on_sqlite_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        let mock_state = tmp.path().join("mock");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&mock_state).unwrap();
+
+        let sock_path = tmp.path().join("herdr.sock");
+        fs::write(&sock_path, "").unwrap();
+        let canon_sock = fs::canonicalize(&sock_path)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let agents = json!({
+            "result": {
+                "agents": [
+                    {
+                        "pane_id": "w1:p1", "name": "parent", "agent": "claude", "agent_status": "idle",
+                        "cwd": "/tmp/app", "terminal_id": "term_1",
+                        "agent_session": {"agent": "claude", "source": "herdr:claude", "kind": "id", "value": "sess-p1"},
+                        "tokens": {"name": "parent", "short": "主控", "role": "coordinator"}
+                    },
+                    {
+                        "pane_id": "w1:p2", "name": "peer", "agent": "codex", "agent_status": "idle",
+                        "cwd": "/tmp/db", "terminal_id": "term_2",
+                        "agent_session": {"agent": "codex", "source": "herdr:codex", "kind": "id", "value": "sess-p2"},
+                        "tokens": {"name": "peer", "short": "同事", "role": "db"}
+                    },
+                    {
+                        "pane_id": "w1:p3", "name": "child", "agent": "claude", "agent_status": "idle",
+                        "cwd": "/tmp/app", "terminal_id": "term_3",
+                        "agent_session": {"agent": "claude", "source": "herdr:claude", "kind": "id", "value": "sess-p3"},
+                        "tokens": {"name": "child", "short": "子代理", "role": "worker"}
+                    }
+                ]
+            }
+        });
+        fs::write(mock_state.join("agents.json"), agents.to_string()).unwrap();
+
+        let herdr_script = format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+state=${{MOCK_STATE:?}}
+case "${{1:-}}" in
+  session)
+    if [ "${{2:-}}" = list ]; then
+      printf '{{"sessions":[{{"name":"dev","socket_path":"{sock}","running":true,"pid":4242}}]}}\n'
+    fi
+    ;;
+  agent)
+    if [ "${{2:-}}" = list ]; then
+      cat "$state/agents.json"
+    fi
+    ;;
+esac
+"#,
+            sock = canon_sock
+        );
+        let herdr_bin = bin_dir.join("herdr");
+        fs::write(&herdr_bin, herdr_script).unwrap();
+        fs::set_permissions(&herdr_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let state = make_state(tmp.path(), &bin_dir, &mock_state);
+        let peer = PeerCreds {
+            uid: unsafe { libc::geteuid() },
+            gid: unsafe { libc::getegid() },
+            pid: Some(std::process::id()),
+        };
+
+        let call_who_peers = |pane: &str| {
+            let params = serde_json::to_value(OrdinaryParams {
+                operation_id: None,
+                caller: CallerClaims {
+                    host: Some(HostKind::Herdr),
+                    pane_id: Some(pane.to_string()),
+                    socket_path: Some(canon_sock.clone()),
+                    ..CallerClaims::default()
+                },
+                args: WhoArgs {
+                    query: Vec::new(),
+                    scope: RosterScope::Peers,
+                    orphans: false,
+                },
+            })
+            .unwrap();
+            handle_who(&state, ClientKind::Cli, peer, params)
+        };
+
+        // Case 1: SQLite refuses writes (`PRAGMA query_only = ON`) -> `upsert_workspace_session` fails,
+        // `who --peers` MUST fail closed with `StoreFailure` instead of treating caller as main!
+        state
+            .store()
+            .connection()
+            .execute_batch("PRAGMA query_only = ON;")
+            .unwrap();
+        let err1 =
+            call_who_peers("w1:p3").expect_err("who --peers must fail closed on write error");
+        let perr1: PatmatError = serde_json::from_value(err1.data.unwrap()).unwrap();
+        assert_eq!(perr1.code, ErrorCode::StoreFailure);
+
+        // Case 2: Re-enable writes, drop `spawn_relations` so `list_active_spawn_relations_in_session`
+        // fails -> sub-agent `who --peers` MUST fail closed with `StoreFailure` (zero peer leak)!
+        state
+            .store()
+            .connection()
+            .execute_batch("PRAGMA query_only = OFF; DROP TABLE spawn_relations;")
+            .unwrap();
+        let err2 = call_who_peers("w1:p3")
+            .expect_err("who --peers must fail closed when spawn_relations query fails");
+        let perr2: PatmatError = serde_json::from_value(err2.data.unwrap()).unwrap();
+        assert_eq!(perr2.code, ErrorCode::StoreFailure);
     }
 }

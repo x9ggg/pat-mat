@@ -7,25 +7,50 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use patmat_core::DOING_TTL_MS;
 use patmat_core::address::{is_hc_reserved_name, validate_full_name_for_host};
+use patmat_core::answer::validate_dialog_keys;
 use patmat_core::error::{DeliveryCertainty, ErrorCode, PatmatError};
-use patmat_core::evidence::{HcDeliveryObservation, HcFollowupObservation, classify_hc_delivery};
+use patmat_core::evidence::{
+    HcDeliveryObservation, HcFollowupObservation, SteerStatus, classify_hc_delivery,
+};
+use patmat_core::host::{
+    classify_host_error, cli_supports_working_steer, normalize_host_agent_status,
+    spawn_exited_immediately_error,
+};
 use patmat_core::identity::{
     CallerClaims, HostKind, Incarnation, classify_hc_terminal_with_status,
-    corroborated_reported_agent_kind, is_shell_name, normalize_process_name, recognize_agent_name,
+    corroborated_reported_agent_kind, corroborated_reported_agent_kind_with_program, is_shell_name,
+    normalize_process_name, recognize_agent_name, recognize_agent_process,
 };
+use patmat_core::projection::{HC_PROGRESS_LABEL_KEYS, validate_projection_label};
+use patmat_core::readiness::{
+    CodexUpdateSkipPlan, StartupObservation, evaluate_startup_readiness, plan_codex_update_skip,
+};
+use patmat_core::screen::{ScreenAssessment, ScreenPromptKind};
 use patmat_core::spawn::{build_spawn_cli_args, candidate_spawn_names};
 use serde_json::{Map, Value, json};
 
 use crate::process::{
-    CmdOutput, DELIVERY_TIMEOUT, DISMISS_TIMEOUT, HostExecEnv, INSPECT_TIMEOUT, SPAWN_TIMEOUT,
-    SubprocessLimiter, endpoint_generation, is_process_descendant, normalize_socket_path,
-    process_start_time_and_ppid, run_host_command, run_host_command_checked,
+    CmdOutput, CommandFailureKind, DELIVERY_TIMEOUT, DISMISS_TIMEOUT, HostCommandError,
+    HostExecEnv, INSPECT_TIMEOUT, SPAWN_TIMEOUT, SubprocessLimiter, endpoint_generation,
+    is_process_descendant, normalize_socket_path, process_start_time_and_ppid, run_host_command,
+    run_host_command_checked,
 };
 use crate::{
-    CallerEvidence, CardPatch, CloseEvidence, DeliveryEvidence, DismissSpec, Envelope, HostAdapter,
-    HostAddress, HostAgent, HostResult, HostSpawnReadiness, RosterSnapshot, SpawnEvidence,
-    SpawnSpec, TransientLiveAgent, VerifiedInstance, WorkspaceSession,
+    CallerEvidence, CardPatch, CloseEvidence, DeliveryEvidence, DialogKeySendOutcome, DismissSpec,
+    Envelope, HostAdapter, HostAddress, HostAgent, HostInterruptOutcome, HostResult,
+    HostSpawnReadiness, InterruptEvidence, ProgressProjectionPatch, RosterSnapshot,
+    ScreenReadCoverage, ScreenReadDegradation, ScreenSnapshot, SpawnEvidence, SpawnSpec,
+    SteerEvidence, TransientLiveAgent, VerifiedInstance, WorkspaceSession,
+    controlled_host_error_summary, sanitize_host_error_code,
 };
+
+/// Threshold at or below which `HcAdapter::read_screen` calls `hc read <addr>` without `--lines`.
+///
+/// In `hc 0.1.23`, `hc read --lines N` requests `N` lines of scrollback history *above* the
+/// visible screen (default `0`). Passing `--lines 30`/`40` on a freshly started TUI terminal
+/// (e.g. `codex 0.177.3`) blocks ~11-12s and trips `INSPECT_TIMEOUT` (5s), whereas omitting
+/// `--lines` returns the full visible screen in ~12-19ms without `[hc] incomplete:`.
+const HC_READ_VISIBLE_SCREEN_THRESHOLD: usize = 60;
 
 pub struct HcAdapter {
     exec_env: HostExecEnv,
@@ -83,14 +108,18 @@ impl HcAdapter {
         })
     }
 
-    fn run_hc(
+    fn run_hc_checked(
         &self,
         session: &WorkspaceSession,
         args: &[&str],
         extra_env: &[(&str, &str)],
         timeout: Duration,
-    ) -> HostResult<CmdOutput> {
-        let bin = self.bin()?;
+    ) -> Result<CmdOutput, HostCommandError> {
+        let bin = self.bin().map_err(|err| HostCommandError {
+            err,
+            dispatched: false,
+            kind: CommandFailureKind::Other,
+        })?;
         let mut env: Vec<(&str, &str)> = Vec::with_capacity(extra_env.len() + 2);
         if !session.endpoint.is_empty() && session.endpoint != "default" {
             env.push(("HC_TERMINAL_SOCKET", &session.endpoint));
@@ -99,7 +128,7 @@ impl HcAdapter {
         for &(k, v) in extra_env {
             env.push((k, v));
         }
-        run_host_command(
+        run_host_command_checked(
             bin,
             args,
             &self.exec_env,
@@ -108,6 +137,17 @@ impl HcAdapter {
             timeout,
             &self.limiter,
         )
+    }
+
+    fn run_hc(
+        &self,
+        session: &WorkspaceSession,
+        args: &[&str],
+        extra_env: &[(&str, &str)],
+        timeout: Duration,
+    ) -> HostResult<CmdOutput> {
+        self.run_hc_checked(session, args, extra_env, timeout)
+            .map_err(|e| e.err)
     }
 
     fn call_get(&self, session: &WorkspaceSession, addr: &str) -> HostResult<Value> {
@@ -213,6 +253,62 @@ impl HcAdapter {
             endpoint,
             host_generation: host_gen,
         })
+    }
+
+    fn parse_hc_read_output(
+        pane_id: &str,
+        out: CmdOutput,
+        coverage: ScreenReadCoverage,
+        fallback_degradation: Option<ScreenReadDegradation>,
+    ) -> (HostResult<ScreenSnapshot>, Option<ScreenReadDegradation>) {
+        if out.status == Some(0) {
+            let host_reported_incomplete = hc_output_reports_incomplete(&out.stdout);
+            let degradation = fallback_degradation.or_else(|| {
+                host_reported_incomplete.then_some(ScreenReadDegradation::HostReportedIncomplete)
+            });
+            return (
+                Ok(ScreenSnapshot {
+                    host: HostKind::Hc,
+                    pane_id: pane_id.to_string(),
+                    raw_ansi: out.stdout,
+                    coverage,
+                    degradation,
+                    host_reported_incomplete,
+                }),
+                None,
+            );
+        }
+        let op_not_permitted = out.stderr.contains("Operation not permitted");
+        let (host_kind, err) = classify_hc_error_with_kind(&out.stderr);
+        if op_not_permitted {
+            return (Err(err.with_target(pane_id)), None);
+        }
+        if host_kind.is_none() {
+            return (
+                Err(PatmatError::new(
+                    ErrorCode::ReadFailed,
+                    format!("failed to read hc terminal {pane_id}"),
+                )
+                .with_stage("host")
+                .with_host("hc")
+                .with_target(pane_id)),
+                Some(ScreenReadDegradation::ScrollbackReadFailed),
+            );
+        }
+        let fallback_reason =
+            if should_fallback_hc_scrollback_read_error(host_kind.as_deref(), &err) {
+                if host_kind
+                    .as_deref()
+                    .is_some_and(|k| k.eq_ignore_ascii_case("timeout"))
+                {
+                    Some(ScreenReadDegradation::ScrollbackTimeout)
+                } else {
+                    Some(ScreenReadDegradation::ScrollbackReadFailed)
+                }
+            } else {
+                None
+            };
+        (Err(err.with_target(pane_id)), fallback_reason)
     }
 }
 
@@ -357,11 +453,13 @@ impl HostAdapter for HcAdapter {
             .get("foreground")
             .and_then(|f| f.get("name"))
             .and_then(Value::as_str)
+            .map(str::trim)
             .filter(|s| !s.is_empty());
         let prog_name = term
             .get("program")
             .and_then(|p| p.get("name"))
             .and_then(Value::as_str)
+            .map(str::trim)
             .filter(|s| !s.is_empty());
         let effective_fg = fg_name.or(prog_name);
         if effective_fg.is_some_and(is_shell_name) {
@@ -381,9 +479,10 @@ impl HostAdapter for HcAdapter {
             }
         } else if !agent.delivery_eligible {
             // Non-reporting hc callers (and terminals with stale/uncorroborated `reported=true` +
-            // stale `status.app` after terminal reuse) MUST be an exact known agent name/alias
-            // (board #24 Q1 / #42 Q2). Reject non-agent processes (`node`, `dsh`, `python3`, empty).
-            let Some(known_kind) = effective_fg.and_then(recognize_agent_name) else {
+            // stale `status.app` after terminal reuse) MUST be an exact known agent name/alias or
+            // a program-corroborated truncated Kimi title (board #24 Q1, #42 Q2, Issue #25).
+            // Reject non-agent processes (`node`, `dsh`, `python3`, `kimi-1.2`, empty).
+            let Some(known_kind) = recognize_agent_process(fg_name, prog_name) else {
                 return Err(PatmatError::new(
                     ErrorCode::IdentityUnverified,
                     format!(
@@ -437,7 +536,7 @@ impl HostAdapter for HcAdapter {
                 .any(|a| a.pane_id != target.pane_id && a.name.as_deref() == Some(explicit))
             {
                 return Err(PatmatError::new(
-                    ErrorCode::InvalidArgument,
+                    ErrorCode::OperationConflict,
                     format!("another agent is named {explicit}"),
                 )
                 .with_stage("card")
@@ -527,6 +626,72 @@ impl HostAdapter for HcAdapter {
         )
     }
 
+    fn project_progress(
+        &self,
+        target: &HostAddress,
+        patch: &ProgressProjectionPatch,
+    ) -> HostResult<()> {
+        if !patch.clear_only {
+            if let Some(lbl) = patch.label.as_deref().filter(|s| !s.is_empty()) {
+                validate_projection_label(lbl)?;
+            }
+        }
+
+        let mut args: Vec<String> = vec!["label".into(), target.pane_id.clone()];
+        if patch.clear_only {
+            for &key in HC_PROGRESS_LABEL_KEYS {
+                args.push(format!("{key}="));
+            }
+        } else {
+            args.push(format!("patmat.instance_id={}", patch.instance_id));
+            args.push(format!("patmat.progress_rev={}", patch.revision));
+            args.push(format!("patmat.progress_at={}", patch.updated_at));
+            if patch.turn > 0 {
+                args.push(format!("patmat.turn={}", patch.turn));
+            } else {
+                args.push("patmat.turn=".into());
+            }
+            args.push(format!(
+                "patmat.progress={}",
+                patch.label.as_deref().unwrap_or("")
+            ));
+            args.push(format!(
+                "patmat.turn_state={}",
+                patch.turn_state.as_deref().unwrap_or("")
+            ));
+            args.push(format!(
+                "patmat.waiting_on={}",
+                patch.waiting_on.as_deref().unwrap_or("")
+            ));
+            if let Some(sa) = patch.turn_started_at.filter(|&v| v > 0) {
+                args.push(format!("patmat.turn_started_at={sa}"));
+            } else {
+                args.push("patmat.turn_started_at=".into());
+            }
+        }
+
+        let bin = self.bin()?;
+        let mut extra: Vec<(&str, &str)> = Vec::new();
+        if !target.session.endpoint.is_empty() && target.session.endpoint != "default" {
+            extra.push(("HC_TERMINAL_SOCKET", &target.session.endpoint));
+            extra.push(("HC_SOCKET", &target.session.endpoint));
+        }
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = run_host_command(
+            bin,
+            &arg_refs,
+            &self.exec_env,
+            &extra,
+            None,
+            INSPECT_TIMEOUT,
+            &self.limiter,
+        )?;
+        if out.status != Some(0) {
+            return Err(classify_hc_error(&out.stderr));
+        }
+        Ok(())
+    }
+
     fn deliver(
         &self,
         target: &VerifiedInstance,
@@ -578,19 +743,6 @@ impl HostAdapter for HcAdapter {
             .with_target(&envelope.target_label)
             .with_delivery(DeliveryCertainty::Failed));
         }
-        if !live_check.delivery_eligible {
-            return Err(PatmatError::new(
-                ErrorCode::CapabilityUnverified,
-                format!(
-                    "{} is not a verified delivery-eligible agent (terminal {}); the message was not delivered.",
-                    envelope.target_label, target.pane_id
-                ),
-            )
-            .with_stage("delivery")
-            .with_host("hc")
-            .with_target(&envelope.target_label)
-            .with_delivery(DeliveryCertainty::Failed));
-        }
 
         let bin = self
             .bin()
@@ -633,28 +785,30 @@ impl HostAdapter for HcAdapter {
 
         if out.status != Some(0) {
             let obs = if let Ok(v) = serde_json::from_str::<Value>(out.stderr.trim()) {
-                let kind = v
+                let raw_kind = v
                     .get("error")
                     .and_then(|e| e.get("kind"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let msg = v
+                let raw_msg = v
                     .get("error")
                     .and_then(|e| e.get("message"))
                     .and_then(Value::as_str)
-                    .unwrap_or(out.stderr.trim())
-                    .to_string();
-                match kind {
-                    "blocked" => HcDeliveryObservation::ExplicitBlocked { message: msg },
-                    "" => HcDeliveryObservation::TransportLost { message: msg },
-                    other => HcDeliveryObservation::ExplicitRejected {
+                    .unwrap_or(out.stderr.trim());
+                let safe_kind = sanitize_host_error_code(raw_kind);
+                let safe_msg =
+                    controlled_host_error_summary(HostKind::Hc, safe_kind.as_deref(), raw_msg);
+                match safe_kind.as_deref() {
+                    Some("blocked") => HcDeliveryObservation::ExplicitBlocked { message: safe_msg },
+                    None => HcDeliveryObservation::TransportLost { message: safe_msg },
+                    Some(other) => HcDeliveryObservation::ExplicitRejected {
                         host_code: Some(other.to_string()),
-                        message: msg,
+                        message: safe_msg,
                     },
                 }
             } else {
                 HcDeliveryObservation::TransportLost {
-                    message: out.stderr.trim().to_string(),
+                    message: controlled_host_error_summary(HostKind::Hc, None, out.stderr.trim()),
                 }
             };
             return Ok(DeliveryEvidence {
@@ -721,7 +875,26 @@ impl HostAdapter for HcAdapter {
         let existing_names: Vec<String> = existing.into_iter().filter_map(|a| a.name).collect();
 
         let candidates = candidate_spawn_names(&spec.base_name, spec.explicit_name.is_some());
-        let cli_args = build_spawn_cli_args(HostKind::Hc, &spec.kind, &spec.args);
+        let mut launch_args = build_spawn_cli_args(HostKind::Hc, &spec.kind, &spec.args);
+        launch_args.extend(spec.context_injection_args.iter().cloned());
+        if let Some(ref prompt) = spec.initial_prompt {
+            if !prompt.is_empty() {
+                launch_args.push(prompt.clone());
+            }
+        }
+        // For Kimi, resolve the concrete executable path (`~/.kimi-code/bin`, `~/.local/bin`,
+        // `/opt/homebrew/bin`, `PATH`, covering `kimi` / `kimi-code` / `kimi-cli`) so `herdr-core`
+        // finds Kimi outside minimal GUI PATH AND `argv[0]` has enough length to prevent
+        // `setproctitle("Kimi Code")` truncation when no `--model` flag is passed — without ever
+        // hardcoding a paid fallback model (Issue #25).
+        let launch_program: String = if spec.kind == "kimi" {
+            self.exec_env
+                .find_cli_binary("kimi")
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| spec.kind.clone())
+        } else {
+            spec.kind.clone()
+        };
 
         let label_short = spec
             .short
@@ -785,8 +958,8 @@ impl HostAdapter for HcAdapter {
                 argv.push(r);
             }
             argv.push("--");
-            argv.push(&spec.kind);
-            for a in &cli_args {
+            argv.push(&launch_program);
+            for a in &launch_args {
                 argv.push(a.as_str());
             }
 
@@ -912,52 +1085,202 @@ impl HostAdapter for HcAdapter {
             .and_then(Value::as_str)
             .unwrap_or("");
         if term_state != "live" {
-            let tail = self
-                .run_hc(session, &["read", &addr], &[], INSPECT_TIMEOUT)
-                .map(|o| {
-                    let lines: Vec<&str> = o.stdout.lines().collect();
-                    let start = lines.len().saturating_sub(5);
-                    lines[start..].join("\n")
-                })
-                .unwrap_or_default();
-            return Err(PatmatError::new(
-                ErrorCode::TargetGone,
-                format!(
-                    "{} exited right after starting. Its last output:\n{tail}",
-                    spec.kind
-                ),
-            )
-            .with_stage("spawn")
-            .with_host("hc")
-            .with_target(&addr));
+            // Security fix (Phase 2 #26): NEVER call `hc read` or include terminal screen lines
+            // in `PatmatError.message` because failed spawn errors are persisted to SQLite
+            // `operations.outcome_json` / WAL.
+            return Err(spawn_exited_immediately_error(
+                HostKind::Hc,
+                &spec.kind,
+                &addr,
+            ));
+        }
+
+        let child_addr = HostAddress {
+            session: session.clone(),
+            pane_id: addr.clone(),
+        };
+
+        // In-memory screen inspection + verified-version Codex update-dialog safe Skip (at most
+        // ONCE, NEVER blind Enter, NEVER skipping login/trust/hook/approval/choice prompts).
+        let mut screen_snap = self.read_screen(&child_addr, 40).ok();
+        let mut update_dialog_skipped = false;
+        let mut launch_blocked = false;
+        if let Some(ref snap) = screen_snap {
+            if let CodexUpdateSkipPlan::SkipWithKeys { keys, .. } =
+                plan_codex_update_skip(&spec.kind, spec.cli_version.as_deref(), &snap.raw_ansi)
+            {
+                if self.send_keys(session, &addr, &keys).is_ok() {
+                    let settle = if self.test_mode {
+                        Duration::from_millis(20)
+                    } else {
+                        Duration::from_millis(350)
+                    };
+                    thread::sleep(settle);
+                    match self.call_get(session, &addr) {
+                        Ok(refreshed) => {
+                            let refreshed_state =
+                                refreshed.get("state").and_then(Value::as_str).unwrap_or("");
+                            if refreshed_state != "live" {
+                                return Err(spawn_exited_immediately_error(
+                                    HostKind::Hc,
+                                    &spec.kind,
+                                    &addr,
+                                ));
+                            }
+                            final_term = refreshed;
+                        }
+                        Err(e) if e.code == ErrorCode::TargetNotFound => {
+                            return Err(spawn_exited_immediately_error(
+                                HostKind::Hc,
+                                &spec.kind,
+                                &addr,
+                            ));
+                        }
+                        Err(_) => {}
+                    }
+                    match self.read_screen(&child_addr, 40) {
+                        Ok(snap_after) => {
+                            if snap_after.assess_for_host().prompt_kind != ScreenPromptKind::Update
+                            {
+                                update_dialog_skipped = true;
+                            }
+                            screen_snap = Some(snap_after);
+                        }
+                        Err(_) => {
+                            // Post-skip screen read failed: cannot prove Update dialog cleared,
+                            // so keep `update_dialog_skipped = false` and stay blocked.
+                            screen_snap = None;
+                            launch_blocked = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Assess screen with `supports_screen_ansi = false` (hc 0.1.23 plain-text read) and
+        // confirm brief idle stability ONLY when the input box is strictly verified `Empty`
+        // (`safe_to_submit() == true`). Under frozen SPEC:76, `InputState::Unknown` (including
+        // plain-text placeholders without ANSI dim proof), `NonEmpty`, dialogs, active work, and
+        // unrecognized screens all fail closed so user drafts are never overwritten.
+        let mut screen_assessment = screen_snap.as_ref().map(ScreenSnapshot::assess_for_host);
+        let mut brief_idle_confirmed = false;
+        let initial_reported = final_term
+            .get("reported")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let initial_status_str = normalize_host_agent_status(
+            final_term
+                .get("status")
+                .and_then(Value::as_object)
+                .and_then(|s| s.get("state"))
+                .and_then(Value::as_str),
+        );
+        let initial_idle = initial_status_str == "idle" || initial_status_str == "done";
+        let initial_turn = final_term.get("turn").and_then(Value::as_i64);
+        let hc_spawn_screen_safe = |assess: Option<ScreenAssessment>| -> bool {
+            assess.is_some_and(|s| s.safe_to_submit())
+        };
+        if !launch_blocked
+            && initial_reported
+            && initial_idle
+            && hc_spawn_screen_safe(screen_assessment)
+        {
+            let turn1 = initial_turn;
+            let brief_delay = if self.test_mode {
+                Duration::from_millis(20)
+            } else {
+                Duration::from_millis(250)
+            };
+            thread::sleep(brief_delay);
+
+            match self.call_get(session, &addr) {
+                Ok(term2) => {
+                    let st2 = term2.get("state").and_then(Value::as_str).unwrap_or("");
+                    if st2 != "live" {
+                        return Err(spawn_exited_immediately_error(
+                            HostKind::Hc,
+                            &spec.kind,
+                            &addr,
+                        ));
+                    }
+                    let snap2 = self.read_screen(&child_addr, 40).ok();
+                    let assess2 = snap2.as_ref().map(ScreenSnapshot::assess_for_host);
+                    let rep2 = term2
+                        .get("reported")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let status2 = normalize_host_agent_status(
+                        term2
+                            .get("status")
+                            .and_then(Value::as_object)
+                            .and_then(|s| s.get("state"))
+                            .and_then(Value::as_str),
+                    );
+                    let turn2 = term2.get("turn").and_then(Value::as_i64);
+                    let stable = rep2
+                        && (status2 == "idle" || status2 == "done")
+                        && turn2 == turn1
+                        && hc_spawn_screen_safe(assess2);
+                    final_term = term2;
+                    screen_assessment = assess2;
+                    brief_idle_confirmed = stable;
+                }
+                Err(e) if e.code == ErrorCode::TargetNotFound => {
+                    return Err(spawn_exited_immediately_error(
+                        HostKind::Hc,
+                        &spec.kind,
+                        &addr,
+                    ));
+                }
+                Err(_) => {
+                    brief_idle_confirmed = false;
+                }
+            }
         }
 
         let reported = final_term
             .get("reported")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let status_state = final_term
-            .get("status")
-            .and_then(Value::as_object)
-            .and_then(|s| s.get("state"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-
-        let readiness = if !reported {
-            HostSpawnReadiness::Unknown
-        } else if matches!(status_state, "blocked" | "error") {
-            HostSpawnReadiness::Blocked
-        } else {
-            HostSpawnReadiness::Ready
-        };
+        let host_status = normalize_host_agent_status(
+            final_term
+                .get("status")
+                .and_then(Value::as_object)
+                .and_then(|s| s.get("state"))
+                .and_then(Value::as_str),
+        )
+        .to_string();
 
         let child_agent = normalize_hc_terminal(&final_term, current_utc_ms());
+        let identity_verified = child_agent
+            .as_ref()
+            .is_some_and(|a| a.listed && a.identity_verified && a.incarnation.is_some());
+
+        let decision = evaluate_startup_readiness(&StartupObservation {
+            identity_verified,
+            clean_pre_turn1_pending: false,
+            host_reported: reported,
+            host_status,
+            host_launch_blocked: launch_blocked,
+            screen: screen_assessment,
+            brief_idle_confirmed,
+            update_dialog_skipped,
+            fresh_hc_placeholder_allowed: false,
+        });
 
         Ok(SpawnEvidence {
             pane_id: addr,
             tab_id: None,
             name: started_name,
-            readiness,
+            readiness: HostSpawnReadiness::from(decision.readiness),
+            identity_stage: decision.identity_stage,
+            input_state: decision.input_state,
+            blocking_prompt: decision.blocking_prompt,
+            background_working: decision.background_working,
+            brief_idle_confirmed: decision.brief_idle_confirmed,
+            update_dialog_skipped: decision.update_dialog_skipped,
+            reported,
+            safe_for_post_start_once: decision.safe_for_post_start_once,
             child_agent,
             native_parent,
         })
@@ -1023,9 +1346,668 @@ impl HostAdapter for HcAdapter {
             closed_tab_id: None,
         })
     }
+
+    fn read_screen(&self, target: &HostAddress, max_lines: usize) -> HostResult<ScreenSnapshot> {
+        let read_visible_only = |coverage: ScreenReadCoverage,
+                                 fallback_degradation: Option<ScreenReadDegradation>|
+         -> HostResult<ScreenSnapshot> {
+            let out = self.run_hc(
+                &target.session,
+                &["read", &target.pane_id],
+                &[],
+                INSPECT_TIMEOUT,
+            )?;
+            Self::parse_hc_read_output(&target.pane_id, out, coverage, fallback_degradation).0
+        };
+
+        if max_lines <= HC_READ_VISIBLE_SCREEN_THRESHOLD {
+            return read_visible_only(ScreenReadCoverage::VisibleOnly, None);
+        }
+
+        let lines_arg = max_lines.to_string();
+        match self.run_hc_checked(
+            &target.session,
+            &["read", &target.pane_id, "--lines", &lines_arg],
+            &[],
+            INSPECT_TIMEOUT,
+        ) {
+            Ok(out) => match Self::parse_hc_read_output(
+                &target.pane_id,
+                out,
+                ScreenReadCoverage::ScrollbackRequested,
+                None,
+            ) {
+                (Ok(snap), _) => Ok(snap),
+                (Err(_), Some(deg)) => {
+                    read_visible_only(ScreenReadCoverage::VisibleFallback, Some(deg))
+                }
+                (Err(err), None) => Err(err),
+            },
+            Err(cmd_err) if cmd_err.is_timeout() => read_visible_only(
+                ScreenReadCoverage::VisibleFallback,
+                Some(ScreenReadDegradation::ScrollbackTimeout),
+            ),
+            Err(cmd_err) => Err(cmd_err.err),
+        }
+    }
+
+    fn interrupt(&self, target: &VerifiedInstance) -> HostResult<()> {
+        let _ = self.interrupt_turn(target)?;
+        Ok(())
+    }
+
+    fn interrupt_turn(&self, target: &VerifiedInstance) -> HostResult<InterruptEvidence> {
+        // Real `hc 0.1.23` defaults `hc interrupt` to `--timeout 10`s. Explicitly pass
+        // `--timeout 5` and wait up to `DISMISS_TIMEOUT` (15s) so the host always returns a
+        // structured JSON result instead of being SIGKILL'd by a shorter subprocess timeout.
+        let out = self.run_hc(
+            &target.session,
+            &["interrupt", &target.pane_id, "--timeout", "5", "--json"],
+            &[],
+            DISMISS_TIMEOUT,
+        )?;
+        if out.status != Some(0) {
+            return Err(classify_hc_error(&out.stderr)
+                .with_stage("host")
+                .with_target(&target.pane_id));
+        }
+        let parsed = serde_json::from_str::<Value>(out.stdout.trim()).ok();
+        let outcome_raw = parsed.as_ref().and_then(|v| {
+            v.get("outcome")
+                .or_else(|| v.get("result").and_then(|r| r.get("outcome")))
+                .and_then(Value::as_str)
+        });
+        let key = parsed
+            .as_ref()
+            .and_then(|v| {
+                v.get("key")
+                    .or_else(|| v.get("result").and_then(|r| r.get("key")))
+                    .and_then(Value::as_str)
+            })
+            .map(str::to_string);
+        let outcome = match outcome_raw {
+            Some("stopped") => HostInterruptOutcome::Stopped,
+            Some("exited") => HostInterruptOutcome::Exited,
+            Some("still_working") => HostInterruptOutcome::StillWorking,
+            Some("unknown") => HostInterruptOutcome::Unknown,
+            _ => HostInterruptOutcome::SignalSent,
+        };
+        Ok(InterruptEvidence { outcome, key })
+    }
+
+    fn steer(
+        &self,
+        target: &VerifiedInstance,
+        envelope: &Envelope,
+        live_status: &str,
+    ) -> HostResult<SteerEvidence> {
+        // Re-verify live terminal is still the exact same listed, verified instance immediately
+        // before invoking `hc send` (same defense-in-depth as `deliver`).
+        let live_check = self
+            .inspect(
+                &HostAddress {
+                    session: target.session.clone(),
+                    pane_id: target.pane_id.clone(),
+                },
+                0,
+            )
+            .map_err(|e| e.with_delivery(DeliveryCertainty::Failed))?;
+        if live_check.listed && !live_check.delivery_eligible {
+            return Ok(SteerEvidence {
+                status: SteerStatus::Unsupported,
+                host_code: Some("unreported_agent".into()),
+                detail: format!(
+                    "{} (terminal {}) does not report status to hc and cannot be steered safely.",
+                    envelope.target_label, target.pane_id
+                ),
+                observed_working: false,
+            });
+        }
+        let same_incarnation = live_check.incarnation.as_ref().is_some_and(|inc| {
+            inc.kind == target.incarnation.kind && inc.value == target.incarnation.value
+        });
+        if !live_check.listed
+            || !live_check.identity_verified
+            || live_check.kind != target.kind
+            || !same_incarnation
+        {
+            return Err(PatmatError::new(
+                ErrorCode::StaleInstance,
+                format!(
+                    "{} (terminal {}) was replaced or is no longer the verified target instance before steer; nothing was delivered.",
+                    envelope.target_label, target.pane_id
+                ),
+            )
+            .with_stage("steer")
+            .with_host("hc")
+            .with_target(&envelope.target_label)
+            .with_delivery(DeliveryCertainty::Failed));
+        }
+
+        let effective_status = if live_check.status.is_empty() {
+            live_status
+        } else {
+            live_check.status.as_str()
+        };
+        if effective_status == "blocked" {
+            return Err(PatmatError::new(
+                ErrorCode::Blocked,
+                format!(
+                    "{} is stopped at a confirmation or question prompt (blocked); steer was not delivered.",
+                    envelope.target_label
+                ),
+            )
+            .with_stage("steer")
+            .with_host("hc")
+            .with_target(&envelope.target_label)
+            .with_delivery(DeliveryCertainty::Failed)
+            .normalized());
+        }
+        if effective_status == "working" && !cli_supports_working_steer(&target.kind) {
+            return Ok(SteerEvidence {
+                status: SteerStatus::Unsupported,
+                host_code: Some("working_steer_unsupported".into()),
+                detail: format!(
+                    "{} ({}) does not support live mid-turn steering while working; wait until idle (awaiting_reply) or stop the turn first.",
+                    envelope.target_label, target.kind
+                ),
+                observed_working: true,
+            });
+        }
+
+        let bin = self
+            .bin()
+            .map_err(|e| e.with_delivery(DeliveryCertainty::Failed))?;
+        let mut extra: Vec<(&str, &str)> = Vec::new();
+        if !target.session.endpoint.is_empty() && target.session.endpoint != "default" {
+            extra.push(("HC_TERMINAL_SOCKET", &target.session.endpoint));
+            extra.push(("HC_SOCKET", &target.session.endpoint));
+        }
+
+        // Invoke `hc send` ONCE — NEVER retry automatically after dispatch begins.
+        let out = match run_host_command_checked(
+            bin,
+            &["send", target.pane_id.as_str(), envelope.text.as_str()],
+            &self.exec_env,
+            &extra,
+            None,
+            DELIVERY_TIMEOUT,
+            &self.limiter,
+        ) {
+            Ok(o) => o,
+            Err(cmd_err) if !cmd_err.dispatched => {
+                return Err(cmd_err.err.with_delivery(DeliveryCertainty::Failed));
+            }
+            Err(_) => {
+                return Ok(SteerEvidence {
+                    status: SteerStatus::Unknown,
+                    host_code: Some("transport_lost".into()),
+                    detail: format!(
+                        "Connection to herdr-core was lost after steer dispatch to {} began; outcome is unknown.",
+                        envelope.target_label
+                    ),
+                    observed_working: false,
+                });
+            }
+        };
+
+        if out.status != Some(0) {
+            if let Ok(v) = serde_json::from_str::<Value>(out.stderr.trim()) {
+                let raw_kind = v
+                    .get("error")
+                    .and_then(|e| e.get("kind"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let raw_msg = v
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(out.stderr.trim());
+                let safe_kind = sanitize_host_error_code(raw_kind);
+                return match safe_kind.as_deref() {
+                    Some("blocked") => Err(PatmatError::new(
+                        ErrorCode::Blocked,
+                        format!(
+                            "{} is stopped at a confirmation or question prompt (blocked); steer was not delivered.",
+                            envelope.target_label
+                        ),
+                    )
+                    .with_stage("steer")
+                    .with_host("hc")
+                    .with_target(&envelope.target_label)
+                    .with_delivery(DeliveryCertainty::Failed)
+                    .normalized()),
+                    Some(
+                        kind @ ("unsupported"
+                        | "unimplemented"
+                        | "steer_unsupported"
+                        | "status_mismatch"),
+                    ) => Ok(SteerEvidence {
+                        status: SteerStatus::Unsupported,
+                        host_code: Some(kind.to_string()),
+                        detail: format!(
+                            "hc does not support steering {} in its current state ({kind}).",
+                            envelope.target_label
+                        ),
+                        observed_working: effective_status == "working",
+                    }),
+                    None => Ok(SteerEvidence {
+                        status: SteerStatus::Unknown,
+                        host_code: Some("transport_lost".into()),
+                        detail: format!(
+                            "Steer delivery to {} failed without a structured hc error; outcome is unknown.",
+                            envelope.target_label
+                        ),
+                        observed_working: false,
+                    }),
+                    Some(other) => {
+                        let safe_msg =
+                            controlled_host_error_summary(HostKind::Hc, Some(other), raw_msg);
+                        Err(classify_host_error(HostKind::Hc, Some(other), &safe_msg)
+                            .with_stage("steer")
+                            .with_target(&envelope.target_label)
+                            .with_delivery(DeliveryCertainty::Failed)
+                            .normalized())
+                    }
+                };
+            }
+            return Ok(SteerEvidence {
+                status: SteerStatus::Unknown,
+                host_code: Some("transport_lost".into()),
+                detail: format!(
+                    "Steer delivery to {} returned a non-JSON hc error; outcome is unknown.",
+                    envelope.target_label
+                ),
+                observed_working: false,
+            });
+        }
+
+        let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(out.stdout.trim()) else {
+            return Ok(SteerEvidence {
+                status: SteerStatus::Unknown,
+                host_code: Some("malformed_receipt".into()),
+                detail: format!(
+                    "hc send returned malformed JSON while steering {}; outcome is unknown.",
+                    envelope.target_label
+                ),
+                observed_working: false,
+            });
+        };
+        if obj.contains_key("error") {
+            return Ok(SteerEvidence {
+                status: SteerStatus::Unknown,
+                host_code: Some("unexpected_error_receipt".into()),
+                detail: format!(
+                    "hc send returned an unexpected error payload while steering {}; outcome is unknown.",
+                    envelope.target_label
+                ),
+                observed_working: false,
+            });
+        }
+
+        let explicit_status = obj
+            .get("steer")
+            .or_else(|| obj.get("steer_status"))
+            .and_then(Value::as_str)
+            .and_then(SteerStatus::parse);
+        let explicit_queued = obj.get("queued").and_then(Value::as_bool) == Some(true);
+        let sent_status = obj
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or(effective_status);
+
+        let (status, observed_working) = if let Some(s) = explicit_status {
+            (s, matches!(s, SteerStatus::Injected | SteerStatus::Queued))
+        } else if explicit_queued {
+            (SteerStatus::Queued, true)
+        } else {
+            match obj.get("started") {
+                Some(Value::Bool(true)) => {
+                    if sent_status == "working" || effective_status == "working" {
+                        (SteerStatus::Queued, true)
+                    } else {
+                        (SteerStatus::Injected, true)
+                    }
+                }
+                Some(Value::Bool(false)) | Some(Value::Null) | None => {
+                    (SteerStatus::Unknown, false)
+                }
+                _ => (SteerStatus::Unknown, false),
+            }
+        };
+
+        let detail = match status {
+            SteerStatus::Injected => format!(
+                "Injected supplementary guidance into {} (terminal {}).",
+                envelope.target_label, target.pane_id
+            ),
+            SteerStatus::Queued => format!(
+                "Queued supplementary guidance for active {} (terminal {}).",
+                envelope.target_label, target.pane_id
+            ),
+            SteerStatus::Unsupported => format!(
+                "{} (terminal {}) reported steer unsupported.",
+                envelope.target_label, target.pane_id
+            ),
+            SteerStatus::Unknown => format!(
+                "hc send to {} (terminal {}) could not confirm steer delivery; no automatic retry was performed.",
+                envelope.target_label, target.pane_id
+            ),
+        };
+        Ok(SteerEvidence {
+            status,
+            host_code: (status == SteerStatus::Unknown).then(|| "not_confirmed".into()),
+            detail,
+            observed_working,
+        })
+    }
+
+    fn send_dialog_keys(
+        &self,
+        target: &VerifiedInstance,
+        keys: &[String],
+    ) -> HostResult<DialogKeySendOutcome> {
+        validate_dialog_keys(keys)?;
+        let bin = match self.bin() {
+            Ok(b) => b,
+            Err(e) => {
+                return Ok(DialogKeySendOutcome::Rejected(
+                    PatmatError::new(
+                        e.code,
+                        format!(
+                            "hc rejected structured dialog key delivery ({})",
+                            e.code.as_str()
+                        ),
+                    )
+                    .with_stage("answer")
+                    .with_host("hc")
+                    .with_target(&target.pane_id)
+                    .with_retry_safe(false)
+                    .normalized(),
+                ));
+            }
+        };
+        let mut extra: Vec<(&str, &str)> = Vec::new();
+        if !target.session.endpoint.is_empty() && target.session.endpoint != "default" {
+            extra.push(("HC_TERMINAL_SOCKET", &target.session.endpoint));
+            extra.push(("HC_SOCKET", &target.session.endpoint));
+        }
+        let mut argv: Vec<&str> = Vec::with_capacity(keys.len() + 3);
+        argv.push("keys");
+        argv.push(&target.pane_id);
+        for k in keys {
+            argv.push(k.as_str());
+        }
+        argv.push("--json");
+
+        let out = match run_host_command_checked(
+            bin,
+            &argv,
+            &self.exec_env,
+            &extra,
+            None,
+            INSPECT_TIMEOUT,
+            &self.limiter,
+        ) {
+            Ok(o) => o,
+            Err(cmd_err) if !cmd_err.dispatched => {
+                return Ok(DialogKeySendOutcome::Rejected(
+                    PatmatError::new(
+                        cmd_err.err.code,
+                        format!(
+                            "hc rejected structured dialog key delivery ({})",
+                            cmd_err.err.code.as_str()
+                        ),
+                    )
+                    .with_stage("answer")
+                    .with_host("hc")
+                    .with_target(&target.pane_id)
+                    .with_retry_safe(false)
+                    .normalized(),
+                ));
+            }
+            Err(_) => {
+                return Ok(DialogKeySendOutcome::Unknown(
+                    PatmatError::new(
+                        ErrorCode::OperationUnknown,
+                        "hc structured key delivery timed out or lost transport before receipt; inspect target before retrying.",
+                    )
+                    .with_stage("answer")
+                    .with_host("hc")
+                    .with_target(&target.pane_id)
+                    .with_retry_safe(false)
+                    .normalized(),
+                ));
+            }
+        };
+
+        if out.status == Some(0) {
+            let trimmed = out.stdout.trim();
+            if trimmed.is_empty() {
+                return Ok(DialogKeySendOutcome::Sent);
+            }
+            return match serde_json::from_str::<Value>(trimmed) {
+                Ok(v) if v.get("error").is_none() => Ok(DialogKeySendOutcome::Sent),
+                _ => Ok(DialogKeySendOutcome::Unknown(
+                    PatmatError::new(
+                        ErrorCode::OperationUnknown,
+                        "hc keys exited 0 without a valid receipt; inspect target before retrying.",
+                    )
+                    .with_stage("answer")
+                    .with_host("hc")
+                    .with_target(&target.pane_id)
+                    .with_retry_safe(false)
+                    .normalized(),
+                )),
+            };
+        }
+
+        let (host_kind, err) = classify_hc_error_with_kind(&out.stderr);
+        if let Some(ref kind) = host_kind {
+            let lc = kind.to_ascii_lowercase();
+            if !matches!(lc.as_str(), "timeout" | "unavailable" | "host_unavailable") {
+                return Ok(DialogKeySendOutcome::Rejected(
+                    PatmatError::new(
+                        err.code,
+                        format!(
+                            "hc rejected structured dialog key delivery ({})",
+                            err.code.as_str()
+                        ),
+                    )
+                    .with_stage("answer")
+                    .with_host("hc")
+                    .with_target(&target.pane_id)
+                    .with_retry_safe(false)
+                    .normalized(),
+                ));
+            }
+        }
+        Ok(DialogKeySendOutcome::Unknown(
+            PatmatError::new(
+                ErrorCode::OperationUnknown,
+                "hc structured key delivery returned an uncertain error; inspect target before retrying.",
+            )
+            .with_stage("answer")
+            .with_host("hc")
+            .with_target(&target.pane_id)
+            .with_retry_safe(false)
+            .normalized(),
+        ))
+    }
+
+    fn send_post_start_once(
+        &self,
+        target: &HostAddress,
+        target_label: &str,
+        seq_before: Option<i64>,
+        text: &str,
+    ) -> HostResult<DeliveryEvidence> {
+        let bin = self
+            .bin()
+            .map_err(|e| e.with_delivery(DeliveryCertainty::Failed))?;
+        let mut extra: Vec<(&str, &str)> = Vec::new();
+        if !target.session.endpoint.is_empty() && target.session.endpoint != "default" {
+            extra.push(("HC_TERMINAL_SOCKET", &target.session.endpoint));
+            extra.push(("HC_SOCKET", &target.session.endpoint));
+        }
+        let out = match run_host_command_checked(
+            bin,
+            &["send", target.pane_id.as_str(), text],
+            &self.exec_env,
+            &extra,
+            None,
+            DELIVERY_TIMEOUT,
+            &self.limiter,
+        ) {
+            Ok(o) => o,
+            Err(cmd_err) if !cmd_err.dispatched => {
+                return Err(cmd_err.err.with_delivery(DeliveryCertainty::Failed));
+            }
+            Err(cmd_err) => {
+                let obs = HcDeliveryObservation::TransportLost {
+                    message: cmd_err.err.message.clone(),
+                };
+                return Ok(DeliveryEvidence {
+                    classification: classify_hc_delivery(target_label, &target.pane_id, &obs),
+                });
+            }
+        };
+
+        if out.status != Some(0) {
+            let obs = if let Ok(v) = serde_json::from_str::<Value>(out.stderr.trim()) {
+                let raw_kind = v
+                    .get("error")
+                    .and_then(|e| e.get("kind"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let raw_msg = v
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(out.stderr.trim());
+                let safe_kind = sanitize_host_error_code(raw_kind);
+                let safe_msg =
+                    controlled_host_error_summary(HostKind::Hc, safe_kind.as_deref(), raw_msg);
+                match safe_kind.as_deref() {
+                    Some("blocked") => HcDeliveryObservation::ExplicitBlocked { message: safe_msg },
+                    None => HcDeliveryObservation::TransportLost { message: safe_msg },
+                    Some(other) => HcDeliveryObservation::ExplicitRejected {
+                        host_code: Some(other.to_string()),
+                        message: safe_msg,
+                    },
+                }
+            } else {
+                HcDeliveryObservation::TransportLost {
+                    message: controlled_host_error_summary(HostKind::Hc, None, out.stderr.trim()),
+                }
+            };
+            return Ok(DeliveryEvidence {
+                classification: classify_hc_delivery(target_label, &target.pane_id, &obs),
+            });
+        }
+
+        let obs = match serde_json::from_str::<Value>(out.stdout.trim()) {
+            Ok(Value::Object(obj)) if !obj.contains_key("error") && obj.contains_key("started") => {
+                match obj.get("started") {
+                    Some(Value::Bool(true)) => HcDeliveryObservation::SendAccepted {
+                        started: Some(true),
+                        followup: None,
+                    },
+                    Some(Value::Null) => HcDeliveryObservation::SendAccepted {
+                        started: None,
+                        followup: None,
+                    },
+                    Some(Value::Bool(false)) => {
+                        let followup = self.inspect_addr_after_not_started(target, seq_before);
+                        HcDeliveryObservation::SendAccepted {
+                            started: Some(false),
+                            followup: Some(followup),
+                        }
+                    }
+                    _ => HcDeliveryObservation::TransportLost {
+                        message: "hc send returned unexpected started field".into(),
+                    },
+                }
+            }
+            Ok(_) => HcDeliveryObservation::TransportLost {
+                message: "hc send exited 0 without a valid receipt object".into(),
+            },
+            Err(e) => HcDeliveryObservation::TransportLost {
+                message: format!("hc send returned malformed JSON: {e}"),
+            },
+        };
+
+        Ok(DeliveryEvidence {
+            classification: classify_hc_delivery(target_label, &target.pane_id, &obs),
+        })
+    }
 }
 
 impl HcAdapter {
+    fn send_keys(&self, session: &WorkspaceSession, addr: &str, keys: &[&str]) -> HostResult<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut argv: Vec<&str> = Vec::with_capacity(keys.len() + 3);
+        argv.push("keys");
+        argv.push(addr);
+        argv.extend(keys.iter().copied());
+        argv.push("--json");
+        let out = self.run_hc(session, &argv, &[], INSPECT_TIMEOUT)?;
+        if out.status != Some(0) {
+            return Err(classify_hc_error(&out.stderr)
+                .with_stage("host")
+                .with_target(addr));
+        }
+        Ok(())
+    }
+
+    fn inspect_addr_after_not_started(
+        &self,
+        target: &HostAddress,
+        turn_before: Option<i64>,
+    ) -> HcFollowupObservation {
+        match self.call_get(&target.session, &target.pane_id) {
+            Ok(term) => {
+                let state = term.get("state").and_then(Value::as_str).unwrap_or("");
+                let live = state == "live";
+                let fg_name = term
+                    .get("foreground")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let prog_name = term
+                    .get("program")
+                    .and_then(|p| p.get("name"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let exited_to_shell = !live || fg_name.or(prog_name).is_some_and(is_shell_name);
+                let observed_status = term
+                    .get("status")
+                    .and_then(|s| s.get("state"))
+                    .and_then(Value::as_str)
+                    .map(|s| normalize_host_agent_status(Some(s)).to_string());
+                let turn_after = term.get("turn").and_then(Value::as_i64);
+                HcFollowupObservation {
+                    live: Some(live),
+                    exited_to_shell,
+                    observed_status,
+                    turn_before,
+                    turn_after,
+                    marker_on_screen: None,
+                }
+            }
+            Err(_) => HcFollowupObservation {
+                live: None,
+                exited_to_shell: false,
+                observed_status: None,
+                turn_before,
+                turn_after: None,
+                marker_on_screen: None,
+            },
+        }
+    }
+
     fn inspect_after_not_started(
         &self,
         target: &VerifiedInstance,
@@ -1050,7 +2032,7 @@ impl HcAdapter {
                     .get("status")
                     .and_then(|s| s.get("state"))
                     .and_then(Value::as_str)
-                    .map(str::to_string);
+                    .map(|s| normalize_host_agent_status(Some(s)).to_string());
                 let turn_after = term.get("turn").and_then(Value::as_i64);
                 HcFollowupObservation {
                     live: Some(live),
@@ -1153,17 +2135,20 @@ pub fn normalize_hc_terminal(term: &Value, now_ms: i64) -> Option<HostAgent> {
         .get("foreground")
         .and_then(|f| f.get("name"))
         .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty());
     let prog_name = term
         .get("program")
         .and_then(|p| p.get("name"))
         .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty());
 
     let status_obj = term.get("status").and_then(Value::as_object);
     let status_app = status_obj
         .and_then(|s| s.get("app"))
         .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty());
 
     let raw_incarnation = extract_hc_incarnation(term);
@@ -1194,30 +2179,42 @@ pub fn normalize_hc_terminal(term: &Value, now_ms: i64) -> Option<HostAgent> {
 
     // Derive `kind` from live process evidence FIRST so stale `status.app` left behind after an old
     // agent exits can NEVER misidentify a newly launched unmanaged process (e.g. `node`/`dsh`) or
-    // different agent in a reused terminal.
-    let kind = fg_name
-        .or(prog_name)
-        .map(|p| {
+    // different agent in a reused terminal. When `reported == true`, check
+    // `corroborated_reported_agent_kind_with_program` first so status-corroborated truncated Kimi
+    // titles (e.g. `fg="Kimi Cod"`, `program="zsh"`, `status.app="kimi"`) normalize to canonical
+    // `"kimi"` while mismatched/stale `status.app` still falls back to live process evidence.
+    let kind = if reported {
+        corroborated_reported_agent_kind_with_program(fg_name, prog_name, status_app)
+            .or_else(|| recognize_agent_process(fg_name, prog_name).map(str::to_string))
+    } else {
+        recognize_agent_process(fg_name, prog_name).map(str::to_string)
+    }
+    .or_else(|| {
+        fg_name.or(prog_name).map(|p| {
             recognize_agent_name(p)
                 .map(str::to_string)
                 .unwrap_or_else(|| normalize_process_name(p))
         })
-        .or_else(|| {
-            status_app.map(|app| {
-                recognize_agent_name(app)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| normalize_process_name(app))
-            })
+    })
+    .or_else(|| {
+        status_app.map(|app| {
+            recognize_agent_name(app)
+                .map(str::to_string)
+                .unwrap_or_else(|| normalize_process_name(app))
         })
-        .unwrap_or_else(|| "agent".to_string());
+    })
+    .unwrap_or_else(|| "agent".to_string());
     // Only trust `status.state` when `reported=true` is corroborated with the live process;
     // otherwise stale status from a previously exited agent must report `"unknown"`.
+    // Normalize through `normalize_host_agent_status` so `"error"` aligns with `"blocked"` across
+    // CLI, MCP, and `mods/patmat/main.js`.
     let agent_status = if class.delivery_eligible {
-        status_obj
-            .and_then(|s| s.get("state"))
-            .and_then(Value::as_str)
-            .unwrap_or("unknown")
-            .to_string()
+        normalize_host_agent_status(
+            status_obj
+                .and_then(|s| s.get("state"))
+                .and_then(Value::as_str),
+        )
+        .to_string()
     } else {
         "unknown".to_string()
     };
@@ -1275,6 +2272,40 @@ pub fn normalize_hc_terminal(term: &Value, now_ms: i64) -> Option<HostAgent> {
     }
     if let Some(p) = term.get("parent").filter(|v| !v.is_null()) {
         tokens.insert("parent".into(), p.clone());
+    }
+    // Phase 2 #28: read back daemon-owned compact progress projection labels into `tokens`
+    // (mirroring `herdr` token keys and `mods/patmat/main.js` TTL semantics).
+    if let Some(v) = labels
+        .and_then(|l| l.get("patmat.instance_id"))
+        .filter(|v| !v.is_null() && v.as_str() != Some(""))
+    {
+        tokens.insert("instance_id".into(), v.clone());
+    }
+    let progress_at_ms: i64 = labels
+        .and_then(|l| l.get("patmat.progress_at"))
+        .and_then(|v| match v {
+            Value::Number(n) => n.as_i64(),
+            Value::String(s) => s.trim().parse::<i64>().ok(),
+            _ => None,
+        })
+        .unwrap_or(0);
+    if progress_at_ms > 0 && progress_at_ms.saturating_add(DOING_TTL_MS) > now_ms {
+        for &(label_key, token_key) in &[
+            ("patmat.turn", "turn"),
+            ("patmat.progress_rev", "progress_rev"),
+            ("patmat.progress_at", "progress_at"),
+            ("patmat.progress", "progress"),
+            ("patmat.turn_state", "turn_state"),
+            ("patmat.waiting_on", "waiting_on"),
+            ("patmat.turn_started_at", "turn_started_at"),
+        ] {
+            if let Some(v) = labels
+                .and_then(|l| l.get(label_key))
+                .filter(|v| !v.is_null() && v.as_str() != Some(""))
+            {
+                tokens.insert(token_key.into(), v.clone());
+            }
+        }
     }
 
     // Exact baseline field order and keys for `who --json` compatibility!
@@ -1511,55 +2542,47 @@ fn extract_hc_incarnation(term: &Value) -> Option<Incarnation> {
     None
 }
 
+fn hc_output_reports_incomplete(raw: &str) -> bool {
+    raw.lines().any(|l| {
+        l.trim()
+            .to_ascii_lowercase()
+            .starts_with("[hc] incomplete:")
+    })
+}
+
+fn should_fallback_hc_scrollback_read_error(host_kind: Option<&str>, err: &PatmatError) -> bool {
+    host_kind.is_some_and(|k| k.eq_ignore_ascii_case("timeout"))
+        || err.code == ErrorCode::ReadFailed
+}
+
 fn classify_hc_error(stderr: &str) -> PatmatError {
     classify_hc_error_with_kind(stderr).1
 }
 
 fn classify_hc_error_with_kind(stderr: &str) -> (Option<String>, PatmatError) {
     if let Ok(v) = serde_json::from_str::<Value>(stderr.trim()) {
-        let kind = v
+        let raw_kind = v
             .get("error")
             .and_then(|e| e.get("kind"))
             .and_then(Value::as_str)
+            .or_else(|| {
+                v.get("error")
+                    .and_then(|e| e.get("code"))
+                    .and_then(Value::as_str)
+            })
             .unwrap_or("");
-        let msg = v
+        let raw_msg = v
             .get("error")
             .and_then(|e| e.get("message"))
             .and_then(Value::as_str)
             .unwrap_or(stderr.trim());
-        let mapped = match kind {
-            "not_found" => ErrorCode::TargetNotFound,
-            "blocked" => ErrorCode::Blocked,
-            "name_taken" => ErrorCode::OperationConflict,
-            "unavailable" => ErrorCode::HostUnavailable,
-            _ => ErrorCode::HostUnavailable,
-        };
-        let host_kind = if kind.is_empty() {
-            None
-        } else {
-            Some(kind.to_string())
-        };
-        return (
-            host_kind,
-            PatmatError::new(mapped, msg.to_string())
-                .with_stage("host")
-                .with_host("hc"),
-        );
+        let host_kind = sanitize_host_error_code(raw_kind);
+        let safe_msg = controlled_host_error_summary(HostKind::Hc, host_kind.as_deref(), raw_msg);
+        let err = classify_host_error(HostKind::Hc, host_kind.as_deref(), &safe_msg);
+        return (host_kind, err);
     }
-    let msg = stderr.trim();
-    (
-        None,
-        PatmatError::new(
-            ErrorCode::HostUnavailable,
-            if msg.is_empty() {
-                "hc command failed".to_string()
-            } else {
-                msg.to_string()
-            },
-        )
-        .with_stage("host")
-        .with_host("hc"),
-    )
+    let safe_msg = controlled_host_error_summary(HostKind::Hc, None, stderr.trim());
+    (None, classify_host_error(HostKind::Hc, None, &safe_msg))
 }
 
 #[cfg(test)]
@@ -2094,5 +3117,1136 @@ esac
             snap.transient_live[0].incarnation.as_ref().unwrap().value,
             format!("{my_pid}:{my_start_us}")
         );
+    }
+
+    #[test]
+    fn hc_spawn_immediate_exit_never_reads_or_leaks_screen_canary() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock_hc = dir.path().join("hc");
+        let canary = "PM_CANARY_HC_UNIT_SECRET_904";
+        let read_flag = dir.path().join("read_was_called");
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$1" = "run" ]; then
+  printf '{{"address":"t_gone"}}\n'
+  exit 0
+fi
+if [ "$1" = "wait" ]; then
+  exit 0
+fi
+if [ "$1" = "get" ]; then
+  printf '{{"address":"t_gone","state":"exited","reported":false,"parent":"t_parent","program":{{"name":"claude","pid":123}},"foreground":{{"name":"claude","pid":123}}}}\n'
+  exit 0
+fi
+if [ "$1" = "connect" ]; then
+  cat >/dev/null
+  printf '{{"result":{{"terminals":[]}}}}\n'
+  exit 0
+fi
+if [ "$1" = "read" ]; then
+  touch "{}"
+  printf '{}\n'
+  exit 0
+fi
+printf '{{}}\n'
+"#,
+            read_flag.display(),
+            canary
+        );
+        std::fs::write(&mock_hc, script).unwrap();
+        std::fs::set_permissions(&mock_hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HostExecEnv {
+            path: format!("{}:/usr/bin:/bin", dir.path().display()),
+            home: Some(dir.path().to_string_lossy().into_owned()),
+            mock_state: None,
+            herdr_bin: None,
+            hc_bin: Some(mock_hc),
+        };
+        let adapter = HcAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), false);
+        let session = adapter.resolve_session(None).unwrap();
+        let parent = VerifiedInstance {
+            instance_id: "inst_parent".into(),
+            session,
+            pane_id: "t_parent".into(),
+            kind: "codex".into(),
+            incarnation: Incarnation {
+                kind: "proc".into(),
+                value: "1:1".into(),
+                source: "hc".into(),
+            },
+        };
+        let spec = SpawnSpec {
+            kind: "claude".into(),
+            cwd: "/tmp".into(),
+            base_name: "gone-child".into(),
+            explicit_name: Some("gone-child".into()),
+            short: None,
+            role: None,
+            args: Vec::new(),
+            context_injection_args: Vec::new(),
+            initial_prompt: None,
+            cli_version: None,
+            hc_scope: None,
+        };
+        let err = adapter.spawn(&parent, &spec).unwrap_err();
+        assert_eq!(err.code, ErrorCode::TargetGone);
+        assert_eq!(err.exit_code, 6);
+        assert_eq!(err.recovery, patmat_core::ErrorRecovery::Terminal);
+        assert!(!err.retry_safe);
+        assert!(err.message.contains("exited right after starting"));
+        assert!(
+            !err.message.contains(canary),
+            "screen canary leaked into error message: {}",
+            err.message
+        );
+        assert!(
+            !read_flag.exists(),
+            "hc spawn immediate exit must NOT invoke `hc read` at all"
+        );
+    }
+
+    #[test]
+    fn hc_normalizes_error_status_to_blocked_and_supports_read_screen_and_interrupt() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let raw = json!({
+            "address": "t_err",
+            "state": "live",
+            "reported": true,
+            "program": {"name": "codex", "pid": std::process::id()},
+            "foreground": {"name": "codex", "pid": std::process::id()},
+            "status": {"app": "codex", "state": "error"},
+            "labels": {"patmat.name": "err-cx"}
+        });
+        let agent = normalize_hc_terminal(&raw, 1000).unwrap();
+        assert_eq!(agent.status, "blocked");
+
+        // Real `hc 0.1.23` reports `"done"` when an agent finishes a turn; preserve `"done"`.
+        let done_raw = json!({
+            "address": "t_done",
+            "state": "live",
+            "reported": true,
+            "program": {"name": "codex", "pid": std::process::id()},
+            "foreground": {"name": "codex", "pid": std::process::id()},
+            "status": {"app": "codex", "state": "done"},
+            "labels": {"patmat.name": "done-cx"}
+        });
+        let done_agent = normalize_hc_terminal(&done_raw, 1000).unwrap();
+        assert_eq!(done_agent.status, "done");
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock_hc = dir.path().join("hc");
+        let log_file = dir.path().join("hc.log");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "{}"
+if [ "$1" = "read" ]; then
+  printf '› \n\n  demo-model · 100%% left · /workspace/demo\n'
+  exit 0
+fi
+if [ "$1" = "interrupt" ]; then
+  if [ "$2" = "t_finished" ]; then
+    printf '{{"error":{{"kind":"finished","message":"t_finished has finished"}}}}\n' >&2
+    exit 11
+  fi
+  printf '{{"ok":true,"result":{{"interrupted":true}}}}\n'
+  exit 0
+fi
+printf '{{"ok":true,"result":{{}}}}\n'
+"#,
+            log_file.display()
+        );
+        std::fs::write(&mock_hc, script).unwrap();
+        std::fs::set_permissions(&mock_hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HostExecEnv {
+            path: format!("{}:/usr/bin:/bin", dir.path().display()),
+            home: Some(dir.path().to_string_lossy().into_owned()),
+            mock_state: None,
+            herdr_bin: None,
+            hc_bin: Some(mock_hc),
+        };
+        let adapter = HcAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), false);
+        assert!(adapter.capabilities().supports_read_screen);
+        assert!(!adapter.capabilities().supports_screen_ansi);
+        assert!(adapter.capabilities().supports_interrupt);
+        let session = adapter.resolve_session(None).unwrap();
+        let addr = HostAddress {
+            session: session.clone(),
+            pane_id: "t_err".into(),
+        };
+        let snap = adapter.read_screen(&addr, 40).unwrap();
+        let assess = snap.assess();
+        assert_eq!(assess.input_state, patmat_core::InputState::Empty);
+        let target = VerifiedInstance {
+            instance_id: "inst_err".into(),
+            session: session.clone(),
+            pane_id: "t_err".into(),
+            kind: "codex".into(),
+            incarnation: Incarnation {
+                kind: "proc".into(),
+                value: "1:1".into(),
+                source: "hc".into(),
+            },
+        };
+        adapter.interrupt(&target).unwrap();
+
+        // Real `hc 0.1.23` returns `kind="finished"` (exit 11) on exited terminals -> TargetGone (exit 6).
+        let finished_target = VerifiedInstance {
+            instance_id: "inst_fin".into(),
+            session,
+            pane_id: "t_finished".into(),
+            kind: "codex".into(),
+            incarnation: Incarnation {
+                kind: "proc".into(),
+                value: "1:2".into(),
+                source: "hc".into(),
+            },
+        };
+        let fin_err = adapter.interrupt(&finished_target).unwrap_err();
+        assert_eq!(fin_err.code, ErrorCode::TargetGone);
+        assert_eq!(fin_err.exit_code, 6);
+        assert_eq!(fin_err.recovery, patmat_core::ErrorRecovery::Terminal);
+        assert!(!fin_err.retry_safe);
+
+        let logged = std::fs::read_to_string(&log_file).unwrap();
+        assert!(
+            logged.lines().any(|line| line == "read t_err"),
+            "max_lines <= 60 must invoke `hc read <addr>` without `--lines`, got:\n{logged}"
+        );
+        assert!(
+            !logged.contains("read t_err --lines"),
+            "max_lines <= 60 must omit `--lines`, got:\n{logged}"
+        );
+        assert!(logged.contains("interrupt t_err --timeout 5 --json"));
+    }
+
+    #[test]
+    fn hc_read_screen_omits_lines_for_visible_window_and_falls_back_on_scrollback_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock_hc = dir.path().join("hc");
+        let log_file = dir.path().join("hc.log");
+        let mode_file = dir.path().join("read_mode");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "{log}"
+if [ "$1" = "read" ]; then
+  addr="$2"
+  mode=$(cat "{mode}" 2>/dev/null || echo ok)
+  has_lines=0
+  if [ "$3" = "--lines" ]; then
+    has_lines=1
+  fi
+  if [ "$has_lines" = "1" ]; then
+    case "$mode" in
+      ok)
+        printf 'history line 1\nhistory line 2\n› Ask Codex to do anything\n'
+        exit 0
+        ;;
+      sleep_timeout)
+        exec /bin/sleep 10
+        ;;
+      json_timeout)
+        printf '{{"error":{{"kind":"timeout","message":"scrollback timed out"}}}}\n' >&2
+        exit 1
+        ;;
+      json_read_failed)
+        printf '{{"error":{{"kind":"read_failed","message":"scrollback read failed"}}}}\n' >&2
+        exit 1
+        ;;
+      not_found)
+        printf '{{"error":{{"kind":"not_found","message":"no terminal %s"}}}}\n' "$addr" >&2
+        exit 1
+        ;;
+      finished)
+        printf '{{"error":{{"kind":"finished","message":"terminal %s exited"}}}}\n' "$addr" >&2
+        exit 11
+        ;;
+      perm_denied_timed_out_text)
+        printf '{{"error":{{"kind":"permission_denied","message":"session timed out for user"}}}}\n' >&2
+        exit 1
+        ;;
+      eperm)
+        printf 'connect: Operation not permitted HC_EPERM_CANARY\n' >&2
+        exit 1
+        ;;
+      incomplete_visible)
+        printf '› Ask Codex to do anything\n[hc] incomplete: older output may be missing\n'
+        exit 0
+        ;;
+      double_fail_canary)
+        printf 'untyped scrollback boom HC_READ_SECRET_CANARY_904\n' >&2
+        exit 1
+        ;;
+    esac
+  else
+    if [ "$mode" = "double_fail_canary" ]; then
+      printf 'untyped visible boom HC_READ_SECRET_CANARY_904\n' >&2
+      exit 1
+    fi
+    if [ "$mode" = "incomplete_visible" ]; then
+      printf '› Ask Codex to do anything\n[hc] incomplete: older output may be missing\n'
+      exit 0
+    fi
+    printf '› Ask Codex to do anything\n\n  GPT-6.3-Astra · Context 0%% used\n'
+    exit 0
+  fi
+fi
+printf '{{}}\n'
+"#,
+            log = log_file.display(),
+            mode = mode_file.display()
+        );
+        std::fs::write(&mock_hc, script).unwrap();
+        std::fs::set_permissions(&mock_hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HostExecEnv {
+            path: format!("{}:/usr/bin:/bin", dir.path().display()),
+            home: Some(dir.path().to_string_lossy().into_owned()),
+            mock_state: None,
+            herdr_bin: None,
+            hc_bin: Some(mock_hc),
+        };
+        let adapter = HcAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), false);
+        let session = adapter.resolve_session(None).unwrap();
+        let addr = HostAddress {
+            session,
+            pane_id: "t_vis".into(),
+        };
+
+        // (a) max_lines <= 60 (including default peek=30, spawn=40, boundary=60) omits `--lines`
+        //     and records `ScreenReadCoverage::VisibleOnly`.
+        std::fs::write(&mode_file, "ok").unwrap();
+        for max_lines in [30usize, 40, 60] {
+            std::fs::write(&log_file, "").unwrap();
+            let snap = adapter.read_screen(&addr, max_lines).unwrap();
+            assert!(snap.raw_ansi.contains("Ask Codex to do anything"));
+            assert_eq!(snap.coverage, ScreenReadCoverage::VisibleOnly);
+            assert_eq!(snap.degradation, None);
+            assert!(!snap.host_reported_incomplete);
+            let logged = std::fs::read_to_string(&log_file).unwrap();
+            assert_eq!(
+                logged.lines().collect::<Vec<_>>(),
+                vec!["read t_vis"],
+                "max_lines={max_lines} must call `hc read t_vis` without `--lines`"
+            );
+        }
+
+        // (a2) `[hc] incomplete:` marker on visible-only read sets `host_reported_incomplete = true`.
+        std::fs::write(&mode_file, "incomplete_visible").unwrap();
+        let snap_inc = adapter.read_screen(&addr, 32).unwrap();
+        assert_eq!(snap_inc.coverage, ScreenReadCoverage::VisibleOnly);
+        assert_eq!(
+            snap_inc.degradation,
+            Some(ScreenReadDegradation::HostReportedIncomplete)
+        );
+        assert!(snap_inc.host_reported_incomplete);
+        std::fs::write(&mode_file, "ok").unwrap();
+
+        // (b) max_lines > 60 (boundary=61 and explicit history=120) passes `--lines N`
+        //     and records `ScreenReadCoverage::ScrollbackRequested`.
+        for max_lines in [61usize, 120] {
+            std::fs::write(&log_file, "").unwrap();
+            let snap = adapter.read_screen(&addr, max_lines).unwrap();
+            assert!(snap.raw_ansi.contains("history line 1"));
+            assert_eq!(snap.coverage, ScreenReadCoverage::ScrollbackRequested);
+            assert_eq!(snap.degradation, None);
+            assert!(!snap.host_reported_incomplete);
+            let logged = std::fs::read_to_string(&log_file).unwrap();
+            assert_eq!(
+                logged.lines().collect::<Vec<_>>(),
+                vec![format!("read t_vis --lines {max_lines}")],
+                "max_lines={max_lines} must pass `--lines {max_lines}`"
+            );
+        }
+
+        // (c1) max_lines > 60 hitting real INSPECT_TIMEOUT falls back once to `hc read <addr>`
+        //      and records `VisibleFallback` + `ScrollbackTimeout`.
+        std::fs::write(&mode_file, "sleep_timeout").unwrap();
+        std::fs::write(&log_file, "").unwrap();
+        let snap_timeout = adapter.read_screen(&addr, 80).unwrap();
+        assert!(snap_timeout.raw_ansi.contains("Ask Codex to do anything"));
+        assert_eq!(snap_timeout.coverage, ScreenReadCoverage::VisibleFallback);
+        assert_eq!(
+            snap_timeout.degradation,
+            Some(ScreenReadDegradation::ScrollbackTimeout)
+        );
+        let logged_timeout = std::fs::read_to_string(&log_file).unwrap();
+        assert_eq!(
+            logged_timeout.lines().collect::<Vec<_>>(),
+            vec!["read t_vis --lines 80", "read t_vis"],
+            "real subprocess timeout on --lines > 60 must fall back once to `hc read t_vis`"
+        );
+
+        // (c2) Structured hc `timeout` and `read_failed` on `--lines > 60` degrade cleanly with
+        //      accurate degradation kinds.
+        for (mode, expected_deg) in [
+            ("json_timeout", ScreenReadDegradation::ScrollbackTimeout),
+            (
+                "json_read_failed",
+                ScreenReadDegradation::ScrollbackReadFailed,
+            ),
+        ] {
+            std::fs::write(&mode_file, mode).unwrap();
+            std::fs::write(&log_file, "").unwrap();
+            let snap = adapter.read_screen(&addr, 90).unwrap();
+            assert!(snap.raw_ansi.contains("Ask Codex to do anything"));
+            assert_eq!(snap.coverage, ScreenReadCoverage::VisibleFallback);
+            assert_eq!(snap.degradation, Some(expected_deg), "mode={mode}");
+            let logged = std::fs::read_to_string(&log_file).unwrap();
+            assert_eq!(
+                logged.lines().collect::<Vec<_>>(),
+                vec!["read t_vis --lines 90", "read t_vis"],
+                "mode={mode} must fall back once to `hc read t_vis`"
+            );
+        }
+
+        // (c3) Definite terminal & permission errors (`not_found`, `finished`, `permission_denied`
+        //      even with `"timed out"` inside error text, and `Operation not permitted`) MUST NOT fallback!
+        for (mode, expected_code) in [
+            ("not_found", ErrorCode::TargetNotFound),
+            ("finished", ErrorCode::TargetGone),
+            ("perm_denied_timed_out_text", ErrorCode::NotAuthorized),
+            ("eperm", ErrorCode::HostUnavailable),
+        ] {
+            std::fs::write(&mode_file, mode).unwrap();
+            std::fs::write(&log_file, "").unwrap();
+            let err = adapter.read_screen(&addr, 90).unwrap_err();
+            assert_eq!(err.code, expected_code, "mode={mode}");
+            assert!(
+                !err.message.contains("HC_EPERM_CANARY"),
+                "raw stderr canary must never leak: {}",
+                err.message
+            );
+            let logged = std::fs::read_to_string(&log_file).unwrap();
+            assert_eq!(
+                logged.lines().collect::<Vec<_>>(),
+                vec!["read t_vis --lines 90"],
+                "mode={mode} must fail immediately without fallback read"
+            );
+        }
+
+        // (c4) Double failure preserves ReadFailed and NEVER leaks raw stderr/screen canary.
+        std::fs::write(&mode_file, "double_fail_canary").unwrap();
+        std::fs::write(&log_file, "").unwrap();
+        let double_err = adapter.read_screen(&addr, 90).unwrap_err();
+        assert_eq!(double_err.code, ErrorCode::ReadFailed);
+        assert!(
+            !double_err.message.contains("HC_READ_SECRET_CANARY_904"),
+            "ReadFailed error must never echo untyped stderr/screen text: {}",
+            double_err.message
+        );
+        let logged_double = std::fs::read_to_string(&log_file).unwrap();
+        assert_eq!(
+            logged_double.lines().collect::<Vec<_>>(),
+            vec!["read t_vis --lines 90", "read t_vis"]
+        );
+    }
+
+    #[test]
+    fn kimi_hc_aliases_truncated_titles_readonly_boundary_and_resolved_launch_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let now = 1_700_000_000_000_i64;
+
+        // 1. Unreported `hc` Kimi aliases & program-corroborated truncated title -> listed read-only,
+        //    canonical `kind == "kimi"`, `status == "unknown"`, NEVER `delivery_eligible`!
+        for (fg, prog) in [
+            ("kimi-code", Some("zsh")),
+            ("kimi-cli", Some("zsh")),
+            ("Kimi Code", Some("zsh")),
+            ("Kimi Cod", Some("/Users/u/.kimi-code/bin/kimi")),
+            ("kimi-cod", Some("kimi-code")),
+            ("kim", Some("kimi-cli")),
+        ] {
+            let term = json!({
+                "address": "t25",
+                "name": "t25",
+                "state": "live",
+                "reported": false,
+                "turn": 1,
+                "pid": 8201,
+                "created_ms": 1_700_000_000_000_i64,
+                "cwd": "/tmp/kimi",
+                "foreground": {"name": fg, "pid": 8201},
+                "program": {"name": prog.unwrap_or("")},
+                "status": null,
+                "labels": {"patmat.name": "kimi-dev", "patmat.short": "Kimi"}
+            });
+            let a = normalize_hc_terminal(&term, now).unwrap();
+            assert!(a.listed, "fg={fg} prog={prog:?} should be listed");
+            assert!(a.identity_verified, "fg={fg} prog={prog:?}");
+            assert!(
+                !a.delivery_eligible,
+                "unreported hc Kimi ({fg}) MUST NOT be delivery_eligible"
+            );
+            assert_eq!(a.kind, "kimi", "fg={fg} prog={prog:?}");
+            assert_eq!(a.status, "unknown", "fg={fg} prog={prog:?}");
+        }
+
+        // Uncorroborated truncated title (zsh program, no reported status) MUST remain unlisted.
+        let uncorroborated = json!({
+            "address": "t26",
+            "state": "live",
+            "reported": false,
+            "pid": 8202,
+            "created_ms": 1_700_000_000_000_i64,
+            "foreground": {"name": "Kimi Cod", "pid": 8202},
+            "program": {"name": "zsh"},
+            "status": null,
+            "labels": {"patmat.name": "spoof"}
+        });
+        let a_bad = normalize_hc_terminal(&uncorroborated, now).unwrap();
+        assert!(!a_bad.listed && !a_bad.identity_verified && !a_bad.delivery_eligible);
+
+        // Reported `hc` Kimi with truncated title (`Kimi Cod` / `kimi-`) and `program.name="zsh"`
+        // corroborated by `status.app="kimi"` MUST normalize `kind` AND `raw["agent"]` to `"kimi"`.
+        for (fg, app) in [("Kimi Cod", "kimi"), ("kimi-", "kimi-code")] {
+            let reported_trunc = json!({
+                "address": "t27",
+                "state": "live",
+                "reported": true,
+                "pid": 8203,
+                "created_ms": 1_700_000_000_000_i64,
+                "foreground": {"name": fg, "pid": 8203},
+                "program": {"name": "zsh"},
+                "status": {"app": app, "state": "idle"},
+                "labels": {"patmat.name": "k-reported-trunc"}
+            });
+            let a_rep = normalize_hc_terminal(&reported_trunc, now).unwrap();
+            assert!(a_rep.listed, "reported trunc fg={fg} app={app}");
+            assert!(a_rep.identity_verified, "reported trunc fg={fg} app={app}");
+            assert!(a_rep.delivery_eligible, "reported trunc fg={fg} app={app}");
+            assert_eq!(a_rep.kind, "kimi", "reported trunc fg={fg} app={app}");
+            assert_eq!(
+                a_rep.raw["agent"], "kimi",
+                "reported trunc fg={fg} app={app}"
+            );
+            assert_eq!(a_rep.status, "idle", "reported trunc fg={fg} app={app}");
+        }
+
+        // Program-corroborated 5-char `kimi-` truncation (unreported) stays listed read-only.
+        let dash_trunc = json!({
+            "address": "t28",
+            "state": "live",
+            "reported": false,
+            "pid": 8204,
+            "created_ms": 1_700_000_000_000_i64,
+            "foreground": {"name": "kimi-", "pid": 8204},
+            "program": {"name": "/Users/demo/.kimi-code/bin/kimi-code"},
+            "status": null,
+            "labels": {"patmat.name": "k-dash-trunc"}
+        });
+        let a_dash = normalize_hc_terminal(&dash_trunc, now).unwrap();
+        assert!(a_dash.listed && a_dash.identity_verified && !a_dash.delivery_eligible);
+        assert_eq!(a_dash.kind, "kimi");
+        assert_eq!(a_dash.raw["agent"], "kimi");
+
+        // 2. Spawning `kimi` on `hc` resolves installed binary path (e.g. `~/.kimi-code/bin/kimi`
+        //    or alias `kimi-code` on PATH) with ZERO hardcoded `--model` flag, preventing short
+        //    4-char `argv[0]` truncation while staying read-only (`readiness == Unknown`).
+        let dir = tempfile::tempdir().unwrap();
+        let fake_home = dir.path().join("home");
+        let kimi_bin = fake_home.join(".kimi-code/bin/kimi-code");
+        std::fs::create_dir_all(kimi_bin.parent().unwrap()).unwrap();
+        std::fs::write(&kimi_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&kimi_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mock_hc = dir.path().join("hc");
+        let log_file = dir.path().join("hc.log");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+if [ "$1" = connect ]; then
+  printf '{{"result":{{"terminals":[]}}}}\n'
+  exit 0
+fi
+if [ "$1" = run ]; then
+  printf '{{"address":"t90"}}\n'
+  exit 0
+fi
+if [ "$1" = wait ]; then
+  exit 0
+fi
+if [ "$1" = get ]; then
+  printf '{{"address":"t90","name":"k-hc","state":"live","reported":false,"parent":"t1","turn":1,"pid":9001,"created_ms":1700000000000,"cwd":"/tmp","program":{{"name":"{}","pid":9001}},"foreground":{{"name":"Kimi Cod","pid":9001}},"status":null,"labels":{{"patmat.name":"k-hc"}}}}\n'
+  exit 0
+fi
+if [ "$1" = read ]; then
+  printf '› Ask Kimi anything...\n'
+  exit 0
+fi
+printf '{{}}\n'
+"#,
+            log_file.display(),
+            kimi_bin.display()
+        );
+        std::fs::write(&mock_hc, script).unwrap();
+        std::fs::set_permissions(&mock_hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HostExecEnv::resolve(
+            &format!("{}:/usr/bin:/bin", dir.path().display()),
+            Some(fake_home.to_str().unwrap()),
+            None,
+            true,
+        );
+        let adapter = HcAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), true);
+        let session = WorkspaceSession {
+            host: HostKind::Hc,
+            session_name: "app".into(),
+            endpoint: "default".into(),
+            host_generation: "mock".into(),
+        };
+        let parent = VerifiedInstance {
+            instance_id: "i_p".into(),
+            session: session.clone(),
+            pane_id: "t1".into(),
+            kind: "codex".into(),
+            incarnation: Incarnation {
+                kind: "process".into(),
+                value: "100:1".into(),
+                source: "hc".into(),
+            },
+        };
+        let spec = SpawnSpec {
+            kind: "kimi".into(),
+            explicit_name: Some("k-hc".into()),
+            base_name: "k-hc".into(),
+            short: None,
+            cwd: "/tmp".into(),
+            role: None,
+            args: Vec::new(),
+            context_injection_args: Vec::new(),
+            initial_prompt: None,
+            cli_version: None,
+            hc_scope: None,
+        };
+
+        let ev = adapter.spawn(&parent, &spec).unwrap();
+        assert!(!ev.reported);
+        assert_eq!(ev.readiness, HostSpawnReadiness::Unknown);
+        assert!(!ev.safe_for_post_start_once);
+        let child = ev.child_agent.expect("child agent present");
+        assert!(child.listed);
+        assert!(child.identity_verified);
+        assert!(!child.delivery_eligible);
+        assert_eq!(child.kind, "kimi");
+
+        let logged = std::fs::read_to_string(&log_file).unwrap();
+        let run_line = logged
+            .lines()
+            .find(|l| l.starts_with("run "))
+            .expect("hc run recorded");
+        assert!(
+            run_line.ends_with(&format!("-- {}", kimi_bin.display())),
+            "hc run should launch resolved Kimi path without hardcoded model flags: {run_line}"
+        );
+        assert!(!run_line.contains("--model"));
+        assert!(!run_line.contains("-m"));
+
+        // 3. Delivering to that unreported `hc` Kimi child MUST fail with CapabilityUnverified
+        //    (exit 12) and emit ZERO `hc send` calls!
+        let target = VerifiedInstance {
+            instance_id: "i_k".into(),
+            session,
+            pane_id: "t90".into(),
+            kind: "kimi".into(),
+            incarnation: child.incarnation.unwrap(),
+        };
+        let deliv_err = adapter
+            .deliver(
+                &target,
+                &Envelope {
+                    marker: "k-msg-1".into(),
+                    target_label: "k-hc".into(),
+                    text: "[pat&mat ask k-msg-1] hi".into(),
+                    seq_before: Some(1),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(deliv_err.code, ErrorCode::CapabilityUnverified);
+        assert_eq!(deliv_err.exit_code, 12);
+        let logged_after = std::fs::read_to_string(&log_file).unwrap();
+        assert!(
+            !logged_after.lines().any(|l| l.starts_with("send ")),
+            "unreported hc Kimi MUST trigger ZERO hc send calls: {logged_after}"
+        );
+    }
+
+    #[test]
+    fn hc_project_progress_and_normalize_ttl_enforce_compact_allowlist() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log_file = dir.path().join("hc.log");
+        let bin = dir.path().join("hc");
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nprintf '{{\"ok\":true}}\\n'\n",
+            log_file.display()
+        );
+        std::fs::write(&bin, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let env = HostExecEnv::resolve(
+            &format!("{}:/usr/bin:/bin", dir.path().display()),
+            None,
+            None,
+            false,
+        );
+        let adapter = HcAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), true);
+        let target = HostAddress {
+            session: WorkspaceSession {
+                host: HostKind::Hc,
+                session_name: "app".into(),
+                endpoint: "default".into(),
+                host_generation: "1:1".into(),
+            },
+            pane_id: "t9".into(),
+        };
+
+        // 1. Non-allowlisted screen text rejected BEFORE calling hc.
+        let bad = ProgressProjectionPatch {
+            instance_id: "i_hc1".into(),
+            turn: 1,
+            revision: 1,
+            label: Some("T1 · SECRET_CANARY_OUT".into()),
+            turn_state: Some("active".into()),
+            waiting_on: Some("child".into()),
+            turn_started_at: Some(1_700_000_000_000),
+            updated_at: 1_700_000_001_000,
+            clear_only: false,
+        };
+        assert!(adapter.project_progress(&target, &bad).is_err());
+        assert!(!log_file.exists());
+
+        // 2. Valid projection & clear patches invoke `hc label` cleanly.
+        let good = ProgressProjectionPatch {
+            instance_id: "i_hc1".into(),
+            turn: 1,
+            revision: 2,
+            label: Some("T1 · working".into()),
+            turn_state: Some("active".into()),
+            waiting_on: Some("child".into()),
+            turn_started_at: Some(1_700_000_000_000),
+            updated_at: 1_700_000_002_000,
+            clear_only: false,
+        };
+        adapter.project_progress(&target, &good).unwrap();
+        adapter
+            .project_progress(&target, &ProgressProjectionPatch::clear(1_700_000_003_000))
+            .unwrap();
+
+        let lines: Vec<String> = std::fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("patmat.instance_id=i_hc1"));
+        assert!(lines[0].contains("patmat.progress_rev=2"));
+        assert!(lines[0].contains("patmat.progress=T1 · working"));
+        assert!(lines[1].contains("patmat.instance_id="));
+        assert!(lines[1].contains("patmat.progress="));
+
+        // 3. `normalize_hc_terminal` projects fresh `patmat.progress*` labels into `tokens` and
+        //    expires stale ones past `DOING_TTL_MS` while retaining `instance_id` for scrubbing.
+        let now = 1_700_000_050_000i64;
+        let fresh_term = json!({
+            "address": "t9",
+            "state": "live",
+            "reported": true,
+            "pid": 9001,
+            "created_ms": 1_700_000_000_000i64,
+            "foreground": {"name": "claude"},
+            "status": {"app": "claude", "state": "working"},
+            "labels": {
+                "patmat.name": "worker",
+                "patmat.instance_id": "i_hc1",
+                "patmat.turn": "1",
+                "patmat.progress_rev": "2",
+                "patmat.progress_at": (now - 1000).to_string(),
+                "patmat.progress": "T1 · working",
+                "patmat.turn_state": "active",
+                "patmat.waiting_on": "child",
+                "patmat.turn_started_at": (now - 5000).to_string()
+            }
+        });
+        let norm_fresh = normalize_hc_terminal(&fresh_term, now).unwrap();
+        assert_eq!(norm_fresh.raw["tokens"]["instance_id"], "i_hc1");
+        assert_eq!(norm_fresh.raw["tokens"]["turn"], "1");
+        assert_eq!(norm_fresh.raw["tokens"]["progress_rev"], "2");
+        assert_eq!(norm_fresh.raw["tokens"]["progress"], "T1 · working");
+        assert_eq!(norm_fresh.raw["tokens"]["waiting_on"], "child");
+
+        let expired_term = json!({
+            "address": "t9",
+            "state": "live",
+            "reported": true,
+            "pid": 9001,
+            "created_ms": 1_700_000_000_000i64,
+            "foreground": {"name": "claude"},
+            "status": {"app": "claude", "state": "idle"},
+            "labels": {
+                "patmat.name": "worker",
+                "patmat.instance_id": "i_old",
+                "patmat.turn": "1",
+                "patmat.progress_rev": "2",
+                "patmat.progress_at": (now - DOING_TTL_MS).to_string(),
+                "patmat.progress": "T1 · working"
+            }
+        });
+        let norm_exp = normalize_hc_terminal(&expired_term, now).unwrap();
+        assert_eq!(norm_exp.raw["tokens"]["instance_id"], "i_old");
+        assert!(norm_exp.raw["tokens"].get("progress").is_none());
+        assert!(norm_exp.raw["tokens"].get("turn").is_none());
+    }
+
+    #[test]
+    fn hc_send_dialog_keys_enforces_allowlist_and_distinguishes_sent_rejected_unknown() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log_file = dir.path().join("hc.log");
+        let mode_file = dir.path().join("mode");
+        let bin = dir.path().join("hc");
+        let script = format!(
+            r#"#!/bin/sh
+echo "$*" >> '{}'
+mode=$(cat '{}' 2>/dev/null || echo ok)
+case "$mode" in
+  ok) printf '{{"ok":true}}\n'; exit 0 ;;
+  finished) printf '{{"error":{{"kind":"finished","message":"terminal exited HOST_ERR_SCREEN_CANARY_LEAK_777"}}}}\n' >&2; exit 11 ;;
+  malformed) printf 'not-json\n'; exit 0 ;;
+  transport) printf 'socket closed\n' >&2; exit 1 ;;
+esac
+"#,
+            log_file.display(),
+            mode_file.display()
+        );
+        std::fs::write(&bin, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let env = HostExecEnv::resolve(
+            &format!("{}:/usr/bin:/bin", dir.path().display()),
+            None,
+            None,
+            false,
+        );
+        let adapter = HcAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), true);
+        let target = VerifiedInstance {
+            instance_id: "i_hc1".into(),
+            session: WorkspaceSession {
+                host: HostKind::Hc,
+                session_name: "app".into(),
+                endpoint: "default".into(),
+                host_generation: "1:1".into(),
+            },
+            pane_id: "t9".into(),
+            kind: "codex".into(),
+            incarnation: Incarnation {
+                kind: "proc".into(),
+                value: "1:1".into(),
+                source: "hc".into(),
+            },
+        };
+
+        assert!(
+            adapter
+                .send_dialog_keys(&target, &["raw;rm".to_string()])
+                .is_err()
+        );
+        assert!(!log_file.exists());
+
+        std::fs::write(&mode_file, "ok").unwrap();
+        assert_eq!(
+            adapter
+                .send_dialog_keys(&target, &["down".into(), "enter".into()])
+                .unwrap(),
+            DialogKeySendOutcome::Sent
+        );
+
+        std::fs::write(&mode_file, "finished").unwrap();
+        match adapter.send_dialog_keys(&target, &["esc".into()]).unwrap() {
+            DialogKeySendOutcome::Rejected(err) => {
+                assert_eq!(err.code, ErrorCode::TargetGone);
+                assert!(
+                    !err.message.contains("HOST_ERR_SCREEN_CANARY_LEAK_777"),
+                    "Rejected error must never echo raw hc stderr message: {}",
+                    err.message
+                );
+            }
+            other => panic!("expected Rejected, got {other:?}"),
+        }
+
+        std::fs::write(&mode_file, "malformed").unwrap();
+        match adapter
+            .send_dialog_keys(&target, &["enter".into()])
+            .unwrap()
+        {
+            DialogKeySendOutcome::Unknown(err) => {
+                assert_eq!(err.code, ErrorCode::OperationUnknown);
+                assert!(!err.retry_safe);
+            }
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+
+        std::fs::write(&mode_file, "transport").unwrap();
+        match adapter
+            .send_dialog_keys(&target, &["enter".into()])
+            .unwrap()
+        {
+            DialogKeySendOutcome::Unknown(err) => {
+                assert_eq!(err.code, ErrorCode::OperationUnknown);
+                assert!(!err.retry_safe);
+            }
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+
+        let logged = std::fs::read_to_string(&log_file).unwrap();
+        assert!(logged.contains("keys t9 down enter --json"));
+        assert!(logged.contains("keys t9 esc --json"));
+    }
+
+    #[test]
+    fn hc_steer_four_states_and_interrupt_turn_outcomes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock_hc = dir.path().join("hc");
+        let send_mode = dir.path().join("send_mode");
+        let intr_mode = dir.path().join("intr_mode");
+        let term_state = dir.path().join("term_status");
+        std::fs::write(&term_state, "idle").unwrap();
+        let script = format!(
+            "#!/bin/sh\n\
+             sm=$(cat '{}' 2>/dev/null || echo started)\n\
+             im=$(cat '{}' 2>/dev/null || echo stopped)\n\
+             st=$(cat '{}' 2>/dev/null || echo idle)\n\
+             if [ \"$1\" = \"get\" ]; then\n\
+               printf '{{\"address\":\"t3\",\"name\":\"rev\",\"state\":\"live\",\"reported\":true,\"turn\":1,\"pid\":999,\"created_ms\":1700000000001,\"cwd\":\"/tmp\",\"foreground\":{{\"name\":\"claude\",\"cwd\":\"/tmp\"}},\"status\":{{\"app\":\"claude\",\"state\":\"%s\"}},\"labels\":{{\"patmat.name\":\"rev\"}}}}\\n' \"$st\"\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"send\" ]; then\n\
+               case \"$sm\" in\n\
+                 started) printf '{{\"started\":true,\"status\":\"%s\",\"turn\":2}}\\n' \"$st\"; exit 0 ;;\n\
+                 false) printf '{{\"started\":false,\"status\":\"%s\",\"turn\":1}}\\n' \"$st\"; exit 0 ;;\n\
+                 null) printf '{{\"started\":null,\"turn\":1}}\\n'; exit 0 ;;\n\
+                 unsupported) printf '{{\"error\":{{\"kind\":\"status_mismatch\",\"message\":\"busy\"}}}}\\n' >&2; exit 1 ;;\n\
+                 blocked) printf '{{\"error\":{{\"kind\":\"blocked\",\"message\":\"prompt\"}}}}\\n' >&2; exit 1 ;;\n\
+               esac\n\
+             fi\n\
+             if [ \"$1\" = \"interrupt\" ]; then\n\
+               case \"$im\" in\n\
+                 stopped) printf '{{\"key\":\"esc\",\"outcome\":\"stopped\"}}\\n'; exit 0 ;;\n\
+                 still_working) printf '{{\"key\":\"esc\",\"outcome\":\"still_working\"}}\\n'; exit 0 ;;\n\
+                 exited) printf '{{\"key\":\"esc\",\"outcome\":\"exited\"}}\\n'; exit 0 ;;\n\
+                 unknown) printf '{{\"key\":\"ctrl+c\",\"outcome\":\"unknown\"}}\\n'; exit 0 ;;\n\
+               esac\n\
+             fi\n\
+             printf '{{\"ok\":true}}\\n'\n",
+            send_mode.display(),
+            intr_mode.display(),
+            term_state.display()
+        );
+        std::fs::write(&mock_hc, script).unwrap();
+        std::fs::set_permissions(&mock_hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HostExecEnv {
+            path: format!("{}:/usr/bin:/bin", dir.path().display()),
+            home: Some(dir.path().to_string_lossy().into_owned()),
+            mock_state: None,
+            herdr_bin: None,
+            hc_bin: Some(mock_hc),
+        };
+        let adapter = HcAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), false);
+        let session = adapter.resolve_session(None).unwrap();
+        let live = adapter
+            .inspect(
+                &HostAddress {
+                    session: session.clone(),
+                    pane_id: "t3".into(),
+                },
+                0,
+            )
+            .unwrap();
+        let target = VerifiedInstance {
+            instance_id: "i_hc".into(),
+            session,
+            pane_id: "t3".into(),
+            kind: "claude".into(),
+            incarnation: live.incarnation.unwrap(),
+        };
+        let env_msg = Envelope {
+            marker: "[pat&mat steer a1]".into(),
+            text: "[pat&mat steer a1] turn=1\nextra".into(),
+            seq_before: Some(1),
+            target_label: "rev".into(),
+        };
+
+        // 1. idle + started:true -> injected; working + started:true -> queued.
+        std::fs::write(&send_mode, "started").unwrap();
+        std::fs::write(&term_state, "idle").unwrap();
+        assert_eq!(
+            adapter.steer(&target, &env_msg, "idle").unwrap().status,
+            SteerStatus::Injected
+        );
+        std::fs::write(&term_state, "working").unwrap();
+        assert_eq!(
+            adapter.steer(&target, &env_msg, "working").unwrap().status,
+            SteerStatus::Queued
+        );
+
+        // 2. status_mismatch -> unsupported; started:false & started:null -> unknown; blocked -> Err(Blocked).
+        std::fs::write(&term_state, "idle").unwrap();
+        std::fs::write(&send_mode, "unsupported").unwrap();
+        assert_eq!(
+            adapter.steer(&target, &env_msg, "idle").unwrap().status,
+            SteerStatus::Unsupported
+        );
+        std::fs::write(&send_mode, "false").unwrap();
+        assert_eq!(
+            adapter.steer(&target, &env_msg, "idle").unwrap().status,
+            SteerStatus::Unknown
+        );
+        std::fs::write(&send_mode, "null").unwrap();
+        assert_eq!(
+            adapter.steer(&target, &env_msg, "idle").unwrap().status,
+            SteerStatus::Unknown
+        );
+        std::fs::write(&send_mode, "blocked").unwrap();
+        assert_eq!(
+            adapter.steer(&target, &env_msg, "idle").unwrap_err().code,
+            ErrorCode::Blocked
+        );
+
+        // 3. hc interrupt_turn parses all four real `hc 0.1.23` outcomes.
+        for (mode, expected) in [
+            ("stopped", HostInterruptOutcome::Stopped),
+            ("still_working", HostInterruptOutcome::StillWorking),
+            ("exited", HostInterruptOutcome::Exited),
+            ("unknown", HostInterruptOutcome::Unknown),
+        ] {
+            std::fs::write(&intr_mode, mode).unwrap();
+            let ev = adapter.interrupt_turn(&target).unwrap();
+            assert_eq!(ev.outcome, expected, "hc interrupt mode={mode}");
+        }
+    }
+
+    #[test]
+    fn x4_hc_error_passthrough_never_leaks_screen_canary_in_steer_deliver_or_classify() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let canary = "HC_X4_SCREEN_CANARY_987654";
+        let dir = tempfile::tempdir().unwrap();
+        let mock_hc = dir.path().join("hc");
+        let send_mode = dir.path().join("send_mode");
+        let script = format!(
+            "#!/bin/sh\n\
+             sm=$(cat '{}' 2>/dev/null || echo blocked)\n\
+             if [ \"$1\" = \"get\" ]; then\n\
+               printf '{{\"address\":\"t3\",\"name\":\"rev\",\"state\":\"live\",\"reported\":true,\"turn\":1,\"pid\":999,\"created_ms\":1700000000001,\"cwd\":\"/tmp\",\"foreground\":{{\"name\":\"claude\",\"cwd\":\"/tmp\"}},\"status\":{{\"app\":\"claude\",\"state\":\"idle\"}},\"labels\":{{\"patmat.name\":\"rev\"}}}}\\n'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"send\" ]; then\n\
+               case \"$sm\" in\n\
+                 blocked) printf '{{\"error\":{{\"kind\":\"blocked\",\"message\":\"screen {canary}\"}}}}\\n' >&2; exit 1 ;;\n\
+                 unsupported) printf '{{\"error\":{{\"kind\":\"status_mismatch\",\"message\":\"screen {canary}\"}}}}\\n' >&2; exit 1 ;;\n\
+                 other) printf '{{\"error\":{{\"kind\":\"finished\",\"message\":\"screen {canary}\"}}}}\\n' >&2; exit 1 ;;\n\
+                 bad_kind) printf '{{\"error\":{{\"kind\":\"bad {canary}\",\"message\":\"screen {canary}\"}}}}\\n' >&2; exit 1 ;;\n\
+                 raw_stderr) printf 'raw stderr dump {canary}\\n' >&2; exit 1 ;;\n\
+               esac\n\
+             fi\n\
+             printf '{{\"ok\":true}}\\n'\n",
+            send_mode.display(),
+            canary = canary,
+        );
+        std::fs::write(&mock_hc, script).unwrap();
+        std::fs::set_permissions(&mock_hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HostExecEnv {
+            path: format!("{}:/usr/bin:/bin", dir.path().display()),
+            home: Some(dir.path().to_string_lossy().into_owned()),
+            mock_state: None,
+            herdr_bin: None,
+            hc_bin: Some(mock_hc),
+        };
+        let adapter = HcAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), false);
+        let session = adapter.resolve_session(None).unwrap();
+        let live = adapter
+            .inspect(
+                &HostAddress {
+                    session: session.clone(),
+                    pane_id: "t3".into(),
+                },
+                0,
+            )
+            .unwrap();
+        let target = VerifiedInstance {
+            instance_id: "i_hc".into(),
+            session,
+            pane_id: "t3".into(),
+            kind: "claude".into(),
+            incarnation: live.incarnation.unwrap(),
+        };
+        let env_msg = Envelope {
+            marker: "[pat&mat steer a1]".into(),
+            text: "check".into(),
+            seq_before: Some(1),
+            target_label: "rev".into(),
+        };
+
+        for mode in ["blocked", "unsupported", "other", "bad_kind", "raw_stderr"] {
+            std::fs::write(&send_mode, mode).unwrap();
+            match adapter.steer(&target, &env_msg, "idle") {
+                Ok(ev) => {
+                    assert!(
+                        !ev.detail.contains(canary),
+                        "hc steer Ok(detail) leaked canary in mode={mode}: {}",
+                        ev.detail
+                    );
+                    assert!(
+                        !ev.host_code.as_deref().unwrap_or("").contains(canary),
+                        "hc steer host_code leaked canary in mode={mode}: {:?}",
+                        ev.host_code
+                    );
+                }
+                Err(err) => {
+                    assert!(
+                        !err.message.contains(canary),
+                        "hc steer Err(message) leaked canary in mode={mode}: {}",
+                        err.message
+                    );
+                }
+            }
+            let deliv = adapter.deliver(&target, &env_msg).unwrap();
+            assert!(
+                !deliv.classification.message.contains(canary),
+                "hc deliver classification leaked canary in mode={mode}: {}",
+                deliv.classification.message
+            );
+            assert!(
+                !deliv
+                    .classification
+                    .host_code
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains(canary),
+                "hc deliver host_code leaked canary in mode={mode}: {:?}",
+                deliv.classification.host_code
+            );
+        }
+
+        // Direct `classify_hc_error` preserves `Operation not permitted` without echoing raw canary.
+        let eperm = classify_hc_error(&format!("connect: Operation not permitted {canary}"));
+        assert_eq!(eperm.code, ErrorCode::HostUnavailable);
+        assert!(eperm.message.contains("Operation not permitted"));
+        assert!(!eperm.message.contains(canary));
     }
 }

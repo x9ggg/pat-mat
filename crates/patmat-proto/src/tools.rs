@@ -3,6 +3,7 @@
 //! Both `patmat-rs mcp` (and any transitional shim) and the contract tests derive tool schemas from
 //! this single source of truth so Bash and Rust never drift.
 
+use patmat_core::projection::{PEEK_DEFAULT_LINES, PEEK_MAX_LINES, PEEK_MIN_LINES};
 use patmat_core::spawn::{SPAWN_KIND_ALIASES, SPAWNABLE_KINDS};
 use serde_json::{Value, json};
 
@@ -29,13 +30,23 @@ pub fn spawn_kind_enum() -> Vec<&'static str> {
     out
 }
 
-/// Ordinary in-host MCP tools for Phase 1 (#6 baseline 7 tools + #12 `doctor` + #9 `get_result`).
+/// Ordinary in-host MCP tools (Phase 1 9 tools + Phase 2 #21 `me` + Phase 2 #23 `list_presets`
+/// + Phase 2 #28 `peek` + Phase 2 #29 `steer`/`stop` + Phase 2 #30 `answer` = 15 tools).
 pub fn ordinary_mcp_tools() -> Value {
     let kinds: Vec<Value> = spawn_kind_enum().into_iter().map(Value::from).collect();
     json!([
         {
+            "name": "me",
+            "description": "Inspect your own verified agent identity, card completeness, workspace session, role type (main/sub-agent), and active sub-agents (strictly read-only, zero side effects).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {}
+            }
+        },
+        {
             "name": "who",
-            "description": "List online agents (full name, label, CLI, status, cwd, role, doing).",
+            "description": "List or search online agents in this workspace session by name, short label, session, directory, role, or current task.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -43,13 +54,38 @@ pub fn ordinary_mcp_tools() -> Value {
                     "json": {
                         "type": "boolean",
                         "description": "Return raw JSON including pane_id."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Optional search terms (space-separated) matched across name, label, session, directory, role, and doing."
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["all", "peers", "mine"],
+                        "default": "all",
+                        "description": "Filter roster visibility: all (default), peers (other Main Agents), or mine (sub-agents you started)."
+                    },
+                    "peers": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Shorthand for scope=\"peers\" (list other Main Agents only)."
+                    },
+                    "mine": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Shorthand for scope=\"mine\" (list sub-agents you started)."
+                    },
+                    "orphans": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "List unreleased orphan/failed spawn reservations and remaining sub-agent concurrency capacity (never auto-kills terminals)."
                     }
                 }
             }
         },
         {
             "name": "card",
-            "description": "Post or update your roster card. Write name, role, doing in the user's language.",
+            "description": "Post or update your roster card. Write name, role, doing in the user's language. Main Agents can optionally pass remember or forget to manage the long-term card for this project/worktree/CLI.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -72,6 +108,16 @@ pub fn ordinary_mcp_tools() -> Value {
                     "doing": {
                         "type": "string",
                         "description": "Current task (empty clears it)."
+                    },
+                    "remember": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Main Agent only: explicitly save full_name, name, and role as the long-term card for this project, worktree, and CLI (never saves doing; forbidden for sub-agents)."
+                    },
+                    "forget": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Main Agent only: clear the saved long-term card for this project, worktree, and CLI (forbidden for sub-agents)."
                     }
                 }
             }
@@ -137,7 +183,7 @@ pub fn ordinary_mcp_tools() -> Value {
         },
         {
             "name": "get_result",
-            "description": "Query the current or historical status and final reply of an ask by id or operation_id, with optional bounded waiting.",
+            "description": "Query the current or historical status and final reply of an ask by id, operation_id, or parent-owned sub-agent child (+ optional turn), with optional bounded waiting.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -146,12 +192,23 @@ pub fn ordinary_mcp_tools() -> Value {
                         "type": "string",
                         "pattern": "^\\S+$",
                         "maxLength": 128,
-                        "description": "Original ask id returned by ask."
+                        "description": "Original ask id returned by ask or spawn."
                     },
                     "operation_id": {
                         "type": "string",
                         "pattern": "^op_[0-9a-f]{32}$",
-                        "description": "Client operation_id when the ask id was not received due to an interrupted request."
+                        "description": "Client operation_id (for ask or spawn) when the ask id was not received due to an interrupted request."
+                    },
+                    "child": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "description": "Sub-agent full name, full_name@pane, pane id, or instance_id (parent-owned only) to query a managed turn."
+                    },
+                    "turn": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional 1-based managed turn number for child (defaults to latest turn when omitted)."
                     },
                     "wait_seconds": {
                         "type": "integer",
@@ -183,16 +240,21 @@ pub fn ordinary_mcp_tools() -> Value {
         },
         {
             "name": "spawn",
-            "description": "Start another CLI as a sub-agent; assign its task with ask afterwards.",
+            "description": "Start another CLI as a sub-agent (directly via kind or using a named sub-agent preset), optionally dispatching an initial prompt as managed turn 1 (async by default, or bounded wait via wait_seconds).",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["kind"],
                 "properties": {
                     "kind": {
                         "type": "string",
                         "enum": kinds,
-                        "description": "Coding agent CLI to start."
+                        "description": "Coding agent CLI to start (required unless preset provides a default kind; overrides preset kind when both are given)."
+                    },
+                    "preset": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64,
+                        "description": "Named sub-agent preset (built-in: review, implement; or user preset from ~/.config/patmat/config.toml)."
                     },
                     "name": {
                         "type": "string",
@@ -216,25 +278,163 @@ pub fn ordinary_mcp_tools() -> Value {
                     "args": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Extra CLI flags (e.g. model choice)."
+                        "description": "Extra CLI flags (e.g. model choice; merged after preset flags and checked against the preset safety baseline)."
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "Optional self-contained initial task prompt delivered as managed turn 1 after startup."
+                    },
+                    "subject": {
+                        "type": "string",
+                        "description": "Optional single-line subject for the initial prompt (turn 1)."
+                    },
+                    "no_prompt": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Explicitly start the sub-agent without dispatching an initial prompt."
+                    },
+                    "wait_seconds": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 3600,
+                        "default": 0,
+                        "description": "Optional bounded wait in seconds for the turn-1 reply when prompt is provided (0 = async default, max 3600)."
+                    }
+                }
+            }
+        },
+        {
+            "name": "steer",
+            "description": "Send supplementary guidance to your own sub-agent during its open managed turn (active or awaiting_reply), continuing the same ask_id and turn. Truthfully reports injected, queued, unsupported, or unknown.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["child", "body"],
+                "properties": {
+                    "child": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "description": "Sub-agent full name, full_name@pane, pane id, or instance_id (parent-owned only)."
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": "Supplementary instruction text in the user's language."
+                    },
+                    "turn": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional expected 1-based managed turn number to prevent steering a different turn."
+                    }
+                }
+            }
+        },
+        {
+            "name": "stop",
+            "description": "Safely interrupt your own sub-agent's current managed turn while keeping its session alive (transitions to stopping before confirming stopped -> interrupted, or unknown on timeout; pass turn + abandon=true to explicitly record abandoned).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["child"],
+                "properties": {
+                    "child": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "description": "Sub-agent full name, full_name@pane, pane id, or instance_id (parent-owned only)."
+                    },
+                    "turn": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional expected 1-based managed turn number (required when abandon=true; prevents late interrupts from affecting a newer turn)."
+                    },
+                    "abandon": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Explicitly close the specified turn as abandoned without claiming confirmed interruption (requires turn)."
+                    },
+                    "timeout_seconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 30,
+                        "default": 5,
+                        "description": "Seconds to wait for stop confirmation (1..=30, default 5)."
                     }
                 }
             }
         },
         {
             "name": "dismiss",
-            "description": "Close a sub-agent you started after verifying its work.",
+            "description": "Close a sub-agent you started after verifying its work, or pass reservation_id to manually release an unreleased orphan spawn reservation without killing any terminal.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["full_name"],
                 "properties": {
                     "full_name": {
-                        "type": "string"
+                        "type": "string",
+                        "description": "Live sub-agent full name, label, or pane id to close (mutually exclusive with reservation_id)."
+                    },
+                    "reservation_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "description": "Unreleased orphan spawn reservation id (from who with orphans=true) to release quota manually without closing any host terminal (mutually exclusive with full_name)."
                     },
                     "force": {
                         "type": "boolean",
-                        "description": "Close even if still working."
+                        "description": "For full_name: close even if still working. For reservation_id: release quota even if the unverified/orphan pane is still present (never kills the pane)."
+                    }
+                }
+            }
+        },
+        {
+            "name": "peek",
+            "description": "Read-only bounded screen preview and live progress/blocking status for a sub-agent you started (default 30 lines, max 200; screen content is never persisted).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["child"],
+                "properties": {
+                    "child": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "description": "Sub-agent full name, full_name@pane, unique label, pane id, or instance_id (parent-owned only)."
+                    },
+                    "lines": {
+                        "type": "integer",
+                        "minimum": PEEK_MIN_LINES,
+                        "maximum": PEEK_MAX_LINES,
+                        "default": PEEK_DEFAULT_LINES,
+                        "description": "Maximum trailing screen lines to return (default 30, max 200)."
+                    }
+                }
+            }
+        },
+        {
+            "name": "answer",
+            "description": "Answer a parent-answerable blocking dialog on a sub-agent you started using the one-time prompt_id and structured choice from peek (never exposes raw keys; login, directory trust, and hooks stay human-handled).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["child", "prompt_id", "choice"],
+                "properties": {
+                    "child": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "description": "Sub-agent full name, full_name@pane, unique label, pane id, or instance_id (parent-owned only)."
+                    },
+                    "prompt_id": {
+                        "type": "string",
+                        "pattern": "^prm_[0-9a-f]{32}$",
+                        "description": "Short-lived one-time prompt_id issued in daemon memory by peek or a previous still_blocked answer."
+                    },
+                    "choice": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 32,
+                        "description": "Structured action from the prompt's allowed_actions (e.g. \"1\", \"2\", \"yes\", \"no\", \"always\", \"cancel\"). Raw key sequences are forbidden."
                     }
                 }
             }
@@ -250,6 +450,27 @@ pub fn ordinary_mcp_tools() -> Value {
                         "type": "boolean",
                         "default": false,
                         "description": "Passive inspection: do not start the daemon or wake host services."
+                    }
+                }
+            }
+        },
+        {
+            "name": "list_presets",
+            "description": "List and validate Main Agent and sub-agent launch presets from ~/.config/patmat/config.toml, showing purpose, permissions, cost hint, expanded args, sources, and allowed/installed/verified status.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "scope": {
+                        "type": "string",
+                        "enum": ["main", "sub", "all"],
+                        "default": "all",
+                        "description": "Filter presets by scope: main, sub, or all."
+                    },
+                    "validate": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Validate ~/.config/patmat/config.toml and report duplicate, type, or safety baseline errors."
                     }
                 }
             }
@@ -338,10 +559,77 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ordinary_tools_include_doctor_get_result_and_exclude_dsh() {
+    fn ordinary_tools_include_me_list_presets_peek_answer_doctor_get_result_and_exclude_dsh() {
         let tools = ordinary_mcp_tools();
         let arr = tools.as_array().unwrap();
-        assert_eq!(arr.len(), 9);
+        assert_eq!(arr.len(), 15);
+        let steer = arr.iter().find(|t| t["name"] == "steer").unwrap();
+        assert_eq!(steer["inputSchema"]["additionalProperties"], false);
+        assert_eq!(steer["inputSchema"]["required"], json!(["child", "body"]));
+        assert_eq!(
+            steer["inputSchema"]["properties"]["child"]["type"],
+            "string"
+        );
+        assert_eq!(steer["inputSchema"]["properties"]["body"]["type"], "string");
+        assert_eq!(
+            steer["inputSchema"]["properties"]["turn"]["type"],
+            "integer"
+        );
+        let stop = arr.iter().find(|t| t["name"] == "stop").unwrap();
+        assert_eq!(stop["inputSchema"]["additionalProperties"], false);
+        assert_eq!(stop["inputSchema"]["required"], json!(["child"]));
+        assert_eq!(stop["inputSchema"]["properties"]["child"]["type"], "string");
+        assert_eq!(stop["inputSchema"]["properties"]["turn"]["type"], "integer");
+        assert_eq!(
+            stop["inputSchema"]["properties"]["abandon"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            stop["inputSchema"]["properties"]["timeout_seconds"]["type"],
+            "integer"
+        );
+        let me = arr.iter().find(|t| t["name"] == "me").unwrap();
+        assert_eq!(me["inputSchema"]["additionalProperties"], false);
+        assert_eq!(me["inputSchema"]["properties"], json!({}));
+        let who = arr.iter().find(|t| t["name"] == "who").unwrap();
+        assert_eq!(who["inputSchema"]["properties"]["query"]["type"], "string");
+        assert_eq!(
+            who["inputSchema"]["properties"]["scope"]["enum"],
+            json!(["all", "peers", "mine"])
+        );
+        assert_eq!(who["inputSchema"]["properties"]["peers"]["type"], "boolean");
+        assert_eq!(who["inputSchema"]["properties"]["mine"]["type"], "boolean");
+        assert_eq!(
+            who["inputSchema"]["properties"]["orphans"]["type"],
+            "boolean"
+        );
+        let dismiss = arr.iter().find(|t| t["name"] == "dismiss").unwrap();
+        assert_eq!(dismiss["inputSchema"]["additionalProperties"], false);
+        assert!(dismiss["inputSchema"].get("required").is_none());
+        assert_eq!(
+            dismiss["inputSchema"]["properties"]["reservation_id"]["type"],
+            "string"
+        );
+        let card = arr.iter().find(|t| t["name"] == "card").unwrap();
+        assert_eq!(card["inputSchema"]["additionalProperties"], false);
+        assert_eq!(
+            card["inputSchema"]["properties"]["remember"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            card["inputSchema"]["properties"]["forget"]["type"],
+            "boolean"
+        );
+        let list_presets = arr.iter().find(|t| t["name"] == "list_presets").unwrap();
+        assert_eq!(list_presets["inputSchema"]["additionalProperties"], false);
+        assert_eq!(
+            list_presets["inputSchema"]["properties"]["scope"]["enum"],
+            json!(["main", "sub", "all"])
+        );
+        assert_eq!(
+            list_presets["inputSchema"]["properties"]["validate"]["type"],
+            "boolean"
+        );
         let doctor = arr.iter().find(|t| t["name"] == "doctor").unwrap();
         assert_eq!(doctor["inputSchema"]["additionalProperties"], false);
         assert_eq!(
@@ -368,10 +656,42 @@ mod tests {
             "string"
         );
         assert_eq!(
+            get_result["inputSchema"]["properties"]["child"]["type"],
+            "string"
+        );
+        assert_eq!(
+            get_result["inputSchema"]["properties"]["turn"]["type"],
+            "integer"
+        );
+        assert_eq!(
             get_result["inputSchema"]["properties"]["wait_seconds"]["maximum"],
             3600
         );
         let spawn = arr.iter().find(|t| t["name"] == "spawn").unwrap();
+        assert_eq!(
+            spawn["inputSchema"]["properties"]["preset"]["type"],
+            "string"
+        );
+        assert_eq!(
+            spawn["inputSchema"]["properties"]["prompt"]["type"],
+            "string"
+        );
+        assert_eq!(
+            spawn["inputSchema"]["properties"]["subject"]["type"],
+            "string"
+        );
+        assert_eq!(
+            spawn["inputSchema"]["properties"]["no_prompt"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            spawn["inputSchema"]["properties"]["wait_seconds"]["maximum"],
+            3600
+        );
+        assert!(
+            spawn["inputSchema"].get("required").is_none(),
+            "spawn kind is optional when preset is provided"
+        );
         let kinds: Vec<&str> = spawn["inputSchema"]["properties"]["kind"]["enum"]
             .as_array()
             .unwrap()
@@ -394,6 +714,56 @@ mod tests {
             "boolean"
         );
         assert_eq!(reply["inputSchema"]["properties"]["to"]["type"], "string");
+
+        let peek = arr.iter().find(|t| t["name"] == "peek").unwrap();
+        assert_eq!(peek["inputSchema"]["additionalProperties"], false);
+        assert_eq!(peek["inputSchema"]["required"], json!(["child"]));
+        assert_eq!(peek["inputSchema"]["properties"]["child"]["type"], "string");
+        assert_eq!(
+            peek["inputSchema"]["properties"]["lines"]["type"],
+            "integer"
+        );
+        assert_eq!(
+            peek["inputSchema"]["properties"]["lines"]["minimum"],
+            PEEK_MIN_LINES
+        );
+        assert_eq!(
+            peek["inputSchema"]["properties"]["lines"]["maximum"],
+            PEEK_MAX_LINES
+        );
+        assert_eq!(
+            peek["inputSchema"]["properties"]["lines"]["default"],
+            PEEK_DEFAULT_LINES
+        );
+
+        let answer = arr.iter().find(|t| t["name"] == "answer").unwrap();
+        assert_eq!(answer["inputSchema"]["additionalProperties"], false);
+        assert_eq!(
+            answer["inputSchema"]["required"],
+            json!(["child", "prompt_id", "choice"])
+        );
+        assert_eq!(
+            answer["inputSchema"]["properties"]["child"]["type"],
+            "string"
+        );
+        assert_eq!(
+            answer["inputSchema"]["properties"]["prompt_id"]["pattern"],
+            "^prm_[0-9a-f]{32}$"
+        );
+        assert_eq!(
+            answer["inputSchema"]["properties"]["choice"]["type"],
+            "string"
+        );
+        assert!(
+            answer["inputSchema"]["properties"].get("keys").is_none(),
+            "MCP answer tool MUST NOT expose unrestricted raw keys"
+        );
+        assert!(
+            answer["inputSchema"]["properties"]
+                .get("raw_keys")
+                .is_none(),
+            "MCP answer tool MUST NOT expose raw_keys"
+        );
     }
 
     #[test]

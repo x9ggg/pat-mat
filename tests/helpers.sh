@@ -20,10 +20,10 @@ stop_sandbox_daemon() {
   if [ -n "${PATMAT_SOCKET:-}" ] && [ -S "$PATMAT_SOCKET" ] && [ -n "${PATMAT_BIN:-}" ] && [ -x "$PATMAT_BIN" ]; then
     # Verify this daemon runs in our isolated test namespace before stopping it (rulings Q28).
     local st=""
-    st=$(PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="$PATMAT_STATE_DIR" PATMAT_SOCKET="$PATMAT_SOCKET" \
+    st=$(PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="$PATMAT_STATE_DIR" PATMAT_SOCKET="$PATMAT_SOCKET" PATMAT_CONFIG_DIR="${PATMAT_CONFIG_DIR:-}" \
       "$PATMAT_BIN" daemon status --json 2>/dev/null || true)
     if [ -n "$st" ] && jq -e --arg sock "$PATMAT_SOCKET" '.ok == true and .data.test_mode == true and .data.socket == $sock' <<<"$st" >/dev/null 2>&1; then
-      PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="$PATMAT_STATE_DIR" PATMAT_SOCKET="$PATMAT_SOCKET" \
+      PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="$PATMAT_STATE_DIR" PATMAT_SOCKET="$PATMAT_SOCKET" PATMAT_CONFIG_DIR="${PATMAT_CONFIG_DIR:-}" \
         "$PATMAT_BIN" daemon stop >/dev/null 2>&1 || true
     fi
   fi
@@ -44,23 +44,25 @@ trap cleanup_sandbox EXIT
 
 new_sandbox() {
   cleanup_sandbox
-  # Scrub inherited host/thread/MCP env so no test leaks the host shell's identity (rulings Q28).
+  # Scrub inherited host/thread/MCP/install env so no test leaks the host shell's identity or paths (rulings Q28).
   unset HERDR_ENV HERDR_PANE_ID HERDR_SOCKET_PATH HERDR_WORKSPACE_ID HERDR_TAB_ID HERDR_BIN_PATH
   unset HC_TERMINAL_ID HC_TERMINAL_SOCKET HC_SCOPE HC_SESSION
-  unset CODEX_THREAD_ID PATMAT_MCP_LOG
+  unset CODEX_THREAD_ID PATMAT_MCP_LOG PATMAT_CONFIG_DIR
+  unset PATMAT_INSTALL_STATE_DIR HERDR_CONFIG_PATH HERDR_APP_HOME PATMAT_HOME PATMAT_REF PATMAT_DRY_RUN PATMAT_SHIM_PATH
 
   TEST_SANDBOX=$(mktemp -d -t patmat-test.XXXXXX)
   MOCK_BIN="$TEST_SANDBOX/bin"
   MOCK_HOME="$TEST_SANDBOX/home"
   MOCK_STATE="$TEST_SANDBOX/state"
   PATMAT_STATE_DIR="$TEST_SANDBOX/daemon-state"
+  PATMAT_CONFIG_DIR="$TEST_SANDBOX/config"
   TEST_SOCK_DIR=$(mktemp -d /private/tmp/pmtest-XXXXXX)
   chmod 700 "$TEST_SOCK_DIR"
   PATMAT_SOCKET="$TEST_SOCK_DIR/d.sock"
   PATMAT_TEST_MODE=1
-  export PATMAT_TEST_MODE PATMAT_STATE_DIR PATMAT_SOCKET
-  mkdir -p "$MOCK_BIN" "$MOCK_HOME" "$MOCK_STATE" "$PATMAT_STATE_DIR"
-  chmod 700 "$PATMAT_STATE_DIR"
+  export PATMAT_TEST_MODE PATMAT_STATE_DIR PATMAT_SOCKET PATMAT_CONFIG_DIR
+  mkdir -p "$MOCK_BIN" "$MOCK_HOME" "$MOCK_STATE" "$PATMAT_STATE_DIR" "$PATMAT_CONFIG_DIR"
+  chmod 700 "$PATMAT_STATE_DIR" "$PATMAT_CONFIG_DIR"
 }
 
 fail() {
@@ -254,6 +256,29 @@ case "${1:-}" in
         ;;
       read)
         cat "$state/screen" 2>/dev/null || true
+        ;;
+      send-keys)
+        target=$1
+        shift
+        printf '%s %s\n' "$target" "$*" >>"$state/send_keys"
+        stop_mode=$(cat "$state/stop_mode" 2>/dev/null || echo stopped)
+        case "$stop_mode" in
+          stopped)
+            if [ -f "$state/agents.json" ]; then
+              tmp=$(mktemp)
+              jq --arg t "$target" '.result.agents |= map(if (.pane_id == $t or .name == $t) then .agent_status = "idle" else . end)' "$state/agents.json" >"$tmp"
+              mv "$tmp" "$state/agents.json"
+            fi
+            printf '{"result":{"ok":true}}\n'
+            ;;
+          stay_working)
+            printf '{"result":{"ok":true}}\n'
+            ;;
+          error)
+            printf '{"error":{"code":"unavailable","message":"send-keys failed"}}\n' >&2
+            exit 1
+            ;;
+        esac
         ;;
       start)
         name=$1
@@ -555,6 +580,38 @@ case "${1:-}" in
     ;;
   wait)
     printf '{"ok":true}\n'
+    ;;
+  interrupt)
+    addr=$2
+    imode=$(cat "$state/interrupt_mode" 2>/dev/null || echo stopped)
+    case "$imode" in
+      stopped)
+        if [ -f "$state/terminals.json" ]; then
+          tmp=$(mktemp)
+          jq --arg a "$addr" '.result.terminals |= map(if .address == $a then .status.state = "idle" else . end)' "$state/terminals.json" >"$tmp"
+          mv "$tmp" "$state/terminals.json"
+        fi
+        printf '{"key":"esc","outcome":"stopped"}\n'
+        ;;
+      still_working)
+        printf '{"key":"esc","outcome":"still_working"}\n'
+        ;;
+      unknown)
+        printf '{"key":"ctrl+c","outcome":"unknown"}\n'
+        ;;
+      exited)
+        if [ -f "$state/terminals.json" ]; then
+          tmp=$(mktemp)
+          jq --arg a "$addr" '.result.terminals |= map(if .address == $a then .state = "exited" else . end)' "$state/terminals.json" >"$tmp"
+          mv "$tmp" "$state/terminals.json"
+        fi
+        printf '{"key":"esc","outcome":"exited"}\n'
+        ;;
+      finished)
+        printf '{"error":{"kind":"finished","message":"%s has finished"}}\n' "$addr" >&2
+        exit 11
+        ;;
+    esac
     ;;
   kill)
     addr=$2

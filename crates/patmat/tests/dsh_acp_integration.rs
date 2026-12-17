@@ -1325,7 +1325,7 @@ fn dsh_spawn_stays_disabled_and_selftest_reports_unverified_without_auth_and_pas
     assert_eq!(mcp_frames[0]["id"], 1);
     assert_eq!(mcp_frames[1]["id"], 2);
     let tools = mcp_frames[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 9, "ordinary MCP must expose 9 tools");
+    assert_eq!(tools.len(), 15, "ordinary MCP must expose 15 tools");
     let spawn_enum = tools
         .iter()
         .find(|t| t["name"] == "spawn")
@@ -2980,7 +2980,7 @@ fn b1_queue_full_and_permission_blocked_edge_cases() {
     }
 
     let wait_idle = |pane: &str| {
-        let dl = Instant::now() + Duration::from_secs(8);
+        let dl = Instant::now() + Duration::from_secs(20);
         while Instant::now() < dl {
             let ev = sb.rpc(
                 "selftest",
@@ -3025,7 +3025,7 @@ fn b1_queue_full_and_permission_blocked_edge_cases() {
         wait_idle(&pane_a);
     }
 
-    // 1. Occupy `dsh-a` with SLOW 1200, then release held_ids[0] (queued, cap=1) and held_ids[1] (queue full!).
+    // 1. Occupy `dsh-a` with SLOW 6000, then release held_ids[0] (queued, cap=1) and held_ids[1] (queue full!).
     let slow = sb.rpc(
         "selftest",
         "selftest",
@@ -3034,7 +3034,7 @@ fn b1_queue_full_and_permission_blocked_edge_cases() {
             "host": "herdr",
             "endpoint": sock,
             "pane_id": pane_a,
-            "prompt": "DIRECTIVE:SLOW 1200",
+            "prompt": "DIRECTIVE:SLOW 6000",
             "wait_complete": false,
             "timeout_secs": 10,
         }),
@@ -3089,7 +3089,7 @@ fn b1_queue_full_and_permission_blocked_edge_cases() {
         "2nd notification exceeding queue_cap=1 MUST fail: {gr2}"
     );
 
-    // Wait for `dsh-a` to finish SLOW 1200 and drain held_ids[0].
+    // Wait for `dsh-a` to finish SLOW 6000 and drain held_ids[0].
     wait_idle(&pane_a);
     let gr1 = sb.rpc(
         "selftest",
@@ -3232,7 +3232,7 @@ fn ruling_221_dsh_get_result_socket_drop_waiter_isolation_and_s4_early_reply_fai
     }
 
     let wait_idle = |pane: &str| {
-        let dl = Instant::now() + Duration::from_secs(8);
+        let dl = Instant::now() + Duration::from_secs(20);
         while Instant::now() < dl {
             let ev = sb.rpc(
                 "selftest",

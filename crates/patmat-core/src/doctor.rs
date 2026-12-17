@@ -290,7 +290,7 @@ pub const TESTED_VERSION_BASELINES: &[TestedVersionEntry] = &[
         observed_version: None,
         evidence: BaselineEvidence::Untested,
         evidence_ref: "README.md",
-        evidence_note: "no Phase 1 functional verification record",
+        evidence_note: "Phase 2 extension; no live round-trip verification record (does not count toward the initial 9 clients)",
     },
     TestedVersionEntry {
         component: "gemini",
@@ -509,8 +509,13 @@ fn selftest_hint_for_component(component: &str) -> String {
             "Run patmat selftest --host <herdr|hc> --client dsh when authorized (never uses pane-input)."
                 .to_string()
         }
-        "kimi" | "gemini" => {
-            format!("{component} has no Phase 1 verification record; verify behavior manually before relying on it.")
+        "kimi" => {
+            "kimi is a Phase 2 extension with no live verification record (UNVERIFIED); verify discovery, spawn, and reply manually with a real kimi CLI before relying on it."
+                .to_string()
+        }
+        "gemini" => {
+            "gemini has no Phase 1 verification record; verify behavior manually before relying on it."
+                .to_string()
         }
         other => format!("Run patmat selftest --host <herdr|hc> --client {other} when authorized."),
     }
@@ -858,12 +863,19 @@ impl DoctorCheck {
     }
 }
 
+/// Relative repository path to the on-demand troubleshooting reference document (Issue #33).
+pub const TROUBLESHOOTING_DOC_REL: &str = "docs/troubleshooting.md";
+
 /// Complete layered `doctor` diagnostic report (rulings Q26).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoctorReport {
     pub may_start_daemon: bool,
     pub may_start_host: bool,
     pub checks: Vec<DoctorCheck>,
+    /// On-demand reference path to the troubleshooting guide, populated ONLY when one or more
+    /// checks failed, warned, or reported unknown (Issue #33).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub troubleshooting_doc: Option<String>,
 }
 
 impl DoctorReport {
@@ -1000,6 +1012,10 @@ impl DoctorReport {
             }
         }
 
+        if let Some(doc) = &self.troubleshooting_doc {
+            lines.push(format!("Troubleshooting reference: {doc}"));
+        }
+
         lines.join("\n")
     }
 }
@@ -1045,16 +1061,19 @@ mod tests {
                     "Running outside a host.",
                 ),
             ],
+            troubleshooting_doc: Some(TROUBLESHOOTING_DOC_REL.to_string()),
         };
         assert!(!report.has_failures());
         assert_eq!(report.exit_code(), 0);
         let env = report.to_json_envelope();
         assert_eq!(env["ok"], true);
         assert_eq!(env["warnings"].as_array().unwrap().len(), 2);
+        assert_eq!(env["data"]["troubleshooting_doc"], TROUBLESHOOTING_DOC_REL);
         let txt = report.render_text();
         assert!(txt.contains("passive check (--no-start"));
         assert!(txt.contains("ok  patmat 0.1.0"));
         assert!(txt.contains("All set."));
+        assert!(txt.contains("Troubleshooting reference: docs/troubleshooting.md"));
     }
 
     #[test]
@@ -1072,6 +1091,7 @@ mod tests {
                 .with_code("missing_pane")
                 .with_next_step("Start inside a herdr pane."),
             ],
+            troubleshooting_doc: Some(TROUBLESHOOTING_DOC_REL.to_string()),
         };
         assert!(report.has_failures());
         assert_eq!(report.exit_code(), 1);
@@ -1083,7 +1103,29 @@ mod tests {
         assert_eq!(env["error"]["host"], "herdr");
         assert_eq!(env["error"]["target"], "herdr");
         assert_eq!(env["error"]["next_step"], "Start inside a herdr pane.");
-        assert!(report.render_text().contains("may start the patmat daemon"));
+        assert_eq!(env["data"]["troubleshooting_doc"], TROUBLESHOOTING_DOC_REL);
+        let txt = report.render_text();
+        assert!(txt.contains("may start the patmat daemon"));
+        assert!(txt.contains("Troubleshooting reference: docs/troubleshooting.md"));
+    }
+
+    #[test]
+    fn clean_report_omits_troubleshooting_reference() {
+        let report = DoctorReport {
+            may_start_daemon: false,
+            may_start_host: false,
+            checks: vec![DoctorCheck::new(
+                DoctorLayer::Version,
+                "patmat",
+                CheckStatus::Pass,
+                "patmat 0.1.0",
+            )],
+            troubleshooting_doc: None,
+        };
+        let env = report.to_json_envelope();
+        assert!(env["data"].get("troubleshooting_doc").is_none());
+        let txt = report.render_text();
+        assert!(!txt.contains("Troubleshooting reference:"));
     }
 
     #[test]
@@ -1241,7 +1283,36 @@ mod tests {
         let kimi = evaluate_component_version("kimi", Some("kimi 0.4.0"), None);
         assert_eq!(kimi.status, CheckStatus::Warn);
         assert_eq!(kimi.version_status, Some(VersionStatus::Unverified));
+        assert_eq!(kimi.compatibility, Some(CompatStatus::Unverified));
         assert_eq!(kimi.evidence, Some(BaselineEvidence::Untested));
+        assert_eq!(kimi.tested_version, None);
+
+        for (raw, expected) in [
+            ("kimi-code 1.16.2", "1.16.2"),
+            ("kimi-cli, version 0.58.0", "0.58.0"),
+            ("Kimi Code v1.15.0", "1.15.0"),
+            ("kimi 1.15.0-beta.1", "1.15.0-beta.1"),
+        ] {
+            let chk = evaluate_component_version(
+                "kimi",
+                Some(raw),
+                Some("/Users/demo/.kimi-code/bin/kimi".into()),
+            );
+            assert_eq!(chk.status, CheckStatus::Warn, "raw={raw}");
+            assert_eq!(chk.version.as_deref(), Some(expected), "raw={raw}");
+            assert_eq!(chk.version_status, Some(VersionStatus::Unverified));
+            assert_eq!(chk.compatibility, Some(CompatStatus::Unverified));
+            assert_eq!(chk.evidence, Some(BaselineEvidence::Untested));
+            assert_eq!(chk.tested_version, None);
+            assert_eq!(chk.path.as_deref(), Some("/Users/demo/.kimi-code/bin/kimi"));
+        }
+        let kimi_unparseable = evaluate_component_version("kimi", Some("kimi dev-build"), None);
+        assert_eq!(kimi_unparseable.status, CheckStatus::Unknown);
+        assert_eq!(
+            kimi_unparseable.version_status,
+            Some(VersionStatus::Unknown)
+        );
+        assert_eq!(kimi_unparseable.evidence, Some(BaselineEvidence::Untested));
 
         // 4. Version read/parse failure -> unknown (non-blocking).
         let unreadable = evaluate_component_version("herdr", None, None);
@@ -1283,6 +1354,7 @@ mod tests {
                 unparseable,
                 dsh_ordinary,
             ],
+            troubleshooting_doc: None,
         };
         assert!(!report.has_failures());
         assert_eq!(report.exit_code(), 0);

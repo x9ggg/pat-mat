@@ -40,7 +40,10 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
-use crate::cli::{durable_ask_lookup_args, enrich_wait_error_for_known_ask};
+use crate::cli::{
+    ResultOutputMode, durable_ask_lookup_args, emit_cli_get_result,
+    enrich_wait_error_for_known_ask, want_json_flag,
+};
 use crate::client::{CancelToken, CancellableCall, DaemonClient};
 use crate::paths::{RuntimePaths, ensure_private_dir};
 use crate::sys::random_16;
@@ -2705,8 +2708,17 @@ pub fn run_manage(args: &[String]) -> i32 {
         return err.exit_code;
     }
 
+    if matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        print_manage_help("manage");
+        return 0;
+    }
+
     // Q21 L1956: Explicitly reject `--yes` bypass everywhere in `patmat manage`.
-    if args.iter().any(|a| a == "--yes" || a == "-y") {
+    if args
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a == "--yes" || a == "-y")
+    {
         let err = PatmatError::new(
             ErrorCode::Usage,
             "management authentication cannot be bypassed with --yes",
@@ -2730,11 +2742,134 @@ pub fn run_manage(args: &[String]) -> i32 {
                     "manage: unknown subcommand {other} (expected who, ask, result, pair, connections, revoke)"
                 ),
             )
+            .with_next_step("Run `patmat manage --help` for usage.")
             .normalized();
             eprintln!("{}", err.cli_text());
             err.exit_code
         }
     }
+}
+
+fn print_manage_help(sub: &str) {
+    let text = match sub {
+        "manage" => "\
+usage: patmat manage <who|ask|result|pair|connections|revoke> [options]
+
+Explicit cross-session management CLI (works in plain terminals and inside herdr/Herdr app
+without borrowing any pane's agent identity). Every live operation requires local macOS user
+authentication (Touch ID / password); `--yes` bypass is forbidden.
+
+Subcommands:
+  who          List live agents across all workspace sessions
+  ask          Ask a live agent across sessions (UTF-8 body on stdin)
+  result       Query status/reply of a management ask by `<id>` or `--operation`
+  pair         Pair a macOS Desktop app for `patmat-manage` MCP access
+  connections  List paired/revoked Desktop management clients and active connections
+  revoke       Revoke a paired Desktop management client's credentials
+
+Run `patmat manage <subcommand> --help` for options, `--` rules, and common failures.
+Common failures:
+  exit 2 (usage)        `--yes` / `-y` passed (forbidden for management auth)
+  exit 9 (auth_denied)  Local user authentication cancelled or failed",
+
+        "who" => "\
+usage: patmat manage who [--json] [--help]
+
+List live agents across all local `herdr` and `hc` workspace sessions (requires local user auth).
+
+Options:
+  --json      Emit structured JSON output
+  --          End option parsing (no positional arguments accepted)
+  -h, --help  Show this help message (never triggers auth)
+
+Common failures:
+  exit 9 (auth_denied)  Local user authentication cancelled",
+
+        "ask" => "\
+usage: patmat manage ask <target> [-s SUBJECT] [--wait SECONDS] [--body-only | --json] [--help] <<'EOF'
+  <UTF-8 message body>
+EOF
+
+Send a cross-session management ask to `<target>` (e.g. `herdr/default/db` or `hc/app/api`).
+Requires local user authentication; never borrows a pane's agent identity.
+
+Stdin body specification:
+  The message body MUST be valid UTF-8 on non-TTY stdin (prefer `<<'EOF'`).
+
+Options:
+  -s, --subject TEXT    Explicit single-line subject
+  --wait, --timeout S   Wait up to S seconds (0..=3600) for a reply
+  --body-only           With `--wait S` (S > 0), print ONLY the reply body to stdout
+  --json                Emit structured JSON output (mutually exclusive with --body-only)
+  --                    End option parsing; next argument is `<target>`
+  -h, --help            Show this help message (never reads stdin or triggers auth)
+
+Common failures:
+  exit 2 (usage)            Stdin is a TTY, `--yes` passed, or `--body-only` without `--wait`
+  exit 5 (ambiguous_target) Disambiguate target using session-qualified address
+  exit 9 (auth_denied)      Local user authentication cancelled",
+
+        "result" => "\
+usage: patmat manage result <id> [--wait SECONDS] [--body-only | --json] [--help]
+       patmat manage result --operation <operation_id> [--wait SECONDS] [--body-only | --json] [--help]
+
+Query the status and reply of a management ask (requires local user auth).
+
+Options:
+  --operation OP_ID     Look up by `op_<hex>` operation ID
+  --wait, --timeout S   Wait up to S seconds (0..=3600) for a reply
+  --body-only           Print ONLY the reply body to stdout (exit 14 if no reply)
+  --json                Emit structured JSON output (mutually exclusive with --body-only)
+  --                    End option parsing; next argument is `<id>`
+  -h, --help            Show this help message (never triggers auth)
+
+Common failures:
+  exit 5 (request_expired) Ask expired past configured retention window
+  exit 9 (auth_denied)     Local user authentication cancelled
+  exit 14 (no_reply)       With `--body-only`, ask has not received a reply yet",
+
+        "pair" => "\
+usage: patmat manage pair <antigravity-desktop|codex-desktop|deepseek-desktop|claude-desktop> --app <absolute-app-bundle-path> [--json] [--help]
+
+Pair a macOS Desktop app by verifying its bundle signature and storing a private `0600` credential
+under `~/.local/state/patmat/credentials/` (never written to shared Desktop configs).
+
+Options:
+  --app PATH  Absolute path to the macOS `.app` bundle
+  --json      Emit structured JSON output
+  --          End option parsing; next argument is `<client-id>`
+  -h, --help  Show this help message (never triggers auth)
+
+Common failures:
+  exit 2 (invalid_argument) Unknown desktop client ID or relative `--app` path
+  exit 9 (auth_denied)      Local user authentication cancelled or bundle signature invalid",
+
+        "connections" => "\
+usage: patmat manage connections [--json] [--help]
+
+List paired/revoked Desktop management clients and active connections (requires local user auth).
+
+Options:
+  --json      Emit structured JSON output
+  --          End option parsing (no positional arguments accepted)
+  -h, --help  Show this help message (never triggers auth)",
+
+        "revoke" => "\
+usage: patmat manage revoke <client-id> [--json] [--help]
+
+Revoke a paired Desktop management client and remove its active credential (requires local user auth).
+
+Options:
+  --json      Emit structured JSON output
+  --          End option parsing; next argument is `<client-id>`
+  -h, --help  Show this help message (never triggers auth)
+
+Common failures:
+  exit 9 (auth_denied)  Local user authentication cancelled",
+
+        _ => "Run `patmat manage --help` for usage.",
+    };
+    println!("{text}");
 }
 
 fn authorize_cli_on_connection(
@@ -2750,19 +2885,34 @@ fn authorize_cli_on_connection(
 }
 
 fn run_manage_who(args: &[String]) -> i32 {
+    let want_json_hint = want_json_flag(args);
     let mut as_json = false;
+    let mut after_sep = false;
     for a in args {
-        match a.as_str() {
-            "--json" => as_json = true,
-            other => {
-                let err = PatmatError::new(
-                    ErrorCode::Usage,
-                    format!("manage who: unknown argument {other}"),
-                );
-                print_manage_err(&err, as_json);
-                return err.exit_code;
+        if !after_sep {
+            match a.as_str() {
+                "--" => {
+                    after_sep = true;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    print_manage_help("who");
+                    return 0;
+                }
+                "--json" => {
+                    as_json = true;
+                    continue;
+                }
+                _ => {}
             }
         }
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            format!("manage who: unknown argument {a}"),
+        )
+        .with_next_step("Run `patmat manage who --help` for usage.");
+        print_manage_err(&err, want_json_hint);
+        return err.exit_code;
     }
 
     let paths = match RuntimePaths::resolve() {
@@ -2817,89 +2967,129 @@ fn run_manage_who(args: &[String]) -> i32 {
 }
 
 fn run_manage_ask(args: &[String]) -> i32 {
-    let want_json_hint = args.iter().any(|a| a == "--json");
+    let want_json_hint = want_json_flag(args);
     let mut as_json = false;
+    let mut body_only = false;
     let mut subject: Option<String> = None;
     let mut wait_seconds: Option<u64> = None;
     let mut target: Option<String> = None;
+    let mut after_sep = false;
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--json" => {
-                as_json = true;
-                i += 1;
-            }
-            "-s" | "--subject" => {
-                if i + 1 >= args.len() {
-                    let err = PatmatError::new(ErrorCode::Usage, "-s/--subject needs a value");
-                    print_manage_err(&err, want_json_hint);
-                    return err.exit_code;
+        if !after_sep {
+            match args[i].as_str() {
+                "--" => {
+                    after_sep = true;
+                    i += 1;
+                    continue;
                 }
-                subject = Some(args[i + 1].clone());
-                i += 2;
-            }
-            "--wait" | "--timeout" => {
-                let flag = args[i].as_str();
-                if i + 1 >= args.len() {
-                    let err = PatmatError::new(ErrorCode::Usage, format!("{flag} needs a value"));
-                    print_manage_err(&err, want_json_hint);
-                    return err.exit_code;
+                "-h" | "--help" => {
+                    print_manage_help("ask");
+                    return 0;
                 }
-                match parse_wait_seconds(flag, &args[i + 1]) {
-                    Ok(v) => wait_seconds = Some(v),
-                    Err(err) => {
+                "--json" => {
+                    as_json = true;
+                    i += 1;
+                    continue;
+                }
+                "--body-only" => {
+                    body_only = true;
+                    i += 1;
+                    continue;
+                }
+                "-s" | "--subject" => {
+                    if i + 1 >= args.len() {
+                        let err = PatmatError::new(ErrorCode::Usage, "-s/--subject needs a value");
                         print_manage_err(&err, want_json_hint);
                         return err.exit_code;
                     }
+                    subject = Some(args[i + 1].clone());
+                    i += 2;
+                    continue;
                 }
-                i += 2;
-            }
-            other if other.starts_with('-') => {
-                let err = PatmatError::new(
-                    ErrorCode::Usage,
-                    format!("manage ask: unknown argument {other}"),
-                );
-                print_manage_err(&err, want_json_hint);
-                return err.exit_code;
-            }
-            pos => {
-                if target.is_some() {
+                "--wait" | "--timeout" => {
+                    let flag = args[i].as_str();
+                    if i + 1 >= args.len() {
+                        let err =
+                            PatmatError::new(ErrorCode::Usage, format!("{flag} needs a value"));
+                        print_manage_err(&err, want_json_hint);
+                        return err.exit_code;
+                    }
+                    match parse_wait_seconds(flag, &args[i + 1]) {
+                        Ok(v) => wait_seconds = Some(v),
+                        Err(err) => {
+                            print_manage_err(&err, want_json_hint);
+                            return err.exit_code;
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                other if other.starts_with('-') => {
                     let err = PatmatError::new(
                         ErrorCode::Usage,
-                        "usage: patmat manage ask <target> [-s SUBJECT] [--wait SECONDS] [--json] <<'EOF' ...",
-                    );
+                        format!("manage ask: unknown argument {other}"),
+                    )
+                    .with_next_step("Run `patmat manage ask --help` for usage.");
                     print_manage_err(&err, want_json_hint);
                     return err.exit_code;
                 }
-                target = Some(pos.to_string());
-                i += 1;
+                _ => {}
             }
         }
+        if target.is_some() {
+            let err = PatmatError::new(
+                ErrorCode::Usage,
+                "usage: patmat manage ask <target> [-s SUBJECT] [--wait SECONDS] [--body-only | --json] <<'EOF' ...",
+            );
+            print_manage_err(&err, want_json_hint);
+            return err.exit_code;
+        }
+        target = Some(args[i].clone());
+        i += 1;
+    }
+
+    let mode = match ResultOutputMode::from_flags(as_json, body_only) {
+        Ok(m) => m,
+        Err(err) => {
+            print_manage_err(&err, false);
+            return err.exit_code;
+        }
+    };
+    let wait_secs = wait_seconds.unwrap_or(0);
+    if mode.is_body_only() && wait_secs == 0 {
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            "manage ask: --body-only requires --wait SECONDS (with SECONDS > 0)",
+        )
+        .with_stage("input");
+        print_manage_err(&err, false);
+        return err.exit_code;
     }
 
     let Some(to) = target else {
         let err = PatmatError::new(
             ErrorCode::Usage,
-            "usage: patmat manage ask <target> [-s SUBJECT] [--wait SECONDS] [--json] <<'EOF' ...",
+            "usage: patmat manage ask <target> [-s SUBJECT] [--wait SECONDS] [--body-only | --json] <<'EOF' ...",
         );
-        print_manage_err(&err, as_json);
+        print_manage_err(&err, mode.is_json());
         return err.exit_code;
     };
     if let Err(err) = parse_management_target(&to) {
-        print_manage_err(&err, as_json);
+        print_manage_err(&err, mode.is_json());
         return err.exit_code;
     }
 
     let body = match read_manage_stdin_body() {
         Ok(b) => b,
         Err(err) => {
-            print_manage_err(&err, as_json);
+            print_manage_err(&err, mode.is_json());
             return err.exit_code;
         }
     };
     if let Err(err) = normalize_body(&body) {
-        print_manage_err(&err, as_json);
+        print_manage_err(&err, mode.is_json());
         return err.exit_code;
     }
 
@@ -2908,14 +3098,14 @@ fn run_manage_ask(args: &[String]) -> i32 {
     let paths = match RuntimePaths::resolve() {
         Ok(p) => p,
         Err(err) => {
-            print_manage_err(&err, as_json);
+            print_manage_err(&err, mode.is_json());
             return err.exit_code;
         }
     };
     let mut client = match DaemonClient::connect_or_start(&paths, ClientKind::ManageCli) {
         Ok(c) => c,
         Err(err) => {
-            print_manage_err(&err, as_json);
+            print_manage_err(&err, mode.is_json());
             return err.exit_code;
         }
     };
@@ -2928,13 +3118,13 @@ fn run_manage_ask(args: &[String]) -> i32 {
     ) {
         Ok(r) => r,
         Err(err) => {
-            print_manage_err(&err, as_json);
+            print_manage_err(&err, mode.is_json());
             return err.exit_code;
         }
     };
     let Some(grant_id) = auth_res.grant_id else {
         let err = PatmatError::new(ErrorCode::AuthDenied, "daemon returned no CLI grant");
-        print_manage_err(&err, as_json);
+        print_manage_err(&err, mode.is_json());
         return err.exit_code;
     };
 
@@ -2957,7 +3147,7 @@ fn run_manage_ask(args: &[String]) -> i32 {
             // (`blocked` / `delivery_failed`) or exit 7 (`delivery_unknown` / `operation_unknown`),
             // query the durable `RequestRecord` read-only on the same authorized connection/grant
             // (never fabricating `"data"` pre-persist and never resending `ask`).
-            let durable_record = if as_json {
+            let durable_record = if mode.is_json() {
                 durable_ask_lookup_args(&err).and_then(|lookup_args| {
                     let get_params = ManageGetResultParams {
                         auth: ManagementAuth::Cli {
@@ -2982,15 +3172,14 @@ fn run_manage_ask(args: &[String]) -> i32 {
                 println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
                 eprintln!("{}", err.cli_text());
             } else {
-                print_manage_err(&err, as_json);
+                print_manage_err(&err, mode.is_json());
             }
             return err.exit_code;
         }
     };
 
-    let wait_secs = wait_seconds.unwrap_or(0);
     if wait_secs == 0 {
-        if as_json {
+        if mode.is_json() {
             let doc = json!({ "ok": true, "data": ask_res.record, "warnings": [] });
             println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
         } else {
@@ -2999,10 +3188,11 @@ fn run_manage_ask(args: &[String]) -> i32 {
         return 0;
     }
 
-    // Q16 L1523 & Q21 L1941: Print admitted ask ID before blocking; reuse the same operation
-    // authorization on the same IPC connection for this ask's bounded wait.
+    // Q16 L1523, Q21 L1941 & Phase 2 #26: Print admitted ask ID before blocking in text mode;
+    // keep stdout clean on `--json` and `--body-only`. Reuse the same operation authorization on
+    // the same IPC connection for this ask's bounded wait.
     let ask_id = ask_res.record.id.clone();
-    if !as_json {
+    if mode == ResultOutputMode::Text {
         println!("{}", format_manage_ask_line(&ask_res));
         let _ = std::io::stdout().flush();
     }
@@ -3012,6 +3202,8 @@ fn run_manage_ask(args: &[String]) -> i32 {
         args: GetResultArgs {
             id: Some(ask_id.clone()),
             operation_id: None,
+            child: None,
+            turn: None,
             wait_seconds: wait_secs,
         },
     };
@@ -3023,10 +3215,10 @@ fn run_manage_ask(args: &[String]) -> i32 {
         None,
         manage_interrupted,
     ) {
-        CancellableCall::Ok(res) => emit_cli_manage_get_result(&res, as_json),
+        CancellableCall::Ok(res) => emit_cli_get_result(&res, mode),
         CancellableCall::Err(err) => {
             let err = enrich_wait_error_for_known_ask(err, &ask_res.record);
-            if as_json {
+            if mode.is_json() {
                 let doc = json!({ "ok": false, "data": ask_res.record, "error": err });
                 println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
                 eprintln!("{}", err.cli_text());
@@ -3045,71 +3237,101 @@ fn run_manage_ask(args: &[String]) -> i32 {
 }
 
 fn run_manage_result(args: &[String]) -> i32 {
-    let want_json_hint = args.iter().any(|a| a == "--json");
+    let want_json_hint = want_json_flag(args);
     let mut as_json = false;
+    let mut body_only = false;
     let mut id: Option<String> = None;
     let mut operation_id: Option<String> = None;
     let mut wait_seconds: Option<u64> = None;
+    let mut after_sep = false;
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--json" => {
-                as_json = true;
-                i += 1;
-            }
-            "--operation" => {
-                if i + 1 >= args.len() || args[i + 1].is_empty() {
-                    let err = PatmatError::new(ErrorCode::Usage, "--operation needs a value");
-                    print_manage_err(&err, want_json_hint);
-                    return err.exit_code;
+        if !after_sep {
+            match args[i].as_str() {
+                "--" => {
+                    after_sep = true;
+                    i += 1;
+                    continue;
                 }
-                operation_id = Some(args[i + 1].clone());
-                i += 2;
-            }
-            "--wait" | "--timeout" => {
-                let flag = args[i].as_str();
-                if i + 1 >= args.len() {
-                    let err = PatmatError::new(ErrorCode::Usage, format!("{flag} needs a value"));
-                    print_manage_err(&err, want_json_hint);
-                    return err.exit_code;
+                "-h" | "--help" => {
+                    print_manage_help("result");
+                    return 0;
                 }
-                match parse_wait_seconds(flag, &args[i + 1]) {
-                    Ok(v) => wait_seconds = Some(v),
-                    Err(err) => {
+                "--json" => {
+                    as_json = true;
+                    i += 1;
+                    continue;
+                }
+                "--body-only" => {
+                    body_only = true;
+                    i += 1;
+                    continue;
+                }
+                "--operation" => {
+                    if i + 1 >= args.len() || args[i + 1].is_empty() {
+                        let err = PatmatError::new(ErrorCode::Usage, "--operation needs a value");
                         print_manage_err(&err, want_json_hint);
                         return err.exit_code;
                     }
+                    operation_id = Some(args[i + 1].clone());
+                    i += 2;
+                    continue;
                 }
-                i += 2;
-            }
-            other if other.starts_with('-') => {
-                let err = PatmatError::new(
-                    ErrorCode::Usage,
-                    format!("manage result: unknown argument {other}"),
-                );
-                print_manage_err(&err, want_json_hint);
-                return err.exit_code;
-            }
-            pos => {
-                if id.is_some() {
+                "--wait" | "--timeout" => {
+                    let flag = args[i].as_str();
+                    if i + 1 >= args.len() {
+                        let err =
+                            PatmatError::new(ErrorCode::Usage, format!("{flag} needs a value"));
+                        print_manage_err(&err, want_json_hint);
+                        return err.exit_code;
+                    }
+                    match parse_wait_seconds(flag, &args[i + 1]) {
+                        Ok(v) => wait_seconds = Some(v),
+                        Err(err) => {
+                            print_manage_err(&err, want_json_hint);
+                            return err.exit_code;
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                other if other.starts_with('-') => {
                     let err = PatmatError::new(
                         ErrorCode::Usage,
-                        format!("manage result: unexpected argument {pos}"),
-                    );
+                        format!("manage result: unknown argument {other}"),
+                    )
+                    .with_next_step("Run `patmat manage result --help` for usage.");
                     print_manage_err(&err, want_json_hint);
                     return err.exit_code;
                 }
-                id = Some(pos.to_string());
-                i += 1;
+                _ => {}
             }
         }
+        if id.is_some() {
+            let err = PatmatError::new(
+                ErrorCode::Usage,
+                format!("manage result: unexpected argument {}", args[i]),
+            );
+            print_manage_err(&err, want_json_hint);
+            return err.exit_code;
+        }
+        id = Some(args[i].clone());
+        i += 1;
     }
+
+    let mode = match ResultOutputMode::from_flags(as_json, body_only) {
+        Ok(m) => m,
+        Err(err) => {
+            print_manage_err(&err, false);
+            return err.exit_code;
+        }
+    };
 
     let summary = match (id.as_deref(), operation_id.as_deref()) {
         (Some(req_id), None) => {
             if let Err(err) = validate_opaque_id(req_id) {
-                print_manage_err(&err, as_json);
+                print_manage_err(&err, mode.is_json());
                 return err.exit_code;
             }
             req_id.to_string()
@@ -3120,7 +3342,7 @@ fn run_manage_result(args: &[String]) -> i32 {
                     ErrorCode::InvalidArgument,
                     format!("invalid operation_id: {op_id}"),
                 );
-                print_manage_err(&err, as_json);
+                print_manage_err(&err, mode.is_json());
                 return err.exit_code;
             }
             op_id.to_string()
@@ -3130,15 +3352,15 @@ fn run_manage_result(args: &[String]) -> i32 {
                 ErrorCode::Usage,
                 "manage result: specify either <id> or --operation <operation_id>, not both",
             );
-            print_manage_err(&err, as_json);
+            print_manage_err(&err, mode.is_json());
             return err.exit_code;
         }
         (None, None) => {
             let err = PatmatError::new(
                 ErrorCode::Usage,
-                "usage: patmat manage result <id> [--wait SECONDS] [--json] (or: --operation <operation_id>)",
+                "usage: patmat manage result <id> [--wait SECONDS] [--body-only | --json] (or: --operation <operation_id>)",
             );
-            print_manage_err(&err, as_json);
+            print_manage_err(&err, mode.is_json());
             return err.exit_code;
         }
     };
@@ -3146,20 +3368,22 @@ fn run_manage_result(args: &[String]) -> i32 {
     let get_args = GetResultArgs {
         id,
         operation_id,
+        child: None,
+        turn: None,
         wait_seconds: wait_seconds.unwrap_or(0),
     };
 
     let paths = match RuntimePaths::resolve() {
         Ok(p) => p,
         Err(err) => {
-            print_manage_err(&err, as_json);
+            print_manage_err(&err, mode.is_json());
             return err.exit_code;
         }
     };
     let mut client = match DaemonClient::connect_or_start(&paths, ClientKind::ManageCli) {
         Ok(c) => c,
         Err(err) => {
-            print_manage_err(&err, as_json);
+            print_manage_err(&err, mode.is_json());
             return err.exit_code;
         }
     };
@@ -3171,13 +3395,13 @@ fn run_manage_result(args: &[String]) -> i32 {
     ) {
         Ok(r) => r,
         Err(err) => {
-            print_manage_err(&err, as_json);
+            print_manage_err(&err, mode.is_json());
             return err.exit_code;
         }
     };
     let Some(grant_id) = auth_res.grant_id else {
         let err = PatmatError::new(ErrorCode::AuthDenied, "daemon returned no CLI grant");
-        print_manage_err(&err, as_json);
+        print_manage_err(&err, mode.is_json());
         return err.exit_code;
     };
 
@@ -3200,9 +3424,9 @@ fn run_manage_result(args: &[String]) -> i32 {
         None,
         manage_interrupted,
     ) {
-        CancellableCall::Ok(res) => emit_cli_manage_get_result(&res, as_json),
+        CancellableCall::Ok(res) => emit_cli_get_result(&res, mode),
         CancellableCall::Err(err) => {
-            print_manage_err(&err, as_json);
+            print_manage_err(&err, mode.is_json());
             err.exit_code
         }
         CancellableCall::Cancelled => {
@@ -3215,47 +3439,62 @@ fn run_manage_result(args: &[String]) -> i32 {
 }
 
 fn run_manage_pair(args: &[String]) -> i32 {
-    let want_json_hint = args.iter().any(|a| a == "--json");
+    let want_json_hint = want_json_flag(args);
     let mut as_json = false;
     let mut client_id: Option<String> = None;
     let mut app_path: Option<String> = None;
+    let mut after_sep = false;
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--json" => {
-                as_json = true;
-                i += 1;
-            }
-            "--app" => {
-                if i + 1 >= args.len() || args[i + 1].is_empty() {
-                    let err = PatmatError::new(ErrorCode::Usage, "--app needs an absolute path");
-                    print_manage_err(&err, want_json_hint);
-                    return err.exit_code;
+        if !after_sep {
+            match args[i].as_str() {
+                "--" => {
+                    after_sep = true;
+                    i += 1;
+                    continue;
                 }
-                app_path = Some(args[i + 1].clone());
-                i += 2;
-            }
-            other if other.starts_with('-') => {
-                let err = PatmatError::new(
-                    ErrorCode::Usage,
-                    format!("manage pair: unknown argument {other}"),
-                );
-                print_manage_err(&err, want_json_hint);
-                return err.exit_code;
-            }
-            pos => {
-                if client_id.is_some() {
+                "-h" | "--help" => {
+                    print_manage_help("pair");
+                    return 0;
+                }
+                "--json" => {
+                    as_json = true;
+                    i += 1;
+                    continue;
+                }
+                "--app" => {
+                    if i + 1 >= args.len() || args[i + 1].is_empty() {
+                        let err =
+                            PatmatError::new(ErrorCode::Usage, "--app needs an absolute path");
+                        print_manage_err(&err, want_json_hint);
+                        return err.exit_code;
+                    }
+                    app_path = Some(args[i + 1].clone());
+                    i += 2;
+                    continue;
+                }
+                other if other.starts_with('-') => {
                     let err = PatmatError::new(
                         ErrorCode::Usage,
-                        format!("manage pair: unexpected argument {pos}"),
-                    );
+                        format!("manage pair: unknown argument {other}"),
+                    )
+                    .with_next_step("Run `patmat manage pair --help` for usage.");
                     print_manage_err(&err, want_json_hint);
                     return err.exit_code;
                 }
-                client_id = Some(pos.to_string());
-                i += 1;
+                _ => {}
             }
         }
+        if client_id.is_some() {
+            let err = PatmatError::new(
+                ErrorCode::Usage,
+                format!("manage pair: unexpected argument {}", args[i]),
+            );
+            print_manage_err(&err, want_json_hint);
+            return err.exit_code;
+        }
+        client_id = Some(args[i].clone());
+        i += 1;
     }
     let (Some(client_id), Some(app_path)) = (client_id, app_path) else {
         let err = PatmatError::new(
@@ -3349,19 +3588,34 @@ fn run_manage_pair(args: &[String]) -> i32 {
 }
 
 fn run_manage_connections(args: &[String]) -> i32 {
+    let want_json_hint = want_json_flag(args);
     let mut as_json = false;
+    let mut after_sep = false;
     for a in args {
-        match a.as_str() {
-            "--json" => as_json = true,
-            other => {
-                let err = PatmatError::new(
-                    ErrorCode::Usage,
-                    format!("manage connections: unknown argument {other}"),
-                );
-                print_manage_err(&err, as_json);
-                return err.exit_code;
+        if !after_sep {
+            match a.as_str() {
+                "--" => {
+                    after_sep = true;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    print_manage_help("connections");
+                    return 0;
+                }
+                "--json" => {
+                    as_json = true;
+                    continue;
+                }
+                _ => {}
             }
         }
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            format!("manage connections: unknown argument {a}"),
+        )
+        .with_next_step("Run `patmat manage connections --help` for usage.");
+        print_manage_err(&err, want_json_hint);
+        return err.exit_code;
     }
 
     let paths = match RuntimePaths::resolve() {
@@ -3429,32 +3683,46 @@ fn run_manage_connections(args: &[String]) -> i32 {
 }
 
 fn run_manage_revoke(args: &[String]) -> i32 {
-    let want_json_hint = args.iter().any(|a| a == "--json");
+    let want_json_hint = want_json_flag(args);
     let mut as_json = false;
     let mut client_id: Option<String> = None;
+    let mut after_sep = false;
     for a in args {
-        match a.as_str() {
-            "--json" => as_json = true,
-            other if other.starts_with('-') => {
-                let err = PatmatError::new(
-                    ErrorCode::Usage,
-                    format!("manage revoke: unknown argument {other}"),
-                );
-                print_manage_err(&err, want_json_hint);
-                return err.exit_code;
-            }
-            pos => {
-                if client_id.is_some() {
+        if !after_sep {
+            match a.as_str() {
+                "--" => {
+                    after_sep = true;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    print_manage_help("revoke");
+                    return 0;
+                }
+                "--json" => {
+                    as_json = true;
+                    continue;
+                }
+                other if other.starts_with('-') => {
                     let err = PatmatError::new(
                         ErrorCode::Usage,
-                        format!("manage revoke: unexpected argument {pos}"),
-                    );
+                        format!("manage revoke: unknown argument {other}"),
+                    )
+                    .with_next_step("Run `patmat manage revoke --help` for usage.");
                     print_manage_err(&err, want_json_hint);
                     return err.exit_code;
                 }
-                client_id = Some(pos.to_string());
+                _ => {}
             }
         }
+        if client_id.is_some() {
+            let err = PatmatError::new(
+                ErrorCode::Usage,
+                format!("manage revoke: unexpected argument {a}"),
+            );
+            print_manage_err(&err, want_json_hint);
+            return err.exit_code;
+        }
+        client_id = Some(a.to_string());
     }
     let Some(client_id) = client_id else {
         let err = PatmatError::new(
@@ -3633,31 +3901,6 @@ fn attach_uncertain_manage_op(err: PatmatError, op_id: &str) -> PatmatError {
         ));
     }
     err
-}
-
-fn emit_cli_manage_get_result(res: &GetResultResult, as_json: bool) -> i32 {
-    match &res.error {
-        None => {
-            if as_json {
-                let doc = json!({ "ok": true, "data": res.record, "warnings": [] });
-                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
-            } else {
-                println!("{}", res.record.render_text());
-            }
-            0
-        }
-        Some(err) => {
-            let err = err.clone().normalized();
-            if as_json {
-                let doc = json!({ "ok": false, "data": res.record, "error": err });
-                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
-            } else {
-                println!("{}", res.record.render_text());
-            }
-            eprintln!("{}", err.cli_text());
-            err.exit_code
-        }
-    }
 }
 
 fn print_manage_err(err: &PatmatError, as_json: bool) {
@@ -4584,6 +4827,7 @@ mod tests {
             log_dir: state_dir.join("logs"),
             backups_dir: state_dir.join("backups"),
             credentials_dir: state_dir.join("credentials"),
+            config_dir: root.join("config"),
             socket_path: runtime_dir.join("patmatd.sock"),
             state_dir,
             runtime_dir,

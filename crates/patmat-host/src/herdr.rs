@@ -7,11 +7,22 @@ use std::time::Duration;
 
 use patmat_core::DOING_TTL_MS;
 use patmat_core::address::validate_full_name;
+use patmat_core::answer::validate_dialog_keys;
 use patmat_core::error::{DeliveryCertainty, ErrorCode, PatmatError};
-use patmat_core::evidence::{HerdrDeliveryObservation, classify_herdr_delivery};
+use patmat_core::evidence::{HerdrDeliveryObservation, SteerStatus, classify_herdr_delivery};
+use patmat_core::host::{
+    classify_host_error, cli_supports_working_steer, normalize_host_agent_status,
+    spawn_exited_immediately_error,
+};
 use patmat_core::identity::{
     CallerClaims, HostKind, Incarnation, is_shell_name, recognize_agent_name,
 };
+use patmat_core::projection::{HERDR_PROGRESS_TOKEN_KEYS, validate_projection_label};
+use patmat_core::readiness::{
+    CodexUpdateSkipPlan, PaneBusyDecision, StartupObservation, evaluate_startup_readiness,
+    plan_codex_update_skip, verify_herdr_pane_busy_can_retry,
+};
+use patmat_core::screen::ScreenPromptKind;
 use patmat_core::spawn::{build_spawn_cli_args, candidate_spawn_names};
 use serde_json::Value;
 
@@ -21,9 +32,11 @@ use crate::process::{
     run_host_command_checked,
 };
 use crate::{
-    CallerEvidence, CardPatch, CloseEvidence, DeliveryEvidence, DismissSpec, Envelope, HostAdapter,
-    HostAddress, HostAgent, HostResult, HostSpawnReadiness, SpawnEvidence, SpawnSpec,
-    VerifiedInstance, WorkspaceSession,
+    CallerEvidence, CardPatch, CloseEvidence, DeliveryEvidence, DialogKeySendOutcome, DismissSpec,
+    Envelope, HostAdapter, HostAddress, HostAgent, HostInterruptOutcome, HostResult,
+    HostSpawnReadiness, InterruptEvidence, ProgressProjectionPatch, ScreenReadCoverage,
+    ScreenSnapshot, SpawnEvidence, SpawnSpec, SteerEvidence, VerifiedInstance, WorkspaceSession,
+    controlled_host_error_summary, sanitize_host_error_code,
 };
 
 pub struct HerdrAdapter {
@@ -511,6 +524,79 @@ impl HostAdapter for HerdrAdapter {
         )
     }
 
+    fn project_progress(
+        &self,
+        target: &HostAddress,
+        patch: &ProgressProjectionPatch,
+    ) -> HostResult<()> {
+        if !patch.clear_only {
+            if let Some(lbl) = patch.label.as_deref().filter(|s| !s.is_empty()) {
+                validate_projection_label(lbl)?;
+            }
+        }
+
+        let mut meta_args: Vec<String> = vec![
+            "pane".into(),
+            "report-metadata".into(),
+            target.pane_id.clone(),
+            "--source".into(),
+            "patmat".into(),
+        ];
+
+        if patch.clear_only {
+            for &key in HERDR_PROGRESS_TOKEN_KEYS {
+                meta_args.push("--clear-token".into());
+                meta_args.push(key.into());
+            }
+        } else {
+            meta_args.push("--token".into());
+            meta_args.push(format!("instance_id={}", patch.instance_id));
+            meta_args.push("--token".into());
+            meta_args.push(format!("progress_rev={}", patch.revision));
+            meta_args.push("--token".into());
+            meta_args.push(format!("progress_at={}", patch.updated_at));
+            if patch.turn > 0 {
+                meta_args.push("--token".into());
+                meta_args.push(format!("turn={}", patch.turn));
+            } else {
+                meta_args.push("--clear-token".into());
+                meta_args.push("turn".into());
+            }
+            if let Some(lbl) = patch.label.as_deref().filter(|s| !s.is_empty()) {
+                meta_args.push("--token".into());
+                meta_args.push(format!("progress={lbl}"));
+            } else {
+                meta_args.push("--clear-token".into());
+                meta_args.push("progress".into());
+            }
+            if let Some(ts) = patch.turn_state.as_deref().filter(|s| !s.is_empty()) {
+                meta_args.push("--token".into());
+                meta_args.push(format!("turn_state={ts}"));
+            } else {
+                meta_args.push("--clear-token".into());
+                meta_args.push("turn_state".into());
+            }
+            if let Some(wo) = patch.waiting_on.as_deref().filter(|s| !s.is_empty()) {
+                meta_args.push("--token".into());
+                meta_args.push(format!("waiting_on={wo}"));
+            } else {
+                meta_args.push("--clear-token".into());
+                meta_args.push("waiting_on".into());
+            }
+            if let Some(sa) = patch.turn_started_at.filter(|&v| v > 0) {
+                meta_args.push("--token".into());
+                meta_args.push(format!("turn_started_at={sa}"));
+            } else {
+                meta_args.push("--clear-token".into());
+                meta_args.push("turn_started_at".into());
+            }
+        }
+
+        let arg_refs: Vec<&str> = meta_args.iter().map(String::as_str).collect();
+        self.call(Some(&target.session), &arg_refs)?;
+        Ok(())
+    }
+
     fn deliver(
         &self,
         target: &VerifiedInstance,
@@ -556,8 +642,7 @@ impl HostAdapter for HerdrAdapter {
                 return Err(cmd_err.err.with_delivery(DeliveryCertainty::Failed));
             }
             Err(cmd_err) => {
-                let e = cmd_err.err;
-                let obs = if e.message.contains("timed out") {
+                let obs = if cmd_err.is_timeout() {
                     let (seq_after, observed_status) = self.inspect_after_inconclusive(target);
                     HerdrDeliveryObservation::StalledOrTimeout {
                         host_code: "timeout".into(),
@@ -568,7 +653,7 @@ impl HostAdapter for HerdrAdapter {
                     }
                 } else {
                     HerdrDeliveryObservation::TransportLost {
-                        message: e.message.clone(),
+                        message: cmd_err.err.message.clone(),
                     }
                 };
                 return Ok(DeliveryEvidence {
@@ -603,20 +688,24 @@ impl HostAdapter for HerdrAdapter {
         }
 
         let obs = if let Ok(v) = serde_json::from_str::<Value>(out.stderr.trim()) {
-            let code = v
+            let raw_code = v
                 .get("error")
                 .and_then(|e| e.get("code"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let msg = v
+            let raw_msg = v
                 .get("error")
                 .and_then(|e| e.get("message"))
                 .and_then(Value::as_str)
-                .unwrap_or(out.stderr.trim())
-                .to_string();
-            match code {
-                "agent_blocked" => HerdrDeliveryObservation::ExplicitBlocked { message: msg },
-                "agent_prompt_stalled" | "timeout" => {
+                .unwrap_or(out.stderr.trim());
+            let safe_code = sanitize_host_error_code(raw_code);
+            let safe_msg =
+                controlled_host_error_summary(HostKind::Herdr, safe_code.as_deref(), raw_msg);
+            match safe_code.as_deref() {
+                Some("agent_blocked") => {
+                    HerdrDeliveryObservation::ExplicitBlocked { message: safe_msg }
+                }
+                Some(code @ ("agent_prompt_stalled" | "timeout")) => {
                     // At most one read-only host inspection; NEVER auto-retry (rulings Q17).
                     let (seq_after, observed_status) = self.inspect_after_inconclusive(target);
                     HerdrDeliveryObservation::StalledOrTimeout {
@@ -627,15 +716,15 @@ impl HostAdapter for HerdrAdapter {
                         marker_on_screen: None,
                     }
                 }
-                "" => HerdrDeliveryObservation::TransportLost { message: msg },
-                other => HerdrDeliveryObservation::ExplicitRejected {
+                None => HerdrDeliveryObservation::TransportLost { message: safe_msg },
+                Some(other) => HerdrDeliveryObservation::ExplicitRejected {
                     host_code: Some(other.to_string()),
-                    message: msg,
+                    message: safe_msg,
                 },
             }
         } else {
             HerdrDeliveryObservation::TransportLost {
-                message: out.stderr.trim().to_string(),
+                message: controlled_host_error_summary(HostKind::Herdr, None, out.stderr.trim()),
             }
         };
 
@@ -758,12 +847,26 @@ impl HostAdapter for HerdrAdapter {
             })?
             .to_string();
 
-        // 3. Start the requested CLI with Codex startup flags and collision fallback (rulings Q24).
+        // 3. Start the requested CLI with Codex startup flags, hybrid non-intrusive context
+        //    injection args, optional Q14 Stage 3a positional initial prompt, collision fallback,
+        //    and bounded `agent_pane_busy` retry ONLY when provably not started (rulings Q24, #24).
+        const MAX_PANE_BUSY_RETRIES: usize = 3;
         let candidates = candidate_spawn_names(&spec.base_name, spec.explicit_name.is_some());
-        let cli_args = build_spawn_cli_args(HostKind::Herdr, &spec.kind, &spec.args);
+        let mut launch_args = build_spawn_cli_args(HostKind::Herdr, &spec.kind, &spec.args);
+        launch_args.extend(spec.context_injection_args.iter().cloned());
+        if let Some(ref prompt) = spec.initial_prompt {
+            if !prompt.is_empty() {
+                launch_args.push(prompt.clone());
+            }
+        }
+        let child_addr = HostAddress {
+            session: session.clone(),
+            pane_id: new_pane.clone(),
+        };
         let mut started: Option<String> = None;
-        let mut readiness = HostSpawnReadiness::Ready;
+        let mut launch_blocked = false;
         let mut last_err: Option<PatmatError> = None;
+        let mut pane_has_unknown_agent = false;
 
         for candidate in &candidates {
             let mut argv: Vec<&str> = vec![
@@ -775,53 +878,146 @@ impl HostAdapter for HerdrAdapter {
                 "--pane",
                 &new_pane,
             ];
-            if !cli_args.is_empty() {
+            if !launch_args.is_empty() {
                 argv.push("--");
-                for a in &cli_args {
+                for a in &launch_args {
                     argv.push(a.as_str());
                 }
             }
-            match self.call_with_timeout(Some(session), &argv, SPAWN_TIMEOUT) {
-                Ok(_) => {
-                    started = Some(candidate.clone());
-                    readiness = HostSpawnReadiness::Ready;
-                    break;
-                }
-                Err(boxed) => match *boxed {
-                    (Some(code), _) if code == "agent_not_ready" => {
+            let mut busy_retries = 0usize;
+            loop {
+                match self.call_with_timeout(Some(session), &argv, SPAWN_TIMEOUT) {
+                    Ok(_) => {
                         started = Some(candidate.clone());
-                        readiness = HostSpawnReadiness::Blocked;
+                        launch_blocked = false;
                         break;
                     }
-                    (Some(code), err) if code == "agent_name_taken" => {
-                        last_err = Some(err);
-                        if spec.explicit_name.is_some() {
+                    Err(boxed) => match *boxed {
+                        (Some(code), _) if code == "agent_not_ready" => {
+                            started = Some(candidate.clone());
+                            launch_blocked = true;
                             break;
                         }
-                    }
-                    (_, err) => {
-                        last_err = Some(err);
-                        break;
-                    }
-                },
+                        (Some(code), err) if code == "agent_name_taken" => {
+                            last_err = Some(err);
+                            break;
+                        }
+                        (Some(code), err) if code == "agent_pane_busy" => {
+                            let (agent_not_found, agent_succeeded) =
+                                match self.inspect(&child_addr, 0) {
+                                    Ok(_) => (false, true),
+                                    Err(e) if e.code == ErrorCode::TargetNotFound => (true, false),
+                                    Err(_) => (false, false),
+                                };
+                            let pane_info =
+                                self.call(Some(session), &["pane", "get", &new_pane]).ok();
+                            let process_info = self
+                                .call(
+                                    Some(session),
+                                    &["pane", "process-info", "--pane", &new_pane],
+                                )
+                                .ok();
+                            match verify_herdr_pane_busy_can_retry(
+                                agent_not_found,
+                                agent_succeeded,
+                                pane_info.as_ref(),
+                                process_info.as_ref(),
+                                &spec.kind,
+                            ) {
+                                PaneBusyDecision::RetryAllowed
+                                    if busy_retries < MAX_PANE_BUSY_RETRIES =>
+                                {
+                                    busy_retries += 1;
+                                    let delay = if self.test_mode {
+                                        Duration::from_millis(20)
+                                    } else {
+                                        Duration::from_millis(400 * (busy_retries as u64))
+                                    };
+                                    thread::sleep(delay);
+                                    continue;
+                                }
+                                PaneBusyDecision::RetryAllowed => {
+                                    last_err = Some(err.with_retry_safe(true));
+                                    break;
+                                }
+                                PaneBusyDecision::AgentAlreadyPresent => {
+                                    pane_has_unknown_agent = true;
+                                    last_err = Some(
+                                        PatmatError::new(
+                                            ErrorCode::OperationUnknown,
+                                            format!(
+                                                "herdr reported agent_pane_busy on new pane {new_pane}, and an agent is already present there; not retrying start."
+                                            ),
+                                        )
+                                        .with_stage("spawn")
+                                        .with_host("herdr")
+                                        .with_target(&new_pane)
+                                        .with_retry_safe(false)
+                                        .with_next_step(format!(
+                                            "Inspect pane {new_pane} before taking further action; do not blindly spawn another."
+                                        )),
+                                    );
+                                    break;
+                                }
+                                PaneBusyDecision::CannotVerify => {
+                                    // Fail closed: we could not prove whether an agent already
+                                    // started on `new_pane`, so neither retry nor blindly close tab.
+                                    pane_has_unknown_agent = true;
+                                    last_err = Some(err.with_retry_safe(false));
+                                    break;
+                                }
+                            }
+                        }
+                        (_, err) => {
+                            last_err = Some(err);
+                            break;
+                        }
+                    },
+                }
             }
+            if started.is_some() {
+                break;
+            }
+            if last_err
+                .as_ref()
+                .is_some_and(|e| e.code == ErrorCode::OperationConflict)
+                && spec.explicit_name.is_none()
+            {
+                continue;
+            }
+            break;
         }
 
         let Some(started_name) = started else {
-            let _ = self.call(Some(session), &["tab", "close", &tab_id]);
-            let why = last_err
-                .as_ref()
-                .map(|e| e.message.as_str())
-                .unwrap_or("unknown error");
-            let code = last_err
-                .as_ref()
-                .map(|e| e.code)
-                .unwrap_or(ErrorCode::HostUnavailable);
-            return Err(
-                PatmatError::new(code, format!("Failed to start {}: {why}", spec.kind))
-                    .with_stage("spawn")
-                    .with_host("herdr"),
-            );
+            if !pane_has_unknown_agent {
+                let _ = self.call(Some(session), &["tab", "close", &tab_id]);
+            }
+            if let Some(err) = last_err {
+                if err.code == ErrorCode::TargetGone {
+                    return Err(spawn_exited_immediately_error(
+                        HostKind::Herdr,
+                        &spec.kind,
+                        &new_pane,
+                    ));
+                }
+                if err.code == ErrorCode::OperationUnknown {
+                    return Err(err);
+                }
+                return Err(PatmatError::new(
+                    err.code,
+                    format!("Failed to start {}: {}", spec.kind, err.message),
+                )
+                .with_stage("spawn")
+                .with_host("herdr")
+                .with_recovery(err.recovery)
+                .with_retry_safe(err.retry_safe));
+            }
+            return Err(PatmatError::new(
+                ErrorCode::HostUnavailable,
+                format!("Failed to start {}: unknown error", spec.kind),
+            )
+            .with_stage("spawn")
+            .with_host("herdr"));
         };
 
         // 4. Rename tab if auto-naming picked a suffixed name and no custom --name was supplied.
@@ -864,27 +1060,207 @@ impl HostAdapter for HerdrAdapter {
         }
         let _ = self.call(Some(session), &meta_args);
 
-        // 6. Inspect the newly spawned child to capture its verified Q11 incarnation.
-        let child_agent = self
-            .inspect(
-                &HostAddress {
-                    session: session.clone(),
-                    pane_id: new_pane.clone(),
-                },
-                0,
-            )
-            .ok()
-            .or_else(|| {
-                self.roster(session, 0)
+        // 6. Inspect the newly spawned child and detect immediate exit (`TargetGone`, zero screen leak).
+        let mut child_agent = match self.inspect(&child_addr, 0) {
+            Ok(agent) => Some(agent),
+            Err(e) if e.code == ErrorCode::TargetNotFound => {
+                let in_roster = self
+                    .roster(session, 0)
                     .ok()
-                    .and_then(|agents| agents.into_iter().find(|a| a.pane_id == new_pane))
-            });
+                    .and_then(|agents| agents.into_iter().find(|a| a.pane_id == new_pane));
+                if in_roster.is_none() {
+                    let _ = self.call(Some(session), &["tab", "close", &tab_id]);
+                    return Err(spawn_exited_immediately_error(
+                        HostKind::Herdr,
+                        &spec.kind,
+                        &new_pane,
+                    ));
+                }
+                in_roster
+            }
+            Err(_) => self
+                .roster(session, 0)
+                .ok()
+                .and_then(|agents| agents.into_iter().find(|a| a.pane_id == new_pane)),
+        };
+
+        // 7. In-memory screen inspection + verified-version Codex update-dialog safe Skip (at most
+        //    ONCE, NEVER blind Enter, NEVER skipping login/trust/hook/approval/choice prompts).
+        let mut screen_snap = self.read_screen(&child_addr, 40).ok();
+        let mut update_dialog_skipped = false;
+        if let Some(ref snap) = screen_snap {
+            if let CodexUpdateSkipPlan::SkipWithKeys { keys, .. } =
+                plan_codex_update_skip(&spec.kind, spec.cli_version.as_deref(), &snap.raw_ansi)
+            {
+                if self.send_keys(session, &new_pane, &keys).is_ok() {
+                    let settle = if self.test_mode {
+                        Duration::from_millis(20)
+                    } else {
+                        Duration::from_millis(350)
+                    };
+                    thread::sleep(settle);
+                    match self.inspect(&child_addr, 0) {
+                        Ok(refreshed) => {
+                            child_agent = Some(refreshed);
+                        }
+                        Err(e) if e.code == ErrorCode::TargetNotFound => {
+                            let _ = self.call(Some(session), &["tab", "close", &tab_id]);
+                            return Err(spawn_exited_immediately_error(
+                                HostKind::Herdr,
+                                &spec.kind,
+                                &new_pane,
+                            ));
+                        }
+                        Err(_) => {}
+                    }
+                    match self.read_screen(&child_addr, 40) {
+                        Ok(snap_after) => {
+                            let assess_after = snap_after.assess_for_host();
+                            if assess_after.prompt_kind != ScreenPromptKind::Update {
+                                update_dialog_skipped = true;
+                                if launch_blocked {
+                                    let still_blocked_host =
+                                        child_agent.as_ref().is_some_and(|a| a.status == "blocked");
+                                    if !still_blocked_host
+                                        && assess_after.prompt_kind == ScreenPromptKind::None
+                                    {
+                                        launch_blocked = false;
+                                    }
+                                }
+                            }
+                            screen_snap = Some(snap_after);
+                        }
+                        Err(_) => {
+                            // Post-skip screen read failed: we cannot prove the Update dialog
+                            // cleared, so NEVER report `update_dialog_skipped = true` and NEVER
+                            // clear `launch_blocked`.
+                            screen_snap = None;
+                            launch_blocked = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 8. Q14 Stage 3a first-session initialization poll: if `herdr` `codex` was started with a
+        //    positional `initial_prompt` and currently sits at clean pre-turn-1 (`terminal_id` +
+        //    `agent_session: null`), poll briefly for `herdr:codex` `agent_session` materialization.
+        if spec.kind == "codex"
+            && spec
+                .initial_prompt
+                .as_deref()
+                .is_some_and(|p| !p.is_empty())
+        {
+            if let Some(tid) = child_agent
+                .as_ref()
+                .and_then(herdr_codex_spawn_terminal_incarnation)
+                .map(|inc| inc.value)
+            {
+                if let Ok(Some(upgraded)) = self.await_herdr_codex_first_session(&child_addr, &tid)
+                {
+                    child_agent = Some(upgraded);
+                    screen_snap = self.read_screen(&child_addr, 40).ok();
+                }
+            }
+        }
+
+        // 9. Brief idle confirmation (AC3): require two consecutive stable empty/idle observations
+        //    separated by a brief settle window before classifying as input-safe.
+        let mut screen_assessment = screen_snap.as_ref().map(ScreenSnapshot::assess_for_host);
+        let mut brief_idle_confirmed = false;
+        let initial_host_status = child_agent
+            .as_ref()
+            .map(|a| a.status.as_str())
+            .unwrap_or("unknown");
+        let initial_idle = initial_host_status == "idle" || initial_host_status == "done";
+        if !launch_blocked && initial_idle && screen_assessment.is_some_and(|s| s.safe_to_submit())
+        {
+            let seq1 = child_agent
+                .as_ref()
+                .and_then(|a| a.raw.get("state_change_seq").and_then(Value::as_i64));
+            let tid1 = child_agent
+                .as_ref()
+                .and_then(|a| a.raw.get("terminal_id").and_then(Value::as_str))
+                .map(str::to_string);
+            let brief_delay = if self.test_mode {
+                Duration::from_millis(20)
+            } else {
+                Duration::from_millis(250)
+            };
+            thread::sleep(brief_delay);
+
+            match self.inspect(&child_addr, 0) {
+                Ok(agent2) => {
+                    let snap2 = self.read_screen(&child_addr, 40).ok();
+                    let assess2 = snap2.as_ref().map(ScreenSnapshot::assess_for_host);
+                    let seq2 = agent2.raw.get("state_change_seq").and_then(Value::as_i64);
+                    let tid2 = agent2
+                        .raw
+                        .get("terminal_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let status2_idle = agent2.status == "idle" || agent2.status == "done";
+                    let stable = status2_idle
+                        && seq2 == seq1
+                        && tid2 == tid1
+                        && assess2.is_some_and(|s| s.safe_to_submit());
+                    child_agent = Some(agent2);
+                    screen_assessment = assess2;
+                    brief_idle_confirmed = stable;
+                }
+                Err(e) if e.code == ErrorCode::TargetNotFound => {
+                    let _ = self.call(Some(session), &["tab", "close", &tab_id]);
+                    return Err(spawn_exited_immediately_error(
+                        HostKind::Herdr,
+                        &spec.kind,
+                        &new_pane,
+                    ));
+                }
+                Err(_) => {
+                    brief_idle_confirmed = false;
+                }
+            }
+        }
+
+        let identity_verified = child_agent
+            .as_ref()
+            .is_some_and(|a| a.listed && a.identity_verified && a.incarnation.is_some());
+        let clean_pre_turn1_pending = !identity_verified
+            && spec.kind == "codex"
+            && child_agent
+                .as_ref()
+                .and_then(herdr_codex_spawn_terminal_incarnation)
+                .is_some();
+        let host_status = child_agent
+            .as_ref()
+            .map(|a| a.status.clone())
+            .unwrap_or_else(|| "unknown".to_string());
+
+        let decision = evaluate_startup_readiness(&StartupObservation {
+            identity_verified,
+            clean_pre_turn1_pending,
+            host_reported: true,
+            host_status,
+            host_launch_blocked: launch_blocked,
+            screen: screen_assessment,
+            brief_idle_confirmed,
+            update_dialog_skipped,
+            fresh_hc_placeholder_allowed: false,
+        });
 
         Ok(SpawnEvidence {
             pane_id: new_pane,
             tab_id: Some(tab_id),
             name: started_name,
-            readiness,
+            readiness: HostSpawnReadiness::from(decision.readiness),
+            identity_stage: decision.identity_stage,
+            input_state: decision.input_state,
+            blocking_prompt: decision.blocking_prompt,
+            background_working: decision.background_working,
+            brief_idle_confirmed: decision.brief_idle_confirmed,
+            update_dialog_skipped: decision.update_dialog_skipped,
+            reported: true,
+            safe_for_post_start_once: decision.safe_for_post_start_once,
             child_agent,
             native_parent: Some(parent.pane_id.clone()),
         })
@@ -984,9 +1360,656 @@ impl HostAdapter for HerdrAdapter {
             })
         }
     }
+
+    fn read_screen(&self, target: &HostAddress, max_lines: usize) -> HostResult<ScreenSnapshot> {
+        let bin = self.bin()?;
+        let mut extra: Vec<(&str, &str)> = Vec::new();
+        if !target.session.endpoint.is_empty() {
+            extra.push(("HERDR_SOCKET_PATH", &target.session.endpoint));
+        }
+        let lines_arg = max_lines.max(1).to_string();
+        let out = run_host_command(
+            bin,
+            &[
+                "agent",
+                "read",
+                &target.pane_id,
+                "--ansi",
+                "--lines",
+                &lines_arg,
+            ],
+            &self.exec_env,
+            &extra,
+            None,
+            INSPECT_TIMEOUT,
+            &self.limiter,
+        )?;
+        if out.status != Some(0) {
+            let (host_code, err) = classify_herdr_error_with_code(&out.stderr);
+            if host_code.is_none() {
+                return Err(PatmatError::new(
+                    ErrorCode::ReadFailed,
+                    format!("failed to read herdr pane {}", target.pane_id),
+                )
+                .with_stage("host")
+                .with_host("herdr")
+                .with_target(&target.pane_id));
+            }
+            return Err(err.with_target(&target.pane_id));
+        }
+        Ok(ScreenSnapshot {
+            host: HostKind::Herdr,
+            pane_id: target.pane_id.clone(),
+            raw_ansi: out.stdout,
+            coverage: ScreenReadCoverage::ScrollbackRequested,
+            degradation: None,
+            host_reported_incomplete: false,
+        })
+    }
+
+    fn interrupt(&self, target: &VerifiedInstance) -> HostResult<()> {
+        self.call_with_timeout(
+            Some(&target.session),
+            &["agent", "send-keys", &target.pane_id, "ctrl+c"],
+            INSPECT_TIMEOUT,
+        )
+        .map_err(|boxed| boxed.1.with_stage("host").with_target(&target.pane_id))?;
+        Ok(())
+    }
+
+    fn send_dialog_keys(
+        &self,
+        target: &VerifiedInstance,
+        keys: &[String],
+    ) -> HostResult<DialogKeySendOutcome> {
+        validate_dialog_keys(keys)?;
+        let bin = match self.bin() {
+            Ok(b) => b,
+            Err(e) => {
+                return Ok(DialogKeySendOutcome::Rejected(
+                    PatmatError::new(
+                        e.code,
+                        format!(
+                            "herdr rejected structured dialog key delivery ({})",
+                            e.code.as_str()
+                        ),
+                    )
+                    .with_stage("answer")
+                    .with_host("herdr")
+                    .with_target(&target.pane_id)
+                    .with_retry_safe(false)
+                    .normalized(),
+                ));
+            }
+        };
+        let mut extra: Vec<(&str, &str)> = Vec::new();
+        if !target.session.endpoint.is_empty() {
+            extra.push(("HERDR_SOCKET_PATH", &target.session.endpoint));
+        }
+        let mut argv: Vec<&str> = Vec::with_capacity(keys.len() + 3);
+        argv.push("agent");
+        argv.push("send-keys");
+        argv.push(&target.pane_id);
+        for k in keys {
+            argv.push(k.as_str());
+        }
+        let out = match run_host_command_checked(
+            bin,
+            &argv,
+            &self.exec_env,
+            &extra,
+            None,
+            INSPECT_TIMEOUT,
+            &self.limiter,
+        ) {
+            Ok(o) => o,
+            Err(cmd_err) if !cmd_err.dispatched => {
+                return Ok(DialogKeySendOutcome::Rejected(
+                    PatmatError::new(
+                        cmd_err.err.code,
+                        format!(
+                            "herdr rejected structured dialog key delivery ({})",
+                            cmd_err.err.code.as_str()
+                        ),
+                    )
+                    .with_stage("answer")
+                    .with_host("herdr")
+                    .with_target(&target.pane_id)
+                    .with_retry_safe(false)
+                    .normalized(),
+                ));
+            }
+            Err(_) => {
+                return Ok(DialogKeySendOutcome::Unknown(
+                    PatmatError::new(
+                        ErrorCode::OperationUnknown,
+                        "herdr structured key delivery timed out or lost transport before receipt; inspect target before retrying.",
+                    )
+                    .with_stage("answer")
+                    .with_host("herdr")
+                    .with_target(&target.pane_id)
+                    .with_retry_safe(false)
+                    .normalized(),
+                ));
+            }
+        };
+
+        if out.status == Some(0) {
+            let trimmed = out.stdout.trim();
+            if trimmed.is_empty() {
+                return Ok(DialogKeySendOutcome::Sent);
+            }
+            return match serde_json::from_str::<Value>(trimmed) {
+                Ok(v) if v.get("error").is_none() => Ok(DialogKeySendOutcome::Sent),
+                _ => Ok(DialogKeySendOutcome::Unknown(
+                    PatmatError::new(
+                        ErrorCode::OperationUnknown,
+                        "herdr agent send-keys exited 0 without a valid receipt; inspect target before retrying.",
+                    )
+                    .with_stage("answer")
+                    .with_host("herdr")
+                    .with_target(&target.pane_id)
+                    .with_retry_safe(false)
+                    .normalized(),
+                )),
+            };
+        }
+
+        let (host_code, err) = classify_herdr_error_with_code(&out.stderr);
+        if let Some(ref code) = host_code {
+            let lc = code.to_ascii_lowercase();
+            if !matches!(lc.as_str(), "timeout" | "unavailable" | "host_unavailable") {
+                return Ok(DialogKeySendOutcome::Rejected(
+                    PatmatError::new(
+                        err.code,
+                        format!(
+                            "herdr rejected structured dialog key delivery ({})",
+                            err.code.as_str()
+                        ),
+                    )
+                    .with_stage("answer")
+                    .with_host("herdr")
+                    .with_target(&target.pane_id)
+                    .with_retry_safe(false)
+                    .normalized(),
+                ));
+            }
+        }
+        Ok(DialogKeySendOutcome::Unknown(
+            PatmatError::new(
+                ErrorCode::OperationUnknown,
+                "herdr structured key delivery returned an uncertain error; inspect target before retrying.",
+            )
+            .with_stage("answer")
+            .with_host("herdr")
+            .with_target(&target.pane_id)
+            .with_retry_safe(false)
+            .normalized(),
+        ))
+    }
+
+    fn interrupt_turn(&self, target: &VerifiedInstance) -> HostResult<InterruptEvidence> {
+        self.interrupt(target)?;
+        Ok(InterruptEvidence {
+            outcome: HostInterruptOutcome::SignalSent,
+            key: Some("ctrl+c".to_string()),
+        })
+    }
+
+    fn steer(
+        &self,
+        target: &VerifiedInstance,
+        envelope: &Envelope,
+        live_status: &str,
+    ) -> HostResult<SteerEvidence> {
+        if live_status == "blocked" {
+            return Err(PatmatError::new(
+                ErrorCode::Blocked,
+                format!(
+                    "{} is stopped at a confirmation or question prompt (blocked); steer was not delivered.",
+                    envelope.target_label
+                ),
+            )
+            .with_stage("steer")
+            .with_host("herdr")
+            .with_target(&envelope.target_label)
+            .with_delivery(DeliveryCertainty::Failed)
+            .normalized());
+        }
+        if live_status == "working" && !cli_supports_working_steer(&target.kind) {
+            return Ok(SteerEvidence {
+                status: SteerStatus::Unsupported,
+                host_code: Some("working_steer_unsupported".into()),
+                detail: format!(
+                    "{} ({}) does not support live mid-turn steering while working; wait until idle (awaiting_reply) or stop the turn first.",
+                    envelope.target_label, target.kind
+                ),
+                observed_working: true,
+            });
+        }
+
+        let bin = self
+            .bin()
+            .map_err(|e| e.with_delivery(DeliveryCertainty::Failed))?;
+        let mut extra: Vec<(&str, &str)> = Vec::new();
+        if !target.session.endpoint.is_empty() {
+            extra.push(("HERDR_SOCKET_PATH", &target.session.endpoint));
+        }
+
+        let args = [
+            "agent",
+            "prompt",
+            target.pane_id.as_str(),
+            envelope.text.as_str(),
+            "--wait",
+            "--until",
+            "working",
+            "--until",
+            "blocked",
+            "--timeout",
+            "30000",
+        ];
+
+        let out = match run_host_command_checked(
+            bin,
+            &args,
+            &self.exec_env,
+            &extra,
+            None,
+            DELIVERY_TIMEOUT,
+            &self.limiter,
+        ) {
+            Ok(o) => o,
+            Err(cmd_err) if !cmd_err.dispatched => {
+                return Err(cmd_err.err.with_delivery(DeliveryCertainty::Failed));
+            }
+            Err(cmd_err) => {
+                let code = if cmd_err.is_timeout() {
+                    "timeout"
+                } else {
+                    "transport_lost"
+                };
+                return Ok(SteerEvidence {
+                    status: SteerStatus::Unknown,
+                    host_code: Some(code.into()),
+                    detail: format!(
+                        "Steer delivery to {} could not be confirmed ({code}); no automatic retry was performed.",
+                        envelope.target_label
+                    ),
+                    observed_working: false,
+                });
+            }
+        };
+
+        if out.status == Some(0) {
+            let Ok(parsed) = serde_json::from_str::<Value>(&out.stdout) else {
+                return Ok(SteerEvidence {
+                    status: SteerStatus::Unknown,
+                    host_code: Some("malformed_receipt".into()),
+                    detail: format!(
+                        "herdr agent prompt returned malformed JSON while steering {}; outcome is unknown.",
+                        envelope.target_label
+                    ),
+                    observed_working: false,
+                });
+            };
+            let Some(res) = parsed.get("result").and_then(Value::as_object) else {
+                return Ok(SteerEvidence {
+                    status: SteerStatus::Unknown,
+                    host_code: Some("missing_receipt".into()),
+                    detail: format!(
+                        "herdr agent prompt exited 0 without a result receipt while steering {}; outcome is unknown.",
+                        envelope.target_label
+                    ),
+                    observed_working: false,
+                });
+            };
+
+            let explicit_status = res
+                .get("steer")
+                .or_else(|| res.get("steer_status"))
+                .and_then(Value::as_str)
+                .and_then(SteerStatus::parse);
+            let explicit_queued = res.get("queued").and_then(Value::as_bool) == Some(true);
+            let observed_working = res
+                .get("agent_status")
+                .or_else(|| res.get("status"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| s == "working");
+
+            let status = if let Some(s) = explicit_status {
+                s
+            } else if explicit_queued || live_status == "working" {
+                SteerStatus::Queued
+            } else if live_status == "idle" || live_status == "done" || observed_working {
+                SteerStatus::Injected
+            } else {
+                SteerStatus::Unknown
+            };
+
+            let detail = match status {
+                SteerStatus::Injected => format!(
+                    "Injected supplementary guidance into {} ({}).",
+                    envelope.target_label, target.pane_id
+                ),
+                SteerStatus::Queued => format!(
+                    "Queued supplementary guidance for active {} ({}).",
+                    envelope.target_label, target.pane_id
+                ),
+                SteerStatus::Unsupported => format!(
+                    "{} ({}) reported steer unsupported.",
+                    envelope.target_label, target.pane_id
+                ),
+                SteerStatus::Unknown => format!(
+                    "Steer delivery to {} ({}) could not be confirmed; no automatic retry was performed.",
+                    envelope.target_label, target.pane_id
+                ),
+            };
+            return Ok(SteerEvidence {
+                status,
+                host_code: None,
+                detail,
+                observed_working: observed_working
+                    || matches!(status, SteerStatus::Injected | SteerStatus::Queued),
+            });
+        }
+
+        if let Ok(v) = serde_json::from_str::<Value>(out.stderr.trim()) {
+            let raw_code = v
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let raw_msg = v
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or(out.stderr.trim());
+            let safe_code = sanitize_host_error_code(raw_code);
+            return match safe_code.as_deref() {
+                Some("agent_blocked" | "blocked") => Err(PatmatError::new(
+                    ErrorCode::Blocked,
+                    format!(
+                        "{} is stopped at a confirmation or question prompt (blocked); steer was not delivered.",
+                        envelope.target_label
+                    ),
+                )
+                .with_stage("steer")
+                .with_host("herdr")
+                .with_target(&envelope.target_label)
+                .with_delivery(DeliveryCertainty::Failed)
+                .normalized()),
+                Some(
+                    code @ ("unsupported"
+                    | "unimplemented"
+                    | "unknown_command"
+                    | "steer_unsupported"
+                    | "not_supported"),
+                ) => Ok(SteerEvidence {
+                    status: SteerStatus::Unsupported,
+                    host_code: Some(code.to_string()),
+                    detail: format!(
+                        "herdr does not support steering {} in its current state ({code}).",
+                        envelope.target_label
+                    ),
+                    observed_working: live_status == "working",
+                }),
+                Some(code @ ("agent_prompt_stalled" | "timeout")) => Ok(SteerEvidence {
+                    status: SteerStatus::Unknown,
+                    host_code: Some(code.to_string()),
+                    detail: format!(
+                        "Steer delivery to {} could not be confirmed ({code}); no automatic retry was performed.",
+                        envelope.target_label
+                    ),
+                    observed_working: false,
+                }),
+                None => Ok(SteerEvidence {
+                    status: SteerStatus::Unknown,
+                    host_code: Some("transport_lost".into()),
+                    detail: format!(
+                        "Steer delivery to {} ended without a structured herdr error; outcome is unknown.",
+                        envelope.target_label
+                    ),
+                    observed_working: false,
+                }),
+                Some(other) => {
+                    let safe_msg =
+                        controlled_host_error_summary(HostKind::Herdr, Some(other), raw_msg);
+                    Err(classify_host_error(HostKind::Herdr, Some(other), &safe_msg)
+                        .with_stage("steer")
+                        .with_target(&envelope.target_label)
+                        .with_delivery(DeliveryCertainty::Failed)
+                        .normalized())
+                }
+            };
+        }
+
+        Ok(SteerEvidence {
+            status: SteerStatus::Unknown,
+            host_code: Some("transport_lost".into()),
+            detail: format!(
+                "Steer delivery to {} lost host connection or returned non-JSON error; outcome is unknown.",
+                envelope.target_label
+            ),
+            observed_working: false,
+        })
+    }
+
+    fn send_post_start_once(
+        &self,
+        target: &HostAddress,
+        target_label: &str,
+        seq_before: Option<i64>,
+        text: &str,
+    ) -> HostResult<DeliveryEvidence> {
+        let bin = self
+            .bin()
+            .map_err(|e| e.with_delivery(DeliveryCertainty::Failed))?;
+        let mut extra: Vec<(&str, &str)> = Vec::new();
+        if !target.session.endpoint.is_empty() {
+            extra.push(("HERDR_SOCKET_PATH", &target.session.endpoint));
+        }
+        let args = [
+            "agent",
+            "prompt",
+            target.pane_id.as_str(),
+            text,
+            "--wait",
+            "--until",
+            "working",
+            "--until",
+            "blocked",
+            "--timeout",
+            "15000",
+        ];
+        let out = match run_host_command_checked(
+            bin,
+            &args,
+            &self.exec_env,
+            &extra,
+            None,
+            DELIVERY_TIMEOUT,
+            &self.limiter,
+        ) {
+            Ok(o) => o,
+            Err(cmd_err) if !cmd_err.dispatched => {
+                return Err(cmd_err.err.with_delivery(DeliveryCertainty::Failed));
+            }
+            Err(cmd_err) => {
+                let obs = if cmd_err.is_timeout() {
+                    let (seq_after, observed_status) = self.inspect_addr_after_inconclusive(target);
+                    HerdrDeliveryObservation::StalledOrTimeout {
+                        host_code: "timeout".into(),
+                        seq_before,
+                        seq_after,
+                        observed_status,
+                        marker_on_screen: None,
+                    }
+                } else {
+                    HerdrDeliveryObservation::TransportLost {
+                        message: cmd_err.err.message.clone(),
+                    }
+                };
+                return Ok(DeliveryEvidence {
+                    classification: classify_herdr_delivery(target_label, &obs),
+                });
+            }
+        };
+
+        if out.status == Some(0) {
+            let obs = match serde_json::from_str::<Value>(&out.stdout) {
+                Ok(parsed) if parsed.get("result").is_some_and(Value::is_object) => {
+                    let observed_working = parsed
+                        .get("result")
+                        .and_then(|r| {
+                            r.get("agent_status")
+                                .or_else(|| r.get("status"))
+                                .and_then(Value::as_str)
+                        })
+                        .is_some_and(|s| s == "working");
+                    HerdrDeliveryObservation::PromptAccepted { observed_working }
+                }
+                Ok(_) => HerdrDeliveryObservation::TransportLost {
+                    message: "herdr agent prompt exited 0 without a valid result receipt".into(),
+                },
+                Err(e) => HerdrDeliveryObservation::TransportLost {
+                    message: format!("herdr agent prompt exited 0 with malformed JSON: {e}"),
+                },
+            };
+            return Ok(DeliveryEvidence {
+                classification: classify_herdr_delivery(target_label, &obs),
+            });
+        }
+
+        let obs = if let Ok(v) = serde_json::from_str::<Value>(out.stderr.trim()) {
+            let raw_code = v
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let raw_msg = v
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or(out.stderr.trim());
+            let safe_code = sanitize_host_error_code(raw_code);
+            let safe_msg =
+                controlled_host_error_summary(HostKind::Herdr, safe_code.as_deref(), raw_msg);
+            match safe_code.as_deref() {
+                Some("agent_blocked") => {
+                    HerdrDeliveryObservation::ExplicitBlocked { message: safe_msg }
+                }
+                Some(code @ ("agent_prompt_stalled" | "timeout")) => {
+                    let (seq_after, observed_status) = self.inspect_addr_after_inconclusive(target);
+                    HerdrDeliveryObservation::StalledOrTimeout {
+                        host_code: code.to_string(),
+                        seq_before,
+                        seq_after,
+                        observed_status,
+                        marker_on_screen: None,
+                    }
+                }
+                None => HerdrDeliveryObservation::TransportLost { message: safe_msg },
+                Some(other) => HerdrDeliveryObservation::ExplicitRejected {
+                    host_code: Some(other.to_string()),
+                    message: safe_msg,
+                },
+            }
+        } else {
+            HerdrDeliveryObservation::TransportLost {
+                message: controlled_host_error_summary(HostKind::Herdr, None, out.stderr.trim()),
+            }
+        };
+
+        Ok(DeliveryEvidence {
+            classification: classify_herdr_delivery(target_label, &obs),
+        })
+    }
+
+    fn await_herdr_codex_first_session(
+        &self,
+        target: &HostAddress,
+        expected_terminal_id: &str,
+    ) -> HostResult<Option<HostAgent>> {
+        if expected_terminal_id.is_empty() {
+            return Ok(None);
+        }
+        let expected_prefix = format!("v1:{expected_terminal_id}:");
+        let (attempts, sleep_dur) = if self.test_mode {
+            (5usize, Duration::from_millis(20))
+        } else {
+            (16usize, Duration::from_millis(250))
+        };
+        for attempt in 0..attempts {
+            match self.inspect(target, 0) {
+                Ok(agent) => {
+                    let live_tid = agent.raw.get("terminal_id").and_then(Value::as_str);
+                    if live_tid != Some(expected_terminal_id) || agent.kind != "codex" {
+                        return Ok(None);
+                    }
+                    if agent.identity_verified {
+                        if let Some(ref inc) = agent.incarnation {
+                            if inc.kind == "host_session"
+                                && inc.source == "herdr:codex"
+                                && inc.value.starts_with(&expected_prefix)
+                            {
+                                return Ok(Some(agent));
+                            }
+                        }
+                    }
+                    // If `agent_session` became malformed, stop immediately (MF-05).
+                    if !matches!(agent.raw.get("agent_session"), None | Some(Value::Null))
+                        && !agent.identity_verified
+                    {
+                        return Ok(None);
+                    }
+                }
+                Err(e) if e.code == ErrorCode::TargetNotFound => {
+                    return Err(e);
+                }
+                Err(_) => {}
+            }
+            if attempt + 1 < attempts {
+                thread::sleep(sleep_dur);
+            }
+        }
+        Ok(None)
+    }
 }
 
 impl HerdrAdapter {
+    fn send_keys(
+        &self,
+        session: &WorkspaceSession,
+        pane_id: &str,
+        keys: &[&str],
+    ) -> HostResult<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut argv: Vec<&str> = Vec::with_capacity(keys.len() + 3);
+        argv.push("agent");
+        argv.push("send-keys");
+        argv.push(pane_id);
+        argv.extend(keys.iter().copied());
+        self.call_with_timeout(Some(session), &argv, INSPECT_TIMEOUT)
+            .map_err(|boxed| boxed.1.with_stage("host").with_target(pane_id))?;
+        Ok(())
+    }
+
+    fn inspect_addr_after_inconclusive(
+        &self,
+        target: &HostAddress,
+    ) -> (Option<i64>, Option<String>) {
+        match self.inspect(target, 0) {
+            Ok(agent) => {
+                let seq = agent.raw.get("state_change_seq").and_then(Value::as_i64);
+                (seq, Some(agent.status))
+            }
+            Err(_) => (None, None),
+        }
+    }
+
     fn rename_pane(&self, session: &WorkspaceSession, pane_id: &str, name: &str) -> HostResult<()> {
         let bin = self.bin()?;
         let mut extra: Vec<(&str, &str)> = Vec::new();
@@ -1005,7 +2028,7 @@ impl HerdrAdapter {
         if out.status == Some(0) {
             return Ok(());
         }
-        Err(classify_herdr_error(&out.stderr))
+        Err(classify_herdr_error(&out.stderr).with_stage("card"))
     }
 
     fn auto_name_pane(
@@ -1326,20 +2349,17 @@ fn resolve_codex_caller_with_mode(
 
 fn parse_herdr_agent(val: &Value, test_mode: bool) -> Option<HostAgent> {
     let pane_id = val.get("pane_id")?.as_str()?.to_string();
-    let kind = val
-        .get("agent")
-        .and_then(Value::as_str)
-        .unwrap_or("agent")
-        .to_string();
+    let raw_kind = val.get("agent").and_then(Value::as_str).unwrap_or("agent");
     // Shell exclusion safety even if a host ever reports a shell name.
-    if is_shell_name(&kind) {
+    if is_shell_name(raw_kind) {
         return None;
     }
-    let status = val
-        .get("agent_status")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown")
-        .to_string();
+    let kind_norm = raw_kind.trim().to_ascii_lowercase().replace('_', "-");
+    let kind = recognize_agent_name(&kind_norm)
+        .map(str::to_string)
+        .unwrap_or_else(|| raw_kind.to_string());
+    let status =
+        normalize_host_agent_status(val.get("agent_status").and_then(Value::as_str)).to_string();
     let name = val
         .get("name")
         .and_then(Value::as_str)
@@ -1355,6 +2375,20 @@ fn parse_herdr_agent(val: &Value, test_mode: bool) -> Option<HostAgent> {
     let incarnation = extract_herdr_incarnation(val, &kind, test_mode);
     let identity_verified = incarnation.is_some();
 
+    let mut raw = val.clone();
+    if let Some(obj) = raw.as_object_mut() {
+        if raw_kind != kind {
+            obj.insert("agent".into(), Value::String(kind.clone()));
+        }
+        if obj
+            .get("agent_status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("error"))
+        {
+            obj.insert("agent_status".into(), Value::String(status.clone()));
+        }
+    }
+
     Some(HostAgent {
         pane_id,
         name,
@@ -1364,7 +2398,7 @@ fn parse_herdr_agent(val: &Value, test_mode: bool) -> Option<HostAgent> {
         listed: true,
         identity_verified,
         delivery_eligible: true,
-        raw: val.clone(),
+        raw,
     })
 }
 
@@ -1497,60 +2531,24 @@ fn classify_herdr_error(stderr: &str) -> PatmatError {
 
 fn classify_herdr_error_with_code(stderr: &str) -> (Option<String>, PatmatError) {
     if let Ok(v) = serde_json::from_str::<Value>(stderr.trim()) {
-        let code = v
+        let raw_code = v
             .get("error")
             .and_then(|e| e.get("code"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        let msg = v
+        let raw_msg = v
             .get("error")
             .and_then(|e| e.get("message"))
             .and_then(Value::as_str)
             .unwrap_or(stderr.trim());
-        let mapped = match code {
-            "not_found" => ErrorCode::TargetNotFound,
-            "agent_blocked" => ErrorCode::Blocked,
-            "ambiguous" => ErrorCode::AmbiguousTarget,
-            "agent_name_taken" => ErrorCode::OperationConflict,
-            _ => ErrorCode::HostUnavailable,
-        };
-        let host_code = if code.is_empty() {
-            None
-        } else {
-            Some(code.to_string())
-        };
-        return (
-            host_code,
-            PatmatError::new(mapped, msg.to_string())
-                .with_stage("host")
-                .with_host("herdr"),
-        );
+        let host_code = sanitize_host_error_code(raw_code);
+        let safe_msg =
+            controlled_host_error_summary(HostKind::Herdr, host_code.as_deref(), raw_msg);
+        let err = classify_host_error(HostKind::Herdr, host_code.as_deref(), &safe_msg);
+        return (host_code, err);
     }
-    let msg = stderr.trim();
-    if msg.contains("Operation not permitted") {
-        return (
-            None,
-            PatmatError::new(
-                ErrorCode::HostUnavailable,
-                "cannot reach the herdr socket (Operation not permitted)",
-            )
-            .with_stage("host")
-            .with_host("herdr"),
-        );
-    }
-    (
-        None,
-        PatmatError::new(
-            ErrorCode::HostUnavailable,
-            if msg.is_empty() {
-                "herdr command failed".to_string()
-            } else {
-                msg.to_string()
-            },
-        )
-        .with_stage("host")
-        .with_host("herdr"),
-    )
+    let safe_msg = controlled_host_error_summary(HostKind::Herdr, None, stderr.trim());
+    (None, classify_host_error(HostKind::Herdr, None, &safe_msg))
 }
 
 #[cfg(test)]
@@ -2289,5 +3287,766 @@ esac
         .unwrap();
         unlisted.listed = false;
         assert!(herdr_codex_spawn_terminal_incarnation(&unlisted).is_none());
+    }
+
+    #[test]
+    fn herdr_normalizes_error_status_and_supports_read_screen_and_interrupt() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let raw = json!({
+            "pane_id": "w1:p9",
+            "name": "err-peer",
+            "agent": "codex",
+            "agent_status": "error",
+            "terminal_id": "term_9",
+            "agent_session": valid_codex_sess("uuid-err")
+        });
+        let agent = parse_herdr_agent(&raw, false).unwrap();
+        assert_eq!(agent.status, "blocked");
+        assert_eq!(
+            agent.raw.get("agent_status").and_then(Value::as_str),
+            Some("blocked")
+        );
+
+        let done_raw = json!({
+            "pane_id": "w1:p10",
+            "name": "done-peer",
+            "agent": "codex",
+            "agent_status": "done",
+            "terminal_id": "term_10",
+            "agent_session": valid_codex_sess("uuid-done")
+        });
+        let done_agent = parse_herdr_agent(&done_raw, false).unwrap();
+        assert_eq!(done_agent.status, "done");
+        assert_eq!(
+            done_agent.raw.get("agent_status").and_then(Value::as_str),
+            Some("done")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock_herdr = dir.path().join("herdr");
+        let log_file = dir.path().join("herdr.log");
+        let sock = dir.path().join("default.sock");
+        std::fs::write(&sock, "").unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "{}"
+case "$*" in
+  *"agent read"*)
+    printf '› \033[2mAsk Codex to do anything\033[0m\n'
+    ;;
+  *"agent send-keys"*)
+    printf '{{"ok":true,"result":{{"sent":true}}}}\n'
+    ;;
+  *)
+    printf '{{"ok":true,"result":{{}}}}\n'
+    ;;
+esac
+"#,
+            log_file.display()
+        );
+        std::fs::write(&mock_herdr, script).unwrap();
+        std::fs::set_permissions(&mock_herdr, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HostExecEnv {
+            path: format!("{}:/usr/bin:/bin", dir.path().display()),
+            home: Some(dir.path().to_string_lossy().into_owned()),
+            mock_state: None,
+            herdr_bin: Some(mock_herdr),
+            hc_bin: None,
+        };
+        let adapter = HerdrAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), false);
+        assert!(adapter.capabilities().supports_read_screen);
+        assert!(adapter.capabilities().supports_screen_ansi);
+        assert!(adapter.capabilities().supports_interrupt);
+        let session = WorkspaceSession {
+            host: HostKind::Herdr,
+            endpoint: sock.to_string_lossy().into_owned(),
+            session_name: "default".into(),
+            host_generation: "1:1".into(),
+        };
+        let addr = HostAddress {
+            session: session.clone(),
+            pane_id: "w1:p9".into(),
+        };
+        let snap = adapter.read_screen(&addr, 35).unwrap();
+        let assess = snap.assess();
+        assert_eq!(assess.input_state, patmat_core::InputState::Empty);
+        assert!(assess.has_placeholder);
+        let target = VerifiedInstance {
+            instance_id: "inst_err".into(),
+            session,
+            pane_id: "w1:p9".into(),
+            kind: "codex".into(),
+            incarnation: Incarnation {
+                kind: "herdr:codex".into(),
+                value: "uuid-err".into(),
+                source: "herdr:codex".into(),
+            },
+        };
+        adapter.interrupt(&target).unwrap();
+
+        let logged = std::fs::read_to_string(&log_file).unwrap();
+        assert!(logged.contains("agent read w1:p9 --ansi --lines 35"));
+        assert!(logged.contains("agent send-keys w1:p9 ctrl+c"));
+    }
+
+    #[test]
+    fn q14_stage3a_positional_initial_prompt_materializes_verified_codex_session() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock_herdr = dir.path().join("herdr");
+        let log_file = dir.path().join("herdr.log");
+        let get_cnt = dir.path().join("get_cnt");
+        let sock = dir.path().join("herdr.sock");
+        std::fs::write(&sock, b"").unwrap();
+
+        let script = format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{}'\n\
+             case \"$1 $2\" in\n\
+               'pane get') printf '{{\"result\":{{\"pane\":{{\"pane_id\":\"%s\",\"workspace_id\":\"ws1\"}}}}}}\\n' \"$3\" ;;\n\
+               'tab create') printf '{{\"result\":{{\"tab\":{{\"tab_id\":\"t9\"}},\"root_pane\":{{\"pane_id\":\"w1:p9\"}}}}}}\\n' ;;\n\
+               'pane report-metadata') printf '{{\"result\":{{\"ok\":true}}}}\\n' ;;\n\
+               'agent start') printf '{{\"result\":{{\"ok\":true}}}}\\n' ;;\n\
+               'agent read') printf '\\033[1m›\\033[0m \\033[2mAsk Codex to do anything\\033[0m\\n  ? for shortcuts\\n' ;;\n\
+               'agent get')\n\
+                 n=$(cat '{}' 2>/dev/null || echo 0)\n\
+                 n=$((n + 1))\n\
+                 printf '%s' \"$n\" > '{}'\n\
+                 if [ \"$n\" -lt 3 ]; then\n\
+                   printf '{{\"result\":{{\"agent\":{{\"pane_id\":\"w1:p9\",\"name\":\"s3a-child\",\"agent\":\"codex\",\"agent_status\":\"idle\",\"terminal_id\":\"term_s3a\",\"agent_session\":null,\"state_change_seq\":1,\"tokens\":{{}}}}}}}}\\n'\n\
+                 else\n\
+                   printf '{{\"result\":{{\"agent\":{{\"pane_id\":\"w1:p9\",\"name\":\"s3a-child\",\"agent\":\"codex\",\"agent_status\":\"idle\",\"terminal_id\":\"term_s3a\",\"agent_session\":{{\"agent\":\"codex\",\"kind\":\"id\",\"source\":\"herdr:codex\",\"value\":\"uuid-stage3a-1\"}},\"state_change_seq\":2,\"tokens\":{{}}}}}}}}\\n'\n\
+                 fi\n\
+                 ;;\n\
+             esac\n",
+            log_file.display(),
+            get_cnt.display(),
+            get_cnt.display()
+        );
+        std::fs::write(&mock_herdr, script).unwrap();
+        std::fs::set_permissions(&mock_herdr, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HostExecEnv {
+            path: format!("{}:/usr/bin:/bin", dir.path().display()),
+            home: Some(dir.path().to_string_lossy().into_owned()),
+            mock_state: None,
+            herdr_bin: Some(mock_herdr),
+            hc_bin: None,
+        };
+        let adapter = HerdrAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), true);
+        let session = WorkspaceSession {
+            host: HostKind::Herdr,
+            endpoint: sock.to_string_lossy().into_owned(),
+            session_name: "default".into(),
+            host_generation: "1:1".into(),
+        };
+        let parent = VerifiedInstance {
+            instance_id: "i_parent".into(),
+            session,
+            pane_id: "w1:p1".into(),
+            kind: "codex".into(),
+            incarnation: Incarnation {
+                kind: "host_session".into(),
+                value: "v1:term_p:uuid-p".into(),
+                source: "herdr:codex".into(),
+            },
+        };
+        let spec = SpawnSpec {
+            kind: "codex".into(),
+            explicit_name: Some("s3a-child".into()),
+            base_name: "s3a-child".into(),
+            short: None,
+            cwd: "/tmp".into(),
+            role: None,
+            args: Vec::new(),
+            context_injection_args: vec!["-c".into(), "developer_instructions=\"ctx\"".into()],
+            initial_prompt: Some("Start turn 1 immediately".into()),
+            cli_version: Some("codex-cli 0.177.3".into()),
+            hc_scope: None,
+        };
+
+        let ev = adapter.spawn(&parent, &spec).unwrap();
+        assert_eq!(
+            ev.identity_stage,
+            patmat_core::StartupIdentityStage::IdentityVerifiedInputSafe
+        );
+        assert_eq!(ev.readiness, HostSpawnReadiness::Ready);
+        let child = ev.child_agent.expect("child agent present");
+        assert!(child.identity_verified);
+        assert_eq!(
+            child.incarnation.as_ref().map(|i| i.value.as_str()),
+            Some("v1:term_s3a:uuid-stage3a-1")
+        );
+        let logged = std::fs::read_to_string(&log_file).unwrap();
+        assert!(logged.contains(
+            "agent start s3a-child --kind codex --pane w1:p9 -- -c check_for_update_on_startup=false -c developer_instructions=\"ctx\" Start turn 1 immediately"
+        ));
+    }
+
+    #[test]
+    fn kimi_aliases_normalize_and_fail_closed_on_mismatched_session_and_spawn_has_no_fallback_model()
+     {
+        // 1. Kimi aliases and "Kimi Code" title normalize to canonical `"kimi"` and accept
+        //    matching `herdr:kimi*` sessions while rejecting mismatched/malformed sessions (MF-05).
+        for (raw_agent, sess_agent, sess_source) in [
+            ("kimi", "kimi", "herdr:kimi"),
+            ("kimi-code", "kimi_code", "herdr:kimi_code"),
+            ("kimi-cli", "kimi_cli", "herdr:kimi_cli"),
+            ("Kimi Code", "kimi-code", "herdr:kimi"),
+        ] {
+            let parsed = parse_herdr_agent(
+                &json!({
+                    "pane_id": "w1:p5",
+                    "name": "km",
+                    "agent": raw_agent,
+                    "agent_status": "idle",
+                    "terminal_id": "term_k5",
+                    "agent_session": {
+                        "agent": sess_agent,
+                        "source": sess_source,
+                        "kind": "id",
+                        "value": "kimi-sess-1"
+                    }
+                }),
+                false,
+            )
+            .unwrap();
+            assert_eq!(parsed.kind, "kimi", "raw_agent={raw_agent}");
+            assert_eq!(parsed.raw["agent"], "kimi", "raw_agent={raw_agent}");
+            assert!(parsed.identity_verified, "raw_agent={raw_agent}");
+            assert_eq!(
+                parsed.incarnation.as_ref().map(|i| i.value.as_str()),
+                Some("kimi-sess-1")
+            );
+        }
+
+        // Mismatched session agent (`claude` on a `kimi-code` pane) MUST fail closed (`identity_verified = false`).
+        let mismatched = parse_herdr_agent(
+            &json!({
+                "pane_id": "w1:p6",
+                "name": "km-bad",
+                "agent": "kimi-code",
+                "agent_status": "idle",
+                "terminal_id": "term_k6",
+                "agent_session": {
+                    "agent": "claude",
+                    "source": "herdr:claude",
+                    "kind": "id",
+                    "value": "wrong-sess"
+                }
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(mismatched.kind, "kimi");
+        assert!(!mismatched.identity_verified);
+        assert!(mismatched.incarnation.is_none());
+
+        // 2. Spawning `kimi` with no model args passes `--kind kimi` with ZERO hardcoded `--model`
+        //    or approval-bypass flags.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mock_herdr = dir.path().join("herdr");
+        let log_file = dir.path().join("herdr.log");
+        let sock = dir.path().join("herdr.sock");
+        std::fs::write(&sock, "").unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+if [ "$1" = pane ] && [ "$2" = get ]; then
+  printf '{{"result":{{"pane":{{"pane_id":"w1:p1","workspace_id":"w1"}}}}}}\n'
+  exit 0
+fi
+if [ "$1" = tab ] && [ "$2" = create ]; then
+  printf '{{"result":{{"tab":{{"tab_id":"t_k"}},"root_pane":{{"pane_id":"w1:p9"}}}}}}\n'
+  exit 0
+fi
+if [ "$1" = agent ] && [ "$2" = start ]; then
+  printf '{{"result":{{"ok":true}}}}\n'
+  exit 0
+fi
+if [ "$1" = agent ] && [ "$2" = get ]; then
+  printf '{{"result":{{"agent":{{"pane_id":"w1:p9","name":"k-child","agent":"kimi-code","agent_status":"idle","terminal_id":"term_k9","state_change_seq":1,"agent_session":{{"agent":"kimi_code","source":"herdr:kimi","kind":"id","value":"k-sess-9"}}}}}}}}\n'
+  exit 0
+fi
+if [ "$1" = agent ] && [ "$2" = read ]; then
+  printf '────────────────────\n› \033[2mAsk Kimi anything...\033[0m\n────────────────────\n'
+  exit 0
+fi
+printf '{{"result":{{"ok":true}}}}\n'
+"#,
+            log_file.display()
+        );
+        std::fs::write(&mock_herdr, script).unwrap();
+        std::fs::set_permissions(&mock_herdr, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HostExecEnv {
+            path: format!("{}:/usr/bin:/bin", dir.path().display()),
+            home: Some(dir.path().to_string_lossy().into_owned()),
+            mock_state: None,
+            herdr_bin: Some(mock_herdr),
+            hc_bin: None,
+        };
+        let adapter = HerdrAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), true);
+        let parent = VerifiedInstance {
+            instance_id: "i_parent".into(),
+            session: WorkspaceSession {
+                host: HostKind::Herdr,
+                endpoint: sock.to_string_lossy().into_owned(),
+                session_name: "default".into(),
+                host_generation: "1:1".into(),
+            },
+            pane_id: "w1:p1".into(),
+            kind: "codex".into(),
+            incarnation: Incarnation {
+                kind: "host_session".into(),
+                value: "v1:term_p:uuid-p".into(),
+                source: "herdr:codex".into(),
+            },
+        };
+        let spec = SpawnSpec {
+            kind: "kimi".into(),
+            explicit_name: Some("k-child".into()),
+            base_name: "k-child".into(),
+            short: None,
+            cwd: "/tmp".into(),
+            role: None,
+            args: Vec::new(),
+            context_injection_args: Vec::new(),
+            initial_prompt: None,
+            cli_version: None,
+            hc_scope: None,
+        };
+
+        let ev = adapter.spawn(&parent, &spec).unwrap();
+        assert_eq!(ev.readiness, HostSpawnReadiness::Ready);
+        let child = ev.child_agent.expect("child agent");
+        assert_eq!(child.kind, "kimi");
+        assert!(child.identity_verified);
+
+        let logged = std::fs::read_to_string(&log_file).unwrap();
+        let start_line = logged
+            .lines()
+            .find(|l| l.starts_with("agent start "))
+            .expect("agent start recorded");
+        assert_eq!(start_line, "agent start k-child --kind kimi --pane w1:p9");
+        assert!(!start_line.contains("--model"));
+        assert!(!start_line.contains("-m"));
+        assert!(!start_line.contains("--yolo"));
+        assert!(!start_line.contains("--auto"));
+    }
+
+    #[test]
+    fn herdr_project_progress_writes_clears_and_rejects_screen_text() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log_file = dir.path().join("herdr.log");
+        let bin = dir.path().join("herdr");
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nprintf '{{\"result\":{{\"ok\":true}}}}\\n'\n",
+            log_file.display()
+        );
+        std::fs::write(&bin, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let env = HostExecEnv::resolve(
+            &format!("{}:/usr/bin:/bin", dir.path().display()),
+            None,
+            None,
+            false,
+        );
+        let adapter = HerdrAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), true);
+        let target = HostAddress {
+            session: WorkspaceSession {
+                host: HostKind::Herdr,
+                session_name: "default".into(),
+                endpoint: String::new(),
+                host_generation: "1:1".into(),
+            },
+            pane_id: "w1:p9".into(),
+        };
+
+        // 1. Rejects non-allowlisted screen text BEFORE executing subprocess.
+        let bad = ProgressProjectionPatch {
+            instance_id: "i_abc".into(),
+            turn: 1,
+            revision: 1,
+            label: Some("fatal: SECRET_SCREEN_LINE".into()),
+            turn_state: Some("active".into()),
+            waiting_on: Some("child".into()),
+            turn_started_at: Some(1_700_000_000_000),
+            updated_at: 1_700_000_001_000,
+            clear_only: false,
+        };
+        assert!(adapter.project_progress(&target, &bad).is_err());
+        assert!(!log_file.exists(), "invalid label must never invoke herdr");
+
+        // 2. Valid compact progress writes all tokens in one report-metadata call.
+        let good = ProgressProjectionPatch {
+            instance_id: "i_abc".into(),
+            turn: 2,
+            revision: 5,
+            label: Some("T2 · blocked (approval)".into()),
+            turn_state: Some("active".into()),
+            waiting_on: Some("parent".into()),
+            turn_started_at: Some(1_700_000_000_000),
+            updated_at: 1_700_000_005_000,
+            clear_only: false,
+        };
+        adapter.project_progress(&target, &good).unwrap();
+
+        // 3. Clear patch scrubs every progress token on terminal reuse.
+        adapter
+            .project_progress(&target, &ProgressProjectionPatch::clear(1_700_000_009_000))
+            .unwrap();
+
+        let lines: Vec<String> = std::fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("--token instance_id=i_abc"));
+        assert!(lines[0].contains("--token progress_rev=5"));
+        assert!(lines[0].contains("--token turn=2"));
+        assert!(lines[0].contains("--token progress=T2 · blocked (approval)"));
+        assert!(lines[0].contains("--token waiting_on=parent"));
+        assert!(lines[1].contains("--clear-token instance_id"));
+        assert!(lines[1].contains("--clear-token progress"));
+        assert!(lines[1].contains("--clear-token progress_rev"));
+    }
+
+    #[test]
+    fn herdr_send_dialog_keys_enforces_allowlist_and_distinguishes_sent_rejected_unknown() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log_file = dir.path().join("herdr.log");
+        let mode_file = dir.path().join("mode");
+        let bin = dir.path().join("herdr");
+        let script = format!(
+            r#"#!/bin/sh
+echo "$*" >> '{}'
+mode=$(cat '{}' 2>/dev/null || echo ok)
+case "$mode" in
+  ok) printf '{{"result":{{"ok":true}}}}\n'; exit 0 ;;
+  gone) printf '{{"error":{{"code":"pane_closed","message":"pane closed HOST_ERR_SCREEN_CANARY_LEAK_777"}}}}\n' >&2; exit 1 ;;
+  malformed) printf 'not-json\n'; exit 0 ;;
+  transport) printf 'broken pipe\n' >&2; exit 1 ;;
+esac
+"#,
+            log_file.display(),
+            mode_file.display()
+        );
+        std::fs::write(&bin, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let env = HostExecEnv::resolve(
+            &format!("{}:/usr/bin:/bin", dir.path().display()),
+            None,
+            None,
+            false,
+        );
+        let adapter = HerdrAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), true);
+        let target = VerifiedInstance {
+            instance_id: "i_c1".into(),
+            session: WorkspaceSession {
+                host: HostKind::Herdr,
+                session_name: "default".into(),
+                endpoint: String::new(),
+                host_generation: "1:1".into(),
+            },
+            pane_id: "w1:p9".into(),
+            kind: "claude".into(),
+            incarnation: Incarnation {
+                kind: "host_session".into(),
+                value: "sess-1".into(),
+                source: "herdr".into(),
+            },
+        };
+
+        // 1. Disallowed key fails BEFORE spawning subprocess.
+        assert!(
+            adapter
+                .send_dialog_keys(&target, &["ctrl+c".to_string()])
+                .is_err()
+        );
+        assert!(!log_file.exists());
+
+        // 2. Sent outcome.
+        std::fs::write(&mode_file, "ok").unwrap();
+        assert_eq!(
+            adapter
+                .send_dialog_keys(&target, &["down".into(), "enter".into()])
+                .unwrap(),
+            DialogKeySendOutcome::Sent
+        );
+
+        // 3. Explicit host rejection -> Rejected(TargetGone) with zero raw host stderr echo.
+        std::fs::write(&mode_file, "gone").unwrap();
+        match adapter.send_dialog_keys(&target, &["esc".into()]).unwrap() {
+            DialogKeySendOutcome::Rejected(err) => {
+                assert_eq!(err.code, ErrorCode::TargetGone);
+                assert!(
+                    !err.message.contains("HOST_ERR_SCREEN_CANARY_LEAK_777"),
+                    "Rejected error must never echo raw host stderr message: {}",
+                    err.message
+                );
+            }
+            other => panic!("expected Rejected, got {other:?}"),
+        }
+
+        // 4. Malformed receipt on exit 0 -> Unknown(retry_safe=false).
+        std::fs::write(&mode_file, "malformed").unwrap();
+        match adapter
+            .send_dialog_keys(&target, &["enter".into()])
+            .unwrap()
+        {
+            DialogKeySendOutcome::Unknown(err) => {
+                assert_eq!(err.code, ErrorCode::OperationUnknown);
+                assert!(!err.retry_safe);
+            }
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+
+        // 5. Unstructured transport failure -> Unknown(retry_safe=false).
+        std::fs::write(&mode_file, "transport").unwrap();
+        match adapter
+            .send_dialog_keys(&target, &["enter".into()])
+            .unwrap()
+        {
+            DialogKeySendOutcome::Unknown(err) => {
+                assert_eq!(err.code, ErrorCode::OperationUnknown);
+                assert!(!err.retry_safe);
+            }
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+
+        let logged = std::fs::read_to_string(&log_file).unwrap();
+        assert!(logged.contains("agent send-keys w1:p9 down enter"));
+        assert!(logged.contains("agent send-keys w1:p9 esc"));
+    }
+
+    #[test]
+    fn herdr_steer_four_states_and_interrupt_turn_evidence() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock_herdr = dir.path().join("herdr");
+        let mode_file = dir.path().join("mode");
+        let sock = dir.path().join("herdr.sock");
+        std::fs::write(&sock, b"").unwrap();
+        let script = format!(
+            "#!/bin/sh\n\
+             mode=$(cat '{}' 2>/dev/null || echo ok)\n\
+             if [ \"$1\" = \"agent\" ] && [ \"$2\" = \"send-keys\" ]; then\n\
+               printf '{{\"result\":{{\"ok\":true}}}}\\n'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"agent\" ] && [ \"$2\" = \"prompt\" ]; then\n\
+               case \"$mode\" in\n\
+                 ok) printf '{{\"result\":{{\"ok\":true,\"agent_status\":\"working\"}}}}\\n'; exit 0 ;;\n\
+                 unsupported) printf '{{\"error\":{{\"code\":\"steer_unsupported\",\"message\":\"not supported\"}}}}\\n' >&2; exit 1 ;;\n\
+                 stalled) printf '{{\"error\":{{\"code\":\"agent_prompt_stalled\",\"message\":\"stalled\"}}}}\\n' >&2; exit 1 ;;\n\
+                 blocked) printf '{{\"error\":{{\"code\":\"agent_blocked\",\"message\":\"approval\"}}}}\\n' >&2; exit 1 ;;\n\
+               esac\n\
+             fi\n\
+             printf '{{\"result\":{{}}}}\\n'\n",
+            mode_file.display()
+        );
+        std::fs::write(&mock_herdr, script).unwrap();
+        std::fs::set_permissions(&mock_herdr, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HostExecEnv {
+            path: format!("{}:/usr/bin:/bin", dir.path().display()),
+            home: Some(dir.path().to_string_lossy().into_owned()),
+            mock_state: None,
+            herdr_bin: Some(mock_herdr),
+            hc_bin: None,
+        };
+        let adapter = HerdrAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), false);
+        let session = WorkspaceSession {
+            host: HostKind::Herdr,
+            endpoint: sock.to_string_lossy().into_owned(),
+            session_name: "default".into(),
+            host_generation: "1:1".into(),
+        };
+        let target = VerifiedInstance {
+            instance_id: "i_1".into(),
+            session: session.clone(),
+            pane_id: "w1:p3".into(),
+            kind: "claude".into(),
+            incarnation: Incarnation {
+                kind: "host_session".into(),
+                value: "s1".into(),
+                source: "herdr:claude".into(),
+            },
+        };
+        let env_msg = Envelope {
+            marker: "[pat&mat steer a1]".into(),
+            text: "[pat&mat steer a1] turn=1\nextra".into(),
+            seq_before: Some(1),
+            target_label: "rev".into(),
+        };
+
+        // 1. idle -> injected; working (claude) -> queued.
+        std::fs::write(&mode_file, "ok").unwrap();
+        assert_eq!(
+            adapter.steer(&target, &env_msg, "idle").unwrap().status,
+            SteerStatus::Injected
+        );
+        assert_eq!(
+            adapter.steer(&target, &env_msg, "working").unwrap().status,
+            SteerStatus::Queued
+        );
+
+        // 2. working on unverified mid-turn CLI (`kimi`) -> unsupported without calling host.
+        let mut kimi_target = target.clone();
+        kimi_target.kind = "kimi".into();
+        assert_eq!(
+            adapter
+                .steer(&kimi_target, &env_msg, "working")
+                .unwrap()
+                .status,
+            SteerStatus::Unsupported
+        );
+
+        // 3. host returns steer_unsupported -> unsupported.
+        std::fs::write(&mode_file, "unsupported").unwrap();
+        assert_eq!(
+            adapter.steer(&target, &env_msg, "idle").unwrap().status,
+            SteerStatus::Unsupported
+        );
+
+        // 4. stalled -> unknown; blocked -> Err(Blocked).
+        std::fs::write(&mode_file, "stalled").unwrap();
+        assert_eq!(
+            adapter.steer(&target, &env_msg, "idle").unwrap().status,
+            SteerStatus::Unknown
+        );
+        std::fs::write(&mode_file, "blocked").unwrap();
+        assert_eq!(
+            adapter.steer(&target, &env_msg, "idle").unwrap_err().code,
+            ErrorCode::Blocked
+        );
+
+        // 5. interrupt_turn returns SignalSent + ctrl+c.
+        let intr = adapter.interrupt_turn(&target).unwrap();
+        assert_eq!(intr.outcome, HostInterruptOutcome::SignalSent);
+        assert_eq!(intr.key.as_deref(), Some("ctrl+c"));
+    }
+
+    #[test]
+    fn x4_herdr_error_passthrough_never_leaks_screen_canary_in_steer_deliver_or_classify() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let canary = "HERDR_X4_SCREEN_CANARY_987654";
+        let dir = tempfile::tempdir().unwrap();
+        let mock_herdr = dir.path().join("herdr");
+        let mode_file = dir.path().join("mode");
+        let sock = dir.path().join("herdr.sock");
+        std::fs::write(&sock, b"").unwrap();
+        let script = format!(
+            "#!/bin/sh\n\
+             mode=$(cat '{}' 2>/dev/null || echo blocked)\n\
+             if [ \"$1\" = \"agent\" ] && [ \"$2\" = \"prompt\" ]; then\n\
+               case \"$mode\" in\n\
+                 blocked) printf '{{\"error\":{{\"code\":\"agent_blocked\",\"message\":\"screen {canary}\"}}}}\\n' >&2; exit 1 ;;\n\
+                 unsupported) printf '{{\"error\":{{\"code\":\"steer_unsupported\",\"message\":\"screen {canary}\"}}}}\\n' >&2; exit 1 ;;\n\
+                 other) printf '{{\"error\":{{\"code\":\"pane_closed\",\"message\":\"screen {canary}\"}}}}\\n' >&2; exit 1 ;;\n\
+                 bad_code) printf '{{\"error\":{{\"code\":\"bad {canary}\",\"message\":\"screen {canary}\"}}}}\\n' >&2; exit 1 ;;\n\
+                 raw_stderr) printf 'raw stderr dump {canary}\\n' >&2; exit 1 ;;\n\
+               esac\n\
+             fi\n\
+             printf '{{\"result\":{{}}}}\\n'\n",
+            mode_file.display(),
+            canary = canary,
+        );
+        std::fs::write(&mock_herdr, script).unwrap();
+        std::fs::set_permissions(&mock_herdr, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HostExecEnv {
+            path: format!("{}:/usr/bin:/bin", dir.path().display()),
+            home: Some(dir.path().to_string_lossy().into_owned()),
+            mock_state: None,
+            herdr_bin: Some(mock_herdr),
+            hc_bin: None,
+        };
+        let adapter = HerdrAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), false);
+        let session = WorkspaceSession {
+            host: HostKind::Herdr,
+            endpoint: sock.to_string_lossy().into_owned(),
+            session_name: "default".into(),
+            host_generation: "1:1".into(),
+        };
+        let target = VerifiedInstance {
+            instance_id: "i_1".into(),
+            session,
+            pane_id: "w1:p3".into(),
+            kind: "claude".into(),
+            incarnation: Incarnation {
+                kind: "host_session".into(),
+                value: "s1".into(),
+                source: "herdr:claude".into(),
+            },
+        };
+        let env_msg = Envelope {
+            marker: "[pat&mat steer a1]".into(),
+            text: "check".into(),
+            seq_before: Some(1),
+            target_label: "rev".into(),
+        };
+
+        for mode in ["blocked", "unsupported", "other", "bad_code", "raw_stderr"] {
+            std::fs::write(&mode_file, mode).unwrap();
+            match adapter.steer(&target, &env_msg, "idle") {
+                Ok(ev) => {
+                    assert!(
+                        !ev.detail.contains(canary),
+                        "herdr steer Ok(detail) leaked canary in mode={mode}: {}",
+                        ev.detail
+                    );
+                    assert!(
+                        !ev.host_code.as_deref().unwrap_or("").contains(canary),
+                        "herdr steer host_code leaked canary in mode={mode}: {:?}",
+                        ev.host_code
+                    );
+                }
+                Err(err) => {
+                    assert!(
+                        !err.message.contains(canary),
+                        "herdr steer Err(message) leaked canary in mode={mode}: {}",
+                        err.message
+                    );
+                }
+            }
+            let deliv = adapter.deliver(&target, &env_msg).unwrap();
+            assert!(
+                !deliv.classification.message.contains(canary),
+                "herdr deliver classification leaked canary in mode={mode}: {}",
+                deliv.classification.message
+            );
+            assert!(
+                !deliv
+                    .classification
+                    .host_code
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains(canary),
+                "herdr deliver host_code leaked canary in mode={mode}: {:?}",
+                deliv.classification.host_code
+            );
+        }
+
+        let eperm = classify_herdr_error(&format!("connect: Operation not permitted {canary}"));
+        assert_eq!(eperm.code, ErrorCode::HostUnavailable);
+        assert!(eperm.message.contains("Operation not permitted"));
+        assert!(!eperm.message.contains(canary));
     }
 }

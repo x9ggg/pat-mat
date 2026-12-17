@@ -160,6 +160,14 @@ pub fn inspect_if_dsh(state: &DaemonState, target: &HostAddress) -> Option<HostR
     }
 }
 
+/// Returns `true` when `target` is a daemon-held `dsh` ACP instance.
+pub fn is_dsh_target(state: &DaemonState, target: &VerifiedInstance) -> bool {
+    target.kind.eq_ignore_ascii_case("dsh")
+        || target.incarnation.kind == "dsh_acp"
+        || state.dsh.has_binding_for(&target.session, &target.pane_id)
+        || state.dsh.is_known_dsh_instance(&target.instance_id)
+}
+
 /// Single host pane-input delivery boundary (F10a).
 ///
 /// Independently rejects ANY `dsh` target BEFORE `adapter.deliver` can ever execute, recording
@@ -171,11 +179,7 @@ pub fn attempt_host_pane_delivery_checked(
     target: &VerifiedInstance,
     envelope: &Envelope,
 ) -> HostResult<DeliveryEvidence> {
-    let is_dsh = target.kind.eq_ignore_ascii_case("dsh")
-        || target.incarnation.kind == "dsh_acp"
-        || state.dsh.has_binding_for(&target.session, &target.pane_id)
-        || state.dsh.is_known_dsh_instance(&target.instance_id);
-    if is_dsh {
+    if is_dsh_target(state, target) {
         state.dsh.record_forbidden_pane_input_attempt(
             &target.instance_id,
             target.session.host,
@@ -207,11 +211,7 @@ pub fn deliver_or_host(
     target: &VerifiedInstance,
     envelope: &Envelope,
 ) -> HostResult<DeliveryEvidence> {
-    let is_dsh = target.kind.eq_ignore_ascii_case("dsh")
-        || target.incarnation.kind == "dsh_acp"
-        || state.dsh.has_binding_for(&target.session, &target.pane_id)
-        || state.dsh.is_known_dsh_instance(&target.instance_id);
-    if is_dsh {
+    if is_dsh_target(state, target) {
         #[cfg(feature = "test-support")]
         if state.paths.test_mode
             && lifecycle::test_fault_force_pane_input_attempt(&state.paths.state_dir)
@@ -1173,6 +1173,15 @@ fn handle_dsh_who_readonly(
             name: Some(ws.session_name),
             endpoint: Some(ws.endpoint),
         },
+        scope: patmat_core::roster::RosterScope::All,
+        query: Vec::new(),
+        matches: Vec::new(),
+        ambiguous: false,
+        no_match: None,
+        orphans_only: false,
+        capacity: None,
+        orphan_reservations: Vec::new(),
+        warnings: Vec::new(),
     };
     serde_json::to_value(res).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
 }
@@ -1721,6 +1730,7 @@ mod tests {
             log_dir: state_dir.join("logs"),
             backups_dir: state_dir.join("backups"),
             credentials_dir: state_dir.join("credentials"),
+            config_dir: state_dir.join("config"),
             socket_path: runtime_dir.join("d.sock"),
             state_dir,
             runtime_dir,
@@ -1824,6 +1834,7 @@ mod tests {
             log_dir: state_dir.join("logs"),
             backups_dir: state_dir.join("backups"),
             credentials_dir: state_dir.join("credentials"),
+            config_dir: state_dir.join("config"),
             socket_path: runtime_dir.join("d.sock"),
             state_dir,
             runtime_dir,
@@ -2064,6 +2075,7 @@ mod tests {
             log_dir: state_dir.join("logs"),
             backups_dir: state_dir.join("backups"),
             credentials_dir: state_dir.join("credentials"),
+            config_dir: state_dir.join("config"),
             socket_path: runtime_dir.join("d.sock"),
             state_dir,
             runtime_dir,
@@ -2367,6 +2379,7 @@ mod tests {
             log_dir: state_dir.join("logs"),
             backups_dir: state_dir.join("backups"),
             credentials_dir: state_dir.join("credentials"),
+            config_dir: state_dir.join("config"),
             socket_path: runtime_dir.join("patmat.sock"),
             state_dir,
             runtime_dir,
@@ -2476,6 +2489,7 @@ mod tests {
             log_dir: state_dir.join("logs"),
             backups_dir: state_dir.join("backups"),
             credentials_dir: state_dir.join("credentials"),
+            config_dir: state_dir.join("config"),
             socket_path: runtime_dir.join("d.sock"),
             state_dir,
             runtime_dir,
@@ -3018,6 +3032,7 @@ mod tests {
             log_dir: state_dir.join("logs"),
             backups_dir: state_dir.join("backups"),
             credentials_dir: state_dir.join("credentials"),
+            config_dir: state_dir.join("config"),
             socket_path: runtime_dir.join("d.sock"),
             state_dir,
             runtime_dir,

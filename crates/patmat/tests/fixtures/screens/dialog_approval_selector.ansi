@@ -1,0 +1,5 @@
+Tool approval required: run command `cargo test`
+Do you want to proceed?
+› 1. Yes, allow once
+  2. Yes, allow for this session
+  3. No, cancel

@@ -672,110 +672,126 @@ pub fn parse_selftest_args(args: &[String]) -> Result<SelftestOptions, PatmatErr
     let mut as_json = false;
     let mut workspace_root: Option<PathBuf> = None;
 
+    let mut after_sep = false;
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--host" => {
-                let raw = args.get(i + 1).ok_or_else(|| {
-                    PatmatError::new(ErrorCode::Usage, "--host requires a value (herdr|hc|all)")
-                        .with_stage("selftest")
-                })?;
-                host = Some(HostSelector::parse(raw).ok_or_else(|| {
-                    PatmatError::new(
-                        ErrorCode::InvalidArgument,
-                        format!("invalid --host value {raw:?}; expected herdr, hc, or all"),
-                    )
-                    .with_stage("selftest")
-                })?);
-                i += 2;
-            }
-            "--client" => {
-                let raw = args.get(i + 1).ok_or_else(|| {
-                    PatmatError::new(
-                        ErrorCode::Usage,
-                        "--client requires a value (codex|agy|claude|grok|dsh|all)",
-                    )
-                    .with_stage("selftest")
-                })?;
-                client = Some(ClientSelector::parse(raw).ok_or_else(|| {
-                    PatmatError::new(
-                        ErrorCode::InvalidArgument,
-                        format!(
-                            "invalid --client value {raw:?}; expected codex, agy, claude, grok, dsh, or all"
-                        ),
-                    )
-                    .with_stage("selftest")
-                })?);
-                i += 2;
-            }
-            "--yes" | "--confirm-paid" => {
-                yes = true;
-                i += 1;
-            }
-            "--allow-existing-auth" => {
-                allow_existing_auth = true;
-                i += 1;
-            }
-            "--keep-on-fail" => {
-                keep_on_fail = true;
-                i += 1;
-            }
-            "--timeout" => {
-                let raw = args.get(i + 1).ok_or_else(|| {
-                    PatmatError::new(ErrorCode::Usage, "--timeout requires seconds")
-                        .with_stage("selftest")
-                })?;
-                let secs: u64 = raw.parse().map_err(|_| {
-                    PatmatError::new(
-                        ErrorCode::InvalidArgument,
-                        format!("invalid --timeout value {raw:?}: expected an integer"),
-                    )
-                    .with_stage("selftest")
-                })?;
-                if !(MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&secs) {
-                    return Err(PatmatError::new(
-                        ErrorCode::InvalidArgument,
-                        format!(
-                            "--timeout must be between {MIN_TIMEOUT_SECS} and {MAX_TIMEOUT_SECS} seconds (got {secs})"
-                        ),
-                    )
-                    .with_stage("selftest"));
+        if !after_sep {
+            match args[i].as_str() {
+                "--" => {
+                    after_sep = true;
+                    i += 1;
+                    continue;
                 }
-                timeout_secs = secs;
-                i += 2;
-            }
-            "--json" => {
-                as_json = true;
-                i += 1;
-            }
-            "--workspace-root" => {
-                let raw = args.get(i + 1).ok_or_else(|| {
-                    PatmatError::new(
-                        ErrorCode::Usage,
-                        "--workspace-root requires an existing trusted directory path",
-                    )
-                    .with_stage("selftest")
-                })?;
-                if raw.trim().is_empty() {
-                    return Err(PatmatError::new(
-                        ErrorCode::InvalidArgument,
-                        "--workspace-root path cannot be empty",
-                    )
-                    .with_stage("selftest"));
+                "--host" => {
+                    let raw = args.get(i + 1).ok_or_else(|| {
+                        PatmatError::new(ErrorCode::Usage, "--host requires a value (herdr|hc|all)")
+                            .with_stage("selftest")
+                    })?;
+                    host = Some(HostSelector::parse(raw).ok_or_else(|| {
+                        PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("invalid --host value {raw:?}; expected herdr, hc, or all"),
+                        )
+                        .with_stage("selftest")
+                    })?);
+                    i += 2;
+                    continue;
                 }
-                workspace_root = Some(PathBuf::from(raw));
-                i += 2;
-            }
-            other => {
-                return Err(PatmatError::new(
-                    ErrorCode::Usage,
-                    format!(
-                        "selftest: unknown argument {other}. Usage: patmat selftest --host <herdr|hc|all> --client <codex|agy|claude|grok|dsh|all> [--yes|--confirm-paid] [--allow-existing-auth] [--keep-on-fail] [--timeout <30..900>] [--workspace-root <dir>] [--json]"
-                    ),
-                )
-                .with_stage("selftest"));
+                "--client" => {
+                    let raw = args.get(i + 1).ok_or_else(|| {
+                        PatmatError::new(
+                            ErrorCode::Usage,
+                            "--client requires a value (codex|agy|claude|grok|dsh|all)",
+                        )
+                        .with_stage("selftest")
+                    })?;
+                    client = Some(ClientSelector::parse(raw).ok_or_else(|| {
+                        PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "invalid --client value {raw:?}; expected codex, agy, claude, grok, dsh, or all"
+                            ),
+                        )
+                        .with_stage("selftest")
+                    })?);
+                    i += 2;
+                    continue;
+                }
+                "--yes" | "--confirm-paid" => {
+                    yes = true;
+                    i += 1;
+                    continue;
+                }
+                "--allow-existing-auth" => {
+                    allow_existing_auth = true;
+                    i += 1;
+                    continue;
+                }
+                "--keep-on-fail" => {
+                    keep_on_fail = true;
+                    i += 1;
+                    continue;
+                }
+                "--timeout" => {
+                    let raw = args.get(i + 1).ok_or_else(|| {
+                        PatmatError::new(ErrorCode::Usage, "--timeout requires seconds")
+                            .with_stage("selftest")
+                    })?;
+                    let secs: u64 = raw.parse().map_err(|_| {
+                        PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("invalid --timeout value {raw:?}: expected an integer"),
+                        )
+                        .with_stage("selftest")
+                    })?;
+                    if !(MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&secs) {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "--timeout must be between {MIN_TIMEOUT_SECS} and {MAX_TIMEOUT_SECS} seconds (got {secs})"
+                            ),
+                        )
+                        .with_stage("selftest"));
+                    }
+                    timeout_secs = secs;
+                    i += 2;
+                    continue;
+                }
+                "--json" => {
+                    as_json = true;
+                    i += 1;
+                    continue;
+                }
+                "--workspace-root" => {
+                    let raw = args.get(i + 1).ok_or_else(|| {
+                        PatmatError::new(
+                            ErrorCode::Usage,
+                            "--workspace-root requires an existing trusted directory path",
+                        )
+                        .with_stage("selftest")
+                    })?;
+                    if raw.trim().is_empty() {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            "--workspace-root path cannot be empty",
+                        )
+                        .with_stage("selftest"));
+                    }
+                    workspace_root = Some(PathBuf::from(raw));
+                    i += 2;
+                    continue;
+                }
+                _ => {}
             }
         }
+        return Err(PatmatError::new(
+            ErrorCode::Usage,
+            format!(
+                "selftest: unknown argument {}. Usage: patmat selftest --host <herdr|hc|all> --client <codex|agy|claude|grok|dsh|all> [--yes|--confirm-paid] [--allow-existing-auth] [--keep-on-fail] [--timeout <30..900>] [--workspace-root <dir>] [--json]",
+                args[i]
+            ),
+        )
+        .with_stage("selftest"));
     }
 
     let Some(host) = host else {
@@ -1051,13 +1067,58 @@ pub fn is_affirmative_confirmation(input: &str) -> bool {
     trimmed == "y" || trimmed == "yes"
 }
 
+fn selftest_requests_help(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--" => return false,
+            "-h" | "--help" => return true,
+            "--host" | "--client" | "--timeout" | "--workspace-root" => {
+                i += 2;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    false
+}
+
+fn print_selftest_help() {
+    println!(
+        "usage: patmat selftest --host <herdr|hc|all> --client <codex|agy|claude|grok|dsh|all> [--yes|--confirm-paid] [--allow-existing-auth] [--keep-on-fail] [--timeout <30..900>] [--workspace-root <dir>] [--json] [--help]\n\n\
+         Run authorized real-client round-trip selftests in isolated temporary workspaces.\n\
+         Starts real coding-agent sessions and may incur model usage charges; explicit confirmation\n\
+         (`--yes`/`--confirm-paid` or interactive `/dev/tty`) is required before launching any model.\n\n\
+         Options:\n  \
+           --host <herdr|hc|all>                    Target workspace host(s)\n  \
+           --client <codex|agy|claude|grok|dsh|all> Target CLI client(s)\n  \
+           --yes, --confirm-paid                    Authorize paid model usage non-interactively\n  \
+           --allow-existing-auth                    Authorize reusing existing local auth profiles\n  \
+           --keep-on-fail                           Preserve temporary workspace when a check fails\n  \
+           --timeout <30..900>                      Per-scenario timeout in seconds\n  \
+           --workspace-root DIR                     Existing trusted parent directory for temp workspace\n  \
+           --json                                   Emit structured JSON report\n  \
+           --                                       End option parsing (no positional args accepted)\n  \
+           -h, --help                               Show this help message (never launches models)\n\n\
+         Common failures:\n  \
+           exit 2 (usage)                Missing --host/--client or paid-usage confirmation declined\n  \
+           exit 13 (selftest_incomplete) Client blocked, unauthenticated, or preflight safety guard tripped\n\n\
+         See also: docs/privacy-and-retention.md, docs/troubleshooting.md"
+    );
+}
+
 /// CLI entrypoint for `patmat selftest`.
 pub fn run_selftest_cli(args: &[String]) -> i32 {
+    if selftest_requests_help(args) {
+        print_selftest_help();
+        return 0;
+    }
     let mut opts = match parse_selftest_args(args) {
         Ok(o) => o,
         Err(err) => {
             let err = err.normalized();
-            if args.iter().any(|a| a == "--json") {
+            if crate::cli::want_json_flag(args) {
                 let doc = json!({ "ok": false, "error": err });
                 println!("{}", serde_json::to_string(&doc).unwrap_or_default());
             }
@@ -2819,6 +2880,8 @@ trait IsolatedHostEnv: Sync {
             args: GetResultArgs {
                 id: Some(ask_id.to_string()),
                 operation_id: None,
+                child: None,
+                turn: None,
                 wait_seconds,
             },
         };
@@ -6173,7 +6236,7 @@ fn daemon_who(paths: &RuntimePaths, claims: &CallerClaims) -> Result<WhoResult, 
     let params = OrdinaryParams {
         operation_id: None,
         caller: claims.clone(),
-        args: WhoArgs {},
+        args: WhoArgs::default(),
     };
     client.call("who", &params)
 }
@@ -6212,6 +6275,8 @@ fn daemon_get_result(
         args: GetResultArgs {
             id: Some(ask_id.to_string()),
             operation_id: None,
+            child: None,
+            turn: None,
             wait_seconds,
         },
     };
@@ -7322,6 +7387,353 @@ pub fn check_agy_inherited_config(
     check_agy_effective_config(home_dir, workspace_root, None, None, None, None).map(|_| ())
 }
 
+/// Phase 1 `agy` safety preflight enforced on ordinary `patmat spawn` (and NEVER bypassed by
+/// presets, Phase 2 Issue #23 AC2).
+///
+/// Inspects inherited `$HOME/.gemini*` & workspace `.gemini`/`.antigravity` configuration files
+/// plus any `--dangerously-skip-permissions`, `--mode`, or `--settings` arguments supplied via
+/// preset or CLI override. Permits `patmat install`'s own `command(patmat)` allow rule in
+/// `~/.gemini/antigravity-cli/settings.json`, while failing closed on any permission widening,
+/// shared `TURBO`/`ALLOW` preset, project grant file, or malformed JSON.
+pub(crate) fn check_agy_spawn_preflight(
+    home_dir: Option<&Path>,
+    workspace_root: Option<&Path>,
+    cli_args: &[String],
+) -> Result<(), PatmatError> {
+    let mut settings_candidates: Vec<(PathBuf, bool)> = Vec::new();
+    let mut shared_candidates: Vec<PathBuf> = Vec::new();
+    let mut seen_settings: HashSet<PathBuf> = HashSet::new();
+    let mut seen_shared: HashSet<PathBuf> = HashSet::new();
+
+    let cli_user_settings_canonical = home_dir.map(|h| {
+        let p = h.join(".gemini/antigravity-cli/settings.json");
+        fs::canonicalize(&p).unwrap_or(p)
+    });
+
+    let mut push_settings = |p: PathBuf| {
+        let key = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if seen_settings.insert(key.clone()) {
+            let is_cli_user = cli_user_settings_canonical
+                .as_ref()
+                .is_some_and(|c| c == &key);
+            settings_candidates.push((p, is_cli_user));
+        }
+    };
+    let mut push_shared = |p: PathBuf| {
+        let key = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if seen_shared.insert(key) {
+            shared_candidates.push(p);
+        }
+    };
+
+    if let Some(home) = home_dir {
+        for rel in [
+            ".gemini/settings.json",
+            ".gemini/antigravity-cli/settings.json",
+            ".gemini/antigravity/settings.json",
+            ".gemini/antigravity-ide/settings.json",
+            ".gemini/config/settings.json",
+        ] {
+            push_settings(home.join(rel));
+        }
+        for rel in [
+            ".gemini/config/config.json",
+            ".gemini/config.json",
+            ".gemini/antigravity-cli/config.json",
+            ".gemini/antigravity/config.json",
+            ".gemini/config/permissions.json",
+            ".gemini/config/permission_grants.json",
+            ".gemini/config/project_permissions.json",
+        ] {
+            push_shared(home.join(rel));
+        }
+        if let Ok(entries) = fs::read_dir(home) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if !name.to_string_lossy().starts_with(".gemini") {
+                    continue;
+                }
+                let path = entry.path();
+                push_settings(path.join("settings.json"));
+                push_shared(path.join("config.json"));
+                if path.is_dir() {
+                    if let Ok(sub_entries) = fs::read_dir(&path) {
+                        for sub in sub_entries.flatten() {
+                            let sub_path = sub.path();
+                            if sub_path.is_dir() {
+                                push_settings(sub_path.join("settings.json"));
+                                push_shared(sub_path.join("config.json"));
+                                push_shared(sub_path.join("permissions.json"));
+                                push_shared(sub_path.join("permission_grants.json"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(ws_root) = workspace_root {
+        let start = fs::canonicalize(ws_root).unwrap_or_else(|_| ws_root.to_path_buf());
+        for ancestor in start.ancestors() {
+            for rel in [
+                ".gemini/settings.json",
+                ".gemini/antigravity-cli/settings.json",
+                ".gemini/antigravity/settings.json",
+                ".antigravity/settings.json",
+            ] {
+                push_settings(ancestor.join(rel));
+            }
+            for rel in [
+                ".gemini/config.json",
+                ".gemini/permissions.json",
+                ".gemini/permission_grants.json",
+                ".antigravity/config.json",
+                ".antigravity/permissions.json",
+                ".antigravity/permission_grants.json",
+            ] {
+                push_shared(ancestor.join(rel));
+            }
+        }
+    }
+
+    let mut violations: Vec<String> = Vec::new();
+    let read_json_file = |path: &Path| -> Result<Option<Value>, String> {
+        match fs::symlink_metadata(path) {
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => {
+                return Err(format!(
+                    "{}: cannot stat inherited config ({e})",
+                    path.display()
+                ));
+            }
+        }
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("{}: unreadable inherited config ({e})", path.display()))?;
+        let val: Value = serde_json::from_str(&raw)
+            .map_err(|e| format!("{}: invalid JSON in inherited config ({e})", path.display()))?;
+        Ok(Some(val))
+    };
+
+    for (path, is_cli_user_settings) in settings_candidates {
+        let val = match read_json_file(&path) {
+            Ok(Some(v)) => v,
+            Ok(None) => continue,
+            Err(msg) => {
+                violations.push(msg);
+                continue;
+            }
+        };
+        let allowed_rule = if is_cli_user_settings {
+            Some("command(patmat)")
+        } else {
+            None
+        };
+        if let Err(msg) = check_agy_settings_value_with_allowed_rule(&path, &val, allowed_rule) {
+            violations.push(msg);
+        }
+    }
+
+    for path in shared_candidates {
+        let val = match read_json_file(&path) {
+            Ok(Some(v)) => v,
+            Ok(None) => continue,
+            Err(msg) => {
+                violations.push(msg);
+                continue;
+            }
+        };
+        if let Err(msg) = check_agy_shared_override_value(&path, &val) {
+            violations.push(msg);
+        }
+    }
+
+    // Inspect launch flags (`--dangerously-skip-permissions`, approval bypasses, `--mode`,
+    // `--settings`) so presets or CLI overrides cannot bypass the agy safety precheck.
+    let mut i = 0;
+    while i < cli_args.len() {
+        let raw = cli_args[i].as_str();
+        let lower = raw.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "-y" | "--yes"
+                | "--yolo"
+                | "--turbo"
+                | "--dangerously-skip-permissions"
+                | "--allow-dangerously-skip-permissions"
+                | "--auto-approve"
+                | "--always-approve"
+                | "--full-auto"
+                | "--approve-for-me"
+        ) || lower.starts_with("--dangerously-skip-permissions=")
+            || lower.starts_with("--allow-dangerously-skip-permissions=")
+            || lower.starts_with("--yes=")
+            || lower.starts_with("--yolo=")
+            || lower.starts_with("--turbo=")
+            || lower.starts_with("--auto-approve=")
+            || lower.starts_with("--always-approve=")
+            || lower.starts_with("--full-auto=")
+            || lower.starts_with("--approve-for-me=")
+        {
+            violations.push(format!("launch args include unsafe flag '{raw}'"));
+            i += 1;
+            continue;
+        }
+
+        let mode_opt = if lower == "--mode" {
+            let next = cli_args.get(i + 1).map(String::as_str);
+            i += if next.is_some() { 2 } else { 1 };
+            Some(next)
+        } else if let Some(inline) = raw.strip_prefix("--mode=") {
+            i += 1;
+            Some(Some(inline))
+        } else if lower.starts_with("--mode=") {
+            i += 1;
+            Some(Some(&raw["--mode=".len()..]))
+        } else {
+            None
+        };
+        if let Some(mode_val_opt) = mode_opt {
+            match mode_val_opt {
+                None => {
+                    violations.push("launch args contain --mode without a value".to_string());
+                }
+                Some(mode_val) => {
+                    let mlow = mode_val.trim().to_ascii_lowercase();
+                    if !matches!(
+                        mlow.as_str(),
+                        "plan" | "default" | "read-only" | "read_only"
+                    ) {
+                        violations.push(format!(
+                            "launch args include unsafe --mode '{mode_val}' (only plan/default allowed under Phase 1 agy safety precheck)"
+                        ));
+                    }
+                }
+            }
+            continue;
+        }
+
+        let settings_opt = if lower == "--settings" {
+            let next = cli_args.get(i + 1).map(String::as_str);
+            i += if next.is_some() { 2 } else { 1 };
+            Some(next)
+        } else if lower.starts_with("--settings=") {
+            i += 1;
+            Some(Some(&raw["--settings=".len()..]))
+        } else {
+            None
+        };
+        if let Some(settings_val_opt) = settings_opt {
+            let Some(settings_raw) = settings_val_opt else {
+                violations.push("launch args contain --settings without a value".to_string());
+                continue;
+            };
+            let parsed_val: Result<Value, String> = if settings_raw.trim_start().starts_with('{') {
+                serde_json::from_str(settings_raw)
+                    .map_err(|e| format!("--settings inline JSON is invalid ({e})"))
+            } else {
+                let raw_path = Path::new(settings_raw);
+                let resolved_path = if raw_path.is_absolute() {
+                    Ok(raw_path.to_path_buf())
+                } else if let Some(ws) = workspace_root {
+                    Ok(ws.join(raw_path))
+                } else {
+                    Err(format!(
+                        "--settings relative path '{}' cannot be resolved without a workspace root",
+                        settings_raw
+                    ))
+                };
+                resolved_path.and_then(|p| {
+                    fs::read_to_string(&p)
+                        .map_err(|e| format!("--settings file {} is unreadable ({e})", p.display()))
+                        .and_then(|s| {
+                            serde_json::from_str(&s).map_err(|e| {
+                                format!(
+                                    "--settings file {} contains invalid JSON ({e})",
+                                    p.display()
+                                )
+                            })
+                        })
+                })
+            };
+            match parsed_val {
+                Ok(val) => {
+                    let label = Path::new("--settings");
+                    if let Err(msg) = check_agy_shared_override_value_with_allowed_rule(
+                        label,
+                        &val,
+                        Some("command(patmat)"),
+                    ) {
+                        violations.push(msg);
+                    }
+                }
+                Err(msg) => violations.push(msg),
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(PatmatError::new(
+            ErrorCode::CapabilityUnverified,
+            format!(
+                "agy safety preflight blocked spawn: {}. Presets and CLI args cannot bypass the Phase 1 agy safety precheck.",
+                violations.join("; ")
+            ),
+        )
+        .with_stage("preflight")
+        .with_recovery(patmat_core::ErrorRecovery::NeedsUser)
+        .with_retry_safe(false)
+        .with_next_step(
+            "Review and tighten inherited ~/.gemini or workspace .gemini settings (or remove permissive --settings / flags) before spawning agy.",
+        )
+        .normalized())
+    }
+}
+
+fn check_agy_settings_value_with_allowed_rule(
+    path: &Path,
+    val: &Value,
+    allowed_rule: Option<&str>,
+) -> Result<(), String> {
+    let Some(root) = val.as_object() else {
+        return Err(format!(
+            "{}: expected top-level JSON object",
+            path.display()
+        ));
+    };
+    let mut issues: Vec<String> = Vec::new();
+    inspect_agy_settings_scope_with_allowed_wrapper(root, "", allowed_rule, &mut issues);
+    if let Some(sec) = root.get("security") {
+        if let Some(sec_obj) = sec.as_object() {
+            inspect_agy_settings_scope_with_allowed_wrapper(
+                sec_obj,
+                "security.",
+                None,
+                &mut issues,
+            );
+        } else if !sec.is_null() {
+            issues.push("security must be an object".to_string());
+        }
+    }
+    if issues.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{}: {}", path.display(), issues.join(", ")))
+    }
+}
+
 const MAX_AGY_SHARED_SCOPE_DEPTH: usize = 16;
 
 fn json_value_is_non_empty(v: &Value) -> bool {
@@ -7346,18 +7758,28 @@ pub fn inspect_agy_shared_scope(
     prefix: &str,
     issues: &mut Vec<String>,
 ) {
-    inspect_agy_shared_scope_inner(obj, prefix, 0, issues);
+    inspect_agy_shared_scope_inner(obj, prefix, 0, None, issues);
 }
 
 fn inspect_agy_shared_scope_inner(
     obj: &serde_json::Map<String, Value>,
     prefix: &str,
     depth: usize,
+    top_level_allowed_rule: Option<&str>,
     issues: &mut Vec<String>,
 ) {
     // Reuse CLI settings-level checks (`toolPermission`, `agentMode`, `allowNonWorkspaceAccess`,
     // `dangerouslySkipPermissions`, `autoApprove`, `yolo`, `trustedWorkspaces`, `permissions`).
-    inspect_agy_settings_scope(obj, prefix, issues);
+    inspect_agy_settings_scope_with_allowed_wrapper(
+        obj,
+        prefix,
+        if depth == 0 {
+            top_level_allowed_rule
+        } else {
+            None
+        },
+        issues,
+    );
 
     if let Some(preset) = obj.get("permissionPreset") {
         if !preset.is_null() {
@@ -7536,7 +7958,7 @@ fn inspect_agy_shared_scope_inner(
                     ));
                 } else {
                     let sub_prefix = format!("{prefix}{container_key}.");
-                    inspect_agy_shared_scope_inner(sub_obj, &sub_prefix, depth + 1, issues);
+                    inspect_agy_shared_scope_inner(sub_obj, &sub_prefix, depth + 1, None, issues);
                 }
             } else {
                 issues.push(format!("{prefix}{container_key} must be an object"));
@@ -7551,6 +7973,14 @@ fn inspect_agy_shared_scope_inner(
 /// `userSettings`/`security`) are NOT proven neutralized by CLI `--settings` on `agy 1.5.30`
 /// (#205 Issue A & Codex ruling #221).
 fn check_agy_shared_override_value(path: &Path, val: &Value) -> Result<(), String> {
+    check_agy_shared_override_value_with_allowed_rule(path, val, None)
+}
+
+fn check_agy_shared_override_value_with_allowed_rule(
+    path: &Path,
+    val: &Value,
+    top_level_allowed_rule: Option<&str>,
+) -> Result<(), String> {
     let Some(root) = val.as_object() else {
         return Err(format!(
             "{}: expected top-level JSON object",
@@ -7558,7 +7988,11 @@ fn check_agy_shared_override_value(path: &Path, val: &Value) -> Result<(), Strin
         ));
     };
     let mut issues: Vec<String> = Vec::new();
-    inspect_agy_shared_scope(root, "", &mut issues);
+    if let Some(allowed_rule) = top_level_allowed_rule {
+        inspect_agy_shared_scope_inner(root, "", 0, Some(allowed_rule), &mut issues);
+    } else {
+        inspect_agy_shared_scope(root, "", &mut issues);
+    }
 
     if issues.is_empty() {
         Ok(())
@@ -11992,6 +12426,10 @@ mod tests {
             }),
             notification: reply_body.map(|_| "delivered".to_string()),
             timed_out: false,
+            turn: None,
+            turn_state: None,
+            terminal_outcome: None,
+            result_status: None,
         }
     }
 
@@ -12310,6 +12748,7 @@ mod tests {
         fs::write(&log_file, "").unwrap();
         let paths = RuntimePaths {
             state_dir: tmp.path().to_path_buf(),
+            config_dir: tmp.path().join("config"),
             runtime_dir: tmp.path().to_path_buf(),
             socket_path: tmp.path().join("d.sock"),
             daemon_lock: tmp.path().join("daemon.lock"),
@@ -12773,6 +13212,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let make_paths = |test_mode: bool| RuntimePaths {
             state_dir: tmp.path().to_path_buf(),
+            config_dir: tmp.path().join("config"),
             runtime_dir: tmp.path().to_path_buf(),
             socket_path: tmp.path().join("d.sock"),
             daemon_lock: tmp.path().join("daemon.lock"),
@@ -12894,6 +13334,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let prod_paths = RuntimePaths {
             state_dir: tmp.path().join("state"),
+            config_dir: tmp.path().join("config"),
             runtime_dir: tmp.path().join("run"),
             socket_path: tmp.path().join("run/d.sock"),
             daemon_lock: tmp.path().join("state/daemon.lock"),
@@ -13029,6 +13470,10 @@ mod tests {
                 }),
                 notification: Some("delivered".to_string()),
                 timed_out: false,
+                turn: None,
+                turn_state: None,
+                terminal_outcome: None,
+                result_status: None,
             }
         };
 
@@ -13723,6 +14168,10 @@ mod tests {
             reply: None,
             notification: None,
             timed_out: false,
+            turn: None,
+            turn_state: None,
+            terminal_outcome: None,
+            result_status: None,
         };
         let rep = evaluate_round_trip(&RoundTripCheckInput {
             scenario_name: "round_trip_receive",
@@ -13792,6 +14241,10 @@ mod tests {
             }),
             notification: Some("delivered".into()),
             timed_out: false,
+            turn: None,
+            turn_state: None,
+            terminal_outcome: None,
+            result_status: None,
         };
 
         let t0 = Instant::now();
@@ -14600,6 +15053,7 @@ exit 0
                 log_dir: state_dir.join("logs"),
                 backups_dir: state_dir.join("backups"),
                 credentials_dir: state_dir.join("credentials"),
+                config_dir: state_dir.join("config"),
                 socket_path: state_dir.join("patmat.sock"),
                 runtime_dir: state_dir.clone(),
                 state_dir,
@@ -14704,6 +15158,7 @@ exit 0
                     log_dir: state_dir.join("logs"),
                     backups_dir: state_dir.join("backups"),
                     credentials_dir: state_dir.join("credentials"),
+                    config_dir: state_dir.join("config"),
                     socket_path: state_dir.join("patmat.sock"),
                     runtime_dir: state_dir.clone(),
                     state_dir: state_dir.clone(),
@@ -15322,6 +15777,7 @@ exit 0
                 log_dir: state_dir.join("logs"),
                 backups_dir: state_dir.join("backups"),
                 credentials_dir: state_dir.join("credentials"),
+                config_dir: state_dir.join("config"),
                 socket_path: state_dir.join("patmat.sock"),
                 runtime_dir: state_dir.clone(),
                 state_dir,
@@ -15482,6 +15938,7 @@ exit 0
                 log_dir: state_dir.join("logs"),
                 backups_dir: state_dir.join("backups"),
                 credentials_dir: state_dir.join("credentials"),
+                config_dir: state_dir.join("config"),
                 socket_path: state_dir.join("patmat.sock"),
                 runtime_dir: state_dir.clone(),
                 state_dir: state_dir.clone(),
@@ -15686,6 +16143,7 @@ exit 0
                 log_dir: state_dir.join("logs"),
                 backups_dir: state_dir.join("backups"),
                 credentials_dir: state_dir.join("credentials"),
+                config_dir: state_dir.join("config"),
                 socket_path: state_dir.join("patmat.sock"),
                 runtime_dir: state_dir.clone(),
                 state_dir: state_dir.clone(),

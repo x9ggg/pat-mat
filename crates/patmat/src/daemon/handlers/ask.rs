@@ -8,15 +8,20 @@
 use std::collections::HashMap;
 
 use patmat_core::address::{
-    RosterCandidate, TargetQuery, auto_name_candidates, parse_target, resolve_target,
+    RosterCandidate, TargetQuery, auto_name_candidates_with_rule, parse_target, resolve_target,
 };
+use patmat_core::config::{AfterStartMode, DefaultFullNameRule};
 use patmat_core::envelope::{
     derive_stored_subject, format_sender_desc, normalize_body, render_ask_envelope,
 };
 use patmat_core::error::{ErrorCode, PatmatError};
-use patmat_core::evidence::{AcceptanceState, AnswerState, DeliveryState, ExecutionState};
+use patmat_core::evidence::{
+    AcceptanceState, AnswerState, DeliveryState, ExecutionState, ManagedTurnState,
+};
 use patmat_core::identity::{CallerClaims, HostKind, Incarnation};
 use patmat_core::ids::{IdKind, derive_message_prefix, format_message_id, is_id};
+use patmat_core::readiness::compose_first_prompt_body;
+use patmat_host::herdr::herdr_codex_spawn_terminal_incarnation;
 use patmat_host::{
     CardPatch, Envelope, HostAdapter, HostAddress, HostAgent, VerifiedInstance, WorkspaceSession,
 };
@@ -24,10 +29,14 @@ use patmat_proto::{
     AskArgs, AskFromInfo, AskResult, AskToInfo, ClientKind, OrdinaryParams, RequestRecord,
     RpcError, rpc_code,
 };
-use patmat_store::{AskAdmission, InstanceRecord, NewAskParams, OperationReservation};
+use patmat_store::{
+    AfterStartState, AskAdmission, InstanceRecord, NewAskParams, OperationReservation,
+};
 use serde_json::Value;
 
 use crate::daemon::dsh;
+use crate::daemon::handlers::card::evaluate_collab_card_policy;
+use crate::daemon::handlers::isolation;
 use crate::daemon::handlers::who::collect_preserved_live_panes;
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
@@ -105,6 +114,7 @@ fn check_codex_projection_conflicts<'a>(
 /// - NEVER overwrites another thread's existing `tokens.sid` or contradicts a native `herdr:codex`
 ///   `agent_session`.
 /// - Callers check/skip on idempotent replays so replayed operations never mutate the host card.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn project_codex_caller_identity(
     adapter: &dyn HostAdapter,
@@ -115,6 +125,31 @@ pub(crate) fn project_codex_caller_identity(
     caller_inc: &Incarnation,
     caller_claims: &CallerClaims,
     now_ms: i64,
+) -> Result<HostAgent, PatmatError> {
+    project_codex_caller_identity_with_rule(
+        adapter,
+        host_kind,
+        session,
+        caller_pane,
+        caller_agent,
+        caller_inc,
+        caller_claims,
+        now_ms,
+        DefaultFullNameRule::Project,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn project_codex_caller_identity_with_rule(
+    adapter: &dyn HostAdapter,
+    host_kind: HostKind,
+    session: &WorkspaceSession,
+    caller_pane: &str,
+    caller_agent: HostAgent,
+    caller_inc: &Incarnation,
+    caller_claims: &CallerClaims,
+    now_ms: i64,
+    naming_rule: DefaultFullNameRule,
 ) -> Result<HostAgent, PatmatError> {
     if host_kind != HostKind::Herdr || !caller_agent.kind.eq_ignore_ascii_case("codex") {
         return Ok(caller_agent);
@@ -200,7 +235,12 @@ pub(crate) fn project_codex_caller_identity(
             .or(caller_claims.cwd.as_deref());
         let patch = CardPatch {
             current_name: None,
-            auto_name_candidates: auto_name_candidates(cwd, home.as_deref(), &live.kind),
+            auto_name_candidates: auto_name_candidates_with_rule(
+                cwd,
+                home.as_deref(),
+                &live.kind,
+                naming_rule,
+            ),
             codex_thread_id: Some(tid.to_string()),
             now_ms,
             ..CardPatch::default()
@@ -352,8 +392,9 @@ pub fn handle_ask(
         ));
     };
 
-    // 3. Codex thread initial claim projection on herdr when needed (F8; rulings Q12 L1165).
-    //    Skip projection on already-recorded operations so idempotent replays never mutate host cards.
+    // 3. Card completeness policy (#21 AC3) & Codex thread initial claim projection on herdr
+    //    when needed (F8; rulings Q12 L1165). Skip both on already-recorded operations so
+    //    idempotent replays always return their recorded outcome with zero host writes.
     let op_already_recorded = {
         let store = state.store();
         store
@@ -361,8 +402,11 @@ pub fn handle_ask(
             .map_err(|e| RpcError::application(&e))?
             .is_some()
     };
-    if !op_already_recorded {
-        caller_agent = project_codex_caller_identity(
+    let card_warnings = if !op_already_recorded {
+        let (cfg, warnings) =
+            evaluate_collab_card_policy(&state.paths, &caller_agent.raw, "ask", host_kind.as_str())
+                .map_err(|e| RpcError::application(&e))?;
+        caller_agent = project_codex_caller_identity_with_rule(
             adapter,
             host_kind,
             &caller.session,
@@ -371,19 +415,24 @@ pub fn handle_ask(
             &caller_inc,
             &parsed.caller,
             now,
+            cfg.naming.default_full_name,
         )
         .map_err(|e| RpcError::application(&e))?;
-    }
+        warnings
+    } else {
+        Vec::new()
+    };
 
     // 4. Fetch same-workspace-session roster and reconcile live instances in SQLite under a
     //    per-session reconciliation lock (MF-10 / rulings Q11) so stale roster snapshots cannot
     //    mark newly-spawned or restarted instances ended.
     //    Ruling #82 §②: verify caller against the fresh roster snapshot BEFORE reconciling.
-    let (roster, session_id, caller_inst, inst_by_pane): (
+    let (roster, session_id, caller_inst, inst_by_pane, archived_asks): (
         Vec<patmat_host::HostAgent>,
         String,
         InstanceRecord,
         HashMap<String, InstanceRecord>,
+        Vec<String>,
     ) = {
         let sess_lock = state.session_reconcile_lock(&caller.session);
         let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -452,10 +501,19 @@ pub fn handle_ask(
         if !live_panes.contains(&caller_pane.as_str()) {
             live_panes.push(caller_pane.as_str());
         }
-        let _ = store.mark_missing_instances_ended(&sess_rec.session_id, &live_panes, now);
+        let mut archived = Vec::new();
+        if let Ok((_, mut ended_asks)) = store.mark_missing_instances_ended_and_archive_turns(
+            &sess_rec.session_id,
+            &live_panes,
+            now,
+        ) {
+            archived.append(&mut ended_asks);
+        }
+        let _ =
+            store.mark_missing_active_reservations_orphan(&sess_rec.session_id, &live_panes, now);
 
-        let c_inst = store
-            .reconcile_instance(
+        let (c_inst, mut c_archived) = store
+            .reconcile_instance_with_archived_turns(
                 &sess_rec.session_id,
                 &caller_pane,
                 &caller_agent.kind,
@@ -465,6 +523,7 @@ pub fn handle_ask(
                 random_16,
             )
             .map_err(|e| RpcError::application(&e))?;
+        archived.append(&mut c_archived);
 
         let mut map = HashMap::new();
         map.insert(caller_pane.clone(), c_inst.clone());
@@ -473,7 +532,7 @@ pub fn handle_ask(
                 continue;
             }
             if let Some(inc) = &a.incarnation {
-                if let Ok(rec) = store.reconcile_instance(
+                if let Ok((rec, mut rep_archived)) = store.reconcile_instance_with_archived_turns(
                     &sess_rec.session_id,
                     &a.pane_id,
                     &a.kind,
@@ -482,12 +541,45 @@ pub fn handle_ask(
                     now,
                     random_16,
                 ) {
+                    archived.append(&mut rep_archived);
                     map.insert(a.pane_id.clone(), rec);
+                }
+            } else if caller.session.host == HostKind::Herdr {
+                if let Some(placeholder) =
+                    patmat_host::herdr::herdr_codex_spawn_terminal_incarnation(a)
+                {
+                    if let Ok(Some(existing)) =
+                        store.get_live_instance_on_pane(&sess_rec.session_id, &a.pane_id)
+                    {
+                        if existing.kind == "codex"
+                            && existing.incarnation_kind == placeholder.kind
+                            && existing.incarnation_value == placeholder.value
+                        {
+                            map.insert(a.pane_id.clone(), existing);
+                        } else if let Ok(mut rep_archived) = store
+                            .end_instance_archive_turns_and_release_reservation(
+                                &existing.instance_id,
+                                now,
+                            )
+                        {
+                            state.prompts.observe_unblocked(&existing.instance_id, now);
+                            archived.append(&mut rep_archived);
+                        }
+                    }
                 }
             }
         }
-        (roster, sess_rec.session_id, c_inst, map)
+        let live_inst_ids: Vec<&str> = map.values().map(|r| r.instance_id.as_str()).collect();
+        let _ = store.restore_live_orphan_reservations_active(
+            &sess_rec.session_id,
+            &live_inst_ids,
+            now,
+        );
+        (roster, sess_rec.session_id, c_inst, map, archived)
     };
+    for ask_id in archived_asks {
+        state.waiters.notify_ask(&ask_id);
+    }
 
     // 4b. MF-15 (rulings Q5): check idempotent `operation_id` replay/conflict BEFORE target
     //     resolution, inspection, or `blocked` checks so replaying an already-admitted operation
@@ -512,6 +604,28 @@ pub fn handle_ask(
                 host_kind,
                 &parsed.args.to,
             );
+        }
+    }
+
+    // 4c. ADR 0006: reject sub-agent (including unbound reservation) outbound `ask` immediately before target resolution.
+    {
+        let store = state.store();
+        if store
+            .get_spawn_relation_any(&caller_inst.instance_id)
+            .map_err(|e| RpcError::application(&e))?
+            .is_some()
+            || store
+                .has_unreleased_subagent_reservation_for_instance(&caller_inst.instance_id)
+                .map_err(|e| RpcError::application(&e))?
+        {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::NotAuthorized,
+                    "sub-agents cannot initiate ask requests; report back to your parent using `patmat reply <ask_id>`.",
+                )
+                .with_stage("auth")
+                .with_host(host_kind.as_str()),
+            ));
         }
     }
 
@@ -580,26 +694,45 @@ pub fn handle_ask(
         target_host_agent.incarnation.clone(),
         inst_by_pane.get(&target_host_agent.pane_id).cloned(),
     ) else {
-        return Err(RpcError::application(
-            &PatmatError::new(
-                ErrorCode::IdentityUnverified,
-                format!(
-                    "{} ({}) lacks verified agent incarnation evidence; the message was not delivered.",
-                    parsed.args.to, target_host_agent.pane_id
-                ),
-            )
-            .with_stage("identity")
-            .with_host(host_kind.as_str())
-            .with_target(&parsed.args.to),
-        ));
+        let mut err = PatmatError::new(
+            ErrorCode::IdentityUnverified,
+            format!(
+                "{} ({}) lacks verified agent incarnation evidence; the message was not delivered.",
+                parsed.args.to, target_host_agent.pane_id
+            ),
+        )
+        .with_stage("identity")
+        .with_host(host_kind.as_str())
+        .with_target(&parsed.args.to);
+        if host_kind == HostKind::Herdr
+            && herdr_codex_spawn_terminal_incarnation(target_host_agent).is_some()
+        {
+            err = err.with_next_step(
+                "This Codex child is in created_identity_pending awaiting first-session initialization; ordinary ask requires a verified agent_session.",
+            );
+        }
+        return Err(RpcError::application(&err));
     };
+
+    // 6b. ADR 0006: centralized single-layer sub-agent isolation (reject non-parent peer -> child).
+    {
+        let store = state.store();
+        isolation::ensure_can_ask(
+            &store,
+            &caller_inst.instance_id,
+            &target_inst.instance_id,
+            &parsed.args.to,
+            host_kind,
+        )
+        .map_err(|e| RpcError::application(&e))?;
+    }
 
     // 7. Serialize deliveries targeting the same instance (never hold SQLite tx across host calls).
     let target_lock = state.instance_locks.lock_for(&target_inst.instance_id);
-    let _target_guard = target_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut target_guard = Some(target_lock.lock().unwrap_or_else(|e| e.into_inner()));
 
-    // F6: Re-verify in SQLite inside the instance lock that a concurrent `dismiss` did not end
-    //     this target instance before we waited on `_target_guard`.
+    // F6 + #27: Re-verify inside the target instance lock that the child is still live and does
+    //           not already have an open managed turn (`ChildWorking`, exit 11).
     {
         let store = state.store();
         let still_live = store
@@ -618,6 +751,31 @@ pub fn handle_ask(
                 .with_stage("delivery")
                 .with_host(host_kind.as_str())
                 .with_target(&parsed.args.to),
+            ));
+        }
+        if let Some(open) = store
+            .get_open_managed_turn(&target_inst.instance_id)
+            .map_err(|e| RpcError::application(&e))?
+        {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::ChildWorking,
+                    format!(
+                        "sub-agent {} already has an open managed turn (turn {}, state {}, ask {}); wait for it to finish before starting a new turn.",
+                        parsed.args.to,
+                        open.turn,
+                        open.state.as_str(),
+                        open.ask_id
+                    ),
+                )
+                .with_stage("admission")
+                .with_host(host_kind.as_str())
+                .with_target(&parsed.args.to)
+                .with_request_id(&open.ask_id)
+                .with_next_step(format!(
+                    "Inspect or wait for the current turn with `patmat result {} --wait 60` before sending a follow-up ask.",
+                    open.ask_id
+                )),
             ));
         }
     }
@@ -713,7 +871,19 @@ pub fn handle_ask(
         ));
     }
 
-    // 9. Prepare sender description & validate rendered message size BEFORE Transaction A.
+    // 9. Check any pending persisted `first_prompt_prefix` (from preset `after_start` or degraded
+    //    hybrid context injection, #24 AC2) & validate FINAL rendered message size BEFORE Tx A!
+    let pending_prefix = {
+        let store = state.store();
+        store
+            .get_pending_first_prompt_prefix(&target_inst.instance_id)
+            .map_err(|e| RpcError::application(&e))?
+    };
+    let prefixed_body = pending_prefix
+        .as_ref()
+        .map(|rec| compose_first_prompt_body(&rec.payload, &normalized_body));
+    let probe_body = prefixed_body.as_deref().unwrap_or(&normalized_body);
+
     let home = std::env::var("HOME").ok();
     let caller_cwd = caller_agent
         .raw
@@ -736,7 +906,7 @@ pub fn handle_ask(
         &from_qualified,
         &stored_subject,
         subject_source,
-        &normalized_body,
+        probe_body,
     )
     .map_err(|e| RpcError::application(&e))?;
 
@@ -801,24 +971,28 @@ pub fn handle_ask(
         }
     };
 
-    // 11. Render final ask envelope with the admitted unique Q14 ask ID.
-    let rendered = render_ask_envelope(
-        &ask_id,
-        &caller_addr,
-        &from_desc,
-        &from_qualified,
-        &stored_subject,
-        subject_source,
-        &normalized_body,
-    )
-    .map_err(|e| RpcError::application(&e))?;
-
-    // 12. Transaction B: conditionally claim `deliveries.state = 'sending'`.
-    let claimed = {
+    // 11. Transaction B: conditionally claim `deliveries.state = 'sending'`, read any assigned
+    //     managed turn metadata, and (when present) atomically claim `first_prompt_prefix`.
+    let (claimed, claimed_prefix, admitted_turn) = {
         let mut store = state.store();
-        store
+        let deliv_claimed = store
             .claim_delivery_sending(&ask_id, now_utc_ms())
-            .map_err(|e| RpcError::application(&e))?
+            .map_err(|e| RpcError::application(&e))?;
+        let mt = store
+            .get_managed_turn_by_ask_id(&ask_id)
+            .map_err(|e| RpcError::application(&e))?;
+        let pref_claimed = if deliv_claimed && pending_prefix.is_some() {
+            store
+                .claim_after_start_sending(
+                    &target_inst.instance_id,
+                    AfterStartMode::FirstPromptPrefix,
+                    now_utc_ms(),
+                )
+                .map_err(|e| RpcError::application(&e))?
+        } else {
+            false
+        };
+        (deliv_claimed, pref_claimed, mt)
     };
     if !claimed {
         return Err(RpcError::application(
@@ -833,6 +1007,54 @@ pub fn handle_ask(
             .with_operation_id(op_id),
         ));
     }
+
+    // 12. Render final ask envelope with the admitted unique Q14 ask ID (attaching claimed prefix once).
+    let final_body = if claimed_prefix {
+        prefixed_body.as_deref().unwrap_or(&normalized_body)
+    } else {
+        &normalized_body
+    };
+    let rendered = match render_ask_envelope(
+        &ask_id,
+        &caller_addr,
+        &from_desc,
+        &from_qualified,
+        &stored_subject,
+        subject_source,
+        final_body,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            let err = e
+                .with_host(host_kind.as_str())
+                .with_target(&target_qualified)
+                .with_request_id(&ask_id)
+                .with_operation_id(op_id)
+                .with_delivery(DeliveryState::Failed);
+            let mut store = state.store();
+            if claimed_prefix {
+                let _ = store.reset_first_prompt_prefix_to_pending(
+                    &target_inst.instance_id,
+                    Some(err.code.as_str()),
+                    now_utc_ms(),
+                );
+            }
+            let _ = store.record_ask_delivery_outcome(
+                &ask_id,
+                op_id,
+                DeliveryState::Failed,
+                ExecutionState::Unknown,
+                Some(err.code.as_str()),
+                r#"{"receipt":false}"#,
+                "failed",
+                Some(&err.to_persisted_json().to_string()),
+                now_utc_ms(),
+            );
+            drop(store);
+            state.waiters.notify_ask(&ask_id);
+            return Err(RpcError::application(&err));
+        }
+    };
 
     // 13. External host delivery (ONCE, no SQLite tx held, never auto-retried).
     let seq_before = fresh_target
@@ -853,6 +1075,14 @@ pub fn handle_ask(
         target_label: target_display.clone(),
     };
 
+    // `dsh` targets serialize ACP turns atomically inside `DshAcp` and can never be sub-agents
+    // (`spawn dsh` is forbidden); drop `target_guard` before ACP delivery so nested MCP
+    // `reply`/`card` calls emitted before `session/update` (`NO_PRE_UPDATE`) can acquire the
+    // recipient's unified `instance_id` lock without self-deadlocking. Non-`dsh` targets keep
+    // `target_guard` held across delivery to preserve F6 `dismiss` exclusion.
+    if dsh::is_dsh_target(state, &verified_target) {
+        drop(target_guard.take());
+    }
     let delivery_evidence = match dsh::deliver_or_host(state, adapter, &verified_target, &envelope)
     {
         Ok(ev) => ev,
@@ -869,7 +1099,7 @@ pub fn handle_ask(
                 .with_request_id(&ask_id)
                 .with_operation_id(op_id)
                 .with_delivery(deliv_state);
-            let err_json = serde_json::to_string(&err).ok();
+            let err_json = Some(err.to_persisted_json().to_string());
             let ev_json = serde_json::json!({
                 "host": host_kind.as_str(),
                 "receipt": false,
@@ -879,6 +1109,23 @@ pub fn handle_ask(
             .to_string();
             {
                 let mut store = state.store();
+                if claimed_prefix {
+                    if deliv_state == DeliveryState::Failed {
+                        let _ = store.reset_first_prompt_prefix_to_pending(
+                            &target_inst.instance_id,
+                            Some(err.code.as_str()),
+                            now_utc_ms(),
+                        );
+                    } else {
+                        let _ = store.finish_after_start_state(
+                            &target_inst.instance_id,
+                            AfterStartMode::FirstPromptPrefix,
+                            AfterStartState::Unknown,
+                            Some(err.code.as_str()),
+                            now_utc_ms(),
+                        );
+                    }
+                }
                 if let Err(e) = store.record_ask_delivery_outcome(
                     &ask_id,
                     op_id,
@@ -919,6 +1166,20 @@ pub fn handle_ask(
         fresh_target.kind, fresh_target.status
     );
 
+    let (turn, turn_state) = match admitted_turn {
+        Some(ref mt) if class.delivery != DeliveryState::Failed => {
+            let st = if class.delivery == DeliveryState::Delivered
+                && class.execution == ExecutionState::TurnEnded
+            {
+                ManagedTurnState::AwaitingReply
+            } else {
+                mt.state
+            };
+            (Some(mt.turn), Some(st))
+        }
+        _ => (None, None),
+    };
+
     let record = RequestRecord {
         id: ask_id.clone(),
         operation_id: op_id.to_string(),
@@ -948,10 +1209,18 @@ pub fn handle_ask(
         reply: None,
         notification: None,
         timed_out: false,
+        turn,
+        turn_state,
+        terminal_outcome: None,
+        result_status: None,
     };
 
     let (op_state, outcome_json, response_result) = if class.delivery == DeliveryState::Delivered {
-        let res = AskResult { record, to_brief };
+        let res = AskResult {
+            record,
+            to_brief,
+            warnings: card_warnings,
+        };
         let json = serde_json::to_string(&res).ok();
         ("completed", json, Ok(res))
     } else {
@@ -966,7 +1235,7 @@ pub fn handle_ask(
                     .with_operation_id(op_id)
                     .with_delivery(class.delivery)
             });
-        let json = serde_json::to_string(&err).ok();
+        let json = Some(err.to_persisted_json().to_string());
         let st = match class.delivery {
             DeliveryState::Failed => "failed",
             _ => "unknown",
@@ -977,6 +1246,35 @@ pub fn handle_ask(
     // 14. Transaction C: persist observed delivery & execution evidence.
     {
         let mut store = state.store();
+        if claimed_prefix {
+            match class.delivery {
+                DeliveryState::Delivered => {
+                    let _ = store.finish_after_start_state(
+                        &target_inst.instance_id,
+                        AfterStartMode::FirstPromptPrefix,
+                        AfterStartState::Confirmed,
+                        None,
+                        now_utc_ms(),
+                    );
+                }
+                DeliveryState::Failed => {
+                    let _ = store.reset_first_prompt_prefix_to_pending(
+                        &target_inst.instance_id,
+                        class.host_code.as_deref().or(Some("delivery_failed")),
+                        now_utc_ms(),
+                    );
+                }
+                _ => {
+                    let _ = store.finish_after_start_state(
+                        &target_inst.instance_id,
+                        AfterStartMode::FirstPromptPrefix,
+                        AfterStartState::Unknown,
+                        class.host_code.as_deref().or(Some("delivery_unknown")),
+                        now_utc_ms(),
+                    );
+                }
+            }
+        }
         if let Err(e) = store.record_ask_delivery_outcome(
             &ask_id,
             op_id,
@@ -1008,6 +1306,34 @@ pub fn handle_ask(
 
     // Wake any waiters observing this ask (e.g. queried by operation_id while delivery finished).
     state.waiters.notify_ask(&ask_id);
+
+    // Phase 2 #28 & MF-1: immediately invalidate any stale `prompt_id` and project updated
+    // monotonic turn progress for managed sub-agent asks under the already-held per-instance
+    // target lock (zero SQLite lock across host call).
+    if admitted_turn.is_some() && target_guard.is_some() {
+        let sync_now = now_utc_ms();
+        state
+            .prompts
+            .observe_unblocked(&target_inst.instance_id, sync_now);
+        let proj_status = match class.execution {
+            ExecutionState::Blocked => "blocked",
+            ExecutionState::Started => "working",
+            ExecutionState::TurnEnded => "idle",
+            ExecutionState::Unknown => fresh_target.status.as_str(),
+        };
+        let _ = crate::daemon::handlers::peek::sync_subagent_progress_under_lock(
+            state,
+            adapter,
+            &caller.session,
+            &target_inst.instance_id,
+            &fresh_target.pane_id,
+            proj_status,
+            None,
+            None,
+            None,
+            sync_now,
+        );
+    }
 
     match response_result {
         Ok(res) => serde_json::to_value(res)

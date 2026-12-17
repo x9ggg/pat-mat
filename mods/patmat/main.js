@@ -8,22 +8,73 @@ import { agents, terminals, theme, run, props, closeOverlay } from "herdr";
 // Labels never expire, so patmat stamps doing with the time it was set and drops it after this long.
 const DOING_TTL_MS = 6 * 60 * 60 * 1000;
 const SHELL_RE = /^(sh|bash|zsh|fish|dash|ash|ksh|mksh|csh|tcsh|nu|elvish|xonsh|pwsh)$/;
-const isShell = (name) => SHELL_RE.test(String(name ?? "").replace(/^.*\//, "").replace(/^-/, "").toLowerCase());
-const KNOWN_AGENT_RE = /^(claude|claude-code|codex|gemini|grok|kimi|agy|antigravity|antigravity-cli|pi|cursor|devin|cline|omp|mastracode|opencode|copilot|kiro|droid|amp|hermes|kilo|qodercli|qwen|letta|maki|muse)$/;
-const isKnownAgent = (name) => KNOWN_AGENT_RE.test(String(name ?? "").replace(/^.*\//, "").replace(/^-/, "").toLowerCase());
-const procName = (k) => (k.foreground?.name ? k.foreground.name : (k.program?.name ?? ""));
+const isShell = (name) => SHELL_RE.test(String(name ?? "").trim().replace(/^.*\//, "").replace(/^-/, "").toLowerCase());
+const KNOWN_AGENT_RE = /^(claude|claude-code|codex|gemini|grok|kimi|kimi-code|kimi-cli|kimi code|agy|antigravity|antigravity-cli|pi|cursor|devin|cline|omp|mastracode|opencode|copilot|kiro|droid|amp|hermes|kilo|qodercli|qwen|letta|maki|muse)$/;
+const KIMI_NAME_RE = /^(kimi|kimi-code|kimi-cli|kimi code)$/;
+const KIMI_TRUNCATED_RE = /^(kim|kimi c|kimi co|kimi cod|kimi-|kimi-c|kimi-co|kimi-cod|kimi-cl)$/;
+const normProc = (name) => String(name ?? "").trim().replace(/^.*\//, "").replace(/^-/, "").toLowerCase();
+const isKnownTerminalAgent = (k) => {
+  const fg = normProc(k.foreground?.name);
+  const prog = normProc(k.program?.name);
+  if (fg) {
+    if (isShell(fg)) return false;
+    if (KNOWN_AGENT_RE.test(fg)) return true;
+    return KIMI_TRUNCATED_RE.test(fg) && KIMI_NAME_RE.test(prog);
+  }
+  return Boolean(prog) && !isShell(prog) && KNOWN_AGENT_RE.test(prog);
+};
+const procName = (k) => normProc(k.foreground?.name) || normProc(k.program?.name);
 const isListedTerminal = (k) => {
   if (k.state !== "live") return false;
   const p = procName(k);
   if (p && isShell(p)) return false;
   if (k.reported === true || (k.reported === undefined && Boolean(k.status))) return true;
-  return Boolean(k.labels?.["patmat.name"]) && Boolean(p) && isKnownAgent(p);
+  return Boolean(k.labels?.["patmat.name"]) && isKnownTerminalAgent(k);
+};
+const formatElapsed = (ms) => {
+  if (!Number.isFinite(ms) || ms < 0) return "";
+  const secs = Math.floor(ms / 1000);
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return `${mins}m${secs % 60}s`;
+  const hrs = Math.floor(mins / 60);
+  return `${hrs}h${mins % 60}m`;
+};
+const extractProgress = (labels, now, ttlMs) => {
+  const l = labels ?? {};
+  const label = typeof l["patmat.progress"] === "string" ? l["patmat.progress"].trim() : "";
+  if (!label) return null;
+  const updatedAt = Number(l["patmat.progress_at"] ?? 0);
+  if (!Number.isFinite(updatedAt) || updatedAt <= 0 || updatedAt + ttlMs <= now) return null;
+  const rev = Number(l["patmat.progress_rev"] ?? 0);
+  const turn = Number(l["patmat.turn"] ?? 0);
+  const instanceId = typeof l["patmat.instance_id"] === "string" ? l["patmat.instance_id"].trim() : "";
+  const turnState = typeof l["patmat.turn_state"] === "string" ? l["patmat.turn_state"].trim() : "";
+  const waitingOn = typeof l["patmat.waiting_on"] === "string" ? l["patmat.waiting_on"].trim() : "";
+  const startedAt = Number(l["patmat.turn_started_at"] ?? 0);
+  const parts = [label];
+  if (turn > 0 && turnState && turnState !== "closed" && Number.isFinite(startedAt) && startedAt > 0 && now >= startedAt) {
+    parts.push(formatElapsed(now - startedAt));
+  }
+  if (waitingOn && waitingOn !== "none") {
+    parts.push(`wait:${waitingOn}`);
+  }
+  return {
+    instanceId,
+    turn: Number.isFinite(turn) ? turn : 0,
+    revision: Number.isFinite(rev) ? rev : 0,
+    updatedAt,
+    label,
+    turnState,
+    waitingOn,
+    text: parts.join(" · "),
+  };
 };
 
 export default class PatMat extends View {
   init(_props, cx) {
-    // A doing goes stale by the clock, with no change in the data to redraw on.
-    cx.timer.every(600000, (cx) => cx.notify());
+    // Refresh elapsed sub-agent durations and expire stale doing/progress labels by the clock.
+    cx.timer.every(30000, (cx) => cx.notify());
   }
 
   render() {
@@ -39,6 +90,7 @@ export default class PatMat extends View {
       const full = l["patmat.name"] || k.name || k.address;
       const name = l["patmat.short"] || full;
       const doing = Number(l["patmat.doing_at"] ?? 0) + DOING_TTL_MS > now ? l["patmat.doing"] : null;
+      const progress = extractProgress(l, now, DOING_TTL_MS);
       const status = k.status === "error" ? "blocked" : k.status;
       return v_flex()
         .id(`card-${k.address}`)
@@ -58,6 +110,7 @@ export default class PatMat extends View {
           .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(name === full ? "" : full))
           .child(div().flex_none().text_size(11).text_color(t.dim).child(k.program?.name ?? "")))
         .when(Boolean(l["patmat.role"]), (el) => el.child(div().pl(13).truncate().text_size(12).text_color(t.muted).child(l["patmat.role"] ?? "")))
+        .when(Boolean(progress), (el) => el.child(div().pl(13).truncate().text_size(12).text_color(status === "blocked" ? (t.blocked ?? t.muted) : t.muted).child(progress?.text ?? "")))
         .when(Boolean(doing), (el) => el.child(div().pl(13).truncate().text_size(12).text_color(t.dim).child(doing ?? "")));
     };
     const seen = new Set();

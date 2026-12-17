@@ -1537,6 +1537,13 @@ fn f9_cli_and_formal_mcp_ask_failure_parity_and_late_reply_recovery() {
     );
     assert_eq!(rec_mcp["structuredContent"]["data"]["id"], mcp_lf_id);
     assert_eq!(rec_mcp["structuredContent"]["data"]["delivery"], "unknown");
+    assert!(
+        rec_mcp["structuredContent"]["error"]["next_step"]
+            .as_str()
+            .unwrap_or("")
+            .contains("--wait 60"),
+        "STD-2: get_result delivery_unknown next_step must specify --wait 60: {rec_mcp}"
+    );
     assert_eq!(sb.deliveries().len(), deliv_before_recover);
 
     // (f) Late reply arriving after `delivery_unknown` -> `get_result` recovery parity!

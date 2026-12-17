@@ -1,18 +1,9 @@
 #!/usr/bin/env bash
 # patmat: messenger between coding agents on herdr and in the Herdr app. See `patmat help` for usage.
 set -euo pipefail
+# patmat-capability: zero-write-dry-run-v1
 
 VERSION=0.1.0
-CODEX_MCP_ENV_LINE='env_vars = ["HERDR_ENV", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SCOPE"]'
-CLEANUP_FILES=()
-
-cleanup_tmp() {
-  local f
-  for f in ${CLEANUP_FILES[@]+"${CLEANUP_FILES[@]}"}; do
-    [ -n "$f" ] && rm -f "$f"
-  done
-}
-trap cleanup_tmp EXIT
 
 die() {
   printf 'patmat: %s\n' "$*" >&2
@@ -23,31 +14,52 @@ usage() {
   cat <<'EOF'
 patmat: messenger between coding agents on herdr and in the Herdr app
 
-  patmat who [--json]                     roster: who is online, what they own, what they are doing
+  patmat me [--json]                      inspect your own identity, card, session, and sub-agents (strictly read-only)
+  patmat who [QUERY...] [--peers|--mine] [--orphans] [--json]
+                                          roster: list or search online agents by name, session, cwd, role, and doing (--orphans lists unreleased spawn reservations & capacity)
+  patmat find [QUERY...] [--peers|--mine] [--json]
+                                          alias for patmat who to find agents by responsibility, directory, or task
   patmat daemon <run|status|stop|restart> manage the resident per-user patmat daemon
-  patmat card [--name NAME] [--full-name N] [--role TEXT] [--doing TEXT]
-                                          post or update your own card (--doing "" clears it).
+  patmat card [--name NAME] [--full-name N] [--role TEXT] [--doing TEXT] [--remember|--forget]
+                                          post or update your own card (--doing "" clears it; Main Agents may --remember/--forget a long-term card).
                                           NAME is for the user and leads the sidebar row; full name N is the address between agents
-  patmat ask <target> [-s SUBJECT] [--wait SECONDS]
-                                          ask a question or request work; body on stdin; prints this ask's id (async by default)
-  patmat reply <id> [--refuse]            reply to an ask (legacy: patmat reply <target> --re <id>); body on stdin
-  patmat result <id> [--wait SECONDS] [--json]
-                                          query an ask's status and reply (or --operation <op_id>)
-  patmat tell <target>                    one-way notice; body on stdin
-  patmat spawn <kind> [--name NAME] [--full-name N] [--cwd DIR] [--role TEXT] [-- CLI args...]
-                                          start another CLI as a sub-agent: on herdr in a new tab labelled with
+  patmat ask <target> [-s SUBJECT] [--wait SECONDS] [--body-only | --json]
+                                          ask a question or request work; UTF-8 body on stdin; prints this ask's id (async by default)
+  patmat reply <id> [--refuse] [--json]   reply to an ask (legacy: patmat reply <target> --re <id>); UTF-8 body on stdin
+  patmat result <id> [--wait SECONDS] [--body-only | --json]
+                                          query an ask's status and reply (also --operation <op_id> or --child <name|instance_id> [--turn N])
+  patmat tell <target> [--json]           one-way notice; UTF-8 body on stdin
+  patmat spawn [<kind>] [--preset NAME] [--name NAME] [--full-name N] [--cwd DIR] [--role TEXT] [--prompt TEXT [-s SUBJECT] | --no-prompt] [--wait SECONDS] [--body-only | --json] [-- CLI args...]
+                                          start another CLI as a sub-agent (directly or via a named sub-agent preset; optional initial prompt on --prompt or non-empty stdin): on herdr in a new tab labelled with
                                           its name, in the Herdr app under you in the Agents list
-  patmat dismiss <full name> [--force]    close a sub-agent you started
+  patmat steer <child> [--turn N] [--json] [<text>]
+                                          send supplementary guidance to your own sub-agent during its active or awaiting_reply turn (body on stdin or inline text)
+  patmat stop <child> [--turn N] [--abandon] [--timeout SECONDS] [--json]
+                                          interrupt your own sub-agent's current turn while keeping its session alive (--turn N --abandon explicitly marks abandoned)
+  patmat dismiss (<full name> | --reservation ID) [--force] [--json]
+                                          close a sub-agent you started, or manually release an unreleased orphan reservation without killing any terminal
+  patmat peek <child> [--lines N] [--json]
+                                          read-only bounded screen preview and blocking/progress status for a sub-agent you started (default 30 lines, never persisted)
+  patmat answer <child> --prompt-id ID --choice ACTION [--json]
+                                          answer a parent-answerable blocking dialog on a sub-agent using a one-time prompt_id from peek (never persisted; login/trust/hook stay human-handled)
+  patmat presets [--scope main|sub|all] [--validate] [--json]
+                                          list and validate Main Agent and sub-agent launch presets (~/.config/patmat/config.toml)
   patmat manage <who|ask|result|pair|connections|revoke>
                                           explicit cross-session management CLI (works in plain terminals and inside Herdr)
-  patmat install                          install into every supported CLI on this machine (Claude Code, Codex, Grok, Antigravity); safe to rerun
-  patmat uninstall                        remove links, card pointers, MCP entry, and cards mod added by patmat install
+  patmat install [--dry-run] [--json]     install into every supported CLI on this machine (Claude Code, Codex, Grok, Antigravity); safe to rerun
+  patmat uninstall [--dry-run] [--purge-data] [--json]
+                                          remove installer-owned links/configs (leaves personal data in place unless --purge-data is passed)
   patmat pointer                          print the card pointer, for adding by hand to other CLIs' global instruction files
   patmat doctor [--no-start] [--json]     layered diagnosis (install, version, daemon, host, identity, login, management)
   patmat selftest --host <herdr|hc|all> --client <codex|agy|claude|grok|dsh|all> [--yes|--confirm-paid] [--allow-existing-auth] [--keep-on-fail] [--timeout S] [--workspace-root DIR] [--json]
                                           authorized real-client round-trip selftest (`dsh`: temporary_home, or isolated_workdir_with_existing_auth with --allow-existing-auth; other live CLIs: isolated_workdir_with_existing_auth)
   patmat mcp                              serve the collaboration commands as MCP tools over stdio
   patmat version                          print patmat version (also --version / -V)
+
+Run `patmat <subcommand> --help` for options, `--` separator rules, examples, and common failures.
+Use `--` to end option parsing (for `spawn`, arguments after `--` pass to the spawned CLI).
+Commands taking message bodies (`ask`, `reply`, `tell`) read UTF-8 text from stdin (not a TTY);
+prefer a single-quoted heredoc (`<<'EOF'`) so shells do not expand `$` or backticks.
 
 <target> is a full name, unique --name label, or pane id (e.g. db, w3:p1; in the Herdr app t7);
 fullname@pane also works. Peers have isolated context, so pass a self-contained quoted heredoc
@@ -60,7 +72,20 @@ fullname@pane also works. Peers have isolated context, so pass a self-contained 
 MCP registration (Codex is registered by patmat install; set PATMAT_MCP_LOG=<path> to log traffic):
   claude mcp add --scope user patmat -- patmat mcp
   grok mcp add patmat patmat mcp   # or: agy mcp add patmat patmat mcp
+
+Docs: docs/privacy-and-retention.md (retention, privacy & cost) | docs/troubleshooting.md (doctor reference)
 EOF
+}
+
+# Real path of this script (through symlinks).
+script_path() {
+  local src=$0 dir
+  while [ -L "$src" ]; do
+    dir=$(cd "$(dirname "$src")" && pwd -P)
+    src=$(readlink "$src")
+    case "$src" in /*) ;; *) src=$dir/$src ;; esac
+  done
+  printf '%s/%s' "$(cd "$(dirname "$src")" && pwd -P)" "$(basename "$src")"
 }
 
 # Resolve the checkout-local Rust binary deterministically (rulings Q2):
@@ -92,12 +117,49 @@ resolve_rust_bin() {
   exit 4
 }
 
+# Non-fatal probe for an already-built Rust binary (used by --dry-run to avoid cargo build).
+# Returns: 0 = found (prints path), 1 = not built yet, 2 = invalid explicit PATMAT_BIN.
+probe_existing_rust_bin() {
+  local root=$1
+  if [ -n "${PATMAT_BIN+x}" ] && [ -n "$PATMAT_BIN" ]; then
+    case "$PATMAT_BIN" in
+      /*)
+        if [ -f "$PATMAT_BIN" ] && [ -x "$PATMAT_BIN" ]; then
+          printf '%s' "$PATMAT_BIN"
+          return 0
+        fi
+        ;;
+    esac
+    return 2
+  fi
+  local bin="$root/target/release/patmat-rs"
+  if [ -f "$bin" ] && [ -x "$bin" ]; then
+    printf '%s' "$bin"
+    return 0
+  fi
+  return 1
+}
+
+cmd_me() {
+  # Strictly read-only identity self-inspection (#21); zero host fallback, zero writes.
+  local bin
+  bin=$(resolve_rust_bin)
+  exec "$bin" me "$@"
+}
+
 cmd_who() {
-  # Migrated to the resident Rust daemon in #6 (rulings Q2, Q3, board #25).
+  # Migrated to the resident Rust daemon in #6 (rulings Q2, Q3, board #25); extended in #21.
   # Zero fallback to direct host calls when binary or daemon is unavailable.
   local bin
   bin=$(resolve_rust_bin)
   exec "$bin" who "$@"
+}
+
+cmd_find() {
+  # Alias for `patmat who` (#21); zero fallback to direct host calls.
+  local bin
+  bin=$(resolve_rust_bin)
+  exec "$bin" find "$@"
 }
 
 cmd_daemon() {
@@ -154,12 +216,47 @@ cmd_spawn() {
   exec "$bin" spawn "$@"
 }
 
+cmd_steer() {
+  # Phase 2 #29: supplementary guidance for a parent-owned sub-agent's open managed turn.
+  local bin
+  bin=$(resolve_rust_bin)
+  exec "$bin" steer "$@"
+}
+
+cmd_stop() {
+  # Phase 2 #29: safe turn interruption / explicit --abandon for a parent-owned sub-agent.
+  local bin
+  bin=$(resolve_rust_bin)
+  exec "$bin" stop "$@"
+}
+
 cmd_dismiss() {
   # Migrated to the resident Rust daemon in #10 (rulings Q3, Q24).
   # Zero fallback to direct host calls when binary or daemon is unavailable.
   local bin
   bin=$(resolve_rust_bin)
   exec "$bin" dismiss "$@"
+}
+
+cmd_peek() {
+  # Phase 2 #28: strictly read-only bounded screen preview for parent-owned sub-agents.
+  local bin
+  bin=$(resolve_rust_bin)
+  exec "$bin" peek "$@"
+}
+
+cmd_answer() {
+  # Phase 2 #30: parent-only structured dialog answering with in-memory one-time prompt_id.
+  local bin
+  bin=$(resolve_rust_bin)
+  exec "$bin" answer "$@"
+}
+
+cmd_presets() {
+  # Phase 2 #23: list and validate launch presets via the resident Rust daemon.
+  local bin
+  bin=$(resolve_rust_bin)
+  exec "$bin" presets "$@"
 }
 
 cmd_manage() {
@@ -198,116 +295,58 @@ Inside herdr or the Herdr app (`HERDR_ENV=1` or `HC_TERMINAL_ID` set), post your
 EOF
 }
 
-# pointer_current <file>: true when the file's "## pat&mat" section matches the current pointer text,
-# or when the file has no such heading (a pointer added by hand is left alone).
-pointer_current() {
-  grep -q '^## pat&mat$' "$1" || return 0
-  [ "$(awk '/^## pat&mat$/ { on = 1; print; next } on && (/^# / || /^## /) { exit } on { print }' "$1" | grep -v '^[[:space:]]*$')" = "$(pointer_text | grep -v '^[[:space:]]*$')" ]
-}
+cmd_pointer() {
+  local arg after_sep=0
+  for arg in "$@"; do
+    if [ "$after_sep" = "0" ]; then
+      case "$arg" in
+        --) after_sep=1; continue ;;
+        -h | --help)
+          cat <<'EOF'
+usage: patmat pointer [--help]
 
-agy_allows_patmat() {
-  [ -f "$1" ] && jq -e '(.permissions.allow // []) | arrays | index("command(patmat)") != null' "$1" >/dev/null 2>&1
-}
+Print the canonical `## pat&mat` card pointer snippet (<= 500 bytes) for adding manually
+to another CLI's global instruction file.
 
-codex_mcp_section() {
-  awk '
-    /^\[mcp_servers\.patmat\]([[:space:]]|$)/ { on = 1; next }
-    on && /^\[/ { exit }
-    on { print }
-  ' "$1"
-}
-
-codex_mcp_has_hc() {
-  local sec
-  sec=$(codex_mcp_section "$1") || return 1
-  grep -q 'HC_TERMINAL_ID' <<<"$sec"
-}
-
-sidebar_config_text() {
-  cat <<'EOF'
-[ui.sidebar.agents]
-rows = [
-  ["state_icon", { token = "$short", bold = true }, { token = "workspace", bold = false }, "machine"],
-  ["agent", "$role"],
-  ["$doing"],
-]
+Common failures:
+  exit 2 (usage)  Unknown flag or unexpected positional argument
 EOF
-}
-
-sidebar_is_default() {
-  [ -f "$1" ] && grep -q '^\[ui\.sidebar\.agents\]' "$1" || return 1
-  local cur
-  cur=$(awk '
-    /^\[ui\.sidebar\.agents\]([[:space:]]|$)/ { on = 1; print; next }
-    on && /^\[/ { exit }
-    on { print }
-  ' "$1" | grep -v '^[[:space:]]*$')
-  [ "$cur" = "$(sidebar_config_text | grep -v '^[[:space:]]*$')" ]
-}
-
-remove_toml_section() {
-  local file=$1 section=$2 tmp
-  tmp=$(mktemp "${file}.XXXXXX")
-  CLEANUP_FILES+=("$tmp")
-  PATMAT_SECTION=$section awk '
-    { lines[NR] = $0 }
-    END {
-      sec = ENVIRON["PATMAT_SECTION"]
-      skip = 0
-      out_n = 0
-      for (i = 1; i <= NR; i++) {
-        if (lines[i] == sec || index(lines[i], sec " ") == 1 || index(lines[i], sec "\t") == 1) {
-          if (out_n > 0 && out[out_n] == "") out_n--
-          skip = 1
-          continue
-        }
-        if (skip && lines[i] ~ /^\[/) {
-          skip = 0
-          if (out_n > 0 && out[out_n] != "") out[++out_n] = ""
-        }
-        if (!skip) out[++out_n] = lines[i]
-      }
-      for (i = 1; i <= out_n; i++) print out[i]
-    }
-  ' "$file" >"$tmp"
-  cat "$tmp" >"$file"
-  rm -f "$tmp"
-}
-
-remove_pointer_section() {
-  local file=$1 tmp
-  tmp=$(mktemp "${file}.XXXXXX")
-  CLEANUP_FILES+=("$tmp")
-  awk '
-    { lines[NR] = $0 }
-    END {
-      skip = 0
-      out_n = 0
-      for (i = 1; i <= NR; i++) {
-        if (lines[i] == "## pat&mat") {
-          if (out_n > 0 && out[out_n] == "") out_n--
-          skip = 1
-          continue
-        }
-        if (skip && (lines[i] ~ /^# / || lines[i] ~ /^## /)) {
-          skip = 0
-          if (out_n > 0 && out[out_n] != "") out[++out_n] = ""
-        }
-        if (!skip) out[++out_n] = lines[i]
-      }
-      for (i = 1; i <= out_n; i++) print out[i]
-    }
-  ' "$file" >"$tmp"
-  cat "$tmp" >"$file"
-  rm -f "$tmp"
+          return 0
+          ;;
+      esac
+    fi
+    printf 'patmat: usage: pointer: unknown argument %s\nRun `patmat pointer --help` for usage.\n' "$arg" >&2
+    return 2
+  done
+  pointer_text
 }
 
 patmat_version() {
+  local arg after_sep=0
+  for arg in "$@"; do
+    if [ "$after_sep" = "0" ]; then
+      case "$arg" in
+        --) after_sep=1; continue ;;
+        -h | --help)
+          cat <<'EOF'
+usage: patmat version [--help]
+
+Print the patmat CLI version (and short git commit hash when run from a git checkout).
+Aliases: patmat --version, patmat -V, patmat -v
+EOF
+          return 0
+          ;;
+      esac
+    fi
+    printf 'patmat: usage: version: unknown argument %s\nRun `patmat version --help` for usage.\n' "$arg" >&2
+    return 2
+  done
+
   local self root rev=""
   self=$(script_path)
   root=$(dirname "$(dirname "$self")")
   if [ -d "$root/.git" ] && command -v git >/dev/null 2>&1; then
-    rev=$(git -C "$root" rev-parse --short HEAD 2>/dev/null || true)
+    rev=$(git --no-optional-locks -C "$root" rev-parse --short HEAD 2>/dev/null || true)
   fi
   if [ -n "$rev" ]; then
     printf 'patmat %s (%s)\n' "$VERSION" "$rev"
@@ -316,49 +355,870 @@ patmat_version() {
   fi
 }
 
-# Real path of this script (through symlinks).
-script_path() {
-  local src=$0 dir
-  while [ -L "$src" ]; do
-    dir=$(cd "$(dirname "$src")" && pwd -P)
-    src=$(readlink "$src")
-    case "$src" in /*) ;; *) src=$dir/$src ;; esac
-  done
-  printf '%s/%s' "$(cd "$(dirname "$src")" && pwd -P)" "$(basename "$src")"
+# Read-only inspection of a path's symlink & file mode for basic pre-build --dry-run preview.
+basic_path_attrs() {
+  local p=$1 create_mode=$2 attrs=""
+  if [ -L "$p" ]; then
+    attrs="preserve_symlink=true"
+  fi
+  if [ -e "$p" ]; then
+    if [ -n "$attrs" ]; then attrs="${attrs}, "; fi
+    attrs="${attrs}backup=timestamped, mode=preserve"
+  elif [ -n "$create_mode" ]; then
+    if [ -n "$attrs" ]; then attrs="${attrs}, "; fi
+    attrs="${attrs}mode=${create_mode}"
+  fi
+  printf '%s' "$attrs"
 }
 
-# ensure_link <target> <link path>: skip if already correct; leave the path alone if something else occupies it.
-ensure_link() {
-  local target=$1 path=$2 cur
-  if [ -L "$path" ]; then
-    cur=$(readlink "$path")
-    if [ "$cur" = "$target" ]; then
-      printf '  ready      %s\n' "$path"
-    else
-      printf '  skipped    %s already points to %s; left unchanged\n' "$path" "$cur"
+# Read-only PATH conflict scan for basic pre-build --dry-run preview (Bash 3.2 compatible).
+# Iterates PATH via parameter expansion (no unquoted word splitting) so glob characters
+# (*, ?, [...]) and spaces in PATH segments never trigger pathname expansion.
+basic_scan_path_conflicts() {
+  local self=$1 rest="${PATH-}:" dir cand count=0 list="" s dup
+  local seen=()
+  while [ -n "$rest" ]; do
+    dir=${rest%%:*}
+    rest=${rest#*:}
+    [ -n "$dir" ] || continue
+    dup=0
+    for s in ${seen[@]+"${seen[@]}"}; do
+      if [ "$s" = "$dir" ]; then
+        dup=1
+        break
+      fi
+    done
+    [ "$dup" = "1" ] && continue
+    seen+=("$dir")
+    cand="$dir/patmat"
+    if [ -f "$cand" ] && [ -x "$cand" ]; then
+      count=$((count + 1))
+      if [ -n "$list" ]; then list="${list}; "; fi
+      list="${list}${cand}"
     fi
-  elif [ -e "$path" ]; then
-    printf '  skipped    %s exists and is not a symlink; left unchanged\n' "$path"
-  else
-    mkdir -p "$(dirname "$path")"
-    ln -s "$target" "$path"
-    printf '  linked     %s -> %s\n' "$path" "$target"
+  done
+  if [ "$count" -gt 1 ]; then
+    printf 'multiple patmat entries on PATH: %s' "$list"
+  elif [ "$count" -eq 1 ] && [ "$list" != "$HOME/.local/bin/patmat" ] && [ "$list" != "$self" ]; then
+    printf 'PATH resolves patmat to %s (differs from %s)' "$list" "$self"
   fi
 }
 
-cmd_install() {
-  local has_herdr=0
+json_escape() {
+  local LC_ALL=C
+  local s=$1
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  s=${s//$'\n'/\\n}
+  s=${s//$'\r'/\\r}
+  s=${s//$'\t'/\\t}
+  case "$s" in
+    *[$'\001'-$'\037']*)
+      local code oct ch hex
+      for code in 1 2 3 4 5 6 7 8 11 12 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31; do
+        printf -v oct '%03o' "$code"
+        printf -v ch "\\$oct"
+        case "$s" in
+          *"$ch"*)
+            printf -v hex '%04x' "$code"
+            s=${s//"$ch"/\\u$hex}
+            ;;
+        esac
+      done
+      ;;
+  esac
+  printf '%s' "$s"
+}
+
+# Strictly zero-write basic preview when patmat-rs has NOT been compiled yet (Issue #32 AC1 & #33 AC2).
+# Never runs cargo build, never writes files or dirs, never wakes herdr or the daemon.
+preview_basic_no_binary() {
+  local mode=$1 want_json=$2 invalid_patmat_bin=$3 self=$4 root=$5 purge_data=${6:-0}
+  local state_dir="$HOME/.local/state/patmat"
+  local data_state_dir="$HOME/.local/state/patmat"
+  local config_dir="$HOME/.config/patmat"
+  if [ "${PATMAT_TEST_MODE:-}" = "1" ]; then
+    [ -n "${PATMAT_STATE_DIR:-}" ] && data_state_dir=$PATMAT_STATE_DIR
+    [ -n "${PATMAT_CONFIG_DIR:-}" ] && config_dir=$PATMAT_CONFIG_DIR
+  fi
+  local manifest_path="$state_dir/install-manifest.json"
+  local backup_root="$state_dir/backups/install"
+  local cfg=${HERDR_CONFIG_PATH:-$HOME/.config/herdr/config.toml}
+  local app=${HERDR_APP_HOME:-$HOME/.config/herdr-app}
+  local git_head="" git_ref="" pref=${PATMAT_REF:-} ref_rev="" ref_mismatch=0
+  local has_herdr=0 has_hc=0 path_conflict="" has_blocking=0
+  local raw_install_state_dir="${PATMAT_INSTALL_STATE_DIR:-}"
+  local unsupported_install_state_dir=0
+  if [ "$mode" = "uninstall" ] && [ "$purge_data" = "1" ] && [ -n "$raw_install_state_dir" ] && [ "${PATMAT_TEST_MODE:-}" != "1" ]; then
+    unsupported_install_state_dir=1
+  fi
+
+  local cfg_is_symlink=0 state_is_symlink=0 cred_is_symlink=0 state_symlink_dangling=0 state_uninspectable=0
+  local cfg_link_target="" state_link_target=""
+  if [ -L "$config_dir" ]; then
+    cfg_is_symlink=1
+    cfg_link_target=$(readlink "$config_dir" 2>/dev/null || true)
+  fi
+  if [ -L "$data_state_dir" ]; then
+    state_is_symlink=1
+    state_link_target=$(readlink "$data_state_dir" 2>/dev/null || true)
+    if [ ! -d "$data_state_dir" ]; then
+      state_symlink_dangling=1
+    elif [ ! -r "$data_state_dir" ] || [ ! -x "$data_state_dir" ]; then
+      state_uninspectable=1
+    fi
+  elif [ -e "$data_state_dir" ]; then
+    if [ ! -d "$data_state_dir" ] || [ ! -r "$data_state_dir" ] || [ ! -x "$data_state_dir" ]; then
+      state_uninspectable=1
+    fi
+  fi
+  if [ "$state_is_symlink" = "0" ] && [ -L "$data_state_dir/credentials" ]; then
+    cred_is_symlink=1
+  fi
+
+  local cfg_present="false" db_file_present="false" wal_present="false" db_present="false" cred_present="false" state_present="false"
+  local desktop_cfg_reminder=0
+  if [ -e "$config_dir/config.toml" ] || [ -L "$config_dir/config.toml" ] || [ "$cfg_is_symlink" = "1" ]; then
+    cfg_present="true"
+  fi
+  if [ -e "$data_state_dir/state.sqlite3" ] || [ -L "$data_state_dir/state.sqlite3" ]; then
+    db_file_present="true"
+    db_present="true"
+  fi
+  if [ -e "$data_state_dir/state.sqlite3-wal" ] || [ -L "$data_state_dir/state.sqlite3-wal" ]; then
+    wal_present="true"
+    db_present="true"
+  fi
+  if [ -d "$data_state_dir/credentials" ] || [ -L "$data_state_dir/credentials" ] || [ -e "$data_state_dir/credentials" ]; then
+    cred_present="true"
+  fi
+  if [ "$db_present" = "true" ] || [ "$cred_present" = "true" ] || [ "$state_is_symlink" = "1" ] || [ "$state_uninspectable" = "1" ] || [ -d "$data_state_dir/logs" ] || [ -L "$data_state_dir/logs" ] || [ -d "$data_state_dir/backups" ] || [ -L "$data_state_dir/backups" ]; then
+    state_present="true"
+  fi
+  if [ "$db_present" = "true" ] || [ "$wal_present" = "true" ] || [ "$cred_present" = "true" ] || [ "$state_is_symlink" = "1" ] || [ "$state_uninspectable" = "1" ]; then
+    desktop_cfg_reminder=1
+  fi
+
+  local cfg_purge_summary="permanently remove personal config & presets"
+  local state_purge_summary="permanently remove state.sqlite3 (long-term cards & history), logs, backups, and management credentials"
+  if [ "$cfg_is_symlink" = "1" ]; then
+    cfg_purge_summary="unlink symlinked patmat config directory only (external target directory preserved)"
+  fi
+  if [ "$state_is_symlink" = "1" ]; then
+    state_purge_summary="unlink symlinked patmat state directory only (external target directory preserved)"
+  elif [ "$cred_is_symlink" = "1" ]; then
+    state_purge_summary="permanently remove local patmat state directory and unlink symlinked credentials entry (any external credentials target outside the state directory is preserved)"
+  fi
+
+  local desktop_cfg_summary desktop_cfg_next
+  if [ "$state_is_symlink" = "1" ]; then
+    desktop_cfg_summary="state directory symlink will be unlinked only (external target directory preserved; authorization state unavailable without compiled patmat-rs), and external Desktop app MCP entries are not edited by patmat"
+    desktop_cfg_next="Inspect or remove preserved credentials in the external state target directory and remove any manual \`patmat-manage\` entries from your Desktop app MCP settings if desired."
+  elif [ "$cred_is_symlink" = "1" ]; then
+    desktop_cfg_summary="local state directory will be purged while the credentials symlink is unlinked only (any external target outside the state directory is preserved; authorization state unavailable without compiled patmat-rs), and external Desktop app MCP entries are not edited by patmat"
+    desktop_cfg_next="Inspect or remove any preserved credentials in an external credentials target directory (if outside the state directory) and remove any manual \`patmat-manage\` entries from your Desktop app MCP settings if desired."
+  else
+    desktop_cfg_summary="pairing credentials (if any) will be purged (authorization state unavailable without compiled patmat-rs), and external Desktop app MCP entries are not edited by patmat"
+    desktop_cfg_next="Remove any manual \`patmat-manage\` entries from your Desktop app MCP settings if desired."
+  fi
+
+  local cards_present="false" cards_summary="none found"
+  if [ "$state_symlink_dangling" = "1" ]; then
+    cards_summary="state directory symlink unavailable (compile patmat-rs to inspect)"
+  elif [ "$db_file_present" = "true" ]; then
+    cards_present="true"
+    cards_summary="state.sqlite3 present (compile patmat-rs for exact card count)"
+  elif [ "$wal_present" = "true" ]; then
+    cards_present="true"
+    cards_summary="state.sqlite3-wal present (compile patmat-rs to inspect)"
+  elif [ "$state_uninspectable" = "1" ]; then
+    cards_summary="state directory unavailable (compile patmat-rs to inspect)"
+  fi
+
+  local pairings_present="false" pairings_summary="no active pairings found"
+  if [ "$state_symlink_dangling" = "1" ]; then
+    pairings_summary="state directory symlink unavailable (compile patmat-rs to inspect active pairings)"
+  elif [ "$cred_present" = "true" ]; then
+    pairings_present="true"
+    pairings_summary="credentials directory present (compile patmat-rs for active pairing list)"
+  elif [ "$db_file_present" = "true" ]; then
+    pairings_present="true"
+    pairings_summary="state.sqlite3 present (compile patmat-rs to inspect active pairings)"
+  elif [ "$wal_present" = "true" ]; then
+    pairings_present="true"
+    pairings_summary="state.sqlite3-wal present (compile patmat-rs to inspect active pairings)"
+  elif [ "$state_uninspectable" = "1" ]; then
+    pairings_summary="state directory unavailable (compile patmat-rs to inspect active pairings)"
+  fi
+
   command -v herdr >/dev/null 2>&1 && has_herdr=1
-  [ "$has_herdr" = 1 ] || command -v hc >/dev/null 2>&1 || die "neither herdr nor the Herdr app (hc) found; install one first: https://herdr.dev"
-  command -v jq >/dev/null 2>&1 || die "jq not found; install it first (brew install jq)"
-  local self root
+  command -v hc >/dev/null 2>&1 && has_hc=1
+
+  if [ -d "$root/.git" ] && command -v git >/dev/null 2>&1; then
+    git_head=$(git --no-optional-locks -C "$root" rev-parse --short HEAD 2>/dev/null || true)
+    git_ref=$(git --no-optional-locks -C "$root" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+    if [ -n "$pref" ]; then
+      ref_rev=$(git --no-optional-locks -C "$root" rev-parse --short --verify "${pref}^{commit}" 2>/dev/null \
+        || git --no-optional-locks -C "$root" rev-parse --short --verify "origin/${pref}^{commit}" 2>/dev/null || true)
+      if [ -n "$ref_rev" ] && [ -n "$git_head" ] && [ "$ref_rev" != "$git_head" ]; then
+        ref_mismatch=1
+      fi
+    fi
+  fi
+
+  path_conflict=$(basic_scan_path_conflicts "$self")
+  local missing_skill=0
+  if [ ! -f "$root/SKILL.md" ]; then
+    missing_skill=1
+  fi
+  if [ "$invalid_patmat_bin" = "1" ] || [ "$missing_skill" = "1" ] || [ "$unsupported_install_state_dir" = "1" ]; then
+    has_blocking=1
+  fi
+
+  local unsupported_env_msg="PATMAT_INSTALL_STATE_DIR (${raw_install_state_dir}) is ignored outside test-support PATMAT_TEST_MODE=1; refusing \`patmat uninstall --purge-data\` so default or unintended directories cannot be deleted."
+  local unsupported_env_next="Unset PATMAT_INSTALL_STATE_DIR and rerun if you intend to purge ~/.local/state/patmat."
+
+  local err_target="" err_msg="" err_next=""
+  if [ "$invalid_patmat_bin" = "1" ]; then
+    err_target="${PATMAT_BIN:-}"
+    err_msg="PATMAT_BIN (${PATMAT_BIN:-}) is missing or not executable"
+    err_next="Unset PATMAT_BIN or point it to an executable patmat-rs binary."
+  elif [ "$missing_skill" = "1" ]; then
+    err_target="$root/SKILL.md"
+    err_msg="missing SKILL.md at $root/SKILL.md"
+    err_next="Run patmat from a complete pat-mat repository checkout."
+  elif [ "$unsupported_install_state_dir" = "1" ]; then
+    err_target="$raw_install_state_dir"
+    err_msg="$unsupported_env_msg"
+    err_next="$unsupported_env_next"
+  fi
+
+  if [ "$want_json" = "1" ]; then
+    local ok_val="true"
+    [ "$has_blocking" = "1" ] && ok_val="false"
+    local purge_bool="false"
+    [ "$purge_data" = "1" ] && purge_bool="true"
+    local items_json="[]" conflicts_json="[]" restarts_json="[]" incomplete_json="[]"
+    if command -v jq >/dev/null 2>&1; then
+      if [ "$mode" = "install" ]; then
+        items_json=$(jq -cn \
+          --arg bin_target "$root/target/release/patmat-rs" \
+          --arg bin_link "$HOME/.local/bin/patmat" \
+          --arg self "$self" \
+          --arg manifest "$manifest_path" \
+          '[
+            {id:"binary:patmat-rs", kind:"binary_build", component:"binary", action:"create", path:$bin_target, target:null, preserves_symlink:false, permissions:"0755", backup_planned:false, summary:"would build target/release/patmat-rs via cargo build --locked --release (skipped in --dry-run)"},
+            {id:"bin:patmat", kind:"symlink", component:"path", action:"ensure", path:$bin_link, target:$self, preserves_symlink:false, permissions:null, backup_planned:false, summary:("link -> " + $self)},
+            {id:"manifest:install", kind:"manifest", component:"manifest", action:"ensure", path:$manifest, target:null, preserves_symlink:false, permissions:"0600", backup_planned:false, summary:"record installer ownership entries and SHA-256 digests"}
+          ]')
+      else
+        items_json=$(jq -cn \
+          --arg bin_link "$HOME/.local/bin/patmat" \
+          --arg self "$self" \
+          --arg manifest "$manifest_path" \
+          '[
+            {id:"bin:patmat", kind:"symlink", component:"path", action:"remove_if_owned", path:$bin_link, target:$self, preserves_symlink:false, permissions:null, backup_planned:false, summary:"remove ~/.local/bin/patmat if pointing to this checkout"},
+            {id:"manifest:install", kind:"manifest", component:"manifest", action:"update", path:$manifest, target:null, preserves_symlink:false, permissions:"0600", backup_planned:false, summary:"update or clean ownership manifest"}
+          ]')
+      fi
+
+      local bin id skills file
+      while IFS='|' read -r bin id skills file; do
+        if [ "$mode" = "install" ]; then
+          command -v "$bin" >/dev/null 2>&1 || continue
+          items_json=$(jq -c \
+            --arg bin "$bin" --arg skills "$skills/pat-mat" --arg root "$root" --arg file "$file" \
+            --argjson pres "$([ -L "$file" ] && echo true || echo false)" \
+            --argjson bak "$([ -e "$file" ] && echo true || echo false)" \
+            '. + [
+              {id:("skill:"+$bin), kind:"symlink", component:"skill", action:"ensure", path:$skills, target:$root, preserves_symlink:false, permissions:null, backup_planned:false, summary:("link -> " + $root)},
+              {id:("pointer:"+$bin), kind:"config_file", component:"pointer", action:(if $bak then "update" else "create" end), path:$file, target:null, preserves_symlink:$pres, permissions:(if $bak then "preserve" else "0644" end), backup_planned:$bak, summary:"ensure ## pat&mat card pointer"}
+            ]' <<<"$items_json")
+          if [ "$bin" = "codex" ]; then
+            local cxcfg="$HOME/.codex/config.toml"
+            items_json=$(jq -c --arg p "$cxcfg" \
+              --argjson pres "$([ -L "$cxcfg" ] && echo true || echo false)" \
+              --argjson bak "$([ -e "$cxcfg" ] && echo true || echo false)" \
+              '. + [{id:"mcp:codex", kind:"config_file", component:"mcp", action:(if $bak then "update" else "create" end), path:$p, target:null, preserves_symlink:$pres, permissions:(if $bak then "preserve" else "0644" end), backup_planned:$bak, summary:"ensure [mcp_servers.patmat]"}]' <<<"$items_json")
+          fi
+          if [ "$bin" = "agy" ]; then
+            local agyset="$HOME/.gemini/antigravity-cli/settings.json"
+            items_json=$(jq -c --arg p "$agyset" \
+              --argjson pres "$([ -L "$agyset" ] && echo true || echo false)" \
+              --argjson bak "$([ -e "$agyset" ] && echo true || echo false)" \
+              '. + [{id:"permission:agy", kind:"config_file", component:"permission", action:(if $bak then "update" else "create" end), path:$p, target:null, preserves_symlink:$pres, permissions:(if $bak then "preserve" else "0600" end), backup_planned:$bak, summary:"ensure command(patmat) allow rule"}]' <<<"$items_json")
+          fi
+        else
+          if [ -L "$skills/pat-mat" ] || [ -e "$skills/pat-mat" ]; then
+            items_json=$(jq -c --arg bin "$bin" --arg p "$skills/pat-mat" --arg root "$root" \
+              '. + [{id:("skill:"+$bin), kind:"symlink", component:"skill", action:"remove_if_owned", path:$p, target:$root, preserves_symlink:false, permissions:null, backup_planned:false, summary:"remove skill symlink if pointing to this checkout"}]' <<<"$items_json")
+          fi
+          if [ -e "$file" ] || [ -L "$file" ]; then
+            items_json=$(jq -c --arg bin "$bin" --arg p "$file" \
+              --argjson pres "$([ -L "$file" ] && echo true || echo false)" \
+              '. + [{id:("pointer:"+$bin), kind:"config_file", component:"pointer", action:"clean_if_owned", path:$p, target:null, preserves_symlink:$pres, permissions:"preserve", backup_planned:true, summary:"remove ## pat&mat card pointer if owned and unmodified"}]' <<<"$items_json")
+          fi
+          if [ "$bin" = "codex" ] && { [ -e "$HOME/.codex/config.toml" ] || [ -L "$HOME/.codex/config.toml" ]; }; then
+            local cxcfg="$HOME/.codex/config.toml"
+            items_json=$(jq -c --arg p "$cxcfg" \
+              --argjson pres "$([ -L "$cxcfg" ] && echo true || echo false)" \
+              '. + [{id:"mcp:codex", kind:"config_file", component:"mcp", action:"clean_if_owned", path:$p, target:null, preserves_symlink:$pres, permissions:"preserve", backup_planned:true, summary:"remove [mcp_servers.patmat] if owned and unmodified"}]' <<<"$items_json")
+          fi
+          if [ "$bin" = "agy" ] && { [ -e "$HOME/.gemini/antigravity-cli/settings.json" ] || [ -L "$HOME/.gemini/antigravity-cli/settings.json" ]; }; then
+            local agyset="$HOME/.gemini/antigravity-cli/settings.json"
+            items_json=$(jq -c --arg p "$agyset" \
+              --argjson pres "$([ -L "$agyset" ] && echo true || echo false)" \
+              '. + [{id:"permission:agy", kind:"config_file", component:"permission", action:"clean_if_owned", path:$p, target:null, preserves_symlink:$pres, permissions:"preserve", backup_planned:true, summary:"remove command(patmat) allow rule if owned"}]' <<<"$items_json")
+          fi
+        fi
+      done <<EOF
+$(known_clis)
+EOF
+      if { [ "$mode" = "install" ] && [ "$has_herdr" = "1" ]; } || [ -e "$cfg" ] || [ -L "$cfg" ]; then
+        items_json=$(jq -c --arg p "$cfg" --arg mode "$mode" \
+          --argjson pres "$([ -L "$cfg" ] && echo true || echo false)" \
+          --argjson bak "$([ -e "$cfg" ] && echo true || echo false)" \
+          '. + [{id:"sidebar:herdr", kind:"config_file", component:"cards", action:(if $mode=="install" then (if $bak then "update" else "create" end) else "clean_if_owned" end), path:$p, target:null, preserves_symlink:$pres, permissions:(if $bak then "preserve" else "0644" end), backup_planned:$bak, summary:"herdr [ui.sidebar.agents] card rows"}]' <<<"$items_json")
+      fi
+      if { [ "$mode" = "install" ] && [ -d "$app" ]; } || { [ "$mode" = "uninstall" ] && [ -d "$app/mods/patmat" ]; }; then
+        items_json=$(jq -c --arg p "$app/mods/patmat" --arg mode "$mode" \
+          '. + [{id:"cards_mod:dir", kind:"copied_file", component:"cards", action:(if $mode=="install" then "ensure" else "remove_if_owned" end), path:$p, target:null, preserves_symlink:false, permissions:"0644", backup_planned:true, summary:"Herdr app cards mod (main.js, mod.json)"}]' <<<"$items_json")
+      fi
+      if [ "$mode" = "uninstall" ] && [ "$purge_data" = "1" ]; then
+        if [ -e "$config_dir" ] || [ -L "$config_dir" ]; then
+          items_json=$(jq -c --arg p "$config_dir" --arg t "$cfg_link_target" --arg sum "$cfg_purge_summary" \
+            --argjson pres "$([ "$cfg_is_symlink" = "1" ] && echo true || echo false)" \
+            '. + [{id:"personal:config", kind:"personal_data", component:"personal_data", action:"purge", path:$p, target:(if $pres and $t != "" then $t else null end), preserves_symlink:$pres, permissions:null, backup_planned:false, summary:$sum}]' <<<"$items_json")
+        fi
+        if [ -e "$data_state_dir" ] || [ -L "$data_state_dir" ]; then
+          items_json=$(jq -c --arg p "$data_state_dir" --arg t "$state_link_target" --arg sum "$state_purge_summary" \
+            --argjson pres "$([ "$state_is_symlink" = "1" ] && echo true || echo false)" \
+            '. + [{id:"personal:state", kind:"personal_data", component:"personal_data", action:"purge", path:$p, target:(if $pres and $t != "" then $t else null end), preserves_symlink:$pres, permissions:null, backup_planned:false, summary:$sum}]' <<<"$items_json")
+        fi
+      fi
+
+      if [ "$invalid_patmat_bin" = "1" ]; then
+        conflicts_json=$(jq -c --arg p "${PATMAT_BIN:-}" \
+          '. + [{component:"binary", kind:"invalid_patmat_bin", severity:"error", path:$p, message:("PATMAT_BIN (" + $p + ") is missing or not executable"), next_step:"Unset PATMAT_BIN or point it to an executable patmat-rs binary."}]' <<<"$conflicts_json")
+      fi
+      if [ "$missing_skill" = "1" ]; then
+        conflicts_json=$(jq -c --arg p "$root/SKILL.md" \
+          '. + [{component:"repository", kind:"missing_skill_md", severity:"error", path:$p, message:("missing SKILL.md at " + $p), next_step:"Run patmat from a complete pat-mat repository checkout."}]' <<<"$conflicts_json")
+      fi
+      if [ "$unsupported_install_state_dir" = "1" ]; then
+        conflicts_json=$(jq -c --arg p "$raw_install_state_dir" --arg exp "$state_dir" --arg msg "$unsupported_env_msg" --arg next "$unsupported_env_next" \
+          '. + [{component:"install_state_dir", kind:"unsupported_env_override", severity:"error", path:$p, actual_source:$p, expected_source:$exp, message:$msg, next_step:$next}]' <<<"$conflicts_json")
+      fi
+      if [ -n "$path_conflict" ]; then
+        conflicts_json=$(jq -c --arg msg "$path_conflict" \
+          '. + [{component:"path", kind:"duplicate_or_shadowed", severity:"warn", path:null, message:$msg}]' <<<"$conflicts_json")
+      fi
+      if [ "$ref_mismatch" = "1" ]; then
+        conflicts_json=$(jq -c --arg pref "$pref" --arg rev "$ref_rev" --arg head "$git_head" \
+          '. + [{component:"patmat_ref", kind:"ref_mismatch", severity:"warn", path:null, message:("PATMAT_REF=" + $pref + " resolves to " + $rev + ", while checkout HEAD is " + $head)}]' <<<"$conflicts_json")
+      fi
+      if [ "$mode" = "install" ] && [ "$has_herdr" = "0" ] && [ "$has_hc" = "0" ]; then
+        conflicts_json=$(jq -c \
+          '. + [{component:"host", kind:"host_missing", severity:"warn", path:null, message:"neither herdr nor the Herdr app (hc) found on PATH"}]' <<<"$conflicts_json")
+      fi
+
+      local left_in_place_json="[]"
+      if [ "$mode" = "uninstall" ]; then
+        if [ "$purge_data" = "1" ]; then
+          if [ "$desktop_cfg_reminder" = "1" ]; then
+            left_in_place_json=$(jq -cn \
+              --arg dsum "$desktop_cfg_summary" \
+              --arg dnext "$desktop_cfg_next" \
+              --arg root "$root" '[
+                {category:"desktop_app_configs", label:"desktop app configs", path:"external Desktop MCP configs", present:false, completeness:"unavailable", summary:$dsum, items:[], next_step:$dnext},
+                {category:"repository", label:"repository checkout", path:$root, present:true, summary:"left intact; remove manually if no longer needed", items:[]}
+              ]')
+          else
+            left_in_place_json=$(jq -cn --arg root "$root" '[
+              {category:"repository", label:"repository checkout", path:$root, present:true, summary:"left intact; remove manually if no longer needed", items:[]}
+            ]')
+          fi
+        else
+          local cards_unavail="false" pairings_unavail="false"
+          if [ "$db_present" = "true" ] || [ "$state_symlink_dangling" = "1" ] || [ "$state_uninspectable" = "1" ]; then
+            cards_unavail="true"
+          fi
+          if [ "$cred_present" = "true" ] || [ "$db_present" = "true" ] || [ "$state_symlink_dangling" = "1" ] || [ "$state_uninspectable" = "1" ]; then
+            pairings_unavail="true"
+          fi
+          left_in_place_json=$(jq -cn \
+            --arg cfg "$config_dir" --argjson cfg_p "$cfg_present" \
+            --arg db "$data_state_dir/state.sqlite3" --argjson cards_p "$cards_present" --arg cards_sum "$cards_summary" --argjson cards_u "$cards_unavail" \
+            --arg st "$data_state_dir" --argjson st_p "$state_present" \
+            --arg cr "$data_state_dir/credentials" --argjson pair_p "$pairings_present" --arg pair_sum "$pairings_summary" --argjson pair_u "$pairings_unavail" \
+            --arg root "$root" '[
+              {category:"config_presets", label:"config & presets", path:$cfg, present:$cfg_p, summary:(if $cfg_p then "config/presets preserved" else "none found" end), items:[]},
+              ({category:"long_term_cards", label:"long-term cards", path:$db, present:$cards_p, summary:$cards_sum, items:[]} + (if $cards_u then {completeness:"unavailable"} else {} end)),
+              {category:"history_and_logs", label:"history, logs & state", path:$st, present:$st_p, summary:(if $st_p then "state/logs/backups preserved" else "none found" end), items:[]},
+              ({category:"active_management_pairings", label:"management pairings", path:$cr, present:$pair_p, summary:$pair_sum, items:[]} + (if $pair_u then {completeness:"unavailable"} else {} end)),
+              {category:"repository", label:"repository checkout", path:$root, present:true, summary:"left intact; remove manually if no longer needed", items:[]}
+            ]')
+        fi
+      fi
+
+      restarts_json=$(jq -cn --arg mode "$mode" --argjson purge "$purge_bool" '[
+        {component:"patmat_daemon", required:$purge, reason:(if $purge then "stop running daemon BEFORE purging state.sqlite3 and management credentials" else "running daemon may need restart/stop after install or uninstall" end), action:(if $mode=="install" then "patmat daemon restart" else "patmat daemon stop" end)},
+        {component:"herdr", required:false, reason:"sidebar config changes require reload", action:"herdr server reload-config"},
+        {component:"cli_agents", required:false, reason:"CLI agents need restart to pick up skill, pointer, MCP, or allow-rule changes", action:"restart running CLI sessions inside herdr / Herdr.app"}
+      ]')
+      incomplete_json=$(jq -cn --arg bin_path "$root/target/release/patmat-rs" '[
+        {check:"rust_binary_missing", reason:("compiled patmat-rs binary not found at " + $bin_path + "; cargo build skipped in --dry-run (basic zero-write preview)")},
+        {check:"strict_config_parse", reason:"full Rust TOML/JSON/UTF-8 strict config pre-parsing not completed without compiled patmat-rs"},
+        {check:"ownership_manifest_diff", reason:"full ownership-manifest SHA-256 drift inspection not completed without compiled patmat-rs"},
+        {check:"live_service_checks", reason:"live herdr integration status and daemon IPC checks skipped in --dry-run to avoid waking services"}
+      ]')
+
+      jq -cn \
+        --argjson ok "$ok_val" \
+        --arg mode "$mode" \
+        --argjson purge "$purge_bool" \
+        --arg ver "$VERSION" \
+        --arg root "$root" \
+        --arg self "$self" \
+        --arg git_head "$git_head" \
+        --arg git_ref "$git_ref" \
+        --arg pref "$pref" \
+        --arg manifest "$manifest_path" \
+        --arg backup_root "$backup_root" \
+        --arg err_target "$err_target" \
+        --arg err_msg "$err_msg" \
+        --arg err_next "$err_next" \
+        --argjson items "$items_json" \
+        --argjson restarts "$restarts_json" \
+        --argjson conflicts "$conflicts_json" \
+        --argjson incomplete "$incomplete_json" \
+        --argjson left_in_place "$left_in_place_json" \
+        '{
+          ok: $ok,
+          data: {
+            mode: $mode,
+            dry_run: true,
+            purge_data: $purge,
+            preview_level: "basic",
+            patmat_version: $ver,
+            repo_root: $root,
+            shim_path: $self,
+            git_commit: (if $git_head == "" then null else $git_head end),
+            git_ref: (if $git_ref == "" then null else $git_ref end),
+            pinned_ref: (if $pref == "" then null else $pref end),
+            manifest_path: $manifest,
+            backup_root: $backup_root,
+            items: $items,
+            restarts: $restarts,
+            conflicts: $conflicts,
+            parse_errors: [],
+            incomplete_checks: $incomplete,
+            left_in_place: $left_in_place
+          },
+          warnings: ($incomplete | map("incomplete/" + .check + ": " + .reason))
+        } + (if $ok then {} else {
+          error: {
+            code: "install_failed",
+            exit_code: 1,
+            stage: "install",
+            host: null,
+            target: (if $err_target == "" then null else $err_target end),
+            request_id: null,
+            operation_id: null,
+            delivery: null,
+            message: $err_msg,
+            next_step: (if $err_next == "" then null else $err_next end)
+          }
+        } end)'
+    else
+      local fb_items="" fb_conflicts="" fb_left="" fb_err_field="" fb_restarts="" fb_incomplete="" fb_warnings=""
+      local fb_git_commit="null" fb_git_ref="null" fb_pinned_ref="null"
+      [ -n "$git_head" ] && fb_git_commit=$(printf '"%s"' "$(json_escape "$git_head")")
+      [ -n "$git_ref" ] && fb_git_ref=$(printf '"%s"' "$(json_escape "$git_ref")")
+      [ -n "$pref" ] && fb_pinned_ref=$(printf '"%s"' "$(json_escape "$pref")")
+
+      if [ "$mode" = "install" ]; then
+        fb_items=$(printf '{"id":"binary:patmat-rs","kind":"binary_build","component":"binary","action":"create","path":"%s","target":null,"preserves_symlink":false,"permissions":"0755","backup_planned":false,"summary":"would build target/release/patmat-rs via cargo build --locked --release (skipped in --dry-run)"},{"id":"bin:patmat","kind":"symlink","component":"path","action":"ensure","path":"%s","target":"%s","preserves_symlink":false,"permissions":null,"backup_planned":false,"summary":"link -> %s"},{"id":"manifest:install","kind":"manifest","component":"manifest","action":"ensure","path":"%s","target":null,"preserves_symlink":false,"permissions":"0600","backup_planned":false,"summary":"record installer ownership entries and SHA-256 digests"}' \
+          "$(json_escape "$root/target/release/patmat-rs")" \
+          "$(json_escape "$HOME/.local/bin/patmat")" \
+          "$(json_escape "$self")" \
+          "$(json_escape "$self")" \
+          "$(json_escape "$manifest_path")")
+      else
+        fb_items=$(printf '{"id":"bin:patmat","kind":"symlink","component":"path","action":"remove_if_owned","path":"%s","target":"%s","preserves_symlink":false,"permissions":null,"backup_planned":false,"summary":"remove ~/.local/bin/patmat if pointing to this checkout"},{"id":"manifest:install","kind":"manifest","component":"manifest","action":"update","path":"%s","target":null,"preserves_symlink":false,"permissions":"0600","backup_planned":false,"summary":"update or clean ownership manifest"}' \
+          "$(json_escape "$HOME/.local/bin/patmat")" \
+          "$(json_escape "$self")" \
+          "$(json_escape "$manifest_path")")
+        if [ "$purge_data" = "1" ]; then
+          if [ -e "$config_dir" ] || [ -L "$config_dir" ]; then
+            local fb_cfg_target="null" fb_cfg_pres="false"
+            if [ "$cfg_is_symlink" = "1" ]; then
+              fb_cfg_pres="true"
+              [ -n "$cfg_link_target" ] && fb_cfg_target=$(printf '"%s"' "$(json_escape "$cfg_link_target")")
+            fi
+            fb_items="${fb_items},$(printf '{"id":"personal:config","kind":"personal_data","component":"personal_data","action":"purge","path":"%s","target":%s,"preserves_symlink":%s,"permissions":null,"backup_planned":false,"summary":"%s"}' \
+              "$(json_escape "$config_dir")" \
+              "$fb_cfg_target" \
+              "$fb_cfg_pres" \
+              "$(json_escape "$cfg_purge_summary")")"
+          fi
+          if [ -e "$data_state_dir" ] || [ -L "$data_state_dir" ]; then
+            local fb_st_target="null" fb_st_pres="false"
+            if [ "$state_is_symlink" = "1" ]; then
+              fb_st_pres="true"
+              [ -n "$state_link_target" ] && fb_st_target=$(printf '"%s"' "$(json_escape "$state_link_target")")
+            fi
+            fb_items="${fb_items},$(printf '{"id":"personal:state","kind":"personal_data","component":"personal_data","action":"purge","path":"%s","target":%s,"preserves_symlink":%s,"permissions":null,"backup_planned":false,"summary":"%s"}' \
+              "$(json_escape "$data_state_dir")" \
+              "$fb_st_target" \
+              "$fb_st_pres" \
+              "$(json_escape "$state_purge_summary")")"
+          fi
+        fi
+      fi
+
+      if [ "$invalid_patmat_bin" = "1" ]; then
+        fb_conflicts=$(printf '{"component":"binary","kind":"invalid_patmat_bin","severity":"error","path":"%s","message":"PATMAT_BIN (%s) is missing or not executable","next_step":"Unset PATMAT_BIN or point it to an executable patmat-rs binary."}' \
+          "$(json_escape "${PATMAT_BIN:-}")" \
+          "$(json_escape "${PATMAT_BIN:-}")")
+      fi
+      if [ "$missing_skill" = "1" ]; then
+        [ -n "$fb_conflicts" ] && fb_conflicts="${fb_conflicts},"
+        fb_conflicts="${fb_conflicts}$(printf '{"component":"repository","kind":"missing_skill_md","severity":"error","path":"%s","message":"missing SKILL.md at %s","next_step":"Run patmat from a complete pat-mat repository checkout."}' \
+          "$(json_escape "$root/SKILL.md")" \
+          "$(json_escape "$root/SKILL.md")")"
+      fi
+      if [ "$unsupported_install_state_dir" = "1" ]; then
+        [ -n "$fb_conflicts" ] && fb_conflicts="${fb_conflicts},"
+        fb_conflicts="${fb_conflicts}$(printf '{"component":"install_state_dir","kind":"unsupported_env_override","severity":"error","path":"%s","actual_source":"%s","expected_source":"%s","message":"%s","next_step":"%s"}' \
+          "$(json_escape "$raw_install_state_dir")" \
+          "$(json_escape "$raw_install_state_dir")" \
+          "$(json_escape "$state_dir")" \
+          "$(json_escape "$unsupported_env_msg")" \
+          "$(json_escape "$unsupported_env_next")")"
+      fi
+      if [ -n "$path_conflict" ]; then
+        [ -n "$fb_conflicts" ] && fb_conflicts="${fb_conflicts},"
+        fb_conflicts="${fb_conflicts}$(printf '{"component":"path","kind":"duplicate_or_shadowed","severity":"warn","path":null,"message":"%s"}' \
+          "$(json_escape "$path_conflict")")"
+      fi
+      if [ "$ref_mismatch" = "1" ]; then
+        [ -n "$fb_conflicts" ] && fb_conflicts="${fb_conflicts},"
+        fb_conflicts="${fb_conflicts}$(printf '{"component":"patmat_ref","kind":"ref_mismatch","severity":"warn","path":null,"message":"PATMAT_REF=%s resolves to %s, while checkout HEAD is %s"}' \
+          "$(json_escape "$pref")" \
+          "$(json_escape "$ref_rev")" \
+          "$(json_escape "$git_head")")"
+      fi
+      if [ "$mode" = "install" ] && [ "$has_herdr" = "0" ] && [ "$has_hc" = "0" ]; then
+        [ -n "$fb_conflicts" ] && fb_conflicts="${fb_conflicts},"
+        fb_conflicts="${fb_conflicts}{\"component\":\"host\",\"kind\":\"host_missing\",\"severity\":\"warn\",\"path\":null,\"message\":\"neither herdr nor the Herdr app (hc) found on PATH\"}"
+      fi
+
+      if [ "$mode" = "uninstall" ]; then
+        if [ "$purge_data" = "1" ]; then
+          if [ "$desktop_cfg_reminder" = "1" ]; then
+            fb_left=$(printf '{"category":"desktop_app_configs","label":"desktop app configs","path":"external Desktop MCP configs","present":false,"completeness":"unavailable","summary":"%s","items":[],"next_step":"%s"},' \
+              "$(json_escape "$desktop_cfg_summary")" \
+              "$(json_escape "$desktop_cfg_next")")
+          fi
+          fb_left="${fb_left}$(printf '{"category":"repository","label":"repository checkout","path":"%s","present":true,"summary":"left intact; remove manually if no longer needed","items":[]}' \
+            "$(json_escape "$root")")"
+        else
+          local fb_cfg_sum="none found" fb_st_sum="none found" fb_cards_comp="" fb_pair_comp=""
+          [ "$cfg_present" = "true" ] && fb_cfg_sum="config/presets preserved"
+          [ "$state_present" = "true" ] && fb_st_sum="state/logs/backups preserved"
+          if [ "$db_present" = "true" ] || [ "$state_symlink_dangling" = "1" ] || [ "$state_uninspectable" = "1" ]; then
+            fb_cards_comp=',"completeness":"unavailable"'
+          fi
+          if [ "$cred_present" = "true" ] || [ "$db_present" = "true" ] || [ "$state_symlink_dangling" = "1" ] || [ "$state_uninspectable" = "1" ]; then
+            fb_pair_comp=',"completeness":"unavailable"'
+          fi
+          fb_left=$(printf '{"category":"config_presets","label":"config & presets","path":"%s","present":%s,"summary":"%s","items":[]},{"category":"long_term_cards","label":"long-term cards","path":"%s","present":%s%s,"summary":"%s","items":[]},{"category":"history_and_logs","label":"history, logs & state","path":"%s","present":%s,"summary":"%s","items":[]},{"category":"active_management_pairings","label":"management pairings","path":"%s","present":%s%s,"summary":"%s","items":[]},{"category":"repository","label":"repository checkout","path":"%s","present":true,"summary":"left intact; remove manually if no longer needed","items":[]}' \
+            "$(json_escape "$config_dir")" "$cfg_present" "$(json_escape "$fb_cfg_sum")" \
+            "$(json_escape "$data_state_dir/state.sqlite3")" "$cards_present" "$fb_cards_comp" "$(json_escape "$cards_summary")" \
+            "$(json_escape "$data_state_dir")" "$state_present" "$(json_escape "$fb_st_sum")" \
+            "$(json_escape "$data_state_dir/credentials")" "$pairings_present" "$fb_pair_comp" "$(json_escape "$pairings_summary")" \
+            "$(json_escape "$root")")
+        fi
+      fi
+
+      local fb_daemon_reason="running daemon may need restart/stop after install or uninstall"
+      local fb_daemon_action="patmat daemon stop"
+      [ "$purge_data" = "1" ] && fb_daemon_reason="stop running daemon BEFORE purging state.sqlite3 and management credentials"
+      [ "$mode" = "install" ] && fb_daemon_action="patmat daemon restart"
+      fb_restarts=$(printf '{"component":"patmat_daemon","required":%s,"reason":"%s","action":"%s"},{"component":"herdr","required":false,"reason":"sidebar config changes require reload","action":"herdr server reload-config"},{"component":"cli_agents","required":false,"reason":"CLI agents need restart to pick up skill, pointer, MCP, or allow-rule changes","action":"restart running CLI sessions inside herdr / Herdr.app"}' \
+        "$purge_bool" "$(json_escape "$fb_daemon_reason")" "$(json_escape "$fb_daemon_action")")
+
+      local fb_bin_missing_reason="compiled patmat-rs binary not found at ${root}/target/release/patmat-rs; cargo build skipped in --dry-run (basic zero-write preview)"
+      fb_incomplete=$(printf '{"check":"rust_binary_missing","reason":"%s"},{"check":"strict_config_parse","reason":"full Rust TOML/JSON/UTF-8 strict config pre-parsing not completed without compiled patmat-rs"},{"check":"ownership_manifest_diff","reason":"full ownership-manifest SHA-256 drift inspection not completed without compiled patmat-rs"},{"check":"live_service_checks","reason":"live herdr integration status and daemon IPC checks skipped in --dry-run to avoid waking services"}' \
+        "$(json_escape "$fb_bin_missing_reason")")
+      fb_warnings=$(printf '"incomplete/rust_binary_missing: %s","incomplete/strict_config_parse: full Rust TOML/JSON/UTF-8 strict config pre-parsing not completed without compiled patmat-rs","incomplete/ownership_manifest_diff: full ownership-manifest SHA-256 drift inspection not completed without compiled patmat-rs","incomplete/live_service_checks: live herdr integration status and daemon IPC checks skipped in --dry-run to avoid waking services"' \
+        "$(json_escape "$fb_bin_missing_reason")")
+
+      if [ "$has_blocking" = "1" ]; then
+        local fb_err_target="null" fb_err_next="null"
+        [ -n "$err_target" ] && fb_err_target=$(printf '"%s"' "$(json_escape "$err_target")")
+        [ -n "$err_next" ] && fb_err_next=$(printf '"%s"' "$(json_escape "$err_next")")
+        fb_err_field=$(printf ',"error":{"code":"install_failed","exit_code":1,"stage":"install","host":null,"target":%s,"request_id":null,"operation_id":null,"delivery":null,"message":"%s","next_step":%s}' \
+          "$fb_err_target" "$(json_escape "$err_msg")" "$fb_err_next")
+      fi
+
+      printf '{"ok":%s,"data":{"mode":"%s","dry_run":true,"purge_data":%s,"preview_level":"basic","patmat_version":"%s","repo_root":"%s","shim_path":"%s","git_commit":%s,"git_ref":%s,"pinned_ref":%s,"manifest_path":"%s","backup_root":"%s","items":[%s],"restarts":[%s],"conflicts":[%s],"parse_errors":[],"incomplete_checks":[%s],"left_in_place":[%s]},"warnings":[%s]%s}\n' \
+        "$ok_val" \
+        "$(json_escape "$mode")" \
+        "$purge_bool" \
+        "$(json_escape "$VERSION")" \
+        "$(json_escape "$root")" \
+        "$(json_escape "$self")" \
+        "$fb_git_commit" \
+        "$fb_git_ref" \
+        "$fb_pinned_ref" \
+        "$(json_escape "$manifest_path")" \
+        "$(json_escape "$backup_root")" \
+        "$fb_items" \
+        "$fb_restarts" \
+        "$fb_conflicts" \
+        "$fb_incomplete" \
+        "$fb_left" \
+        "$fb_warnings" \
+        "$fb_err_field"
+    fi
+    return "$has_blocking"
+  fi
+
+  printf 'patmat %s --dry-run (preview_level=basic, zero writes performed):\n' "$mode"
+  printf '  version     : %s\n' "$VERSION"
+  printf '  repo_root   : %s\n' "$root"
+  if [ -n "$git_head" ]; then
+    printf '  git_head    : %s (%s)\n' "$git_head" "${git_ref:-detached}"
+  fi
+  if [ -n "$pref" ]; then
+    printf '  PATMAT_REF  : %s\n' "$pref"
+  fi
+  printf '  manifest    : %s (0600)\n' "$manifest_path"
+  printf '  backups     : %s/<timestamp>/ (0700 dir, 0600 non-overwritable files)\n' "$backup_root"
+
+  printf '\nPlanned files, links & permissions:\n'
+  if [ "$mode" = "install" ]; then
+    printf '  create      binary_build %s/target/release/patmat-rs — would run cargo build --locked --release (skipped in --dry-run) [mode=0755]\n' "$root"
+    if [ -L "$HOME/.local/bin/patmat" ] && [ "$(readlink "$HOME/.local/bin/patmat")" = "$self" ]; then
+      printf '  keep        symlink      %s — already linked [target=%s, preserve_symlink=true]\n' "$HOME/.local/bin/patmat" "$self"
+    elif [ -e "$HOME/.local/bin/patmat" ] || [ -L "$HOME/.local/bin/patmat" ]; then
+      printf '  skip        symlink      %s — occupied by another entry; would be left unchanged\n' "$HOME/.local/bin/patmat"
+    else
+      printf '  create      symlink      %s — link -> %s [target=%s]\n' "$HOME/.local/bin/patmat" "$self" "$self"
+    fi
+  else
+    if [ -L "$HOME/.local/bin/patmat" ] && [ "$(readlink "$HOME/.local/bin/patmat")" = "$self" ]; then
+      printf '  remove      symlink      %s — remove installer-owned symlink [target=%s]\n' "$HOME/.local/bin/patmat" "$self"
+    elif [ -e "$HOME/.local/bin/patmat" ] || [ -L "$HOME/.local/bin/patmat" ]; then
+      printf '  skip        symlink      %s — does not point to this checkout; left unchanged\n' "$HOME/.local/bin/patmat"
+    fi
+  fi
+
+  local bin id skills file attrs
+  while IFS='|' read -r bin id skills file; do
+    if [ "$mode" = "install" ]; then
+      command -v "$bin" >/dev/null 2>&1 || continue
+      if [ -L "$skills/pat-mat" ] && [ "$(readlink "$skills/pat-mat")" = "$root" ]; then
+        printf '  keep        symlink      %s — skill symlink ready [target=%s]\n' "$skills/pat-mat" "$root"
+      elif [ -e "$skills/pat-mat" ] || [ -L "$skills/pat-mat" ]; then
+        printf '  skip        symlink      %s — occupied; left unchanged\n' "$skills/pat-mat"
+      else
+        printf '  create      symlink      %s — link skill -> %s [target=%s]\n' "$skills/pat-mat" "$root" "$root"
+      fi
+      attrs=$(basic_path_attrs "$file" "0644")
+      printf '  ensure      config_file  %s — ensure ## pat&mat card pointer [%s]\n' "$file" "$attrs"
+      if [ "$has_herdr" = "1" ]; then
+        printf '  ensure      integration  herdr integration %s — ensure herdr integration\n' "$id"
+      fi
+      if [ "$bin" = "codex" ]; then
+        attrs=$(basic_path_attrs "$HOME/.codex/config.toml" "0644")
+        printf '  ensure      config_file  %s — ensure [mcp_servers.patmat] [%s]\n' "$HOME/.codex/config.toml" "$attrs"
+      fi
+      if [ "$bin" = "agy" ]; then
+        attrs=$(basic_path_attrs "$HOME/.gemini/antigravity-cli/settings.json" "0600")
+        printf '  ensure      config_file  %s — ensure command(patmat) allow rule [%s]\n' "$HOME/.gemini/antigravity-cli/settings.json" "$attrs"
+      fi
+    else
+      if [ -L "$skills/pat-mat" ] && [ "$(readlink "$skills/pat-mat")" = "$root" ]; then
+        printf '  remove      symlink      %s — remove skill symlink\n' "$skills/pat-mat"
+      elif [ -e "$skills/pat-mat" ] || [ -L "$skills/pat-mat" ]; then
+        printf '  skip        symlink      %s — does not point to this checkout; left unchanged\n' "$skills/pat-mat"
+      fi
+      if [ -e "$file" ] || [ -L "$file" ]; then
+        attrs=$(basic_path_attrs "$file" "")
+        printf '  clean       config_file  %s — remove ## pat&mat if owned and unmodified [%s]\n' "$file" "$attrs"
+      fi
+      if [ "$bin" = "codex" ] && { [ -e "$HOME/.codex/config.toml" ] || [ -L "$HOME/.codex/config.toml" ]; }; then
+        attrs=$(basic_path_attrs "$HOME/.codex/config.toml" "")
+        printf '  clean       config_file  %s — remove [mcp_servers.patmat] if owned and unmodified [%s]\n' "$HOME/.codex/config.toml" "$attrs"
+      fi
+      if [ "$bin" = "agy" ] && { [ -e "$HOME/.gemini/antigravity-cli/settings.json" ] || [ -L "$HOME/.gemini/antigravity-cli/settings.json" ]; }; then
+        attrs=$(basic_path_attrs "$HOME/.gemini/antigravity-cli/settings.json" "")
+        printf '  clean       config_file  %s — remove command(patmat) if owned [%s]\n' "$HOME/.gemini/antigravity-cli/settings.json" "$attrs"
+      fi
+    fi
+  done <<EOF
+$(known_clis)
+EOF
+
+  if { [ "$mode" = "install" ] && [ "$has_herdr" = "1" ]; } || [ -e "$cfg" ] || [ -L "$cfg" ]; then
+    attrs=$(basic_path_attrs "$cfg" "0644")
+    if [ "$mode" = "install" ]; then
+      printf '  ensure      config_file  %s — herdr [ui.sidebar.agents] card rows [%s]\n' "$cfg" "$attrs"
+    else
+      printf '  clean       config_file  %s — remove default [ui.sidebar.agents] card rows if owned [%s]\n' "$cfg" "$attrs"
+    fi
+  fi
+  if [ "$mode" = "install" ] && [ -d "$app" ]; then
+    printf '  ensure      copied_file  %s/mods/patmat — Herdr app cards mod (main.js, mod.json) [mode=0644]\n' "$app"
+  elif [ "$mode" = "uninstall" ] && [ -d "$app/mods/patmat" ]; then
+    printf '  clean       copied_file  %s/mods/patmat — remove owned Herdr app cards mod files (main.js, mod.json)\n' "$app"
+  fi
+  if [ "$mode" = "uninstall" ] && [ "$purge_data" = "1" ]; then
+    if [ -e "$config_dir" ] || [ -L "$config_dir" ]; then
+      if [ "$cfg_is_symlink" = "1" ]; then
+        printf '  purge       personal_data %s — %s [target=%s, preserve_symlink=true]\n' "$config_dir" "$cfg_purge_summary" "$cfg_link_target"
+      else
+        printf '  purge       personal_data %s — %s\n' "$config_dir" "$cfg_purge_summary"
+      fi
+    fi
+    if [ -e "$data_state_dir" ] || [ -L "$data_state_dir" ]; then
+      if [ "$state_is_symlink" = "1" ]; then
+        printf '  purge       personal_data %s — %s [target=%s, preserve_symlink=true]\n' "$data_state_dir" "$state_purge_summary" "$state_link_target"
+      else
+        printf '  purge       personal_data %s — %s\n' "$data_state_dir" "$state_purge_summary"
+      fi
+    fi
+  fi
+  printf '  ensure      manifest     %s — ownership manifest [mode=0600]\n' "$manifest_path"
+
+  printf '\nRestart & reload impacts:\n'
+  if [ "$mode" = "install" ]; then
+    printf '  [optional] patmat_daemon: restart running daemon after binary build -> patmat daemon restart\n'
+  elif [ "$purge_data" = "1" ]; then
+    printf '  [required] patmat_daemon: stop running daemon BEFORE purging state.sqlite3 and management credentials -> patmat daemon stop\n'
+  else
+    printf '  [optional] patmat_daemon: stop running daemon if no longer needed -> patmat daemon stop\n'
+  fi
+  printf '  [optional] herdr: reload sidebar config when changed -> herdr server reload-config\n'
+  printf '  [optional] cli_agents: restart affected CLI sessions inside herdr / Herdr.app\n'
+
+  if [ "$invalid_patmat_bin" = "1" ] || [ "$missing_skill" = "1" ] || [ "$unsupported_install_state_dir" = "1" ] || [ -n "$path_conflict" ] || [ "$ref_mismatch" = "1" ] || { [ "$mode" = "install" ] && [ "$has_herdr" = "0" ] && [ "$has_hc" = "0" ]; }; then
+    printf '\nVersion & installation conflicts:\n'
+    if [ "$invalid_patmat_bin" = "1" ]; then
+      printf '  [error] binary/invalid_patmat_bin: PATMAT_BIN (%s) is missing or not executable\n' "${PATMAT_BIN:-}"
+    fi
+    if [ "$missing_skill" = "1" ]; then
+      printf '  [error] repository/missing_skill_md: missing SKILL.md at %s/SKILL.md\n' "$root"
+    fi
+    if [ "$unsupported_install_state_dir" = "1" ]; then
+      printf '  [error] install_state_dir/unsupported_env_override: %s\n' "$unsupported_env_msg"
+      printf '    next: %s\n' "$unsupported_env_next"
+    fi
+    if [ -n "$path_conflict" ]; then
+      printf '  [warn] path/duplicate_or_shadowed: %s\n' "$path_conflict"
+    fi
+    if [ "$ref_mismatch" = "1" ]; then
+      printf '  [warn] patmat_ref/ref_mismatch: PATMAT_REF=%s resolves to %s, while checkout HEAD is %s\n' "$pref" "$ref_rev" "$git_head"
+    fi
+    if [ "$mode" = "install" ] && [ "$has_herdr" = "0" ] && [ "$has_hc" = "0" ]; then
+      printf '  [warn] host/host_missing: neither herdr nor the Herdr app (hc) found on PATH\n'
+    fi
+  fi
+
+  printf '\nIncomplete checks (skipped in zero-write basic preview):\n'
+  printf '  - rust_binary_missing: compiled patmat-rs binary not found at %s/target/release/patmat-rs (cargo build skipped in --dry-run)\n' "$root"
+  printf '  - strict_config_parse: full Rust TOML/JSON/UTF-8 pre-parsing was not completed without compiled patmat-rs\n'
+  printf '  - ownership_manifest_diff: ownership-manifest SHA-256 user-edit checks were not completed without compiled patmat-rs\n'
+  printf '  - live_service_checks: live herdr integration status and daemon IPC checks were skipped to avoid waking services\n'
+
+  if [ "$mode" = "uninstall" ]; then
+    printf '\nLeft in place:\n'
+    if [ "$purge_data" = "1" ]; then
+      if [ "$desktop_cfg_reminder" = "1" ]; then
+        printf '  desktop app configs     : external Desktop MCP configs — %s\n' "$desktop_cfg_summary"
+        printf '    next : %s\n' "$desktop_cfg_next"
+      fi
+      printf '  repository checkout     : %s — left intact; remove manually if no longer needed\n' "$root"
+    else
+      printf '  config & presets        : %s — %s\n' "$config_dir" "$([ "$cfg_present" = "true" ] && printf 'config/presets preserved' || printf 'none found')"
+      printf '  long-term cards         : %s/state.sqlite3 — %s\n' "$data_state_dir" "$cards_summary"
+      printf '  history, logs & state   : %s — %s\n' "$data_state_dir" "$([ "$state_present" = "true" ] && printf 'state/logs/backups preserved' || printf 'none found')"
+      printf '  management pairings     : %s/credentials — %s\n' "$data_state_dir" "$pairings_summary"
+      printf '  repository checkout     : %s — left intact; remove manually if no longer needed\n' "$root"
+      printf '  note                    : To preview removing patmat personal data, run `patmat uninstall --purge-data --dry-run`.\n'
+    fi
+  fi
+  return "$has_blocking"
+}
+
+cmd_install() {
+  local self root arg dry_run=0 want_json=0 want_help=0 after_sep=0
   self=$(script_path)
   root=$(dirname "$(dirname "$self")")
+
+  for arg in "$@"; do
+    if [ "$after_sep" = "0" ]; then
+      case "$arg" in
+        --) after_sep=1; continue ;;
+        --dry-run) dry_run=1; continue ;;
+        --json) want_json=1; continue ;;
+        -h | --help) want_help=1; continue ;;
+      esac
+    fi
+    if [ "$want_json" = "1" ]; then
+      printf '{"ok":false,"error":{"code":"usage","exit_code":2,"stage":"input","message":"install: unknown argument %s"}}\n' "$(json_escape "$arg")"
+    fi
+    printf 'patmat: usage: install: unknown argument %s\nRun `patmat install --help` for supported options.\n' "$arg" >&2
+    return 2
+  done
+
+  if [ "$want_help" = "1" ]; then
+    local existing_bin=""
+    if existing_bin=$(probe_existing_rust_bin "$root"); then
+      PATMAT_SHIM_PATH="$self" exec "$existing_bin" install "$@"
+    fi
+    cat <<'EOF'
+usage: patmat install [--dry-run] [--json] [--help]
+
+Install or upgrade pat&mat symlinks, card pointers, Codex MCP entry, Antigravity allow
+rule, herdr sidebar rows, and Herdr app cards mod (preserves ~/.config/patmat/ presets,
+long-term cards, and unexpired history).
+
+Options:
+  --dry-run   Zero-write preview before building or modifying any files
+  --json      Emit structured JSON output
+  -h, --help  Show this help message
+EOF
+    return 0
+  fi
+
+  # AC1: Branch BEFORE cargo build, download, or daemon wake when --dry-run is requested.
+  if [ "$dry_run" = "1" ]; then
+    local existing_bin="" probe_rc=0
+    existing_bin=$(probe_existing_rust_bin "$root") || probe_rc=$?
+    if [ "$probe_rc" -eq 0 ] && [ -n "$existing_bin" ]; then
+      PATMAT_SHIM_PATH="$self" exec "$existing_bin" install "$@"
+    fi
+    local invalid_override=0
+    [ "$probe_rc" -eq 2 ] && invalid_override=1
+    preview_basic_no_binary install "$want_json" "$invalid_override" "$self" "$root" 0
+    return $?
+  fi
+
+  # Real install: check host & repository integrity BEFORE invoking cargo build.
+  local has_herdr=0
+  command -v herdr >/dev/null 2>&1 && has_herdr=1
+  if [ "$has_herdr" = "0" ] && ! command -v hc >/dev/null 2>&1; then
+    die "neither herdr nor the Herdr app (hc) found; install one first: https://herdr.dev"
+  fi
   [ -f "$root/SKILL.md" ] || die "SKILL.md not found under ${root}; run this from a complete pat-mat repository."
 
   # Build checkout-local Rust binary BEFORE changing links, client configs or integrations (rulings Q2).
-  # Isolated installer tests may supply PATMAT_BIN as an explicit absolute executable path.
-  printf 'patmat daemon binary:\n'
+  local bin=""
+  [ "$want_json" = "1" ] || printf 'patmat daemon binary:\n'
   if [ -n "${PATMAT_BIN+x}" ] && [ -n "$PATMAT_BIN" ]; then
     case "$PATMAT_BIN" in
       /*)
@@ -368,7 +1228,8 @@ cmd_install() {
         die "install_failed: PATMAT_BIN (${PATMAT_BIN}) must be an absolute executable path."
         ;;
     esac
-    printf '  ready      %s (PATMAT_BIN override)\n' "$PATMAT_BIN"
+    bin="$PATMAT_BIN"
+    [ "$want_json" = "1" ] || printf '  ready      %s (PATMAT_BIN override)\n' "$PATMAT_BIN"
   else
     command -v cargo >/dev/null 2>&1 || die "install_failed: cargo not found; install Rust (https://rustup.rs) before running patmat install."
     [ -f "$root/Cargo.toml" ] || die "install_failed: Cargo.toml not found under ${root}."
@@ -376,302 +1237,106 @@ cmd_install() {
       --manifest-path "$root/Cargo.toml" \
       --target-dir "$root/target" \
       --package patmat --bin patmat-rs; then
-      printf '  built      %s/target/release/patmat-rs\n' "$root"
+      bin="$root/target/release/patmat-rs"
+      [ "$want_json" = "1" ] || printf '  built      %s/target/release/patmat-rs\n' "$root"
     else
       die "install_failed: cargo build --locked --release failed for patmat-rs (no links or client configs were changed)."
     fi
   fi
 
-  printf 'patmat command:\n'
-  ensure_link "$self" "$HOME/.local/bin/patmat"
-  case ":$PATH:" in
-    *":$HOME/.local/bin:"*) ;;
-    *) printf '  note       ~/.local/bin is not on PATH; add it in your shell config\n' ;;
-  esac
-
-  local status="" bin id skills file line found=0
-  [ "$has_herdr" = 0 ] || status=$(herdr integration status 2>/dev/null || true)
-  while IFS='|' read -r bin id skills file; do
-    command -v "$bin" >/dev/null 2>&1 || continue
-    found=1
-    printf '%s:\n' "$bin"
-    ensure_link "$root" "$skills/pat-mat"
-    if [ -f "$file" ] && grep -q 'patmat card' "$file" && pointer_current "$file"; then
-      printf '  ready      %s has the card pointer\n' "$file"
-    elif [ -f "$file" ] && grep -q 'patmat card' "$file"; then
-      # Replace the outdated "## pat&mat" section in place, up to the next H1/H2 heading.
-      local tmp
-      tmp=$(mktemp "${file}.XXXXXX")
-      CLEANUP_FILES+=("$tmp")
-      PATMAT_POINTER=$(pointer_text) awk '
-        /^## pat&mat$/ { print ENVIRON["PATMAT_POINTER"]; skip = 1; next }
-        skip && (/^# / || /^## /) { skip = 0; print "" }
-        !skip { print }
-      ' "$file" >"$tmp"
-      cat "$tmp" >"$file"
-      rm -f "$tmp"
-      printf '  updated    card pointer -> %s\n' "$file"
-    else
-      mkdir -p "$(dirname "$file")"
-      {
-        if [ -s "$file" ]; then printf '\n'; fi
-        pointer_text
-      } >>"$file"
-      printf '  wrote      card pointer -> %s\n' "$file"
-    fi
-    # The integration tells herdr this CLI's status; in the Herdr app the CLIs report it themselves.
-    line=$(printf '%s\n' "$status" | grep "^${id}[ :(]" | head -1 || true)
-    case "$has_herdr:$line" in
-      0:*) ;;
-      *": current"*) printf '  ready      herdr integration %s\n' "$id" ;;
-      *)
-        if herdr integration install "$id" </dev/null >/dev/null 2>&1; then
-          printf '  installed  herdr integration %s\n' "$id"
-        else
-          printf '  todo       herdr integration %s; run herdr integration install %s by hand\n' "$id" "$id"
-        fi
-        ;;
-    esac
-    # Codex starts MCP servers outside its sandbox and passes them only the environment variables
-    # named in env_vars, so as MCP tools patmat reaches herdr under the workspace-write sandbox.
-    if [ "$bin" = codex ]; then
-      local cxcfg=$HOME/.codex/config.toml cmd_path=$HOME/.local/bin/patmat
-      if [ -f "$cxcfg" ] && grep -q '^\[mcp_servers\.patmat\]' "$cxcfg"; then
-        if codex_mcp_has_hc "$cxcfg"; then
-          printf '  ready      %s has the patmat MCP server\n' "$cxcfg"
-        else
-          local sec tmp
-          sec=$(codex_mcp_section "$cxcfg")
-          if ! grep -q '^env_vars[[:space:]]*=' <<<"$sec" || grep -q '^env_vars[[:space:]]*=.*\]' <<<"$sec"; then
-            tmp=$(mktemp "${cxcfg}.XXXXXX")
-            CLEANUP_FILES+=("$tmp")
-            PATMAT_ENV_LINE=$CODEX_MCP_ENV_LINE awk '
-              /^\[mcp_servers\.patmat\]([[:space:]]|$)/ { in_sec = 1; saw_env = 0; print; next }
-              in_sec && /^env_vars[[:space:]]*=/ { print ENVIRON["PATMAT_ENV_LINE"]; saw_env = 1; next }
-              in_sec && /^\[/ {
-                if (!saw_env) print ENVIRON["PATMAT_ENV_LINE"]
-                in_sec = 0
-                print
-                next
-              }
-              { print }
-              END { if (in_sec && !saw_env) print ENVIRON["PATMAT_ENV_LINE"] }
-            ' "$cxcfg" >"$tmp"
-            cat "$tmp" >"$cxcfg"
-            rm -f "$tmp"
-            printf '  updated    patmat MCP server env_vars -> %s\n' "$cxcfg"
-          else
-            printf '  todo       %s has a custom multi-line env_vars under [mcp_servers.patmat]; add HC_TERMINAL_ID, HC_TERMINAL_SOCKET, HC_SCOPE by hand\n' "$cxcfg"
-          fi
-        fi
-      else
-        if ! { [ -L "$cmd_path" ] && [ "$(readlink "$cmd_path")" = "$self" ]; }; then cmd_path=$self; fi
-        mkdir -p "$(dirname "$cxcfg")"
-        {
-          if [ -s "$cxcfg" ]; then printf '\n'; fi
-          cat <<EOF
-[mcp_servers.patmat]
-command = "$cmd_path"
-args = ["mcp"]
-$CODEX_MCP_ENV_LINE
-EOF
-        } >>"$cxcfg"
-        printf '  wrote      patmat MCP server -> %s\n' "$cxcfg"
-      fi
-    fi
-    # Antigravity runs commands in a terminal sandbox that blocks the herdr socket. A command(patmat)
-    # allow rule lets the agent rerun patmat outside the sandbox without an approval prompt.
-    if [ "$bin" = agy ]; then
-      local agyset=$HOME/.gemini/antigravity-cli/settings.json tmp
-      if agy_allows_patmat "$agyset"; then
-        printf '  ready      %s allows patmat\n' "$agyset"
-      else
-        mkdir -p "$(dirname "$agyset")"
-        if [ ! -s "$agyset" ]; then
-          printf '{}\n' >"$agyset"
-          chmod 600 "$agyset"
-        fi
-        tmp=$(mktemp "$agyset.XXXXXX")
-        CLEANUP_FILES+=("$tmp")
-        if jq '.permissions.allow = ((.permissions.allow // []) | if index("command(patmat)") then . else . + ["command(patmat)"] end)' "$agyset" >"$tmp" 2>/dev/null; then
-          cat "$tmp" >"$agyset"
-          rm -f "$tmp"
-          printf '  wrote      command(patmat) allow rule -> %s\n' "$agyset"
-        else
-          rm -f "$tmp"
-          printf '  todo       %s is not valid JSON; add "command(patmat)" to permissions.allow by hand\n' "$agyset"
-        fi
-      fi
-    fi
-  done <<EOF
-$(known_clis)
-EOF
-  [ "$found" = 1 ] || printf 'No supported CLI found (claude, codex, grok, agy). Install one of them, then rerun patmat install.\n'
-
-  local cfg=${HERDR_CONFIG_PATH:-$HOME/.config/herdr/config.toml}
-  if [ "$has_herdr" = 1 ]; then
-    printf 'herdr sidebar:\n'
-    if [ -f "$cfg" ] && grep -q '\$short' "$cfg" && grep -q '\$role' "$cfg" && grep -q '\$doing' "$cfg"; then
-      printf '  ready      %s\n' "$cfg"
-    elif [ -f "$cfg" ] && grep -q '^\[ui\.sidebar\.agents\]' "$cfg"; then
-      printf '  todo       %s already has a custom [ui.sidebar.agents]; add %s to its rows by hand\n' "$cfg" "\$short, \$role, \$doing"
-    else
-      mkdir -p "$(dirname "$cfg")"
-      {
-        if [ -s "$cfg" ]; then printf '\n'; fi
-        sidebar_config_text
-      } >>"$cfg"
-      printf '  wrote      card rows -> %s\n' "$cfg"
-      herdr server reload-config >/dev/null 2>&1 || printf '  note       herdr is not running; the sidebar config takes effect on its next start\n'
-    fi
-  fi
-
-  # The Herdr app shows cards through a mod of its own. The app writes helper files into each mod
-  # folder, so the mod is copied there, not linked to this repository.
-  local app=${HERDR_APP_HOME:-$HOME/.config/herdr-app} f fresh=0 changed=0
-  if [ -d "$app" ]; then
-    printf 'Herdr app:\n'
-    [ -d "$app/mods/patmat" ] || fresh=1
-    mkdir -p "$app/mods/patmat"
-    for f in main.js mod.json; do
-      cmp -s "$root/mods/patmat/$f" "$app/mods/patmat/$f" && continue
-      cp "$root/mods/patmat/$f" "$app/mods/patmat/$f"
-      changed=1
-    done
-    if [ "$changed" = 0 ]; then
-      printf '  ready      %s\n' "$app/mods/patmat"
-    else
-      printf '  wrote      cards mod -> %s\n' "$app/mods/patmat"
-    fi
-    # Open the cards window on a first install only: a window the user closed later stays closed.
-    # A running app takes a moment to notice the new folder; one that is not running fails at once.
-    if [ "$fresh" = 1 ] && command -v herdr-app >/dev/null 2>&1 && herdr-app status >/dev/null 2>&1; then
-      for f in 1 2 3 4 5; do
-        sleep 1
-        if herdr-app "do" mod.open --name patmat >/dev/null 2>&1; then
-          fresh=opened
-          break
-        fi
-      done
-    fi
-    if [ "$fresh" = opened ]; then
-      printf '  opened     the pat&mat cards window (reopen it from the command palette: pat&mat cards)\n'
-    elif [ "$fresh" = 1 ]; then
-      printf '  note       open the cards window from the command palette: pat&mat cards\n'
-    fi
-  elif command -v hc >/dev/null 2>&1; then
-    printf 'Herdr app:\n'
-    printf '  note       %s does not exist yet; open the Herdr app once, then rerun patmat install\n' "$app"
-  fi
-
-  printf '\nDone. Start or restart an agent inside herdr or the Herdr app and it will post its card on its own; run patmat doctor inside an agent at any time for a checkup.\n'
-}
-
-ensure_unlink() {
-  local target=$1 path=$2 cur
-  if [ -L "$path" ]; then
-    cur=$(readlink "$path")
-    if [ "$cur" = "$target" ]; then
-      rm -f "$path"
-      printf '  removed    %s\n' "$path"
-    else
-      printf '  skipped    %s points to %s; left unchanged\n' "$path" "$cur"
-    fi
-  elif [ -e "$path" ]; then
-    printf '  skipped    %s is not a symlink; left unchanged\n' "$path"
-  fi
+  # Delegate all pre-parsing, immutable backups, atomic config patching, and ownership manifest to Rust.
+  PATMAT_SHIM_PATH="$self" exec "$bin" install "$@"
 }
 
 cmd_uninstall() {
-  local self root
+  local self root arg dry_run=0 purge_data=0 want_json=0 want_help=0 after_sep=0
   self=$(script_path)
   root=$(dirname "$(dirname "$self")")
 
-  printf 'patmat command:\n'
-  ensure_unlink "$self" "$HOME/.local/bin/patmat"
+  for arg in "$@"; do
+    if [ "$after_sep" = "0" ]; then
+      case "$arg" in
+        --) after_sep=1; continue ;;
+        --dry-run) dry_run=1; continue ;;
+        --purge-data) purge_data=1; continue ;;
+        --json) want_json=1; continue ;;
+        -h | --help) want_help=1; continue ;;
+      esac
+    fi
+    if [ "$want_json" = "1" ]; then
+      printf '{"ok":false,"error":{"code":"usage","exit_code":2,"stage":"input","message":"uninstall: unknown argument %s"}}\n' "$(json_escape "$arg")"
+    fi
+    printf 'patmat: usage: uninstall: unknown argument %s\nRun `patmat uninstall --help` for supported options.\n' "$arg" >&2
+    return 2
+  done
 
-  local bin skills file header_printed
-  show_cli() {
-    if [ "$header_printed" = 0 ]; then
-      printf '%s:\n' "$bin"
-      header_printed=1
+  if [ "$want_help" = "1" ]; then
+    local existing_bin=""
+    if existing_bin=$(probe_existing_rust_bin "$root"); then
+      PATMAT_SHIM_PATH="$self" exec "$existing_bin" uninstall "$@"
     fi
-  }
-  while IFS='|' read -r bin _ skills file; do
-    header_printed=0
-    if [ -L "$skills/pat-mat" ] || [ -e "$skills/pat-mat" ]; then
-      show_cli
-      ensure_unlink "$root" "$skills/pat-mat"
-    fi
-    if [ -f "$file" ] && grep -q '^## pat&mat$' "$file"; then
-      show_cli
-      remove_pointer_section "$file"
-      printf '  cleaned    removed card pointer from %s\n' "$file"
-    elif [ -f "$file" ] && grep -q 'patmat card' "$file"; then
-      show_cli
-      printf '  skipped    %s has a custom patmat card pointer; remove it by hand\n' "$file"
-    fi
-    if [ "$bin" = codex ]; then
-      local cxcfg=$HOME/.codex/config.toml
-      if [ -f "$cxcfg" ] && grep -q '^\[mcp_servers\.patmat\]' "$cxcfg"; then
-        show_cli
-        remove_toml_section "$cxcfg" "[mcp_servers.patmat]"
-        printf '  cleaned    removed [mcp_servers.patmat] from %s\n' "$cxcfg"
-      fi
-    fi
-    if [ "$bin" = agy ]; then
-      local agyset=$HOME/.gemini/antigravity-cli/settings.json tmp
-      if command -v jq >/dev/null 2>&1 && agy_allows_patmat "$agyset"; then
-        show_cli
-        tmp=$(mktemp "$agyset.XXXXXX")
-        CLEANUP_FILES+=("$tmp")
-        if jq '.permissions.allow |= map(select(. != "command(patmat)"))' "$agyset" >"$tmp" 2>/dev/null; then
-          cat "$tmp" >"$agyset"
-          rm -f "$tmp"
-          printf '  cleaned    removed command(patmat) allow rule from %s\n' "$agyset"
-        else
-          rm -f "$tmp"
-          printf '  skipped    could not update %s; remove "command(patmat)" by hand\n' "$agyset"
-        fi
-      fi
-    fi
-  done <<EOF
-$(known_clis)
+    cat <<'EOF'
+usage: patmat uninstall [--dry-run] [--purge-data] [--json] [--help]
+
+Remove installer-owned links, card pointers, MCP entry, allow rule, sidebar rows, and
+cards mod. By default, deletes ZERO personal data and prints a `Left in place:` summary.
+
+Options:
+  --dry-run     Zero-write preview of removals and `Left in place:` items
+  --purge-data  Explicitly remove ~/.config/patmat/ and ~/.local/state/patmat/ (stop daemon first)
+  --json        Emit structured JSON output
+  -h, --help    Show this help message
 EOF
+    return 0
+  fi
 
-  local cfg=${HERDR_CONFIG_PATH:-$HOME/.config/herdr/config.toml}
-  if [ -f "$cfg" ] && grep -q '^\[ui\.sidebar\.agents\]' "$cfg"; then
-    printf 'herdr sidebar:\n'
-    if sidebar_is_default "$cfg"; then
-      remove_toml_section "$cfg" "[ui.sidebar.agents]"
-      printf '  cleaned    removed default card rows from %s\n' "$cfg"
-      if command -v herdr >/dev/null 2>&1; then
-        herdr server reload-config >/dev/null 2>&1 || true
-      fi
-    else
-      printf '  skipped    %s has a custom [ui.sidebar.agents]; remove %s by hand\n' "$cfg" "\$short, \$role, \$doing"
+  # AC1: Branch BEFORE any build or daemon wake when --dry-run is requested.
+  if [ "$dry_run" = "1" ]; then
+    local existing_bin="" probe_rc=0
+    existing_bin=$(probe_existing_rust_bin "$root") || probe_rc=$?
+    if [ "$probe_rc" -eq 0 ] && [ -n "$existing_bin" ]; then
+      PATMAT_SHIM_PATH="$self" exec "$existing_bin" uninstall "$@"
     fi
+    local invalid_override=0
+    [ "$probe_rc" -eq 2 ] && invalid_override=1
+    preview_basic_no_binary uninstall "$want_json" "$invalid_override" "$self" "$root" "$purge_data"
+    return $?
   fi
 
-  local app=${HERDR_APP_HOME:-$HOME/.config/herdr-app}
-  if [ -d "$app/mods/patmat" ] && [ -f "$app/mods/patmat/mod.json" ]; then
-    printf 'Herdr app:\n'
-    rm -rf "$app/mods/patmat"
-    printf '  removed    %s\n' "$app/mods/patmat"
-  fi
-
-  printf '\nDone. The repository at %s was left intact; remove it manually if you no longer need it.\n' "$root"
+  local bin
+  bin=$(resolve_rust_bin)
+  PATMAT_SHIM_PATH="$self" exec "$bin" uninstall "$@"
 }
 
 cmd_doctor() {
   # Delegate layered diagnostics to `patmat-rs doctor` (rulings Q2, Q26).
-  # If the Rust runtime binary is missing, the shim supplies the install-layer failure (exit 4).
-  local self root bin want_json=0 arg
+  # If the Rust runtime binary is missing, the shim supplies the install-layer failure (exit 4)
+  # unless --help / -h was requested.
+  local self root bin want_json=0 want_help=0 arg after_sep=0
   self=$(script_path)
   root=$(dirname "$(dirname "$self")")
   for arg in "$@"; do
-    [ "$arg" = "--json" ] && want_json=1
+    if [ "$after_sep" = "0" ]; then
+      case "$arg" in
+        --) after_sep=1 ;;
+        --json) want_json=1 ;;
+        -h | --help) want_help=1 ;;
+      esac
+    fi
   done
+  if [ "$want_help" = "1" ]; then
+    local existing_bin=""
+    if existing_bin=$(probe_existing_rust_bin "$root"); then
+      PATMAT_SHIM_PATH="$self" exec "$existing_bin" doctor "$@"
+    fi
+    cat <<EOF
+usage: patmat doctor [--no-start] [--json] [--help]
+
+Run layered diagnostics across install, version, daemon, host, identity, login, and management.
+Reference: ${root}/docs/troubleshooting.md
+EOF
+    return 0
+  fi
   if ! bin=$(resolve_rust_bin); then
     if [ "$want_json" = 1 ]; then
       local target_bin="${PATMAT_BIN:-$root/target/release/patmat-rs}"
@@ -697,7 +1362,9 @@ main() {
   local cmd=${1:-help}
   [ $# -gt 0 ] && shift
   case "$cmd" in
+    me) cmd_me "$@" ;;
     who) cmd_who "$@" ;;
+    find) cmd_find "$@" ;;
     daemon) cmd_daemon "$@" ;;
     card) cmd_card "$@" ;;
     ask) cmd_ask "$@" ;;
@@ -705,15 +1372,20 @@ main() {
     result) cmd_result "$@" ;;
     tell) cmd_tell "$@" ;;
     spawn) cmd_spawn "$@" ;;
+    steer) cmd_steer "$@" ;;
+    stop) cmd_stop "$@" ;;
     dismiss) cmd_dismiss "$@" ;;
+    peek) cmd_peek "$@" ;;
+    answer) cmd_answer "$@" ;;
+    presets) cmd_presets "$@" ;;
     manage) cmd_manage "$@" ;;
     mcp) cmd_mcp "$@" ;;
     install) cmd_install "$@" ;;
     uninstall) cmd_uninstall "$@" ;;
-    pointer) pointer_text ;;
+    pointer) cmd_pointer "$@" ;;
     doctor) cmd_doctor "$@" ;;
     selftest) cmd_selftest "$@" ;;
-    version | -v | -V | --version) patmat_version ;;
+    version | -v | -V | --version) patmat_version "$@" ;;
     help | -h | --help) usage ;;
     *) die "Unknown subcommand ${cmd}. Run patmat help for usage." ;;
   esac

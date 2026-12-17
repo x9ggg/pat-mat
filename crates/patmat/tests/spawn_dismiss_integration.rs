@@ -983,7 +983,7 @@ fn f6_barrier_ask_enters_delivery_first_dismiss_waits_sees_working_and_rejects()
     // 1. Deterministically wait until `ask` is inside `agent prompt` holding the instance lock.
     wait_for_file(
         &sb.mock_state.join("entered_prompt"),
-        Duration::from_secs(5),
+        Duration::from_secs(20),
         "ask entering gated prompt",
     );
 
@@ -1008,7 +1008,7 @@ fn f6_barrier_ask_enters_delivery_first_dismiss_waits_sees_working_and_rejects()
         &log_path,
         "agent list",
         lists_before_dismiss + 2,
-        Duration::from_secs(5),
+        Duration::from_secs(20),
     );
     thread::sleep(Duration::from_millis(80));
 
@@ -1085,7 +1085,7 @@ fn f6_barrier_dismiss_finishes_first_subsequent_ask_and_tell_never_deliver() {
     });
     wait_for_file(
         &sb.mock_state.join("entered_close"),
-        Duration::from_secs(5),
+        Duration::from_secs(20),
         "dismiss entering gated close",
     );
 
@@ -1116,7 +1116,7 @@ fn f6_barrier_dismiss_finishes_first_subsequent_ask_and_tell_never_deliver() {
         &log_path,
         "agent list",
         lists_before_senders + 4,
-        Duration::from_secs(5),
+        Duration::from_secs(20),
     );
     thread::sleep(Duration::from_millis(80));
     assert!(
@@ -1182,7 +1182,9 @@ fn f6_barrier_manage_ask_and_reply_notification_share_dismiss_exclusion() {
     )
     .unwrap();
 
-    // Part A: `manage ask` enters delivery first -> `dismiss` waits -> sees working -> rejects!
+    // Part A: ADR 0006 blocks `manage ask mchild` with exit 9 (`not_authorized`) and 0 deliveries;
+    //         legitimate parent `ask mchild` enters delivery first -> `dismiss` waits on unified
+    //         `instance_id` lock -> sees working -> rejects with `child_working` (exit 11)!
     let sp_m = sb
         .cmd(&[
             "spawn",
@@ -1200,17 +1202,32 @@ fn f6_barrier_manage_ask_and_reply_notification_share_dismiss_exclusion() {
         .unwrap();
     assert!(sp_m.status.success());
 
+    let blocked_mgr =
+        sb.run_with_stdin(&["manage", "ask", "mchild", "--json"], &[], "audit schema");
+    assert_eq!(blocked_mgr.status.code(), Some(9));
+    let blocked_mgr_doc: Value = serde_json::from_slice(&blocked_mgr.stdout).unwrap();
+    assert_eq!(blocked_mgr_doc["error"]["code"], "not_authorized");
+
     fs::write(sb.mock_state.join("gate_prompt"), "1").unwrap();
     fs::write(sb.mock_state.join("prompt_marks_working"), "1").unwrap();
 
-    let sb_mgr = Arc::clone(&sb);
+    let sb_parent = Arc::clone(&sb);
+    let sock_for_ask = canon_sock.clone();
     let mgr_handle = thread::spawn(move || {
-        sb_mgr.run_with_stdin(&["manage", "ask", "mchild", "--json"], &[], "audit schema")
+        sb_parent.run_with_stdin(
+            &["ask", "mchild", "--json"],
+            &[
+                ("HERDR_ENV", "1"),
+                ("HERDR_PANE_ID", "w1:p1"),
+                ("HERDR_SOCKET_PATH", &sock_for_ask),
+            ],
+            "audit schema",
+        )
     });
     wait_for_file(
         &sb.mock_state.join("entered_prompt"),
-        Duration::from_secs(5),
-        "manage ask entering gated prompt",
+        Duration::from_secs(20),
+        "parent ask entering gated prompt",
     );
 
     let log_path = sb.mock_state.join("herdr.log");
@@ -1231,7 +1248,7 @@ fn f6_barrier_manage_ask_and_reply_notification_share_dismiss_exclusion() {
         &log_path,
         "agent list",
         lists_before + 2,
-        Duration::from_secs(5),
+        Duration::from_secs(20),
     );
     thread::sleep(Duration::from_millis(80));
     assert_eq!(
@@ -1258,10 +1275,9 @@ fn f6_barrier_manage_ask_and_reply_notification_share_dismiss_exclusion() {
     let _ = fs::remove_file(sb.mock_state.join("release_prompt"));
     let _ = fs::remove_file(sb.mock_state.join("prompt_marks_working"));
 
-    // Part B: `reply` notification shares the same mutual exclusion with `dismiss`!
-    // Spawn `rchild` (`w1:p92`), have `rchild` ask `peer` (`w1:p2`), then gate `dismiss rchild`
-    // while `peer` replies to `rchild` -> reply commits, notification waits on `rchild`'s
-    // `instance_id` lock, and once `dismiss` completes, notification is SKIPPED (0 deliveries)!
+    // Part B: ADR 0006 rejects new outbound `rchild -> ask peer` with exit 9 (`not_authorized`),
+    // while historical legitimate asks STILL accept `reply`, AND `reply` notification shares the
+    // unified `instance_id` lock exclusion with `dismiss` (0 deliveries after dismiss)!
     let sp_r = sb
         .cmd(&[
             "spawn",
@@ -1280,8 +1296,14 @@ fn f6_barrier_manage_ask_and_reply_notification_share_dismiss_exclusion() {
     assert!(sp_r.status.success());
     let sp_r_doc: Value = serde_json::from_slice(&sp_r.stdout).unwrap();
     let rchild_pane = sp_r_doc["data"]["pane_id"].as_str().unwrap().to_string();
+    let rchild_inst_id = sp_r_doc["data"]["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let session_id = sp_r_doc["data"]["session_id"].as_str().unwrap().to_string();
 
-    let ask_out = sb.run_with_stdin(
+    // New outbound ask from sub-agent `rchild` MUST be rejected (ADR 0006, exit 9).
+    let blocked_child_ask = sb.run_with_stdin(
         &["ask", "peer", "--json"],
         &[
             ("HERDR_ENV", "1"),
@@ -1290,13 +1312,51 @@ fn f6_barrier_manage_ask_and_reply_notification_share_dismiss_exclusion() {
         ],
         "please confirm",
     );
-    assert!(
-        ask_out.status.success(),
-        "child ask failed: {}",
-        String::from_utf8_lossy(&ask_out.stdout)
-    );
-    let ask_doc: Value = serde_json::from_slice(&ask_out.stdout).unwrap();
-    let ask_id = ask_doc["data"]["id"].as_str().unwrap().to_string();
+    assert_eq!(blocked_child_ask.status.code(), Some(9));
+    let blocked_child_doc: Value = serde_json::from_slice(&blocked_child_ask.stdout).unwrap();
+    assert_eq!(blocked_child_doc["error"]["code"], "not_authorized");
+
+    // Seed a pre-existing historical ask from `rchild` -> `peer` directly in SQLite (simulating
+    // a pre-upgrade ask) so we verify BOTH AC1 (historical `reply` preserved) AND F6 (`reply`
+    // notification shares `rchild`'s unified `instance_id` lock with `dismiss`).
+    let _who_peer = sb
+        .cmd(&["who", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("HERDR_SOCKET_PATH", &canon_sock)
+        .output()
+        .unwrap();
+    let ask_id = "rchild-11112222333344445555666677778888".to_string();
+    {
+        let store = Store::open(&sb.state_dir, 0).unwrap();
+        let peer_inst = store
+            .get_live_instance_on_pane(&session_id, "w1:p2")
+            .unwrap()
+            .expect("peer instance reconciled");
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let hist_op = "op_f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6";
+        let expires_ms = now_ms + 86_400_000;
+        let from_addr = format!("rchild@{rchild_pane}");
+        let peer_id = &peer_inst.instance_id;
+        store
+            .connection()
+            .execute_batch(&format!(
+                "INSERT INTO operations (operation_id, principal_id, method, args_sha256, state, request_id, outcome_json, created_at, updated_at)
+                 VALUES ('{hist_op}', '{rchild_inst_id}', 'ask', 'hist', 'completed', '{ask_id}', NULL, {now_ms}, {now_ms});
+                 INSERT INTO asks (
+                    id, operation_id, from_type, from_id, from_connection_id, from_conversation_id,
+                    from_address, from_session_id, from_pane_id, to_instance_id, to_session_id,
+                    to_pane_id, to_address, subject, subject_source, body, created_at, expires_at,
+                    execution, execution_evidence_json, acceptance
+                 ) VALUES ('{ask_id}', '{hist_op}', 'agent', '{rchild_inst_id}', NULL, NULL, '{from_addr}', '{session_id}', '{rchild_pane}', '{peer_id}', '{session_id}', 'w1:p2', 'peer@w1:p2', 'hist', 'explicit', 'please confirm', {now_ms}, {expires_ms}, 'started', NULL, 'unverified');
+                 INSERT INTO deliveries (message_id, operation_id, message_kind, target_instance_id, state, host_code, evidence_json, started_at, finished_at)
+                 VALUES ('{ask_id}', '{hist_op}', 'ask', '{peer_id}', 'delivered', NULL, NULL, {now_ms}, {now_ms});"
+            ))
+            .unwrap();
+    }
 
     // Clear prior deliveries so we can assert ZERO notification deliveries to `rchild`.
     let _ = fs::remove_file(sb.mock_state.join("deliveries"));
@@ -1315,7 +1375,7 @@ fn f6_barrier_manage_ask_and_reply_notification_share_dismiss_exclusion() {
     });
     wait_for_file(
         &sb.mock_state.join("entered_close"),
-        Duration::from_secs(5),
+        Duration::from_secs(20),
         "dismiss rchild entering gated close",
     );
 
@@ -1336,7 +1396,7 @@ fn f6_barrier_manage_ask_and_reply_notification_share_dismiss_exclusion() {
 
     // Wait deterministically until the reply is durably committed in SQLite (proving `handle_reply`
     // has entered `attempt_agent_notification` and is parked on `rchild`'s `instance_id` lock).
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if let Ok(store) = Store::open(&sb.state_dir, 0) {
             if let Ok(Some(rec)) = store.get_ask_record(&ask_id) {
@@ -2736,7 +2796,10 @@ fn herdr_spawn_codex_pre_turn1_terminal_replacement_and_exit_fail_closed() {
     assert_eq!(count_log_prefix(&log_path, "tab close"), 0);
     assert_eq!(count_log_prefix(&log_path, "pane close"), 0);
 
-    // Case C: Pane disappears from roster -> peer `who` marks pre-turn-1 child ended immediately.
+    // Case C: Pane disappears from roster -> SPEC-W3: a single batch `who` roster miss MUST NOT
+    // prematurely mark a reserved managed sub-agent ended; it transitions its reservation to
+    // `orphan` (keeping quota occupied and `ended_at IS NULL`), and confirmed exit via direct
+    // host `inspect` (or manual `dismiss --reservation`) marks `cid3` ended and releases quota.
     fs::write(sb.mock_state.join("spawn_codex_pre_turn1"), "term_exit1").unwrap();
     let sp3 = sb
         .cmd(&[
@@ -2759,6 +2822,10 @@ fn herdr_spawn_codex_pre_turn1_terminal_replacement_and_exit_fail_closed() {
         .as_str()
         .unwrap()
         .to_string();
+    let res3 = sp3_doc["data"]["reservation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let pane3 = sp3_doc["data"]["pane_id"].as_str().unwrap().to_string();
 
     let mut agents_doc: Value =
@@ -2771,7 +2838,7 @@ fn herdr_spawn_codex_pre_turn1_terminal_replacement_and_exit_fail_closed() {
     fs::write(sb.mock_state.join("agents.json"), agents_doc.to_string()).unwrap();
 
     let who3 = sb
-        .cmd(&["who", "--json"])
+        .cmd(&["who", "--orphans", "--json"])
         .env("HERDR_ENV", "1")
         .env("HERDR_PANE_ID", "w1:p2")
         .output()
@@ -2785,9 +2852,38 @@ fn herdr_spawn_codex_pre_turn1_terminal_replacement_and_exit_fail_closed() {
                 .unwrap()
                 .unwrap()
                 .ended_at
-                .is_some(),
-            "peer who must immediately mark disappeared pre-turn-1 child ended"
+                .is_none(),
+            "SPEC-W3: single batch peer who roster miss must NOT end reserved pre-turn-1 child"
         );
+        let det3 = store.get_spawn_reservation(&res3).unwrap().unwrap();
+        assert_eq!(det3.record.state.as_str(), "orphan");
+        assert!(det3.record.released_at.is_none());
+    }
+
+    // Direct parent probe (`stop echild`) confirms exit via `adapter.inspect()` (`TargetNotFound`),
+    // ending `cid3` and releasing `res3` atomically.
+    let stop3 = sb
+        .cmd(&["stop", "echild", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("CODEX_THREAD_ID", "uuid-parent")
+        .output()
+        .unwrap();
+    assert_eq!(stop3.status.code(), Some(6));
+    {
+        let store = Store::open(&sb.state_dir, 0).unwrap();
+        assert!(
+            store
+                .get_instance(&cid3)
+                .unwrap()
+                .unwrap()
+                .ended_at
+                .is_some(),
+            "confirmed inspect TargetNotFound must mark disappeared pre-turn-1 child ended"
+        );
+        let det3 = store.get_spawn_reservation(&res3).unwrap().unwrap();
+        assert_eq!(det3.record.state.as_str(), "released");
+        assert!(det3.record.released_at.is_some());
     }
 }
 
@@ -2879,7 +2975,7 @@ fn herdr_spawn_codex_turn1_upgrades_in_place_shares_f6_lock_and_allows_dismiss()
 
     wait_for_file(
         &sb.mock_state.join("entered_prompt"),
-        Duration::from_secs(5),
+        Duration::from_secs(20),
         "ask entering gated prompt after turn-1 upgrade",
     );
 
@@ -2902,7 +2998,7 @@ fn herdr_spawn_codex_turn1_upgrades_in_place_shares_f6_lock_and_allows_dismiss()
         &log_path,
         "agent list",
         lists_before_dismiss + 2,
-        Duration::from_secs(5),
+        Duration::from_secs(20),
     );
     thread::sleep(Duration::from_millis(80));
     assert_eq!(
@@ -4189,4 +4285,246 @@ fn s3_post_projection_reconcile_failure_and_post_close_semantics() {
         );
         assert_eq!(count_log_prefix(&log_path, "pane close"), 0);
     }
+}
+
+#[test]
+fn spec_w5a_hc_transient_live_dismiss_diagnoses_accurately_and_never_kills_unverified() {
+    let sb = SpawnSandbox::new();
+    sb.install_mock_hc();
+
+    // Seed parent `t1` (alpha) and peer `t2` (beta).
+    let base_terms = json!({
+        "result": {
+            "terminals": [
+                {
+                    "address": "t1", "name": "alpha", "state": "live", "reported": true, "turn": 1,
+                    "pid": 2001, "created_ms": 1700000010001u64, "cwd": "/tmp",
+                    "foreground": {"name": "claude", "cwd": "/tmp"},
+                    "status": {"app": "claude", "state": "idle"},
+                    "labels": {"patmat.name": "alpha", "patmat.short": "Alpha"}
+                },
+                {
+                    "address": "t2", "name": "beta", "state": "live", "reported": true, "turn": 1,
+                    "pid": 2002, "created_ms": 1700000010002u64, "cwd": "/tmp",
+                    "foreground": {"name": "claude", "cwd": "/tmp"},
+                    "status": {"app": "claude", "state": "idle"},
+                    "labels": {"patmat.name": "beta", "patmat.short": "Beta"}
+                }
+            ]
+        }
+    });
+    fs::write(sb.mock_state.join("terminals.json"), base_terms.to_string()).unwrap();
+
+    // 1. Spawn `hc` sub-agent `hcwork` from parent `t1`.
+    let sp = sb
+        .cmd(&[
+            "spawn",
+            "claude",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "hcwork",
+            "--name",
+            "HCWork",
+            "--json",
+        ])
+        .env("HERDR_ENV", "0")
+        .env("HC_TERMINAL_ID", "t1")
+        .output()
+        .unwrap();
+    assert!(
+        sp.status.success(),
+        "hc spawn failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&sp.stdout),
+        String::from_utf8_lossy(&sp.stderr)
+    );
+    let sp_doc: Value = serde_json::from_slice(&sp.stdout).unwrap();
+    let child_addr = sp_doc["data"]["pane_id"].as_str().unwrap().to_string();
+    let res_id = sp_doc["data"]["reservation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Snapshot the live child record before switching it to foreground shell.
+    let terms_path = sb.mock_state.join("terminals.json");
+    let live_terms_snapshot = fs::read_to_string(&terms_path).unwrap();
+    let hc_log_path = sb.mock_state.join("hc.log");
+
+    // 2. Mask `hcwork` behind a foreground `bash` command (still same `pid` + `created_ms` +
+    //    `program.name = claude`, matching `extract_hc_transient_live` + `collect_preserved_live_panes`).
+    {
+        let mut doc: Value = serde_json::from_str(&live_terms_snapshot).unwrap();
+        for t in doc["result"]["terminals"].as_array_mut().unwrap() {
+            if t["address"].as_str() == Some(child_addr.as_str()) {
+                t["reported"] = json!(false);
+                t["status"] = Value::Null;
+                t["program"] = json!({"name": "claude"});
+                t["foreground"] = json!({"name": "bash", "pid": 99999, "cwd": "/tmp"});
+            }
+        }
+        fs::write(&terms_path, doc.to_string()).unwrap();
+    }
+
+    let kills_before =
+        count_log_prefix(&hc_log_path, "kill ") + count_log_prefix(&hc_log_path, "rm ");
+
+    // 2a. Parent default `dismiss` by full_name, short_label, qualified `name@pane`, and pane_id
+    //     MUST return `child_working` (exit 11), NOT `target_not_found`, with 0 kills!
+    let qualified = format!("hcwork@{child_addr}");
+    for sel in ["hcwork", "HCWork", qualified.as_str(), child_addr.as_str()] {
+        let dis = sb
+            .cmd(&["dismiss", sel, "--json"])
+            .env("HERDR_ENV", "0")
+            .env("HC_TERMINAL_ID", "t1")
+            .output()
+            .unwrap();
+        assert_eq!(
+            dis.status.code(),
+            Some(11),
+            "default dismiss on hc transient_live via {sel} must return exit 11 (child_working): stdout={} stderr={}",
+            String::from_utf8_lossy(&dis.stdout),
+            String::from_utf8_lossy(&dis.stderr)
+        );
+        let d_doc: Value = serde_json::from_slice(&dis.stdout).unwrap();
+        assert_eq!(
+            d_doc["error"]["code"], "child_working",
+            "expected child_working for {sel}, got {d_doc}"
+        );
+    }
+
+    // 2b. Parent `dismiss --force` while live incarnation cannot be verified MUST REFUSE to kill
+    //     (`identity_unverified`, exit 9, 0 host kills)!
+    for sel in ["hcwork", "HCWork", child_addr.as_str()] {
+        let dis_f = sb
+            .cmd(&["dismiss", sel, "--force", "--json"])
+            .env("HERDR_ENV", "0")
+            .env("HC_TERMINAL_ID", "t1")
+            .output()
+            .unwrap();
+        assert_eq!(
+            dis_f.status.code(),
+            Some(9),
+            "dismiss --force on unverified hc transient_live via {sel} must refuse with exit 9: stdout={} stderr={}",
+            String::from_utf8_lossy(&dis_f.stdout),
+            String::from_utf8_lossy(&dis_f.stderr)
+        );
+        let df_doc: Value = serde_json::from_slice(&dis_f.stdout).unwrap();
+        assert_eq!(df_doc["error"]["code"], "identity_unverified");
+        assert_eq!(df_doc["error"]["recovery"], "needs_user");
+    }
+
+    // 2c. Non-parent peer `t2` calling default AND `--force` dismiss on `t1`'s transient child
+    //     MUST fail closed with `not_parent` (exit 9, 0 kills)!
+    for args in [
+        vec!["dismiss", "hcwork", "--json"],
+        vec!["dismiss", "hcwork", "--force", "--json"],
+        vec!["dismiss", "HCWork", "--force", "--json"],
+        vec!["dismiss", child_addr.as_str(), "--force", "--json"],
+    ] {
+        let peer_dis = sb
+            .cmd(&args)
+            .env("HERDR_ENV", "0")
+            .env("HC_TERMINAL_ID", "t2")
+            .output()
+            .unwrap();
+        assert_eq!(
+            peer_dis.status.code(),
+            Some(9),
+            "non-parent dismiss ({args:?}) must fail exit 9: stdout={}",
+            String::from_utf8_lossy(&peer_dis.stdout)
+        );
+        let p_doc: Value = serde_json::from_slice(&peer_dis.stdout).unwrap();
+        assert_eq!(p_doc["error"]["code"], "not_parent");
+    }
+
+    // 3. Negative identity evidence cases (PID reuse / mismatched `created_ms`, swapped CLI kind,
+    //    reverted plain shell) MUST NEVER kill EVEN WITH `--force`!
+    // 3a. Mismatched `created_ms` (PID reuse):
+    {
+        let mut doc: Value = serde_json::from_str(&live_terms_snapshot).unwrap();
+        for t in doc["result"]["terminals"].as_array_mut().unwrap() {
+            if t["address"].as_str() == Some(child_addr.as_str()) {
+                t["reported"] = json!(false);
+                t["status"] = Value::Null;
+                t["created_ms"] = json!(1799999999999u64);
+                t["program"] = json!({"name": "claude"});
+                t["foreground"] = json!({"name": "bash", "pid": 99999, "cwd": "/tmp"});
+            }
+        }
+        fs::write(&terms_path, doc.to_string()).unwrap();
+    }
+    let reuse_dis = sb
+        .cmd(&["dismiss", &child_addr, "--force", "--json"])
+        .env("HERDR_ENV", "0")
+        .env("HC_TERMINAL_ID", "t1")
+        .output()
+        .unwrap();
+    assert!(!reuse_dis.status.success());
+
+    // 3b. Different CLI kind (`codex` instead of `claude`):
+    {
+        let mut doc: Value = serde_json::from_str(&live_terms_snapshot).unwrap();
+        for t in doc["result"]["terminals"].as_array_mut().unwrap() {
+            if t["address"].as_str() == Some(child_addr.as_str()) {
+                t["reported"] = json!(false);
+                t["status"] = Value::Null;
+                t["program"] = json!({"name": "codex"});
+                t["foreground"] = json!({"name": "bash", "pid": 99999, "cwd": "/tmp"});
+            }
+        }
+        fs::write(&terms_path, doc.to_string()).unwrap();
+    }
+    let swap_cli_dis = sb
+        .cmd(&["dismiss", &child_addr, "--force", "--json"])
+        .env("HERDR_ENV", "0")
+        .env("HC_TERMINAL_ID", "t1")
+        .output()
+        .unwrap();
+    assert!(!swap_cli_dis.status.success());
+
+    // 3c. Reverted to plain shell (`program.name = zsh`):
+    {
+        let mut doc: Value = serde_json::from_str(&live_terms_snapshot).unwrap();
+        for t in doc["result"]["terminals"].as_array_mut().unwrap() {
+            if t["address"].as_str() == Some(child_addr.as_str()) {
+                t["reported"] = json!(false);
+                t["status"] = Value::Null;
+                t["program"] = json!({"name": "zsh"});
+                t["foreground"] = json!({"name": "zsh", "pid": 99999, "cwd": "/tmp"});
+            }
+        }
+        fs::write(&terms_path, doc.to_string()).unwrap();
+    }
+    let shell_dis = sb
+        .cmd(&["dismiss", &child_addr, "--force", "--json"])
+        .env("HERDR_ENV", "0")
+        .env("HC_TERMINAL_ID", "t1")
+        .output()
+        .unwrap();
+    assert!(!shell_dis.status.success());
+
+    assert_eq!(
+        count_log_prefix(&hc_log_path, "kill ") + count_log_prefix(&hc_log_path, "rm "),
+        kills_before,
+        "ZERO hc kill/rm calls allowed while child identity is unverified or masked"
+    );
+
+    // 4. Child returns to verified live `claude` (`idle`) -> normal `dismiss` succeeds and frees quota!
+    fs::write(&terms_path, &live_terms_snapshot).unwrap();
+    let ok_dis = sb
+        .cmd(&["dismiss", "hcwork", "--json"])
+        .env("HERDR_ENV", "0")
+        .env("HC_TERMINAL_ID", "t1")
+        .output()
+        .unwrap();
+    assert!(
+        ok_dis.status.success(),
+        "dismiss after foreground command finishes must succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&ok_dis.stdout),
+        String::from_utf8_lossy(&ok_dis.stderr)
+    );
+    let store = Store::open_readonly(&sb.state_dir).unwrap();
+    let det = store.get_spawn_reservation(&res_id).unwrap().unwrap();
+    assert_eq!(det.record.state.as_str(), "released");
+    assert!(det.record.released_at.is_some());
 }

@@ -193,9 +193,29 @@ pub fn run_foreground() -> Result<(), PatmatError> {
     // 2. Open and migrate SQLite before binding the socket (rulings Q9).
     let started_at_ms = now_utc_ms();
     let mut store = Store::open(&paths.state_dir, started_at_ms)?;
-    // Run startup cleanup; failure emits a redacted warning without blocking startup (rulings Q10).
+    // Run startup cleanup with configured `[retention]` policy (Issue #33); invalid config falls
+    // back to safe defaults with a redacted warning without blocking daemon startup (rulings Q10).
     let daemon_log = paths.log_dir.join("daemon.log");
-    if let Err(err) = store.run_cleanup(started_at_ms) {
+    let (startup_cfg, cfg_warn) = handlers::card::load_patmat_config_or_warn(&paths);
+    if cfg_warn.is_some() {
+        append_redacted_log(
+            &daemon_log,
+            true,
+            &RedactedLogEntry {
+                direction: "internal",
+                method: "cleanup_config",
+                request_id: None,
+                operation_id: None,
+                host: None,
+                stage: Some("config"),
+                error_code: Some(ErrorCode::InvalidArgument.as_str()),
+                duration_ms: None,
+                byte_count: None,
+            },
+        );
+    }
+    store.set_retention_policy(startup_cfg.retention.clone());
+    if let Err(err) = store.run_cleanup_with_policy(started_at_ms, &startup_cfg.retention) {
         append_redacted_log(
             &daemon_log,
             true,
@@ -361,7 +381,29 @@ pub fn run_foreground() -> Result<(), PatmatError> {
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if last_cleanup.elapsed() >= CLEANUP_INTERVAL {
-                    let _ = state.store().run_cleanup(now_utc_ms());
+                    let (cleanup_cfg, cfg_warn) =
+                        handlers::card::load_patmat_config_or_warn(&state.paths);
+                    if cfg_warn.is_some() {
+                        append_redacted_log(
+                            &daemon_log,
+                            true,
+                            &RedactedLogEntry {
+                                direction: "internal",
+                                method: "cleanup_config",
+                                request_id: None,
+                                operation_id: None,
+                                host: None,
+                                stage: Some("config"),
+                                error_code: Some(ErrorCode::InvalidArgument.as_str()),
+                                duration_ms: None,
+                                byte_count: None,
+                            },
+                        );
+                    }
+                    let mut store = state.store();
+                    store.set_retention_policy(cleanup_cfg.retention.clone());
+                    let _ = store.run_cleanup_with_policy(now_utc_ms(), &cleanup_cfg.retention);
+                    drop(store);
                     last_cleanup = Instant::now();
                 }
                 if last_selftest_prune.elapsed() >= Duration::from_secs(2) {
@@ -547,6 +589,10 @@ fn handle_connection(state: Arc<DaemonState>, stream: UnixStream, daemon_log: &s
         build_revision: Some(BUILD_REVISION.to_string()),
         daemon_executable,
         daemon_binary_sha256,
+        capabilities: patmat_proto::DAEMON_CAPABILITIES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
     };
     let ok_hello = RpcResponse::ok(
         hello_req.id,

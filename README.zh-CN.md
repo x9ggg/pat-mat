@@ -54,9 +54,9 @@ skill 文档和 `patmat` 输出都是英文。agent 会用你的语言转述，�
 
 ### 普通宿主内 MCP（`patmat mcp`）
 
-`patmat mcp` 启动原生 Rust stdio MCP 服务，在 `herdr` 或 Herdr app（`hc`）内提供 **9 个普通工具**：
+`patmat mcp` 启动原生 Rust stdio MCP 服务，在 `herdr` 或 Herdr app（`hc`）内提供 **15 个普通工具**：
 
-- `who`、`card`、`ask`、`reply`、`get_result`、`tell`、`spawn`、`dismiss`、`doctor`
+- `me`、`who`、`card`、`ask`、`reply`、`get_result`、`tell`、`spawn`、`steer`、`stop`、`dismiss`、`peek`、`answer`、`doctor`、`list_presets`
 
 它适合沙箱拦截 `patmat` 命令或没有 skill 机制的 CLI。在 `herdr` 和 Herdr app 之外，`patmat mcp` **默认 fail-closed 仅暴露 0 个工具**（`tools/list -> []`）并拒绝工具调用。安装器只为 Codex 自动注册；其他 CLI 的注册命令见 `patmat help`。
 
@@ -79,24 +79,36 @@ Antigravity 首次调用每个 MCP 工具时都需要用户授权，可以选择
     - 管理 MCP 当前严格仅开放上述 3 个发现与问答工具（`list_agents`、`ask_agent`、`get_result`），详细限制与缓解措施见对应桌面端安全手册。
   - 各桌面端配置与操作手册：[Claude Desktop](docs/desktop/claude.md)、[Antigravity Desktop](docs/desktop/antigravity.md)、[Codex Desktop](docs/desktop/codex.md)、[DeepSeek Harness Desktop](docs/desktop/deepseek.md)。
 
-## `dsh`（DeepSeek CLI）第一期边界
+## `dsh`（DeepSeek CLI）第一期与第二期边界
 
-第一期内，`dsh`（`0.2.2-rc.5`）**不开放**普通生产启动与窗格文本注入：
+在第一期和第二期内，`dsh`（`0.2.2-rc.5`）均**不开放**普通生产启动与窗格文本注入：
 
 - 永久禁止对 `dsh` 使用普通窗格文本输入投递。
-- 普通 `patmat spawn dsh`（及普通 MCP `spawn.kind`）在第一期保持禁用（`client_unsupported`，退出码 `12`）。
-- 第一期仅支持在受控隔离 `HOME` 环境下通过守护进程持有的 ACP stdio 适配器运行自检（`patmat selftest --client dsh`）。DeepSeek Harness Desktop（`deepseek-desktop`）的配对与使用完全独立于 `dsh` CLI。
+- 普通 `patmat spawn dsh`（及普通 MCP `spawn.kind`）在第一期与第二期均保持禁用（`client_unsupported`，退出码 `12`）。
+- 仅支持在受控隔离 `HOME` 环境下通过守护进程持有的 ACP stdio 适配器运行自检（`patmat selftest --client dsh`）。DeepSeek Harness Desktop（`deepseek-desktop`）的配对与使用完全独立于 `dsh` CLI。
 
 ## 支持情况与验证范围
 
 `patmat doctor --no-start` 会以被动、非阻断方式将本机宿主和 CLI 版本与静态已测版本基线表比对。若版本发生变化会给出提示，但仍保留继续使用的选择；仅版本号匹配本身不等于证明当前机器已完成实机往返。
 
-### 历史已测基线 vs. 当前第一期候选（`8dd8ab2`）
+### 第二期集成候选与验收台账（`#34`）
+
+- **已记录的第二期基线代码候选（`phase2-integration` 上的 `622c4af`；`main` 保持 `938b06b` 未动，冻结规格/ADR/Schema 基线 `20e05b0`）**：
+  - 覆盖 `#21`–`#33`（`schema_version = 2`、15 个宿主内普通 MCP 工具及全量非阻塞异步 `spawn`/等待、3 个桌面管理 MCP 工具、宿主外 0 工具、可配置 `[retention]`、安装 `--dry-run`/归属保护、受管理子 Agent 回合、`peek`/`steer`/`stop`/`answer`，以及严格屏幕/代答输入零落盘）。
+  - **`622c4af` 已实测记录**（精确二进制 SHA-256 与模块溯源见 `#34` 台账）：离线静态/MSRV `1.85.0`/测试套件（`605` 条唯一 Rust 测试 / `964` 次执行 + `76` 条 Bash 用例，0 失败）及隔离实机 `codex 0.177.3 × {herdr 0.9.5, hc 0.1.23}` 工作流（金丝雀零落盘扫描 0 命中）。`phase2-integration` 上的后续审计加固（安装归属与 WAL 完整性保护、保守名单缺席核验、严格 `InputState::Empty` 启动门槛、`hc` `peek` 降级告警、非阻塞 MCP `spawn` 及只读零写入 `daemon status`/`stop`）将在 `#34` 台账中按增量记录追加，绝不覆写 `622c4af` 历史归属。
+  - **第二期显式边界与不可替代项**：
+    - **`kimi`（`#25`）**：离线契约通过（`kimi_adapter_integration` `5/5`），实机 CLI 为 **`UNVERIFIED`**（本机未安装 `kimi`/`kimi-code`/`kimi-cli`）。
+    - **独立系统账号 / VM 正式发行物验收（`#34` AC1）**：**`PENDING_USER_ENV`**（须在独立账号或 VM 中按 `#34` 第 8.2 节清单执行）。
+    - **`claude`、`grok`、`agy` 第二期实机 CLI**：**`DEFERRED BY USER`**（`#34` 指定实机目标为 `codex 0.177.3`）；普通 `spawn dsh` 保持禁用（退出码 `12`）。
+    - **`Herdr.app 0.1.21` GUI 桌面视觉重绘**：自动化验收期间未打扰用户正在运行的桌面窗口（已验证 `mods/patmat/main.js` 语法/契约及实机 `patmat.*` token 投影）。
+- 完整第二期溯源、二进制 SHA-256、实测观察与推断边界及 `PENDING_USER_ENV` 清单见 [第二期总验收台账（#34）](docs/verification/issue-34-phase2-acceptance.md)。
+
+### 历史第一期基线与已验收候选（`8dd8ab2`）
 
 - **`patmat doctor` 静态已测基线表**：
   - 宿主：`herdr 0.9.5`、`hc 0.1.23`（`herdr-core` 后端）、`Herdr.app 0.1.21` GUI（*第一期守护进程重构前的旧 README 基线为 `herdr 0.9.5` 与 `Herdr app 0.1.18` / `herdr-core 0.1.22`*）。
   - 第一期有实机功能通过记录的 CLI：`codex 0.177.3`（普通 CLI + `herdr`/`hc` 隔离自检 S1–S4）、`dsh 0.2.2-rc.5`（仅限受控 `dsh_acp` ACP 自检；普通 `spawn dsh` 禁用）。
-- **当前第一期锁定代码候选（`8dd8ab2`，发布二进制 SHA-256 `ce36070e…`）实机验证范围**：
+- **历史第一期锁定代码候选（`8dd8ab2`，发布二进制 SHA-256 `ce36070e…`）实机验证范围**：
   - **`8dd8ab2` 完成的 R2 安全与可靠性加固**：`S1` 凭据目录 FD `*at` 恢复与 `PreparedCredentialRemoval` 校验（`Cargo.lock` 严格仅增 1 行 `patmat-store -> "libc"`）、`S2`/`P5` 隔离 `dsh` 目录权限与双层 fail-closed `hc` 清理、`S3` Store 互斥锁自死锁与 SQLite 吞错消除、`S4` `known_dsh_instances` 容量上限（`4096`）与原子 RAII 预留、`S5`/`P4` `test-support` 故障注入门控、`hc 0.1.23` 实机 `hc get` PID 回填、独立双轴 `/code-review` APPROVE（`0` MUST-FIX、`0` SHOULD-FIX）及 9/9 离线 CI 门禁一次全绿（`361` 条唯一 Rust 测试 + `64` 条 Bash 契约测试，0 重试）。`P3`（`doctor --no-start` 的 `prod_runtime_isolated` 隔离契约）经架构裁决为 `DEFER` 并原样保留。
   - **`8dd8ab2` 从零全量同版本实机通过**：`codex 0.177.3` 双宿主 S1–S4 自检（`8/8`）、`dsh 0.2.2-rc.5` ACP 双宿主零凭据探针 + S1–S4（`8/8`，零窗格写入）+ 隔离 `hc` 半途失败清理 + `hc` status 不可用安全拒绝（零 `kill`/`rm`/`stop`）、双宿主 `spawn`/`dismiss`（`herdr` 首回合前绑定与首回合原地升级；`hc` 忙碌保护）、显式管理 CLI（普通终端 / `herdr` / `hc` + Touch ID 取消负测）、被动 `doctor --no-start`（冷启动 `36` 项 / 热启动 `41` 项）、`Herdr.app 0.1.21` 原生轻量烟测（中文名片、子 Agent `tell`/`ask`/`reply`/`dismiss`），以及全部 **4 桌面端 × 2 宿主（`8/8` 真实 GUI）**：
     - Claude Desktop `19.9903.1`（`claude-desktop`，策略 v2 `disclaimer`、离线迟到回复重连、**在线 F7 凭据轮换**，以及**真实 Touch ID `patmat manage revoke`** 端到端撤销与重新配对恢复）
@@ -112,6 +124,11 @@ Antigravity 首次调用每个 MCP 工具时都需要用户授权，可以选择
   - **Gemini** 与 **Kimi**：尚未实测。
 
 完整版本溯源、CI 实跑结果、残余风险及逐项验收记录见 [第一期总验收总账](docs/verification/issue-20-phase1-acceptance.md)。
+
+## 隐私、数据保留与排障
+
+- [隐私、数据保留与费用边界（英文）](docs/privacy-and-retention.md) — `~/.config/patmat/config.toml` 的 `[retention]` 留存窗口、屏幕摘录与交互输入零落盘边界（以及与外部模型/终端日志的区别）、零费用与可能计费命令边界、默认 `patmat uninstall` 的 `Left in place:` 清单及显式 `--purge-data`。
+- [排障参考手册（英文）](docs/troubleshooting.md) — 按 `patmat doctor` 七层诊断分类的排查方法、常见运行时错误码、`--` 分隔符与 stdin 正文传递约定。
 
 ## 许可证
 

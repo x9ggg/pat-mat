@@ -7,13 +7,15 @@
 //! Concurrency & ordering invariants:
 //! - Stdout carries ONLY compact newline-delimited JSON-RPC 2.0 frames, serialized via a `Mutex`.
 //! - Fast / non-waiting calls run synchronously in arrival order so pipelined sequences
-//!   (`spawn` -> `dismiss`, Codex `thread-A` -> `thread-B` -> `thread-A`) stay deterministic.
-//! - Long-running waits (`ask{wait_seconds > 0}`, `get_result{wait_seconds > 0}`) run on bounded
-//!   worker threads (`MAX_CONCURRENT_MCP_WAITS`), keeping `ping`, `tools/list`, `who`, `reply`, and
-//!   `notifications/cancelled` completely unblocked.
+//!   (e.g. Codex `thread-A` -> `thread-B` -> `thread-A` on `who`) stay deterministic.
+//! - Long-running operations (`ask{wait_seconds > 0}`, `get_result{wait_seconds > 0}`, all valid
+//!   `spawn` calls with or without `prompt`, and `stop`) run on bounded worker threads
+//!   (`MAX_CONCURRENT_MCP_WAITS`), keeping `ping`, `tools/list`, `me`, `who`, `reply`,
+//!   `list_presets`, and `notifications/cancelled` completely unblocked.
 //! - Client cancellation (`notifications/cancelled`) or client death (`STDOUT_FILENO` closed after
-//!   stdin EOF) cancels every active [`CancelToken`] immediately, closing the daemon IPC stream so
-//!   the daemon unregisters its waiter without cancelling the underlying ask.
+//!   stdin EOF) cancels every active [`CancelToken`] immediately, closing the daemon IPC wait
+//!   stream so the daemon unregisters its waiter without cancelling the underlying ask or
+//!   duplicating an in-flight spawn.
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
@@ -24,20 +26,26 @@ use std::time::{Duration, Instant};
 
 use patmat::desktop::{ConversationKey, profile_for_client};
 use patmat_core::VERSION;
-use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_core::answer::normalize_structured_choice;
+use patmat_core::error::{ErrorCode, ErrorRecovery, PatmatError};
 use patmat_core::identity::select_entry;
 use patmat_core::ids::{IdKind, is_id, validate_opaque_id};
+use patmat_core::presets::{PresetScopeFilter, render_presets_text};
+use patmat_core::projection::{PEEK_MAX_LINES, PEEK_MIN_LINES, validate_peek_lines};
+use patmat_core::roster::RosterScope;
 use patmat_proto::{
-    AskArgs, CardArgs, ClientKind, DismissArgs, GetResultArgs, MAX_WAIT_SECONDS, ManagementAuth,
-    ReplyArgs, RequestRecord, SpawnArgs, TellArgs, management_mcp_tools, ordinary_mcp_tools,
-    rpc_code,
+    AnswerArgs, AskArgs, CardArgs, ClientKind, DismissArgs, GetResultArgs,
+    MAX_STOP_TIMEOUT_SECONDS, MAX_WAIT_SECONDS, ManagementAuth, PeekArgs, ReleaseReservationArgs,
+    ReplyArgs, RequestRecord, SpawnArgs, SteerArgs, StopArgs, TellArgs, WhoArgs,
+    management_mcp_tools, ordinary_mcp_tools, rpc_code,
 };
 use serde_json::{Map, Value, json};
 
 use crate::cli::{
-    call_ask, call_card, call_dismiss, call_get_result, call_reply, call_spawn, call_tell,
-    durable_ask_lookup_args, enrich_wait_error_for_known_ask, fetch_who, format_who_output,
-    lookup_durable_ask_record,
+    call_answer, call_ask, call_card, call_dismiss, call_get_result, call_peek, call_presets,
+    call_release_reservation, call_reply, call_spawn, call_steer, call_stop, call_tell,
+    durable_ask_lookup_args, enrich_wait_error_for_known_ask, fetch_me, fetch_who,
+    format_who_output, lookup_durable_ask_record,
 };
 use crate::client::{CancelToken, CancellableCall};
 use crate::doctor::{DoctorOptions, run_doctor};
@@ -60,6 +68,7 @@ const MAX_CONCURRENT_MCP_WAITS: usize = 16;
 
 /// Known ordinary collaboration tools matching `patmat_proto::ordinary_mcp_tools()` 1-to-1.
 pub const ORDINARY_TOOL_NAMES: &[&str] = &[
+    "me",
     "who",
     "card",
     "ask",
@@ -67,8 +76,13 @@ pub const ORDINARY_TOOL_NAMES: &[&str] = &[
     "get_result",
     "tell",
     "spawn",
+    "steer",
+    "stop",
     "dismiss",
+    "peek",
+    "answer",
     "doctor",
+    "list_presets",
 ];
 
 /// Known Phase 1 management tools matching `patmat_proto::management_mcp_tools()` 1-to-1 (Q23).
@@ -223,15 +237,21 @@ impl InFlightWaits {
     }
 }
 
-struct StdoutSink {
-    writer: Mutex<BufWriter<io::Stdout>>,
+struct StdoutSink<W: Write = io::Stdout> {
+    writer: Mutex<BufWriter<W>>,
     log_path: Option<String>,
 }
 
-impl StdoutSink {
+impl StdoutSink<io::Stdout> {
     fn new(log_path: Option<String>) -> Self {
+        Self::with_writer(io::stdout(), log_path)
+    }
+}
+
+impl<W: Write> StdoutSink<W> {
+    fn with_writer(writer: W, log_path: Option<String>) -> Self {
         StdoutSink {
-            writer: Mutex::new(BufWriter::new(io::stdout())),
+            writer: Mutex::new(BufWriter::new(writer)),
             log_path,
         }
     }
@@ -280,6 +300,91 @@ impl StdoutSink {
     fn log(&self, entry: &RedactedLogEntry<'_>) {
         if let Some(path) = self.log_path.as_deref().filter(|s| !s.is_empty()) {
             append_redacted_log(Path::new(path), false, entry);
+        }
+    }
+}
+
+fn dispatch_async_call_with<W, F>(
+    sink: &Arc<StdoutSink<W>>,
+    inflight: &Arc<InFlightWaits>,
+    workers: &mut Vec<JoinHandle<()>>,
+    id: Value,
+    start: Instant,
+    call: ToolCall,
+    spawn_worker: F,
+) -> bool
+where
+    W: Write + Send + 'static,
+    F: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> io::Result<JoinHandle<()>>,
+{
+    let tool_name = call.name();
+    let log_method = format!("tools/call:{tool_name}");
+    let key = canonical_id_key(&id);
+    let token = match inflight.register(&key) {
+        Ok(t) => t,
+        Err(err) => {
+            let outcome = ToolOutcome::err(&err);
+            let resp = outcome.to_rpc_response(id);
+            return sink.send(
+                &resp,
+                &log_method,
+                None,
+                None,
+                outcome.error_code.as_deref(),
+                Some(start.elapsed().as_millis() as u64),
+            );
+        }
+    };
+    // Reap any finished worker handles before spawning a new one.
+    workers.retain(|h| !h.is_finished());
+
+    let sink_c = Arc::clone(sink);
+    let inflight_c = Arc::clone(inflight);
+    let worker_key = key.clone();
+    let worker_id = id.clone();
+    let worker_log_method = log_method.clone();
+    let handle = spawn_worker(Box::new(move || {
+        let outcome = execute_tool_call(call, Some(&token));
+        inflight_c.unregister(&worker_key);
+        // Per MCP 2025-06-18, do not emit a response for a cancelled request.
+        if token.is_cancelled() {
+            return;
+        }
+        let resp = outcome.to_rpc_response(worker_id);
+        let _ = sink_c.send(
+            &resp,
+            &worker_log_method,
+            outcome.request_id.as_deref(),
+            outcome.operation_id.as_deref(),
+            outcome.error_code.as_deref(),
+            Some(start.elapsed().as_millis() as u64),
+        );
+    }));
+    match handle {
+        Ok(h) => {
+            workers.push(h);
+            true
+        }
+        Err(spawn_err) => {
+            inflight.unregister(&key);
+            let err = PatmatError::new(
+                ErrorCode::InternalError,
+                format!("failed to start async MCP worker for {tool_name}: {spawn_err}"),
+            )
+            .with_stage("mcp")
+            .with_recovery(ErrorRecovery::Waitable)
+            .with_retry_safe(true)
+            .with_next_step("Wait briefly and retry the tool call.");
+            let outcome = ToolOutcome::err(&err);
+            let resp = outcome.to_rpc_response(id);
+            sink.send(
+                &resp,
+                &log_method,
+                outcome.request_id.as_deref(),
+                outcome.operation_id.as_deref(),
+                outcome.error_code.as_deref(),
+                Some(start.elapsed().as_millis() as u64),
+            )
         }
     }
 }
@@ -395,117 +500,73 @@ pub fn run_stdio(mode: McpMode) -> i32 {
                     break;
                 }
             }
-            Some("tools/call") => {
-                match prepare_tool_call(&mode, &mut mgmt_session, &params) {
-                    PreparedCall::RpcError { code, message, tag } => {
-                        let resp = json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "error": { "code": code, "message": message },
-                        });
-                        if !sink.send(
-                            &resp,
-                            "tools/call",
-                            None,
-                            None,
-                            Some(tag),
-                            Some(start.elapsed().as_millis() as u64),
-                        ) {
-                            break;
-                        }
-                    }
-                    PreparedCall::ImmediateOutcome { tool_name, outcome } => {
-                        let log_method = format!("tools/call:{tool_name}");
-                        let resp = outcome.to_rpc_response(id);
-                        if !sink.send(
-                            &resp,
-                            &log_method,
-                            outcome.request_id.as_deref(),
-                            outcome.operation_id.as_deref(),
-                            outcome.error_code.as_deref(),
-                            Some(start.elapsed().as_millis() as u64),
-                        ) {
-                            break;
-                        }
-                    }
-                    PreparedCall::Sync(call) => {
-                        let log_method = format!("tools/call:{}", call.name());
-                        let outcome = execute_tool_call(call, None);
-                        if matches!(
-                            outcome.error_code.as_deref(),
-                            Some("credential_revoked" | "auth_denied")
-                        ) {
-                            mgmt_session = None;
-                        }
-                        let resp = outcome.to_rpc_response(id);
-                        if !sink.send(
-                            &resp,
-                            &log_method,
-                            outcome.request_id.as_deref(),
-                            outcome.operation_id.as_deref(),
-                            outcome.error_code.as_deref(),
-                            Some(start.elapsed().as_millis() as u64),
-                        ) {
-                            break;
-                        }
-                    }
-                    PreparedCall::AsyncWait(call) => {
-                        let key = canonical_id_key(&id);
-                        let token = match inflight.register(&key) {
-                            Ok(t) => t,
-                            Err(err) => {
-                                let outcome = ToolOutcome::err(&err);
-                                let log_method = format!("tools/call:{}", call.name());
-                                let resp = outcome.to_rpc_response(id);
-                                if !sink.send(
-                                    &resp,
-                                    &log_method,
-                                    None,
-                                    None,
-                                    outcome.error_code.as_deref(),
-                                    Some(start.elapsed().as_millis() as u64),
-                                ) {
-                                    break;
-                                }
-                                continue;
-                            }
-                        };
-                        // Reap any finished worker handles before spawning a new one.
-                        workers.retain(|h| !h.is_finished());
-
-                        let sink_c = Arc::clone(&sink);
-                        let inflight_c = Arc::clone(&inflight);
-                        let worker_key = key.clone();
-                        let handle =
-                            thread::Builder::new()
-                                .name("mcp-wait".into())
-                                .spawn(move || {
-                                    let log_method = format!("tools/call:{}", call.name());
-                                    let outcome = execute_tool_call(call, Some(&token));
-                                    inflight_c.unregister(&worker_key);
-                                    // Per MCP 2025-06-18, do not emit a response for a cancelled request.
-                                    if token.is_cancelled() {
-                                        return;
-                                    }
-                                    let resp = outcome.to_rpc_response(id);
-                                    let _ = sink_c.send(
-                                        &resp,
-                                        &log_method,
-                                        outcome.request_id.as_deref(),
-                                        outcome.operation_id.as_deref(),
-                                        outcome.error_code.as_deref(),
-                                        Some(start.elapsed().as_millis() as u64),
-                                    );
-                                });
-                        match handle {
-                            Ok(h) => workers.push(h),
-                            Err(_) => {
-                                inflight.unregister(&key);
-                            }
-                        }
+            Some("tools/call") => match prepare_tool_call(&mode, &mut mgmt_session, &params) {
+                PreparedCall::RpcError { code, message, tag } => {
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": code, "message": message },
+                    });
+                    if !sink.send(
+                        &resp,
+                        "tools/call",
+                        None,
+                        None,
+                        Some(tag),
+                        Some(start.elapsed().as_millis() as u64),
+                    ) {
+                        break;
                     }
                 }
-            }
+                PreparedCall::ImmediateOutcome { tool_name, outcome } => {
+                    let log_method = format!("tools/call:{tool_name}");
+                    let resp = outcome.to_rpc_response(id);
+                    if !sink.send(
+                        &resp,
+                        &log_method,
+                        outcome.request_id.as_deref(),
+                        outcome.operation_id.as_deref(),
+                        outcome.error_code.as_deref(),
+                        Some(start.elapsed().as_millis() as u64),
+                    ) {
+                        break;
+                    }
+                }
+                PreparedCall::Sync(call) => {
+                    let log_method = format!("tools/call:{}", call.name());
+                    let outcome = execute_tool_call(call, None);
+                    if matches!(
+                        outcome.error_code.as_deref(),
+                        Some("credential_revoked" | "auth_denied")
+                    ) {
+                        mgmt_session = None;
+                    }
+                    let resp = outcome.to_rpc_response(id);
+                    if !sink.send(
+                        &resp,
+                        &log_method,
+                        outcome.request_id.as_deref(),
+                        outcome.operation_id.as_deref(),
+                        outcome.error_code.as_deref(),
+                        Some(start.elapsed().as_millis() as u64),
+                    ) {
+                        break;
+                    }
+                }
+                PreparedCall::AsyncWait(call) => {
+                    if !dispatch_async_call_with(
+                        &sink,
+                        &inflight,
+                        &mut workers,
+                        id,
+                        start,
+                        call,
+                        |job| thread::Builder::new().name("mcp-wait".into()).spawn(job),
+                    ) {
+                        break;
+                    }
+                }
+            },
             other => {
                 let resp = json!({
                     "jsonrpc": "2.0",
@@ -728,15 +789,36 @@ enum ParsedManagementTool {
 }
 
 enum ParsedTool {
-    Who { as_json: bool },
+    Me,
+    Who {
+        as_json: bool,
+        args: WhoArgs,
+    },
     Card(CardArgs),
-    Ask { args: AskArgs, wait_seconds: u64 },
+    Ask {
+        args: AskArgs,
+        wait_seconds: u64,
+    },
     Reply(ReplyArgs),
     GetResult(GetResultArgs),
     Tell(TellArgs),
-    Spawn(SpawnArgs),
+    Spawn {
+        args: SpawnArgs,
+        wait_seconds: u64,
+    },
+    Steer(SteerArgs),
+    Stop(StopArgs),
     Dismiss(DismissArgs),
-    Doctor { no_start: bool },
+    ReleaseReservation(ReleaseReservationArgs),
+    Peek(PeekArgs),
+    Answer(AnswerArgs),
+    Doctor {
+        no_start: bool,
+    },
+    ListPresets {
+        scope: PresetScopeFilter,
+        validate: bool,
+    },
 }
 
 fn extract_codex_thread_id(params: &Map<String, Value>) -> Option<String> {
@@ -924,13 +1006,7 @@ fn prepare_ordinary_tool_call(name_str: &str, params_obj: &Map<String, Value>) -
         }
     };
 
-    let is_wait = matches!(
-        parsed,
-        ParsedTool::Ask { wait_seconds, .. } if wait_seconds > 0
-    ) || matches!(
-        parsed,
-        ParsedTool::GetResult(ref a) if a.wait_seconds > 0
-    );
+    let is_wait = is_async_ordinary_tool(&parsed);
 
     let call = ToolCall::Ordinary(OrdinaryToolCall {
         name: tool_name,
@@ -943,6 +1019,17 @@ fn prepare_ordinary_tool_call(name_str: &str, params_obj: &Map<String, Value>) -
     } else {
         PreparedCall::Sync(call)
     }
+}
+
+fn is_async_ordinary_tool(parsed: &ParsedTool) -> bool {
+    matches!(
+        parsed,
+        ParsedTool::Ask { wait_seconds, .. } if *wait_seconds > 0
+    ) || matches!(
+        parsed,
+        ParsedTool::GetResult(a) if a.wait_seconds > 0
+    ) || matches!(parsed, ParsedTool::Spawn { .. })
+        || matches!(parsed, ParsedTool::Stop(_))
 }
 
 fn parse_mcp_wait_seconds(tool: &str, v: &Value) -> Result<u64, PatmatError> {
@@ -971,8 +1058,23 @@ fn parse_tool_arguments(
     map: Map<String, Value>,
 ) -> Result<ParsedTool, PatmatError> {
     match tool_name {
+        "me" => {
+            if let Some((k, _)) = map.into_iter().next() {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("me: unknown argument {k}"),
+                )
+                .with_stage("mcp"));
+            }
+            Ok(ParsedTool::Me)
+        }
         "who" => {
             let mut as_json = false;
+            let mut query_terms: Vec<String> = Vec::new();
+            let mut explicit_scope: Option<RosterScope> = None;
+            let mut peers = false;
+            let mut mine = false;
+            let mut orphans = false;
             for (k, v) in map {
                 match k.as_str() {
                     "json" => match v {
@@ -986,6 +1088,80 @@ fn parse_tool_arguments(
                             .with_stage("mcp"));
                         }
                     },
+                    "query" => match v {
+                        Value::Null => {}
+                        Value::String(s) => {
+                            let trimmed = s.trim();
+                            if !trimmed.is_empty() {
+                                query_terms =
+                                    trimmed.split_whitespace().map(str::to_string).collect();
+                            }
+                        }
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "who: query must be a string",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "scope" => match v {
+                        Value::Null => {}
+                        Value::String(s) => match s.as_str() {
+                            "all" => explicit_scope = Some(RosterScope::All),
+                            "peers" => explicit_scope = Some(RosterScope::Peers),
+                            "mine" => explicit_scope = Some(RosterScope::Mine),
+                            other => {
+                                return Err(PatmatError::new(
+                                    ErrorCode::InvalidArgument,
+                                    format!(
+                                        "who: invalid scope \"{other}\"; expected \"all\", \"peers\", or \"mine\""
+                                    ),
+                                )
+                                .with_stage("mcp"));
+                            }
+                        },
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "who: scope must be a string",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "peers" => match v {
+                        Value::Null => {}
+                        Value::Bool(b) => peers = b,
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "who: peers must be a boolean",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "mine" => match v {
+                        Value::Null => {}
+                        Value::Bool(b) => mine = b,
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "who: mine must be a boolean",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "orphans" => match v {
+                        Value::Null => {}
+                        Value::Bool(b) => orphans = b,
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "who: orphans must be a boolean",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
                     other => {
                         return Err(PatmatError::new(
                             ErrorCode::InvalidArgument,
@@ -995,7 +1171,44 @@ fn parse_tool_arguments(
                     }
                 }
             }
-            Ok(ParsedTool::Who { as_json })
+            if peers && mine {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "who: peers and mine cannot both be true",
+                )
+                .with_stage("mcp"));
+            }
+            let bool_scope = if peers {
+                Some(RosterScope::Peers)
+            } else if mine {
+                Some(RosterScope::Mine)
+            } else {
+                None
+            };
+            let scope = match (explicit_scope, bool_scope) {
+                (Some(a), Some(b)) if a != b => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "who: scope=\"{}\" conflicts with {}",
+                            a.as_str(),
+                            b.as_str()
+                        ),
+                    )
+                    .with_stage("mcp"));
+                }
+                (Some(a), _) => a,
+                (None, Some(b)) => b,
+                (None, None) => RosterScope::All,
+            };
+            Ok(ParsedTool::Who {
+                as_json,
+                args: WhoArgs {
+                    query: query_terms,
+                    scope,
+                    orphans,
+                },
+            })
         }
         "card" => {
             let mut card_args = CardArgs::default();
@@ -1025,6 +1238,24 @@ fn parse_tool_arguments(
                             _ => unreachable!(),
                         }
                     }
+                    "remember" | "forget" => {
+                        let b = match v {
+                            Value::Null => continue,
+                            Value::Bool(b) => b,
+                            _ => {
+                                return Err(PatmatError::new(
+                                    ErrorCode::InvalidArgument,
+                                    format!("card: {k} must be a boolean"),
+                                )
+                                .with_stage("mcp"));
+                            }
+                        };
+                        if k == "remember" {
+                            card_args.remember = b;
+                        } else {
+                            card_args.forget = b;
+                        }
+                    }
                     other => {
                         return Err(PatmatError::new(
                             ErrorCode::InvalidArgument,
@@ -1033,6 +1264,13 @@ fn parse_tool_arguments(
                         .with_stage("mcp"));
                     }
                 }
+            }
+            if card_args.remember && card_args.forget {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "card: remember and forget cannot both be true",
+                )
+                .with_stage("mcp"));
             }
             Ok(ParsedTool::Card(card_args))
         }
@@ -1186,6 +1424,8 @@ fn parse_tool_arguments(
         "get_result" => {
             let mut id: Option<String> = None;
             let mut operation_id: Option<String> = None;
+            let mut child: Option<String> = None;
+            let mut turn: Option<i64> = None;
             let mut wait_seconds: u64 = 0;
             for (k, v) in map {
                 match k.as_str() {
@@ -1211,6 +1451,44 @@ fn parse_tool_arguments(
                             .with_stage("mcp"));
                         }
                     },
+                    "child" => match v {
+                        Value::Null => {}
+                        Value::String(s) if !s.trim().is_empty() => child = Some(s),
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "get_result: child must be a non-empty string",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "turn" => match v {
+                        Value::Null => {}
+                        Value::Number(n) => {
+                            let Some(u) = n.as_u64() else {
+                                return Err(PatmatError::new(
+                                    ErrorCode::InvalidArgument,
+                                    "get_result: turn must be an integer >= 1",
+                                )
+                                .with_stage("mcp"));
+                            };
+                            if u == 0 || u > i64::MAX as u64 {
+                                return Err(PatmatError::new(
+                                    ErrorCode::InvalidArgument,
+                                    "get_result: turn must be an integer >= 1",
+                                )
+                                .with_stage("mcp"));
+                            }
+                            turn = Some(u as i64);
+                        }
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "get_result: turn must be an integer >= 1",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
                     "wait_seconds" => {
                         wait_seconds = parse_mcp_wait_seconds("get_result", &v)?;
                     }
@@ -1223,30 +1501,45 @@ fn parse_tool_arguments(
                     }
                 }
             }
-            match (id.as_deref(), operation_id.as_deref()) {
-                (Some(req_id), None) => {
-                    validate_opaque_id(req_id)?;
-                }
-                (None, Some(op_id)) => {
-                    if !is_id(IdKind::Operation, op_id) {
-                        return Err(PatmatError::new(
-                            ErrorCode::InvalidArgument,
-                            format!("get_result: invalid operation_id {op_id}"),
-                        )
-                        .with_stage("mcp"));
-                    }
-                }
-                (Some(_), Some(_)) => {
+            if turn.is_some() && child.is_none() {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "get_result: \"turn\" requires \"child\"",
+                )
+                .with_stage("mcp"));
+            }
+            let selector_count = usize::from(id.is_some())
+                + usize::from(operation_id.is_some())
+                + usize::from(child.is_some());
+            if selector_count == 0 {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "get_result requires one of \"id\", \"operation_id\", or \"child\"",
+                )
+                .with_stage("mcp"));
+            }
+            if selector_count > 1 {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "get_result accepts only one of \"id\", \"operation_id\", or \"child\"",
+                )
+                .with_stage("mcp"));
+            }
+            if let Some(req_id) = id.as_deref() {
+                validate_opaque_id(req_id)?;
+            } else if let Some(op_id) = operation_id.as_deref() {
+                if !is_id(IdKind::Operation, op_id) {
                     return Err(PatmatError::new(
                         ErrorCode::InvalidArgument,
-                        "get_result accepts either \"id\" or \"operation_id\", not both",
+                        format!("get_result: invalid operation_id {op_id}"),
                     )
                     .with_stage("mcp"));
                 }
-                (None, None) => {
+            } else if let Some(child_sel) = child.as_deref() {
+                if child_sel.starts_with('-') || child_sel.contains('\0') {
                     return Err(PatmatError::new(
                         ErrorCode::InvalidArgument,
-                        "get_result requires either \"id\" or \"operation_id\"",
+                        format!("get_result: invalid child selector {child_sel}"),
                     )
                     .with_stage("mcp"));
                 }
@@ -1254,6 +1547,8 @@ fn parse_tool_arguments(
             Ok(ParsedTool::GetResult(GetResultArgs {
                 id,
                 operation_id,
+                child,
+                turn,
                 wait_seconds,
             }))
         }
@@ -1306,7 +1601,19 @@ fn parse_tool_arguments(
             Ok(ParsedTool::Tell(TellArgs { to, body }))
         }
         "spawn" => {
-            const ALLOWED: &[&str] = &["kind", "name", "full_name", "cwd", "role", "args"];
+            const ALLOWED: &[&str] = &[
+                "kind",
+                "preset",
+                "name",
+                "full_name",
+                "cwd",
+                "role",
+                "args",
+                "prompt",
+                "subject",
+                "no_prompt",
+                "wait_seconds",
+            ];
             for k in map.keys() {
                 if !ALLOWED.contains(&k.as_str()) {
                     return Err(PatmatError::new(
@@ -1316,16 +1623,6 @@ fn parse_tool_arguments(
                     .with_stage("mcp"));
                 }
             }
-            let kind = match map.get("kind").and_then(Value::as_str) {
-                Some(s) if !s.is_empty() => s.to_string(),
-                _ => {
-                    return Err(PatmatError::new(
-                        ErrorCode::InvalidArgument,
-                        "spawn requires a non-empty string \"kind\"",
-                    )
-                    .with_stage("mcp"));
-                }
-            };
             let opt_str = |key: &str| -> Result<Option<String>, PatmatError> {
                 match map.get(key) {
                     None | Some(Value::Null) => Ok(None),
@@ -1338,10 +1635,58 @@ fn parse_tool_arguments(
                     .with_stage("mcp")),
                 }
             };
+            let kind_opt = opt_str("kind")?;
+            let preset = opt_str("preset")?;
+            if kind_opt.is_none() && preset.is_none() {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "spawn requires a non-empty string \"kind\" or \"preset\"",
+                )
+                .with_stage("mcp"));
+            }
+            let kind = kind_opt.unwrap_or_default();
             let name = opt_str("name")?;
             let full_name = opt_str("full_name")?;
             let cwd = opt_str("cwd")?;
             let role = opt_str("role")?;
+            let prompt = opt_str("prompt")?;
+            let subject = opt_str("subject")?;
+            let no_prompt = match map.get("no_prompt") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "spawn: no_prompt must be a boolean",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            let wait_seconds = match map.get("wait_seconds") {
+                None | Some(Value::Null) => 0,
+                Some(v) => parse_mcp_wait_seconds("spawn", v)?,
+            };
+            if no_prompt && prompt.is_some() {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "spawn: cannot combine \"no_prompt\" with \"prompt\"",
+                )
+                .with_stage("mcp"));
+            }
+            if subject.is_some() && prompt.is_none() {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "spawn: \"subject\" requires \"prompt\"",
+                )
+                .with_stage("mcp"));
+            }
+            if wait_seconds > 0 && prompt.is_none() {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "spawn: \"wait_seconds\" > 0 requires \"prompt\"",
+                )
+                .with_stage("mcp"));
+            }
             let cli_args = match map.get("args") {
                 None | Some(Value::Null) => Vec::new(),
                 Some(Value::Array(arr)) => {
@@ -1366,17 +1711,190 @@ fn parse_tool_arguments(
                     .with_stage("mcp"));
                 }
             };
-            Ok(ParsedTool::Spawn(SpawnArgs {
-                kind,
-                name,
-                full_name,
-                cwd,
-                role,
-                args: cli_args,
+            Ok(ParsedTool::Spawn {
+                args: SpawnArgs {
+                    kind,
+                    preset,
+                    name,
+                    full_name,
+                    cwd,
+                    role,
+                    args: cli_args,
+                    prompt,
+                    subject,
+                    no_prompt,
+                },
+                wait_seconds,
+            })
+        }
+        "steer" => {
+            const ALLOWED: &[&str] = &["child", "body", "turn"];
+            for k in map.keys() {
+                if !ALLOWED.contains(&k.as_str()) {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("steer: unknown argument {k}"),
+                    )
+                    .with_stage("mcp"));
+                }
+            }
+            let child = match map.get("child").and_then(Value::as_str) {
+                Some(s) if !s.trim().is_empty() => s.to_string(),
+                _ => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "steer requires a non-empty string \"child\"",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            let body = match map.get("body").and_then(Value::as_str) {
+                Some(s) => s.to_string(),
+                None => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidBody,
+                        "steer requires a string \"body\"",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            let turn = match map.get("turn") {
+                None | Some(Value::Null) => None,
+                Some(Value::Number(n)) => {
+                    let Some(u) = n.as_u64() else {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            "steer: turn must be an integer >= 1",
+                        )
+                        .with_stage("mcp"));
+                    };
+                    if u == 0 || u > i64::MAX as u64 {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            "steer: turn must be an integer >= 1",
+                        )
+                        .with_stage("mcp"));
+                    }
+                    Some(u as i64)
+                }
+                Some(_) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "steer: turn must be an integer >= 1",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            Ok(ParsedTool::Steer(SteerArgs { child, turn, body }))
+        }
+        "stop" => {
+            const ALLOWED: &[&str] = &["child", "turn", "abandon", "timeout_seconds"];
+            for k in map.keys() {
+                if !ALLOWED.contains(&k.as_str()) {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("stop: unknown argument {k}"),
+                    )
+                    .with_stage("mcp"));
+                }
+            }
+            let child = match map.get("child").and_then(Value::as_str) {
+                Some(s) if !s.trim().is_empty() => s.to_string(),
+                _ => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "stop requires a non-empty string \"child\"",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            let turn = match map.get("turn") {
+                None | Some(Value::Null) => None,
+                Some(Value::Number(n)) => {
+                    let Some(u) = n.as_u64() else {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            "stop: turn must be an integer >= 1",
+                        )
+                        .with_stage("mcp"));
+                    };
+                    if u == 0 || u > i64::MAX as u64 {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            "stop: turn must be an integer >= 1",
+                        )
+                        .with_stage("mcp"));
+                    }
+                    Some(u as i64)
+                }
+                Some(_) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "stop: turn must be an integer >= 1",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            let abandon = match map.get("abandon") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "stop: abandon must be a boolean",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            if abandon && turn.is_none() {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "stop: \"abandon\" requires \"turn\"",
+                )
+                .with_stage("mcp"));
+            }
+            let timeout_seconds = match map.get("timeout_seconds") {
+                None | Some(Value::Null) => None,
+                Some(Value::Number(n)) => {
+                    let Some(u) = n.as_u64() else {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "stop: timeout_seconds must be an integer between 1 and {MAX_STOP_TIMEOUT_SECONDS}"
+                            ),
+                        )
+                        .with_stage("mcp"));
+                    };
+                    if u == 0 || u > MAX_STOP_TIMEOUT_SECONDS {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "stop: timeout_seconds must be between 1 and {MAX_STOP_TIMEOUT_SECONDS}"
+                            ),
+                        )
+                        .with_stage("mcp"));
+                    }
+                    Some(u)
+                }
+                Some(_) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "stop: timeout_seconds must be an integer between 1 and {MAX_STOP_TIMEOUT_SECONDS}"
+                        ),
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            Ok(ParsedTool::Stop(StopArgs {
+                child,
+                turn,
+                abandon,
+                timeout_seconds,
             }))
         }
         "dismiss" => {
-            const ALLOWED: &[&str] = &["full_name", "force"];
+            const ALLOWED: &[&str] = &["full_name", "reservation_id", "force"];
             for k in map.keys() {
                 if !ALLOWED.contains(&k.as_str()) {
                     return Err(PatmatError::new(
@@ -1386,16 +1904,20 @@ fn parse_tool_arguments(
                     .with_stage("mcp"));
                 }
             }
-            let full_name = match map.get("full_name").and_then(Value::as_str) {
-                Some(s) if !s.is_empty() => s.to_string(),
-                _ => {
-                    return Err(PatmatError::new(
+            let opt_str = |key: &str| -> Result<Option<String>, PatmatError> {
+                match map.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::String(s)) if s.is_empty() => Ok(None),
+                    Some(Value::String(s)) => Ok(Some(s.clone())),
+                    Some(_) => Err(PatmatError::new(
                         ErrorCode::InvalidArgument,
-                        "dismiss requires a non-empty string \"full_name\"",
+                        format!("dismiss: {key} must be a string"),
                     )
-                    .with_stage("mcp"));
+                    .with_stage("mcp")),
                 }
             };
+            let full_name = opt_str("full_name")?;
+            let reservation_id = opt_str("reservation_id")?;
             let force = match map.get("force") {
                 None | Some(Value::Null) => false,
                 Some(Value::Bool(b)) => *b,
@@ -1407,7 +1929,132 @@ fn parse_tool_arguments(
                     .with_stage("mcp"));
                 }
             };
-            Ok(ParsedTool::Dismiss(DismissArgs { full_name, force }))
+            match (full_name, reservation_id) {
+                (Some(_), Some(_)) => Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "dismiss: cannot combine \"full_name\" with \"reservation_id\"",
+                )
+                .with_stage("mcp")),
+                (Some(full_name), None) => {
+                    Ok(ParsedTool::Dismiss(DismissArgs { full_name, force }))
+                }
+                (None, Some(reservation_id)) => {
+                    Ok(ParsedTool::ReleaseReservation(ReleaseReservationArgs {
+                        reservation_id,
+                        force,
+                    }))
+                }
+                (None, None) => Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "dismiss requires a non-empty string \"full_name\" or \"reservation_id\"",
+                )
+                .with_stage("mcp")),
+            }
+        }
+        "peek" => {
+            const ALLOWED: &[&str] = &["child", "lines"];
+            for k in map.keys() {
+                if !ALLOWED.contains(&k.as_str()) {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("peek: unknown argument {k}"),
+                    )
+                    .with_stage("mcp"));
+                }
+            }
+            let child = match map.get("child").and_then(Value::as_str) {
+                Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+                _ => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "peek requires a non-empty string \"child\"",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            let lines = match map.get("lines") {
+                None | Some(Value::Null) => None,
+                Some(Value::Number(n)) => {
+                    let Some(u) = n.as_u64() else {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "peek: lines must be an integer between {PEEK_MIN_LINES} and {PEEK_MAX_LINES}"
+                            ),
+                        )
+                        .with_stage("mcp"));
+                    };
+                    let parsed = usize::try_from(u).map_err(|_| {
+                        PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "peek: lines must be between {PEEK_MIN_LINES} and {PEEK_MAX_LINES}"
+                            ),
+                        )
+                        .with_stage("mcp")
+                    })?;
+                    validate_peek_lines(Some(parsed))?;
+                    Some(parsed)
+                }
+                Some(_) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "peek: lines must be an integer between {PEEK_MIN_LINES} and {PEEK_MAX_LINES}"
+                        ),
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            Ok(ParsedTool::Peek(PeekArgs { child, lines }))
+        }
+        "answer" => {
+            const ALLOWED: &[&str] = &["child", "prompt_id", "choice"];
+            for k in map.keys() {
+                if !ALLOWED.contains(&k.as_str()) {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("answer: unknown argument {k}"),
+                    )
+                    .with_stage("mcp"));
+                }
+            }
+            let child = match map.get("child").and_then(Value::as_str) {
+                Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+                _ => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "answer requires a non-empty string \"child\"",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            let prompt_id = match map.get("prompt_id").and_then(Value::as_str) {
+                Some(s) if is_id(IdKind::Prompt, s.trim()) => s.trim().to_string(),
+                _ => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidId,
+                        "answer requires a valid string \"prompt_id\" (prm_<32 hex>)",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            let raw_choice = match map.get("choice").and_then(Value::as_str) {
+                Some(s) => s,
+                None => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "answer requires a non-empty string \"choice\" from peek allowed_actions",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            let choice = normalize_structured_choice(raw_choice)?;
+            Ok(ParsedTool::Answer(AnswerArgs {
+                child,
+                prompt_id,
+                choice,
+            }))
         }
         "doctor" => {
             let mut no_start = false;
@@ -1434,6 +2081,55 @@ fn parse_tool_arguments(
                 }
             }
             Ok(ParsedTool::Doctor { no_start })
+        }
+        "list_presets" => {
+            let mut scope = PresetScopeFilter::All;
+            let mut validate = false;
+            for (k, v) in map {
+                match k.as_str() {
+                    "scope" => match v {
+                        Value::Null => {}
+                        Value::String(s) => {
+                            let Some(parsed) = PresetScopeFilter::parse(&s) else {
+                                return Err(PatmatError::new(
+                                    ErrorCode::InvalidArgument,
+                                    format!(
+                                        "list_presets: invalid scope '{s}' (expected main, sub, or all)"
+                                    ),
+                                )
+                                .with_stage("mcp"));
+                            };
+                            scope = parsed;
+                        }
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "list_presets: scope must be a string (main, sub, or all)",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "validate" => match v {
+                        Value::Null => {}
+                        Value::Bool(b) => validate = b,
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "list_presets: validate must be a boolean",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    other => {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("list_presets: unknown argument {other}"),
+                        )
+                        .with_stage("mcp"));
+                    }
+                }
+            }
+            Ok(ParsedTool::ListPresets { scope, validate })
         }
         _ => Err(PatmatError::new(
             ErrorCode::InvalidArgument,
@@ -1526,7 +2222,16 @@ fn parse_management_tool_arguments(
             })
         }
         "get_result" => match parse_tool_arguments("get_result", map)? {
-            ParsedTool::GetResult(args) => Ok(ParsedManagementTool::GetResult(args)),
+            ParsedTool::GetResult(args) => {
+                if args.child.is_some() || args.turn.is_some() {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "get_result: management clients do not support \"child\" or \"turn\"; query by \"id\" or \"operation_id\"",
+                    )
+                    .with_stage("mcp"));
+                }
+                Ok(ParsedManagementTool::GetResult(args))
+            }
             _ => unreachable!(),
         },
         _ => Err(PatmatError::new(
@@ -1578,6 +2283,8 @@ fn execute_management_tool(call: ManagementToolCall, cancel: Option<&CancelToken
             let get_args = GetResultArgs {
                 id: Some(ask_res.record.id.clone()),
                 operation_id: None,
+                child: None,
+                turn: None,
                 wait_seconds,
             };
             run_mcp_manage_get_result(call.auth, get_args, Some(&ask_res.record), cancel)
@@ -1621,25 +2328,56 @@ fn run_mcp_manage_get_result(
     }
 }
 
+fn append_mcp_warnings(base: String, warnings: &[String]) -> String {
+    if warnings.is_empty() {
+        return base;
+    }
+    let mut out = base;
+    for w in warnings {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("Note: ");
+        out.push_str(w);
+    }
+    out
+}
+
 fn execute_ordinary_tool(call: OrdinaryToolCall, cancel: Option<&CancelToken>) -> ToolOutcome {
     match call.parsed {
-        ParsedTool::Who { as_json } => match fetch_who(ClientKind::Mcp, call.thread_override) {
+        ParsedTool::Me => match fetch_me(ClientKind::Mcp, call.thread_override) {
             Ok(res) => {
-                let text = format_who_output(&res, as_json);
-                let data = json!({
-                    "agents": res.agents,
-                    "me": res.me,
-                    "session": res.session,
-                });
-                ToolOutcome::ok(text, data, Vec::new())
+                let home = std::env::var("HOME").unwrap_or_default();
+                let text = append_mcp_warnings(res.render_text(&home), &res.warnings);
+                let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                ToolOutcome::ok(text, data, res.warnings)
             }
             Err(err) => ToolOutcome::err(&err),
         },
+        ParsedTool::Who { as_json, args } => {
+            let rich = args.has_filters() || args.orphans;
+            match fetch_who(ClientKind::Mcp, call.thread_override, args) {
+                Ok(res) => {
+                    let text = format_who_output(&res, as_json);
+                    let data = if rich {
+                        serde_json::to_value(&res).unwrap_or(Value::Null)
+                    } else {
+                        json!({
+                            "agents": res.agents,
+                            "me": res.me,
+                            "session": res.session,
+                        })
+                    };
+                    ToolOutcome::ok(text, data, res.warnings)
+                }
+                Err(err) => ToolOutcome::err(&err),
+            }
+        }
         ParsedTool::Card(args) => match call_card(ClientKind::Mcp, call.thread_override, args) {
             Ok(res) => {
-                let text = res.cli_line();
+                let text = append_mcp_warnings(res.cli_line(), &res.warnings);
                 let data = serde_json::to_value(&res).unwrap_or(Value::Null);
-                ToolOutcome::ok(text, data, Vec::new())
+                ToolOutcome::ok(text, data, res.warnings)
             }
             Err(err) => ToolOutcome::err(&err),
         },
@@ -1650,12 +2388,34 @@ fn execute_ordinary_tool(call: OrdinaryToolCall, cancel: Option<&CancelToken>) -
                     let err = err.normalized();
                     // MF-19a / F9 / Q20 L1862: Match CLI `--json` parity by attaching the durable
                     // `RequestRecord` in `structuredContent.data` on exit 6/7 persisted failures.
+                    // Phase 2 #27 AC2: for managed sub-agent turns (`turn.is_some()`), when
+                    // `wait_seconds > 0` hits `delivery_unknown`, continue observing late explicit
+                    // replies without resending (ordinary peer asks preserve Phase 1 ruling #221).
                     if let Some(record) = lookup_durable_ask_record(
                         ClientKind::Mcp,
-                        call.thread_override,
+                        call.thread_override.clone(),
                         &err,
                         cancel,
                     ) {
+                        if wait_seconds > 0
+                            && err.code == ErrorCode::DeliveryUnknown
+                            && record.turn.is_some()
+                        {
+                            let get_args = GetResultArgs {
+                                id: Some(record.id.clone()),
+                                operation_id: None,
+                                child: None,
+                                turn: None,
+                                wait_seconds,
+                            };
+                            return run_mcp_get_result(
+                                call.thread_override,
+                                get_args,
+                                Some(&record),
+                                Vec::new(),
+                                cancel,
+                            );
+                        }
                         let data = serde_json::to_value(&record).unwrap_or(Value::Null);
                         let text = format!("{}\n{}", record.render_text(), err.cli_text());
                         return ToolOutcome::err_with_data(text, data, &err);
@@ -1664,19 +2424,22 @@ fn execute_ordinary_tool(call: OrdinaryToolCall, cancel: Option<&CancelToken>) -
                 }
             };
             if wait_seconds == 0 {
-                let text = ask_res.cli_line();
+                let text = append_mcp_warnings(ask_res.cli_line(), &ask_res.warnings);
                 let data = serde_json::to_value(&ask_res.record).unwrap_or(Value::Null);
-                return ToolOutcome::ok(text, data, Vec::new());
+                return ToolOutcome::ok(text, data, ask_res.warnings);
             }
             let get_args = GetResultArgs {
                 id: Some(ask_res.record.id.clone()),
                 operation_id: None,
+                child: None,
+                turn: None,
                 wait_seconds,
             };
             run_mcp_get_result(
                 call.thread_override,
                 get_args,
                 Some(&ask_res.record),
+                ask_res.warnings,
                 cancel,
             )
         }
@@ -1688,20 +2451,126 @@ fn execute_ordinary_tool(call: OrdinaryToolCall, cancel: Option<&CancelToken>) -
             }
             Err(err) => ToolOutcome::err(&err),
         },
-        ParsedTool::GetResult(args) => run_mcp_get_result(call.thread_override, args, None, cancel),
+        ParsedTool::GetResult(args) => {
+            run_mcp_get_result(call.thread_override, args, None, Vec::new(), cancel)
+        }
         ParsedTool::Tell(args) => match call_tell(ClientKind::Mcp, call.thread_override, args) {
             Ok(res) => {
-                let text = res.cli_line();
+                let text = append_mcp_warnings(res.cli_line(), &res.warnings);
                 let data = serde_json::to_value(&res).unwrap_or(Value::Null);
-                ToolOutcome::ok(text, data, Vec::new())
+                ToolOutcome::ok(text, data, res.warnings)
             }
             Err(err) => ToolOutcome::err(&err),
         },
-        ParsedTool::Spawn(args) => match call_spawn(ClientKind::Mcp, call.thread_override, args) {
-            Ok(res) => {
-                let text = res.message.clone();
+        ParsedTool::Spawn { args, wait_seconds } => {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return ToolOutcome::err(
+                    &PatmatError::new(ErrorCode::IpcError, "spawn cancelled by client")
+                        .with_stage("mcp"),
+                );
+            }
+            let res = match call_spawn(ClientKind::Mcp, call.thread_override.clone(), args) {
+                Ok(r) => r,
+                Err(err) => return ToolOutcome::err(&err),
+            };
+            if wait_seconds == 0 {
                 let data = serde_json::to_value(&res).unwrap_or(Value::Null);
-                ToolOutcome::ok(text, data, Vec::new())
+                if let Some(ref stage_err) = res.initial_prompt_error {
+                    let err = stage_err.clone().normalized();
+                    let text = append_mcp_warnings(
+                        format!("{}\n{}", res.message, err.cli_text()),
+                        &res.warnings,
+                    );
+                    return ToolOutcome::err_with_data(text, data, &err);
+                }
+                let text = append_mcp_warnings(res.message.clone(), &res.warnings);
+                return ToolOutcome::ok(text, data, res.warnings);
+            }
+            if let Some(ref stage_err) = res.initial_prompt_error {
+                if stage_err.code != ErrorCode::DeliveryUnknown {
+                    let err = stage_err.clone().normalized();
+                    let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                    let text = append_mcp_warnings(
+                        format!("{}\n{}", res.message, err.cli_text()),
+                        &res.warnings,
+                    );
+                    return ToolOutcome::err_with_data(text, data, &err);
+                }
+            }
+            let Some(ask_id) = res.initial_ask_id.clone().filter(|s| !s.is_empty()) else {
+                let err = PatmatError::new(
+                    ErrorCode::NoReply,
+                    format!(
+                        "Spawned {}, but no initial ask ID was returned to wait on.",
+                        res.full_name
+                    ),
+                )
+                .with_stage("spawn")
+                .with_host(res.host.as_str())
+                .with_target(&res.pane_id)
+                .with_operation_id(&res.operation_id)
+                .with_recovery(ErrorRecovery::Terminal)
+                .with_retry_safe(false)
+                .normalized();
+                let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                return ToolOutcome::err_with_data(
+                    format!("{}\n{}", res.message, err.cli_text()),
+                    data,
+                    &err,
+                );
+            };
+            let get_args = GetResultArgs {
+                id: Some(ask_id),
+                operation_id: None,
+                child: None,
+                turn: None,
+                wait_seconds,
+            };
+            run_mcp_get_result(
+                call.thread_override,
+                get_args,
+                res.initial_ask.as_ref(),
+                res.warnings,
+                cancel,
+            )
+        }
+        ParsedTool::Steer(args) => match call_steer(ClientKind::Mcp, call.thread_override, args) {
+            Ok(res) => {
+                let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                match res.error {
+                    None => {
+                        let text = append_mcp_warnings(res.message, &res.warnings);
+                        ToolOutcome::ok(text, data, res.warnings)
+                    }
+                    Some(err) => {
+                        let err = err.normalized();
+                        let text = append_mcp_warnings(
+                            format!("{}\n{}", res.message, err.cli_text()),
+                            &res.warnings,
+                        );
+                        ToolOutcome::err_with_data(text, data, &err)
+                    }
+                }
+            }
+            Err(err) => ToolOutcome::err(&err),
+        },
+        ParsedTool::Stop(args) => match call_stop(ClientKind::Mcp, call.thread_override, args) {
+            Ok(res) => {
+                let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                match res.error {
+                    None => {
+                        let text = append_mcp_warnings(res.message, &res.warnings);
+                        ToolOutcome::ok(text, data, res.warnings)
+                    }
+                    Some(err) => {
+                        let err = err.normalized();
+                        let text = append_mcp_warnings(
+                            format!("{}\n{}", res.message, err.cli_text()),
+                            &res.warnings,
+                        );
+                        ToolOutcome::err_with_data(text, data, &err)
+                    }
+                }
             }
             Err(err) => ToolOutcome::err(&err),
         },
@@ -1711,6 +2580,39 @@ fn execute_ordinary_tool(call: OrdinaryToolCall, cancel: Option<&CancelToken>) -
                     let text = res.message.clone();
                     let data = serde_json::to_value(&res).unwrap_or(Value::Null);
                     ToolOutcome::ok(text, data, Vec::new())
+                }
+                Err(err) => ToolOutcome::err(&err),
+            }
+        }
+        ParsedTool::ReleaseReservation(args) => {
+            match call_release_reservation(ClientKind::Mcp, call.thread_override, args) {
+                Ok(res) => {
+                    let text = append_mcp_warnings(res.message.clone(), &res.warnings);
+                    let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                    ToolOutcome::ok(text, data, res.warnings)
+                }
+                Err(err) => ToolOutcome::err(&err),
+            }
+        }
+        ParsedTool::Peek(args) => match call_peek(ClientKind::Mcp, call.thread_override, args) {
+            Ok(res) => {
+                let text = res.render_text();
+                let warnings = res.warnings.clone();
+                let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                ToolOutcome::ok(text, data, warnings)
+            }
+            Err(err) => ToolOutcome::err(&err),
+        },
+        ParsedTool::Answer(args) => {
+            match call_answer(ClientKind::Mcp, call.thread_override, args) {
+                Ok(res) => {
+                    let text = res.render_text();
+                    let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                    if let Some(ref err) = res.error {
+                        ToolOutcome::err_with_data(format!("{text}\n{}", err.cli_text()), data, err)
+                    } else {
+                        ToolOutcome::ok(text, data, res.warnings)
+                    }
                 }
                 Err(err) => ToolOutcome::err(&err),
             }
@@ -1736,6 +2638,43 @@ fn execute_ordinary_tool(call: OrdinaryToolCall, cancel: Option<&CancelToken>) -
                 operation_id: None,
             }
         }
+        ParsedTool::ListPresets { scope, validate } => {
+            match call_presets(ClientKind::Mcp, call.thread_override, scope, validate) {
+                Ok(res) => {
+                    let text = render_presets_text(
+                        &res.config_path,
+                        res.config_exists,
+                        res.valid,
+                        res.scope,
+                        res.active_host,
+                        &res.presets,
+                        &res.clients,
+                        &res.issues,
+                        validate,
+                    );
+                    let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                    if res.valid {
+                        ToolOutcome::ok(text, data, res.warnings)
+                    } else {
+                        let err = res
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| {
+                                PatmatError::new(
+                                    ErrorCode::InvalidArgument,
+                                    format!("Invalid config {}", res.config_path),
+                                )
+                                .with_stage("config")
+                                .with_recovery(ErrorRecovery::NeedsUser)
+                                .with_retry_safe(false)
+                            })
+                            .normalized();
+                        ToolOutcome::err_with_data(text, data, &err)
+                    }
+                }
+                Err(err) => ToolOutcome::err(&err),
+            }
+        }
     }
 }
 
@@ -1743,13 +2682,17 @@ fn run_mcp_get_result(
     thread_override: Option<String>,
     args: GetResultArgs,
     known_record: Option<&RequestRecord>,
+    warnings: Vec<String>,
     cancel: Option<&CancelToken>,
 ) -> ToolOutcome {
     match call_get_result(ClientKind::Mcp, thread_override, args, cancel, || false) {
         CancellableCall::Ok(res) => {
             let data = serde_json::to_value(&res.record).unwrap_or(Value::Null);
             match res.error {
-                None => ToolOutcome::ok(res.record.render_text(), data, Vec::new()),
+                None => {
+                    let text = append_mcp_warnings(res.record.render_text(), &warnings);
+                    ToolOutcome::ok(text, data, warnings)
+                }
                 Some(err) => {
                     let err = err.normalized();
                     let text = format!("{}\n{}", res.record.render_text(), err.cli_text());
@@ -1873,8 +2816,325 @@ mod tests {
             ParsedTool::Card(args) => {
                 assert_eq!(args.name, None);
                 assert_eq!(args.role.as_deref(), Some("api"));
+                assert!(!args.remember);
+                assert!(!args.forget);
             }
             _ => panic!("expected ParsedTool::Card"),
         }
+
+        // #22: remember & forget boolean parsing and mutual exclusion
+        let mut bad_remember = Map::new();
+        bad_remember.insert("remember".into(), json!("yes"));
+        let Err(err) = parse_tool_arguments("card", bad_remember) else {
+            panic!("expected non-boolean remember to fail");
+        };
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+        let mut both_flags = Map::new();
+        both_flags.insert("remember".into(), json!(true));
+        both_flags.insert("forget".into(), json!(true));
+        let Err(err) = parse_tool_arguments("card", both_flags) else {
+            panic!("expected remember+forget together to fail");
+        };
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+        let mut rem_args = Map::new();
+        rem_args.insert("role".into(), json!("payments"));
+        rem_args.insert("remember".into(), json!(true));
+        rem_args.insert("forget".into(), Value::Null);
+        let Ok(ParsedTool::Card(parsed_rem)) = parse_tool_arguments("card", rem_args) else {
+            panic!("expected valid card remember args");
+        };
+        assert!(parsed_rem.remember);
+        assert!(!parsed_rem.forget);
+    }
+
+    #[test]
+    fn list_presets_and_spawn_preset_argument_validation() {
+        // Default `list_presets` succeeds with scope=all, validate=false
+        let Ok(ParsedTool::ListPresets { scope, validate }) =
+            parse_tool_arguments("list_presets", Map::new())
+        else {
+            panic!("expected ParsedTool::ListPresets");
+        };
+        assert_eq!(scope, PresetScopeFilter::All);
+        assert!(!validate);
+
+        // Invalid scope & unknown arg rejected
+        let mut bad_scope = Map::new();
+        bad_scope.insert("scope".into(), json!("invalid"));
+        assert!(parse_tool_arguments("list_presets", bad_scope).is_err());
+
+        let mut bad_key = Map::new();
+        bad_key.insert("unknown".into(), json!(true));
+        assert!(parse_tool_arguments("list_presets", bad_key).is_err());
+
+        // `spawn` accepts `preset` without `kind`, and rejects neither `kind` nor `preset`
+        assert!(parse_tool_arguments("spawn", Map::new()).is_err());
+        let mut preset_only = Map::new();
+        preset_only.insert("preset".into(), json!("review"));
+        let Ok(ParsedTool::Spawn {
+            args: spawn_args, ..
+        }) = parse_tool_arguments("spawn", preset_only)
+        else {
+            panic!("expected ParsedTool::Spawn");
+        };
+        assert_eq!(spawn_args.kind, "");
+        assert_eq!(spawn_args.preset.as_deref(), Some("review"));
+
+        // #27: spawn prompt/subject/no_prompt/wait_seconds & get_result child/turn validation.
+        let mut sp_prompt = Map::new();
+        sp_prompt.insert("kind".into(), json!("claude"));
+        sp_prompt.insert("prompt".into(), json!("run audit"));
+        sp_prompt.insert("subject".into(), json!("Audit"));
+        sp_prompt.insert("wait_seconds".into(), json!(10));
+        let Ok(ParsedTool::Spawn {
+            args: sp_args,
+            wait_seconds,
+        }) = parse_tool_arguments("spawn", sp_prompt)
+        else {
+            panic!("expected ParsedTool::Spawn");
+        };
+        assert_eq!(sp_args.prompt.as_deref(), Some("run audit"));
+        assert_eq!(sp_args.subject.as_deref(), Some("Audit"));
+        assert_eq!(wait_seconds, 10);
+
+        let mut bad_sp = Map::new();
+        bad_sp.insert("kind".into(), json!("claude"));
+        bad_sp.insert("no_prompt".into(), json!(true));
+        bad_sp.insert("prompt".into(), json!("conflict"));
+        assert!(parse_tool_arguments("spawn", bad_sp).is_err());
+
+        let mut bad_wait = Map::new();
+        bad_wait.insert("kind".into(), json!("claude"));
+        bad_wait.insert("wait_seconds".into(), json!(5));
+        assert!(parse_tool_arguments("spawn", bad_wait).is_err());
+
+        let mut child_res = Map::new();
+        child_res.insert("child".into(), json!("reviewer"));
+        child_res.insert("turn".into(), json!(2));
+        let Ok(ParsedTool::GetResult(gr)) = parse_tool_arguments("get_result", child_res.clone())
+        else {
+            panic!("expected ParsedTool::GetResult");
+        };
+        assert_eq!(gr.child.as_deref(), Some("reviewer"));
+        assert_eq!(gr.turn, Some(2));
+        // Management MCP get_result MUST reject child/turn.
+        assert!(parse_management_tool_arguments("get_result", child_res).is_err());
+    }
+
+    #[test]
+    fn steer_and_stop_argument_validation() {
+        // `steer` requires non-empty child & string body; optional positive integer turn.
+        assert!(parse_tool_arguments("steer", Map::new()).is_err());
+
+        let mut steer_missing_body = Map::new();
+        steer_missing_body.insert("child".into(), json!("worker"));
+        let Err(err) = parse_tool_arguments("steer", steer_missing_body) else {
+            panic!("expected steer without body to fail");
+        };
+        assert_eq!(err.code, ErrorCode::InvalidBody);
+
+        let mut steer_bad_turn = Map::new();
+        steer_bad_turn.insert("child".into(), json!("worker"));
+        steer_bad_turn.insert("body".into(), json!("focus on auth"));
+        steer_bad_turn.insert("turn".into(), json!(0));
+        let Err(err) = parse_tool_arguments("steer", steer_bad_turn) else {
+            panic!("expected steer turn=0 to fail");
+        };
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+        let mut steer_unknown = Map::new();
+        steer_unknown.insert("child".into(), json!("worker"));
+        steer_unknown.insert("body".into(), json!("focus on auth"));
+        steer_unknown.insert("extra".into(), json!(true));
+        let Err(err) = parse_tool_arguments("steer", steer_unknown) else {
+            panic!("expected steer unknown arg to fail");
+        };
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+        let mut steer_ok = Map::new();
+        steer_ok.insert("child".into(), json!("worker"));
+        steer_ok.insert("body".into(), json!("check edge cases"));
+        steer_ok.insert("turn".into(), json!(2));
+        let Ok(ParsedTool::Steer(sa)) = parse_tool_arguments("steer", steer_ok) else {
+            panic!("expected ParsedTool::Steer");
+        };
+        assert_eq!(sa.child, "worker");
+        assert_eq!(sa.body, "check edge cases");
+        assert_eq!(sa.turn, Some(2));
+
+        // `stop` requires non-empty child; `abandon=true` requires `turn`; timeout in 1..=30.
+        assert!(parse_tool_arguments("stop", Map::new()).is_err());
+
+        let mut stop_abandon_no_turn = Map::new();
+        stop_abandon_no_turn.insert("child".into(), json!("worker"));
+        stop_abandon_no_turn.insert("abandon".into(), json!(true));
+        let Err(err) = parse_tool_arguments("stop", stop_abandon_no_turn) else {
+            panic!("expected stop abandon without turn to fail");
+        };
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+        let mut stop_bad_timeout = Map::new();
+        stop_bad_timeout.insert("child".into(), json!("worker"));
+        stop_bad_timeout.insert("timeout_seconds".into(), json!(31));
+        let Err(err) = parse_tool_arguments("stop", stop_bad_timeout) else {
+            panic!("expected stop timeout=31 to fail");
+        };
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+        let mut stop_zero_timeout = Map::new();
+        stop_zero_timeout.insert("child".into(), json!("worker"));
+        stop_zero_timeout.insert("timeout_seconds".into(), json!(0));
+        let Err(err) = parse_tool_arguments("stop", stop_zero_timeout) else {
+            panic!("expected stop timeout=0 to fail");
+        };
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+        let mut stop_ok = Map::new();
+        stop_ok.insert("child".into(), json!("worker"));
+        stop_ok.insert("turn".into(), json!(3));
+        stop_ok.insert("abandon".into(), json!(true));
+        stop_ok.insert("timeout_seconds".into(), json!(10));
+        let Ok(ParsedTool::Stop(st)) = parse_tool_arguments("stop", stop_ok) else {
+            panic!("expected ParsedTool::Stop");
+        };
+        assert_eq!(st.child, "worker");
+        assert_eq!(st.turn, Some(3));
+        assert!(st.abandon);
+        assert_eq!(st.timeout_seconds, Some(10));
+
+        // Management MCP MUST reject steer & stop.
+        assert!(parse_management_tool_arguments("steer", Map::new()).is_err());
+        assert!(parse_management_tool_arguments("stop", Map::new()).is_err());
+    }
+
+    #[test]
+    fn all_valid_spawn_variants_route_to_async_worker() {
+        // 1. Plain `spawn` without `prompt` or `wait_seconds`.
+        let mut plain = Map::new();
+        plain.insert("kind".into(), json!("claude"));
+        let parsed_plain = parse_tool_arguments("spawn", plain).unwrap();
+        assert!(
+            is_async_ordinary_tool(&parsed_plain),
+            "no-prompt spawn must route through async worker"
+        );
+
+        // 2. Explicit `no_prompt: true`.
+        let mut explicit_no_prompt = Map::new();
+        explicit_no_prompt.insert("kind".into(), json!("claude"));
+        explicit_no_prompt.insert("no_prompt".into(), json!(true));
+        let parsed_no_prompt = parse_tool_arguments("spawn", explicit_no_prompt).unwrap();
+        assert!(
+            is_async_ordinary_tool(&parsed_no_prompt),
+            "spawn with no_prompt=true must route through async worker"
+        );
+
+        // 3. Preset-only `spawn` without `prompt`.
+        let mut preset_only = Map::new();
+        preset_only.insert("preset".into(), json!("review"));
+        let parsed_preset = parse_tool_arguments("spawn", preset_only).unwrap();
+        assert!(
+            is_async_ordinary_tool(&parsed_preset),
+            "preset-only spawn without prompt must route through async worker"
+        );
+
+        // 4. `spawn` with `prompt` (with and without `wait_seconds`).
+        let mut with_prompt = Map::new();
+        with_prompt.insert("kind".into(), json!("codex"));
+        with_prompt.insert("prompt".into(), json!("audit this"));
+        let parsed_prompt = parse_tool_arguments("spawn", with_prompt).unwrap();
+        assert!(is_async_ordinary_tool(&parsed_prompt));
+
+        // 5. Lightweight tools remain synchronous.
+        assert!(!is_async_ordinary_tool(&ParsedTool::Me));
+        let parsed_presets = parse_tool_arguments("list_presets", Map::new()).unwrap();
+        assert!(!is_async_ordinary_tool(&parsed_presets));
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn dispatch_async_call_sends_structured_error_and_unregisters_on_thread_spawn_failure() {
+        let buf = SharedBuf::default();
+        let sink = Arc::new(StdoutSink::with_writer(buf.clone(), None));
+        let inflight = Arc::new(InFlightWaits::default());
+        let mut workers = Vec::new();
+
+        let mut sp = Map::new();
+        sp.insert("kind".into(), json!("claude"));
+        let parsed = parse_tool_arguments("spawn", sp).unwrap();
+        let call = ToolCall::Ordinary(OrdinaryToolCall {
+            name: "spawn",
+            thread_override: Some("thread-A".into()),
+            parsed,
+        });
+
+        let ok = dispatch_async_call_with(
+            &sink,
+            &inflight,
+            &mut workers,
+            json!(77),
+            Instant::now(),
+            call,
+            |_job| {
+                Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "simulated EAGAIN",
+                ))
+            },
+        );
+        assert!(ok, "sink write must succeed after worker spawn failure");
+        assert!(
+            workers.is_empty(),
+            "failed spawn must not push worker handle"
+        );
+        assert_eq!(
+            inflight.active_count(),
+            0,
+            "failed worker spawn must unregister inflight request slot"
+        );
+
+        let raw = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 1, "expected exactly 1 JSON-RPC error frame");
+        let resp: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(resp["jsonrpc"], "2.0");
+        assert_eq!(resp["id"], 77);
+        assert_eq!(resp["result"]["isError"], true);
+        assert_eq!(resp["result"]["structuredContent"]["ok"], false);
+        assert_eq!(
+            resp["result"]["structuredContent"]["error"]["code"],
+            "internal_error"
+        );
+        assert_eq!(resp["result"]["structuredContent"]["error"]["stage"], "mcp");
+        assert_eq!(
+            resp["result"]["structuredContent"]["error"]["recovery"],
+            "waitable"
+        );
+        assert_eq!(
+            resp["result"]["structuredContent"]["error"]["retry_safe"],
+            true
+        );
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("spawn") && text.contains("simulated EAGAIN"),
+            "unexpected error text: {text}"
+        );
     }
 }

@@ -4,16 +4,42 @@
 //! in clocks, generated random bytes, environment snapshots and host roster data.
 
 pub mod address;
+pub mod answer;
+pub mod config;
 pub mod doctor;
 pub mod envelope;
 pub mod error;
 pub mod evidence;
+pub mod host;
 pub mod identity;
 pub mod ids;
+pub mod presets;
+pub mod projection;
+pub mod readiness;
 pub mod roster;
+pub mod screen;
 pub mod spawn;
+pub mod worktree;
 
-pub use error::{DeliveryCertainty, ErrorCode, PatmatError};
+pub use answer::{
+    ALLOWED_DIALOG_KEY_NAMES, AnswerStatus, DialogAnalysis, ParsedAnswerableDialog,
+    analyze_blocking_dialog, normalize_structured_choice, validate_dialog_keys,
+};
+pub use config::{
+    CardConfig, CardRequirementMode, ConcurrencyConfig, DefaultFullNameRule, NamingConfig,
+    PatmatConfig,
+};
+pub use error::{DeliveryCertainty, ErrorCode, ErrorRecovery, PatmatError};
+pub use evidence::{ManagedTurnOutcome, ManagedTurnState, SteerStatus, StopStatus};
+pub use host::HostCapabilities;
+pub use projection::{
+    MAX_PROJECTION_LABEL_BYTES, PEEK_DEFAULT_LINES, PEEK_MAX_BYTES, PEEK_MAX_LINES, PEEK_MIN_LINES,
+    WaitingOn,
+};
+pub use readiness::{
+    ContextInjectionStrategy, ContextInjectionSummary, StartupIdentityStage, StartupReadinessKind,
+};
+pub use screen::{InputState, ScreenAssessment, ScreenPromptKind};
 
 /// Product version shared by the shim, the Rust executable, the daemon and MCP `serverInfo`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -99,9 +99,12 @@ pub struct DaemonClient {
 }
 
 impl DaemonClient {
-    /// Connect to an already-running daemon without starting one (`status`, `stop`, `doctor --no-start`).
+    /// Connect to an already-running daemon without starting one or creating any runtime
+    /// directories or lock files (`status`, `stop`, `doctor --no-start`).
     pub fn connect_existing(paths: &RuntimePaths, kind: ClientKind) -> Result<Self, PatmatError> {
-        paths.verify_socket_path_safe()?;
+        if !paths.verify_existing_socket_path_safe()? {
+            return Err(daemon_unavailable(paths));
+        }
         let stream =
             UnixStream::connect(&paths.socket_path).map_err(|_| daemon_unavailable(paths))?;
         Self::handshake(stream, paths.uid, kind)
@@ -197,6 +200,7 @@ impl DaemonClient {
                 build_revision: None,
                 daemon_executable: None,
                 daemon_binary_sha256: None,
+                capabilities: Vec::new(),
             },
             next_id: 1,
         };
@@ -205,6 +209,9 @@ impl DaemonClient {
             proto: PROTO_VERSION,
             client_version: VERSION.to_string(),
             client_kind: kind,
+            // Omitted on the wire when empty so Phase 1 daemons (`deny_unknown_fields`) accept
+            // the handshake cleanly; new features gate on `hello.capabilities` before calling.
+            capabilities: Vec::new(),
         };
         let hello: HelloResult = client.call_with_timeout("hello", &hello_params, HELLO_TIMEOUT)?;
         if hello.proto != PROTO_VERSION {
@@ -224,6 +231,32 @@ impl DaemonClient {
 
     pub fn hello(&self) -> &HelloResult {
         &self.hello
+    }
+
+    /// Returns true if the connected daemon advertised `cap` during `hello`.
+    #[allow(dead_code)]
+    pub fn supports_capability(&self, cap: &str) -> bool {
+        self.hello.supports(cap)
+    }
+
+    /// Fail closed with `DaemonCapabilityUnsupported` (exit 12) when the connected daemon does
+    /// not advertise `cap`. Callers must invoke this before sending any RPC or field that depends
+    /// on new daemon behavior so unsupported fields are never silently dropped on an older daemon.
+    pub fn require_capability(&self, cap: &str, feature: &str) -> Result<(), PatmatError> {
+        self.hello.require_capability(cap, feature)
+    }
+
+    /// Perform an RPC call only after confirming the daemon advertises every required capability.
+    #[allow(dead_code)]
+    pub fn call_with_capabilities<P: Serialize, R: DeserializeOwned>(
+        &mut self,
+        required_caps: &[&str],
+        feature: &str,
+        method: &str,
+        params: &P,
+    ) -> Result<R, PatmatError> {
+        self.hello.require_all(required_caps, feature)?;
+        self.call(method, params)
     }
 
     pub fn call<P: Serialize, R: DeserializeOwned>(
@@ -448,6 +481,7 @@ fn spawn_detached_daemon(paths: &RuntimePaths) -> Result<(), PatmatError> {
         cmd.env("PATMAT_TEST_MODE", "1");
         cmd.env("PATMAT_STATE_DIR", &paths.state_dir);
         cmd.env("PATMAT_SOCKET", &paths.socket_path);
+        cmd.env("PATMAT_CONFIG_DIR", &paths.config_dir);
         if let Ok(ms) = std::env::var("MOCK_STATE") {
             cmd.env("MOCK_STATE", ms);
         }

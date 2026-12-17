@@ -1,8 +1,16 @@
 //! JSON-RPC 2.0 envelopes, the `hello` handshake and the method payloads shared by client and
 //! daemon. Request arguments reject unknown fields; readers ignore unknown response fields.
 
+use patmat_core::answer::AnswerStatus;
+use patmat_core::config::{AfterStartMode, ConfigValidationIssue};
 use patmat_core::envelope::SubjectSource;
+use patmat_core::evidence::{ManagedTurnOutcome, ManagedTurnState, SteerStatus, StopStatus};
 use patmat_core::identity::{CallerClaims, HostKind};
+use patmat_core::presets::{PresetClientStatus, PresetScopeFilter, PresetView};
+use patmat_core::projection::{WaitingOn, format_elapsed_compact};
+use patmat_core::readiness::{ContextInjectionSummary, StartupIdentityStage};
+use patmat_core::roster::{RosterMatchKind, RosterScope, tilde_path};
+use patmat_core::screen::{InputState, ScreenAssessment, ScreenPromptKind};
 use patmat_core::{ErrorCode, PatmatError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -29,6 +37,7 @@ pub mod rpc_code {
 pub enum Method {
     Hello,
     Ping,
+    Me,
     Who,
     Card,
     Ask,
@@ -36,7 +45,13 @@ pub enum Method {
     Tell,
     GetResult,
     Spawn,
+    Steer,
+    Stop,
     Dismiss,
+    ReleaseReservation,
+    Peek,
+    Answer,
+    Presets,
     Doctor,
     DaemonStatus,
     DaemonStop,
@@ -53,6 +68,7 @@ impl Method {
     pub const ALL: &'static [Method] = &[
         Method::Hello,
         Method::Ping,
+        Method::Me,
         Method::Who,
         Method::Card,
         Method::Ask,
@@ -60,7 +76,13 @@ impl Method {
         Method::Tell,
         Method::GetResult,
         Method::Spawn,
+        Method::Steer,
+        Method::Stop,
         Method::Dismiss,
+        Method::ReleaseReservation,
+        Method::Peek,
+        Method::Answer,
+        Method::Presets,
         Method::Doctor,
         Method::DaemonStatus,
         Method::DaemonStop,
@@ -77,6 +99,7 @@ impl Method {
         match self {
             Method::Hello => "hello",
             Method::Ping => "ping",
+            Method::Me => "me",
             Method::Who => "who",
             Method::Card => "card",
             Method::Ask => "ask",
@@ -84,7 +107,13 @@ impl Method {
             Method::Tell => "tell",
             Method::GetResult => "get_result",
             Method::Spawn => "spawn",
+            Method::Steer => "steer",
+            Method::Stop => "stop",
             Method::Dismiss => "dismiss",
+            Method::ReleaseReservation => "release_reservation",
+            Method::Peek => "peek",
+            Method::Answer => "answer",
+            Method::Presets => "presets",
             Method::Doctor => "doctor",
             Method::DaemonStatus => "daemon_status",
             Method::DaemonStop => "daemon_stop",
@@ -235,12 +264,90 @@ pub fn parse_request(frame: &[u8]) -> Result<RpcRequest, RpcResponse> {
     Ok(req)
 }
 
+/// Feature capability identifiers advertised by the daemon in `HelloResult.capabilities`
+/// (Phase 2 #26). Clients MUST check required capabilities before sending new fields or relying
+/// on new daemon behavior, and MUST fail closed with `ErrorCode::DaemonCapabilityUnsupported`
+/// instead of silently dropping unsupported fields.
+pub mod capability {
+    /// `PatmatError` carries structured `recovery` and `retry_safe` fields.
+    pub const STRUCTURED_ERROR_RECOVERY: &str = "error.recovery.v1";
+    /// `herdr` and `hc` share unified error classification, status normalization, and zero-persistence.
+    pub const HOST_ERROR_PARITY: &str = "host.error_parity.v1";
+    /// Host adapters expose non-persisted screen input-state classification and interrupt primitives.
+    pub const HOST_SCREEN_INPUT_STATE: &str = "host.input_state.v1";
+    /// CLI `result` and `--wait` commands support `--body-only` with strict stdout/stderr separation.
+    pub const RESULT_BODY_ONLY: &str = "result.body_only.v1";
+    /// Strictly read-only `me` identity self-inspection (`Method::Me`) with zero SQLite/host writes (#21).
+    pub const ME_READONLY: &str = "me.readonly.v1";
+    /// Extended `who` / `find` query & scope filtering (`query`, `scope = peers|mine`) with match diagnostics (#21).
+    pub const WHO_QUERY_V1: &str = "who.query.v1";
+    /// Optional `[naming]` (`project-cli`) and `[card]` missing-card hint/strict policy (#21).
+    pub const NAMING_CARD_POLICY: &str = "card.policy.v1";
+    /// Main Agent explicit long-term cards (`card --remember` / `--forget`), conflict-safe
+    /// auto-restore, and atomic rename with session locking (#22).
+    pub const LONG_TERM_CARDS_V1: &str = "card.long_term.v1";
+    /// Daemon supports `presets` listing/validation and `spawn --preset <name>` (#23).
+    pub const PRESETS_V1: &str = "presets.v1";
+    /// Daemon supports fine-grained CLI startup readiness, Q14 first-session initialization,
+    /// hybrid non-intrusive context injection, verified Codex update-dialog skip, and persisted
+    /// `after_start_states` (#24).
+    pub const SPAWN_READINESS_V1: &str = "spawn.readiness.v1";
+    /// Daemon supports `spawn` with initial prompt (`--prompt` / non-empty stdin / MCP `prompt`),
+    /// `--no-prompt`, three-stage async lifecycle, and Turn-1 creation (`#27`).
+    pub const SPAWN_INITIAL_PROMPT: &str = "spawn.initial_prompt.v1";
+    /// Daemon supports ADR 0006 single-layer sub-agent isolation, `managed_turns` monotonic turn
+    /// tracking, `result --child [--turn N]`, and `--wait` late-reply observation on
+    /// `delivery_unknown` (`#27`).
+    pub const MANAGED_TURNS_V1: &str = "managed.turns.v1";
+    /// Daemon supports parent -> sub-agent `steer` follow-up instructions on open managed turns
+    /// (`active` / `awaiting_reply`, four-state `injected` / `queued` / `unsupported` / `unknown`, `#29`).
+    pub const STEER_V1: &str = "managed.steer.v1";
+    /// Daemon supports parent -> sub-agent `stop` interruption, `stopping` mutual exclusion, and
+    /// explicit `--turn N --abandon` termination on managed turns (`#29`; ADR 0006).
+    pub const STOP_V1: &str = "managed.stop.v1";
+    /// Daemon enforces atomic `spawn_reservations` concurrency quotas (default 4 per parent / 10
+    /// global), normalized worktree write-task overlap warnings, and orphan visibility/manual
+    /// cleanup (`#31`).
+    pub const SPAWN_RESERVATIONS_V1: &str = "spawn.reservations.v1";
+    /// Daemon supports read-only bounded `peek` (`Method::Peek`), monotonic compact sub-agent
+    /// progress projections (`card_projections`), and unified progress display (`#28`).
+    pub const PEEK_AND_PROGRESS_V1: &str = "peek.progress.v1";
+    /// Daemon supports parent-only structured sub-agent dialog answering (`Method::Answer`) with
+    /// ephemeral in-memory one-time `prompt_id` issuance in `peek` and zero persistence (`#30`).
+    pub const MANAGED_ANSWER_V1: &str = "managed.answer.v1";
+}
+
+/// Capabilities actively supported and advertised by this daemon build.
+pub const DAEMON_CAPABILITIES: &[&str] = &[
+    capability::STRUCTURED_ERROR_RECOVERY,
+    capability::HOST_ERROR_PARITY,
+    capability::HOST_SCREEN_INPUT_STATE,
+    capability::RESULT_BODY_ONLY,
+    capability::ME_READONLY,
+    capability::WHO_QUERY_V1,
+    capability::NAMING_CARD_POLICY,
+    capability::LONG_TERM_CARDS_V1,
+    capability::PRESETS_V1,
+    capability::SPAWN_READINESS_V1,
+    capability::SPAWN_INITIAL_PROMPT,
+    capability::MANAGED_TURNS_V1,
+    capability::STEER_V1,
+    capability::STOP_V1,
+    capability::SPAWN_RESERVATIONS_V1,
+    capability::PEEK_AND_PROGRESS_V1,
+    capability::MANAGED_ANSWER_V1,
+];
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HelloParams {
     pub proto: u32,
     pub client_version: String,
     pub client_kind: ClientKind,
+    /// Optional client capability list. Omitted on the wire when empty so legacy Phase 1
+    /// daemons (`deny_unknown_fields`) accept the handshake in a single round-trip.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -257,6 +364,42 @@ pub struct HelloResult {
     pub daemon_executable: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_binary_sha256: Option<String>,
+    /// Capabilities advertised by the daemon. Defaults to empty when talking to a legacy
+    /// Phase 1 daemon that does not emit this field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+}
+
+impl HelloResult {
+    /// Returns true if the daemon advertised the given capability token during `hello`.
+    pub fn supports(&self, cap: &str) -> bool {
+        self.capabilities.iter().any(|c| c == cap)
+    }
+
+    /// Fail closed with `DaemonCapabilityUnsupported` (exit 12) if the daemon does not advertise
+    /// `cap`, preventing clients from silently dropping unsupported new fields on older daemons.
+    pub fn require_capability(&self, cap: &str, feature: &str) -> Result<(), PatmatError> {
+        if self.supports(cap) {
+            return Ok(());
+        }
+        Err(PatmatError::new(
+            ErrorCode::DaemonCapabilityUnsupported,
+            format!(
+                "The running patmat daemon (v{}) does not support {feature} (missing capability '{cap}').",
+                self.daemon_version
+            ),
+        )
+        .with_stage("ipc")
+        .normalized())
+    }
+
+    /// Fail closed if any capability in `caps` is missing from the daemon's `hello` handshake.
+    pub fn require_all(&self, caps: &[&str], feature: &str) -> Result<(), PatmatError> {
+        for cap in caps {
+            self.require_capability(cap, feature)?;
+        }
+        Ok(())
+    }
 }
 
 /// Parameters of every ordinary collaboration request: optional mutation `operation_id`, the caller's
@@ -270,10 +413,309 @@ pub struct OrdinaryParams<A> {
     pub args: A,
 }
 
-/// `who` takes no arguments; text or JSON rendering is the client's choice.
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn is_default_scope(scope: &RosterScope) -> bool {
+    *scope == RosterScope::All
+}
+
+/// Arguments for the strictly read-only `me` IPC method (Issue #21).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct WhoArgs {}
+pub struct MeArgs {}
+
+/// Caller card status returned by `me` (Issue #21).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeCardInfo {
+    pub full_name: Option<String>,
+    pub short: Option<String>,
+    pub role: Option<String>,
+    pub doing: Option<String>,
+    pub complete: bool,
+    #[serde(default)]
+    pub missing_fields: Vec<String>,
+}
+
+/// Authoritative parent info for a sub-agent caller returned by `me` (Issue #21).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeParentInfo {
+    pub instance_id: String,
+    pub pane_id: Option<String>,
+    pub address: Option<String>,
+}
+
+/// Monotonic compact progress projection metadata for a sub-agent (Phase 2 #28).
+/// Strictly compact metadata ONLY; never carries raw or redacted screen excerpts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgressProjectionInfo {
+    pub instance_id: String,
+    pub turn: i64,
+    pub revision: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_state: Option<ManagedTurnState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_outcome: Option<ManagedTurnOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<i64>,
+    #[serde(default)]
+    pub waiting_on: WaitingOn,
+}
+
+impl ProgressProjectionInfo {
+    /// Compact human-readable progress string shared by `who --mine`, `me`, and `peek`.
+    pub fn render_compact(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(lbl) = self.label.as_deref().filter(|s| !s.is_empty()) {
+            parts.push(lbl.to_string());
+        } else if self.turn > 0 {
+            parts.push(format!("T{}", self.turn));
+        }
+        if let Some(ms) = self.elapsed_ms.filter(|&v| v >= 0) {
+            if self.turn > 0 {
+                parts.push(format_elapsed_compact(ms));
+            }
+        }
+        if self.waiting_on != WaitingOn::None {
+            parts.push(format!("wait:{}", self.waiting_on.as_str()));
+        }
+        parts.join(" · ")
+    }
+}
+
+/// Live sub-agent owned by the caller returned by `me` (Issue #21, extended with `#28` progress).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeChildSummary {
+    pub instance_id: String,
+    pub pane_id: String,
+    pub full_name: Option<String>,
+    pub address: String,
+    pub kind: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ProgressProjectionInfo>,
+}
+
+/// Strictly read-only identity self-inspection payload returned by IPC `me` (Issue #21).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MeResult {
+    pub host: HostKind,
+    pub session: SessionSummary,
+    pub pane_id: String,
+    pub instance_id: Option<String>,
+    pub full_name: Option<String>,
+    pub address: String,
+    pub qualified_address: String,
+    pub kind: String,
+    pub status: String,
+    pub cwd: Option<String>,
+    pub identity_verified: bool,
+    pub delivery_eligible: bool,
+    /// `"main"` or `"sub_agent"`.
+    pub agent_role: String,
+    pub parent: Option<MeParentInfo>,
+    #[serde(default)]
+    pub children: Vec<MeChildSummary>,
+    pub card: MeCardInfo,
+    /// Exact host-normalized agent object (same shape as an entry in `who --json`).
+    pub agent: Value,
+    /// Current pat&mat sub-agent concurrency quota snapshot (strictly read-only, #31).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<SpawnCapacitySummary>,
+    /// Unreleased orphan/attention spawn reservations visible for manual inspection (#31).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub orphan_reservations: Vec<SpawnReservationSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+impl MeResult {
+    /// Human-readable identity self-inspection summary for CLI and MCP `me`.
+    pub fn render_text(&self, home: &str) -> String {
+        let short_part = match self.card.short.as_deref().filter(|s| !s.is_empty()) {
+            Some(s) => format!(" \"{s}\""),
+            None => String::new(),
+        };
+        let cwd_str = self
+            .cwd
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|p| tilde_path(p, home))
+            .unwrap_or_else(|| "(unknown)".to_string());
+        let role_str = self
+            .card
+            .role
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("(none)");
+        let doing_str = self
+            .card
+            .doing
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("(none)");
+        let session_label = match self.host {
+            HostKind::Herdr => format!(
+                "herdr/{}",
+                self.session.name.as_deref().unwrap_or("default")
+            ),
+            HostKind::Hc => "hc/app".to_string(),
+        };
+        let role_desc = if self.agent_role == "sub_agent" {
+            match self.parent.as_ref() {
+                Some(p) => {
+                    let target = p
+                        .address
+                        .as_deref()
+                        .or(p.pane_id.as_deref())
+                        .unwrap_or(&p.instance_id);
+                    format!("sub-agent of {target}")
+                }
+                None => "sub-agent".to_string(),
+            }
+        } else {
+            "main".to_string()
+        };
+        let verified = if self.identity_verified { "yes" } else { "no" };
+        let card_status = if self.card.complete {
+            "complete".to_string()
+        } else {
+            format!(
+                "incomplete (missing: {})",
+                self.card.missing_fields.join(", ")
+            )
+        };
+        let mut lines = vec![
+            format!(
+                "me: {}{}  |  {}  |  {}  |  {}  |  role: {}  |  doing: {}",
+                self.address, short_part, self.kind, self.status, cwd_str, role_str, doing_str
+            ),
+            format!(
+                "address: {}  |  session: {}  |  type: {}  |  verified: {}  |  card: {}",
+                self.qualified_address, session_label, role_desc, verified, card_status
+            ),
+        ];
+        if !self.children.is_empty() {
+            let child_list = self
+                .children
+                .iter()
+                .map(|c| {
+                    match c
+                        .progress
+                        .as_ref()
+                        .map(ProgressProjectionInfo::render_compact)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(prog) => format!("{} ({}, {}, {})", c.address, c.kind, c.status, prog),
+                        None => format!("{} ({}, {})", c.address, c.kind, c.status),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!(
+                "sub-agents ({}): {}",
+                self.children.len(),
+                child_list
+            ));
+        }
+        if self.agent_role == "main" {
+            if let Some(ref cap) = self.capacity {
+                if cap.parent_used > 0 || cap.orphan_count > 0 {
+                    lines.push(cap.summary_line());
+                }
+            }
+        }
+        lines.join("\n")
+    }
+}
+
+/// Arguments for `who` / `find`. Unfiltered calls serialize as `{}` for Phase 1 daemon compatibility.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WhoArgs {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub query: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_default_scope")]
+    pub scope: RosterScope,
+    /// List unreleased orphan/attention spawn reservations & concurrency capacity (#31;
+    /// requires `spawn.reservations.v1`, omitted on wire when false).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub orphans: bool,
+}
+
+impl WhoArgs {
+    /// True when any Phase 2 #21 filter or query is active (requires `WHO_QUERY_V1`).
+    pub fn has_filters(&self) -> bool {
+        !self.query.is_empty() || self.scope != RosterScope::All
+    }
+
+    /// True when this `who` call requests Phase 2 #31 orphan reservation visibility
+    /// (requires `SPAWN_RESERVATIONS_V1`).
+    pub fn requires_reservations_cap(&self) -> bool {
+        self.orphans
+    }
+}
+
+/// Structured match entry returned by filtered `who` / `find` (Issue #21).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WhoMatch {
+    pub pane_id: String,
+    pub full_name: Option<String>,
+    pub short: Option<String>,
+    pub qualified_address: String,
+    pub session_address: String,
+    pub agent: String,
+    pub status: String,
+    pub cwd: Option<String>,
+    pub role: Option<String>,
+    pub doing: Option<String>,
+    /// `"main"` or `"sub_agent"`.
+    pub agent_role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_pane_id: Option<String>,
+    pub is_me: bool,
+    pub duplicate_name: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_kind: Option<RosterMatchKind>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched_fields: Vec<String>,
+    /// Authoritative daemon-owned compact sub-agent progress projection (Phase 2 #28).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ProgressProjectionInfo>,
+}
+
+/// Concise summary of an available candidate when a search matches zero agents (Issue #21).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WhoCandidateSummary {
+    pub pane_id: String,
+    pub qualified_address: String,
+    pub short: Option<String>,
+    pub agent: String,
+    pub cwd: Option<String>,
+    pub role: Option<String>,
+    pub doing: Option<String>,
+    #[serde(default)]
+    pub missing_card_fields: Vec<String>,
+}
+
+/// Structured explanation when a filtered `who` / `find` query matches zero agents (Issue #21).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WhoNoMatchInfo {
+    pub reason: String,
+    #[serde(default)]
+    pub missing_info: Vec<String>,
+    #[serde(default)]
+    pub candidates: Vec<WhoCandidateSummary>,
+    pub auto_dispatched: bool,
+}
 
 /// The verified workspace session a request was scoped to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -290,6 +732,27 @@ pub struct WhoResult {
     /// The caller's own pane when the daemon identified it.
     pub me: Option<String>,
     pub session: SessionSummary,
+    #[serde(default, skip_serializing_if = "is_default_scope")]
+    pub scope: RosterScope,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub query: Vec<String>,
+    #[serde(default)]
+    pub matches: Vec<WhoMatch>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ambiguous: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_match: Option<WhoNoMatchInfo>,
+    /// True when `who --orphans` was requested (#31).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub orphans_only: bool,
+    /// Current pat&mat sub-agent concurrency quota snapshot (#31).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<SpawnCapacitySummary>,
+    /// Unreleased orphan/attention spawn reservations visible for manual inspection & cleanup (#31).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub orphan_reservations: Vec<SpawnReservationSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Arguments for the `card` IPC method (Issue #7; rulings Q13).
@@ -305,6 +768,41 @@ pub struct CardArgs {
     pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doing: Option<String>,
+    /// Explicitly save this Main Agent's `full_name` + `short` + `role` as a long-term card
+    /// keyed by `(project_root, worktree_root, kind)` (Phase 2 #22). Omitted when false for
+    /// Phase 1 daemon wire compatibility.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub remember: bool,
+    /// Explicitly clear any saved long-term card for this Main Agent's
+    /// `(project_root, worktree_root, kind)` (Phase 2 #22). Omitted when false for Phase 1
+    /// daemon wire compatibility.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub forget: bool,
+}
+
+impl CardArgs {
+    /// True when this `card` call requests a Phase 2 `#22` long-term card operation
+    /// (`--remember` or `--forget`, requiring `capability::LONG_TERM_CARDS_V1`).
+    pub fn uses_long_term_card(&self) -> bool {
+        self.remember || self.forget
+    }
+}
+
+/// Structured summary of an explicit long-term card mutation performed by `card --remember` or
+/// `card --forget` (Phase 2 #22). Never includes `doing`, `instance_id`, or open requests.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LongTermCardSummary {
+    /// `"remembered"`, `"forgotten"`, or `"not_found"`.
+    pub action: String,
+    pub project_root: String,
+    pub worktree_root: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
 }
 
 /// Result of the `card` IPC method.
@@ -320,6 +818,10 @@ pub struct CardResult {
     /// Exact host-normalized agent object read back after updating the card.
     pub agent: Value,
     pub session: SessionSummary,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_term_card: Option<LongTermCardSummary>,
 }
 
 impl CardResult {
@@ -339,10 +841,16 @@ impl CardResult {
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or("(none)");
-        format!(
+        let base = format!(
             "card: {}{}  |  role: {}  |  doing: {}",
             self.full_name, short_part, role, doing
-        )
+        );
+        match self.long_term_card.as_ref().map(|l| l.action.as_str()) {
+            Some("remembered") => format!("{base}  [remembered]"),
+            Some("forgotten") => format!("{base}  [forgotten]"),
+            Some("not_found") => format!("{base}  [nothing to forget]"),
+            _ => base,
+        }
     }
 }
 
@@ -368,6 +876,8 @@ pub struct TellResult {
     pub delivery: String,
     pub execution: String,
     pub session: SessionSummary,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl TellResult {
@@ -456,6 +966,19 @@ pub struct RequestRecord {
     pub reply: Option<ReplyInfo>,
     pub notification: Option<String>,
     pub timed_out: bool,
+    /// Monotonic 1-based managed turn number when this ask targets a parent's sub-agent (#27; ADR 0006).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<i64>,
+    /// Managed turn lifecycle state (`active` / `awaiting_reply` / `stopping` / `closed`, #27; ADR 0006).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_state: Option<ManagedTurnState>,
+    /// Terminal outcome once `turn_state == closed` (`answered` / `refused` / `interrupted` / `exited` / `abandoned`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_outcome: Option<ManagedTurnOutcome>,
+    /// Distinct result classification separating `answered`, `refused`, `no_reply`, `empty_reply`,
+    /// `read_failed`, and `interrupted` (#27 AC3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_status: Option<String>,
 }
 
 /// Result returned by the `ask` IPC method (Issue #8; rulings Q16, Q20).
@@ -464,14 +987,20 @@ pub struct AskResult {
     #[serde(flatten)]
     pub record: RequestRecord,
     pub to_brief: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl AskResult {
     /// Baseline one-line confirmation printed by `patmat ask` when delivery is confirmed.
     pub fn cli_line(&self) -> String {
+        let turn_suffix = match self.record.turn {
+            Some(turn) => format!(" [turn {turn}]"),
+            None => String::new(),
+        };
         format!(
-            "Delivered ask {} → {}. The reply will come back into this conversation as a new message starting with \"[pat&mat reply {}]\".",
-            self.record.id, self.to_brief, self.record.id
+            "Delivered ask {} → {}{}. The reply will come back into this conversation as a new message starting with \"[pat&mat reply {}]\".",
+            self.record.id, self.to_brief, turn_suffix, self.record.id
         )
     }
 }
@@ -524,7 +1053,7 @@ impl ReplyResult {
 /// Maximum bounded wait duration in seconds (rulings Q16).
 pub const MAX_WAIT_SECONDS: u64 = 3_600;
 
-/// Arguments for the `get_result` IPC method (Issue #9; rulings Q5, Q16, Q17, Q20).
+/// Arguments for the `get_result` IPC method (Issue #9 & Phase 2 #27; rulings Q5, Q16, Q17, Q20).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GetResultArgs {
@@ -532,8 +1061,22 @@ pub struct GetResultArgs {
     pub id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<String>,
+    /// Sub-agent selector (`instance_id`, `full_name`, `full_name@pane`, or `pane_id`) for
+    /// parent-owned managed-turn queries (`managed.turns.v1`, #27).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child: Option<String>,
+    /// Optional 1-based managed turn number (`--turn N`); defaults to the latest turn when omitted (#27).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<i64>,
     #[serde(default)]
     pub wait_seconds: u64,
+}
+
+impl GetResultArgs {
+    /// True when this query relies on Phase 2 #27 managed-turn selectors (`managed.turns.v1`).
+    pub fn requires_managed_turns_cap(&self) -> bool {
+        self.child.is_some() || self.turn.is_some()
+    }
 }
 
 /// Result returned by the `get_result` IPC method (Issue #9; rulings Q16, Q17, Q20).
@@ -572,6 +1115,19 @@ impl RequestRecord {
                 self.delivery, self.execution, self.answer, self.acceptance, notif
             ),
         ];
+        if let Some(turn) = self.turn {
+            let mut turn_line = format!("turn: {turn}");
+            if let Some(ts) = self.turn_state {
+                turn_line.push_str(&format!("  turn_state: {}", ts.as_str()));
+            }
+            if let Some(out) = self.terminal_outcome {
+                turn_line.push_str(&format!("  terminal_outcome: {}", out.as_str()));
+            }
+            if let Some(ref rs) = self.result_status {
+                turn_line.push_str(&format!("  result_status: {rs}"));
+            }
+            lines.push(turn_line);
+        }
         if let Some(reply) = &self.reply {
             lines.push(format!("reply ({}, by {}):", reply.kind, reply.by_address));
             lines.push(reply.body.clone());
@@ -594,13 +1150,20 @@ pub struct DaemonStatusResult {
     pub active_connections: usize,
     #[serde(default)]
     pub active_waiters: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
-/// Arguments for the `spawn` RPC method (rulings Q24, Q25).
+/// Arguments for the `spawn` RPC method (rulings Q24, Q25 & Phase 2 #23, #27).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpawnArgs {
+    /// Explicit CLI kind; optional when `preset` supplies a default CLI kind.
+    #[serde(default)]
     pub kind: String,
+    /// Optional named sub-agent preset (`presets.v1`, #23). Omitted when `None` for Phase 1 compat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -611,15 +1174,129 @@ pub struct SpawnArgs {
     pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
+    /// Optional initial task prompt to dispatch as managed turn 1 (`spawn.initial_prompt.v1`, #27).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    /// Optional single-line subject for the Turn-1 initial ask (`spawn.initial_prompt.v1`, #27).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    /// Explicit opt-out of initial prompt (`--no-prompt`, `spawn.initial_prompt.v1`, #27).
+    /// Omitted on wire when `false` for Phase 1 daemon compatibility.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_prompt: bool,
 }
 
-/// Observed readiness after spawning a child agent (rulings Q24).
+impl SpawnArgs {
+    /// True when this call uses Phase 2 #27 initial-prompt flags (`spawn.initial_prompt.v1`).
+    pub fn requires_initial_prompt_cap(&self) -> bool {
+        self.prompt.is_some() || self.subject.is_some() || self.no_prompt
+    }
+}
+
+/// Three-stage lifecycle status of a `spawn` operation (Phase 2 #27; ADR 0006):
+/// `admitted` (`operation_id`) -> `created` (`child_instance_id`) -> initial prompt conclusion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpawnStage {
+    Admitted,
+    Created,
+    InitialPromptDelivered,
+    InitialPromptFailed,
+    InitialPromptUnknown,
+}
+
+impl SpawnStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SpawnStage::Admitted => "admitted",
+            SpawnStage::Created => "created",
+            SpawnStage::InitialPromptDelivered => "initial_prompt_delivered",
+            SpawnStage::InitialPromptFailed => "initial_prompt_failed",
+            SpawnStage::InitialPromptUnknown => "initial_prompt_unknown",
+        }
+    }
+}
+
+/// Observed readiness after spawning a child agent (rulings Q24 & Phase 2 #24).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpawnReadiness {
     Ready,
+    IdentityPending,
     Blocked,
+    Working,
+    InputBusy,
     Unknown,
+}
+
+/// Persist-safe summary of a child's `after_start` action (`post_start_once` / `first_prompt_prefix`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AfterStartSummary {
+    pub mode: AfterStartMode,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+}
+
+/// Current pat&mat sub-agent concurrency quota usage & remaining capacity (Phase 2 #31).
+/// Strictly scoped to sub-agents started via pat&mat (never counts native CLI subtasks or Main Agents).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnCapacitySummary {
+    pub parent_used: usize,
+    pub parent_limit: usize,
+    pub parent_remaining: usize,
+    pub global_used: usize,
+    pub global_limit: usize,
+    pub global_remaining: usize,
+    pub orphan_count: usize,
+    /// Always `"patmat_subagents_only"`.
+    pub scope: String,
+}
+
+impl SpawnCapacitySummary {
+    pub const SCOPE_PATMAT_SUBAGENTS_ONLY: &'static str = "patmat_subagents_only";
+
+    /// Compact single-line human-readable capacity summary.
+    pub fn summary_line(&self) -> String {
+        let orphan_part = if self.orphan_count > 0 {
+            format!(", {} orphan(s)", self.orphan_count)
+        } else {
+            String::new()
+        };
+        format!(
+            "Capacity (pat&mat sub-agents only; native CLI subtasks excluded): parent {}/{} ({} remaining), global {}/{} ({} remaining{orphan_part}).",
+            self.parent_used,
+            self.parent_limit,
+            self.parent_remaining,
+            self.global_used,
+            self.global_limit,
+            self.global_remaining,
+        )
+    }
+}
+
+/// Read-only view of one unreleased `spawn_reservations` entry (Phase 2 #31).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnReservationSummary {
+    pub reservation_id: String,
+    pub operation_id: String,
+    pub parent_instance_id: String,
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_id: Option<String>,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_root: Option<String>,
+    pub is_write_task: bool,
+    pub state: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub owned_by_caller: bool,
+    pub parent_ended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_on_host: Option<bool>,
 }
 
 /// Result returned by the `spawn` RPC method.
@@ -638,6 +1315,172 @@ pub struct SpawnResult {
     pub cwd: String,
     pub readiness: SpawnReadiness,
     pub message: String,
+    /// Optional initial ask ID when the daemon supports `spawn.initial_prompt.v1` (#27).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_ask_id: Option<String>,
+    /// Three-stage lifecycle outcome (`created` / `initial_prompt_delivered` / `initial_prompt_failed` / `initial_prompt_unknown`, #27).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<SpawnStage>,
+    /// Managed turn number for the initial prompt (`Some(1)` when Turn 1 was admitted and remains open/delivered, #27).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_turn: Option<i64>,
+    /// Delivery certainty of the initial prompt (`delivered` / `failed` / `unknown`, #27).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_delivery: Option<String>,
+    /// Durable Turn-1 `RequestRecord` when an initial prompt was admitted (#27).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_ask: Option<RequestRecord>,
+    /// Structured error when the child was created (Stage 2 succeeded) but Turn-1 initial prompt
+    /// failed or ended with uncertain delivery (Stage 3, #27). Child address is preserved above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_prompt_error: Option<PatmatError>,
+    /// Preset name applied during spawn, if `--preset` was used (#23).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    /// Final expanded CLI arguments passed to the spawned agent binary (#23).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effective_args: Vec<String>,
+    /// Four-state startup identity & input-safety stage (#24 Q14).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_stage: Option<StartupIdentityStage>,
+    /// Observed tri-state input box status (`empty` / `nonempty` / `unknown`, #24).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_state: Option<InputState>,
+    /// Blocking interactive prompt kind when stopped at a dialog (#24; zero screen text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking_prompt: Option<ScreenPromptKind>,
+    /// True when the CLI or a native background subagent/Swarm is still working (#24).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_working: Option<bool>,
+    /// True when a verified Codex update dialog was safely skipped during startup (#24).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_dialog_skipped: Option<bool>,
+    /// Hybrid non-intrusive context injection outcome metadata (#24).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_injection: Option<ContextInjectionSummary>,
+    /// Persisted `after_start` action outcome summary, if configured (#24).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_start: Option<AfterStartSummary>,
+    /// Atomic `spawn_reservations` row ID allocated before launch (#31).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reservation_id: Option<String>,
+    /// Normalized worktree root path recorded for overlap detection (#31).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_root: Option<String>,
+    /// Whether this spawn was classified as a write-capable task (`false` for read-only presets/flags, #31).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_write_task: Option<bool>,
+    /// Post-spawn per-parent & global sub-agent concurrency capacity snapshot (#31).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<SpawnCapacitySummary>,
+    /// Non-blocking launch warnings (e.g. missing card hint, elevated custom preset, or worktree overlap).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Parameters for IPC `presets` listing and config validation (Phase 2 #23).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PresetsParams {
+    /// Optional caller claims when running inside a host; `None` in an ordinary terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<CallerClaims>,
+    #[serde(default)]
+    pub scope: PresetScopeFilter,
+    #[serde(default)]
+    pub validate: bool,
+}
+
+/// Result returned by the `presets` IPC method (Phase 2 #23).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresetsResult {
+    pub config_path: String,
+    pub config_exists: bool,
+    pub valid: bool,
+    pub scope: PresetScopeFilter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_host: Option<HostKind>,
+    pub presets: Vec<PresetView>,
+    pub clients: Vec<PresetClientStatus>,
+    #[serde(default)]
+    pub issues: Vec<ConfigValidationIssue>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    /// Structured error when `valid == false` (accompanies `issues` while preserving config file).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<PatmatError>,
+}
+
+/// Default confirmation timeout for `stop` in seconds (aligns with `hc interrupt --timeout 5`).
+pub const DEFAULT_STOP_TIMEOUT_SECONDS: u64 = 5;
+/// Maximum confirmation timeout for `stop` in seconds.
+pub const MAX_STOP_TIMEOUT_SECONDS: u64 = 30;
+
+/// Arguments for the `steer` RPC method (Phase 2 Issue #29).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SteerArgs {
+    pub child: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<i64>,
+    pub body: String,
+}
+
+/// Result returned by the `steer` RPC method (Phase 2 Issue #29).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SteerResult {
+    pub operation_id: String,
+    pub ask_id: String,
+    pub turn: i64,
+    pub turn_state: ManagedTurnState,
+    pub steer_status: SteerStatus,
+    pub host: HostKind,
+    pub session_id: String,
+    pub parent_instance_id: String,
+    pub child_instance_id: String,
+    pub child_address: String,
+    pub pane_id: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<PatmatError>,
+}
+
+/// Arguments for the `stop` RPC method (Phase 2 Issue #29; ADR 0006).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StopArgs {
+    pub child: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<i64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub abandon: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+}
+
+/// Result returned by the `stop` RPC method (Phase 2 Issue #29; ADR 0006).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopResult {
+    pub operation_id: String,
+    pub ask_id: String,
+    pub turn: i64,
+    pub turn_state: ManagedTurnState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_outcome: Option<ManagedTurnOutcome>,
+    pub stop_status: StopStatus,
+    pub host: HostKind,
+    pub session_id: String,
+    pub parent_instance_id: String,
+    pub child_instance_id: String,
+    pub child_address: String,
+    pub pane_id: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<PatmatError>,
 }
 
 /// Arguments for the `dismiss` RPC method (rulings Q24).
@@ -647,6 +1490,314 @@ pub struct DismissArgs {
     pub full_name: String,
     #[serde(default)]
     pub force: bool,
+}
+
+/// Arguments for the strictly read-only bounded `peek` IPC method (Phase 2 #28).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeekArgs {
+    /// Sub-agent target owned by the caller (`full_name`, `full_name@pane`, unique short label,
+    /// `pane_id`, or `instance_id`).
+    pub child: String,
+    /// Optional trailing screen line count (default 30, bounded to 1..=200).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<usize>,
+}
+
+/// Host-specific instructions for handing a blocked sub-agent prompt directly to the human user
+/// (Phase 2 #30).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanHandoffPath {
+    pub host: HostKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_name: Option<String>,
+    pub pane_id: String,
+    pub address: String,
+    pub summary: String,
+    pub inspect_command: String,
+}
+
+/// Structured blocking-dialog classification returned by `peek` and `still_blocked` `answer`
+/// responses (Phase 2 #28 & #30).
+///
+/// `prompt_id`, `prompt_generation`, `allowed_actions`, and `expires_at` live strictly in daemon
+/// memory and are populated ONLY when `parent_answerable == true && !requires_human`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeekBlockingPrompt {
+    pub kind: ScreenPromptKind,
+    pub requires_human: bool,
+    pub parent_answerable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_start: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_end: Option<usize>,
+    pub location: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_actions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_handoff: Option<HumanHandoffPath>,
+}
+
+/// Ephemeral in-memory response returned by IPC `peek` (Phase 2 #28).
+/// NEVER persisted to SQLite (`operations`, `card_projections`), WAL, logs, or backups.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeekResult {
+    pub host: HostKind,
+    pub session: SessionSummary,
+    pub child_instance_id: String,
+    pub parent_instance_id: String,
+    pub pane_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short: Option<String>,
+    pub address: String,
+    pub kind: String,
+    pub host_status: String,
+    pub supports_screen_ansi: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_state: Option<ManagedTurnState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_outcome: Option<ManagedTurnOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<i64>,
+    pub waiting_on: WaitingOn,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ProgressProjectionInfo>,
+    pub screen: ScreenAssessment,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking: Option<PeekBlockingPrompt>,
+    pub summary: String,
+    pub requested_lines: usize,
+    pub returned_lines: usize,
+    pub total_lines: usize,
+    pub truncated: bool,
+    pub lines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+impl PeekResult {
+    /// Human-readable bounded preview summary for CLI and MCP `peek`.
+    pub fn render_text(&self) -> String {
+        let short_part = match self.short.as_deref().filter(|s| !s.is_empty()) {
+            Some(s) => format!(" \"{s}\""),
+            None => String::new(),
+        };
+        let turn_part = match self.turn {
+            Some(t) => {
+                let st = self
+                    .turn_state
+                    .map(ManagedTurnState::as_str)
+                    .unwrap_or("unknown");
+                match self.elapsed_ms {
+                    Some(ms) => format!("turn {t} ({st}, {})", format_elapsed_compact(ms)),
+                    None => format!("turn {t} ({st})"),
+                }
+            }
+            None => "no managed turn".to_string(),
+        };
+        let ansi = if self.supports_screen_ansi {
+            "yes"
+        } else {
+            "no"
+        };
+        let trunc = if self.truncated { " (truncated)" } else { "" };
+        let mut out = vec![
+            format!(
+                "peek: {}{} ({}, {})  |  {}  |  waiting_on: {}",
+                self.address,
+                short_part,
+                self.kind,
+                self.host_status,
+                turn_part,
+                self.waiting_on.as_str()
+            ),
+            format!("summary: {}", self.summary),
+            format!(
+                "screen: input={}  prompt={}  ansi={}  lines={}/{}{}",
+                self.screen.input_state.as_str(),
+                self.screen.prompt_kind.as_str(),
+                ansi,
+                self.returned_lines,
+                self.total_lines,
+                trunc
+            ),
+        ];
+        if let Some(blk) = &self.blocking {
+            let range = match (blk.line_start, blk.line_end) {
+                (Some(s), Some(e)) if s == e => format!(" (line {s})"),
+                (Some(s), Some(e)) => format!(" (lines {s}-{e})"),
+                _ => String::new(),
+            };
+            out.push(format!(
+                "blocking: {} at {}{}  |  requires_human={}  parent_answerable={}",
+                blk.kind.as_str(),
+                blk.location,
+                range,
+                if blk.requires_human { "yes" } else { "no" },
+                if blk.parent_answerable { "yes" } else { "no" }
+            ));
+            if let Some(ref pid) = blk.prompt_id {
+                let actions = if blk.allowed_actions.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    blk.allowed_actions.join(", ")
+                };
+                let exp = blk
+                    .expires_at
+                    .map(|ts| format!("  |  expires_at={ts}"))
+                    .unwrap_or_default();
+                out.push(format!(
+                    "prompt_id: {pid}  |  allowed_actions: [{actions}]{exp}"
+                ));
+            }
+            if let Some(ref hh) = blk.human_handoff {
+                out.push(format!("human_handoff: {}", hh.summary));
+            }
+        }
+        out.push("---".to_string());
+        if self.lines.is_empty() {
+            out.push("(screen empty)".to_string());
+        } else {
+            out.extend(self.lines.iter().cloned());
+        }
+        out.join("\n")
+    }
+}
+
+/// Arguments for parent-only structured sub-agent dialog answering (`Method::Answer`, Phase 2 #30).
+/// Deliberately accepts ONLY structured `prompt_id` + `choice` (never unrestricted raw `--keys`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnswerArgs {
+    /// Sub-agent target owned by the caller (`full_name`, `full_name@pane`, unique short label,
+    /// `pane_id`, or `instance_id`).
+    pub child: String,
+    /// Short-lived one-time prompt credential issued in daemon memory by `peek` or a previous
+    /// `still_blocked` `answer` response (`prm_<32 hex>`).
+    pub prompt_id: String,
+    /// Structured choice token from the prompt's `allowed_actions` (`1`..=`9`, `yes`, `no`,
+    /// `always`, `cancel`).
+    pub choice: String,
+}
+
+/// Ephemeral response returned by IPC `answer` (Phase 2 #30).
+/// Screen lines and dialog details are NEVER persisted to SQLite, WAL, logs, or backups.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerResult {
+    pub operation_id: String,
+    pub host: HostKind,
+    pub session: SessionSummary,
+    pub child_instance_id: String,
+    pub parent_instance_id: String,
+    pub pane_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_name: Option<String>,
+    pub address: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_state: Option<ManagedTurnState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_id: Option<String>,
+    pub prompt_kind: ScreenPromptKind,
+    pub prompt_generation: u64,
+    pub status: AnswerStatus,
+    pub retry_safe: bool,
+    pub host_status: String,
+    pub waiting_on: WaitingOn,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ProgressProjectionInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<ScreenAssessment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking: Option<PeekBlockingPrompt>,
+    pub human_handoff: HumanHandoffPath,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<PatmatError>,
+}
+
+impl AnswerResult {
+    /// Human-readable summary for CLI and MCP `answer`.
+    pub fn render_text(&self) -> String {
+        let turn_part = match self.turn {
+            Some(t) => format!("  |  turn {t}"),
+            None => String::new(),
+        };
+        let mut out = vec![
+            format!(
+                "answer: {} ({}, {})  |  status={}  |  retry_safe={}{}",
+                self.address,
+                self.kind,
+                self.host_status,
+                self.status.as_str(),
+                self.retry_safe,
+                turn_part
+            ),
+            format!("summary: {}", self.summary),
+        ];
+        if self.status == AnswerStatus::Unblocked {
+            if let Some(ref ask_id) = self.ask_id {
+                out.push(format!(
+                    "next: resume waiting with `patmat result {ask_id} --wait <seconds>`"
+                ));
+            }
+        }
+        if let Some(ref blk) = self.blocking {
+            let range = match (blk.line_start, blk.line_end) {
+                (Some(s), Some(e)) if s == e => format!(" (line {s})"),
+                (Some(s), Some(e)) => format!(" (lines {s}-{e})"),
+                _ => String::new(),
+            };
+            out.push(format!(
+                "blocking: {} at {}{}  |  requires_human={}  parent_answerable={}",
+                blk.kind.as_str(),
+                blk.location,
+                range,
+                if blk.requires_human { "yes" } else { "no" },
+                if blk.parent_answerable { "yes" } else { "no" }
+            ));
+            if let Some(ref pid) = blk.prompt_id {
+                let actions = if blk.allowed_actions.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    blk.allowed_actions.join(", ")
+                };
+                let exp = blk
+                    .expires_at
+                    .map(|ts| format!("  |  expires_at={ts}"))
+                    .unwrap_or_default();
+                out.push(format!(
+                    "prompt_id: {pid}  |  allowed_actions: [{actions}]{exp}"
+                ));
+            }
+        }
+        if self.status != AnswerStatus::Unblocked {
+            out.push(format!("human_handoff: {}", self.human_handoff.summary));
+        }
+        if !self.lines.is_empty() {
+            out.push("---".to_string());
+            out.extend(self.lines.iter().cloned());
+        }
+        out.join("\n")
+    }
 }
 
 /// Result returned by the `dismiss` RPC method.
@@ -662,6 +1813,34 @@ pub struct DismissResult {
     pub tab_id: Option<String>,
     pub closed_tab: bool,
     pub message: String,
+}
+
+/// Arguments for the `release_reservation` RPC method (Phase 2 #31 manual orphan cleanup).
+/// Never kills or closes any host terminal.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseReservationArgs {
+    pub reservation_id: String,
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Result returned by the `release_reservation` RPC method (Phase 2 #31).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseReservationResult {
+    pub operation_id: String,
+    pub reservation_id: String,
+    pub previous_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_pane_still_live: Option<bool>,
+    /// Always `false`: manual reservation cleanup NEVER kills or closes unknown host terminals.
+    pub host_terminated: bool,
+    pub capacity: SpawnCapacitySummary,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Parameters for IPC `doctor` diagnostics (rulings Q26).
@@ -1046,6 +2225,15 @@ mod tests {
         assert_eq!(legacy.build_revision, None);
         assert_eq!(legacy.daemon_executable, None);
         assert_eq!(legacy.daemon_binary_sha256, None);
+        assert!(legacy.capabilities.is_empty());
+        assert!(!legacy.supports(capability::STRUCTURED_ERROR_RECOVERY));
+        let cap_err = legacy
+            .require_capability(capability::SPAWN_INITIAL_PROMPT, "spawn --wait")
+            .unwrap_err();
+        assert_eq!(cap_err.code, ErrorCode::DaemonCapabilityUnsupported);
+        assert_eq!(cap_err.exit_code, 12);
+        assert_eq!(cap_err.recovery, patmat_core::ErrorRecovery::NeedsUser);
+        assert!(!cap_err.retry_safe);
 
         let populated = HelloResult {
             proto: 1,
@@ -1057,9 +2245,342 @@ mod tests {
             build_revision: Some("abc1234".into()),
             daemon_executable: Some("/usr/local/bin/patmat-rs".into()),
             daemon_binary_sha256: Some("deadbeef".into()),
+            capabilities: DAEMON_CAPABILITIES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
         };
+        assert!(populated.supports(capability::STRUCTURED_ERROR_RECOVERY));
+        assert!(populated.supports(capability::HOST_ERROR_PARITY));
+        assert!(populated.supports(capability::PRESETS_V1));
+        assert!(populated.supports(capability::SPAWN_READINESS_V1));
+        assert!(populated.supports(capability::SPAWN_INITIAL_PROMPT));
+        assert!(populated.supports(capability::MANAGED_TURNS_V1));
+        assert!(populated.supports(capability::STEER_V1));
+        assert!(populated.supports(capability::STOP_V1));
+
+        // Legacy daemon without `managed.steer.v1` / `managed.stop.v1` must fail closed.
+        let steer_err = legacy
+            .require_capability(capability::STEER_V1, "steer")
+            .unwrap_err();
+        assert_eq!(steer_err.code, ErrorCode::DaemonCapabilityUnsupported);
+        assert_eq!(steer_err.exit_code, 12);
+        let stop_err = legacy
+            .require_capability(capability::STOP_V1, "stop")
+            .unwrap_err();
+        assert_eq!(stop_err.code, ErrorCode::DaemonCapabilityUnsupported);
+        assert_eq!(stop_err.exit_code, 12);
+
+        // SteerArgs & StopArgs reject unknown fields.
+        assert!(
+            serde_json::from_str::<SteerArgs>(r#"{"child":"rev","body":"hi","extra":1}"#).is_err()
+        );
+        assert!(serde_json::from_str::<StopArgs>(r#"{"child":"rev","extra":1}"#).is_err());
+
+        // Legacy daemon without `managed.turns.v1` must fail closed on `result --child`.
+        let turns_err = legacy
+            .require_capability(capability::MANAGED_TURNS_V1, "result --child")
+            .unwrap_err();
+        assert_eq!(turns_err.code, ErrorCode::DaemonCapabilityUnsupported);
+        assert_eq!(turns_err.exit_code, 12);
+
+        // Legacy daemon without `presets.v1` must fail closed on presets / spawn --preset.
+        let presets_err = legacy
+            .require_capability(capability::PRESETS_V1, "spawn --preset")
+            .unwrap_err();
+        assert_eq!(presets_err.code, ErrorCode::DaemonCapabilityUnsupported);
+        assert_eq!(presets_err.exit_code, 12);
+
+        // Plain Phase 1 SpawnArgs & GetResultArgs omit Phase 2 fields on the wire so old daemons still accept them.
+        let plain_spawn = SpawnArgs {
+            kind: "codex".into(),
+            ..SpawnArgs::default()
+        };
+        let plain_spawn_json = serde_json::to_value(&plain_spawn).unwrap();
+        assert!(plain_spawn_json.get("preset").is_none());
+        assert!(plain_spawn_json.get("prompt").is_none());
+        assert!(plain_spawn_json.get("subject").is_none());
+        assert!(plain_spawn_json.get("no_prompt").is_none());
+        assert!(!plain_spawn.requires_initial_prompt_cap());
+
+        let plain_get = GetResultArgs {
+            id: Some("web-0123456789abcdef0123456789abcdef".into()),
+            ..GetResultArgs::default()
+        };
+        let plain_get_json = serde_json::to_value(&plain_get).unwrap();
+        assert!(plain_get_json.get("child").is_none());
+        assert!(plain_get_json.get("turn").is_none());
+        assert!(!plain_get.requires_managed_turns_cap());
+
+        // PresetsParams rejects unknown fields.
+        assert!(serde_json::from_str::<PresetsParams>(r#"{"scope":"sub","extra":1}"#).is_err());
         let encoded = serde_json::to_string(&populated).unwrap();
         let roundtrip: HelloResult = serde_json::from_str(&encoded).unwrap();
         assert_eq!(roundtrip, populated);
+
+        // Wire compatibility: empty HelloParams.capabilities MUST be omitted so legacy Phase 1
+        // daemons (with `deny_unknown_fields`) accept the handshake cleanly.
+        let legacy_wire_params = HelloParams {
+            proto: PROTO_VERSION,
+            client_version: "0.1.0".into(),
+            client_kind: ClientKind::Cli,
+            capabilities: Vec::new(),
+        };
+        let encoded_params = serde_json::to_value(&legacy_wire_params).unwrap();
+        assert!(
+            encoded_params.get("capabilities").is_none(),
+            "empty capabilities must be omitted on the wire for legacy daemon compatibility"
+        );
+        // New daemons also accept explicit capabilities while still rejecting unknown fields.
+        let with_caps: HelloParams = serde_json::from_str(
+            r#"{"proto":1,"client_version":"0.2.0","client_kind":"cli","capabilities":["error.recovery.v1"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            with_caps.capabilities,
+            vec!["error.recovery.v1".to_string()]
+        );
+
+        // #21 & #22 capabilities are advertised; default WhoArgs/CardArgs serialize as `{}` for Phase 1 compat.
+        assert!(populated.supports(capability::ME_READONLY));
+        assert!(populated.supports(capability::WHO_QUERY_V1));
+        assert!(populated.supports(capability::NAMING_CARD_POLICY));
+        assert!(populated.supports(capability::LONG_TERM_CARDS_V1));
+        let ltc_err = legacy
+            .require_capability(capability::LONG_TERM_CARDS_V1, "card --remember")
+            .unwrap_err();
+        assert_eq!(ltc_err.code, ErrorCode::DaemonCapabilityUnsupported);
+        assert_eq!(ltc_err.exit_code, 12);
+        assert_eq!(
+            serde_json::to_value(CardArgs::default()).unwrap(),
+            serde_json::json!({})
+        );
+        assert!(!CardArgs::default().uses_long_term_card());
+        assert!(
+            CardArgs {
+                remember: true,
+                ..CardArgs::default()
+            }
+            .uses_long_term_card()
+        );
+        assert!(
+            CardArgs {
+                forget: true,
+                ..CardArgs::default()
+            }
+            .uses_long_term_card()
+        );
+        assert_eq!(
+            serde_json::to_value(WhoArgs::default()).unwrap(),
+            serde_json::json!({})
+        );
+        assert!(!WhoArgs::default().has_filters());
+        assert!(!WhoArgs::default().requires_reservations_cap());
+        assert!(
+            WhoArgs {
+                query: vec!["sql".into()],
+                scope: RosterScope::All,
+                orphans: false,
+            }
+            .has_filters()
+        );
+        assert!(
+            WhoArgs {
+                query: Vec::new(),
+                scope: RosterScope::Peers,
+                orphans: false,
+            }
+            .has_filters()
+        );
+        assert!(
+            WhoArgs {
+                orphans: true,
+                ..WhoArgs::default()
+            }
+            .requires_reservations_cap()
+        );
+        assert!(DAEMON_CAPABILITIES.contains(&capability::SPAWN_RESERVATIONS_V1));
+    }
+
+    #[test]
+    fn peek_and_progress_types_round_trip_and_advertise_capability() {
+        assert!(DAEMON_CAPABILITIES.contains(&capability::PEEK_AND_PROGRESS_V1));
+        assert_eq!(Method::parse("peek"), Some(Method::Peek));
+
+        // PeekArgs rejects unknown fields (deny_unknown_fields).
+        assert!(
+            serde_json::from_str::<PeekArgs>(r#"{"child":"worker","lines":10,"extra":1}"#).is_err()
+        );
+        let args: PeekArgs = serde_json::from_str(r#"{"child":"worker","lines":15}"#).unwrap();
+        assert_eq!(args.child, "worker");
+        assert_eq!(args.lines, Some(15));
+
+        let proj = ProgressProjectionInfo {
+            instance_id: "i_0123456789abcdef0123456789abcdef".into(),
+            turn: 2,
+            revision: 4,
+            label: Some("T2 · blocked (approval)".into()),
+            updated_at: 1_700_000_005_000,
+            turn_state: Some(ManagedTurnState::Active),
+            terminal_outcome: None,
+            ask_id: Some("ask-2".into()),
+            started_at: Some(1_700_000_000_000),
+            elapsed_ms: Some(5_000),
+            waiting_on: WaitingOn::Parent,
+        };
+        assert_eq!(
+            proj.render_compact(),
+            "T2 · blocked (approval) · 5s · wait:parent"
+        );
+
+        let res = PeekResult {
+            host: HostKind::Herdr,
+            session: SessionSummary {
+                host: HostKind::Herdr,
+                name: Some("default".into()),
+                endpoint: Some("/tmp/h.sock".into()),
+            },
+            child_instance_id: proj.instance_id.clone(),
+            parent_instance_id: "i_parent".into(),
+            pane_id: "w1:p9".into(),
+            full_name: Some("worker".into()),
+            short: Some("审查".into()),
+            address: "worker@w1:p9".into(),
+            kind: "claude".into(),
+            host_status: "blocked".into(),
+            supports_screen_ansi: true,
+            turn: Some(2),
+            turn_state: Some(ManagedTurnState::Active),
+            terminal_outcome: None,
+            ask_id: Some("ask-2".into()),
+            elapsed_ms: Some(5_000),
+            waiting_on: WaitingOn::Parent,
+            progress: Some(proj),
+            screen: ScreenAssessment {
+                input_state: InputState::Unknown,
+                prompt_kind: ScreenPromptKind::Approval,
+                has_placeholder: false,
+                multiline_draft: false,
+                recognizable: true,
+                active_work: false,
+            },
+            blocking: Some(PeekBlockingPrompt {
+                kind: ScreenPromptKind::Approval,
+                requires_human: false,
+                parent_answerable: true,
+                line_start: Some(1),
+                line_end: Some(2),
+                location: "bottom_modal".into(),
+                prompt_id: Some("prm_0123456789abcdef0123456789abcdef".into()),
+                prompt_generation: Some(1),
+                allowed_actions: vec!["1".into(), "2".into(), "cancel".into()],
+                expires_at: Some(1_700_000_125_000),
+                human_handoff: Some(HumanHandoffPath {
+                    host: HostKind::Herdr,
+                    session_name: Some("default".into()),
+                    pane_id: "w1:p9".into(),
+                    address: "worker@w1:p9".into(),
+                    summary: "Switch to herdr session 'default' pane w1:p9 (worker@w1:p9) to handle this prompt directly.".into(),
+                    inspect_command: "herdr agent read w1:p9".into(),
+                }),
+            }),
+            summary: "turn 2 active (5s), blocked: approval at lines 1-2, waiting on parent".into(),
+            requested_lines: 30,
+            returned_lines: 2,
+            total_lines: 40,
+            truncated: true,
+            lines: vec![
+                "Do you want to run cargo test?".into(),
+                "› 1. Allow once".into(),
+            ],
+            warnings: Vec::new(),
+        };
+        let encoded = serde_json::to_string(&res).unwrap();
+        let decoded: PeekResult = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, res);
+        let text = res.render_text();
+        assert!(text.contains("peek: worker@w1:p9 \"审查\""));
+        assert!(text.contains("blocking: approval at bottom_modal (lines 1-2)"));
+        assert!(text.contains("requires_human=no  parent_answerable=yes"));
+        assert!(text.contains("prompt_id: prm_0123456789abcdef0123456789abcdef"));
+    }
+
+    #[test]
+    fn answer_protocol_types_reject_raw_keys_and_advertise_capability() {
+        assert!(DAEMON_CAPABILITIES.contains(&capability::MANAGED_ANSWER_V1));
+        assert_eq!(Method::parse("answer"), Some(Method::Answer));
+
+        // AnswerArgs rejects unknown fields including `keys` (deny_unknown_fields).
+        assert!(
+            serde_json::from_str::<AnswerArgs>(
+                r#"{"child":"worker","prompt_id":"prm_0123456789abcdef0123456789abcdef","choice":"1","keys":["enter"]}"#
+            )
+            .is_err()
+        );
+        let args: AnswerArgs = serde_json::from_str(
+            r#"{"child":"worker","prompt_id":"prm_0123456789abcdef0123456789abcdef","choice":"1"}"#,
+        )
+        .unwrap();
+        assert_eq!(args.child, "worker");
+        assert_eq!(args.choice, "1");
+
+        let res = AnswerResult {
+            operation_id: "op_0123456789abcdef0123456789abcdef".into(),
+            host: HostKind::Hc,
+            session: SessionSummary {
+                host: HostKind::Hc,
+                name: Some("app".into()),
+                endpoint: Some("/tmp/hc.sock".into()),
+            },
+            child_instance_id: "i_child".into(),
+            parent_instance_id: "i_parent".into(),
+            pane_id: "t7".into(),
+            full_name: Some("worker".into()),
+            address: "worker@t7".into(),
+            kind: "codex".into(),
+            turn: Some(1),
+            turn_state: Some(ManagedTurnState::Active),
+            ask_id: Some("lead-0123456789abcdef0123456789abcdef".into()),
+            prompt_kind: ScreenPromptKind::Approval,
+            prompt_generation: 1,
+            status: AnswerStatus::StillBlocked,
+            retry_safe: false,
+            host_status: "blocked".into(),
+            waiting_on: WaitingOn::Parent,
+            progress: None,
+            screen: None,
+            blocking: Some(PeekBlockingPrompt {
+                kind: ScreenPromptKind::Approval,
+                requires_human: false,
+                parent_answerable: true,
+                line_start: Some(1),
+                line_end: Some(2),
+                location: "bottom_modal".into(),
+                prompt_id: Some("prm_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+                prompt_generation: Some(2),
+                allowed_actions: vec!["1".into(), "2".into(), "cancel".into()],
+                expires_at: Some(1_700_000_240_000),
+                human_handoff: None,
+            }),
+            human_handoff: HumanHandoffPath {
+                host: HostKind::Hc,
+                session_name: None,
+                pane_id: "t7".into(),
+                address: "worker@t7".into(),
+                summary: "Switch to terminal t7 (worker@t7) in the Herdr app to handle this prompt directly.".into(),
+                inspect_command: "hc read t7".into(),
+            },
+            summary: "still_blocked: approval at lines 1-2".into(),
+            lines: vec!["Do you want to run cmd2?".into(), "› 1. Allow once".into()],
+            warnings: Vec::new(),
+            error: None,
+        };
+        let encoded = serde_json::to_string(&res).unwrap();
+        let decoded: AnswerResult = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, res);
+        let text = res.render_text();
+        assert!(text.contains("status=still_blocked"));
+        assert!(text.contains("prm_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        assert!(text.contains("human_handoff:"));
     }
 }

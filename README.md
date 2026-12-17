@@ -54,9 +54,9 @@ You can also say:
 
 ### Ordinary in-host MCP (`patmat mcp`)
 
-`patmat mcp` runs the native Rust stdio MCP server exposing **9 ordinary tools** inside `herdr` or the Herdr app (`hc`):
+`patmat mcp` runs the native Rust stdio MCP server exposing **15 ordinary tools** inside `herdr` or the Herdr app (`hc`):
 
-- `who`, `card`, `ask`, `reply`, `get_result`, `tell`, `spawn`, `dismiss`, `doctor`
+- `me`, `who`, `card`, `ask`, `reply`, `get_result`, `tell`, `spawn`, `steer`, `stop`, `dismiss`, `peek`, `answer`, `doctor`, `list_presets`
 
 It is designed for CLIs whose sandbox blocks the `patmat` command or CLIs without skills. Outside `herdr` and the Herdr app, `patmat mcp` **fails closed with 0 tools** (`tools/list -> []`) and rejects tool calls. The installer registers it automatically for Codex; `patmat help` shows the commands to register other CLIs.
 
@@ -79,24 +79,36 @@ Management entry points let you inspect and message live agents across both `her
     - Management MCP currently exposes strictly the 3 discovery/Q&A tools above (`list_agents`, `ask_agent`, `get_result`). See each client’s setup and security runbook for full boundaries and mitigations.
   - Setup runbooks: [Claude Desktop](docs/desktop/claude.md), [Antigravity Desktop](docs/desktop/antigravity.md), [Codex Desktop](docs/desktop/codex.md), and [DeepSeek Harness Desktop](docs/desktop/deepseek.md).
 
-## `dsh` (DeepSeek CLI) Phase 1 Boundary
+## `dsh` (DeepSeek CLI) Phase 1 & Phase 2 Boundary
 
-In Phase 1, `dsh` (`0.2.2-rc.5`) is **not** enabled for ordinary production spawning or pane-input delivery:
+In Phase 1 and Phase 2, `dsh` (`0.2.2-rc.5`) is **not** enabled for ordinary production spawning or pane-input delivery:
 
 - Plain pane-input text delivery to `dsh` is permanently forbidden.
 - Ordinary `patmat spawn dsh` (and ordinary MCP `spawn.kind`) stays disabled (`client_unsupported`, exit `12`).
-- `dsh` is supported in Phase 1 **only** via the controlled, isolated-`HOME` daemon-held ACP stdio selftest adapter (`patmat selftest --client dsh`). DeepSeek Harness Desktop (`deepseek-desktop`) is paired and used completely independently of `dsh` CLI.
+- `dsh` is supported **only** via the controlled, isolated-`HOME` daemon-held ACP stdio selftest adapter (`patmat selftest --client dsh`). DeepSeek Harness Desktop (`deepseek-desktop`) is paired and used completely independently of `dsh` CLI.
 
 ## Support & Verification Scope
 
 `patmat doctor --no-start` passively compares local host and CLI versions against a static tested-version baseline table. A version change emits a non-blocking notice so you can still choose to continue; matching a historical baseline version alone does not prove live round-trip compatibility on your machine.
 
-### Historical Tested Baselines vs. Current Phase 1 Candidate (`8dd8ab2`)
+### Phase 2 Integration Candidate & Acceptance Ledger (`#34`)
+
+- **Recorded Phase 2 baseline code candidate (`622c4af` on `phase2-integration`; `main` untouched at `938b06b`, frozen spec/ADR/schema baseline `20e05b0`)**:
+  - Covers `#21`–`#33` (`schema_version = 2`, 15 ordinary in-host MCP tools with non-blocking async `spawn`/waits, 3 management MCP tools, 0 ordinary tools outside host, configurable `[retention]`, install `--dry-run`/ownership protection, managed sub-agent turns, `peek`/`steer`/`stop`/`answer`, and strict zero screen/answer persistence).
+  - **Recorded on `622c4af`** (see `#34` ledger for exact binary SHA-256 and per-module provenance): offline static/MSRV `1.85.0`/test suite (`605` unique Rust tests / `964` executions + `76` Bash cases, `0` failed) and isolated live `codex 0.177.3 × {herdr 0.9.5, hc 0.1.23}` workflows with `0`-hit canary zero-persistence scans. Post-audit hardening on `phase2-integration` (install ownership & WAL-incomplete safety, conservative roster-miss liveness, strict `InputState::Empty` startup readiness, `hc` `peek` degradation warnings, non-blocking MCP `spawn`, and zero-write passive `daemon status`/`stop`) is tracked incrementally in `#34` without overwriting `622c4af` historical provenance.
+  - **Explicit Phase 2 boundaries & non-substitutions**:
+    - **`kimi` (`#25`)**: `offline-verified` (`kimi_adapter_integration` `5/5`), live CLI **`UNVERIFIED`** (`kimi`/`kimi-code`/`kimi-cli` absent on host).
+    - **Independent OS account / VM release-artifact acceptance (`#34` AC1)**: **`PENDING_USER_ENV`** (must run outside the primary user account using the checklist in `#34` §8.2).
+    - **`claude`, `grok`, `agy` live Phase 2 CLIs**: **`DEFERRED BY USER`** (`codex 0.177.3` is the designated `#34` live target); ordinary `spawn dsh` stays disabled (exit `12`).
+    - **`Herdr.app 0.1.21` GUI visual re-render**: intentionally undisturbed during automated acceptance (`mods/patmat/main.js` syntax/contracts and live `patmat.*` token projections verified).
+- Full Phase 2 provenance, binary SHA-256 hashes, live observations vs. inferences, and the `PENDING_USER_ENV` release checklist are maintained in the [Phase 2 Acceptance Ledger (#34)](docs/verification/issue-34-phase2-acceptance.md).
+
+### Historical Phase 1 Baseline & Accepted Candidate (`8dd8ab2`)
 
 - **Static tested baselines checked by `patmat doctor`**:
   - Hosts: `herdr 0.9.5`, `hc 0.1.23` (`herdr-core` backend), `Herdr.app 0.1.21` GUI *(legacy pre-daemon README baseline was `herdr 0.9.5` and `Herdr app 0.1.18` / `herdr-core 0.1.22`)*.
   - CLIs with Phase 1 live functional pass: `codex 0.177.3` (ordinary CLI + isolated selftest S1–S4 on `herdr` and `hc`), `dsh 0.2.2-rc.5` (`dsh_acp` controlled ACP selftest only; ordinary `spawn dsh` disabled).
-- **Current Phase 1 locked code candidate (`8dd8ab2`, release binary SHA-256 `ce36070e…`) live verification scope**:
+- **Historical Phase 1 locked code candidate (`8dd8ab2`, release binary SHA-256 `ce36070e…`) live verification scope**:
   - **R2 security & reliability hardening closed on `8dd8ab2`**: `S1` credential dir-FD `*at` recovery & `PreparedCredentialRemoval` checks (`Cargo.lock` `+1` line `patmat-store -> "libc"`), `S2`/`P5` isolated `dsh` dir permissions & dual-layer fail-closed `hc` cleanup, `S3` Store mutex self-deadlock & SQLite error-swallowing elimination, `S4` bounded `known_dsh_instances` (`4096`) with atomic RAII reservation, `S5`/`P4` `test-support` commit-fault gating, live `hc 0.1.23` `hc get` PID backfill, independent dual-axis `/code-review` APPROVE (`0` MUST-FIX, `0` SHOULD-FIX), and 9/9 offline CI gates (`361` unique Rust tests + `64` Bash tests, `0` retries). `P3` (`doctor --no-start` `prod_runtime_isolated` for Release install smoke-test isolation) is adjudicated `DEFER` and kept intact.
   - **Passed live from scratch on `8dd8ab2`**: `codex 0.177.3` dual-host S1–S4 selftest (`8/8`), `dsh 0.2.2-rc.5` ACP dual-host zero-auth probe + S1–S4 (`8/8`, zero pane-input) + isolated `hc` mid-launch cleanup + `hc` status-unavailable fail-closed refusal (`0` `kill`/`rm`/`stop`), dual-host `spawn`/`dismiss` (`herdr` pre-turn-1 & turn-1 in-place upgrade; `hc` busy protection), explicit Management CLI (`patmat manage` in plain terminal, `herdr`, `hc` + Touch ID cancel negative), passive `doctor --no-start` (cold `36` / warm `41` checks), `Herdr.app 0.1.21` native smoke test (Chinese cards, sub-agent `tell`/`ask`/`reply`/`dismiss`), and all **4 Desktop clients × 2 hosts (`8/8` live GUI)**:
     - Claude Desktop `19.9903.1` (`claude-desktop`, policy v2 `disclaimer`, offline late reply + reconnect, **live F7 credential rotation**, and **live real Touch ID `patmat manage revoke`** + re-pair recovery)
@@ -112,6 +124,11 @@ In Phase 1, `dsh` (`0.2.2-rc.5`) is **not** enabled for ordinary production spaw
   - **Gemini** and **Kimi**: not yet tested.
 
 For full revision provenance, CI counts, residual risks, and per-issue verification evidence, see the [Phase 1 Acceptance Ledger](docs/verification/issue-20-phase1-acceptance.md).
+
+## Privacy, Retention & Troubleshooting
+
+- [Privacy, Data Retention, and Cost Boundaries](docs/privacy-and-retention.md) — configurable SQLite retention (`[retention]` in `~/.config/patmat/config.toml`), zero screen/answer persistence guarantees vs. external model/terminal logs, non-billable vs. billable commands, `Left in place:` uninstall behavior, and explicit `--purge-data`.
+- [Troubleshooting Reference](docs/troubleshooting.md) — on-demand remediation by `patmat doctor` layer, runtime error codes, `--` separator and stdin body conventions.
 
 ## License
 

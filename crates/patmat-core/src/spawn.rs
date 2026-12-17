@@ -40,12 +40,29 @@ pub const SPAWNABLE_KINDS: &[&str] = &[
     "muse",
 ];
 
-/// Spawn kind aliases (`alias -> canonical`, rulings Q24).
+/// Spawn kind aliases (`alias -> canonical`, rulings Q24 & Phase 2 Issue #25).
 pub const SPAWN_KIND_ALIASES: &[(&str, &str)] = &[
     ("claude-code", "claude"),
+    ("kimi-code", "kimi"),
+    ("kimi-cli", "kimi"),
     ("antigravity", "agy"),
     ("antigravity-cli", "agy"),
 ];
+
+/// Executable names searched (in canonical-before-alias order) when probing a Kimi installation.
+pub const KIMI_EXECUTABLE_CANDIDATES: &[&str] = &["kimi", "kimi-code", "kimi-cli"];
+
+/// Return candidate executable filenames to probe for a CLI kind (canonical name first, then
+/// supported executable aliases).
+pub fn cli_executable_candidates(kind: &str) -> Vec<&str> {
+    match kind.trim() {
+        "kimi" | "kimi-code" | "kimi-cli" => KIMI_EXECUTABLE_CANDIDATES.to_vec(),
+        "claude" | "claude-code" => vec!["claude"],
+        "agy" | "antigravity" | "antigravity-cli" => vec!["agy"],
+        other if !other.is_empty() => vec![other],
+        _ => Vec::new(),
+    }
+}
 
 /// Normalize and validate a `spawn` kind against the allowlist (rulings Q24, Q25).
 ///
@@ -118,17 +135,29 @@ pub fn candidate_spawn_names(base: &str, explicit: bool) -> Vec<String> {
     out
 }
 
-/// Build the exact CLI argument vector passed to the spawned agent binary (rulings Q24):
-/// - Codex on both hosts: prepend `-c check_for_update_on_startup=false`
-/// - Codex on `hc`: additionally prepend `--no-daemon` ahead of `-c ...`
+/// Build the exact CLI argument vector passed to the spawned agent binary (rulings Q24, #23, #25):
+/// - Codex on both hosts: prepend `-c check_for_update_on_startup=false` (unless already supplied)
+/// - Codex on `hc`: additionally prepend `--no-daemon` ahead of `-c ...` (unless already supplied)
+/// - Kimi on both hosts: NEVER inject a hardcoded paid fallback model (`-m`/`--model`) or
+///   unverified approval-bypass flags (`-y`/`--yolo`/`--auto`); pass caller/preset args verbatim.
+///   Process-title truncation without `--model` is handled via full executable path launch on `hc`
+///   and corroborated truncated-title recognition in `patmat_core::identity`.
 pub fn build_spawn_cli_args(host: HostKind, kind: &str, extra: &[String]) -> Vec<String> {
     let mut args = Vec::with_capacity(extra.len() + 3);
     if kind == "codex" {
-        if host == HostKind::Hc {
+        if host == HostKind::Hc && !extra.iter().any(|a| a == "--no-daemon") {
             args.push("--no-daemon".to_string());
         }
-        args.push("-c".to_string());
-        args.push("check_for_update_on_startup=false".to_string());
+        let has_update_cfg = extra.windows(2).any(|w| {
+            (w[0] == "-c" || w[0] == "--config") && w[1] == "check_for_update_on_startup=false"
+        }) || extra.iter().any(|a| {
+            a == "-c=check_for_update_on_startup=false"
+                || a == "--config=check_for_update_on_startup=false"
+        });
+        if !has_update_cfg {
+            args.push("-c".to_string());
+            args.push("check_for_update_on_startup=false".to_string());
+        }
     }
     args.extend(extra.iter().cloned());
     args
@@ -156,19 +185,45 @@ mod tests {
     fn normalizes_aliases_and_blocks_dsh_and_shells() {
         assert_eq!(normalize_spawn_kind("claude").unwrap(), "claude");
         assert_eq!(normalize_spawn_kind("claude-code").unwrap(), "claude");
+        assert_eq!(normalize_spawn_kind("kimi").unwrap(), "kimi");
+        assert_eq!(normalize_spawn_kind("kimi-code").unwrap(), "kimi");
+        assert_eq!(normalize_spawn_kind("kimi-cli").unwrap(), "kimi");
         assert_eq!(normalize_spawn_kind("antigravity").unwrap(), "agy");
         assert_eq!(normalize_spawn_kind("antigravity-cli").unwrap(), "agy");
         assert_eq!(normalize_spawn_kind("codex").unwrap(), "codex");
+
+        assert_eq!(
+            cli_executable_candidates("kimi"),
+            vec!["kimi", "kimi-code", "kimi-cli"]
+        );
+        assert_eq!(
+            cli_executable_candidates("kimi-code"),
+            vec!["kimi", "kimi-code", "kimi-cli"]
+        );
+        assert_eq!(
+            cli_executable_candidates("kimi-cli"),
+            vec!["kimi", "kimi-code", "kimi-cli"]
+        );
 
         let dsh = normalize_spawn_kind("dsh").unwrap_err();
         assert_eq!(dsh.code, ErrorCode::ClientUnsupported);
         assert_eq!(dsh.exit_code, 12);
 
-        for bad in ["sh", "bash", "zsh", "python3", "node", "/bin/sh", "./evil"] {
+        for bad in [
+            "sh", "bash", "zsh", "python3", "node", "/bin/sh", "./evil", "kimi-1.2",
+        ] {
             let err = normalize_spawn_kind(bad).unwrap_err();
             assert_eq!(err.code, ErrorCode::UnsupportedKind, "bad kind: {bad}");
             assert_eq!(err.exit_code, 2);
         }
+
+        // Kimi launch args NEVER inject a hardcoded paid fallback model or unverified risky flags.
+        assert!(build_spawn_cli_args(HostKind::Herdr, "kimi", &[]).is_empty());
+        assert!(build_spawn_cli_args(HostKind::Hc, "kimi", &[]).is_empty());
+        assert_eq!(
+            build_spawn_cli_args(HostKind::Hc, "kimi", &["--model".into(), "custom".into()]),
+            vec!["--model", "custom"]
+        );
     }
 
     #[test]

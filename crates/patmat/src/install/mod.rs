@@ -1,0 +1,2202 @@
+//! Safe, previewable, recoverable installer and uninstaller for pat&mat (Issue #32).
+//!
+//! Architecture:
+//! - `config`: strict TOML/JSON/UTF-8 parsers and surgical patchers (re-validating all output).
+//! - `fs_safe`: read-only snapshots, symlink preservation, immutable `O_CREAT|O_EXCL` backups,
+//!   pre-write concurrency checks, atomic rename, and read-back verification.
+//! - `manifest`: ownership manifest (`install-manifest.json`) & multi-step `RecoveryManifest`.
+//! - `plan`: zero-write planner for `install --dry-run` and `uninstall --dry-run`.
+//! - `mod`: CLI entrypoints and transactional/recoverable execution engine.
+
+pub mod config;
+pub mod fs_safe;
+pub mod manifest;
+pub mod plan;
+
+use std::fs::{self, OpenOptions};
+use std::os::unix::fs::{OpenOptionsExt, symlink};
+use std::os::unix::io::AsRawFd;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
+
+use patmat_core::VERSION;
+use patmat_core::error::{ErrorCode, PatmatError};
+use serde_json::json;
+
+use crate::install::config::{inspect_agy_allows_patmat, parse_toml};
+use crate::install::fs_safe::{
+    BackupSession, atomic_write_verified, ensure_private_install_dir, now_utc_timestamps,
+    verify_no_concurrent_change,
+};
+use crate::install::manifest::{
+    AppliedStep, EntryKind, EntryOwnership, InstallManifest, ManifestEntry, RecoveryManifest,
+    logical_paths_match,
+};
+use crate::install::plan::{
+    ExecutionPlan, InstallEnv, LeftInPlaceEntry, PlannedOp, ValidationKind,
+    inspect_personal_data_for_uninstall, plan_install, plan_uninstall_with_options,
+    render_left_in_place_lines,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct InstallCliArgs {
+    dry_run: bool,
+    as_json: bool,
+    purge_data: bool,
+    help: bool,
+}
+
+fn parse_install_cli_args(cmd: &str, args: &[String]) -> Result<InstallCliArgs, PatmatError> {
+    let mut parsed = InstallCliArgs::default();
+    let mut after_sep = false;
+    for arg in args {
+        if !after_sep {
+            match arg.as_str() {
+                "--" => {
+                    after_sep = true;
+                    continue;
+                }
+                "--dry-run" => {
+                    parsed.dry_run = true;
+                    continue;
+                }
+                "--json" => {
+                    parsed.as_json = true;
+                    continue;
+                }
+                "--purge-data" if cmd == "uninstall" => {
+                    parsed.purge_data = true;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    parsed.help = true;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        return Err(
+            PatmatError::new(ErrorCode::Usage, format!("{cmd}: unknown argument {arg}"))
+                .with_next_step(format!("Run `patmat {cmd} --help` for supported options.")),
+        );
+    }
+    Ok(parsed)
+}
+
+fn print_install_help(cmd: &str) {
+    if cmd == "install" {
+        println!(
+            "usage: patmat install [--dry-run] [--json] [--help]\n\n\
+             Install or upgrade pat&mat symlinks, card pointers, Codex MCP entry, Antigravity allow\n\
+             rule, herdr sidebar rows, and Herdr app cards mod.\n\
+             Upgrades preserve ~/.config/patmat/config.toml (custom presets & retention), long-term\n\
+             cards, and unexpired history.\n\n\
+             Options:\n  \
+               --dry-run   Zero-write preview of files, links, permissions, restarts, and conflicts\n  \
+               --json      Emit structured JSON output\n  \
+               --          End option parsing (no positional arguments accepted)\n  \
+               -h, --help  Show this help message\n\n\
+             Environment:\n  \
+               PATMAT_REF  Optional git tag, branch, or commit pin recorded in the ownership manifest\n\n\
+             Common failures:\n  \
+               exit 1 (install_failed)  Malformed TOML/JSON/UTF-8 target config (original preserved untouched)\n  \
+               exit 2 (usage)           Unknown flag or unexpected positional argument\n\n\
+             See also: docs/privacy-and-retention.md, docs/troubleshooting.md"
+        );
+    } else {
+        println!(
+            "usage: patmat uninstall [--dry-run] [--purge-data] [--json] [--help]\n\n\
+             Remove symlinks, card pointers, MCP entry, allow rule, default sidebar rows, and cards\n\
+             mod still owned by patmat install while preserving user edits and backups.\n\n\
+             By default, uninstall deletes ZERO personal data and prints a `Left in place:` summary\n\
+             listing ~/.config/patmat/ (presets), long-term cards, ~/.local/state/patmat/ (history,\n\
+             logs, backups), and active management pairings.\n\n\
+             Options:\n  \
+               --dry-run     Zero-write preview of planned removals, preserved edits, and `Left in place:`\n  \
+               --purge-data  Explicitly remove patmat personal data (~/.config/patmat/ and\n                \
+                             ~/.local/state/patmat/, including long-term cards, history, logs, backups,\n                \
+                             and management pairing credentials). Stop the daemon first (`patmat daemon stop`).\n                \
+                             Combine with `--dry-run` to preview before deleting.\n  \
+               --json        Emit structured JSON output\n  \
+               --            End option parsing (no positional arguments accepted)\n  \
+               -h, --help    Show this help message\n\n\
+             Examples:\n  \
+               patmat uninstall --dry-run\n  \
+               patmat uninstall\n  \
+               patmat uninstall --purge-data --dry-run\n  \
+               patmat daemon stop && patmat uninstall --purge-data\n\n\
+             Common failures:\n  \
+               exit 1 (install_failed)  Corrupt target config, concurrent edit, or running daemon on --purge-data\n  \
+               exit 2 (usage)           Unknown flag or unexpected positional argument\n\n\
+             See also: docs/privacy-and-retention.md, docs/troubleshooting.md"
+        );
+    }
+}
+
+fn want_json_flag(args: &[String]) -> bool {
+    args.iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a == "--json")
+}
+
+fn print_cli_error(err: &PatmatError, as_json: bool) {
+    let err = err.clone().normalized();
+    if as_json {
+        let doc = json!({ "ok": false, "error": err });
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+    }
+    eprintln!("{}", err.cli_text());
+}
+
+/// Entrypoint for `patmat-rs install [--dry-run] [--json]`.
+pub fn run_install_cli(args: &[String]) -> i32 {
+    run_install_or_uninstall("install", args)
+}
+
+/// Entrypoint for `patmat-rs uninstall [--dry-run] [--json]`.
+pub fn run_uninstall_cli(args: &[String]) -> i32 {
+    run_install_or_uninstall("uninstall", args)
+}
+
+fn run_install_or_uninstall(mode: &str, args: &[String]) -> i32 {
+    let want_json = want_json_flag(args);
+    let parsed = match parse_install_cli_args(mode, args) {
+        Ok(p) => p,
+        Err(err) => {
+            print_cli_error(&err, want_json);
+            return err.exit_code;
+        }
+    };
+    if parsed.help {
+        print_install_help(mode);
+        return 0;
+    }
+
+    let env = match InstallEnv::from_process() {
+        Ok(e) => e,
+        Err(err) => {
+            print_cli_error(&err, parsed.as_json);
+            return err.exit_code;
+        }
+    };
+
+    let exec_plan = if mode == "install" {
+        plan_install(&env, parsed.dry_run)
+    } else {
+        plan_uninstall_with_options(&env, parsed.dry_run, parsed.purge_data)
+    };
+
+    if parsed.dry_run {
+        if parsed.as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&exec_plan.plan.to_json_envelope())
+                    .unwrap_or_default()
+            );
+        } else {
+            println!("{}", exec_plan.plan.render_preview_text());
+        }
+        return exec_plan.plan.exit_code();
+    }
+
+    // Pre-parse / pre-flight blocking gate: ZERO files or links are modified if ANY target
+    // config failed to parse or a fatal prerequisite failed.
+    if exec_plan.plan.has_blocking_errors() {
+        if parsed.as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&exec_plan.plan.to_json_envelope())
+                    .unwrap_or_default()
+            );
+        }
+        for pe in &exec_plan.plan.parse_errors {
+            eprintln!(
+                "patmat: install_failed: {} ({}): {} (original preserved unchanged)\n  {}",
+                pe.path, pe.format, pe.reason, pe.next_step
+            );
+        }
+        for c in exec_plan
+            .plan
+            .conflicts
+            .iter()
+            .filter(|c| c.severity == "error")
+        {
+            eprintln!("patmat: install_failed: {}", c.message);
+            if let Some(ref ns) = c.next_step {
+                eprintln!("  {ns}");
+            }
+        }
+        return ErrorCode::InstallFailed.exit_code();
+    }
+
+    match apply_execution_plan(&env, exec_plan, None) {
+        Ok(res) => {
+            if parsed.as_json {
+                let doc = if mode == "uninstall" {
+                    json!({
+                        "ok": true,
+                        "data": {
+                            "mode": mode,
+                            "dry_run": false,
+                            "purge_data": parsed.purge_data,
+                            "purged_paths": res.purged_paths,
+                            "left_in_place": res.left_in_place,
+                            "backup_dir": res.backup_dir,
+                            "backups": res.backups,
+                            "manifest_path": res.manifest_path,
+                            "applied_steps": res.applied_steps,
+                            "plan": res.plan,
+                        },
+                        "warnings": res.warnings,
+                    })
+                } else {
+                    json!({
+                        "ok": true,
+                        "data": {
+                            "mode": mode,
+                            "dry_run": false,
+                            "backup_dir": res.backup_dir,
+                            "backups": res.backups,
+                            "manifest_path": res.manifest_path,
+                            "applied_steps": res.applied_steps,
+                            "plan": res.plan,
+                        },
+                        "warnings": res.warnings,
+                    })
+                };
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            } else {
+                for line in &res.output_lines {
+                    println!("{line}");
+                }
+            }
+            0
+        }
+        Err(failure) => {
+            if parsed.as_json {
+                let err = PatmatError::new(
+                    ErrorCode::InstallFailed,
+                    format!(
+                        "{} failed during {}: {}",
+                        failure.recovery.mode, failure.recovery.failed_step, failure.recovery.error
+                    ),
+                )
+                .with_stage("install")
+                .with_next_step(
+                    "Inspect the recovery_manifest entries and backups to restore or retry.",
+                )
+                .normalized();
+                let doc = json!({
+                    "ok": false,
+                    "error": err,
+                    "data": {
+                        "recovery_manifest": failure.recovery,
+                    },
+                    "warnings": [],
+                });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            } else {
+                for line in &failure.output_lines {
+                    println!("{line}");
+                }
+                eprintln!("\npatmat: install_failed: {}", failure.recovery.error);
+                eprintln!("{}", failure.recovery.render_text());
+            }
+            ErrorCode::InstallFailed.exit_code()
+        }
+    }
+}
+
+/// Successful apply outcome returned by [`apply_execution_plan`].
+#[derive(Clone, Debug)]
+pub struct ApplySuccess {
+    pub output_lines: Vec<String>,
+    pub backup_dir: Option<String>,
+    pub backups: Vec<crate::install::fs_safe::BackupRecord>,
+    pub manifest_path: Option<String>,
+    pub applied_steps: Vec<AppliedStep>,
+    pub purged_paths: Vec<String>,
+    pub left_in_place: Vec<LeftInPlaceEntry>,
+    pub plan: crate::install::plan::OperationPlan,
+    pub warnings: Vec<String>,
+}
+
+/// Failed apply outcome carrying the complete [`RecoveryManifest`].
+#[derive(Clone, Debug)]
+pub struct ApplyFailure {
+    pub output_lines: Vec<String>,
+    pub recovery: RecoveryManifest,
+}
+
+type BeforeWriteHook<'a> = Option<&'a mut dyn FnMut(&Path)>;
+
+fn manifest_entry_matches(
+    entry: &ManifestEntry,
+    expected_kind: EntryKind,
+    logical_path: &Path,
+) -> bool {
+    entry.kind == expected_kind && logical_paths_match(Path::new(&entry.path), logical_path)
+}
+
+/// Execute a pre-validated [`ExecutionPlan`] with immutable timestamped backups, pre-write
+/// concurrency checks, atomic writes, read-back validation, ownership manifest persistence, and
+/// structured [`RecoveryManifest`] generation on mid-flight failure.
+pub fn apply_execution_plan(
+    env: &InstallEnv,
+    mut exec_plan: ExecutionPlan,
+    mut before_write_hook: BeforeWriteHook<'_>,
+) -> Result<ApplySuccess, Box<ApplyFailure>> {
+    let mode = exec_plan.plan.mode.clone();
+    let is_install = mode == "install";
+    let purge_data = exec_plan.plan.purge_data;
+    let mut backups = BackupSession::new(env.install_state_dir.clone());
+    let mut applied_steps: Vec<AppliedStep> = Vec::new();
+    let mut output_lines: Vec<String> = Vec::new();
+    let mut purged_paths: Vec<String> = Vec::new();
+
+    let mut manifest = match exec_plan.existing_manifest {
+        Some(mut m) => {
+            m.patmat_version = VERSION.to_string();
+            m.repo_root = env.repo_root.to_string_lossy().into_owned();
+            m.shim_path = env.shim_path.to_string_lossy().into_owned();
+            m.binary_path = env
+                .binary_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned());
+            m.git_commit = exec_plan.plan.git_commit.clone();
+            if env.pinned_ref.is_some() {
+                m.pinned_ref = env.pinned_ref.clone();
+            }
+            m
+        }
+        None => InstallManifest::new(
+            VERSION,
+            env.repo_root.to_string_lossy(),
+            env.shim_path.to_string_lossy(),
+            env.binary_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            exec_plan.plan.git_commit.clone(),
+            env.pinned_ref.clone(),
+        ),
+    };
+    let manifest_existed_before = InstallManifest::manifest_path(&env.install_state_dir).is_file();
+
+    // Pre-flight guard for `--purge-data`: fail closed BEFORE touching any file or link if the
+    // daemon is currently running or if a test-mode purge targets real user directories.
+    if purge_data {
+        if let Err((failed_step, failed_path, reason)) = verify_purge_preconditions(env) {
+            let pending_all: Vec<String> = exec_plan.ops.iter().map(describe_op).collect();
+            return Err(build_failure(
+                env,
+                &mode,
+                failed_step,
+                failed_path.as_deref(),
+                reason,
+                &backups,
+                &applied_steps,
+                pending_all,
+                &mut manifest,
+                is_install,
+                output_lines,
+            ));
+        }
+    }
+
+    let mut herdr_integration_status_cache: Option<String> = None;
+    let mut current_header: Option<String> = None;
+    // Always show `patmat command:` header first for compatibility with Phase 1 output.
+    output_lines.push("patmat command:".to_string());
+    let mut printed_patmat_command_header = true;
+
+    let ensure_header = |hdr: &Option<String>,
+                         cur: &mut Option<String>,
+                         printed_cmd: &mut bool,
+                         out: &mut Vec<String>| {
+        match hdr {
+            None => {
+                if !*printed_cmd {
+                    out.push("patmat command:".to_string());
+                    *printed_cmd = true;
+                    *cur = None;
+                }
+            }
+            Some(h) => {
+                if cur.as_deref() != Some(h.as_str()) {
+                    out.push(format!("{h}:"));
+                    *cur = Some(h.clone());
+                }
+            }
+        }
+    };
+
+    let total_ops = exec_plan.ops.len();
+    for (idx, op) in exec_plan.ops.iter().enumerate() {
+        let pending_after =
+            || -> Vec<String> { exec_plan.ops[idx + 1..].iter().map(describe_op).collect() };
+
+        let (_, now_rfc) = now_utc_timestamps();
+
+        match op {
+            PlannedOp::PrintNote {
+                cli_header,
+                message,
+            } => {
+                ensure_header(
+                    cli_header,
+                    &mut current_header,
+                    &mut printed_patmat_command_header,
+                    &mut output_lines,
+                );
+                output_lines.push(message.clone());
+            }
+
+            PlannedOp::RecordNoop {
+                id,
+                entry_kind,
+                component,
+                cli_header,
+                path,
+                target,
+                managed_section,
+                content_sha256,
+                section_sha256,
+                status_message,
+                preserve_existing_ownership,
+                adopt_legacy_ownership,
+            } => {
+                ensure_header(
+                    cli_header,
+                    &mut current_header,
+                    &mut printed_patmat_command_header,
+                    &mut output_lines,
+                );
+                output_lines.push(status_message.clone());
+                if is_install {
+                    match manifest.find_entry(id).cloned() {
+                        Some(p) if !manifest_entry_matches(&p, *entry_kind, path) => {
+                            // Never inherit ownership from a historical manifest entry whose kind
+                            // or logical path differs, and never overwrite that entry during a
+                            // no-op install.
+                        }
+                        prev => {
+                            let (
+                                ownership,
+                                preexisting,
+                                backup_path,
+                                keep_target,
+                                keep_managed_section,
+                                keep_content_sha,
+                                keep_section_sha,
+                            ) = match prev {
+                                Some(p) if *preserve_existing_ownership => (
+                                    p.ownership,
+                                    p.preexisting,
+                                    p.backup_path,
+                                    // Preserve original installer-recorded target, managed_section,
+                                    // and digests verbatim so missing deletion credentials are
+                                    // never backfilled and mismatched/post-install values are
+                                    // never silently overwritten during a no-op install.
+                                    p.target,
+                                    p.managed_section,
+                                    p.content_sha256,
+                                    p.section_sha256,
+                                ),
+                                _ => {
+                                    // Only adopt untracked artifacts when migrating from a
+                                    // manifest-less Phase 1 install explicitly verified by the
+                                    // planner; all other already-present entries stay Preexisting.
+                                    let (own, pre) = if *adopt_legacy_ownership {
+                                        if *entry_kind == EntryKind::Symlink {
+                                            (EntryOwnership::Created, false)
+                                        } else {
+                                            (EntryOwnership::Modified, true)
+                                        }
+                                    } else {
+                                        (EntryOwnership::Preexisting, true)
+                                    };
+                                    (
+                                        own,
+                                        pre,
+                                        None,
+                                        target.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                                        managed_section.clone(),
+                                        content_sha256.clone(),
+                                        if *adopt_legacy_ownership {
+                                            section_sha256.clone()
+                                        } else {
+                                            None
+                                        },
+                                    )
+                                }
+                            };
+                            manifest.upsert_entry(ManifestEntry {
+                                id: id.clone(),
+                                kind: *entry_kind,
+                                component: component.clone(),
+                                path: path.to_string_lossy().into_owned(),
+                                target: keep_target,
+                                ownership,
+                                managed_section: keep_managed_section,
+                                content_sha256: keep_content_sha,
+                                section_sha256: keep_section_sha,
+                                preexisting,
+                                backup_path,
+                                updated_at: now_rfc,
+                            });
+                        }
+                    }
+                }
+            }
+
+            PlannedOp::EnsureSymlink {
+                id,
+                component,
+                cli_header,
+                link_path,
+                target,
+            } => {
+                ensure_header(
+                    cli_header,
+                    &mut current_header,
+                    &mut printed_patmat_command_header,
+                    &mut output_lines,
+                );
+                // Re-check idempotently (handles shared ~/.agents/skills/pat-mat across codex & agy).
+                if let Ok(meta) = fs::symlink_metadata(link_path) {
+                    if meta.file_type().is_symlink()
+                        && fs::read_link(link_path).ok().as_deref() == Some(target.as_path())
+                    {
+                        output_lines.push(format!("  ready      {}", link_path.display()));
+                        manifest.upsert_entry(ManifestEntry {
+                            id: id.clone(),
+                            kind: EntryKind::Symlink,
+                            component: component.clone(),
+                            path: link_path.to_string_lossy().into_owned(),
+                            target: Some(target.to_string_lossy().into_owned()),
+                            ownership: EntryOwnership::Created,
+                            managed_section: None,
+                            content_sha256: None,
+                            section_sha256: None,
+                            preexisting: false,
+                            backup_path: None,
+                            updated_at: now_rfc,
+                        });
+                        continue;
+                    }
+                    let err_msg = format!(
+                        "{} appeared concurrently before symlink creation",
+                        link_path.display()
+                    );
+                    return Err(build_failure(
+                        env,
+                        &mode,
+                        id,
+                        Some(link_path),
+                        err_msg,
+                        &backups,
+                        &applied_steps,
+                        pending_after(),
+                        &mut manifest,
+                        is_install,
+                        output_lines,
+                    ));
+                }
+
+                if let Some(parent) = link_path.parent() {
+                    if let Err(e) = fs::create_dir_all(parent) {
+                        return Err(build_failure(
+                            env,
+                            &mode,
+                            id,
+                            Some(link_path),
+                            format!("failed to create directory {}: {e}", parent.display()),
+                            &backups,
+                            &applied_steps,
+                            pending_after(),
+                            &mut manifest,
+                            is_install,
+                            output_lines,
+                        ));
+                    }
+                }
+                if let Err(e) = symlink(target, link_path) {
+                    return Err(build_failure(
+                        env,
+                        &mode,
+                        id,
+                        Some(link_path),
+                        format!(
+                            "failed to symlink {} -> {}: {e}",
+                            link_path.display(),
+                            target.display()
+                        ),
+                        &backups,
+                        &applied_steps,
+                        pending_after(),
+                        &mut manifest,
+                        is_install,
+                        output_lines,
+                    ));
+                }
+                output_lines.push(format!(
+                    "  linked     {} -> {}",
+                    link_path.display(),
+                    target.display()
+                ));
+                applied_steps.push(AppliedStep {
+                    step: id.clone(),
+                    action: "create_symlink".to_string(),
+                    path: link_path.to_string_lossy().into_owned(),
+                    real_target: Some(target.to_string_lossy().into_owned()),
+                    backup_path: None,
+                    restore_hint: format!("rm -f \"{}\"", link_path.display()),
+                });
+                manifest.upsert_entry(ManifestEntry {
+                    id: id.clone(),
+                    kind: EntryKind::Symlink,
+                    component: component.clone(),
+                    path: link_path.to_string_lossy().into_owned(),
+                    target: Some(target.to_string_lossy().into_owned()),
+                    ownership: EntryOwnership::Created,
+                    managed_section: None,
+                    content_sha256: None,
+                    section_sha256: None,
+                    preexisting: false,
+                    backup_path: None,
+                    updated_at: now_rfc,
+                });
+            }
+
+            PlannedOp::RemoveSymlink {
+                id,
+                cli_header,
+                link_path,
+                expected_target,
+            } => {
+                ensure_header(
+                    cli_header,
+                    &mut current_header,
+                    &mut printed_patmat_command_header,
+                    &mut output_lines,
+                );
+                let cur = fs::read_link(link_path).ok();
+                if cur.as_deref() != Some(expected_target.as_path()) {
+                    return Err(build_failure(
+                        env,
+                        &mode,
+                        id,
+                        Some(link_path),
+                        format!(
+                            "symlink {} changed concurrently before removal",
+                            link_path.display()
+                        ),
+                        &backups,
+                        &applied_steps,
+                        pending_after(),
+                        &mut manifest,
+                        is_install,
+                        output_lines,
+                    ));
+                }
+                if let Err(e) = fs::remove_file(link_path) {
+                    return Err(build_failure(
+                        env,
+                        &mode,
+                        id,
+                        Some(link_path),
+                        format!("failed to remove symlink {}: {e}", link_path.display()),
+                        &backups,
+                        &applied_steps,
+                        pending_after(),
+                        &mut manifest,
+                        is_install,
+                        output_lines,
+                    ));
+                }
+                output_lines.push(format!("  removed    {}", link_path.display()));
+                applied_steps.push(AppliedStep {
+                    step: id.clone(),
+                    action: "remove_symlink".to_string(),
+                    path: link_path.to_string_lossy().into_owned(),
+                    real_target: Some(expected_target.to_string_lossy().into_owned()),
+                    backup_path: None,
+                    restore_hint: format!(
+                        "ln -s \"{}\" \"{}\"",
+                        expected_target.display(),
+                        link_path.display()
+                    ),
+                });
+                manifest.remove_entry(id);
+                // Also clean codex/agy shared skill entry id if present
+                if link_path.ends_with(".agents/skills/pat-mat") {
+                    manifest.remove_entry("skill:codex");
+                    manifest.remove_entry("skill:agy");
+                }
+            }
+
+            PlannedOp::WriteConfigFile {
+                id,
+                entry_kind,
+                component,
+                cli_header,
+                managed_section,
+                backup_label,
+                snapshot,
+                new_bytes,
+                create_mode,
+                validation_kind,
+                section_sha256,
+                section_preexisting,
+                status_message,
+                is_uninstall_removal,
+            } => {
+                ensure_header(
+                    cli_header,
+                    &mut current_header,
+                    &mut printed_patmat_command_header,
+                    &mut output_lines,
+                );
+
+                let backup_rec = if snapshot.existed {
+                    match backups.backup_snapshot(snapshot, backup_label) {
+                        Ok(rec) => Some(rec),
+                        Err(e) => {
+                            return Err(build_failure(
+                                env,
+                                &mode,
+                                id,
+                                Some(&snapshot.logical_path),
+                                format!("backup failed before write: {e}"),
+                                &backups,
+                                &applied_steps,
+                                pending_after(),
+                                &mut manifest,
+                                is_install,
+                                output_lines,
+                            ));
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(ref mut hook) = before_write_hook {
+                    hook(&snapshot.logical_path);
+                }
+
+                let vk = *validation_kind;
+                let verified =
+                    match atomic_write_verified(snapshot, new_bytes, *create_mode, |readback| {
+                        validate_written_bytes(readback, vk)
+                    }) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return Err(build_failure(
+                                env,
+                                &mode,
+                                id,
+                                Some(&snapshot.logical_path),
+                                e.to_string(),
+                                &backups,
+                                &applied_steps,
+                                pending_after(),
+                                &mut manifest,
+                                is_install,
+                                output_lines,
+                            ));
+                        }
+                    };
+
+                output_lines.push(status_message.clone());
+
+                let (restore_hint, bak_path_opt) = if let Some(ref bak) = backup_rec {
+                    (
+                        format!(
+                            "cp \"{}\" \"{}\" && chmod {:04o} \"{}\"",
+                            bak.backup_path,
+                            verified.real_target.display(),
+                            bak.original_mode & 0o777,
+                            verified.real_target.display()
+                        ),
+                        Some(bak.backup_path.clone()),
+                    )
+                } else {
+                    (
+                        format!("rm -f \"{}\"", verified.real_target.display()),
+                        None,
+                    )
+                };
+
+                applied_steps.push(AppliedStep {
+                    step: id.clone(),
+                    action: if *is_uninstall_removal {
+                        "clean_config".to_string()
+                    } else if snapshot.existed {
+                        "update_config".to_string()
+                    } else {
+                        "create_config".to_string()
+                    },
+                    path: snapshot.logical_path.to_string_lossy().into_owned(),
+                    real_target: Some(verified.real_target.to_string_lossy().into_owned()),
+                    backup_path: bak_path_opt.clone(),
+                    restore_hint,
+                });
+
+                if *is_uninstall_removal {
+                    manifest.remove_entry(id);
+                } else {
+                    let prev_own = manifest
+                        .find_entry(id)
+                        .filter(|e| manifest_entry_matches(e, *entry_kind, &snapshot.logical_path))
+                        .map(|e| e.ownership);
+                    let ownership = if *section_preexisting
+                        && !matches!(
+                            prev_own,
+                            Some(EntryOwnership::Created | EntryOwnership::Modified)
+                        ) {
+                        EntryOwnership::Preexisting
+                    } else {
+                        match prev_own {
+                            Some(EntryOwnership::Created) => EntryOwnership::Created,
+                            _ if !snapshot.existed => EntryOwnership::Created,
+                            _ => EntryOwnership::Modified,
+                        }
+                    };
+                    manifest.upsert_entry(ManifestEntry {
+                        id: id.clone(),
+                        kind: *entry_kind,
+                        component: component.clone(),
+                        path: snapshot.logical_path.to_string_lossy().into_owned(),
+                        target: Some(verified.real_target.to_string_lossy().into_owned()),
+                        ownership,
+                        managed_section: managed_section.clone(),
+                        content_sha256: Some(verified.new_sha256),
+                        section_sha256: section_sha256.clone(),
+                        preexisting: snapshot.existed || *section_preexisting,
+                        backup_path: bak_path_opt,
+                        updated_at: now_rfc,
+                    });
+                }
+            }
+
+            PlannedOp::HerdrIntegrationInstall {
+                id,
+                cli_bin,
+                herdr_id,
+            } => {
+                ensure_header(
+                    &Some(cli_bin.clone()),
+                    &mut current_header,
+                    &mut printed_patmat_command_header,
+                    &mut output_lines,
+                );
+                let status = herdr_integration_status_cache.get_or_insert_with(|| {
+                    run_herdr_cmd(env, &["integration", "status"]).unwrap_or_default()
+                });
+                let is_current = status.lines().any(|line| {
+                    line.starts_with(herdr_id.as_str())
+                        && line
+                            .as_bytes()
+                            .get(herdr_id.len())
+                            .is_some_and(|&b| b == b' ' || b == b':' || b == b'(')
+                        && line.contains(": current")
+                });
+                if is_current {
+                    output_lines.push(format!("  ready      herdr integration {herdr_id}"));
+                    let expected_path = format!("herdr integration {herdr_id}");
+                    match manifest.find_entry(id).cloned() {
+                        Some(e)
+                            if e.kind != EntryKind::HerdrIntegration || e.path != expected_path =>
+                        {
+                            // Leave mismatched-kind/path historical entries untouched during a
+                            // no-op install.
+                        }
+                        prev => {
+                            let (ownership, preexisting) = match prev {
+                                Some(e) => (e.ownership, e.preexisting),
+                                None => (EntryOwnership::Preexisting, true),
+                            };
+                            manifest.upsert_entry(ManifestEntry {
+                                id: id.clone(),
+                                kind: EntryKind::HerdrIntegration,
+                                component: "herdr_integration".to_string(),
+                                path: expected_path,
+                                target: None,
+                                ownership,
+                                managed_section: None,
+                                content_sha256: None,
+                                section_sha256: None,
+                                preexisting,
+                                backup_path: None,
+                                updated_at: now_rfc,
+                            });
+                        }
+                    }
+                } else if run_herdr_cmd(env, &["integration", "install", herdr_id]).is_some() {
+                    output_lines.push(format!("  installed  herdr integration {herdr_id}"));
+                    manifest.upsert_entry(ManifestEntry {
+                        id: id.clone(),
+                        kind: EntryKind::HerdrIntegration,
+                        component: "herdr_integration".to_string(),
+                        path: format!("herdr integration {herdr_id}"),
+                        target: None,
+                        ownership: EntryOwnership::Created,
+                        managed_section: None,
+                        content_sha256: None,
+                        section_sha256: None,
+                        preexisting: false,
+                        backup_path: None,
+                        updated_at: now_rfc,
+                    });
+                } else {
+                    output_lines.push(format!(
+                        "  todo       herdr integration {herdr_id}; run herdr integration install {herdr_id} by hand"
+                    ));
+                }
+            }
+
+            PlannedOp::CopyCardsMod {
+                mod_dir,
+                fresh_dir,
+                files,
+            } => {
+                ensure_header(
+                    &Some("Herdr app".to_string()),
+                    &mut current_header,
+                    &mut printed_patmat_command_header,
+                    &mut output_lines,
+                );
+                if files.iter().any(|f| f.changed) || !mod_dir.is_dir() {
+                    if let Err(e) = fs::create_dir_all(mod_dir) {
+                        return Err(build_failure(
+                            env,
+                            &mode,
+                            "cards_mod:dir",
+                            Some(mod_dir),
+                            format!("failed to create {}: {e}", mod_dir.display()),
+                            &backups,
+                            &applied_steps,
+                            pending_after(),
+                            &mut manifest,
+                            is_install,
+                            output_lines,
+                        ));
+                    }
+                }
+
+                let mut any_changed = false;
+                let mut any_skipped_user = false;
+                for file in files {
+                    if file.preserve_user_modified {
+                        any_skipped_user = true;
+                        if let Some(ref reason) = file.preserve_reason {
+                            output_lines.push(format!("  skipped    {reason}"));
+                        } else {
+                            output_lines.push(format!(
+                                "  skipped    {} was modified by user since install; left unchanged",
+                                file.snapshot.logical_path.display()
+                            ));
+                        }
+                        // Leave existing manifest entry and its original digest untouched so
+                        // subsequent installs/uninstalls continue to detect and preserve local edits.
+                        continue;
+                    }
+                    if !file.changed {
+                        if !file.track_in_manifest {
+                            continue;
+                        }
+                        match manifest.find_entry(&file.id).cloned() {
+                            Some(p)
+                                if !manifest_entry_matches(
+                                    &p,
+                                    EntryKind::CopiedFile,
+                                    &file.snapshot.logical_path,
+                                ) =>
+                            {
+                                continue;
+                            }
+                            prev => {
+                                let (existing_own, prev_sha, prev_preexisting, prev_bak) =
+                                    match prev {
+                                        Some(p) => (
+                                            p.ownership,
+                                            p.content_sha256,
+                                            p.preexisting,
+                                            p.backup_path,
+                                        ),
+                                        None => (
+                                            if file.adopt_legacy_ownership {
+                                                EntryOwnership::Modified
+                                            } else {
+                                                EntryOwnership::Preexisting
+                                            },
+                                            if file.adopt_legacy_ownership {
+                                                file.snapshot.orig_sha256.clone()
+                                            } else {
+                                                None
+                                            },
+                                            true,
+                                            None,
+                                        ),
+                                    };
+                                manifest.upsert_entry(ManifestEntry {
+                                    id: file.id.clone(),
+                                    kind: EntryKind::CopiedFile,
+                                    component: "cards".to_string(),
+                                    path: file.snapshot.logical_path.to_string_lossy().into_owned(),
+                                    target: Some(
+                                        env.repo_root
+                                            .join("mods/patmat")
+                                            .join(&file.filename)
+                                            .to_string_lossy()
+                                            .into_owned(),
+                                    ),
+                                    ownership: existing_own,
+                                    managed_section: None,
+                                    content_sha256: prev_sha,
+                                    section_sha256: None,
+                                    preexisting: prev_preexisting,
+                                    backup_path: prev_bak,
+                                    updated_at: now_rfc.clone(),
+                                });
+                            }
+                        }
+                        continue;
+                    }
+                    any_changed = true;
+                    let bak_rec = if file.snapshot.existed {
+                        match backups.backup_snapshot(
+                            &file.snapshot,
+                            &format!("cards-mod-{}", file.filename),
+                        ) {
+                            Ok(r) => Some(r),
+                            Err(e) => {
+                                return Err(build_failure(
+                                    env,
+                                    &mode,
+                                    &file.id,
+                                    Some(&file.snapshot.logical_path),
+                                    format!("backup failed before mod copy: {e}"),
+                                    &backups,
+                                    &applied_steps,
+                                    pending_after(),
+                                    &mut manifest,
+                                    is_install,
+                                    output_lines,
+                                ));
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
+                    if let Some(ref mut hook) = before_write_hook {
+                        hook(&file.snapshot.logical_path);
+                    }
+
+                    let vkind = if file.filename == "mod.json" {
+                        ValidationKind::RawBytes
+                    } else {
+                        ValidationKind::Utf8Markdown
+                    };
+                    let verified = match atomic_write_verified(
+                        &file.snapshot,
+                        &file.new_bytes,
+                        0o644,
+                        |readback| {
+                            if file.filename == "mod.json" {
+                                serde_json::from_slice::<serde_json::Value>(readback)
+                                    .map(|_| ())
+                                    .map_err(|e| e.to_string())
+                            } else {
+                                validate_written_bytes(readback, vkind)
+                            }
+                        },
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return Err(build_failure(
+                                env,
+                                &mode,
+                                &file.id,
+                                Some(&file.snapshot.logical_path),
+                                e.to_string(),
+                                &backups,
+                                &applied_steps,
+                                pending_after(),
+                                &mut manifest,
+                                is_install,
+                                output_lines,
+                            ));
+                        }
+                    };
+
+                    let (restore_hint, bak_path) = if let Some(ref b) = bak_rec {
+                        (
+                            format!(
+                                "cp \"{}\" \"{}\" && chmod {:04o} \"{}\"",
+                                b.backup_path,
+                                verified.real_target.display(),
+                                b.original_mode & 0o777,
+                                verified.real_target.display()
+                            ),
+                            Some(b.backup_path.clone()),
+                        )
+                    } else {
+                        (
+                            format!("rm -f \"{}\"", verified.real_target.display()),
+                            None,
+                        )
+                    };
+
+                    applied_steps.push(AppliedStep {
+                        step: file.id.clone(),
+                        action: if file.snapshot.existed {
+                            "update_mod_file".to_string()
+                        } else {
+                            "copy_mod_file".to_string()
+                        },
+                        path: file.snapshot.logical_path.to_string_lossy().into_owned(),
+                        real_target: Some(verified.real_target.to_string_lossy().into_owned()),
+                        backup_path: bak_path.clone(),
+                        restore_hint,
+                    });
+
+                    let prev_own = manifest
+                        .find_entry(&file.id)
+                        .filter(|e| {
+                            manifest_entry_matches(
+                                e,
+                                EntryKind::CopiedFile,
+                                &file.snapshot.logical_path,
+                            )
+                        })
+                        .map(|e| e.ownership);
+                    let ownership = match prev_own {
+                        Some(EntryOwnership::Created) => EntryOwnership::Created,
+                        _ if !file.snapshot.existed => EntryOwnership::Created,
+                        _ => EntryOwnership::Modified,
+                    };
+                    manifest.upsert_entry(ManifestEntry {
+                        id: file.id.clone(),
+                        kind: EntryKind::CopiedFile,
+                        component: "cards".to_string(),
+                        path: file.snapshot.logical_path.to_string_lossy().into_owned(),
+                        target: Some(
+                            env.repo_root
+                                .join("mods/patmat")
+                                .join(&file.filename)
+                                .to_string_lossy()
+                                .into_owned(),
+                        ),
+                        ownership,
+                        managed_section: None,
+                        content_sha256: Some(verified.new_sha256),
+                        section_sha256: None,
+                        preexisting: file.snapshot.existed,
+                        backup_path: bak_path,
+                        updated_at: now_rfc.clone(),
+                    });
+                }
+
+                if any_changed {
+                    output_lines.push(format!("  wrote      cards mod -> {}", mod_dir.display()));
+                } else if !any_skipped_user {
+                    output_lines.push(format!("  ready      {}", mod_dir.display()));
+                }
+
+                if *fresh_dir {
+                    let mut opened = false;
+                    if env.herdr_app_cli && run_path_cmd(env, "herdr-app", &["status"]).is_some() {
+                        for _ in 0..5 {
+                            thread::sleep(Duration::from_secs(1));
+                            if run_path_cmd(
+                                env,
+                                "herdr-app",
+                                &["do", "mod.open", "--name", "patmat"],
+                            )
+                            .is_some()
+                            {
+                                opened = true;
+                                break;
+                            }
+                        }
+                    }
+                    if opened {
+                        output_lines.push(
+                            "  opened     the pat&mat cards window (reopen it from the command palette: pat&mat cards)"
+                                .to_string(),
+                        );
+                    } else {
+                        output_lines.push(
+                            "  note       open the cards window from the command palette: pat&mat cards"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+
+            PlannedOp::RemoveCardsModDir { mod_dir, files } => {
+                ensure_header(
+                    &Some("Herdr app".to_string()),
+                    &mut current_header,
+                    &mut printed_patmat_command_header,
+                    &mut output_lines,
+                );
+                let mut removed_any = false;
+                let mut skipped_any = false;
+                for (fidx, f) in files.iter().enumerate() {
+                    if !f.owned_and_unmodified {
+                        skipped_any = true;
+                        let reason = f
+                            .preserve_reason
+                            .as_deref()
+                            .unwrap_or("was modified by user since install; left unchanged");
+                        output_lines.push(format!(
+                            "  skipped    {} {reason}",
+                            f.snapshot.logical_path.display()
+                        ));
+                        continue;
+                    }
+                    let pending_with_rest = || -> Vec<String> {
+                        let mut p: Vec<String> = files[fidx + 1..]
+                            .iter()
+                            .filter(|nf| nf.owned_and_unmodified)
+                            .map(|nf| format!("remove {}", nf.snapshot.logical_path.display()))
+                            .collect();
+                        p.extend(pending_after());
+                        p
+                    };
+                    if let Err(e) = verify_no_concurrent_change(&f.snapshot) {
+                        return Err(build_failure(
+                            env,
+                            &mode,
+                            &f.id,
+                            Some(&f.snapshot.logical_path),
+                            e.to_string(),
+                            &backups,
+                            &applied_steps,
+                            pending_with_rest(),
+                            &mut manifest,
+                            is_install,
+                            output_lines,
+                        ));
+                    }
+                    let bak_rec = match backups
+                        .backup_snapshot(&f.snapshot, &format!("cards-mod-{}", f.filename))
+                    {
+                        Ok(rec) => rec,
+                        Err(e) => {
+                            return Err(build_failure(
+                                env,
+                                &mode,
+                                &f.id,
+                                Some(&f.snapshot.logical_path),
+                                format!("backup failed before mod removal: {e}"),
+                                &backups,
+                                &applied_steps,
+                                pending_with_rest(),
+                                &mut manifest,
+                                is_install,
+                                output_lines,
+                            ));
+                        }
+                    };
+                    if let Some(ref mut hook) = before_write_hook {
+                        hook(&f.snapshot.logical_path);
+                    }
+                    if let Err(e) = verify_no_concurrent_change(&f.snapshot) {
+                        return Err(build_failure(
+                            env,
+                            &mode,
+                            &f.id,
+                            Some(&f.snapshot.logical_path),
+                            e.to_string(),
+                            &backups,
+                            &applied_steps,
+                            pending_with_rest(),
+                            &mut manifest,
+                            is_install,
+                            output_lines,
+                        ));
+                    }
+                    if let Err(e) = fs::remove_file(&f.snapshot.logical_path) {
+                        return Err(build_failure(
+                            env,
+                            &mode,
+                            &f.id,
+                            Some(&f.snapshot.logical_path),
+                            format!(
+                                "failed to remove {}: {e}",
+                                f.snapshot.logical_path.display()
+                            ),
+                            &backups,
+                            &applied_steps,
+                            pending_with_rest(),
+                            &mut manifest,
+                            is_install,
+                            output_lines,
+                        ));
+                    }
+                    removed_any = true;
+                    let restore_hint = format!(
+                        "mkdir -p \"{}\" && cp \"{}\" \"{}\" && chmod {:04o} \"{}\"",
+                        mod_dir.display(),
+                        bak_rec.backup_path,
+                        f.snapshot.logical_path.display(),
+                        bak_rec.original_mode & 0o777,
+                        f.snapshot.logical_path.display()
+                    );
+                    applied_steps.push(AppliedStep {
+                        step: f.id.clone(),
+                        action: "remove_mod_file".to_string(),
+                        path: f.snapshot.logical_path.to_string_lossy().into_owned(),
+                        real_target: Some(f.snapshot.real_target.to_string_lossy().into_owned()),
+                        backup_path: Some(bak_rec.backup_path),
+                        restore_hint,
+                    });
+                    manifest.remove_entry(&f.id);
+                }
+
+                // Remove the cards mod directory ONLY when strictly empty so unrelated user files
+                // or Herdr app helper files inside mods/patmat/ are never deleted.
+                if removed_any && mod_dir.is_dir() {
+                    let is_empty = match fs::read_dir(mod_dir) {
+                        Ok(mut entries) => entries.next().is_none(),
+                        Err(e) => {
+                            return Err(build_failure(
+                                env,
+                                &mode,
+                                "cards_mod:dir",
+                                Some(mod_dir),
+                                format!("failed to inspect {}: {e}", mod_dir.display()),
+                                &backups,
+                                &applied_steps,
+                                pending_after(),
+                                &mut manifest,
+                                is_install,
+                                output_lines,
+                            ));
+                        }
+                    };
+                    if is_empty {
+                        if let Err(e) = fs::remove_dir(mod_dir) {
+                            return Err(build_failure(
+                                env,
+                                &mode,
+                                "cards_mod:dir",
+                                Some(mod_dir),
+                                format!("failed to remove empty dir {}: {e}", mod_dir.display()),
+                                &backups,
+                                &applied_steps,
+                                pending_after(),
+                                &mut manifest,
+                                is_install,
+                                output_lines,
+                            ));
+                        }
+                        output_lines.push(format!("  removed    {}", mod_dir.display()));
+                        applied_steps.push(AppliedStep {
+                            step: "cards_mod:dir".to_string(),
+                            action: "remove_empty_dir".to_string(),
+                            path: mod_dir.to_string_lossy().into_owned(),
+                            real_target: None,
+                            backup_path: None,
+                            restore_hint: format!("mkdir -p \"{}\"", mod_dir.display()),
+                        });
+                    } else if skipped_any {
+                        output_lines.push(format!(
+                            "  cleaned    removed unmodified cards mod files from {} (kept remaining files)",
+                            mod_dir.display()
+                        ));
+                    } else {
+                        output_lines.push(format!(
+                            "  cleaned    removed owned cards mod files from {} (kept non-empty directory)",
+                            mod_dir.display()
+                        ));
+                    }
+                }
+            }
+            PlannedOp::PurgePersonalData {
+                config_dir,
+                state_dir,
+                install_state_dir,
+            } => {
+                ensure_header(
+                    &Some("personal data".to_string()),
+                    &mut current_header,
+                    &mut printed_patmat_command_header,
+                    &mut output_lines,
+                );
+                // Re-verify live daemon lock right before removing state_dir to minimize TOCTOU.
+                if let Err((failed_step, failed_path, reason)) = verify_purge_preconditions(env) {
+                    return Err(build_failure(
+                        env,
+                        &mode,
+                        failed_step,
+                        failed_path.as_deref(),
+                        reason,
+                        &backups,
+                        &applied_steps,
+                        pending_after(),
+                        &mut manifest,
+                        is_install,
+                        output_lines,
+                    ));
+                }
+
+                let mut targets: Vec<(&str, &Path)> = vec![
+                    ("personal:config", config_dir.as_path()),
+                    ("personal:state", state_dir.as_path()),
+                ];
+                if install_state_dir != state_dir {
+                    targets.push(("personal:install_state", install_state_dir.as_path()));
+                }
+
+                for (step_id, target_path) in targets {
+                    match remove_personal_path_safely(target_path) {
+                        Ok(Some(was_symlink)) => {
+                            let path_str = target_path.to_string_lossy().into_owned();
+                            purged_paths.push(path_str.clone());
+                            if was_symlink {
+                                output_lines.push(format!(
+                                    "  unlinked   {path_str} (symlink removed; dotfiles target preserved)"
+                                ));
+                            } else {
+                                output_lines.push(format!("  purged     {path_str}"));
+                            }
+                            applied_steps.push(AppliedStep {
+                                step: step_id.to_string(),
+                                action: if was_symlink {
+                                    "unlink_personal_symlink".to_string()
+                                } else {
+                                    "purge_personal_data".to_string()
+                                },
+                                path: path_str,
+                                real_target: None,
+                                backup_path: None,
+                                restore_hint:
+                                    "personal data was explicitly purged via --purge-data"
+                                        .to_string(),
+                            });
+                        }
+                        Ok(None) => {
+                            output_lines.push(format!(
+                                "  absent     {} (nothing to purge)",
+                                target_path.display()
+                            ));
+                        }
+                        Err(e) => {
+                            return Err(build_failure(
+                                env,
+                                &mode,
+                                step_id,
+                                Some(target_path),
+                                format!("failed to purge {}: {e}", target_path.display()),
+                                &backups,
+                                &applied_steps,
+                                pending_after(),
+                                &mut manifest,
+                                is_install,
+                                output_lines,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let _ = total_ops;
+    }
+
+    // Post-apply notifications matching Phase 1
+    if is_install && !exec_plan.found_any_cli {
+        output_lines.push(
+            "No supported CLI found (claude, codex, grok, agy). Install one of them, then rerun patmat install."
+                .to_string(),
+        );
+    }
+
+    if exec_plan.sidebar_changed
+        && env.has_herdr
+        && run_herdr_cmd(env, &["server", "reload-config"]).is_none()
+        && is_install
+    {
+        output_lines.push(
+            "  note       herdr is not running; the sidebar config takes effect on its next start"
+                .to_string(),
+        );
+    }
+
+    // Persist ownership manifest cleanly (skip if `--purge-data` intentionally removed state_dir).
+    let manifest_path = if is_install {
+        match manifest.save_atomic(&env.install_state_dir) {
+            Ok(p) => Some(p.to_string_lossy().into_owned()),
+            Err(e) => {
+                return Err(build_failure(
+                    env,
+                    &mode,
+                    "manifest:install",
+                    Some(&InstallManifest::manifest_path(&env.install_state_dir)),
+                    format!("failed to save ownership manifest: {e}"),
+                    &backups,
+                    &applied_steps,
+                    Vec::new(),
+                    &mut manifest,
+                    is_install,
+                    output_lines,
+                ));
+            }
+        }
+    } else if purge_data {
+        None
+    } else if !applied_steps.is_empty() {
+        // SPEC-W1: Retain `install-manifest.json` even when `entries` becomes empty after default
+        // uninstall so a subsequent `patmat uninstall` never re-enters legacy Phase 1 mode.
+        let mpath = InstallManifest::manifest_path(&env.install_state_dir);
+        match manifest.save_atomic(&env.install_state_dir) {
+            Ok(p) => Some(p.to_string_lossy().into_owned()),
+            Err(e) => {
+                return Err(build_failure(
+                    env,
+                    &mode,
+                    "manifest:uninstall",
+                    Some(&mpath),
+                    format!("failed to persist ownership manifest after uninstall: {e}"),
+                    &backups,
+                    &applied_steps,
+                    Vec::new(),
+                    &mut manifest,
+                    is_install,
+                    output_lines,
+                ));
+            }
+        }
+    } else if manifest_existed_before {
+        Some(
+            InstallManifest::manifest_path(&env.install_state_dir)
+                .to_string_lossy()
+                .into_owned(),
+        )
+    } else {
+        None
+    };
+
+    let final_backup_dir = if purge_data {
+        None
+    } else {
+        backups.run_dir().map(|p| p.to_string_lossy().into_owned())
+    };
+    if let Some(ref bdir) = final_backup_dir {
+        output_lines.push(format!(
+            "backups:\n  saved      {bdir} (non-overwritable timestamped backups)"
+        ));
+    }
+
+    let left_in_place = if is_install {
+        Vec::new()
+    } else if purge_data {
+        // Reuse the pre-deletion planned report so symlinked state dirs and pre-purge
+        // completeness/candidates match `--purge-data --dry-run` verbatim.
+        exec_plan.plan.left_in_place.clone()
+    } else {
+        // Re-read strictly read-only after apply so newly created install backups are reflected.
+        inspect_personal_data_for_uninstall(env).entries
+    };
+    exec_plan.plan.left_in_place = left_in_place.clone();
+
+    if is_install {
+        output_lines.push(String::new());
+        output_lines.push(
+            "Done. Start or restart an agent inside herdr or the Herdr app and it will post its card on its own; run patmat doctor inside an agent at any time for a checkup."
+                .to_string(),
+        );
+    } else {
+        output_lines.push(String::new());
+        output_lines.extend(render_left_in_place_lines(&left_in_place, purge_data));
+        output_lines.push(String::new());
+        if purge_data {
+            output_lines.push(format!(
+                "Done. Personal patmat data was purged; the repository at {} was left intact.",
+                env.repo_root.display()
+            ));
+        } else {
+            output_lines.push(format!(
+                "Done. Personal data above was left untouched; the repository at {} was left intact.",
+                env.repo_root.display()
+            ));
+        }
+    }
+
+    let warnings = exec_plan.plan.warnings();
+    Ok(ApplySuccess {
+        output_lines,
+        backup_dir: final_backup_dir,
+        backups: backups.records().to_vec(),
+        manifest_path,
+        applied_steps,
+        purged_paths,
+        left_in_place,
+        plan: exec_plan.plan,
+        warnings,
+    })
+}
+
+/// Fail-closed pre-flight guard before purging personal data via `--purge-data`.
+fn verify_purge_preconditions(
+    env: &InstallEnv,
+) -> Result<(), (&'static str, Option<std::path::PathBuf>, String)> {
+    if let Some(ref raw) = env.ignored_install_state_dir_env {
+        return Err((
+            "personal:unsupported_env_override",
+            Some(env.install_state_dir.clone()),
+            format!(
+                "PATMAT_INSTALL_STATE_DIR={raw:?} is unsupported in this build/mode; refusing `patmat uninstall --purge-data` so neither the default state directory nor the override path is deleted"
+            ),
+        ));
+    }
+
+    #[cfg(feature = "test-support")]
+    if std::env::var("PATMAT_TEST_MODE").as_deref() == Ok("1") {
+        for (step, path) in [
+            ("personal:config", env.patmat_config_dir.as_path()),
+            ("personal:state", env.patmat_state_dir.as_path()),
+            ("personal:install_state", env.install_state_dir.as_path()),
+        ] {
+            if crate::paths::is_real_user_patmat_path(path) {
+                return Err((
+                    step,
+                    Some(path.to_path_buf()),
+                    format!(
+                        "PATMAT_TEST_MODE=1 refuses to purge real user patmat directory {}",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+    }
+
+    let lock_path = env.patmat_state_dir.join("daemon.lock");
+    match fs::symlink_metadata(&lock_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err((
+                "personal:daemon_lock",
+                Some(lock_path),
+                format!(
+                    "cannot inspect daemon.lock ({e}); refusing `patmat uninstall --purge-data` fail-closed"
+                ),
+            ));
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err((
+                    "personal:daemon_lock",
+                    Some(lock_path),
+                    "daemon.lock is a symlink or non-regular file; refusing `patmat uninstall --purge-data` fail-closed"
+                        .to_string(),
+                ));
+            }
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&lock_path)
+                .map_err(|e| {
+                    (
+                        "personal:daemon_lock",
+                        Some(lock_path.clone()),
+                        format!(
+                            "cannot open daemon.lock to verify daemon is stopped ({e}); fix permissions or stop the daemon before running `patmat uninstall --purge-data`"
+                        ),
+                    )
+                })?;
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                    || err.raw_os_error() == Some(libc::EAGAIN)
+                {
+                    return Err((
+                        "personal:daemon_running",
+                        Some(lock_path),
+                        "patmat daemon is currently running; stop it with `patmat daemon stop` before running `patmat uninstall --purge-data`"
+                            .to_string(),
+                    ));
+                }
+                return Err((
+                    "personal:daemon_lock",
+                    Some(lock_path),
+                    format!(
+                        "cannot lock daemon.lock to verify daemon is stopped ({err}); refusing `patmat uninstall --purge-data` fail-closed"
+                    ),
+                ));
+            }
+            unsafe {
+                libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Remove a personal data path safely without ever following symlinks to external dotfiles targets.
+/// Returns `Ok(None)` when absent, `Ok(Some(true))` when a symlink was unlinked, or
+/// `Ok(Some(false))` when a regular file or directory tree was removed.
+fn remove_personal_path_safely(path: &Path) -> Result<Option<bool>, std::io::Error> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if meta.file_type().is_symlink() {
+        fs::remove_file(path)?;
+        return Ok(Some(true));
+    }
+    if meta.file_type().is_dir() {
+        fs::remove_dir_all(path)?;
+        return Ok(Some(false));
+    }
+    fs::remove_file(path)?;
+    Ok(Some(false))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_failure(
+    env: &InstallEnv,
+    mode: &str,
+    failed_step: &str,
+    failed_path: Option<&Path>,
+    error: String,
+    backups: &BackupSession,
+    applied_steps: &[AppliedStep],
+    pending_steps: Vec<String>,
+    manifest: &mut InstallManifest,
+    is_install: bool,
+    output_lines: Vec<String>,
+) -> Box<ApplyFailure> {
+    // Best-effort persist partial ownership manifest so already-applied entries remain tracked.
+    // Skip when the failure itself was persisting the ownership manifest to avoid double-saving.
+    if !applied_steps.is_empty()
+        && !matches!(failed_step, "manifest:install" | "manifest:uninstall")
+        && (is_install || InstallManifest::manifest_path(&env.install_state_dir).is_file())
+    {
+        let _ = manifest.save_atomic(&env.install_state_dir);
+    }
+
+    let (_, now_rfc) = now_utc_timestamps();
+    let mut recovery = RecoveryManifest {
+        mode: mode.to_string(),
+        failed_at: now_rfc,
+        failed_step: failed_step.to_string(),
+        failed_path: failed_path.map(|p| p.to_string_lossy().into_owned()),
+        error,
+        backup_dir: backups.run_dir().map(|p| p.to_string_lossy().into_owned()),
+        saved_manifest_path: None,
+        applied_steps: applied_steps.to_vec(),
+        pending_steps,
+    };
+
+    // Only persist `recovery-manifest.json` when disk side effects actually occurred (a backup
+    // directory exists or at least one step was applied). Pre-flight rejections before any write
+    // MUST remain strictly zero-write and never create `install_state_dir` or recovery files.
+    // Clear `saved_manifest_path` if persisting fails so we never fabricate a saved path.
+    if let Some(dir) = backups.run_dir() {
+        if recovery.save_to_dir(dir).is_err() {
+            recovery.saved_manifest_path = None;
+        }
+    } else if !applied_steps.is_empty()
+        && ensure_private_install_dir(&env.install_state_dir).is_ok()
+        && recovery.save_to_dir(&env.install_state_dir).is_err()
+    {
+        recovery.saved_manifest_path = None;
+    }
+
+    Box::new(ApplyFailure {
+        output_lines,
+        recovery,
+    })
+}
+
+fn validate_written_bytes(bytes: &[u8], kind: ValidationKind) -> Result<(), String> {
+    match kind {
+        ValidationKind::Toml => {
+            let text = std::str::from_utf8(bytes).map_err(|e| format!("invalid UTF-8: {e}"))?;
+            parse_toml(text).map(|_| ()).map_err(|e| e.to_string())
+        }
+        ValidationKind::JsonAgy => {
+            let text = std::str::from_utf8(bytes).map_err(|e| format!("invalid UTF-8: {e}"))?;
+            inspect_agy_allows_patmat(text)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+        ValidationKind::Utf8Markdown => std::str::from_utf8(bytes)
+            .map(|_| ())
+            .map_err(|e| format!("invalid UTF-8: {e}")),
+        ValidationKind::RawBytes => Ok(()),
+    }
+}
+
+fn describe_op(op: &PlannedOp) -> String {
+    match op {
+        PlannedOp::EnsureSymlink { id, link_path, .. } => {
+            format!("{id} (link {})", link_path.display())
+        }
+        PlannedOp::RemoveSymlink { id, link_path, .. } => {
+            format!("{id} (unlink {})", link_path.display())
+        }
+        PlannedOp::WriteConfigFile { id, snapshot, .. } => {
+            format!("{id} (write {})", snapshot.logical_path.display())
+        }
+        PlannedOp::HerdrIntegrationInstall { id, herdr_id, .. } => {
+            format!("{id} (herdr integration {herdr_id})")
+        }
+        PlannedOp::CopyCardsMod { mod_dir, .. } => {
+            format!("cards_mod (copy {})", mod_dir.display())
+        }
+        PlannedOp::RemoveCardsModDir { mod_dir, .. } => {
+            format!("cards_mod (remove {})", mod_dir.display())
+        }
+        PlannedOp::RecordNoop { id, path, .. } => format!("{id} (noop {})", path.display()),
+        PlannedOp::PrintNote { message, .. } => format!("note ({})", message.trim()),
+        PlannedOp::PurgePersonalData {
+            config_dir,
+            state_dir,
+            ..
+        } => format!(
+            "personal_data (purge {}, {})",
+            config_dir.display(),
+            state_dir.display()
+        ),
+    }
+}
+
+fn run_herdr_cmd(env: &InstallEnv, args: &[&str]) -> Option<String> {
+    run_path_cmd(env, "herdr", args)
+}
+
+fn run_path_cmd(env: &InstallEnv, prog: &str, args: &[&str]) -> Option<String> {
+    let bin = crate::install::plan::find_on_path(&env.path_env, prog)?;
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    cmd.env("PATH", &env.path_env);
+    cmd.env("HOME", &env.home);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::null());
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plan::plan_uninstall;
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use tempfile::TempDir;
+
+    fn make_test_env(dir: &Path) -> (InstallEnv, PathBuf) {
+        let repo = dir.join("repo");
+        let home = dir.join("home");
+        let bin = dir.join("bin");
+        fs::create_dir_all(repo.join("scripts")).unwrap();
+        fs::create_dir_all(repo.join("mods/patmat")).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(home.join(".config/herdr-app")).unwrap();
+
+        fs::write(
+            repo.join("SKILL.md"),
+            "---\nname: pat-mat\ndescription: test\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("scripts/patmat"),
+            "#!/usr/bin/env bash\nVERSION=0.1.0\n",
+        )
+        .unwrap();
+        fs::set_permissions(
+            repo.join("scripts/patmat"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        fs::write(repo.join("mods/patmat/main.js"), "// cards mod\n").unwrap();
+        fs::write(
+            repo.join("mods/patmat/mod.json"),
+            "{\"title\":\"pat&mat\",\"overlay\":{\"key\":\"patmat\"}}\n",
+        )
+        .unwrap();
+
+        for tool in ["herdr", "claude", "codex", "agy"] {
+            let p = bin.join(tool);
+            let script = if tool == "herdr" {
+                "#!/usr/bin/env bash\nif [ \"${1:-}\" = integration ] && [ \"${2:-}\" = status ]; then\n  printf 'claude: current\\ncodex: current\\nantigravity-cli: current\\n'\nfi\nexit 0\n"
+            } else {
+                "#!/usr/bin/env bash\nexit 0\n"
+            };
+            fs::write(&p, script).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let env = InstallEnv {
+            home: home.clone(),
+            path_env: format!("{}:/usr/bin:/bin", bin.display()),
+            shim_path: repo.join("scripts/patmat"),
+            repo_root: repo.clone(),
+            binary_path: Some(PathBuf::from("/mock/patmat-rs")),
+            binary_override: Some(bin.join("herdr")),
+            herdr_config_path: home.join(".config/herdr/config.toml"),
+            herdr_app_home: home.join(".config/herdr-app"),
+            install_state_dir: home.join(".local/state/patmat"),
+            patmat_config_dir: home.join(".config/patmat"),
+            patmat_state_dir: home.join(".local/state/patmat"),
+            ignored_install_state_dir_env: None,
+            pinned_ref: Some("v0.1.0".to_string()),
+            has_herdr: true,
+            has_hc: false,
+            herdr_app_cli: false,
+        };
+        (env, home)
+    }
+
+    #[test]
+    fn concurrent_modification_mid_install_aborts_and_emits_recovery_manifest() {
+        let dir = TempDir::new().unwrap();
+        let (env, home) = make_test_env(dir.path());
+
+        // Pre-populate CLAUDE.md and Codex config.toml with valid user content.
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::write(home.join(".claude/CLAUDE.md"), "# User Claude\n").unwrap();
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        let codex_cfg = home.join(".codex/config.toml");
+        fs::write(&codex_cfg, "model = \"o3\"\n").unwrap();
+
+        let exec_plan = plan_install(&env, false);
+        assert!(!exec_plan.plan.has_blocking_errors());
+
+        // Inject a deterministic concurrent edit right before writing ~/.codex/config.toml!
+        let codex_target = codex_cfg.clone();
+        let mut hook = |path: &Path| {
+            if path == codex_target {
+                fs::write(
+                    &codex_target,
+                    "model = \"o4-mini\"\n# concurrent user edit\n",
+                )
+                .unwrap();
+            }
+        };
+
+        let failure = apply_execution_plan(&env, exec_plan, Some(&mut hook))
+            .expect_err("must abort on concurrent modification");
+        assert_eq!(failure.recovery.failed_step, "mcp:codex");
+        assert!(failure.recovery.error.contains("concurrent modification"));
+        assert!(
+            !failure.recovery.applied_steps.is_empty(),
+            "prior steps (bin link, claude pointer) should be listed in recovery manifest"
+        );
+        assert!(failure.recovery.backup_dir.is_some());
+        assert!(failure.recovery.saved_manifest_path.is_some());
+        assert!(Path::new(failure.recovery.saved_manifest_path.as_ref().unwrap()).is_file());
+
+        // Concurrent user edit in codex config.toml MUST be preserved intact!
+        assert_eq!(
+            fs::read_to_string(&codex_cfg).unwrap(),
+            "model = \"o4-mini\"\n# concurrent user edit\n"
+        );
+        // Recovery text lists applied steps and backup paths.
+        let txt = failure.recovery.render_text();
+        assert!(txt.contains("Recovery manifest"));
+        assert!(txt.contains("mcp:codex"));
+        assert!(txt.contains("backup :"));
+    }
+
+    #[test]
+    fn ownership_manifest_protects_user_edits_on_upgrade_and_uninstall() {
+        let dir = TempDir::new().unwrap();
+        let (env, home) = make_test_env(dir.path());
+
+        // Pre-populate user configs before first install (with symlinked agy settings + mode 0600).
+        let dotfiles = dir.path().join("dotfiles");
+        fs::create_dir_all(&dotfiles).unwrap();
+        let real_agy = dotfiles.join("agy.json");
+        fs::write(
+            &real_agy,
+            "{\"permissions\":{\"allow\":[\"command(git)\"]}}\n",
+        )
+        .unwrap();
+        fs::set_permissions(&real_agy, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+        symlink(
+            &real_agy,
+            home.join(".gemini/antigravity-cli/settings.json"),
+        )
+        .unwrap();
+
+        // 1. Fresh install succeeds and creates ownership manifest + backups.
+        let p1 = plan_install(&env, false);
+        assert!(!p1.plan.has_blocking_errors());
+        let r1 = apply_execution_plan(&env, p1, None).unwrap();
+        assert!(r1.manifest_path.is_some());
+        assert!(r1.backup_dir.is_some());
+        // Symlink and 0600 permissions preserved!
+        assert!(
+            fs::symlink_metadata(home.join(".gemini/antigravity-cli/settings.json"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::metadata(&real_agy).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // 2. User edits ## pat&mat in CLAUDE.md and adds a custom timeout to [mcp_servers.patmat].
+        let claude_md = home.join(".claude/CLAUDE.md");
+        let modified_claude = fs::read_to_string(&claude_md)
+            .unwrap()
+            .replace("post your card", "post your CUSTOM card");
+        fs::write(&claude_md, &modified_claude).unwrap();
+
+        let codex_toml = home.join(".codex/config.toml");
+        let modified_codex = format!(
+            "{}startup_timeout_sec = 99\n",
+            fs::read_to_string(&codex_toml).unwrap()
+        );
+        fs::write(&codex_toml, &modified_codex).unwrap();
+
+        // 3. Re-running install preserves user's custom ## pat&mat!
+        let p2 = plan_install(&env, false);
+        let r2 = apply_execution_plan(&env, p2, None).unwrap();
+        assert!(
+            r2.output_lines
+                .iter()
+                .any(|l| l.contains("user-modified ## pat&mat"))
+        );
+        assert_eq!(fs::read_to_string(&claude_md).unwrap(), modified_claude);
+
+        // 4. Uninstall preserves BOTH user-modified CLAUDE.md ## pat&mat AND user-modified [mcp_servers.patmat],
+        //    while cleanly removing unmodified agy allow rule, herdr sidebar, and symlinks!
+        let pu = plan_uninstall(&env, false);
+        assert!(!pu.plan.has_blocking_errors());
+        let ru = apply_execution_plan(&env, pu, None).unwrap();
+        assert!(
+            ru.output_lines
+                .iter()
+                .any(|l| l.contains("modified by user since install"))
+        );
+        assert_eq!(fs::read_to_string(&claude_md).unwrap(), modified_claude);
+        assert_eq!(fs::read_to_string(&codex_toml).unwrap(), modified_codex);
+        // Unmodified agy rule was cleanly removed, preserving symlink and 0600 and command(git)!
+        assert!(
+            fs::symlink_metadata(home.join(".gemini/antigravity-cli/settings.json"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::metadata(&real_agy).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let agy_after: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&real_agy).unwrap()).unwrap();
+        assert_eq!(agy_after["permissions"]["allow"], json!(["command(git)"]));
+    }
+
+    #[test]
+    fn remove_cards_mod_detects_toctou_and_records_per_file_recovery_backups() {
+        let dir = TempDir::new().unwrap();
+        let (env, home) = make_test_env(dir.path());
+
+        let p1 = plan_install(&env, false);
+        assert!(!p1.plan.has_blocking_errors());
+        apply_execution_plan(&env, p1, None).unwrap();
+
+        let mod_dir = home.join(".config/herdr-app/mods/patmat");
+        let main_js = mod_dir.join("main.js");
+        let mod_json = mod_dir.join("mod.json");
+        assert!(main_js.is_file() && mod_json.is_file());
+
+        // Inject a deterministic concurrent modification to mod.json AFTER main.js has been
+        // backed up and removed -> must abort before deleting mod.json and preserve both the
+        // concurrent edit AND per-file backup/restore info for main.js!
+        let pu = plan_uninstall(&env, false);
+        assert!(!pu.plan.has_blocking_errors());
+        let mod_json_target = mod_json.clone();
+        let mut hook = |path: &Path| {
+            if path == mod_json_target {
+                fs::write(&mod_json_target, "{\"title\":\"concurrent-edit\"}\n").unwrap();
+            }
+        };
+
+        let failure = apply_execution_plan(&env, pu, Some(&mut hook))
+            .expect_err("must abort RemoveCardsModDir on concurrent modification");
+        assert_eq!(failure.recovery.failed_step, "cards_mod:mod.json");
+        assert!(failure.recovery.error.contains("concurrent modification"));
+        // Concurrent user edit to mod.json was NOT deleted!
+        assert_eq!(
+            fs::read_to_string(&mod_json).unwrap(),
+            "{\"title\":\"concurrent-edit\"}\n"
+        );
+        // main.js removal step has its own backup_path and restore_hint!
+        let main_step = failure
+            .recovery
+            .applied_steps
+            .iter()
+            .find(|s| s.step == "cards_mod:main.js")
+            .expect("cards_mod:main.js must have its own AppliedStep");
+        let main_bak = main_step.backup_path.as_deref().unwrap();
+        assert!(Path::new(main_bak).is_file());
+        assert!(main_step.restore_hint.contains(main_bak));
+        assert!(main_step.restore_hint.contains("main.js"));
+    }
+
+    #[test]
+    fn remove_cards_mod_fails_closed_when_backup_fails() {
+        let dir = TempDir::new().unwrap();
+        let (env, home) = make_test_env(dir.path());
+
+        let p1 = plan_install(&env, false);
+        assert!(!p1.plan.has_blocking_errors());
+        apply_execution_plan(&env, p1, None).unwrap();
+
+        let mod_dir = home.join(".config/herdr-app/mods/patmat");
+        let main_js = mod_dir.join("main.js");
+        let mod_json = mod_dir.join("mod.json");
+        let main_before = fs::read_to_string(&main_js).unwrap();
+        let mod_before = fs::read_to_string(&mod_json).unwrap();
+
+        // Make install-backups a regular file (or read-only non-dir) right before uninstall apply
+        // so BackupSession::backup_snapshot fails -> RemoveCardsModDir must NOT swallow the error
+        // and must NOT delete main.js or mod.json!
+        let pu = plan_uninstall(&env, false);
+        assert!(!pu.plan.has_blocking_errors());
+
+        let backups_root = env.install_state_dir.join("backups/install");
+        if backups_root.exists() {
+            fs::remove_dir_all(&backups_root).unwrap();
+        }
+        fs::create_dir_all(backups_root.parent().unwrap()).unwrap();
+        fs::write(&backups_root, "blocker file").unwrap();
+
+        // Restrict execution to only the RemoveCardsModDir op so we test its backup error path directly.
+        let mut mod_only_plan = pu;
+        mod_only_plan
+            .ops
+            .retain(|op| matches!(op, PlannedOp::RemoveCardsModDir { .. }));
+        assert_eq!(mod_only_plan.ops.len(), 1);
+
+        let failure = apply_execution_plan(&env, mod_only_plan, None)
+            .expect_err("backup failure must abort RemoveCardsModDir");
+        assert_eq!(failure.recovery.failed_step, "cards_mod:main.js");
+        assert!(failure.recovery.error.contains("backup failed"));
+        assert_eq!(fs::read_to_string(&main_js).unwrap(), main_before);
+        assert_eq!(fs::read_to_string(&mod_json).unwrap(), mod_before);
+    }
+}

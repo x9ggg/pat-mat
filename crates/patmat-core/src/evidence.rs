@@ -112,6 +112,177 @@ impl NotificationState {
     }
 }
 
+/// Lifecycle state of a parent->sub-agent managed turn (Phase 2 Issue #27; ADR 0006).
+///
+/// Strictly separated from delivery certainty (`delivered`/`failed`/`unknown`), host execution
+/// observation, and terminal outcome (`answered`/`refused`/`interrupted`/`exited`/`abandoned`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagedTurnState {
+    Active,
+    AwaitingReply,
+    Stopping,
+    Closed,
+}
+
+impl ManagedTurnState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ManagedTurnState::Active => "active",
+            ManagedTurnState::AwaitingReply => "awaiting_reply",
+            ManagedTurnState::Stopping => "stopping",
+            ManagedTurnState::Closed => "closed",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "active" => Some(ManagedTurnState::Active),
+            "awaiting_reply" => Some(ManagedTurnState::AwaitingReply),
+            "stopping" => Some(ManagedTurnState::Stopping),
+            "closed" => Some(ManagedTurnState::Closed),
+            _ => None,
+        }
+    }
+
+    /// True while this managed turn occupies the sub-agent's single open turn slot.
+    pub fn is_open(self) -> bool {
+        self != ManagedTurnState::Closed
+    }
+}
+
+impl std::fmt::Display for ManagedTurnState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Terminal outcome recorded once a managed turn reaches [`ManagedTurnState::Closed`] (ADR 0006).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagedTurnOutcome {
+    Answered,
+    Refused,
+    Interrupted,
+    Exited,
+    Abandoned,
+}
+
+impl ManagedTurnOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ManagedTurnOutcome::Answered => "answered",
+            ManagedTurnOutcome::Refused => "refused",
+            ManagedTurnOutcome::Interrupted => "interrupted",
+            ManagedTurnOutcome::Exited => "exited",
+            ManagedTurnOutcome::Abandoned => "abandoned",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "answered" => Some(ManagedTurnOutcome::Answered),
+            "refused" => Some(ManagedTurnOutcome::Refused),
+            "interrupted" => Some(ManagedTurnOutcome::Interrupted),
+            "exited" => Some(ManagedTurnOutcome::Exited),
+            "abandoned" => Some(ManagedTurnOutcome::Abandoned),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for ManagedTurnOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Truthful four-state outcome of a parent -> sub-agent `steer` follow-up instruction (#29).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SteerStatus {
+    /// Delivered directly into the child's active prompt (`idle`/`done` or explicit host injection).
+    Injected,
+    /// Accepted by the host/CLI while the child is actively `working` (queued for the active turn).
+    Queued,
+    /// The host or CLI explicitly does not support live steering in this state.
+    Unsupported,
+    /// Dispatch started or status was inconclusive; delivery/effect could not be confirmed.
+    Unknown,
+}
+
+impl SteerStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SteerStatus::Injected => "injected",
+            SteerStatus::Queued => "queued",
+            SteerStatus::Unsupported => "unsupported",
+            SteerStatus::Unknown => "unknown",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "injected" => Some(SteerStatus::Injected),
+            "queued" => Some(SteerStatus::Queued),
+            "unsupported" => Some(SteerStatus::Unsupported),
+            "unknown" => Some(SteerStatus::Unknown),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for SteerStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Truthful outcome of a parent -> sub-agent `stop` request (#29; ADR 0006).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopStatus {
+    /// Confirmed stopped and atomically archived as `closed(interrupted)`.
+    Interrupted,
+    /// Explicitly closed as `closed(abandoned)` via `--turn N --abandon` (never fakes `interrupted`).
+    Abandoned,
+    /// Child exited or disappeared during stop and was archived as `closed(exited)`.
+    Exited,
+    /// Another concurrent terminal transition (`reply` or `dismiss`) won first; not overwritten.
+    AlreadyClosed,
+    /// Interrupt was issued and turn remains `stopping` (blocking new turns), but stop was not confirmed.
+    Unknown,
+}
+
+impl StopStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StopStatus::Interrupted => "interrupted",
+            StopStatus::Abandoned => "abandoned",
+            StopStatus::Exited => "exited",
+            StopStatus::AlreadyClosed => "already_closed",
+            StopStatus::Unknown => "unknown",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "interrupted" => Some(StopStatus::Interrupted),
+            "abandoned" => Some(StopStatus::Abandoned),
+            "exited" => Some(StopStatus::Exited),
+            "already_closed" => Some(StopStatus::AlreadyClosed),
+            "unknown" => Some(StopStatus::Unknown),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for StopStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Guidance strings prescribed by rulings Q17.
 pub const GUIDANCE_FAILED: &str =
     "The host rejected delivery. Resolve the reported cause before submitting again.";
@@ -592,5 +763,63 @@ mod tests {
             shell_exit_with_stale_status.execution,
             ExecutionState::Unknown
         );
+    }
+
+    #[test]
+    fn managed_turn_state_and_outcome_round_trip_and_open_semantics() {
+        for (state, expected_open) in [
+            (ManagedTurnState::Active, true),
+            (ManagedTurnState::AwaitingReply, true),
+            (ManagedTurnState::Stopping, true),
+            (ManagedTurnState::Closed, false),
+        ] {
+            assert_eq!(ManagedTurnState::parse(state.as_str()), Some(state));
+            assert_eq!(state.is_open(), expected_open);
+            let encoded = serde_json::to_string(&state).unwrap();
+            let decoded: ManagedTurnState = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, state);
+        }
+        assert_eq!(ManagedTurnState::parse("bogus"), None);
+
+        for outcome in [
+            ManagedTurnOutcome::Answered,
+            ManagedTurnOutcome::Refused,
+            ManagedTurnOutcome::Interrupted,
+            ManagedTurnOutcome::Exited,
+            ManagedTurnOutcome::Abandoned,
+        ] {
+            assert_eq!(ManagedTurnOutcome::parse(outcome.as_str()), Some(outcome));
+            let encoded = serde_json::to_string(&outcome).unwrap();
+            let decoded: ManagedTurnOutcome = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, outcome);
+        }
+        assert_eq!(ManagedTurnOutcome::parse("bogus"), None);
+
+        for status in [
+            SteerStatus::Injected,
+            SteerStatus::Queued,
+            SteerStatus::Unsupported,
+            SteerStatus::Unknown,
+        ] {
+            assert_eq!(SteerStatus::parse(status.as_str()), Some(status));
+            let encoded = serde_json::to_string(&status).unwrap();
+            let decoded: SteerStatus = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, status);
+        }
+        assert_eq!(SteerStatus::parse("bogus"), None);
+
+        for status in [
+            StopStatus::Interrupted,
+            StopStatus::Abandoned,
+            StopStatus::Exited,
+            StopStatus::AlreadyClosed,
+            StopStatus::Unknown,
+        ] {
+            assert_eq!(StopStatus::parse(status.as_str()), Some(status));
+            let encoded = serde_json::to_string(&status).unwrap();
+            let decoded: StopStatus = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, status);
+        }
+        assert_eq!(StopStatus::parse("bogus"), None);
     }
 }

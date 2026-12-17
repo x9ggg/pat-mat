@@ -21,7 +21,11 @@ use patmat_store::{InstanceRecord, NoticeAdmission, OperationReservation};
 use serde_json::Value;
 
 use crate::daemon::dsh;
-use crate::daemon::handlers::ask::{classify_deliver_err_certainty, project_codex_caller_identity};
+use crate::daemon::handlers::ask::{
+    classify_deliver_err_certainty, project_codex_caller_identity_with_rule,
+};
+use crate::daemon::handlers::card::evaluate_collab_card_policy;
+use crate::daemon::handlers::isolation;
 use crate::daemon::handlers::who::collect_preserved_live_panes;
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
@@ -124,8 +128,9 @@ pub fn handle_tell(
         ));
     };
 
-    // 3. Codex thread initial claim projection on herdr when needed (F8; rulings Q12 L1165).
-    //    Skip projection on already-recorded operations so idempotent replays never mutate host cards.
+    // 3. Card completeness policy (#21 AC3) & Codex thread initial claim projection on herdr
+    //    when needed (F8; rulings Q12 L1165). Skip both on already-recorded operations so
+    //    idempotent replays always return their recorded outcome with zero host writes.
     let op_already_recorded = {
         let store = state.store();
         store
@@ -133,8 +138,15 @@ pub fn handle_tell(
             .map_err(|e| RpcError::application(&e))?
             .is_some()
     };
-    if !op_already_recorded {
-        caller_agent = project_codex_caller_identity(
+    let card_warnings = if !op_already_recorded {
+        let (cfg, warnings) = evaluate_collab_card_policy(
+            &state.paths,
+            &caller_agent.raw,
+            "tell",
+            host_kind.as_str(),
+        )
+        .map_err(|e| RpcError::application(&e))?;
+        caller_agent = project_codex_caller_identity_with_rule(
             adapter,
             host_kind,
             &caller.session,
@@ -143,17 +155,22 @@ pub fn handle_tell(
             &caller_inc,
             &parsed.caller,
             now,
+            cfg.naming.default_full_name,
         )
         .map_err(|e| RpcError::application(&e))?;
-    }
+        warnings
+    } else {
+        Vec::new()
+    };
 
     // 4. Fetch same-workspace-session roster and reconcile live instances in SQLite under a
     //    per-session reconciliation lock (MF-10 / rulings Q11). Verify the caller against the
     //    fresh roster snapshot and reconcile `caller_pane` ONCE (no double reconciliation).
-    let (roster, caller_inst, inst_by_pane): (
+    let (roster, caller_inst, inst_by_pane, archived_asks): (
         Vec<patmat_host::HostAgent>,
         InstanceRecord,
         HashMap<String, InstanceRecord>,
+        Vec<String>,
     ) = {
         let sess_lock = state.session_reconcile_lock(&caller.session);
         let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -222,10 +239,19 @@ pub fn handle_tell(
         if !live_panes.contains(&caller_pane.as_str()) {
             live_panes.push(caller_pane.as_str());
         }
-        let _ = store.mark_missing_instances_ended(&sess_rec.session_id, &live_panes, now);
+        let mut archived = Vec::new();
+        if let Ok((_, mut ended_asks)) = store.mark_missing_instances_ended_and_archive_turns(
+            &sess_rec.session_id,
+            &live_panes,
+            now,
+        ) {
+            archived.append(&mut ended_asks);
+        }
+        let _ =
+            store.mark_missing_active_reservations_orphan(&sess_rec.session_id, &live_panes, now);
 
-        let c_inst = store
-            .reconcile_instance(
+        let (c_inst, mut c_archived) = store
+            .reconcile_instance_with_archived_turns(
                 &sess_rec.session_id,
                 &caller_pane,
                 &caller_agent.kind,
@@ -235,6 +261,7 @@ pub fn handle_tell(
                 random_16,
             )
             .map_err(|e| RpcError::application(&e))?;
+        archived.append(&mut c_archived);
 
         let mut map = HashMap::new();
         map.insert(caller_pane.clone(), c_inst.clone());
@@ -243,7 +270,7 @@ pub fn handle_tell(
                 continue;
             }
             if let Some(inc) = &a.incarnation {
-                if let Ok(rec) = store.reconcile_instance(
+                if let Ok((rec, mut rep_archived)) = store.reconcile_instance_with_archived_turns(
                     &sess_rec.session_id,
                     &a.pane_id,
                     &a.kind,
@@ -252,12 +279,45 @@ pub fn handle_tell(
                     now,
                     random_16,
                 ) {
+                    archived.append(&mut rep_archived);
                     map.insert(a.pane_id.clone(), rec);
+                }
+            } else if caller.session.host == HostKind::Herdr {
+                if let Some(placeholder) =
+                    patmat_host::herdr::herdr_codex_spawn_terminal_incarnation(a)
+                {
+                    if let Ok(Some(existing)) =
+                        store.get_live_instance_on_pane(&sess_rec.session_id, &a.pane_id)
+                    {
+                        if existing.kind == "codex"
+                            && existing.incarnation_kind == placeholder.kind
+                            && existing.incarnation_value == placeholder.value
+                        {
+                            map.insert(a.pane_id.clone(), existing);
+                        } else if let Ok(mut rep_archived) = store
+                            .end_instance_archive_turns_and_release_reservation(
+                                &existing.instance_id,
+                                now,
+                            )
+                        {
+                            state.prompts.observe_unblocked(&existing.instance_id, now);
+                            archived.append(&mut rep_archived);
+                        }
+                    }
                 }
             }
         }
-        (roster, c_inst, map)
+        let live_inst_ids: Vec<&str> = map.values().map(|r| r.instance_id.as_str()).collect();
+        let _ = store.restore_live_orphan_reservations_active(
+            &sess_rec.session_id,
+            &live_inst_ids,
+            now,
+        );
+        (roster, c_inst, map, archived)
     };
+    for ask_id in archived_asks {
+        state.waiters.notify_ask(&ask_id);
+    }
 
     // 4b. Check idempotent `operation_id` replay/conflict BEFORE target resolution/inspection.
     let canonical_args = serde_json::to_vec(&parsed.args)
@@ -280,6 +340,28 @@ pub fn handle_tell(
                 host_kind,
                 &parsed.args.to,
             );
+        }
+    }
+
+    // 4c. ADR 0006: reject sub-agent (including unbound reservation) outbound `tell` immediately before target resolution.
+    {
+        let store = state.store();
+        if store
+            .get_spawn_relation_any(&caller_inst.instance_id)
+            .map_err(|e| RpcError::application(&e))?
+            .is_some()
+            || store
+                .has_unreleased_subagent_reservation_for_instance(&caller_inst.instance_id)
+                .map_err(|e| RpcError::application(&e))?
+        {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::NotAuthorized,
+                    "sub-agents cannot send tell notices to peers; report back to your parent using `patmat reply <ask_id>`.",
+                )
+                .with_stage("auth")
+                .with_host(host_kind.as_str()),
+            ));
         }
     }
 
@@ -358,9 +440,22 @@ pub fn handle_tell(
         ));
     };
 
+    // 6b. ADR 0006: centralized single-layer sub-agent isolation (reject non-parent peer -> child).
+    {
+        let store = state.store();
+        isolation::ensure_can_tell(
+            &store,
+            &caller_inst.instance_id,
+            &target_inst.instance_id,
+            &parsed.args.to,
+            host_kind,
+        )
+        .map_err(|e| RpcError::application(&e))?;
+    }
+
     // 7. Serialize deliveries to the target instance (no SQLite tx held across host calls).
     let target_lock = state.instance_locks.lock_for(&target_inst.instance_id);
-    let _target_guard = target_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut target_guard = Some(target_lock.lock().unwrap_or_else(|e| e.into_inner()));
 
     // F6: Re-verify in SQLite inside the instance lock that a concurrent `dismiss` did not end
     //     this target instance before we waited on `_target_guard`.
@@ -585,6 +680,12 @@ pub fn handle_tell(
         target_label: target_display.clone(),
     };
 
+    // Drop `target_guard` before `dsh` ACP delivery so nested MCP `reply`/`card` calls from a
+    // `dsh` recipient cannot self-deadlock on the unified `instance_id` lock; non-`dsh` targets
+    // retain `target_guard` across delivery (F6).
+    if dsh::is_dsh_target(state, &verified_target) {
+        drop(target_guard.take());
+    }
     let delivery_evidence = match dsh::deliver_or_host(state, adapter, &verified_target, &envelope)
     {
         Ok(ev) => ev,
@@ -599,7 +700,7 @@ pub fn handle_tell(
                 .with_request_id(&message_id)
                 .with_operation_id(op_id)
                 .with_delivery(deliv_state);
-            let err_json = serde_json::to_string(&err).ok();
+            let err_json = Some(err.to_persisted_json().to_string());
             let ev_json = serde_json::json!({
                 "host": host_kind.as_str(),
                 "receipt": false,
@@ -667,6 +768,7 @@ pub fn handle_tell(
                 name: Some(caller.session.session_name),
                 endpoint: Some(caller.session.endpoint),
             },
+            warnings: card_warnings,
         };
         let json = serde_json::to_string(&res).ok();
         ("completed", json, Ok(res))
@@ -682,7 +784,7 @@ pub fn handle_tell(
                     .with_operation_id(op_id)
                     .with_delivery(class.delivery)
             });
-        let json = serde_json::to_string(&err).ok();
+        let json = Some(err.to_persisted_json().to_string());
         let st = match class.delivery {
             DeliveryState::Failed => "failed",
             _ => "unknown",

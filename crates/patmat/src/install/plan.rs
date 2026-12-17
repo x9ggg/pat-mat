@@ -1,0 +1,5403 @@
+//! Strictly zero-write planner for `patmat install [--dry-run]` and
+//! `patmat uninstall [--dry-run]` (Issue #32).
+//!
+//! Performs full pre-parse validation of all target configs, conflict/version/ref inspection,
+//! symlink & permission analysis, restart impact analysis, and builds an execution plan that
+//! `apply` can execute against the exact captured pre-parse snapshots.
+
+use std::collections::{BTreeSet, HashSet};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use patmat_core::VERSION;
+use patmat_core::config::{CONFIG_FILE_NAME, validate_config_toml};
+use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_store::{SnapshotCompleteness, inspect_personal_data_readonly};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::install::config::{
+    AGY_ALLOW_RULE, AgyInstallPatch, AgyUninstallPatch, CodexMcpInstallPatch, InstallOwnership,
+    KNOWN_CLIS, PointerInstallPatch, PointerUninstallPatch, SidebarInstallPatch,
+    TomlUninstallPatch, UninstallOwnership, inspect_codex_mcp, inspect_herdr_sidebar,
+    is_known_phase1_mod_file, is_known_phase1_pointer_sha256, is_legacy_phase1_codex_mcp_config,
+    patch_agy_settings_install, patch_agy_settings_uninstall, patch_codex_mcp_install,
+    patch_codex_mcp_uninstall, patch_herdr_sidebar_install, patch_herdr_sidebar_uninstall,
+    patch_pointer_install, patch_pointer_uninstall, sha256_hex,
+};
+use crate::install::fs_safe::FileSnapshot;
+use crate::install::manifest::{
+    EntryKind, InstallManifest, LoadedManifest, OwnershipEvidence, logical_paths_match,
+};
+
+/// Resolved install/personal-data directories shared by `InstallEnv::from_process` and `doctor`
+/// (SPEC-SC1).
+///
+/// In production builds (without `feature = "test-support"`), or when `PATMAT_TEST_MODE != "1"`,
+/// `PATMAT_INSTALL_STATE_DIR`, `PATMAT_STATE_DIR`, and `PATMAT_CONFIG_DIR` are ALWAYS ignored and
+/// all paths resolve strictly under `home`. Any ignored non-empty `PATMAT_INSTALL_STATE_DIR` is
+/// recorded in `ignored_install_state_dir_env` so `--purge-data` fails closed explicitly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedInstallPaths {
+    pub install_state_dir: PathBuf,
+    pub patmat_config_dir: PathBuf,
+    pub patmat_state_dir: PathBuf,
+    pub ignored_install_state_dir_env: Option<String>,
+}
+
+/// Resolve install and personal-data directories from the current process environment.
+pub fn resolve_install_paths_from_process(
+    home: &Path,
+) -> Result<ResolvedInstallPaths, PatmatError> {
+    resolve_install_paths_with(home, |k| std::env::var(k).ok())
+}
+
+/// Shared install-state directory resolver used by both `InstallEnv::from_process` and `doctor`.
+pub fn resolve_install_state_dir_from_process(home: &Path) -> Result<PathBuf, PatmatError> {
+    resolve_install_paths_from_process(home).map(|p| p.install_state_dir)
+}
+
+pub(crate) fn resolve_install_paths_with<F>(
+    home: &Path,
+    env_get: F,
+) -> Result<ResolvedInstallPaths, PatmatError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let raw_install_override = env_get("PATMAT_INSTALL_STATE_DIR").filter(|s| !s.is_empty());
+    let default_config_dir = home.join(".config/patmat");
+    let default_state_dir = home.join(".local/state/patmat");
+
+    #[cfg(feature = "test-support")]
+    {
+        let test_mode = env_get("PATMAT_TEST_MODE").as_deref() == Some("1");
+        if test_mode {
+            let install_state_dir = match raw_install_override {
+                Some(raw) => crate::paths::normalize_tmp_path(Path::new(&raw)),
+                None => default_state_dir.clone(),
+            };
+            let patmat_config_dir = match env_get("PATMAT_CONFIG_DIR").filter(|s| !s.is_empty()) {
+                Some(raw) => crate::paths::normalize_tmp_path(Path::new(&raw)),
+                None => default_config_dir,
+            };
+            // Resolve `patmat_state_dir` independently of `install_state_dir`.
+            let patmat_state_dir = match env_get("PATMAT_STATE_DIR").filter(|s| !s.is_empty()) {
+                Some(raw) => crate::paths::normalize_tmp_path(Path::new(&raw)),
+                None => default_state_dir,
+            };
+
+            for (label, cand) in [
+                ("PATMAT_CONFIG_DIR", patmat_config_dir.as_path()),
+                ("PATMAT_STATE_DIR", patmat_state_dir.as_path()),
+                ("PATMAT_INSTALL_STATE_DIR", install_state_dir.as_path()),
+            ] {
+                validate_isolated_test_install_path(label, cand)?;
+            }
+
+            return Ok(ResolvedInstallPaths {
+                install_state_dir,
+                patmat_config_dir,
+                patmat_state_dir,
+                ignored_install_state_dir_env: None,
+            });
+        }
+    }
+
+    Ok(ResolvedInstallPaths {
+        install_state_dir: default_state_dir.clone(),
+        patmat_config_dir: default_config_dir,
+        patmat_state_dir: default_state_dir,
+        ignored_install_state_dir_env: raw_install_override,
+    })
+}
+
+#[cfg(feature = "test-support")]
+fn validate_isolated_test_install_path(label: &str, cand: &Path) -> Result<(), PatmatError> {
+    use std::path::Component;
+
+    let norm = crate::paths::normalize_tmp_path(cand);
+    if !norm.is_absolute()
+        || norm.parent().is_none()
+        || norm.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "PATMAT_TEST_MODE=1 refuses relative, root, or traversal {label}: {}",
+                cand.display()
+            ),
+        )
+        .with_stage("install"));
+    }
+    if crate::paths::is_real_user_patmat_path(&norm) || is_real_user_home_or_ancestor(&norm) {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "PATMAT_TEST_MODE=1 refuses real user home or production {label}: {}",
+                cand.display()
+            ),
+        )
+        .with_stage("install"));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "test-support")]
+fn is_real_user_home_or_ancestor(norm: &Path) -> bool {
+    let uid = crate::paths::effective_uid();
+    let Some(real_home) = real_user_home_from_passwd(uid) else {
+        return true;
+    };
+    let prod_cfg = real_home.join(".config/patmat");
+    let prod_state = real_home.join(".local/state/patmat");
+    let canon_norm = fs::canonicalize(norm).unwrap_or_else(|_| norm.to_path_buf());
+    let canon_home = fs::canonicalize(&real_home).unwrap_or_else(|_| real_home.clone());
+    let canon_cfg = fs::canonicalize(&prod_cfg).unwrap_or_else(|_| prod_cfg.clone());
+    let canon_state = fs::canonicalize(&prod_state).unwrap_or_else(|_| prod_state.clone());
+
+    norm == real_home
+        || canon_norm == canon_home
+        || prod_cfg.starts_with(norm)
+        || canon_cfg.starts_with(&canon_norm)
+        || prod_state.starts_with(norm)
+        || canon_state.starts_with(&canon_norm)
+}
+
+#[cfg(feature = "test-support")]
+fn real_user_home_from_passwd(uid: u32) -> Option<PathBuf> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    unsafe {
+        let pw = libc::getpwuid(uid as libc::uid_t);
+        if pw.is_null() || (*pw).pw_dir.is_null() {
+            return None;
+        }
+        let cstr = std::ffi::CStr::from_ptr((*pw).pw_dir);
+        let bytes = cstr.to_bytes();
+        if bytes.is_empty() {
+            return None;
+        }
+        Some(PathBuf::from(OsStr::from_bytes(bytes)))
+    }
+}
+
+/// Resolved environment snapshot for install/uninstall planning & execution.
+/// Strictly derived from explicit env vars (`HOME`, `PATH`, `HERDR_CONFIG_PATH`,
+/// `HERDR_APP_HOME`, `PATMAT_SHIM_PATH`, `PATMAT_BIN`, `PATMAT_REF`, plus `test-support`
+/// isolated overrides when `PATMAT_TEST_MODE=1`).
+#[derive(Clone, Debug)]
+pub struct InstallEnv {
+    pub home: PathBuf,
+    pub path_env: String,
+    pub shim_path: PathBuf,
+    pub repo_root: PathBuf,
+    pub binary_path: Option<PathBuf>,
+    pub binary_override: Option<PathBuf>,
+    pub herdr_config_path: PathBuf,
+    pub herdr_app_home: PathBuf,
+    pub install_state_dir: PathBuf,
+    pub patmat_config_dir: PathBuf,
+    pub patmat_state_dir: PathBuf,
+    pub ignored_install_state_dir_env: Option<String>,
+    pub pinned_ref: Option<String>,
+    pub has_herdr: bool,
+    pub has_hc: bool,
+    pub herdr_app_cli: bool,
+}
+
+impl InstallEnv {
+    pub fn from_process() -> Result<Self, PatmatError> {
+        let home_raw = std::env::var("HOME")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                PatmatError::new(
+                    ErrorCode::InstallFailed,
+                    "HOME environment variable is not set; cannot determine target config paths.",
+                )
+                .with_stage("install")
+            })?;
+        let home = PathBuf::from(home_raw);
+        let path_env = std::env::var("PATH").unwrap_or_default();
+
+        let (shim_path, repo_root) = resolve_shim_and_repo_root().ok_or_else(|| {
+            PatmatError::new(
+                ErrorCode::InstallFailed,
+                "could not locate pat-mat repository root (set PATMAT_SHIM_PATH or run via scripts/patmat).",
+            )
+            .with_stage("install")
+        })?;
+
+        let binary_override = std::env::var("PATMAT_BIN")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let binary_path = match &binary_override {
+            Some(p) => Some(p.clone()),
+            None => {
+                let release_bin = repo_root.join("target/release/patmat-rs");
+                if is_executable_file(&release_bin) {
+                    Some(release_bin)
+                } else {
+                    std::env::current_exe().ok()
+                }
+            }
+        };
+
+        let herdr_config_path = std::env::var("HERDR_CONFIG_PATH")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config/herdr/config.toml"));
+        let herdr_app_home = std::env::var("HERDR_APP_HOME")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config/herdr-app"));
+
+        let resolved_paths = resolve_install_paths_from_process(&home)?;
+
+        let pinned_ref = std::env::var("PATMAT_REF").ok().filter(|s| !s.is_empty());
+
+        let has_herdr = find_on_path(&path_env, "herdr").is_some();
+        let has_hc = find_on_path(&path_env, "hc").is_some();
+        let herdr_app_cli = find_on_path(&path_env, "herdr-app").is_some();
+
+        Ok(Self {
+            home,
+            path_env,
+            shim_path,
+            repo_root,
+            binary_path,
+            binary_override,
+            herdr_config_path,
+            herdr_app_home,
+            install_state_dir: resolved_paths.install_state_dir,
+            patmat_config_dir: resolved_paths.patmat_config_dir,
+            patmat_state_dir: resolved_paths.patmat_state_dir,
+            ignored_install_state_dir_env: resolved_paths.ignored_install_state_dir_env,
+            pinned_ref,
+            has_herdr,
+            has_hc,
+            herdr_app_cli,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanItem {
+    pub id: String,
+    pub kind: String,
+    pub component: String,
+    pub action: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub preserves_symlink: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<String>,
+    pub backup_planned: bool,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestartImpact {
+    pub component: String,
+    pub required: bool,
+    pub reason: String,
+    pub action: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictItem {
+    pub component: String,
+    pub kind: String,
+    pub severity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<String>,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParseErrorItem {
+    pub path: String,
+    pub format: String,
+    pub reason: String,
+    pub next_step: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncompleteCheck {
+    pub check: String,
+    pub reason: String,
+}
+
+/// One categorized item left untouched on disk by `patmat uninstall` (Issue #33 AC2; SPEC-W2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftInPlaceEntry {
+    pub category: String,
+    pub label: String,
+    pub path: String,
+    pub present: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completeness: Option<SnapshotCompleteness>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<usize>,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperationPlan {
+    pub mode: String,
+    pub dry_run: bool,
+    #[serde(default)]
+    pub purge_data: bool,
+    pub preview_level: String,
+    pub patmat_version: String,
+    pub repo_root: String,
+    pub shim_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_ref: Option<String>,
+    pub manifest_path: String,
+    pub backup_root: String,
+    pub items: Vec<PlanItem>,
+    pub restarts: Vec<RestartImpact>,
+    pub conflicts: Vec<ConflictItem>,
+    pub parse_errors: Vec<ParseErrorItem>,
+    pub incomplete_checks: Vec<IncompleteCheck>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_in_place: Vec<LeftInPlaceEntry>,
+}
+
+impl OperationPlan {
+    pub fn has_blocking_errors(&self) -> bool {
+        !self.parse_errors.is_empty() || self.conflicts.iter().any(|c| c.severity == "error")
+    }
+
+    pub fn exit_code(&self) -> i32 {
+        if self.has_blocking_errors() { 1 } else { 0 }
+    }
+
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for c in &self.conflicts {
+            if c.severity != "error" {
+                out.push(format!("{}/{}: {}", c.component, c.kind, c.message));
+            }
+        }
+        for ic in &self.incomplete_checks {
+            out.push(format!("incomplete/{}: {}", ic.check, ic.reason));
+        }
+        out
+    }
+
+    pub fn to_json_envelope(&self) -> Value {
+        let warnings = self.warnings();
+        if self.has_blocking_errors() {
+            let msg = if let Some(pe) = self.parse_errors.first() {
+                format!(
+                    "{} config parse error(s) blocked {}; first at {}: {}",
+                    self.parse_errors.len(),
+                    self.mode,
+                    pe.path,
+                    pe.reason
+                )
+            } else if let Some(ce) = self.conflicts.iter().find(|c| c.severity == "error") {
+                ce.message.clone()
+            } else {
+                format!("{} plan has blocking errors", self.mode)
+            };
+            let mut err = PatmatError::new(ErrorCode::InstallFailed, msg).with_stage("install");
+            if let Some(pe) = self.parse_errors.first() {
+                err = err
+                    .with_target(pe.path.clone())
+                    .with_next_step(pe.next_step.clone());
+            } else if let Some(ce) = self.conflicts.iter().find(|c| c.severity == "error") {
+                if let Some(ref p) = ce.path {
+                    err = err.with_target(p.clone());
+                }
+                if let Some(ref ns) = ce.next_step {
+                    err = err.with_next_step(ns.clone());
+                }
+            }
+            json!({
+                "ok": false,
+                "error": err.normalized(),
+                "data": self,
+                "warnings": warnings,
+            })
+        } else {
+            json!({
+                "ok": true,
+                "data": self,
+                "warnings": warnings,
+            })
+        }
+    }
+
+    pub fn render_preview_text(&self) -> String {
+        let mut lines = Vec::new();
+        lines.push(format!(
+            "patmat {} --dry-run (preview_level={}, zero writes performed):",
+            self.mode, self.preview_level
+        ));
+        lines.push(format!("  version     : {}", self.patmat_version));
+        lines.push(format!("  repo_root   : {}", self.repo_root));
+        if let Some(ref c) = self.git_commit {
+            let r = self.git_ref.as_deref().unwrap_or("detached");
+            lines.push(format!("  git_head    : {c} ({r})"));
+        }
+        if let Some(ref pref) = self.pinned_ref {
+            lines.push(format!("  PATMAT_REF  : {pref}"));
+        }
+        lines.push(format!("  manifest    : {} (0600)", self.manifest_path));
+        let will_backup = self.items.iter().any(|i| i.backup_planned);
+        if will_backup {
+            lines.push(format!(
+                "  backups     : {}/<timestamp>/ (0700 dir, 0600 non-overwritable files)",
+                self.backup_root
+            ));
+        } else {
+            lines.push(
+                "  backups     : none needed (no existing files will be modified)".to_string(),
+            );
+        }
+
+        lines.push(String::new());
+        lines.push("Planned files, links & permissions:".to_string());
+        if self.items.is_empty() {
+            lines.push("  (no target items)".to_string());
+        } else {
+            for item in &self.items {
+                let mut attrs = Vec::new();
+                if let Some(ref t) = item.target {
+                    attrs.push(format!("target={t}"));
+                }
+                if item.preserves_symlink {
+                    attrs.push("preserve_symlink=true".to_string());
+                }
+                if let Some(ref p) = item.permissions {
+                    attrs.push(format!("mode={p}"));
+                }
+                if item.backup_planned {
+                    attrs.push("backup=timestamped".to_string());
+                }
+                let suffix = if attrs.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", attrs.join(", "))
+                };
+                lines.push(format!(
+                    "  {:<11} {:<12} {} — {}{}",
+                    item.action, item.kind, item.path, item.summary, suffix
+                ));
+            }
+        }
+
+        lines.push(String::new());
+        lines.push("Restart & reload impacts:".to_string());
+        if self.restarts.is_empty() {
+            lines.push("  none (no component changes requiring restart)".to_string());
+        } else {
+            for r in &self.restarts {
+                let tag = if r.required { "required" } else { "optional" };
+                lines.push(format!(
+                    "  [{tag}] {}: {} -> {}",
+                    r.component, r.reason, r.action
+                ));
+            }
+        }
+
+        if !self.conflicts.is_empty() {
+            lines.push(String::new());
+            lines.push("Version & installation conflicts:".to_string());
+            for c in &self.conflicts {
+                lines.push(format!(
+                    "  [{}] {}/{}: {}",
+                    c.severity, c.component, c.kind, c.message
+                ));
+                if let Some(ref ns) = c.next_step {
+                    lines.push(format!("    next: {ns}"));
+                }
+            }
+        }
+
+        if !self.parse_errors.is_empty() {
+            lines.push(String::new());
+            lines.push(
+                "Config parse errors (original files will be preserved untouched):".to_string(),
+            );
+            for pe in &self.parse_errors {
+                lines.push(format!(
+                    "  [error] {} ({}): {}",
+                    pe.path, pe.format, pe.reason
+                ));
+                lines.push(format!("    next: {}", pe.next_step));
+            }
+        }
+
+        if !self.incomplete_checks.is_empty() {
+            lines.push(String::new());
+            lines.push("Incomplete checks (skipped in zero-write preview):".to_string());
+            for ic in &self.incomplete_checks {
+                lines.push(format!("  - {}: {}", ic.check, ic.reason));
+            }
+        }
+
+        if !self.left_in_place.is_empty() {
+            lines.push(String::new());
+            lines.extend(render_left_in_place_lines(
+                &self.left_in_place,
+                self.purge_data,
+            ));
+        }
+
+        lines.join("\n")
+    }
+}
+
+/// Render the `Left in place:` summary lines shared by `uninstall` and `uninstall --dry-run`.
+pub fn render_left_in_place_lines(entries: &[LeftInPlaceEntry], purge_data: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    lines.push("Left in place:".to_string());
+    for entry in entries {
+        lines.push(format!(
+            "  {:<23} : {} — {}",
+            entry.label, entry.path, entry.summary
+        ));
+        if !entry.items.is_empty() {
+            lines.push(format!("    items: {}", entry.items.join(", ")));
+        }
+        if let Some(ref ns) = entry.next_step {
+            lines.push(format!("    next : {ns}"));
+        }
+    }
+    if !purge_data {
+        lines.push(
+            "  note                    : To preview removing patmat personal data, run `patmat uninstall --purge-data --dry-run`."
+                .to_string(),
+        );
+    }
+    lines
+}
+
+/// Concrete executable step bundled alongside [`OperationPlan`] so `apply` executes against the
+/// exact pre-parsed snapshots captured before any write occurred.
+#[derive(Clone, Debug)]
+pub enum PlannedOp {
+    EnsureSymlink {
+        id: String,
+        component: String,
+        cli_header: Option<String>,
+        link_path: PathBuf,
+        target: PathBuf,
+    },
+    RemoveSymlink {
+        id: String,
+        cli_header: Option<String>,
+        link_path: PathBuf,
+        expected_target: PathBuf,
+    },
+    WriteConfigFile {
+        id: String,
+        entry_kind: EntryKind,
+        component: String,
+        cli_header: Option<String>,
+        managed_section: Option<String>,
+        backup_label: String,
+        snapshot: FileSnapshot,
+        new_bytes: Vec<u8>,
+        create_mode: u32,
+        validation_kind: ValidationKind,
+        section_sha256: Option<String>,
+        section_preexisting: bool,
+        status_message: String,
+        is_uninstall_removal: bool,
+    },
+    HerdrIntegrationInstall {
+        id: String,
+        cli_bin: String,
+        herdr_id: String,
+    },
+    CopyCardsMod {
+        mod_dir: PathBuf,
+        fresh_dir: bool,
+        files: Vec<PlannedModCopy>,
+    },
+    RemoveCardsModDir {
+        mod_dir: PathBuf,
+        files: Vec<PlannedModRemove>,
+    },
+    RecordNoop {
+        id: String,
+        entry_kind: EntryKind,
+        component: String,
+        cli_header: Option<String>,
+        path: PathBuf,
+        target: Option<PathBuf>,
+        managed_section: Option<String>,
+        content_sha256: Option<String>,
+        section_sha256: Option<String>,
+        status_message: String,
+        preserve_existing_ownership: bool,
+        adopt_legacy_ownership: bool,
+    },
+    PrintNote {
+        cli_header: Option<String>,
+        message: String,
+    },
+    PurgePersonalData {
+        config_dir: PathBuf,
+        state_dir: PathBuf,
+        install_state_dir: PathBuf,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValidationKind {
+    Toml,
+    JsonAgy,
+    Utf8Markdown,
+    RawBytes,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlannedModCopy {
+    pub id: String,
+    pub filename: String,
+    pub snapshot: FileSnapshot,
+    pub new_bytes: Vec<u8>,
+    pub changed: bool,
+    pub preserve_user_modified: bool,
+    pub preserve_reason: Option<String>,
+    pub adopt_legacy_ownership: bool,
+    pub track_in_manifest: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlannedModRemove {
+    pub id: String,
+    pub filename: String,
+    pub snapshot: FileSnapshot,
+    pub owned_and_unmodified: bool,
+    pub preserve_reason: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExecutionPlan {
+    pub plan: OperationPlan,
+    pub existing_manifest: Option<InstallManifest>,
+    pub ops: Vec<PlannedOp>,
+    pub found_any_cli: bool,
+    pub sidebar_changed: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct GitState {
+    pub commit: Option<String>,
+    pub branch_or_ref: Option<String>,
+}
+
+/// Read-only git metadata inspection using `--no-optional-locks` so `.git/` is never modified.
+pub fn read_git_state_readonly(repo_root: &Path) -> GitState {
+    if !repo_root.join(".git").exists() {
+        return GitState::default();
+    }
+    let commit = run_git_readonly(repo_root, &["rev-parse", "--short", "HEAD"]);
+    let branch_or_ref = run_git_readonly(repo_root, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    GitState {
+        commit,
+        branch_or_ref,
+    }
+}
+
+pub fn resolve_git_ref_readonly(repo_root: &Path, git_ref: &str) -> Option<String> {
+    if !repo_root.join(".git").exists() {
+        return None;
+    }
+    let exact = format!("{git_ref}^{{commit}}");
+    if let Some(rev) = run_git_readonly(repo_root, &["rev-parse", "--short", "--verify", &exact]) {
+        return Some(rev);
+    }
+    let remote = format!("origin/{git_ref}^{{commit}}");
+    run_git_readonly(repo_root, &["rev-parse", "--short", "--verify", &remote])
+}
+
+fn run_git_readonly(repo_root: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git")
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(repo_root)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if text.is_empty() { None } else { Some(text) }
+}
+
+/// Build a complete, strictly zero-write plan for `patmat install [--dry-run]`.
+pub fn plan_install(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
+    let git = read_git_state_readonly(&env.repo_root);
+    let manifest_path = InstallManifest::manifest_path(&env.install_state_dir);
+    let backup_root = env.install_state_dir.join("backups/install");
+
+    let mut plan = OperationPlan {
+        mode: "install".to_string(),
+        dry_run,
+        purge_data: false,
+        preview_level: "full".to_string(),
+        patmat_version: VERSION.to_string(),
+        repo_root: env.repo_root.to_string_lossy().into_owned(),
+        shim_path: env.shim_path.to_string_lossy().into_owned(),
+        git_commit: git.commit.clone(),
+        git_ref: git.branch_or_ref.clone(),
+        pinned_ref: env.pinned_ref.clone(),
+        manifest_path: manifest_path.to_string_lossy().into_owned(),
+        backup_root: backup_root.to_string_lossy().into_owned(),
+        items: Vec::new(),
+        restarts: Vec::new(),
+        conflicts: Vec::new(),
+        parse_errors: Vec::new(),
+        incomplete_checks: Vec::new(),
+        left_in_place: Vec::new(),
+    };
+    let mut ops = Vec::new();
+
+    // 0. Repository & host prerequisite checks
+    if !env.repo_root.join("SKILL.md").is_file() {
+        plan.conflicts.push(ConflictItem {
+            component: "repository".to_string(),
+            kind: "missing_skill_md".to_string(),
+            severity: "error".to_string(),
+            path: Some(
+                env.repo_root
+                    .join("SKILL.md")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            actual_source: None,
+            actual_version: None,
+            expected_source: Some(env.repo_root.to_string_lossy().into_owned()),
+            expected_version: Some(VERSION.to_string()),
+            message: format!(
+                "SKILL.md not found under {}; run this from a complete pat-mat repository.",
+                env.repo_root.display()
+            ),
+            next_step: Some("Clone or switch to a complete pat-mat checkout.".to_string()),
+        });
+    }
+
+    if !env.has_herdr && !env.has_hc {
+        plan.conflicts.push(ConflictItem {
+            component: "host".to_string(),
+            kind: "host_missing".to_string(),
+            severity: if dry_run { "warn" } else { "error" }.to_string(),
+            path: None,
+            actual_source: None,
+            actual_version: None,
+            expected_source: None,
+            expected_version: None,
+            message: "neither herdr nor the Herdr app (hc) found on PATH; install one first: https://herdr.dev".to_string(),
+            next_step: Some("Install herdr or the Herdr app from https://herdr.dev, then rerun patmat install.".to_string()),
+        });
+    }
+
+    // Load existing ownership manifest purely read-only (distinguishing Absent vs Present vs Corrupt).
+    let (existing_manifest, manifest_corrupt) = match InstallManifest::load_readonly(
+        &env.install_state_dir,
+    ) {
+        Ok(m) => (m, false),
+        Err(reason) => {
+            plan.parse_errors.push(ParseErrorItem {
+                    path: manifest_path.to_string_lossy().into_owned(),
+                    format: "manifest".to_string(),
+                    reason,
+                    next_step: format!(
+                        "Inspect or move aside the corrupted manifest at {}, then rerun patmat install.",
+                        manifest_path.display()
+                    ),
+                });
+            (None, true)
+        }
+    };
+    let loaded_manifest = if manifest_corrupt {
+        LoadedManifest::Corrupt
+    } else if let Some(ref m) = existing_manifest {
+        LoadedManifest::Present(m)
+    } else {
+        LoadedManifest::Absent
+    };
+
+    // Detect PATH, shim/binary version, and PATMAT_REF conflicts (strictly read-only).
+    detect_global_conflicts(env, &git, loaded_manifest.as_manifest(), &mut plan, dry_run);
+
+    // 1. Binary item
+    let release_bin = env.repo_root.join("target/release/patmat-rs");
+    if let Some(ref ov) = env.binary_override {
+        let valid = ov.is_absolute() && is_executable_file(ov);
+        plan.items.push(PlanItem {
+            id: "binary:patmat-rs".to_string(),
+            kind: "binary_build".to_string(),
+            component: "binary".to_string(),
+            action: if valid { "keep" } else { "conflict" }.to_string(),
+            path: ov.to_string_lossy().into_owned(),
+            target: None,
+            preserves_symlink: false,
+            permissions: Some("0755".to_string()),
+            backup_planned: false,
+            summary: if valid {
+                "PATMAT_BIN override ready".to_string()
+            } else {
+                "PATMAT_BIN override is missing or not executable".to_string()
+            },
+        });
+        if !valid {
+            plan.conflicts.push(ConflictItem {
+                component: "binary".to_string(),
+                kind: "invalid_patmat_bin".to_string(),
+                severity: "error".to_string(),
+                path: Some(ov.to_string_lossy().into_owned()),
+                actual_source: None,
+                actual_version: None,
+                expected_source: Some(release_bin.to_string_lossy().into_owned()),
+                expected_version: Some(VERSION.to_string()),
+                message: format!(
+                    "PATMAT_BIN ({}) must be an absolute executable path.",
+                    ov.display()
+                ),
+                next_step: Some(
+                    "Unset PATMAT_BIN or point it to an executable patmat-rs binary.".to_string(),
+                ),
+            });
+        }
+    } else if is_executable_file(&release_bin) {
+        plan.items.push(PlanItem {
+            id: "binary:patmat-rs".to_string(),
+            kind: "binary_build".to_string(),
+            component: "binary".to_string(),
+            action: "update".to_string(),
+            path: release_bin.to_string_lossy().into_owned(),
+            target: None,
+            preserves_symlink: false,
+            permissions: Some("0755".to_string()),
+            backup_planned: false,
+            summary: "cargo build --locked --release (skipped in --dry-run)".to_string(),
+        });
+    } else {
+        plan.items.push(PlanItem {
+            id: "binary:patmat-rs".to_string(),
+            kind: "binary_build".to_string(),
+            component: "binary".to_string(),
+            action: "create".to_string(),
+            path: release_bin.to_string_lossy().into_owned(),
+            target: None,
+            preserves_symlink: false,
+            permissions: Some("0755".to_string()),
+            backup_planned: false,
+            summary: "would build target/release/patmat-rs via cargo build --locked --release"
+                .to_string(),
+        });
+    }
+
+    // 2. `~/.local/bin/patmat` symlink
+    let bin_link = env.home.join(".local/bin/patmat");
+    let adopt_legacy_links = matches!(loaded_manifest, LoadedManifest::Absent);
+    plan_symlink_install(
+        "bin:patmat",
+        "path",
+        None,
+        &bin_link,
+        &env.shim_path,
+        adopt_legacy_links,
+        &mut plan,
+        &mut ops,
+    );
+
+    let bin_on_path = env
+        .path_env
+        .split(':')
+        .any(|p| Path::new(p) == env.home.join(".local/bin"));
+    if !bin_on_path {
+        ops.push(PlannedOp::PrintNote {
+            cli_header: None,
+            message: "  note       ~/.local/bin is not on PATH; add it in your shell config"
+                .to_string(),
+        });
+    }
+
+    // Determine command path for Codex MCP config (same rule as Phase 1).
+    let bin_link_will_point_to_self = match fs::symlink_metadata(&bin_link) {
+        Ok(m) if m.file_type().is_symlink() => {
+            fs::read_link(&bin_link).ok().as_deref() == Some(env.shim_path.as_path())
+        }
+        Ok(_) => false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    };
+    let codex_cmd_path = if bin_link_will_point_to_self {
+        bin_link.clone()
+    } else {
+        env.shim_path.clone()
+    };
+
+    // 3. Per-CLI skill symlink, card pointer, herdr integration, Codex MCP, Agy allow rule
+    let mut found_any_cli = false;
+    let mut seen_skill_links: HashSet<PathBuf> = HashSet::new();
+    let mut affected_clis: Vec<&'static str> = Vec::new();
+
+    for cli in KNOWN_CLIS {
+        if find_on_path(&env.path_env, cli.bin).is_none() {
+            continue;
+        }
+        found_any_cli = true;
+        let cli_header = Some(cli.bin.to_string());
+        let mut cli_changed = false;
+
+        // Skill symlink (note: codex & agy share ~/.agents/skills/pat-mat; plan both visibly,
+        // execute idempotently).
+        let skill_link = env.home.join(cli.skills_rel).join("pat-mat");
+        let skill_id = format!("skill:{}", cli.bin);
+        let first_for_path = seen_skill_links.insert(skill_link.clone());
+        let link_changed = plan_symlink_install(
+            &skill_id,
+            "skill",
+            cli_header.clone(),
+            &skill_link,
+            &env.repo_root,
+            adopt_legacy_links,
+            &mut plan,
+            &mut ops,
+        );
+        if link_changed && first_for_path {
+            cli_changed = true;
+        }
+
+        // Card pointer in global instruction file
+        let instr_path = env.home.join(cli.instructions_rel);
+        let ptr_id = format!("pointer:{}", cli.bin);
+        let ptr_ev =
+            loaded_manifest.classify(&[ptr_id.as_str()], EntryKind::MarkdownSection, &instr_path);
+        let ptr_inst_own = match ptr_ev {
+            OwnershipEvidence::LegacyWithoutManifest => InstallOwnership::LegacyWithoutManifest,
+            OwnershipEvidence::Untracked => InstallOwnership::Untracked,
+            OwnershipEvidence::Preexisting => InstallOwnership::Preexisting,
+            OwnershipEvidence::Managed(e) => InstallOwnership::Managed {
+                expected_sha: e.section_sha256.as_deref(),
+            },
+        };
+        match FileSnapshot::capture(&instr_path) {
+            Ok(snap) => {
+                let utf8_res = if snap.existed {
+                    snap.orig_utf8().map(Some)
+                } else {
+                    Ok(None)
+                };
+                match utf8_res {
+                    Err(reason) => {
+                        plan.parse_errors.push(ParseErrorItem {
+                            path: instr_path.to_string_lossy().into_owned(),
+                            format: "utf8".to_string(),
+                            reason,
+                            next_step: format!(
+                                "Fix non-UTF-8 content in {} before rerunning patmat install.",
+                                instr_path.display()
+                            ),
+                        });
+                        plan.items.push(PlanItem {
+                            id: ptr_id,
+                            kind: "config_file".to_string(),
+                            component: "pointer".to_string(),
+                            action: "parse_error".to_string(),
+                            path: instr_path.to_string_lossy().into_owned(),
+                            target: snap
+                                .is_symlink
+                                .then(|| snap.real_target.to_string_lossy().into_owned()),
+                            preserves_symlink: snap.is_symlink,
+                            permissions: snap.mode.map(fmt_mode),
+                            backup_planned: false,
+                            summary: "invalid UTF-8; original preserved".to_string(),
+                        });
+                    }
+                    Ok(src_opt) => match patch_pointer_install(src_opt, ptr_inst_own) {
+                        PointerInstallPatch::Ready { section_sha256 } => {
+                            let content_sha = snap.orig_sha256.clone();
+                            let adopt_legacy_ptr =
+                                matches!(ptr_ev, OwnershipEvidence::LegacyWithoutManifest)
+                                    && is_known_phase1_pointer_sha256(section_sha256.as_deref());
+                            let record_section_sha256 = match ptr_ev {
+                                OwnershipEvidence::Managed(e) => {
+                                    // Never backfill a missing removal digest or overwrite a
+                                    // mismatched digest on an existing Managed entry during a
+                                    // no-op install.
+                                    if e.section_sha256.is_some()
+                                        && e.section_sha256.as_deref() == section_sha256.as_deref()
+                                    {
+                                        e.section_sha256.clone()
+                                    } else {
+                                        None
+                                    }
+                                }
+                                OwnershipEvidence::LegacyWithoutManifest => {
+                                    if adopt_legacy_ptr {
+                                        section_sha256
+                                    } else {
+                                        None
+                                    }
+                                }
+                                OwnershipEvidence::Preexisting | OwnershipEvidence::Untracked => {
+                                    None
+                                }
+                            };
+                            plan.items.push(PlanItem {
+                                id: ptr_id.clone(),
+                                kind: "config_file".to_string(),
+                                component: "pointer".to_string(),
+                                action: "keep".to_string(),
+                                path: instr_path.to_string_lossy().into_owned(),
+                                target: snap
+                                    .is_symlink
+                                    .then(|| snap.real_target.to_string_lossy().into_owned()),
+                                preserves_symlink: snap.is_symlink,
+                                permissions: snap.mode.map(fmt_mode),
+                                backup_planned: false,
+                                summary: "card pointer already current".to_string(),
+                            });
+                            ops.push(PlannedOp::RecordNoop {
+                                id: ptr_id,
+                                entry_kind: EntryKind::MarkdownSection,
+                                component: "pointer".to_string(),
+                                cli_header: cli_header.clone(),
+                                path: instr_path.clone(),
+                                target: Some(snap.real_target.clone()),
+                                managed_section: Some("## pat&mat".to_string()),
+                                content_sha256: content_sha,
+                                section_sha256: record_section_sha256,
+                                status_message: format!(
+                                    "  ready      {} has the card pointer",
+                                    instr_path.display()
+                                ),
+                                preserve_existing_ownership: true,
+                                adopt_legacy_ownership: adopt_legacy_ptr,
+                            });
+                        }
+                        PointerInstallPatch::PreservedUserModified => {
+                            let (conflict_message, item_summary, note_message) = match ptr_ev {
+                                OwnershipEvidence::LegacyWithoutManifest => (
+                                    format!(
+                                        "{} already has a custom ## pat&mat section (not a known Phase 1 pointer); left unchanged",
+                                        instr_path.display()
+                                    ),
+                                    "custom ## pat&mat section does not match a known Phase 1 pointer; preserved"
+                                        .to_string(),
+                                    format!(
+                                        "  skipped    {} already has a custom ## pat&mat section; left unchanged",
+                                        instr_path.display()
+                                    ),
+                                ),
+                                OwnershipEvidence::Preexisting => (
+                                    format!(
+                                        "{} ## pat&mat section existed before patmat install; left unchanged",
+                                        instr_path.display()
+                                    ),
+                                    "## pat&mat existed before install; preserved".to_string(),
+                                    format!(
+                                        "  skipped    {} ## pat&mat existed before patmat install; left unchanged",
+                                        instr_path.display()
+                                    ),
+                                ),
+                                OwnershipEvidence::Untracked => (
+                                    format!(
+                                        "{} ## pat&mat section is not tracked in ownership manifest; left unchanged",
+                                        instr_path.display()
+                                    ),
+                                    "## pat&mat is not tracked in ownership manifest; preserved"
+                                        .to_string(),
+                                    format!(
+                                        "  skipped    {} ## pat&mat is not tracked in install-manifest.json; left unchanged",
+                                        instr_path.display()
+                                    ),
+                                ),
+                                OwnershipEvidence::Managed(e) if e.section_sha256.is_none() => (
+                                    format!(
+                                        "{} ## pat&mat manifest entry lacks section digest; left unchanged",
+                                        instr_path.display()
+                                    ),
+                                    "## pat&mat manifest entry lacks required digest; preserved"
+                                        .to_string(),
+                                    format!(
+                                        "  skipped    {} ## pat&mat lacks digest evidence in install-manifest.json; left unchanged",
+                                        instr_path.display()
+                                    ),
+                                ),
+                                OwnershipEvidence::Managed(_) => (
+                                    format!(
+                                        "{} ## pat&mat section was modified by user since install; left unchanged",
+                                        instr_path.display()
+                                    ),
+                                    "user modified ## pat&mat since install; preserved".to_string(),
+                                    format!(
+                                        "  skipped    {} has user-modified ## pat&mat section; left unchanged",
+                                        instr_path.display()
+                                    ),
+                                ),
+                            };
+                            plan.conflicts.push(ConflictItem {
+                                component: format!("pointer_{}", cli.bin),
+                                kind: "user_modified_section".to_string(),
+                                severity: "warn".to_string(),
+                                path: Some(instr_path.to_string_lossy().into_owned()),
+                                actual_source: Some(snap.real_target.to_string_lossy().into_owned()),
+                                actual_version: None,
+                                expected_source: None,
+                                expected_version: None,
+                                message: conflict_message,
+                                next_step: Some(
+                                    "Review your custom ## pat&mat section or run `patmat pointer` to compare with the canonical pointer.".to_string(),
+                                ),
+                            });
+                            plan.items.push(PlanItem {
+                                id: ptr_id.clone(),
+                                kind: "config_file".to_string(),
+                                component: "pointer".to_string(),
+                                action: "skip".to_string(),
+                                path: instr_path.to_string_lossy().into_owned(),
+                                target: snap
+                                    .is_symlink
+                                    .then(|| snap.real_target.to_string_lossy().into_owned()),
+                                preserves_symlink: snap.is_symlink,
+                                permissions: snap.mode.map(fmt_mode),
+                                backup_planned: false,
+                                summary: item_summary,
+                            });
+                            ops.push(PlannedOp::PrintNote {
+                                cli_header: cli_header.clone(),
+                                message: note_message,
+                            });
+                        }
+                        PointerInstallPatch::Wrote {
+                            new_content,
+                            section_sha256,
+                        } => {
+                            cli_changed = true;
+                            let action = if snap.existed { "update" } else { "create" };
+                            let backup_planned = snap.existed;
+                            let perm = snap
+                                .mode
+                                .map(|m| format!("preserve {}", fmt_mode(m)))
+                                .unwrap_or_else(|| "0644".to_string());
+                            plan.items.push(PlanItem {
+                                id: ptr_id.clone(),
+                                kind: "config_file".to_string(),
+                                component: "pointer".to_string(),
+                                action: action.to_string(),
+                                path: instr_path.to_string_lossy().into_owned(),
+                                target: snap
+                                    .is_symlink
+                                    .then(|| snap.real_target.to_string_lossy().into_owned()),
+                                preserves_symlink: snap.is_symlink,
+                                permissions: Some(perm),
+                                backup_planned,
+                                summary: "write ## pat&mat card pointer".to_string(),
+                            });
+                            ops.push(PlannedOp::WriteConfigFile {
+                                id: ptr_id,
+                                entry_kind: EntryKind::MarkdownSection,
+                                component: "pointer".to_string(),
+                                cli_header: cli_header.clone(),
+                                managed_section: Some("## pat&mat".to_string()),
+                                backup_label: format!("{}-pointer.md", cli.bin),
+                                snapshot: snap,
+                                new_bytes: new_content.into_bytes(),
+                                create_mode: 0o644,
+                                validation_kind: ValidationKind::Utf8Markdown,
+                                section_sha256: Some(section_sha256),
+                                section_preexisting: false,
+                                status_message: format!(
+                                    "  wrote      card pointer -> {}",
+                                    instr_path.display()
+                                ),
+                                is_uninstall_removal: false,
+                            });
+                        }
+                        PointerInstallPatch::Updated {
+                            new_content,
+                            section_sha256,
+                        } => {
+                            cli_changed = true;
+                            let perm = snap
+                                .mode
+                                .map(|m| format!("preserve {}", fmt_mode(m)))
+                                .unwrap_or_else(|| "0644".to_string());
+                            plan.items.push(PlanItem {
+                                id: ptr_id.clone(),
+                                kind: "config_file".to_string(),
+                                component: "pointer".to_string(),
+                                action: "update".to_string(),
+                                path: instr_path.to_string_lossy().into_owned(),
+                                target: snap
+                                    .is_symlink
+                                    .then(|| snap.real_target.to_string_lossy().into_owned()),
+                                preserves_symlink: snap.is_symlink,
+                                permissions: Some(perm),
+                                backup_planned: snap.existed,
+                                summary: "update outdated ## pat&mat card pointer".to_string(),
+                            });
+                            ops.push(PlannedOp::WriteConfigFile {
+                                id: ptr_id,
+                                entry_kind: EntryKind::MarkdownSection,
+                                component: "pointer".to_string(),
+                                cli_header: cli_header.clone(),
+                                managed_section: Some("## pat&mat".to_string()),
+                                backup_label: format!("{}-pointer.md", cli.bin),
+                                snapshot: snap,
+                                new_bytes: new_content.into_bytes(),
+                                create_mode: 0o644,
+                                validation_kind: ValidationKind::Utf8Markdown,
+                                section_sha256: Some(section_sha256),
+                                section_preexisting: false,
+                                status_message: format!(
+                                    "  updated    card pointer -> {}",
+                                    instr_path.display()
+                                ),
+                                is_uninstall_removal: false,
+                            });
+                        }
+                    },
+                }
+            }
+            Err(e) => {
+                plan.parse_errors.push(ParseErrorItem {
+                    path: instr_path.to_string_lossy().into_owned(),
+                    format: "filesystem".to_string(),
+                    reason: e.to_string(),
+                    next_step: format!(
+                        "Fix {} before rerunning patmat install.",
+                        instr_path.display()
+                    ),
+                });
+            }
+        }
+
+        // Herdr integration (do NOT invoke herdr in dry-run to guarantee zero daemon wake!)
+        if env.has_herdr {
+            let int_id = format!("herdr_integration:{}", cli.herdr_id);
+            plan.items.push(PlanItem {
+                id: int_id.clone(),
+                kind: "herdr_integration".to_string(),
+                component: "herdr_integration".to_string(),
+                action: "ensure".to_string(),
+                path: format!("herdr integration {}", cli.herdr_id),
+                target: None,
+                preserves_symlink: false,
+                permissions: None,
+                backup_planned: false,
+                summary: format!("ensure herdr integration {} is installed", cli.herdr_id),
+            });
+            ops.push(PlannedOp::HerdrIntegrationInstall {
+                id: int_id,
+                cli_bin: cli.bin.to_string(),
+                herdr_id: cli.herdr_id.to_string(),
+            });
+        }
+
+        // Codex MCP registration
+        if cli.bin == "codex" {
+            let cxcfg = env.home.join(".codex/config.toml");
+            let mcp_id = "mcp:codex".to_string();
+            let mcp_ev =
+                loaded_manifest.classify(&[mcp_id.as_str()], EntryKind::TomlSection, &cxcfg);
+            let bin_link_str = bin_link.to_string_lossy().into_owned();
+            let shim_str = env.shim_path.to_string_lossy().into_owned();
+            let legacy_codex_cmds = [bin_link_str.as_str(), shim_str.as_str()];
+            match FileSnapshot::capture(&cxcfg) {
+                Ok(snap) => {
+                    let utf8_res = if snap.existed {
+                        snap.orig_utf8().map(Some)
+                    } else {
+                        Ok(None)
+                    };
+                    match utf8_res {
+                        Err(reason) => {
+                            plan.parse_errors.push(ParseErrorItem {
+                                path: cxcfg.to_string_lossy().into_owned(),
+                                format: "utf8".to_string(),
+                                reason,
+                                next_step: format!("Fix non-UTF-8 bytes in {}.", cxcfg.display()),
+                            });
+                        }
+                        Ok(src_opt) => {
+                            // Check if existing [mcp_servers.patmat].command points to another checkout
+                            if let Some(src) = src_opt {
+                                if let Ok(info) = inspect_codex_mcp(src) {
+                                    if let Some(ref cmd_s) = info.command {
+                                        check_mcp_command_conflict(
+                                            cmd_s,
+                                            &cxcfg,
+                                            env,
+                                            &mut plan.conflicts,
+                                        );
+                                    }
+                                }
+                            }
+                            let matches_legacy_codex =
+                                matches!(mcp_ev, OwnershipEvidence::LegacyWithoutManifest)
+                                    && src_opt.is_some_and(|s| {
+                                        is_legacy_phase1_codex_mcp_config(s, &legacy_codex_cmds)
+                                    });
+                            match patch_codex_mcp_install(
+                                src_opt,
+                                &codex_cmd_path.to_string_lossy(),
+                            ) {
+                                Err(pe) => {
+                                    plan.parse_errors.push(ParseErrorItem {
+                                        path: cxcfg.to_string_lossy().into_owned(),
+                                        format: pe.format.to_string(),
+                                        reason: pe.to_string(),
+                                        next_step: format!(
+                                            "Fix TOML syntax in {} (original file was preserved untouched), then rerun patmat install.",
+                                            cxcfg.display()
+                                        ),
+                                    });
+                                    plan.items.push(PlanItem {
+                                        id: mcp_id,
+                                        kind: "config_file".to_string(),
+                                        component: "mcp".to_string(),
+                                        action: "parse_error".to_string(),
+                                        path: cxcfg.to_string_lossy().into_owned(),
+                                        target: snap.is_symlink.then(|| {
+                                            snap.real_target.to_string_lossy().into_owned()
+                                        }),
+                                        preserves_symlink: snap.is_symlink,
+                                        permissions: snap.mode.map(fmt_mode),
+                                        backup_planned: false,
+                                        summary: format!("parse failed ({pe}); original preserved"),
+                                    });
+                                }
+                                Ok(CodexMcpInstallPatch::Ready { section_sha256 }) => {
+                                    plan.items.push(PlanItem {
+                                        id: mcp_id.clone(),
+                                        kind: "config_file".to_string(),
+                                        component: "mcp".to_string(),
+                                        action: "keep".to_string(),
+                                        path: cxcfg.to_string_lossy().into_owned(),
+                                        target: snap.is_symlink.then(|| {
+                                            snap.real_target.to_string_lossy().into_owned()
+                                        }),
+                                        preserves_symlink: snap.is_symlink,
+                                        permissions: snap.mode.map(fmt_mode),
+                                        backup_planned: false,
+                                        summary: "[mcp_servers.patmat] already configured"
+                                            .to_string(),
+                                    });
+                                    ops.push(PlannedOp::RecordNoop {
+                                        id: mcp_id,
+                                        entry_kind: EntryKind::TomlSection,
+                                        component: "mcp".to_string(),
+                                        cli_header: cli_header.clone(),
+                                        path: cxcfg.clone(),
+                                        target: Some(snap.real_target.clone()),
+                                        managed_section: Some("[mcp_servers.patmat]".to_string()),
+                                        content_sha256: snap.orig_sha256.clone(),
+                                        section_sha256,
+                                        status_message: format!(
+                                            "  ready      {} has the patmat MCP server",
+                                            cxcfg.display()
+                                        ),
+                                        preserve_existing_ownership: true,
+                                        adopt_legacy_ownership: matches_legacy_codex,
+                                    });
+                                }
+                                Ok(CodexMcpInstallPatch::Wrote {
+                                    new_content,
+                                    section_sha256,
+                                }) => {
+                                    cli_changed = true;
+                                    let action = if snap.existed { "update" } else { "create" };
+                                    let perm = snap
+                                        .mode
+                                        .map(|m| format!("preserve {}", fmt_mode(m)))
+                                        .unwrap_or_else(|| "0644".to_string());
+                                    plan.items.push(PlanItem {
+                                        id: mcp_id.clone(),
+                                        kind: "config_file".to_string(),
+                                        component: "mcp".to_string(),
+                                        action: action.to_string(),
+                                        path: cxcfg.to_string_lossy().into_owned(),
+                                        target: snap.is_symlink.then(|| {
+                                            snap.real_target.to_string_lossy().into_owned()
+                                        }),
+                                        preserves_symlink: snap.is_symlink,
+                                        permissions: Some(perm),
+                                        backup_planned: snap.existed,
+                                        summary: "add [mcp_servers.patmat]".to_string(),
+                                    });
+                                    ops.push(PlannedOp::WriteConfigFile {
+                                        id: mcp_id,
+                                        entry_kind: EntryKind::TomlSection,
+                                        component: "mcp".to_string(),
+                                        cli_header: cli_header.clone(),
+                                        managed_section: Some("[mcp_servers.patmat]".to_string()),
+                                        backup_label: "codex-config.toml".to_string(),
+                                        snapshot: snap,
+                                        new_bytes: new_content.into_bytes(),
+                                        create_mode: 0o644,
+                                        validation_kind: ValidationKind::Toml,
+                                        section_sha256: Some(section_sha256),
+                                        section_preexisting: false,
+                                        status_message: format!(
+                                            "  wrote      patmat MCP server -> {}",
+                                            cxcfg.display()
+                                        ),
+                                        is_uninstall_removal: false,
+                                    });
+                                }
+                                Ok(CodexMcpInstallPatch::UpdatedEnvVars {
+                                    new_content,
+                                    section_sha256,
+                                }) => {
+                                    cli_changed = true;
+                                    // Distinguish patching env_vars on a user's pre-existing
+                                    // [mcp_servers.patmat] section from upgrading an installer-owned
+                                    // or standard Phase 1 section so uninstall never deletes a
+                                    // user's pre-existing table.
+                                    let prev_owned =
+                                        matches!(mcp_ev, OwnershipEvidence::Managed(_))
+                                            || matches_legacy_codex;
+                                    let section_preexisting = !prev_owned;
+                                    let perm = snap
+                                        .mode
+                                        .map(|m| format!("preserve {}", fmt_mode(m)))
+                                        .unwrap_or_else(|| "0644".to_string());
+                                    plan.items.push(PlanItem {
+                                        id: mcp_id.clone(),
+                                        kind: "config_file".to_string(),
+                                        component: "mcp".to_string(),
+                                        action: "update".to_string(),
+                                        path: cxcfg.to_string_lossy().into_owned(),
+                                        target: snap.is_symlink.then(|| snap.real_target.to_string_lossy().into_owned()),
+                                        preserves_symlink: snap.is_symlink,
+                                        permissions: Some(perm),
+                                        backup_planned: snap.existed,
+                                        summary: "update [mcp_servers.patmat].env_vars (add missing HERDR/HC vars)".to_string(),
+                                    });
+                                    ops.push(PlannedOp::WriteConfigFile {
+                                        id: mcp_id,
+                                        entry_kind: EntryKind::TomlSection,
+                                        component: "mcp".to_string(),
+                                        cli_header: cli_header.clone(),
+                                        managed_section: Some("[mcp_servers.patmat]".to_string()),
+                                        backup_label: "codex-config.toml".to_string(),
+                                        snapshot: snap,
+                                        new_bytes: new_content.into_bytes(),
+                                        create_mode: 0o644,
+                                        validation_kind: ValidationKind::Toml,
+                                        section_sha256: Some(section_sha256),
+                                        section_preexisting,
+                                        status_message: format!(
+                                            "  updated    patmat MCP server env_vars -> {}",
+                                            cxcfg.display()
+                                        ),
+                                        is_uninstall_removal: false,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    plan.parse_errors.push(ParseErrorItem {
+                        path: cxcfg.to_string_lossy().into_owned(),
+                        format: "filesystem".to_string(),
+                        reason: e.to_string(),
+                        next_step: format!(
+                            "Fix {} before rerunning patmat install.",
+                            cxcfg.display()
+                        ),
+                    });
+                }
+            }
+        }
+
+        // Antigravity sandbox allow rule
+        if cli.bin == "agy" {
+            let agyset = env.home.join(".gemini/antigravity-cli/settings.json");
+            let agy_id = "permission:agy".to_string();
+            match FileSnapshot::capture(&agyset) {
+                Ok(snap) => {
+                    let utf8_res = if snap.existed {
+                        snap.orig_utf8().map(Some)
+                    } else {
+                        Ok(None)
+                    };
+                    match utf8_res {
+                        Err(reason) => {
+                            plan.parse_errors.push(ParseErrorItem {
+                                path: agyset.to_string_lossy().into_owned(),
+                                format: "utf8".to_string(),
+                                reason,
+                                next_step: format!("Fix non-UTF-8 bytes in {}.", agyset.display()),
+                            });
+                        }
+                        Ok(src_opt) => match patch_agy_settings_install(src_opt) {
+                            Err(pe) => {
+                                plan.parse_errors.push(ParseErrorItem {
+                                    path: agyset.to_string_lossy().into_owned(),
+                                    format: pe.format.to_string(),
+                                    reason: pe.to_string(),
+                                    next_step: format!(
+                                        "Fix JSON syntax in {} (original file was preserved untouched), then rerun patmat install.",
+                                        agyset.display()
+                                    ),
+                                });
+                                plan.items.push(PlanItem {
+                                    id: agy_id,
+                                    kind: "config_file".to_string(),
+                                    component: "permission".to_string(),
+                                    action: "parse_error".to_string(),
+                                    path: agyset.to_string_lossy().into_owned(),
+                                    target: snap
+                                        .is_symlink
+                                        .then(|| snap.real_target.to_string_lossy().into_owned()),
+                                    preserves_symlink: snap.is_symlink,
+                                    permissions: snap.mode.map(fmt_mode),
+                                    backup_planned: false,
+                                    summary: format!("parse failed ({pe}); original preserved"),
+                                });
+                            }
+                            Ok(AgyInstallPatch::Ready) => {
+                                plan.items.push(PlanItem {
+                                    id: agy_id.clone(),
+                                    kind: "config_file".to_string(),
+                                    component: "permission".to_string(),
+                                    action: "keep".to_string(),
+                                    path: agyset.to_string_lossy().into_owned(),
+                                    target: snap
+                                        .is_symlink
+                                        .then(|| snap.real_target.to_string_lossy().into_owned()),
+                                    preserves_symlink: snap.is_symlink,
+                                    permissions: snap.mode.map(fmt_mode),
+                                    backup_planned: false,
+                                    summary: "command(patmat) already allowed".to_string(),
+                                });
+                                ops.push(PlannedOp::RecordNoop {
+                                    id: agy_id,
+                                    entry_kind: EntryKind::JsonRule,
+                                    component: "permission".to_string(),
+                                    cli_header: cli_header.clone(),
+                                    path: agyset.clone(),
+                                    target: Some(snap.real_target.clone()),
+                                    managed_section: Some(AGY_ALLOW_RULE.to_string()),
+                                    content_sha256: snap.orig_sha256.clone(),
+                                    section_sha256: Some(sha256_hex(AGY_ALLOW_RULE.as_bytes())),
+                                    status_message: format!(
+                                        "  ready      {} allows patmat",
+                                        agyset.display()
+                                    ),
+                                    preserve_existing_ownership: true,
+                                    adopt_legacy_ownership: false,
+                                });
+                            }
+                            Ok(AgyInstallPatch::Wrote { new_content }) => {
+                                cli_changed = true;
+                                let action = if snap.existed { "update" } else { "create" };
+                                let perm = snap
+                                    .mode
+                                    .map(|m| format!("preserve {}", fmt_mode(m)))
+                                    .unwrap_or_else(|| "0600".to_string());
+                                plan.items.push(PlanItem {
+                                    id: agy_id.clone(),
+                                    kind: "config_file".to_string(),
+                                    component: "permission".to_string(),
+                                    action: action.to_string(),
+                                    path: agyset.to_string_lossy().into_owned(),
+                                    target: snap
+                                        .is_symlink
+                                        .then(|| snap.real_target.to_string_lossy().into_owned()),
+                                    preserves_symlink: snap.is_symlink,
+                                    permissions: Some(perm),
+                                    backup_planned: snap.existed,
+                                    summary: "add command(patmat) to permissions.allow".to_string(),
+                                });
+                                ops.push(PlannedOp::WriteConfigFile {
+                                    id: agy_id,
+                                    entry_kind: EntryKind::JsonRule,
+                                    component: "permission".to_string(),
+                                    cli_header: cli_header.clone(),
+                                    managed_section: Some(AGY_ALLOW_RULE.to_string()),
+                                    backup_label: "agy-settings.json".to_string(),
+                                    snapshot: snap,
+                                    new_bytes: new_content.into_bytes(),
+                                    create_mode: 0o600,
+                                    validation_kind: ValidationKind::JsonAgy,
+                                    section_sha256: Some(sha256_hex(AGY_ALLOW_RULE.as_bytes())),
+                                    section_preexisting: false,
+                                    status_message: format!(
+                                        "  wrote      command(patmat) allow rule -> {}",
+                                        agyset.display()
+                                    ),
+                                    is_uninstall_removal: false,
+                                });
+                            }
+                        },
+                    }
+                }
+                Err(e) => {
+                    plan.parse_errors.push(ParseErrorItem {
+                        path: agyset.to_string_lossy().into_owned(),
+                        format: "filesystem".to_string(),
+                        reason: e.to_string(),
+                        next_step: format!(
+                            "Fix {} before rerunning patmat install.",
+                            agyset.display()
+                        ),
+                    });
+                }
+            }
+        }
+
+        if cli_changed {
+            affected_clis.push(cli.bin);
+        }
+    }
+
+    // 4. Herdr sidebar config
+    let mut sidebar_changed = false;
+    if env.has_herdr {
+        let cfg = &env.herdr_config_path;
+        let sb_id = "sidebar:herdr".to_string();
+        let sb_ev = loaded_manifest.classify(&[sb_id.as_str()], EntryKind::TomlSection, cfg);
+        match FileSnapshot::capture(cfg) {
+            Ok(snap) => {
+                let utf8_res = if snap.existed {
+                    snap.orig_utf8().map(Some)
+                } else {
+                    Ok(None)
+                };
+                match utf8_res {
+                    Err(reason) => {
+                        plan.parse_errors.push(ParseErrorItem {
+                            path: cfg.to_string_lossy().into_owned(),
+                            format: "utf8".to_string(),
+                            reason,
+                            next_step: format!("Fix non-UTF-8 bytes in {}.", cfg.display()),
+                        });
+                    }
+                    Ok(src_opt) => {
+                        // Do not overwrite an untracked, preexisting, or missing-digest legacy
+                        // sidebar block when a manifest already exists (SPEC-W1).
+                        let preserve_unowned_legacy_sidebar = src_opt.and_then(|src| {
+                            let sinfo = inspect_herdr_sidebar(src).ok()?;
+                            if !sinfo.is_legacy_default {
+                                return None;
+                            }
+                            let allowed_to_upgrade = match sb_ev {
+                                OwnershipEvidence::LegacyWithoutManifest => true,
+                                OwnershipEvidence::Managed(e) => {
+                                    e.section_sha256.is_some()
+                                        && e.section_sha256.as_deref()
+                                            == sinfo.section_sha256.as_deref()
+                                }
+                                OwnershipEvidence::Untracked | OwnershipEvidence::Preexisting => {
+                                    false
+                                }
+                            };
+                            if allowed_to_upgrade {
+                                None
+                            } else {
+                                Some(sinfo.section_sha256)
+                            }
+                        });
+                        let patch_res = if let Some(sec_sha) = preserve_unowned_legacy_sidebar {
+                            Ok(SidebarInstallPatch::Ready {
+                                section_sha256: sec_sha,
+                            })
+                        } else {
+                            patch_herdr_sidebar_install(src_opt)
+                        };
+                        match patch_res {
+                            Err(pe) => {
+                                plan.parse_errors.push(ParseErrorItem {
+                                    path: cfg.to_string_lossy().into_owned(),
+                                    format: pe.format.to_string(),
+                                    reason: pe.to_string(),
+                                    next_step: format!(
+                                        "Fix TOML syntax in {} (original file was preserved untouched), then rerun patmat install.",
+                                        cfg.display()
+                                    ),
+                                });
+                                plan.items.push(PlanItem {
+                                    id: sb_id,
+                                    kind: "config_file".to_string(),
+                                    component: "cards".to_string(),
+                                    action: "parse_error".to_string(),
+                                    path: cfg.to_string_lossy().into_owned(),
+                                    target: snap
+                                        .is_symlink
+                                        .then(|| snap.real_target.to_string_lossy().into_owned()),
+                                    preserves_symlink: snap.is_symlink,
+                                    permissions: snap.mode.map(fmt_mode),
+                                    backup_planned: false,
+                                    summary: format!("parse failed ({pe}); original preserved"),
+                                });
+                            }
+                            Ok(SidebarInstallPatch::Ready { section_sha256 }) => {
+                                plan.items.push(PlanItem {
+                                    id: sb_id.clone(),
+                                    kind: "config_file".to_string(),
+                                    component: "cards".to_string(),
+                                    action: "keep".to_string(),
+                                    path: cfg.to_string_lossy().into_owned(),
+                                    target: snap
+                                        .is_symlink
+                                        .then(|| snap.real_target.to_string_lossy().into_owned()),
+                                    preserves_symlink: snap.is_symlink,
+                                    permissions: snap.mode.map(fmt_mode),
+                                    backup_planned: false,
+                                    summary: "herdr sidebar already shows $short / $role / $doing"
+                                        .to_string(),
+                                });
+                                ops.push(PlannedOp::RecordNoop {
+                                    id: sb_id,
+                                    entry_kind: EntryKind::TomlSection,
+                                    component: "cards".to_string(),
+                                    cli_header: Some("herdr sidebar".to_string()),
+                                    path: cfg.clone(),
+                                    target: Some(snap.real_target.clone()),
+                                    managed_section: Some("[ui.sidebar.agents]".to_string()),
+                                    content_sha256: snap.orig_sha256.clone(),
+                                    section_sha256,
+                                    status_message: format!("  ready      {}", cfg.display()),
+                                    preserve_existing_ownership: true,
+                                    adopt_legacy_ownership: false,
+                                });
+                            }
+                            Ok(SidebarInstallPatch::CustomTodo) => {
+                                plan.items.push(PlanItem {
+                                    id: sb_id,
+                                    kind: "config_file".to_string(),
+                                    component: "cards".to_string(),
+                                    action: "todo".to_string(),
+                                    path: cfg.to_string_lossy().into_owned(),
+                                    target: snap.is_symlink.then(|| snap.real_target.to_string_lossy().into_owned()),
+                                    preserves_symlink: snap.is_symlink,
+                                    permissions: snap.mode.map(fmt_mode),
+                                    backup_planned: false,
+                                    summary: "custom [ui.sidebar.agents] preserved; add $short, $role, $doing by hand".to_string(),
+                                });
+                                ops.push(PlannedOp::PrintNote {
+                                    cli_header: Some("herdr sidebar".to_string()),
+                                    message: format!(
+                                        "  todo       {} already has a custom [ui.sidebar.agents]; add $short, $role, $doing to its rows by hand",
+                                        cfg.display()
+                                    ),
+                                });
+                            }
+                            Ok(SidebarInstallPatch::Wrote {
+                                new_content,
+                                section_sha256,
+                            }) => {
+                                sidebar_changed = true;
+                                let action = if snap.existed { "update" } else { "create" };
+                                let perm = snap
+                                    .mode
+                                    .map(|m| format!("preserve {}", fmt_mode(m)))
+                                    .unwrap_or_else(|| "0644".to_string());
+                                plan.items.push(PlanItem {
+                                    id: sb_id.clone(),
+                                    kind: "config_file".to_string(),
+                                    component: "cards".to_string(),
+                                    action: action.to_string(),
+                                    path: cfg.to_string_lossy().into_owned(),
+                                    target: snap
+                                        .is_symlink
+                                        .then(|| snap.real_target.to_string_lossy().into_owned()),
+                                    preserves_symlink: snap.is_symlink,
+                                    permissions: Some(perm),
+                                    backup_planned: snap.existed,
+                                    summary: "add [ui.sidebar.agents] card rows".to_string(),
+                                });
+                                ops.push(PlannedOp::WriteConfigFile {
+                                    id: sb_id,
+                                    entry_kind: EntryKind::TomlSection,
+                                    component: "cards".to_string(),
+                                    cli_header: Some("herdr sidebar".to_string()),
+                                    managed_section: Some("[ui.sidebar.agents]".to_string()),
+                                    backup_label: "herdr-config.toml".to_string(),
+                                    snapshot: snap,
+                                    new_bytes: new_content.into_bytes(),
+                                    create_mode: 0o644,
+                                    validation_kind: ValidationKind::Toml,
+                                    section_sha256: Some(section_sha256),
+                                    section_preexisting: false,
+                                    status_message: format!(
+                                        "  wrote      card rows -> {}",
+                                        cfg.display()
+                                    ),
+                                    is_uninstall_removal: false,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                plan.parse_errors.push(ParseErrorItem {
+                    path: cfg.to_string_lossy().into_owned(),
+                    format: "filesystem".to_string(),
+                    reason: e.to_string(),
+                    next_step: format!("Fix {} before rerunning patmat install.", cfg.display()),
+                });
+            }
+        }
+    }
+
+    // 5. Herdr app cards mod
+    let mut cards_mod_changed = false;
+    if env.herdr_app_home.is_dir() {
+        let mod_dir = env.herdr_app_home.join("mods/patmat");
+        let cards_mod_fresh = !mod_dir.is_dir();
+        let mut mod_copies = Vec::new();
+        for fname in ["main.js", "mod.json"] {
+            let src_file = env.repo_root.join("mods/patmat").join(fname);
+            let dst_file = mod_dir.join(fname);
+            let id = format!("cards_mod:{fname}");
+            let new_bytes = match fs::read(&src_file) {
+                Ok(b) => b,
+                Err(e) => {
+                    plan.parse_errors.push(ParseErrorItem {
+                        path: src_file.to_string_lossy().into_owned(),
+                        format: "filesystem".to_string(),
+                        reason: format!("missing repository mod file: {e}"),
+                        next_step: "Run patmat install from a complete pat-mat repository."
+                            .to_string(),
+                    });
+                    continue;
+                }
+            };
+            match FileSnapshot::capture(&dst_file) {
+                Ok(snap) => {
+                    let changed = !snap.existed || snap.orig_bytes != new_bytes;
+                    // SPEC-W1: Explicit ownership check before overwriting or adopting an existing
+                    // cards mod file. Untracked, preexisting, missing-digest, or non-Phase-1 files
+                    // are NEVER overwritten and NEVER adopted as `Created`.
+                    let mod_ev =
+                        loaded_manifest.classify(&[id.as_str()], EntryKind::CopiedFile, &dst_file);
+                    let (can_overwrite, preserve_reason, adopt_legacy_ownership, track_in_manifest) =
+                        if !snap.existed {
+                            (true, None, false, true)
+                        } else {
+                            match mod_ev {
+                                OwnershipEvidence::Managed(e) => {
+                                    match e.content_sha256.as_deref() {
+                                        None => (
+                                            false,
+                                            Some(format!(
+                                                "{} manifest entry lacks content digest; left unchanged",
+                                                dst_file.display()
+                                            )),
+                                            false,
+                                            false,
+                                        ),
+                                        Some(prev) if snap.orig_sha256.as_deref() != Some(prev) => {
+                                            (
+                                                false,
+                                                Some(format!(
+                                                    "{} was modified by user since install; left unchanged",
+                                                    dst_file.display()
+                                                )),
+                                                false,
+                                                false,
+                                            )
+                                        }
+                                        Some(_) => (true, None, false, true),
+                                    }
+                                }
+                                OwnershipEvidence::Preexisting => (
+                                    false,
+                                    Some(format!(
+                                        "{} existed before patmat install; left unchanged",
+                                        dst_file.display()
+                                    )),
+                                    false,
+                                    true,
+                                ),
+                                OwnershipEvidence::Untracked => (
+                                    false,
+                                    Some(format!(
+                                        "{} is not tracked in ownership manifest; left unchanged",
+                                        dst_file.display()
+                                    )),
+                                    false,
+                                    false,
+                                ),
+                                OwnershipEvidence::LegacyWithoutManifest => {
+                                    if is_known_phase1_mod_file(fname, snap.orig_sha256.as_deref())
+                                    {
+                                        (true, None, true, true)
+                                    } else {
+                                        (
+                                            false,
+                                            Some(format!(
+                                                "{} already exists and does not match a known Phase 1 cards mod; left unchanged",
+                                                dst_file.display()
+                                            )),
+                                            false,
+                                            !changed,
+                                        )
+                                    }
+                                }
+                            }
+                        };
+                    let preserve_user_modified = snap.existed && changed && !can_overwrite;
+                    if preserve_user_modified {
+                        plan.conflicts.push(ConflictItem {
+                            component: "cards_mod".to_string(),
+                            kind: "user_modified_file".to_string(),
+                            severity: "warn".to_string(),
+                            path: Some(dst_file.to_string_lossy().into_owned()),
+                            actual_source: Some(dst_file.to_string_lossy().into_owned()),
+                            actual_version: None,
+                            expected_source: Some(src_file.to_string_lossy().into_owned()),
+                            expected_version: Some(VERSION.to_string()),
+                            message: preserve_reason.clone().unwrap_or_else(|| {
+                                format!(
+                                    "{} was modified locally since install; left unchanged",
+                                    dst_file.display()
+                                )
+                            }),
+                            next_step: Some(format!(
+                                "Review local edits in {} or remove it and rerun `patmat install` to reinstall the bundled cards mod.",
+                                dst_file.display()
+                            )),
+                        });
+                    }
+                    let will_write = changed && !preserve_user_modified;
+                    if will_write {
+                        cards_mod_changed = true;
+                    }
+                    let action = if preserve_user_modified {
+                        "skip"
+                    } else if !changed {
+                        "keep"
+                    } else if snap.existed {
+                        "update"
+                    } else {
+                        "create"
+                    };
+                    let perm = snap
+                        .mode
+                        .map(|m| format!("preserve {}", fmt_mode(m)))
+                        .unwrap_or_else(|| "0644".to_string());
+                    plan.items.push(PlanItem {
+                        id: id.clone(),
+                        kind: "copied_file".to_string(),
+                        component: "cards".to_string(),
+                        action: action.to_string(),
+                        path: dst_file.to_string_lossy().into_owned(),
+                        target: Some(src_file.to_string_lossy().into_owned()),
+                        preserves_symlink: snap.is_symlink,
+                        permissions: Some(perm),
+                        backup_planned: snap.existed && will_write,
+                        summary: if preserve_user_modified {
+                            preserve_reason.clone().unwrap_or_else(|| {
+                                format!(
+                                    "Herdr app cards mod {fname} was modified by user since install; preserved"
+                                )
+                            })
+                        } else if will_write {
+                            format!("install Herdr app cards mod {fname}")
+                        } else {
+                            format!("Herdr app cards mod {fname} already up to date")
+                        },
+                    });
+                    mod_copies.push(PlannedModCopy {
+                        id,
+                        filename: fname.to_string(),
+                        snapshot: snap,
+                        new_bytes,
+                        changed: will_write,
+                        preserve_user_modified,
+                        preserve_reason,
+                        adopt_legacy_ownership,
+                        track_in_manifest,
+                    });
+                }
+                Err(e) => {
+                    plan.parse_errors.push(ParseErrorItem {
+                        path: dst_file.to_string_lossy().into_owned(),
+                        format: "filesystem".to_string(),
+                        reason: e.to_string(),
+                        next_step: format!(
+                            "Fix {} before rerunning patmat install.",
+                            dst_file.display()
+                        ),
+                    });
+                }
+            }
+        }
+        ops.push(PlannedOp::CopyCardsMod {
+            mod_dir,
+            fresh_dir: cards_mod_fresh,
+            files: mod_copies,
+        });
+    } else if env.has_hc {
+        ops.push(PlannedOp::PrintNote {
+            cli_header: Some("Herdr app".to_string()),
+            message: format!(
+                "  note       {} does not exist yet; open the Herdr app once, then rerun patmat install",
+                env.herdr_app_home.display()
+            ),
+        });
+    }
+
+    // 6. Manifest item
+    plan.items.push(PlanItem {
+        id: "manifest:install".to_string(),
+        kind: "manifest".to_string(),
+        component: "manifest".to_string(),
+        action: if manifest_path.exists() {
+            "update"
+        } else {
+            "create"
+        }
+        .to_string(),
+        path: manifest_path.to_string_lossy().into_owned(),
+        target: None,
+        preserves_symlink: false,
+        permissions: Some("0600".to_string()),
+        backup_planned: false,
+        summary: "record installer ownership entries and SHA-256 digests".to_string(),
+    });
+
+    // 7. Restart impacts
+    plan.restarts.push(RestartImpact {
+        component: "patmat_daemon".to_string(),
+        required: false,
+        reason: "if a patmat daemon from an older build is already running, restart it so it runs the installed binary".to_string(),
+        action: "patmat daemon restart".to_string(),
+    });
+    if sidebar_changed {
+        plan.restarts.push(RestartImpact {
+            component: "herdr".to_string(),
+            required: true,
+            reason: "herdr sidebar config will be updated".to_string(),
+            action: "herdr server reload-config (or restart herdr)".to_string(),
+        });
+    }
+    if cards_mod_changed {
+        plan.restarts.push(RestartImpact {
+            component: "herdr_app".to_string(),
+            required: true,
+            reason: "Herdr app cards mod will be installed/updated".to_string(),
+            action: "open or reload 'pat&mat cards' in Herdr.app".to_string(),
+        });
+    }
+    if !affected_clis.is_empty() {
+        plan.restarts.push(RestartImpact {
+            component: format!("cli_agents ({})", affected_clis.join(", ")),
+            required: true,
+            reason: "skill, card pointer, MCP, or allow-rule configs will change".to_string(),
+            action: "start or restart affected CLI agents inside herdr / Herdr.app".to_string(),
+        });
+    }
+
+    // 8. Incomplete checks in --dry-run (never wake herdr or daemon!)
+    if dry_run {
+        if env.has_herdr {
+            plan.incomplete_checks.push(IncompleteCheck {
+                check: "herdr_integration_status".to_string(),
+                reason: "skipped live `herdr integration status` in --dry-run to avoid waking the herdr daemon".to_string(),
+            });
+        }
+        plan.incomplete_checks.push(IncompleteCheck {
+            check: "live_daemon_status".to_string(),
+            reason: "skipped live daemon IPC version check in --dry-run to avoid waking or contacting the daemon".to_string(),
+        });
+        if let Some(ref pref) = env.pinned_ref {
+            if resolve_git_ref_readonly(&env.repo_root, pref).is_none() {
+                plan.incomplete_checks.push(IncompleteCheck {
+                    check: "patmat_ref_remote_resolution".to_string(),
+                    reason: format!(
+                        "PATMAT_REF={pref} is not resolved locally; remote git fetch is skipped in --dry-run"
+                    ),
+                });
+            }
+        }
+    }
+
+    ExecutionPlan {
+        plan,
+        existing_manifest,
+        ops,
+        found_any_cli,
+        sidebar_changed,
+    }
+}
+
+/// Build a complete, strictly zero-write plan for `patmat uninstall [--dry-run]`.
+/// By default, NEVER deletes personal data (`purge_data = false`).
+#[allow(dead_code)]
+pub fn plan_uninstall(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
+    plan_uninstall_with_options(env, dry_run, false)
+}
+
+/// Build a complete, strictly zero-write plan for
+/// `patmat uninstall [--dry-run] [--purge-data]`.
+pub fn plan_uninstall_with_options(
+    env: &InstallEnv,
+    dry_run: bool,
+    purge_data: bool,
+) -> ExecutionPlan {
+    let git = read_git_state_readonly(&env.repo_root);
+    let manifest_path = InstallManifest::manifest_path(&env.install_state_dir);
+    let backup_root = env.install_state_dir.join("backups/install");
+
+    let mut plan = OperationPlan {
+        mode: "uninstall".to_string(),
+        dry_run,
+        purge_data,
+        preview_level: "full".to_string(),
+        patmat_version: VERSION.to_string(),
+        repo_root: env.repo_root.to_string_lossy().into_owned(),
+        shim_path: env.shim_path.to_string_lossy().into_owned(),
+        git_commit: git.commit.clone(),
+        git_ref: git.branch_or_ref.clone(),
+        pinned_ref: env.pinned_ref.clone(),
+        manifest_path: manifest_path.to_string_lossy().into_owned(),
+        backup_root: backup_root.to_string_lossy().into_owned(),
+        items: Vec::new(),
+        restarts: Vec::new(),
+        conflicts: Vec::new(),
+        parse_errors: Vec::new(),
+        incomplete_checks: Vec::new(),
+        left_in_place: Vec::new(),
+    };
+    let mut ops = Vec::new();
+
+    let (existing_manifest, manifest_corrupt) =
+        match InstallManifest::load_readonly(&env.install_state_dir) {
+            Ok(m) => (m, false),
+            Err(reason) => {
+                plan.parse_errors.push(ParseErrorItem {
+                    path: manifest_path.to_string_lossy().into_owned(),
+                    format: "manifest".to_string(),
+                    reason,
+                    next_step: format!(
+                        "Inspect or repair {} before running patmat uninstall.",
+                        manifest_path.display()
+                    ),
+                });
+                (None, true)
+            }
+        };
+    let loaded_manifest = if manifest_corrupt {
+        LoadedManifest::Corrupt
+    } else if let Some(ref m) = existing_manifest {
+        LoadedManifest::Present(m)
+    } else {
+        LoadedManifest::Absent
+    };
+
+    // SPEC-SC1: Explicitly refuse `--purge-data` when a non-empty `PATMAT_INSTALL_STATE_DIR` was
+    // passed outside an active `test-support` + `PATMAT_TEST_MODE=1` session so purge can never
+    // silently delete default `~/.local/state/patmat` or an out-of-bounds directory.
+    if purge_data {
+        if let Some(ref raw) = env.ignored_install_state_dir_env {
+            plan.conflicts.push(ConflictItem {
+                component: "install_state_dir".to_string(),
+                kind: "unsupported_env_override".to_string(),
+                severity: "error".to_string(),
+                path: Some(raw.clone()),
+                actual_source: Some(raw.clone()),
+                actual_version: None,
+                expected_source: Some(env.install_state_dir.to_string_lossy().into_owned()),
+                expected_version: None,
+                message: format!(
+                    "PATMAT_INSTALL_STATE_DIR ({raw}) is ignored outside test-support PATMAT_TEST_MODE=1; refusing `patmat uninstall --purge-data` so default or unintended directories cannot be deleted."
+                ),
+                next_step: Some(
+                    "Unset PATMAT_INSTALL_STATE_DIR and rerun if you intend to purge ~/.local/state/patmat."
+                        .to_string(),
+                ),
+            });
+        }
+    }
+
+    detect_global_conflicts(env, &git, loaded_manifest.as_manifest(), &mut plan, dry_run);
+
+    // 1. `~/.local/bin/patmat` symlink
+    let bin_link = env.home.join(".local/bin/patmat");
+    let bin_ev = loaded_manifest.classify(&["bin:patmat"], EntryKind::Symlink, &bin_link);
+    plan_symlink_uninstall(
+        "bin:patmat",
+        "path",
+        None,
+        &bin_link,
+        &env.shim_path,
+        bin_ev,
+        &mut plan,
+        &mut ops,
+    );
+
+    // 2. Per-CLI skill symlinks, pointers, Codex MCP, Agy allow rule
+    let mut affected_clis: Vec<&'static str> = Vec::new();
+    let mut seen_skill_links: HashSet<PathBuf> = HashSet::new();
+    let shared_agents_skill_link = env.home.join(".agents/skills/pat-mat");
+    let bin_link_str = bin_link.to_string_lossy().into_owned();
+    let shim_str = env.shim_path.to_string_lossy().into_owned();
+    let legacy_codex_cmds = [bin_link_str.as_str(), shim_str.as_str()];
+
+    for cli in KNOWN_CLIS {
+        let cli_header = Some(cli.bin.to_string());
+        let mut cli_changed = false;
+
+        // Skill symlink (check regardless of PATH, matching Phase 1 uninstall)
+        let skill_link = env.home.join(cli.skills_rel).join("pat-mat");
+        let skill_id = format!("skill:{}", cli.bin);
+        if seen_skill_links.insert(skill_link.clone()) && fs::symlink_metadata(&skill_link).is_ok()
+        {
+            let skill_ev = if skill_link == shared_agents_skill_link {
+                loaded_manifest.classify(
+                    &["skill:codex", "skill:agy"],
+                    EntryKind::Symlink,
+                    &skill_link,
+                )
+            } else {
+                loaded_manifest.classify(&[skill_id.as_str()], EntryKind::Symlink, &skill_link)
+            };
+            if plan_symlink_uninstall(
+                &skill_id,
+                "skill",
+                cli_header.clone(),
+                &skill_link,
+                &env.repo_root,
+                skill_ev,
+                &mut plan,
+                &mut ops,
+            ) {
+                cli_changed = true;
+            }
+        }
+
+        // Card pointer
+        let instr_path = env.home.join(cli.instructions_rel);
+        let ptr_id = format!("pointer:{}", cli.bin);
+        if fs::symlink_metadata(&instr_path).is_ok() {
+            let ptr_ev = loaded_manifest.classify(
+                &[ptr_id.as_str()],
+                EntryKind::MarkdownSection,
+                &instr_path,
+            );
+            let ptr_own = match ptr_ev {
+                OwnershipEvidence::LegacyWithoutManifest => {
+                    UninstallOwnership::LegacyWithoutManifest
+                }
+                OwnershipEvidence::Untracked => UninstallOwnership::Untracked,
+                OwnershipEvidence::Preexisting => UninstallOwnership::Preexisting,
+                OwnershipEvidence::Managed(e) => UninstallOwnership::Managed {
+                    expected_sha: e.section_sha256.as_deref(),
+                },
+            };
+            match FileSnapshot::capture(&instr_path) {
+                Ok(snap) => match snap.orig_utf8() {
+                    Err(reason) => {
+                        plan.parse_errors.push(ParseErrorItem {
+                            path: instr_path.to_string_lossy().into_owned(),
+                            format: "utf8".to_string(),
+                            reason,
+                            next_step: format!(
+                                "Fix non-UTF-8 content in {} before uninstall.",
+                                instr_path.display()
+                            ),
+                        });
+                    }
+                    Ok(src) => match patch_pointer_uninstall(src, ptr_own) {
+                        PointerUninstallPatch::AlreadyAbsent => {}
+                        PointerUninstallPatch::Removed { new_content } => {
+                            cli_changed = true;
+                            let perm = snap
+                                .mode
+                                .map(|m| format!("preserve {}", fmt_mode(m)))
+                                .unwrap_or_else(|| "0644".to_string());
+                            plan.items.push(PlanItem {
+                                id: ptr_id.clone(),
+                                kind: "config_file".to_string(),
+                                component: "pointer".to_string(),
+                                action: "update".to_string(),
+                                path: instr_path.to_string_lossy().into_owned(),
+                                target: snap
+                                    .is_symlink
+                                    .then(|| snap.real_target.to_string_lossy().into_owned()),
+                                preserves_symlink: snap.is_symlink,
+                                permissions: Some(perm),
+                                backup_planned: true,
+                                summary: "remove ## pat&mat card pointer section".to_string(),
+                            });
+                            ops.push(PlannedOp::WriteConfigFile {
+                                id: ptr_id,
+                                entry_kind: EntryKind::MarkdownSection,
+                                component: "pointer".to_string(),
+                                cli_header: cli_header.clone(),
+                                managed_section: Some("## pat&mat".to_string()),
+                                backup_label: format!("{}-pointer.md", cli.bin),
+                                snapshot: snap,
+                                new_bytes: new_content.into_bytes(),
+                                create_mode: 0o644,
+                                validation_kind: ValidationKind::Utf8Markdown,
+                                section_sha256: None,
+                                section_preexisting: false,
+                                status_message: format!(
+                                    "  cleaned    removed card pointer from {}",
+                                    instr_path.display()
+                                ),
+                                is_uninstall_removal: true,
+                            });
+                        }
+                        PointerUninstallPatch::PreservedUserModified => {
+                            plan.items.push(PlanItem {
+                                id: ptr_id,
+                                kind: "config_file".to_string(),
+                                component: "pointer".to_string(),
+                                action: "skip".to_string(),
+                                path: instr_path.to_string_lossy().into_owned(),
+                                target: snap
+                                    .is_symlink
+                                    .then(|| snap.real_target.to_string_lossy().into_owned()),
+                                preserves_symlink: snap.is_symlink,
+                                permissions: snap.mode.map(fmt_mode),
+                                backup_planned: false,
+                                summary: "## pat&mat modified by user since install; preserved"
+                                    .to_string(),
+                            });
+                            ops.push(PlannedOp::PrintNote {
+                                cli_header: cli_header.clone(),
+                                message: format!(
+                                    "  skipped    {} ## pat&mat was modified by user since install; left unchanged",
+                                    instr_path.display()
+                                ),
+                            });
+                        }
+                        PointerUninstallPatch::PreservedPreexisting => {
+                            plan.items.push(PlanItem {
+                                id: ptr_id,
+                                kind: "config_file".to_string(),
+                                component: "pointer".to_string(),
+                                action: "skip".to_string(),
+                                path: instr_path.to_string_lossy().into_owned(),
+                                target: snap
+                                    .is_symlink
+                                    .then(|| snap.real_target.to_string_lossy().into_owned()),
+                                preserves_symlink: snap.is_symlink,
+                                permissions: snap.mode.map(fmt_mode),
+                                backup_planned: false,
+                                summary: "## pat&mat existed before install; preserved".to_string(),
+                            });
+                            ops.push(PlannedOp::PrintNote {
+                                cli_header: cli_header.clone(),
+                                message: format!(
+                                    "  skipped    {} ## pat&mat existed before patmat install; left unchanged",
+                                    instr_path.display()
+                                ),
+                            });
+                        }
+                        PointerUninstallPatch::PreservedUntracked => {
+                            plan.items.push(PlanItem {
+                                id: ptr_id,
+                                kind: "config_file".to_string(),
+                                component: "pointer".to_string(),
+                                action: "skip".to_string(),
+                                path: instr_path.to_string_lossy().into_owned(),
+                                target: snap
+                                    .is_symlink
+                                    .then(|| snap.real_target.to_string_lossy().into_owned()),
+                                preserves_symlink: snap.is_symlink,
+                                permissions: snap.mode.map(fmt_mode),
+                                backup_planned: false,
+                                summary:
+                                    "## pat&mat is not tracked in ownership manifest; preserved"
+                                        .to_string(),
+                            });
+                            ops.push(PlannedOp::PrintNote {
+                                cli_header: cli_header.clone(),
+                                message: format!(
+                                    "  skipped    {} ## pat&mat is not tracked in install-manifest.json; left unchanged",
+                                    instr_path.display()
+                                ),
+                            });
+                        }
+                        PointerUninstallPatch::PreservedInsufficientEvidence => {
+                            plan.items.push(PlanItem {
+                                id: ptr_id,
+                                kind: "config_file".to_string(),
+                                component: "pointer".to_string(),
+                                action: "skip".to_string(),
+                                path: instr_path.to_string_lossy().into_owned(),
+                                target: snap
+                                    .is_symlink
+                                    .then(|| snap.real_target.to_string_lossy().into_owned()),
+                                preserves_symlink: snap.is_symlink,
+                                permissions: snap.mode.map(fmt_mode),
+                                backup_planned: false,
+                                summary:
+                                    "## pat&mat manifest entry lacks required digest; preserved"
+                                        .to_string(),
+                            });
+                            ops.push(PlannedOp::PrintNote {
+                                cli_header: cli_header.clone(),
+                                message: format!(
+                                    "  skipped    {} ## pat&mat lacks digest evidence in install-manifest.json; left unchanged",
+                                    instr_path.display()
+                                ),
+                            });
+                        }
+                        PointerUninstallPatch::PreservedCustomPointer => {
+                            plan.items.push(PlanItem {
+                                id: ptr_id,
+                                kind: "config_file".to_string(),
+                                component: "pointer".to_string(),
+                                action: "skip".to_string(),
+                                path: instr_path.to_string_lossy().into_owned(),
+                                target: snap
+                                    .is_symlink
+                                    .then(|| snap.real_target.to_string_lossy().into_owned()),
+                                preserves_symlink: snap.is_symlink,
+                                permissions: snap.mode.map(fmt_mode),
+                                backup_planned: false,
+                                summary: "custom patmat card pointer; remove by hand".to_string(),
+                            });
+                            ops.push(PlannedOp::PrintNote {
+                                cli_header: cli_header.clone(),
+                                message: format!(
+                                    "  skipped    {} has a custom patmat card pointer; remove it by hand",
+                                    instr_path.display()
+                                ),
+                            });
+                        }
+                    },
+                },
+                Err(e) => {
+                    plan.parse_errors.push(ParseErrorItem {
+                        path: instr_path.to_string_lossy().into_owned(),
+                        format: "filesystem".to_string(),
+                        reason: e.to_string(),
+                        next_step: format!(
+                            "Fix {} before rerunning patmat uninstall.",
+                            instr_path.display()
+                        ),
+                    });
+                }
+            }
+        }
+
+        // Codex MCP section
+        if cli.bin == "codex" {
+            let cxcfg = env.home.join(".codex/config.toml");
+            let mcp_id = "mcp:codex".to_string();
+            if fs::symlink_metadata(&cxcfg).is_ok() {
+                let mcp_ev =
+                    loaded_manifest.classify(&[mcp_id.as_str()], EntryKind::TomlSection, &cxcfg);
+                let mcp_own = match mcp_ev {
+                    OwnershipEvidence::LegacyWithoutManifest => {
+                        UninstallOwnership::LegacyWithoutManifest
+                    }
+                    OwnershipEvidence::Untracked => UninstallOwnership::Untracked,
+                    OwnershipEvidence::Preexisting => UninstallOwnership::Preexisting,
+                    OwnershipEvidence::Managed(e) => UninstallOwnership::Managed {
+                        expected_sha: e.section_sha256.as_deref(),
+                    },
+                };
+                match FileSnapshot::capture(&cxcfg) {
+                    Ok(snap) => match snap.orig_utf8() {
+                        Err(reason) => {
+                            plan.parse_errors.push(ParseErrorItem {
+                                path: cxcfg.to_string_lossy().into_owned(),
+                                format: "utf8".to_string(),
+                                reason,
+                                next_step: format!("Fix non-UTF-8 bytes in {}.", cxcfg.display()),
+                            });
+                        }
+                        Ok(src) => {
+                            match patch_codex_mcp_uninstall(src, mcp_own, &legacy_codex_cmds) {
+                                Err(pe) => {
+                                    plan.parse_errors.push(ParseErrorItem {
+                                    path: cxcfg.to_string_lossy().into_owned(),
+                                    format: pe.format.to_string(),
+                                    reason: pe.to_string(),
+                                    next_step: format!(
+                                        "Fix TOML syntax in {} (original file preserved), then rerun patmat uninstall.",
+                                        cxcfg.display()
+                                    ),
+                                });
+                                }
+                                Ok(TomlUninstallPatch::AlreadyAbsent) => {}
+                                Ok(TomlUninstallPatch::Removed { new_content }) => {
+                                    cli_changed = true;
+                                    let perm = snap
+                                        .mode
+                                        .map(|m| format!("preserve {}", fmt_mode(m)))
+                                        .unwrap_or_else(|| "0644".to_string());
+                                    plan.items.push(PlanItem {
+                                        id: mcp_id.clone(),
+                                        kind: "config_file".to_string(),
+                                        component: "mcp".to_string(),
+                                        action: "update".to_string(),
+                                        path: cxcfg.to_string_lossy().into_owned(),
+                                        target: snap.is_symlink.then(|| {
+                                            snap.real_target.to_string_lossy().into_owned()
+                                        }),
+                                        preserves_symlink: snap.is_symlink,
+                                        permissions: Some(perm),
+                                        backup_planned: true,
+                                        summary: "remove [mcp_servers.patmat]".to_string(),
+                                    });
+                                    ops.push(PlannedOp::WriteConfigFile {
+                                        id: mcp_id,
+                                        entry_kind: EntryKind::TomlSection,
+                                        component: "mcp".to_string(),
+                                        cli_header: cli_header.clone(),
+                                        managed_section: Some("[mcp_servers.patmat]".to_string()),
+                                        backup_label: "codex-config.toml".to_string(),
+                                        snapshot: snap,
+                                        new_bytes: new_content.into_bytes(),
+                                        create_mode: 0o644,
+                                        validation_kind: ValidationKind::Toml,
+                                        section_sha256: None,
+                                        section_preexisting: false,
+                                        status_message: format!(
+                                            "  cleaned    removed [mcp_servers.patmat] from {}",
+                                            cxcfg.display()
+                                        ),
+                                        is_uninstall_removal: true,
+                                    });
+                                }
+                                Ok(TomlUninstallPatch::PreservedUserModified) => {
+                                    plan.items.push(PlanItem {
+                                    id: mcp_id,
+                                    kind: "config_file".to_string(),
+                                    component: "mcp".to_string(),
+                                    action: "skip".to_string(),
+                                    path: cxcfg.to_string_lossy().into_owned(),
+                                    target: snap.is_symlink.then(|| snap.real_target.to_string_lossy().into_owned()),
+                                    preserves_symlink: snap.is_symlink,
+                                    permissions: snap.mode.map(fmt_mode),
+                                    backup_planned: false,
+                                    summary: "[mcp_servers.patmat] modified by user since install; preserved".to_string(),
+                                });
+                                    ops.push(PlannedOp::PrintNote {
+                                    cli_header: cli_header.clone(),
+                                    message: format!(
+                                        "  skipped    {} [mcp_servers.patmat] was modified by user since install; left unchanged",
+                                        cxcfg.display()
+                                    ),
+                                });
+                                }
+                                Ok(TomlUninstallPatch::PreservedUntracked) => {
+                                    plan.items.push(PlanItem {
+                                    id: mcp_id,
+                                    kind: "config_file".to_string(),
+                                    component: "mcp".to_string(),
+                                    action: "skip".to_string(),
+                                    path: cxcfg.to_string_lossy().into_owned(),
+                                    target: snap.is_symlink.then(|| snap.real_target.to_string_lossy().into_owned()),
+                                    preserves_symlink: snap.is_symlink,
+                                    permissions: snap.mode.map(fmt_mode),
+                                    backup_planned: false,
+                                    summary: "[mcp_servers.patmat] is not tracked in ownership manifest; preserved".to_string(),
+                                });
+                                    ops.push(PlannedOp::PrintNote {
+                                    cli_header: cli_header.clone(),
+                                    message: format!(
+                                        "  skipped    {} [mcp_servers.patmat] is not tracked in install-manifest.json; left unchanged",
+                                        cxcfg.display()
+                                    ),
+                                });
+                                }
+                                Ok(TomlUninstallPatch::PreservedInsufficientEvidence) => {
+                                    plan.items.push(PlanItem {
+                                    id: mcp_id,
+                                    kind: "config_file".to_string(),
+                                    component: "mcp".to_string(),
+                                    action: "skip".to_string(),
+                                    path: cxcfg.to_string_lossy().into_owned(),
+                                    target: snap.is_symlink.then(|| snap.real_target.to_string_lossy().into_owned()),
+                                    preserves_symlink: snap.is_symlink,
+                                    permissions: snap.mode.map(fmt_mode),
+                                    backup_planned: false,
+                                    summary: "[mcp_servers.patmat] manifest entry lacks required digest; preserved".to_string(),
+                                });
+                                    ops.push(PlannedOp::PrintNote {
+                                    cli_header: cli_header.clone(),
+                                    message: format!(
+                                        "  skipped    {} [mcp_servers.patmat] lacks digest evidence in install-manifest.json; left unchanged",
+                                        cxcfg.display()
+                                    ),
+                                });
+                                }
+                                Ok(
+                                    TomlUninstallPatch::PreservedPreexisting
+                                    | TomlUninstallPatch::PreservedCustom,
+                                ) => {
+                                    plan.items.push(PlanItem {
+                                        id: mcp_id,
+                                        kind: "config_file".to_string(),
+                                        component: "mcp".to_string(),
+                                        action: "skip".to_string(),
+                                        path: cxcfg.to_string_lossy().into_owned(),
+                                        target: snap.is_symlink.then(|| {
+                                            snap.real_target.to_string_lossy().into_owned()
+                                        }),
+                                        preserves_symlink: snap.is_symlink,
+                                        permissions: snap.mode.map(fmt_mode),
+                                        backup_planned: false,
+                                        summary:
+                                            "[mcp_servers.patmat] pre-existing or custom; preserved"
+                                                .to_string(),
+                                    });
+                                    ops.push(PlannedOp::PrintNote {
+                                    cli_header: cli_header.clone(),
+                                    message: format!(
+                                        "  skipped    {} [mcp_servers.patmat] was not created by patmat install; left unchanged",
+                                        cxcfg.display()
+                                    ),
+                                });
+                                }
+                            }
+                        }
+                    },
+                    Err(e) => {
+                        plan.parse_errors.push(ParseErrorItem {
+                            path: cxcfg.to_string_lossy().into_owned(),
+                            format: "filesystem".to_string(),
+                            reason: e.to_string(),
+                            next_step: format!(
+                                "Fix {} before rerunning patmat uninstall.",
+                                cxcfg.display()
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Antigravity settings.json
+        if cli.bin == "agy" {
+            let agyset = env.home.join(".gemini/antigravity-cli/settings.json");
+            let agy_id = "permission:agy".to_string();
+            if fs::symlink_metadata(&agyset).is_ok() {
+                let agy_ev =
+                    loaded_manifest.classify(&[agy_id.as_str()], EntryKind::JsonRule, &agyset);
+                let agy_own = match agy_ev {
+                    OwnershipEvidence::LegacyWithoutManifest => {
+                        UninstallOwnership::LegacyWithoutManifest
+                    }
+                    OwnershipEvidence::Untracked => UninstallOwnership::Untracked,
+                    OwnershipEvidence::Preexisting => UninstallOwnership::Preexisting,
+                    OwnershipEvidence::Managed(e) => {
+                        let expected_sha = if e.managed_section.as_deref() == Some(AGY_ALLOW_RULE) {
+                            e.section_sha256.as_deref()
+                        } else {
+                            None
+                        };
+                        UninstallOwnership::Managed { expected_sha }
+                    }
+                };
+                match FileSnapshot::capture(&agyset) {
+                    Ok(snap) => match snap.orig_utf8() {
+                        Err(reason) => {
+                            plan.parse_errors.push(ParseErrorItem {
+                                path: agyset.to_string_lossy().into_owned(),
+                                format: "utf8".to_string(),
+                                reason,
+                                next_step: format!("Fix non-UTF-8 bytes in {}.", agyset.display()),
+                            });
+                        }
+                        Ok(src) => match patch_agy_settings_uninstall(src, agy_own) {
+                            Err(pe) => {
+                                plan.parse_errors.push(ParseErrorItem {
+                                    path: agyset.to_string_lossy().into_owned(),
+                                    format: pe.format.to_string(),
+                                    reason: pe.to_string(),
+                                    next_step: format!(
+                                        "Fix JSON syntax in {} (original file preserved), then rerun patmat uninstall.",
+                                        agyset.display()
+                                    ),
+                                });
+                            }
+                            Ok(AgyUninstallPatch::AlreadyAbsent) => {}
+                            Ok(AgyUninstallPatch::Removed { new_content }) => {
+                                cli_changed = true;
+                                let perm = snap
+                                    .mode
+                                    .map(|m| format!("preserve {}", fmt_mode(m)))
+                                    .unwrap_or_else(|| "0600".to_string());
+                                plan.items.push(PlanItem {
+                                    id: agy_id.clone(),
+                                    kind: "config_file".to_string(),
+                                    component: "permission".to_string(),
+                                    action: "update".to_string(),
+                                    path: agyset.to_string_lossy().into_owned(),
+                                    target: snap
+                                        .is_symlink
+                                        .then(|| snap.real_target.to_string_lossy().into_owned()),
+                                    preserves_symlink: snap.is_symlink,
+                                    permissions: Some(perm),
+                                    backup_planned: true,
+                                    summary: "remove command(patmat) allow rule".to_string(),
+                                });
+                                ops.push(PlannedOp::WriteConfigFile {
+                                    id: agy_id,
+                                    entry_kind: EntryKind::JsonRule,
+                                    component: "permission".to_string(),
+                                    cli_header: cli_header.clone(),
+                                    managed_section: Some(AGY_ALLOW_RULE.to_string()),
+                                    backup_label: "agy-settings.json".to_string(),
+                                    snapshot: snap,
+                                    new_bytes: new_content.into_bytes(),
+                                    create_mode: 0o600,
+                                    validation_kind: ValidationKind::JsonAgy,
+                                    section_sha256: None,
+                                    section_preexisting: false,
+                                    status_message: format!(
+                                        "  cleaned    removed command(patmat) allow rule from {}",
+                                        agyset.display()
+                                    ),
+                                    is_uninstall_removal: true,
+                                });
+                            }
+                            Ok(AgyUninstallPatch::PreservedPreexisting) => {
+                                plan.items.push(PlanItem {
+                                    id: agy_id,
+                                    kind: "config_file".to_string(),
+                                    component: "permission".to_string(),
+                                    action: "skip".to_string(),
+                                    path: agyset.to_string_lossy().into_owned(),
+                                    target: snap
+                                        .is_symlink
+                                        .then(|| snap.real_target.to_string_lossy().into_owned()),
+                                    preserves_symlink: snap.is_symlink,
+                                    permissions: snap.mode.map(fmt_mode),
+                                    backup_planned: false,
+                                    summary: "command(patmat) existed before install; preserved"
+                                        .to_string(),
+                                });
+                                ops.push(PlannedOp::PrintNote {
+                                    cli_header: cli_header.clone(),
+                                    message: format!(
+                                        "  skipped    {} command(patmat) existed before patmat install; left unchanged",
+                                        agyset.display()
+                                    ),
+                                });
+                            }
+                            Ok(AgyUninstallPatch::PreservedUntracked) => {
+                                plan.items.push(PlanItem {
+                                    id: agy_id,
+                                    kind: "config_file".to_string(),
+                                    component: "permission".to_string(),
+                                    action: "skip".to_string(),
+                                    path: agyset.to_string_lossy().into_owned(),
+                                    target: snap
+                                        .is_symlink
+                                        .then(|| snap.real_target.to_string_lossy().into_owned()),
+                                    preserves_symlink: snap.is_symlink,
+                                    permissions: snap.mode.map(fmt_mode),
+                                    backup_planned: false,
+                                    summary: "command(patmat) is not tracked in ownership manifest; preserved".to_string(),
+                                });
+                                ops.push(PlannedOp::PrintNote {
+                                    cli_header: cli_header.clone(),
+                                    message: format!(
+                                        "  skipped    {} command(patmat) is not tracked in install-manifest.json; left unchanged",
+                                        agyset.display()
+                                    ),
+                                });
+                            }
+                            Ok(AgyUninstallPatch::PreservedInsufficientEvidence) => {
+                                plan.items.push(PlanItem {
+                                    id: agy_id,
+                                    kind: "config_file".to_string(),
+                                    component: "permission".to_string(),
+                                    action: "skip".to_string(),
+                                    path: agyset.to_string_lossy().into_owned(),
+                                    target: snap
+                                        .is_symlink
+                                        .then(|| snap.real_target.to_string_lossy().into_owned()),
+                                    preserves_symlink: snap.is_symlink,
+                                    permissions: snap.mode.map(fmt_mode),
+                                    backup_planned: false,
+                                    summary: "command(patmat) lacks ownership evidence; preserved (remove by hand if desired)".to_string(),
+                                });
+                                ops.push(PlannedOp::PrintNote {
+                                    cli_header: cli_header.clone(),
+                                    message: format!(
+                                        "  skipped    {} command(patmat) lacks verified ownership evidence; remove it by hand if patmat added it",
+                                        agyset.display()
+                                    ),
+                                });
+                            }
+                            Ok(AgyUninstallPatch::PreservedAmbiguousDuplicate) => {
+                                plan.items.push(PlanItem {
+                                    id: agy_id,
+                                    kind: "config_file".to_string(),
+                                    component: "permission".to_string(),
+                                    action: "skip".to_string(),
+                                    path: agyset.to_string_lossy().into_owned(),
+                                    target: snap
+                                        .is_symlink
+                                        .then(|| snap.real_target.to_string_lossy().into_owned()),
+                                    preserves_symlink: snap.is_symlink,
+                                    permissions: snap.mode.map(fmt_mode),
+                                    backup_planned: false,
+                                    summary: "duplicate command(patmat) rules found; preserved conservatively".to_string(),
+                                });
+                                ops.push(PlannedOp::PrintNote {
+                                    cli_header: cli_header.clone(),
+                                    message: format!(
+                                        "  skipped    {} has duplicate command(patmat) allow rules; left unchanged (remove by hand if desired)",
+                                        agyset.display()
+                                    ),
+                                });
+                            }
+                        },
+                    },
+                    Err(e) => {
+                        plan.parse_errors.push(ParseErrorItem {
+                            path: agyset.to_string_lossy().into_owned(),
+                            format: "filesystem".to_string(),
+                            reason: e.to_string(),
+                            next_step: format!(
+                                "Fix {} before rerunning patmat uninstall.",
+                                agyset.display()
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        if cli_changed {
+            affected_clis.push(cli.bin);
+        }
+    }
+
+    // 3. Herdr sidebar
+    let mut sidebar_changed = false;
+    let cfg = &env.herdr_config_path;
+    let sb_id = "sidebar:herdr".to_string();
+    if fs::symlink_metadata(cfg).is_ok() {
+        let sb_ev = loaded_manifest.classify(&[sb_id.as_str()], EntryKind::TomlSection, cfg);
+        let sb_own = match sb_ev {
+            OwnershipEvidence::LegacyWithoutManifest => UninstallOwnership::LegacyWithoutManifest,
+            OwnershipEvidence::Untracked => UninstallOwnership::Untracked,
+            OwnershipEvidence::Preexisting => UninstallOwnership::Preexisting,
+            OwnershipEvidence::Managed(e) => UninstallOwnership::Managed {
+                expected_sha: e.section_sha256.as_deref(),
+            },
+        };
+        match FileSnapshot::capture(cfg) {
+            Ok(snap) => match snap.orig_utf8() {
+                Err(reason) => {
+                    plan.parse_errors.push(ParseErrorItem {
+                        path: cfg.to_string_lossy().into_owned(),
+                        format: "utf8".to_string(),
+                        reason,
+                        next_step: format!("Fix non-UTF-8 bytes in {}.", cfg.display()),
+                    });
+                }
+                Ok(src) => match patch_herdr_sidebar_uninstall(src, sb_own) {
+                    Err(pe) => {
+                        plan.parse_errors.push(ParseErrorItem {
+                            path: cfg.to_string_lossy().into_owned(),
+                            format: pe.format.to_string(),
+                            reason: pe.to_string(),
+                            next_step: format!(
+                                "Fix TOML syntax in {} (original file preserved), then rerun patmat uninstall.",
+                                cfg.display()
+                            ),
+                        });
+                    }
+                    Ok(TomlUninstallPatch::AlreadyAbsent) => {}
+                    Ok(TomlUninstallPatch::Removed { new_content }) => {
+                        sidebar_changed = true;
+                        let perm = snap
+                            .mode
+                            .map(|m| format!("preserve {}", fmt_mode(m)))
+                            .unwrap_or_else(|| "0644".to_string());
+                        plan.items.push(PlanItem {
+                            id: sb_id.clone(),
+                            kind: "config_file".to_string(),
+                            component: "cards".to_string(),
+                            action: "update".to_string(),
+                            path: cfg.to_string_lossy().into_owned(),
+                            target: snap
+                                .is_symlink
+                                .then(|| snap.real_target.to_string_lossy().into_owned()),
+                            preserves_symlink: snap.is_symlink,
+                            permissions: Some(perm),
+                            backup_planned: true,
+                            summary: "remove default [ui.sidebar.agents] card rows".to_string(),
+                        });
+                        ops.push(PlannedOp::WriteConfigFile {
+                            id: sb_id,
+                            entry_kind: EntryKind::TomlSection,
+                            component: "cards".to_string(),
+                            cli_header: Some("herdr sidebar".to_string()),
+                            managed_section: Some("[ui.sidebar.agents]".to_string()),
+                            backup_label: "herdr-config.toml".to_string(),
+                            snapshot: snap,
+                            new_bytes: new_content.into_bytes(),
+                            create_mode: 0o644,
+                            validation_kind: ValidationKind::Toml,
+                            section_sha256: None,
+                            section_preexisting: false,
+                            status_message: format!(
+                                "  cleaned    removed default card rows from {}",
+                                cfg.display()
+                            ),
+                            is_uninstall_removal: true,
+                        });
+                    }
+                    Ok(TomlUninstallPatch::PreservedUntracked) => {
+                        plan.items.push(PlanItem {
+                            id: sb_id,
+                            kind: "config_file".to_string(),
+                            component: "cards".to_string(),
+                            action: "skip".to_string(),
+                            path: cfg.to_string_lossy().into_owned(),
+                            target: snap
+                                .is_symlink
+                                .then(|| snap.real_target.to_string_lossy().into_owned()),
+                            preserves_symlink: snap.is_symlink,
+                            permissions: snap.mode.map(fmt_mode),
+                            backup_planned: false,
+                            summary: "[ui.sidebar.agents] is not tracked in ownership manifest; preserved".to_string(),
+                        });
+                        ops.push(PlannedOp::PrintNote {
+                            cli_header: Some("herdr sidebar".to_string()),
+                            message: format!(
+                                "  skipped    {} [ui.sidebar.agents] is not tracked in install-manifest.json; left unchanged",
+                                cfg.display()
+                            ),
+                        });
+                    }
+                    Ok(TomlUninstallPatch::PreservedInsufficientEvidence) => {
+                        plan.items.push(PlanItem {
+                            id: sb_id,
+                            kind: "config_file".to_string(),
+                            component: "cards".to_string(),
+                            action: "skip".to_string(),
+                            path: cfg.to_string_lossy().into_owned(),
+                            target: snap
+                                .is_symlink
+                                .then(|| snap.real_target.to_string_lossy().into_owned()),
+                            preserves_symlink: snap.is_symlink,
+                            permissions: snap.mode.map(fmt_mode),
+                            backup_planned: false,
+                            summary: "[ui.sidebar.agents] manifest entry lacks required digest; preserved".to_string(),
+                        });
+                        ops.push(PlannedOp::PrintNote {
+                            cli_header: Some("herdr sidebar".to_string()),
+                            message: format!(
+                                "  skipped    {} [ui.sidebar.agents] lacks digest evidence in install-manifest.json; left unchanged",
+                                cfg.display()
+                            ),
+                        });
+                    }
+                    Ok(
+                        TomlUninstallPatch::PreservedCustom
+                        | TomlUninstallPatch::PreservedUserModified
+                        | TomlUninstallPatch::PreservedPreexisting,
+                    ) => {
+                        plan.items.push(PlanItem {
+                            id: sb_id,
+                            kind: "config_file".to_string(),
+                            component: "cards".to_string(),
+                            action: "skip".to_string(),
+                            path: cfg.to_string_lossy().into_owned(),
+                            target: snap
+                                .is_symlink
+                                .then(|| snap.real_target.to_string_lossy().into_owned()),
+                            preserves_symlink: snap.is_symlink,
+                            permissions: snap.mode.map(fmt_mode),
+                            backup_planned: false,
+                            summary: "custom/user-modified [ui.sidebar.agents] preserved"
+                                .to_string(),
+                        });
+                        ops.push(PlannedOp::PrintNote {
+                            cli_header: Some("herdr sidebar".to_string()),
+                            message: format!(
+                                "  skipped    {} has a custom [ui.sidebar.agents]; remove $short, $role, $doing by hand",
+                                cfg.display()
+                            ),
+                        });
+                    }
+                },
+            },
+            Err(e) => {
+                plan.parse_errors.push(ParseErrorItem {
+                    path: cfg.to_string_lossy().into_owned(),
+                    format: "filesystem".to_string(),
+                    reason: e.to_string(),
+                    next_step: format!("Fix {} before rerunning patmat uninstall.", cfg.display()),
+                });
+            }
+        }
+    }
+
+    // 4. Herdr app cards mod
+    let mut cards_mod_changed = false;
+    let mod_dir = env.herdr_app_home.join("mods/patmat");
+    let has_mod_entry = mod_dir.is_dir()
+        && ["main.js", "mod.json"]
+            .iter()
+            .any(|fname| fs::symlink_metadata(mod_dir.join(fname)).is_ok());
+    if has_mod_entry {
+        let mut removals = Vec::new();
+        for fname in ["main.js", "mod.json"] {
+            let fpath = mod_dir.join(fname);
+            let id = format!("cards_mod:{fname}");
+            match FileSnapshot::capture(&fpath) {
+                Ok(snap) => {
+                    if !snap.existed {
+                        continue;
+                    }
+                    let mod_ev =
+                        loaded_manifest.classify(&[id.as_str()], EntryKind::CopiedFile, &fpath);
+                    let (owned_and_unmodified, preserve_reason) = match mod_ev {
+                        OwnershipEvidence::Managed(e) => match e.content_sha256.as_deref() {
+                            None => (
+                                false,
+                                Some(
+                                    "manifest entry lacks content digest; left unchanged"
+                                        .to_string(),
+                                ),
+                            ),
+                            Some(exp) if snap.orig_sha256.as_deref() == Some(exp) => (true, None),
+                            Some(_) => (
+                                false,
+                                Some(
+                                    "was modified by user since install; left unchanged"
+                                        .to_string(),
+                                ),
+                            ),
+                        },
+                        OwnershipEvidence::Preexisting => (
+                            false,
+                            Some("existed before patmat install; left unchanged".to_string()),
+                        ),
+                        OwnershipEvidence::Untracked => (
+                            false,
+                            Some(
+                                "is not tracked in install-manifest.json; left unchanged"
+                                    .to_string(),
+                            ),
+                        ),
+                        OwnershipEvidence::LegacyWithoutManifest => {
+                            if is_known_phase1_mod_file(fname, snap.orig_sha256.as_deref()) {
+                                (true, None)
+                            } else {
+                                (
+                                    false,
+                                    Some(
+                                        "does not match a known Phase 1 cards mod; left unchanged"
+                                            .to_string(),
+                                    ),
+                                )
+                            }
+                        }
+                    };
+                    if owned_and_unmodified {
+                        cards_mod_changed = true;
+                    }
+                    plan.items.push(PlanItem {
+                        id: id.clone(),
+                        kind: "copied_file".to_string(),
+                        component: "cards".to_string(),
+                        action: if owned_and_unmodified {
+                            "remove"
+                        } else {
+                            "skip"
+                        }
+                        .to_string(),
+                        path: fpath.to_string_lossy().into_owned(),
+                        target: snap
+                            .is_symlink
+                            .then(|| snap.real_target.to_string_lossy().into_owned()),
+                        preserves_symlink: snap.is_symlink,
+                        permissions: snap.mode.map(fmt_mode),
+                        backup_planned: owned_and_unmodified,
+                        summary: if owned_and_unmodified {
+                            format!("remove installed cards mod {fname}")
+                        } else {
+                            format!(
+                                "{fname} {}",
+                                preserve_reason
+                                    .as_deref()
+                                    .unwrap_or("was modified by user since install; preserved")
+                            )
+                        },
+                    });
+                    removals.push(PlannedModRemove {
+                        id,
+                        filename: fname.to_string(),
+                        snapshot: snap,
+                        owned_and_unmodified,
+                        preserve_reason,
+                    });
+                }
+                Err(e) => {
+                    plan.parse_errors.push(ParseErrorItem {
+                        path: fpath.to_string_lossy().into_owned(),
+                        format: "filesystem".to_string(),
+                        reason: e.to_string(),
+                        next_step: format!(
+                            "Fix {} before rerunning patmat uninstall.",
+                            fpath.display()
+                        ),
+                    });
+                    plan.items.push(PlanItem {
+                        id,
+                        kind: "copied_file".to_string(),
+                        component: "cards".to_string(),
+                        action: "parse_error".to_string(),
+                        path: fpath.to_string_lossy().into_owned(),
+                        target: None,
+                        preserves_symlink: false,
+                        permissions: None,
+                        backup_planned: false,
+                        summary: format!("inspection failed ({e}); original preserved"),
+                    });
+                }
+            }
+        }
+        if !removals.is_empty() {
+            ops.push(PlannedOp::RemoveCardsModDir {
+                mod_dir,
+                files: removals,
+            });
+        }
+    }
+
+    // 5. Personal data inventory (`Left in place:` by default; explicit purge with `--purge-data`)
+    let inventory = inspect_personal_data_for_uninstall(env);
+    if purge_data {
+        let cfg_meta = fs::symlink_metadata(&env.patmat_config_dir).ok();
+        let cfg_is_symlink = cfg_meta
+            .as_ref()
+            .is_some_and(|m| m.file_type().is_symlink());
+        let cfg_exists = cfg_meta.is_some();
+        if cfg_exists {
+            plan.items.push(PlanItem {
+                id: "personal:config".to_string(),
+                kind: "personal_data".to_string(),
+                component: "personal_data".to_string(),
+                action: "purge".to_string(),
+                path: env.patmat_config_dir.to_string_lossy().into_owned(),
+                target: cfg_is_symlink.then(|| {
+                    fs::read_link(&env.patmat_config_dir)
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                }),
+                preserves_symlink: cfg_is_symlink,
+                permissions: None,
+                backup_planned: false,
+                summary: if cfg_is_symlink {
+                    "unlink symlinked patmat config directory (dotfiles target preserved)"
+                        .to_string()
+                } else {
+                    format!(
+                        "permanently remove personal config & presets ({})",
+                        inventory.config_summary
+                    )
+                },
+            });
+        }
+
+        let state_meta = fs::symlink_metadata(&env.patmat_state_dir).ok();
+        let state_is_symlink = state_meta
+            .as_ref()
+            .is_some_and(|m| m.file_type().is_symlink());
+        let cred_is_symlink = !state_is_symlink
+            && fs::symlink_metadata(env.patmat_state_dir.join("credentials"))
+                .is_ok_and(|m| m.file_type().is_symlink());
+        let state_exists = state_meta.is_some();
+        if state_exists {
+            let mut detail_parts = Vec::new();
+            match inventory.db_completeness {
+                SnapshotCompleteness::Complete => {
+                    if inventory.long_term_card_count > 0 {
+                        detail_parts.push(format!(
+                            "{} long-term card(s)",
+                            inventory.long_term_card_count
+                        ));
+                    }
+                    if !inventory.active_pairings.is_empty() {
+                        detail_parts.push(format!(
+                            "{} confirmed active management pairing credential(s): {}",
+                            inventory.active_pairings.len(),
+                            inventory.active_pairings.join(", ")
+                        ));
+                    }
+                }
+                SnapshotCompleteness::MainDatabaseOnly => {
+                    if inventory.long_term_card_count > 0 {
+                        detail_parts.push(format!(
+                            "at least {} long-term card(s) in main DB (uncheckpointed WAL excluded)",
+                            inventory.long_term_card_count
+                        ));
+                    } else {
+                        detail_parts.push(
+                            "long-term cards not fully verified (uncheckpointed WAL excluded)"
+                                .to_string(),
+                        );
+                    }
+                    if !inventory.active_pairings.is_empty() {
+                        detail_parts.push(format!(
+                            "{} unverified management pairing candidate(s) (main DB / credential files; WAL uncheckpointed): {}",
+                            inventory.active_pairings.len(),
+                            inventory.active_pairings.join(", ")
+                        ));
+                    } else {
+                        detail_parts.push(
+                            "management pairings not fully verified (uncheckpointed WAL excluded)"
+                                .to_string(),
+                        );
+                    }
+                }
+                SnapshotCompleteness::Unavailable => {
+                    if inventory.db_incomplete {
+                        detail_parts.push(
+                            "database contents not fully verified (database unavailable)"
+                                .to_string(),
+                        );
+                    }
+                    if !inventory.active_pairings.is_empty() {
+                        detail_parts.push(format!(
+                            "{} unverified management pairing credential file(s): {}",
+                            inventory.active_pairings.len(),
+                            inventory.active_pairings.join(", ")
+                        ));
+                    } else if !inventory.db_incomplete
+                        && inventory.pairings_completeness != SnapshotCompleteness::Complete
+                    {
+                        detail_parts.push(
+                            "management pairings not fully verified (credentials directory could not be scanned)"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            detail_parts.push(inventory.state_summary.clone());
+            plan.items.push(PlanItem {
+                id: "personal:state".to_string(),
+                kind: "personal_data".to_string(),
+                component: "personal_data".to_string(),
+                action: "purge".to_string(),
+                path: env.patmat_state_dir.to_string_lossy().into_owned(),
+                target: state_is_symlink.then(|| {
+                    fs::read_link(&env.patmat_state_dir)
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                }),
+                preserves_symlink: state_is_symlink,
+                permissions: None,
+                backup_planned: false,
+                summary: if state_is_symlink {
+                    "unlink symlinked patmat state directory (symlink target preserved)".to_string()
+                } else if cred_is_symlink {
+                    format!(
+                        "permanently remove local patmat state directory (long-term cards, history, logs & backups) and unlink symlinked credentials entry (any external credentials target outside the state directory preserved; {})",
+                        detail_parts.join("; ")
+                    )
+                } else {
+                    format!(
+                        "permanently remove patmat state, long-term cards, history, logs, backups & credentials ({})",
+                        detail_parts.join("; ")
+                    )
+                },
+            });
+        }
+
+        if env.install_state_dir != env.patmat_state_dir
+            && fs::symlink_metadata(&env.install_state_dir).is_ok()
+        {
+            plan.items.push(PlanItem {
+                id: "personal:install_state".to_string(),
+                kind: "personal_data".to_string(),
+                component: "personal_data".to_string(),
+                action: "purge".to_string(),
+                path: env.install_state_dir.to_string_lossy().into_owned(),
+                target: None,
+                preserves_symlink: false,
+                permissions: None,
+                backup_planned: false,
+                summary: "remove installer manifest and install backup directory".to_string(),
+            });
+        }
+
+        ops.push(PlannedOp::PurgePersonalData {
+            config_dir: env.patmat_config_dir.clone(),
+            state_dir: env.patmat_state_dir.clone(),
+            install_state_dir: env.install_state_dir.clone(),
+        });
+
+        plan.left_in_place = build_purged_left_in_place(
+            env,
+            &inventory.active_pairings,
+            inventory.pairings_completeness,
+        );
+    } else {
+        plan.left_in_place = inventory.entries;
+    }
+
+    // 6. Restart impacts
+    plan.restarts.push(RestartImpact {
+        component: "patmat_daemon".to_string(),
+        required: purge_data,
+        reason: if purge_data {
+            "stop any running patmat daemon BEFORE purging state.sqlite3 and management credentials"
+                .to_string()
+        } else {
+            "stop any running patmat daemon if you no longer need background coordination"
+                .to_string()
+        },
+        action: "patmat daemon stop".to_string(),
+    });
+    if sidebar_changed {
+        plan.restarts.push(RestartImpact {
+            component: "herdr".to_string(),
+            required: true,
+            reason: "herdr sidebar config will be updated".to_string(),
+            action: "herdr server reload-config (or restart herdr)".to_string(),
+        });
+    }
+    if cards_mod_changed {
+        plan.restarts.push(RestartImpact {
+            component: "herdr_app".to_string(),
+            required: false,
+            reason: "Herdr app cards mod will be removed".to_string(),
+            action: "close or reload Herdr.app cards window".to_string(),
+        });
+    }
+    if !affected_clis.is_empty() {
+        plan.restarts.push(RestartImpact {
+            component: format!("cli_agents ({})", affected_clis.join(", ")),
+            required: false,
+            reason: "CLI skill, pointer, MCP, or allow-rule configs will change".to_string(),
+            action: "restart running CLI sessions so removed integrations take effect".to_string(),
+        });
+    }
+
+    if dry_run {
+        plan.incomplete_checks.push(IncompleteCheck {
+            check: "live_daemon_status".to_string(),
+            reason: "skipped live daemon inspection in --dry-run to avoid waking or contacting the daemon".to_string(),
+        });
+    }
+
+    ExecutionPlan {
+        plan,
+        existing_manifest,
+        ops,
+        found_any_cli: true,
+        sidebar_changed,
+    }
+}
+
+/// Strictly read-only personal data summary collected for `uninstall` / `uninstall --dry-run`.
+pub(crate) struct PersonalDataInventory {
+    pub entries: Vec<LeftInPlaceEntry>,
+    pub config_summary: String,
+    pub state_summary: String,
+    pub long_term_card_count: usize,
+    pub active_pairings: Vec<String>,
+    pub db_completeness: SnapshotCompleteness,
+    pub db_incomplete: bool,
+    pub pairings_completeness: SnapshotCompleteness,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CredentialScanResult {
+    candidates: Vec<String>,
+    complete: bool,
+    warning: Option<String>,
+}
+
+/// Strictly metadata-only scan of `credentials/` for valid credential filenames (`.token`,
+/// `.cred`, `.key`). NEVER opens or reads credential file contents; ignores hidden dotfiles,
+/// `.tmp`, `.prev`, subdirectories, and symlinks (SPEC-W2).
+///
+/// ONLY directory `ErrorKind::NotFound` counts as a clean empty directory (`complete = true`).
+/// Failures opening/iterating `cred_dir`, symlink/non-directory `cred_dir`, or reading entry
+/// metadata retain any already-discovered candidates and mark `complete = false`.
+fn scan_credential_candidates_metadata_only(cred_dir: &Path) -> CredentialScanResult {
+    match fs::symlink_metadata(cred_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return CredentialScanResult {
+                candidates: Vec::new(),
+                complete: true,
+                warning: None,
+            };
+        }
+        Err(e) => {
+            return CredentialScanResult {
+                candidates: Vec::new(),
+                complete: false,
+                warning: Some(format!(
+                    "could not inspect credentials directory {}: {e}",
+                    cred_dir.display()
+                )),
+            };
+        }
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return CredentialScanResult {
+                candidates: Vec::new(),
+                complete: false,
+                warning: Some(format!(
+                    "refused symlinked credentials directory {}",
+                    cred_dir.display()
+                )),
+            };
+        }
+        Ok(meta) if !meta.file_type().is_dir() => {
+            return CredentialScanResult {
+                candidates: Vec::new(),
+                complete: false,
+                warning: Some(format!("{} is not a directory", cred_dir.display())),
+            };
+        }
+        Ok(_) => {}
+    }
+
+    let rd = match fs::read_dir(cred_dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return CredentialScanResult {
+                candidates: Vec::new(),
+                complete: true,
+                warning: None,
+            };
+        }
+        Err(e) => {
+            return CredentialScanResult {
+                candidates: Vec::new(),
+                complete: false,
+                warning: Some(format!(
+                    "could not read credentials directory {}: {e}",
+                    cred_dir.display()
+                )),
+            };
+        }
+    };
+
+    collect_credential_candidates_from_entries(
+        cred_dir,
+        rd.map(|res| res.map(|e| (e.path(), e.file_name()))),
+        |p| fs::symlink_metadata(p),
+    )
+}
+
+fn collect_credential_candidates_from_entries<I, F>(
+    cred_dir: &Path,
+    entries: I,
+    mut stat_fn: F,
+) -> CredentialScanResult
+where
+    I: IntoIterator<Item = std::io::Result<(PathBuf, std::ffi::OsString)>>,
+    F: FnMut(&Path) -> std::io::Result<fs::Metadata>,
+{
+    let mut ids: BTreeSet<String> = BTreeSet::new();
+    let mut complete = true;
+    let mut warning: Option<String> = None;
+
+    for entry_res in entries {
+        let (path, file_name) = match entry_res {
+            Ok(pair) => pair,
+            Err(e) => {
+                complete = false;
+                warning.get_or_insert_with(|| {
+                    format!(
+                        "could not read entry in credentials directory {}: {e}",
+                        cred_dir.display()
+                    )
+                });
+                continue;
+            }
+        };
+        let meta = match stat_fn(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                complete = false;
+                warning.get_or_insert_with(|| {
+                    format!("could not inspect credential entry {}: {e}", path.display())
+                });
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        let Some(name) = file_name.to_str() else {
+            complete = false;
+            warning.get_or_insert_with(|| {
+                format!(
+                    "unrecognized non-UTF-8 entry in credentials directory {}",
+                    cred_dir.display()
+                )
+            });
+            continue;
+        };
+        if name.starts_with('.') || name.ends_with(".tmp") || name.ends_with(".prev") {
+            continue;
+        }
+        let Some(cid) = name
+            .strip_suffix(".token")
+            .or_else(|| name.strip_suffix(".cred"))
+            .or_else(|| name.strip_suffix(".key"))
+        else {
+            continue;
+        };
+        if !cid.is_empty() {
+            ids.insert(cid.to_string());
+        }
+    }
+
+    CredentialScanResult {
+        candidates: ids.into_iter().collect(),
+        complete,
+        warning,
+    }
+}
+
+/// Inspect `~/.config/patmat`, `long_term_cards`, `~/.local/state/patmat`, and active management
+/// pairings strictly read-only without creating files, `-wal`/`-shm`, or contacting the daemon.
+pub(crate) fn inspect_personal_data_for_uninstall(env: &InstallEnv) -> PersonalDataInventory {
+    // 1. Config & presets (`~/.config/patmat/`)
+    let cfg_dir = &env.patmat_config_dir;
+    let cfg_file = cfg_dir.join(CONFIG_FILE_NAME);
+    let mut cfg_items: Vec<String> = Vec::new();
+    let mut cfg_present = false;
+    let mut cfg_note_parts: Vec<String> = Vec::new();
+
+    if let Ok(meta) = fs::symlink_metadata(cfg_dir) {
+        if meta.file_type().is_symlink() {
+            cfg_present = true;
+            cfg_note_parts.push("symlinked directory".to_string());
+        }
+        if let Ok(rd) = fs::read_dir(cfg_dir) {
+            let mut file_names: Vec<String> = rd
+                .flatten()
+                .filter_map(|e| e.file_name().to_str().map(str::to_string))
+                .collect();
+            file_names.sort();
+            if !file_names.is_empty() {
+                cfg_present = true;
+            }
+            for fname in &file_names {
+                if fname == CONFIG_FILE_NAME {
+                    match fs::read_to_string(&cfg_file) {
+                        Ok(raw) => {
+                            let rep = validate_config_toml(&raw);
+                            if let Some(parsed) = rep.config {
+                                let preset_names: Vec<String> =
+                                    parsed.presets.keys().cloned().collect();
+                                if preset_names.is_empty() {
+                                    cfg_note_parts
+                                        .push("config.toml (no custom presets)".to_string());
+                                } else {
+                                    cfg_note_parts.push(format!(
+                                        "config.toml ({} custom preset(s))",
+                                        preset_names.len()
+                                    ));
+                                    for pn in preset_names {
+                                        cfg_items.push(format!("preset:{pn}"));
+                                    }
+                                }
+                            } else {
+                                cfg_note_parts.push(
+                                    "config.toml (has parse/validation errors; preserved untouched)"
+                                        .to_string(),
+                                );
+                                cfg_items.push(CONFIG_FILE_NAME.to_string());
+                            }
+                        }
+                        Err(_) => {
+                            cfg_note_parts.push("config.toml (unreadable; preserved)".to_string());
+                            cfg_items.push(CONFIG_FILE_NAME.to_string());
+                        }
+                    }
+                } else {
+                    cfg_items.push(fname.clone());
+                }
+            }
+            let extra_count = file_names
+                .iter()
+                .filter(|f| f.as_str() != CONFIG_FILE_NAME)
+                .count();
+            if extra_count > 0 {
+                cfg_note_parts.push(format!("{extra_count} additional file(s)"));
+            }
+        }
+    }
+
+    let config_summary = if !cfg_present {
+        "none found".to_string()
+    } else if cfg_note_parts.is_empty() {
+        "directory present".to_string()
+    } else {
+        cfg_note_parts.join("; ")
+    };
+
+    let config_entry = LeftInPlaceEntry {
+        category: "config_presets".to_string(),
+        label: "config & presets".to_string(),
+        path: cfg_dir.to_string_lossy().into_owned(),
+        present: cfg_present,
+        completeness: None,
+        count: (!cfg_items.is_empty()).then_some(cfg_items.len()),
+        summary: config_summary.clone(),
+        items: cfg_items,
+        next_step: None,
+    };
+
+    // 2. Read-only SQLite snapshot (`long_term_cards`, history counts, active pairings)
+    let state_dir_symlink_issue: Option<String> = match fs::symlink_metadata(&env.patmat_state_dir)
+    {
+        Ok(meta) if meta.file_type().is_symlink() => match fs::metadata(&env.patmat_state_dir) {
+            Ok(target_meta) if target_meta.is_dir() => None,
+            Ok(_) => Some("state directory symlink points to a non-directory".to_string()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                Some("state directory symlink is dangling".to_string())
+            }
+            Err(err) => Some(format!("state directory symlink target unavailable: {err}")),
+        },
+        _ => None,
+    };
+    let db_snap = inspect_personal_data_readonly(&env.patmat_state_dir);
+    let db_path = env.patmat_state_dir.join("state.sqlite3");
+    let effective_db_completeness = if state_dir_symlink_issue.is_some() {
+        SnapshotCompleteness::Unavailable
+    } else {
+        db_snap.completeness
+    };
+    let effective_db_warning = state_dir_symlink_issue
+        .as_deref()
+        .or(db_snap.warning.as_deref());
+    let db_incomplete = match effective_db_completeness {
+        SnapshotCompleteness::Complete => false,
+        SnapshotCompleteness::MainDatabaseOnly => true,
+        SnapshotCompleteness::Unavailable => db_snap.db_exists || effective_db_warning.is_some(),
+    };
+
+    let card_items: Vec<String> = db_snap
+        .long_term_cards
+        .iter()
+        .map(|c| match c.short.as_deref().filter(|s| !s.is_empty()) {
+            Some(short) => format!("{} [{}] ({})", c.full_name, short, c.kind),
+            None => format!("{} ({})", c.full_name, c.kind),
+        })
+        .collect();
+    let long_term_card_count = db_snap.long_term_cards.len();
+    let (cards_present, cards_count, cards_completeness, cards_summary) =
+        match effective_db_completeness {
+            SnapshotCompleteness::Complete => (
+                long_term_card_count > 0,
+                Some(long_term_card_count),
+                Some(SnapshotCompleteness::Complete),
+                if long_term_card_count > 0 {
+                    format!(
+                        "{long_term_card_count} saved Main Agent long-term card(s) (never auto-expired)"
+                    )
+                } else {
+                    "none found".to_string()
+                },
+            ),
+            SnapshotCompleteness::MainDatabaseOnly => (
+                long_term_card_count > 0,
+                None,
+                Some(SnapshotCompleteness::MainDatabaseOnly),
+                if long_term_card_count > 0 {
+                    format!(
+                        "at least {long_term_card_count} saved Main Agent long-term card(s) in main DB (may be incomplete; excludes uncheckpointed WAL)"
+                    )
+                } else {
+                    "not fully verified (0 in main DB pages; may be incomplete because database inspection excludes uncheckpointed WAL)"
+                        .to_string()
+                },
+            ),
+            SnapshotCompleteness::Unavailable => {
+                if db_incomplete {
+                    let w = effective_db_warning.unwrap_or("database unavailable");
+                    (
+                        false,
+                        None,
+                        Some(SnapshotCompleteness::Unavailable),
+                        format!("not verified ({w})"),
+                    )
+                } else {
+                    (
+                        false,
+                        Some(0),
+                        Some(SnapshotCompleteness::Complete),
+                        "none found".to_string(),
+                    )
+                }
+            }
+        };
+
+    let cards_entry = LeftInPlaceEntry {
+        category: "long_term_cards".to_string(),
+        label: "long-term cards".to_string(),
+        path: db_path.to_string_lossy().into_owned(),
+        present: cards_present,
+        completeness: cards_completeness,
+        count: cards_count,
+        summary: cards_summary,
+        items: card_items,
+        next_step: None,
+    };
+
+    // 3. History, logs & backups (`~/.local/state/patmat/`)
+    let mut state_parts: Vec<String> = Vec::new();
+    let mut state_items: Vec<String> = Vec::new();
+    if let Some(ref issue) = state_dir_symlink_issue {
+        state_parts.push(format!("symlinked directory ({issue})"));
+    } else if db_snap.db_exists {
+        state_items.push("state.sqlite3".to_string());
+        match db_snap.completeness {
+            SnapshotCompleteness::Complete => {
+                state_parts.push(format!(
+                    "state.sqlite3 ({} ask(s), {} reply(ies), {} notice(s))",
+                    db_snap.ask_count, db_snap.reply_count, db_snap.notice_count
+                ));
+            }
+            SnapshotCompleteness::MainDatabaseOnly => {
+                state_parts.push(format!(
+                    "state.sqlite3 (main DB pages only: {} ask(s), {} reply(ies), {} notice(s); may be incomplete, excludes uncheckpointed WAL)",
+                    db_snap.ask_count, db_snap.reply_count, db_snap.notice_count
+                ));
+            }
+            SnapshotCompleteness::Unavailable => {
+                if let Some(ref w) = db_snap.warning {
+                    state_parts.push(format!("state.sqlite3 ({w})"));
+                } else {
+                    state_parts.push("state.sqlite3 (unavailable)".to_string());
+                }
+            }
+        }
+    } else if let Some(ref w) = db_snap.warning {
+        state_items.push("state.sqlite3-wal".to_string());
+        state_parts.push(w.clone());
+    }
+    let logs_dir = env.patmat_state_dir.join("logs");
+    let log_count = count_dir_entries_ro(&logs_dir);
+    if log_count > 0 {
+        state_items.push("logs/".to_string());
+        state_parts.push(format!("logs/ ({log_count} file(s))"));
+    }
+    let backups_dir = env.patmat_state_dir.join("backups");
+    let backup_count = count_dir_entries_ro(&backups_dir);
+    if backup_count > 0 {
+        state_items.push("backups/".to_string());
+        state_parts.push(format!("backups/ ({backup_count} entry/entries)"));
+    }
+    if env.install_state_dir != env.patmat_state_dir {
+        let inst_backups = env.install_state_dir.join("backups");
+        let inst_bak_count = count_dir_entries_ro(&inst_backups);
+        if inst_bak_count > 0 {
+            state_items.push(inst_backups.to_string_lossy().into_owned());
+            state_parts.push(format!(
+                "install backups at {} ({inst_bak_count} entry/entries)",
+                inst_backups.display()
+            ));
+        }
+    }
+    let state_present = !state_parts.is_empty();
+    let state_summary = if state_present {
+        state_parts.join("; ")
+    } else {
+        "none found".to_string()
+    };
+
+    let history_entry = LeftInPlaceEntry {
+        category: "history_and_logs".to_string(),
+        label: "history, logs & state".to_string(),
+        path: env.patmat_state_dir.to_string_lossy().into_owned(),
+        present: state_present,
+        completeness: (db_snap.db_exists || effective_db_warning.is_some())
+            .then_some(effective_db_completeness),
+        count: if db_incomplete {
+            None
+        } else {
+            (!state_items.is_empty()).then_some(state_items.len())
+        },
+        summary: state_summary.clone(),
+        items: state_items,
+        next_step: None,
+    };
+
+    // 4. Active management pairings (non-revoked clients + metadata-only credential filename scan
+    //    whenever snapshot is not Complete; NEVER reads credential file contents! SPEC-W2).
+    let cred_dir = env.patmat_state_dir.join("credentials");
+    let mut seen_clients: BTreeSet<String> = BTreeSet::new();
+    let mut pairing_items: Vec<String> = Vec::new();
+    let mut active_client_ids: Vec<String> = Vec::new();
+
+    let mut cred_scan = CredentialScanResult {
+        candidates: Vec::new(),
+        complete: true,
+        warning: None,
+    };
+
+    if effective_db_completeness == SnapshotCompleteness::Complete {
+        for client in &db_snap.active_management_pairings {
+            if seen_clients.insert(client.client_id.clone()) {
+                active_client_ids.push(client.client_id.clone());
+                pairing_items.push(format!("{} ({})", client.client_id, client.display_name));
+            }
+        }
+    } else {
+        if state_dir_symlink_issue.is_none() {
+            cred_scan = scan_credential_candidates_metadata_only(&cred_dir);
+        }
+        let cred_set: BTreeSet<&str> = cred_scan.candidates.iter().map(String::as_str).collect();
+        for client in &db_snap.active_management_pairings {
+            if seen_clients.insert(client.client_id.clone()) {
+                active_client_ids.push(client.client_id.clone());
+                let suffix = match effective_db_completeness {
+                    SnapshotCompleteness::MainDatabaseOnly => {
+                        if cred_set.contains(client.client_id.as_str()) {
+                            "main DB + credential file present; unverified due to uncheckpointed WAL"
+                        } else {
+                            "main DB only; unverified due to uncheckpointed WAL"
+                        }
+                    }
+                    _ => {
+                        if cred_set.contains(client.client_id.as_str()) {
+                            "main DB + credential file present; database inspection incomplete"
+                        } else {
+                            "main DB only; database inspection incomplete"
+                        }
+                    }
+                };
+                pairing_items.push(format!(
+                    "{} ({}; {suffix})",
+                    client.client_id, client.display_name
+                ));
+            }
+        }
+        for cid in &cred_scan.candidates {
+            if seen_clients.insert(cid.clone()) {
+                active_client_ids.push(cid.clone());
+                pairing_items.push(format!("{cid} (credential file present)"));
+            }
+        }
+    }
+
+    let state_is_symlink =
+        fs::symlink_metadata(&env.patmat_state_dir).is_ok_and(|m| m.file_type().is_symlink());
+    let cred_is_symlink = !state_is_symlink
+        && fs::symlink_metadata(&cred_dir).is_ok_and(|m| m.file_type().is_symlink());
+    let purge_clause = if state_is_symlink {
+        "(note: `patmat uninstall --purge-data` only unlinks the state directory symlink and leaves any external target directory intact)"
+    } else if cred_is_symlink {
+        "(note: `patmat uninstall --purge-data` removes local state and unlinks the `credentials` symlink, preserving any external target outside the state directory)"
+    } else {
+        "(or `patmat uninstall --purge-data` after stopping the daemon)"
+    };
+
+    let pairings_present = !pairing_items.is_empty();
+    let (pairings_count, pairings_completeness, pairings_summary, pairings_next) =
+        match effective_db_completeness {
+            SnapshotCompleteness::Complete => {
+                let summary = if pairings_present {
+                    format!(
+                        "{} active management pairing(s) remain authorized",
+                        pairing_items.len()
+                    )
+                } else {
+                    "no active pairings found".to_string()
+                };
+                let next = if pairings_present {
+                    let example = active_client_ids
+                        .first()
+                        .map(String::as_str)
+                        .unwrap_or("<client-id>");
+                    Some(format!(
+                        "Run `patmat manage revoke {example}` to revoke authorization {purge_clause}."
+                    ))
+                } else {
+                    None
+                };
+                (
+                    Some(pairing_items.len()),
+                    SnapshotCompleteness::Complete,
+                    summary,
+                    next,
+                )
+            }
+            SnapshotCompleteness::MainDatabaseOnly => {
+                let cred_note = cred_scan
+                    .warning
+                    .as_deref()
+                    .map(|w| format!("; {w}"))
+                    .unwrap_or_default();
+                let summary = if pairings_present {
+                    let quant = if cred_scan.complete {
+                        "possibly present"
+                    } else {
+                        "at least"
+                    };
+                    format!(
+                        "current authorization could not be fully verified ({quant}: {} candidate(s); database inspection excludes uncheckpointed WAL{cred_note})",
+                        pairing_items.len()
+                    )
+                } else {
+                    format!(
+                        "current authorization could not be fully verified (database inspection excludes uncheckpointed WAL; pairings may exist in uncheckpointed WAL{cred_note})"
+                    )
+                };
+                let next = if pairings_present {
+                    let example = active_client_ids
+                        .first()
+                        .map(String::as_str)
+                        .unwrap_or("<client-id>");
+                    Some(format!(
+                        "Verify with `patmat manage connections` or run `patmat manage revoke {example}` to revoke authorization {purge_clause}."
+                    ))
+                } else {
+                    Some(
+                        "Run `patmat manage connections` (or stop the daemon so SQLite checkpoints WAL) to verify whether active pairings exist."
+                            .to_string(),
+                    )
+                };
+                (None, SnapshotCompleteness::MainDatabaseOnly, summary, next)
+            }
+            SnapshotCompleteness::Unavailable => {
+                let mut reasons: Vec<&str> = Vec::new();
+                if db_incomplete {
+                    reasons.push(effective_db_warning.unwrap_or("database unavailable"));
+                } else if pairings_present {
+                    reasons.push("state.sqlite3 absent");
+                }
+                if !cred_scan.complete {
+                    reasons.push(
+                        cred_scan
+                            .warning
+                            .as_deref()
+                            .unwrap_or("credentials directory could not be scanned"),
+                    );
+                }
+
+                if pairings_present {
+                    let example = active_client_ids
+                        .first()
+                        .map(String::as_str)
+                        .unwrap_or("<client-id>");
+                    let reason = reasons.join("; ");
+                    let quant = if cred_scan.complete {
+                        "possibly present"
+                    } else {
+                        "at least"
+                    };
+                    (
+                        None,
+                        SnapshotCompleteness::Unavailable,
+                        format!(
+                            "current authorization could not be fully verified ({quant}: {} candidate(s); {reason})",
+                            pairing_items.len()
+                        ),
+                        Some(format!(
+                            "Run `patmat manage revoke {example}` to revoke authorization {purge_clause}."
+                        )),
+                    )
+                } else if !reasons.is_empty() {
+                    let reason = reasons.join("; ");
+                    let next = if state_is_symlink {
+                        if db_incomplete {
+                            format!(
+                                "Inspect the external state target directory (state.sqlite3 and credentials/) manually {purge_clause}."
+                            )
+                        } else {
+                            format!(
+                                "Inspect the external state target directory (credentials/) manually {purge_clause}."
+                            )
+                        }
+                    } else if cred_is_symlink {
+                        if db_incomplete {
+                            format!(
+                                "Inspect state.sqlite3 and any external credentials target directory manually {purge_clause}."
+                            )
+                        } else {
+                            format!(
+                                "Inspect any external credentials target directory manually {purge_clause}."
+                            )
+                        }
+                    } else if db_incomplete {
+                        "Inspect state.sqlite3 and credentials/ manually, or run `patmat uninstall --purge-data` after stopping the daemon."
+                            .to_string()
+                    } else {
+                        "Inspect credentials/ manually, or run `patmat uninstall --purge-data` after stopping the daemon."
+                            .to_string()
+                    };
+                    (
+                        None,
+                        SnapshotCompleteness::Unavailable,
+                        format!("current authorization could not be fully verified ({reason})"),
+                        Some(next),
+                    )
+                } else {
+                    (
+                        Some(0),
+                        SnapshotCompleteness::Complete,
+                        "no active pairings found".to_string(),
+                        None,
+                    )
+                }
+            }
+        };
+
+    let pairings_entry = LeftInPlaceEntry {
+        category: "active_management_pairings".to_string(),
+        label: "management pairings".to_string(),
+        path: cred_dir.to_string_lossy().into_owned(),
+        present: pairings_present,
+        completeness: Some(pairings_completeness),
+        count: pairings_count,
+        summary: pairings_summary,
+        items: pairing_items,
+        next_step: pairings_next,
+    };
+
+    // 5. Repository checkout
+    let repo_entry = LeftInPlaceEntry {
+        category: "repository".to_string(),
+        label: "repository checkout".to_string(),
+        path: env.repo_root.to_string_lossy().into_owned(),
+        present: env.repo_root.exists(),
+        completeness: None,
+        count: None,
+        summary: "left intact; remove manually if no longer needed".to_string(),
+        items: Vec::new(),
+        next_step: None,
+    };
+
+    PersonalDataInventory {
+        entries: vec![
+            config_entry,
+            cards_entry,
+            history_entry,
+            pairings_entry,
+            repo_entry,
+        ],
+        config_summary,
+        state_summary,
+        long_term_card_count,
+        active_pairings: active_client_ids,
+        db_completeness: effective_db_completeness,
+        db_incomplete,
+        pairings_completeness,
+    }
+}
+
+pub(crate) fn build_purged_left_in_place(
+    env: &InstallEnv,
+    active_pairings: &[String],
+    pairings_completeness: SnapshotCompleteness,
+) -> Vec<LeftInPlaceEntry> {
+    let mut entries = Vec::new();
+    let pairings_verified = pairings_completeness == SnapshotCompleteness::Complete;
+    if !active_pairings.is_empty() || !pairings_verified {
+        let state_is_symlink =
+            fs::symlink_metadata(&env.patmat_state_dir).is_ok_and(|m| m.file_type().is_symlink());
+        let cred_is_symlink = !state_is_symlink
+            && fs::symlink_metadata(env.patmat_state_dir.join("credentials"))
+                .is_ok_and(|m| m.file_type().is_symlink());
+        let summary = match (state_is_symlink, cred_is_symlink, pairings_completeness) {
+            (true, _, SnapshotCompleteness::Complete) => {
+                "only the state directory symlink is unlinked (external target directory and its pairing credentials are preserved), and external Desktop app MCP entries are not edited by patmat"
+            }
+            (true, _, SnapshotCompleteness::MainDatabaseOnly) => {
+                "only the state directory symlink is unlinked (external target directory and its pairing credentials are preserved; authorization state could not be fully verified offline because uncheckpointed WAL exists), and external Desktop app MCP entries are not edited by patmat"
+            }
+            (true, _, SnapshotCompleteness::Unavailable) => {
+                "only the state directory symlink is unlinked (external target directory and its pairing credentials are preserved; authorization state could not be fully verified offline), and external Desktop app MCP entries are not edited by patmat"
+            }
+            (false, true, SnapshotCompleteness::Complete) => {
+                "local state directory will be purged while the credentials symlink is unlinked only (any external target outside the state directory is preserved), and external Desktop app MCP entries are not edited by patmat"
+            }
+            (false, true, SnapshotCompleteness::MainDatabaseOnly) => {
+                "local state directory will be purged while the credentials symlink is unlinked only (any external target outside the state directory is preserved; authorization state could not be fully verified offline because uncheckpointed WAL exists), and external Desktop app MCP entries are not edited by patmat"
+            }
+            (false, true, SnapshotCompleteness::Unavailable) => {
+                "local state directory will be purged while the credentials symlink is unlinked only (any external target outside the state directory is preserved; authorization state could not be fully verified offline), and external Desktop app MCP entries are not edited by patmat"
+            }
+            (false, false, SnapshotCompleteness::Complete) => {
+                "pairing credentials will be purged, but external Desktop app MCP entries are not edited by patmat"
+            }
+            (false, false, SnapshotCompleteness::MainDatabaseOnly) => {
+                "pairing credentials will be purged (authorization state could not be fully verified offline; excludes uncheckpointed WAL), and external Desktop app MCP entries are not edited by patmat"
+            }
+            (false, false, SnapshotCompleteness::Unavailable) => {
+                "pairing credentials will be purged (authorization state could not be fully verified offline), and external Desktop app MCP entries are not edited by patmat"
+            }
+        };
+        let next_step = if state_is_symlink {
+            "Inspect or remove preserved credentials in the external state target directory and remove any manual `patmat-manage` entries from your Desktop app MCP settings if desired."
+        } else if cred_is_symlink {
+            "Inspect or remove any preserved credentials in an external credentials target directory (if outside the state directory) and remove any manual `patmat-manage` entries from your Desktop app MCP settings if desired."
+        } else {
+            "Remove any manual `patmat-manage` entries from your Desktop app MCP settings if desired."
+        };
+        entries.push(LeftInPlaceEntry {
+            category: "desktop_app_configs".to_string(),
+            label: "desktop app configs".to_string(),
+            path: "external Desktop MCP configs".to_string(),
+            present: !active_pairings.is_empty(),
+            completeness: (!pairings_verified).then_some(pairings_completeness),
+            count: pairings_verified.then_some(active_pairings.len()),
+            summary: summary.to_string(),
+            items: active_pairings.to_vec(),
+            next_step: Some(next_step.to_string()),
+        });
+    }
+    entries.push(LeftInPlaceEntry {
+        category: "repository".to_string(),
+        label: "repository checkout".to_string(),
+        path: env.repo_root.to_string_lossy().into_owned(),
+        present: env.repo_root.exists(),
+        completeness: None,
+        count: None,
+        summary: "left intact; remove manually if no longer needed".to_string(),
+        items: Vec::new(),
+        next_step: None,
+    });
+    entries
+}
+
+fn count_dir_entries_ro(dir: &Path) -> usize {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return 0;
+    };
+    rd.flatten().count()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_symlink_install(
+    id: &str,
+    component: &str,
+    cli_header: Option<String>,
+    link_path: &Path,
+    target: &Path,
+    adopt_legacy_ownership: bool,
+    plan: &mut OperationPlan,
+    ops: &mut Vec<PlannedOp>,
+) -> bool {
+    let target_str = target.to_string_lossy().into_owned();
+    let link_str = link_path.to_string_lossy().into_owned();
+    match fs::symlink_metadata(link_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let cur = fs::read_link(link_path).ok();
+            if cur.as_deref() == Some(target) {
+                plan.items.push(PlanItem {
+                    id: id.to_string(),
+                    kind: "symlink".to_string(),
+                    component: component.to_string(),
+                    action: "keep".to_string(),
+                    path: link_str,
+                    target: Some(target_str),
+                    preserves_symlink: true,
+                    permissions: None,
+                    backup_planned: false,
+                    summary: "symlink already points to current checkout".to_string(),
+                });
+                ops.push(PlannedOp::RecordNoop {
+                    id: id.to_string(),
+                    entry_kind: EntryKind::Symlink,
+                    component: component.to_string(),
+                    cli_header,
+                    path: link_path.to_path_buf(),
+                    target: Some(target.to_path_buf()),
+                    managed_section: None,
+                    content_sha256: None,
+                    section_sha256: None,
+                    status_message: format!("  ready      {}", link_path.display()),
+                    preserve_existing_ownership: true,
+                    adopt_legacy_ownership,
+                });
+                false
+            } else {
+                let cur_display = cur
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "<unreadable>".to_string());
+                let other_ver = cur.as_deref().and_then(read_version_for_source_path);
+                plan.conflicts.push(ConflictItem {
+                    component: component.to_string(),
+                    kind: "symlink_conflict".to_string(),
+                    severity: "warn".to_string(),
+                    path: Some(link_str.clone()),
+                    actual_source: Some(cur_display.clone()),
+                    actual_version: other_ver,
+                    expected_source: Some(target_str.clone()),
+                    expected_version: Some(VERSION.to_string()),
+                    message: format!(
+                        "{} already points to {} (expected {}); left unchanged",
+                        link_path.display(),
+                        cur_display,
+                        target.display()
+                    ),
+                    next_step: Some(format!(
+                        "Remove or repoint {} if you want to switch installations.",
+                        link_path.display()
+                    )),
+                });
+                plan.items.push(PlanItem {
+                    id: id.to_string(),
+                    kind: "symlink".to_string(),
+                    component: component.to_string(),
+                    action: "skip".to_string(),
+                    path: link_str,
+                    target: Some(cur_display.clone()),
+                    preserves_symlink: true,
+                    permissions: None,
+                    backup_planned: false,
+                    summary: format!("already points to {cur_display}; left unchanged"),
+                });
+                ops.push(PlannedOp::PrintNote {
+                    cli_header,
+                    message: format!(
+                        "  skipped    {} already points to {}; left unchanged",
+                        link_path.display(),
+                        cur_display
+                    ),
+                });
+                false
+            }
+        }
+        Ok(_) => {
+            plan.conflicts.push(ConflictItem {
+                component: component.to_string(),
+                kind: "non_symlink_conflict".to_string(),
+                severity: "warn".to_string(),
+                path: Some(link_str.clone()),
+                actual_source: Some(link_str.clone()),
+                actual_version: read_version_for_source_path(link_path),
+                expected_source: Some(target_str),
+                expected_version: Some(VERSION.to_string()),
+                message: format!(
+                    "{} exists and is not a symlink; left unchanged",
+                    link_path.display()
+                ),
+                next_step: Some(format!(
+                    "Remove or rename {} if you want patmat install to manage it.",
+                    link_path.display()
+                )),
+            });
+            plan.items.push(PlanItem {
+                id: id.to_string(),
+                kind: "symlink".to_string(),
+                component: component.to_string(),
+                action: "skip".to_string(),
+                path: link_str,
+                target: None,
+                preserves_symlink: false,
+                permissions: None,
+                backup_planned: false,
+                summary: "exists and is not a symlink; left unchanged".to_string(),
+            });
+            ops.push(PlannedOp::PrintNote {
+                cli_header,
+                message: format!(
+                    "  skipped    {} exists and is not a symlink; left unchanged",
+                    link_path.display()
+                ),
+            });
+            false
+        }
+        Err(_) => {
+            plan.items.push(PlanItem {
+                id: id.to_string(),
+                kind: "symlink".to_string(),
+                component: component.to_string(),
+                action: "create".to_string(),
+                path: link_str,
+                target: Some(target_str.clone()),
+                preserves_symlink: false,
+                permissions: None,
+                backup_planned: false,
+                summary: format!("link -> {target_str}"),
+            });
+            ops.push(PlannedOp::EnsureSymlink {
+                id: id.to_string(),
+                component: component.to_string(),
+                cli_header,
+                link_path: link_path.to_path_buf(),
+                target: target.to_path_buf(),
+            });
+            true
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_symlink_uninstall(
+    id: &str,
+    component: &str,
+    cli_header: Option<String>,
+    link_path: &Path,
+    expected_target: &Path,
+    ownership: OwnershipEvidence<'_>,
+    plan: &mut OperationPlan,
+    ops: &mut Vec<PlannedOp>,
+) -> bool {
+    let link_str = link_path.to_string_lossy().into_owned();
+    match fs::symlink_metadata(link_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let cur = fs::read_link(link_path).ok();
+            if cur.as_deref() == Some(expected_target) {
+                let preserve_reason = match ownership {
+                    OwnershipEvidence::LegacyWithoutManifest => None,
+                    OwnershipEvidence::Managed(entry) => {
+                        let target_ok = entry
+                            .target
+                            .as_deref()
+                            .is_some_and(|t| logical_paths_match(Path::new(t), expected_target));
+                        if target_ok {
+                            None
+                        } else {
+                            Some(
+                                "manifest entry lacks matching symlink target; left unchanged"
+                                    .to_string(),
+                            )
+                        }
+                    }
+                    OwnershipEvidence::Preexisting => {
+                        Some("existed before patmat install; left unchanged".to_string())
+                    }
+                    OwnershipEvidence::Untracked => {
+                        Some("is not tracked in install-manifest.json; left unchanged".to_string())
+                    }
+                };
+                if let Some(reason) = preserve_reason {
+                    plan.items.push(PlanItem {
+                        id: id.to_string(),
+                        kind: "symlink".to_string(),
+                        component: component.to_string(),
+                        action: "skip".to_string(),
+                        path: link_str,
+                        target: Some(expected_target.to_string_lossy().into_owned()),
+                        preserves_symlink: true,
+                        permissions: None,
+                        backup_planned: false,
+                        summary: reason.clone(),
+                    });
+                    ops.push(PlannedOp::PrintNote {
+                        cli_header,
+                        message: format!("  skipped    {} {reason}", link_path.display()),
+                    });
+                    return false;
+                }
+                plan.items.push(PlanItem {
+                    id: id.to_string(),
+                    kind: "symlink".to_string(),
+                    component: component.to_string(),
+                    action: "remove".to_string(),
+                    path: link_str,
+                    target: Some(expected_target.to_string_lossy().into_owned()),
+                    preserves_symlink: false,
+                    permissions: None,
+                    backup_planned: false,
+                    summary: "remove installer-owned symlink".to_string(),
+                });
+                ops.push(PlannedOp::RemoveSymlink {
+                    id: id.to_string(),
+                    cli_header,
+                    link_path: link_path.to_path_buf(),
+                    expected_target: expected_target.to_path_buf(),
+                });
+                true
+            } else {
+                let cur_display = cur
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "<unreadable>".to_string());
+                plan.items.push(PlanItem {
+                    id: id.to_string(),
+                    kind: "symlink".to_string(),
+                    component: component.to_string(),
+                    action: "skip".to_string(),
+                    path: link_str,
+                    target: Some(cur_display.clone()),
+                    preserves_symlink: true,
+                    permissions: None,
+                    backup_planned: false,
+                    summary: format!("points to {cur_display}; left unchanged"),
+                });
+                ops.push(PlannedOp::PrintNote {
+                    cli_header,
+                    message: format!(
+                        "  skipped    {} points to {}; left unchanged",
+                        link_path.display(),
+                        cur_display
+                    ),
+                });
+                false
+            }
+        }
+        Ok(_) => {
+            plan.items.push(PlanItem {
+                id: id.to_string(),
+                kind: "symlink".to_string(),
+                component: component.to_string(),
+                action: "skip".to_string(),
+                path: link_str,
+                target: None,
+                preserves_symlink: false,
+                permissions: None,
+                backup_planned: false,
+                summary: "not a symlink; left unchanged".to_string(),
+            });
+            ops.push(PlannedOp::PrintNote {
+                cli_header,
+                message: format!(
+                    "  skipped    {} is not a symlink; left unchanged",
+                    link_path.display()
+                ),
+            });
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+fn detect_global_conflicts(
+    env: &InstallEnv,
+    git: &GitState,
+    existing_manifest: Option<&InstallManifest>,
+    plan: &mut OperationPlan,
+    _dry_run: bool,
+) {
+    // 1. Multiple patmat copies on PATH or PATH pointing to another checkout
+    let hits = find_all_on_path(&env.path_env, "patmat");
+    let mut distinct: Vec<(PathBuf, PathBuf, Option<String>)> = Vec::new();
+    let mut seen = HashSet::new();
+    for hit in &hits {
+        let canon = fs::canonicalize(hit).unwrap_or_else(|_| hit.clone());
+        if seen.insert(canon.clone()) {
+            let ver = read_version_for_source_path(&canon);
+            distinct.push((hit.clone(), canon, ver));
+        }
+    }
+    if distinct.len() > 1 {
+        let desc = distinct
+            .iter()
+            .map(|(h, c, v)| {
+                let v_s = v.as_deref().unwrap_or("unknown");
+                format!("{} -> {} ({})", h.display(), c.display(), v_s)
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        plan.conflicts.push(ConflictItem {
+            component: "path".to_string(),
+            kind: "duplicate_install".to_string(),
+            severity: "warn".to_string(),
+            path: Some(distinct[0].0.to_string_lossy().into_owned()),
+            actual_source: Some(distinct[0].1.to_string_lossy().into_owned()),
+            actual_version: distinct[0].2.clone(),
+            expected_source: Some(env.shim_path.to_string_lossy().into_owned()),
+            expected_version: Some(VERSION.to_string()),
+            message: format!("multiple distinct patmat installations found on PATH: {desc}"),
+            next_step: Some(
+                "Remove older patmat copies from PATH so only one installation is active."
+                    .to_string(),
+            ),
+        });
+    } else if let Some((first_hit, first_canon, first_ver)) = distinct.first() {
+        let canon_self = fs::canonicalize(&env.shim_path).unwrap_or_else(|_| env.shim_path.clone());
+        if *first_canon != canon_self {
+            plan.conflicts.push(ConflictItem {
+                component: "path".to_string(),
+                kind: "source_conflict".to_string(),
+                severity: "warn".to_string(),
+                path: Some(first_hit.to_string_lossy().into_owned()),
+                actual_source: Some(first_canon.to_string_lossy().into_owned()),
+                actual_version: first_ver.clone(),
+                expected_source: Some(canon_self.to_string_lossy().into_owned()),
+                expected_version: Some(VERSION.to_string()),
+                message: format!(
+                    "PATH resolves patmat to {} ({}), which differs from this checkout ({})",
+                    first_canon.display(),
+                    first_ver.as_deref().unwrap_or("unknown"),
+                    canon_self.display()
+                ),
+                next_step: Some(
+                    "Check PATH precedence or remove the conflicting patmat binary.".to_string(),
+                ),
+            });
+        }
+    }
+
+    // 2. Shim vs Rust binary version mismatch
+    if let Some(sv) = read_shim_version_from_file(&env.shim_path) {
+        if sv != VERSION {
+            plan.conflicts.push(ConflictItem {
+                component: "patmat".to_string(),
+                kind: "version_mismatch".to_string(),
+                severity: "warn".to_string(),
+                path: Some(env.shim_path.to_string_lossy().into_owned()),
+                actual_source: Some(env.shim_path.to_string_lossy().into_owned()),
+                actual_version: Some(sv.clone()),
+                expected_source: env
+                    .binary_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+                expected_version: Some(VERSION.to_string()),
+                message: format!(
+                    "scripts/patmat VERSION={sv} differs from patmat-rs binary version {VERSION}"
+                ),
+                next_step: Some("Rebuild patmat-rs via `patmat install`.".to_string()),
+            });
+        }
+    }
+
+    // 3. PATMAT_REF vs checkout HEAD mismatch (read-only)
+    if let Some(ref pref) = env.pinned_ref {
+        if let Some(resolved) = resolve_git_ref_readonly(&env.repo_root, pref) {
+            if git.commit.as_deref() != Some(resolved.as_str()) {
+                plan.conflicts.push(ConflictItem {
+                    component: "patmat_ref".to_string(),
+                    kind: "ref_mismatch".to_string(),
+                    severity: "warn".to_string(),
+                    path: Some(env.repo_root.to_string_lossy().into_owned()),
+                    actual_source: git.commit.clone(),
+                    actual_version: git.branch_or_ref.clone(),
+                    expected_source: Some(resolved.clone()),
+                    expected_version: Some(pref.clone()),
+                    message: format!(
+                        "PATMAT_REF={pref} resolves to {resolved}, while checkout HEAD is {}",
+                        git.commit.as_deref().unwrap_or("unknown")
+                    ),
+                    next_step: Some(format!(
+                        "Run install.sh with PATMAT_REF={pref} or check out {pref} in {}.",
+                        env.repo_root.display()
+                    )),
+                });
+            }
+        }
+    }
+
+    // 4. Existing manifest points to a different checkout
+    if let Some(m) = existing_manifest {
+        let cur_root = fs::canonicalize(&env.repo_root).unwrap_or_else(|_| env.repo_root.clone());
+        let prev_root =
+            fs::canonicalize(&m.repo_root).unwrap_or_else(|_| PathBuf::from(&m.repo_root));
+        if cur_root != prev_root {
+            plan.conflicts.push(ConflictItem {
+                component: "manifest".to_string(),
+                kind: "checkout_switch".to_string(),
+                severity: "warn".to_string(),
+                path: Some(InstallManifest::manifest_path(&env.install_state_dir).to_string_lossy().into_owned()),
+                actual_source: Some(m.repo_root.clone()),
+                actual_version: Some(m.patmat_version.clone()),
+                expected_source: Some(env.repo_root.to_string_lossy().into_owned()),
+                expected_version: Some(VERSION.to_string()),
+                message: format!(
+                    "previous install manifest came from {} (v{}), current checkout is {} (v{})",
+                    m.repo_root, m.patmat_version, env.repo_root.display(), VERSION
+                ),
+                next_step: Some(
+                    "Existing symlinks pointing to the previous checkout are left unchanged unless you uninstall the old checkout first.".to_string(),
+                ),
+            });
+        }
+    }
+}
+
+fn check_mcp_command_conflict(
+    cmd: &str,
+    cxcfg: &Path,
+    env: &InstallEnv,
+    conflicts: &mut Vec<ConflictItem>,
+) {
+    let resolved = if Path::new(cmd).is_absolute() {
+        PathBuf::from(cmd)
+    } else if let Some(found) = find_on_path(&env.path_env, cmd) {
+        found
+    } else {
+        return;
+    };
+    if let Ok(canon) = fs::canonicalize(&resolved) {
+        let canon_self = fs::canonicalize(&env.shim_path).unwrap_or_else(|_| env.shim_path.clone());
+        if canon != canon_self {
+            conflicts.push(ConflictItem {
+                component: "mcp_codex".to_string(),
+                kind: "mcp_source_conflict".to_string(),
+                severity: "warn".to_string(),
+                path: Some(cxcfg.to_string_lossy().into_owned()),
+                actual_source: Some(canon.to_string_lossy().into_owned()),
+                actual_version: read_version_for_source_path(&canon),
+                expected_source: Some(canon_self.to_string_lossy().into_owned()),
+                expected_version: Some(VERSION.to_string()),
+                message: format!(
+                    "[mcp_servers.patmat].command points to {} instead of {}",
+                    canon.display(),
+                    canon_self.display()
+                ),
+                next_step: Some(format!(
+                    "Update command in {} if you want Codex MCP to use this checkout.",
+                    cxcfg.display()
+                )),
+            });
+        }
+    }
+}
+
+pub fn fmt_mode(mode: u32) -> String {
+    format!("{:04o}", mode & 0o777)
+}
+
+pub fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+        .unwrap_or(false)
+}
+
+pub fn find_on_path(path_env: &str, name: &str) -> Option<PathBuf> {
+    find_all_on_path(path_env, name).into_iter().next()
+}
+
+pub fn find_all_on_path(path_env: &str, name: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for dir in path_env.split(':').filter(|s| !s.is_empty()) {
+        let cand = Path::new(dir).join(name);
+        if is_executable_file(&cand) {
+            out.push(cand);
+        }
+    }
+    out
+}
+
+pub fn resolve_shim_and_repo_root() -> Option<(PathBuf, PathBuf)> {
+    if let Ok(shim) = std::env::var("PATMAT_SHIM_PATH") {
+        if !shim.is_empty() {
+            let p = PathBuf::from(shim);
+            let root = p.parent().and_then(Path::parent).map(Path::to_path_buf)?;
+            return Some((p, root));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent();
+        while let Some(dir) = cur {
+            if dir.join("SKILL.md").is_file() && dir.join("scripts/patmat").is_file() {
+                return Some((dir.join("scripts/patmat"), dir.to_path_buf()));
+            }
+            cur = dir.parent();
+        }
+    }
+    None
+}
+
+pub fn read_shim_version_from_file(shim: &Path) -> Option<String> {
+    let content = fs::read_to_string(shim).ok()?;
+    for line in content.lines().take(30) {
+        if let Some(rest) = line.strip_prefix("VERSION=") {
+            let v = rest
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'');
+            if !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Infer a patmat version (plus optional short git commit) from either a shim path
+/// (`<repo>/scripts/patmat`) or a repo root directory (`<repo>`).
+pub fn read_version_for_source_path(path: &Path) -> Option<String> {
+    let (shim, root) = if path.is_dir() {
+        (path.join("scripts/patmat"), path.to_path_buf())
+    } else if path.file_name().and_then(|n| n.to_str()) == Some("patmat") {
+        let r = path
+            .parent()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| path.parent().unwrap_or(path).to_path_buf());
+        (path.to_path_buf(), r)
+    } else {
+        return None;
+    };
+    let ver = read_shim_version_from_file(&shim)?;
+    let git = read_git_state_readonly(&root);
+    match git.commit {
+        Some(c) => Some(format!("{ver} ({c})")),
+        None => Some(ver),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use tempfile::TempDir;
+
+    fn make_fake_repo(dir: &Path) -> (PathBuf, PathBuf) {
+        let repo = dir.join("repo");
+        fs::create_dir_all(repo.join("scripts")).unwrap();
+        fs::create_dir_all(repo.join("mods/patmat")).unwrap();
+        fs::write(
+            repo.join("SKILL.md"),
+            "---\nname: pat-mat\ndescription: test\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("scripts/patmat"),
+            "#!/usr/bin/env bash\nVERSION=0.1.0\n",
+        )
+        .unwrap();
+        fs::set_permissions(
+            repo.join("scripts/patmat"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        fs::write(repo.join("mods/patmat/main.js"), "// mod\n").unwrap();
+        fs::write(
+            repo.join("mods/patmat/mod.json"),
+            "{\"title\":\"pat&mat\"}\n",
+        )
+        .unwrap();
+        (repo.join("scripts/patmat"), repo)
+    }
+
+    fn make_exec(path: &Path) {
+        fs::write(path, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn dry_run_plan_performs_zero_writes_and_catches_parse_errors_and_conflicts() {
+        let dir = TempDir::new().unwrap();
+        let (shim, repo) = make_fake_repo(dir.path());
+        let home = dir.path().join("home");
+        let bin_dir = dir.path().join("bin");
+        let alt_bin = dir.path().join("alt-bin");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&alt_bin).unwrap();
+        make_exec(&bin_dir.join("herdr"));
+        make_exec(&bin_dir.join("codex"));
+        make_exec(&bin_dir.join("agy"));
+        // Create two conflicting patmat entries on PATH
+        fs::write(
+            bin_dir.join("patmat"),
+            "#!/usr/bin/env bash\nVERSION=0.0.9\n",
+        )
+        .unwrap();
+        fs::set_permissions(bin_dir.join("patmat"), fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&shim, alt_bin.join("patmat")).unwrap();
+
+        // Corrupt settings.json
+        fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+        let bad_json = "{ broken json";
+        fs::write(home.join(".gemini/antigravity-cli/settings.json"), bad_json).unwrap();
+
+        let env = InstallEnv {
+            home: home.clone(),
+            path_env: format!("{}:{}", bin_dir.display(), alt_bin.display()),
+            shim_path: shim,
+            repo_root: repo,
+            binary_path: None,
+            binary_override: None,
+            herdr_config_path: home.join(".config/herdr/config.toml"),
+            herdr_app_home: home.join(".config/herdr-app"),
+            install_state_dir: home.join(".local/state/patmat"),
+            patmat_config_dir: home.join(".config/patmat"),
+            patmat_state_dir: home.join(".local/state/patmat"),
+            ignored_install_state_dir_env: None,
+            pinned_ref: Some("v0.2.0".to_string()),
+            has_herdr: true,
+            has_hc: false,
+            herdr_app_cli: false,
+        };
+
+        let exec_plan = plan_install(&env, true);
+        assert!(exec_plan.plan.has_blocking_errors());
+        assert_eq!(exec_plan.plan.parse_errors.len(), 1);
+        assert!(
+            exec_plan.plan.parse_errors[0]
+                .path
+                .ends_with("settings.json")
+        );
+        assert!(
+            exec_plan
+                .plan
+                .conflicts
+                .iter()
+                .any(|c| c.kind == "duplicate_install")
+        );
+        assert_eq!(exec_plan.plan.pinned_ref.as_deref(), Some("v0.2.0"));
+        assert!(!exec_plan.plan.restarts.is_empty());
+        assert!(
+            exec_plan
+                .plan
+                .incomplete_checks
+                .iter()
+                .any(|c| c.check == "herdr_integration_status")
+        );
+
+        // Strictly zero writes!
+        assert!(!home.join(".local").exists());
+        assert!(!home.join(".codex").exists());
+        assert!(!home.join(".config").exists());
+        assert_eq!(
+            fs::read_to_string(home.join(".gemini/antigravity-cli/settings.json")).unwrap(),
+            bad_json
+        );
+    }
+
+    #[test]
+    fn spec_sc1_non_test_mode_ignores_install_state_dir_and_refuses_purge_data() {
+        use crate::install::apply_execution_plan;
+
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let override_dir = dir.path().join("override-canary");
+        let default_state = home.join(".local/state/patmat");
+        let default_cfg = home.join(".config/patmat");
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(repo.join("scripts")).unwrap();
+        fs::create_dir_all(&default_state).unwrap();
+        fs::create_dir_all(&default_cfg).unwrap();
+        fs::create_dir_all(&override_dir).unwrap();
+        fs::write(default_state.join("keep-default.txt"), "default-canary").unwrap();
+        fs::write(default_cfg.join("config.toml"), "# user config\n").unwrap();
+        fs::write(override_dir.join("keep-override.txt"), "override-canary").unwrap();
+
+        let override_str = override_dir.to_string_lossy().into_owned();
+        let resolved = resolve_install_paths_with(&home, |key| match key {
+            "PATMAT_INSTALL_STATE_DIR" => Some(override_str.clone()),
+            "PATMAT_STATE_DIR" => Some(
+                dir.path()
+                    .join("ignored-state")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            "PATMAT_CONFIG_DIR" => Some(
+                dir.path()
+                    .join("ignored-cfg")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            _ => None,
+        })
+        .expect("non-test-mode path resolution must succeed and ignore env overrides");
+
+        assert_eq!(resolved.install_state_dir, default_state);
+        assert_eq!(resolved.patmat_state_dir, default_state);
+        assert_eq!(resolved.patmat_config_dir, default_cfg);
+        assert_eq!(
+            resolved.ignored_install_state_dir_env.as_deref(),
+            Some(override_str.as_str())
+        );
+
+        let env = InstallEnv {
+            home: home.clone(),
+            path_env: "/usr/bin:/bin".to_string(),
+            shim_path: repo.join("scripts/patmat"),
+            repo_root: repo,
+            binary_path: None,
+            binary_override: None,
+            herdr_config_path: home.join(".config/herdr/config.toml"),
+            herdr_app_home: home.join(".config/herdr-app"),
+            install_state_dir: resolved.install_state_dir,
+            patmat_config_dir: resolved.patmat_config_dir,
+            patmat_state_dir: resolved.patmat_state_dir,
+            ignored_install_state_dir_env: resolved.ignored_install_state_dir_env,
+            pinned_ref: None,
+            has_herdr: false,
+            has_hc: false,
+            herdr_app_cli: false,
+        };
+
+        // Both --purge-data --dry-run and direct apply_execution_plan MUST refuse with zero deletions!
+        let dry_plan = plan_uninstall_with_options(&env, true, true);
+        assert!(dry_plan.plan.has_blocking_errors());
+        assert!(
+            dry_plan
+                .plan
+                .conflicts
+                .iter()
+                .any(|c| { c.kind == "unsupported_env_override" && c.severity == "error" })
+        );
+
+        let apply_plan = plan_uninstall_with_options(&env, false, true);
+        let failure = apply_execution_plan(&env, apply_plan, None)
+            .expect_err("--purge-data MUST fail closed when PATMAT_INSTALL_STATE_DIR was ignored");
+        assert_eq!(
+            failure.recovery.failed_step,
+            "personal:unsupported_env_override"
+        );
+        assert!(failure.recovery.applied_steps.is_empty());
+        assert!(failure.recovery.saved_manifest_path.is_none());
+
+        // Neither the default dirs nor the override canary dir were touched!
+        assert_eq!(
+            fs::read_to_string(default_state.join("keep-default.txt")).unwrap(),
+            "default-canary"
+        );
+        assert_eq!(
+            fs::read_to_string(default_cfg.join("config.toml")).unwrap(),
+            "# user config\n"
+        );
+        assert_eq!(
+            fs::read_to_string(override_dir.join("keep-override.txt")).unwrap(),
+            "override-canary"
+        );
+    }
+
+    #[cfg(not(feature = "test-support"))]
+    #[test]
+    fn spec_sc1_production_build_ignores_install_state_dir_even_with_test_mode_and_refuses_purge() {
+        use crate::install::apply_execution_plan;
+
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let override_dir = dir.path().join("prod-override");
+        let default_state = home.join(".local/state/patmat");
+        let default_cfg = home.join(".config/patmat");
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(repo.join("scripts")).unwrap();
+        fs::create_dir_all(&default_state).unwrap();
+        fs::create_dir_all(&default_cfg).unwrap();
+        fs::create_dir_all(&override_dir).unwrap();
+        fs::write(default_state.join("keep.txt"), "stay-default").unwrap();
+        fs::write(override_dir.join("keep.txt"), "stay-override").unwrap();
+
+        let override_str = override_dir.to_string_lossy().into_owned();
+        let resolved = resolve_install_paths_with(&home, |key| match key {
+            "PATMAT_TEST_MODE" => Some("1".to_string()),
+            "PATMAT_INSTALL_STATE_DIR" => Some(override_str.clone()),
+            "PATMAT_STATE_DIR" => Some(
+                dir.path()
+                    .join("custom-state")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            "PATMAT_CONFIG_DIR" => {
+                Some(dir.path().join("custom-cfg").to_string_lossy().into_owned())
+            }
+            _ => None,
+        })
+        .expect("production build must ignore test-only overrides");
+
+        assert_eq!(resolved.install_state_dir, default_state);
+        assert_eq!(resolved.patmat_state_dir, default_state);
+        assert_eq!(resolved.patmat_config_dir, default_cfg);
+        assert_eq!(
+            resolved.ignored_install_state_dir_env.as_deref(),
+            Some(override_str.as_str())
+        );
+
+        let env = InstallEnv {
+            home: home.clone(),
+            path_env: "/usr/bin:/bin".to_string(),
+            shim_path: repo.join("scripts/patmat"),
+            repo_root: repo,
+            binary_path: None,
+            binary_override: None,
+            herdr_config_path: home.join(".config/herdr/config.toml"),
+            herdr_app_home: home.join(".config/herdr-app"),
+            install_state_dir: resolved.install_state_dir,
+            patmat_config_dir: resolved.patmat_config_dir,
+            patmat_state_dir: resolved.patmat_state_dir,
+            ignored_install_state_dir_env: resolved.ignored_install_state_dir_env,
+            pinned_ref: None,
+            has_herdr: false,
+            has_hc: false,
+            herdr_app_cli: false,
+        };
+
+        let purge_plan = plan_uninstall_with_options(&env, false, true);
+        assert!(purge_plan.plan.has_blocking_errors());
+        assert!(
+            purge_plan
+                .plan
+                .conflicts
+                .iter()
+                .any(|c| { c.kind == "unsupported_env_override" && c.severity == "error" })
+        );
+        let err = apply_execution_plan(&env, purge_plan, None).expect_err(
+            "production build MUST refuse --purge-data when PATMAT_INSTALL_STATE_DIR is set",
+        );
+        assert_eq!(
+            err.recovery.failed_step,
+            "personal:unsupported_env_override"
+        );
+        assert_eq!(
+            fs::read_to_string(default_state.join("keep.txt")).unwrap(),
+            "stay-default"
+        );
+        assert_eq!(
+            fs::read_to_string(override_dir.join("keep.txt")).unwrap(),
+            "stay-override"
+        );
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn spec_sc1_test_support_isolates_install_state_dir_and_rejects_unsafe_paths() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("sandbox-home");
+        let custom_install = dir.path().join("custom-install-state");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&custom_install).unwrap();
+
+        // 1. Valid isolated PATMAT_INSTALL_STATE_DIR does NOT overwrite patmat_state_dir!
+        let custom_str = custom_install.to_string_lossy().into_owned();
+        let resolved = resolve_install_paths_with(&home, |key| match key {
+            "PATMAT_TEST_MODE" => Some("1".to_string()),
+            "PATMAT_INSTALL_STATE_DIR" => Some(custom_str.clone()),
+            _ => None,
+        })
+        .expect("isolated PATMAT_INSTALL_STATE_DIR should be accepted under test-support + PATMAT_TEST_MODE=1");
+
+        assert_eq!(resolved.install_state_dir, custom_install);
+        assert_eq!(
+            resolved.patmat_state_dir,
+            home.join(".local/state/patmat"),
+            "patmat_state_dir must resolve independently of PATMAT_INSTALL_STATE_DIR"
+        );
+        assert_eq!(resolved.patmat_config_dir, home.join(".config/patmat"));
+        assert!(resolved.ignored_install_state_dir_env.is_none());
+
+        // 2. Relative, parent-traversal, and root paths MUST be rejected.
+        for bad in ["relative/state", "/tmp/../etc", "/"] {
+            let err = resolve_install_paths_with(&home, |key| match key {
+                "PATMAT_TEST_MODE" => Some("1".to_string()),
+                "PATMAT_INSTALL_STATE_DIR" => Some(bad.to_string()),
+                _ => None,
+            })
+            .expect_err(&format!(
+                "must reject unsafe PATMAT_INSTALL_STATE_DIR={bad}"
+            ));
+            assert_eq!(err.code, ErrorCode::InvalidArgument);
+        }
+
+        // 3. Real user home & real ~/.local/state/patmat & real ~/.config/patmat MUST be rejected.
+        if let Some(real_home) = real_user_home_from_passwd(unsafe { libc::getuid() }) {
+            for bad in [
+                real_home.clone(),
+                real_home.join(".local"),
+                real_home.join(".local/state/patmat"),
+                real_home.join(".config/patmat"),
+            ] {
+                let bad_str = bad.to_string_lossy().into_owned();
+                let err = resolve_install_paths_with(&home, |key| match key {
+                    "PATMAT_TEST_MODE" => Some("1".to_string()),
+                    "PATMAT_INSTALL_STATE_DIR" => Some(bad_str.clone()),
+                    _ => None,
+                })
+                .expect_err(&format!("must reject real user path {bad_str}"));
+                assert_eq!(err.code, ErrorCode::InvalidArgument);
+            }
+        }
+    }
+
+    #[test]
+    fn credential_scan_marks_errors_incomplete_retains_candidates_and_never_reads_contents() {
+        let dir = TempDir::new().unwrap();
+        let missing = dir.path().join("does-not-exist");
+
+        // 1. ONLY directory NotFound counts as a clean empty directory.
+        let missing_res = scan_credential_candidates_metadata_only(&missing);
+        assert!(missing_res.complete);
+        assert!(missing_res.candidates.is_empty());
+        assert!(missing_res.warning.is_none());
+
+        // 2. Valid metadata-only scan discovers .token/.cred/.key (even chmod 000 files, proving
+        //    contents are never read) and ignores dotfiles, .tmp, .prev, subdirs, and symlinks.
+        let cred_dir = dir.path().join("credentials");
+        fs::create_dir_all(&cred_dir).unwrap();
+        fs::set_permissions(&cred_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let empty_res = scan_credential_candidates_metadata_only(&cred_dir);
+        assert!(empty_res.complete);
+        assert!(empty_res.candidates.is_empty());
+
+        let alpha = cred_dir.join("alpha.token");
+        let beta = cred_dir.join("beta.cred");
+        let gamma = cred_dir.join("gamma.key");
+        fs::write(&alpha, b"never-read-secret").unwrap();
+        fs::set_permissions(&alpha, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::write(&beta, b"never-read-secret").unwrap();
+        fs::write(&gamma, b"never-read-secret").unwrap();
+        fs::write(cred_dir.join(".hidden.token"), b"ignored").unwrap();
+        fs::write(cred_dir.join("alpha.token.tmp"), b"ignored").unwrap();
+        fs::write(cred_dir.join("alpha.token.prev"), b"ignored").unwrap();
+        fs::write(cred_dir.join("notes.txt"), b"ignored").unwrap();
+        fs::create_dir_all(cred_dir.join("subdir.token")).unwrap();
+        let ext = dir.path().join("ext.token");
+        fs::write(&ext, b"ignored").unwrap();
+        symlink(&ext, cred_dir.join("sym.token")).unwrap();
+
+        let clean_res = scan_credential_candidates_metadata_only(&cred_dir);
+        assert!(clean_res.complete);
+        assert!(clean_res.warning.is_none());
+        assert_eq!(clean_res.candidates, vec!["alpha", "beta", "gamma"]);
+
+        // 3. Mid-iteration read_dir error AND entry symlink_metadata error MUST retain all
+        //    already-discovered candidates while marking complete = false.
+        let iter_err_res = collect_credential_candidates_from_entries(
+            &cred_dir,
+            vec![
+                Ok((alpha.clone(), std::ffi::OsString::from("alpha.token"))),
+                Err(std::io::Error::other("simulated read_dir failure")),
+                Ok((beta.clone(), std::ffi::OsString::from("beta.cred"))),
+            ],
+            |p| fs::symlink_metadata(p),
+        );
+        assert!(!iter_err_res.complete);
+        assert!(iter_err_res.warning.is_some());
+        assert_eq!(iter_err_res.candidates, vec!["alpha", "beta"]);
+
+        let missing_entry = cred_dir.join("vanished.token");
+        let stat_err_res = collect_credential_candidates_from_entries(
+            &cred_dir,
+            vec![
+                Ok((alpha.clone(), std::ffi::OsString::from("alpha.token"))),
+                Ok((
+                    missing_entry.clone(),
+                    std::ffi::OsString::from("vanished.token"),
+                )),
+                Ok((gamma.clone(), std::ffi::OsString::from("gamma.key"))),
+            ],
+            |p| {
+                if p == missing_entry {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "simulated stat failure",
+                    ))
+                } else {
+                    fs::symlink_metadata(p)
+                }
+            },
+        );
+        assert!(!stat_err_res.complete);
+        assert!(stat_err_res.warning.is_some());
+        assert_eq!(stat_err_res.candidates, vec!["alpha", "gamma"]);
+
+        // 4. Non-directory, symlinked, and unreadable cred_dir MUST mark complete = false.
+        let file_cred = dir.path().join("cred-as-file");
+        fs::write(&file_cred, b"not-a-dir").unwrap();
+        let file_res = scan_credential_candidates_metadata_only(&file_cred);
+        assert!(!file_res.complete);
+        assert!(file_res.warning.is_some());
+
+        let sym_cred = dir.path().join("cred-symlink");
+        symlink(&cred_dir, &sym_cred).unwrap();
+        let sym_res = scan_credential_candidates_metadata_only(&sym_cred);
+        assert!(!sym_res.complete);
+        assert!(sym_res.warning.is_some());
+
+        fs::set_permissions(&alpha, fs::Permissions::from_mode(0o600)).unwrap();
+        if unsafe { libc::geteuid() } != 0 {
+            fs::set_permissions(&cred_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            let denied_res = scan_credential_candidates_metadata_only(&cred_dir);
+            fs::set_permissions(&cred_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(!denied_res.complete);
+            assert!(denied_res.warning.is_some());
+        }
+    }
+
+    #[test]
+    fn build_purged_left_in_place_reflects_completeness_and_state_symlink_truthfully() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let repo = dir.path().join("repo");
+        let state_dir = home.join(".local/state/patmat");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let make_env = |st: PathBuf| InstallEnv {
+            home: home.clone(),
+            path_env: "/usr/bin:/bin".to_string(),
+            shim_path: repo.join("scripts/patmat"),
+            repo_root: repo.clone(),
+            binary_path: None,
+            binary_override: None,
+            herdr_config_path: home.join(".config/herdr/config.toml"),
+            herdr_app_home: home.join(".config/herdr-app"),
+            install_state_dir: st.clone(),
+            patmat_config_dir: home.join(".config/patmat"),
+            patmat_state_dir: st,
+            ignored_install_state_dir_env: None,
+            pinned_ref: None,
+            has_herdr: false,
+            has_hc: false,
+            herdr_app_cli: false,
+        };
+
+        let env = make_env(state_dir.clone());
+
+        // 1. Clean empty environment: NO desktop_app_configs false alarm.
+        let clean = build_purged_left_in_place(&env, &[], SnapshotCompleteness::Complete);
+        assert_eq!(clean.len(), 1);
+        assert_eq!(clean[0].category, "repository");
+
+        // 2. Verified active pairings: keep success-state JSON shape (completeness=None, count=Some).
+        let active = build_purged_left_in_place(
+            &env,
+            &["claude-desktop".to_string()],
+            SnapshotCompleteness::Complete,
+        );
+        let d_active = active
+            .iter()
+            .find(|e| e.category == "desktop_app_configs")
+            .unwrap();
+        assert!(d_active.present);
+        assert_eq!(d_active.completeness, None);
+        assert_eq!(d_active.count, Some(1));
+        assert!(d_active.summary.contains("will be purged"));
+
+        // 3. MainDatabaseOnly vs Unavailable emitted accurately with count=None.
+        let wal = build_purged_left_in_place(
+            &env,
+            &["wal-app".to_string()],
+            SnapshotCompleteness::MainDatabaseOnly,
+        );
+        let d_wal = wal
+            .iter()
+            .find(|e| e.category == "desktop_app_configs")
+            .unwrap();
+        assert_eq!(
+            d_wal.completeness,
+            Some(SnapshotCompleteness::MainDatabaseOnly)
+        );
+        assert_eq!(d_wal.count, None);
+
+        let unavail = build_purged_left_in_place(&env, &[], SnapshotCompleteness::Unavailable);
+        let d_unavail = unavail
+            .iter()
+            .find(|e| e.category == "desktop_app_configs")
+            .unwrap();
+        assert!(!d_unavail.present);
+        assert_eq!(
+            d_unavail.completeness,
+            Some(SnapshotCompleteness::Unavailable)
+        );
+        assert_eq!(d_unavail.count, None);
+
+        // 4. Symlinked patmat_state_dir: MUST NOT claim credentials are purged/deleted.
+        let ext_target = dir.path().join("external-state-target");
+        fs::create_dir_all(&ext_target).unwrap();
+        let sym_state = home.join(".local/state/patmat-symlink");
+        symlink(&ext_target, &sym_state).unwrap();
+        let sym_env = make_env(sym_state);
+        for (pairings, comp) in [
+            (
+                vec!["claude-desktop".to_string()],
+                SnapshotCompleteness::Complete,
+            ),
+            (
+                vec!["wal-app".to_string()],
+                SnapshotCompleteness::MainDatabaseOnly,
+            ),
+            (vec![], SnapshotCompleteness::Unavailable),
+        ] {
+            let entries = build_purged_left_in_place(&sym_env, &pairings, comp);
+            let d = entries
+                .iter()
+                .find(|e| e.category == "desktop_app_configs")
+                .expect("expected desktop_app_configs entry");
+            assert!(
+                !d.summary.contains("will be purged") && !d.summary.contains("will be deleted"),
+                "symlink state_dir summary must not claim credentials are deleted/purged: {}",
+                d.summary
+            );
+            assert!(
+                d.summary.contains("symlink")
+                    && d.summary.contains("unlinked")
+                    && d.summary.contains("preserved"),
+                "symlink state_dir summary must clarify unlink & target preservation: {}",
+                d.summary
+            );
+        }
+
+        // 5. Regular patmat_state_dir with nested `credentials` symlink: MUST distinguish
+        //    purging local state from unlinking the credentials symlink (external target outside
+        //    state dir preserved), and NEVER claim pairing credentials will be purged/deleted.
+        let ext_creds = dir.path().join("external-creds-target");
+        fs::create_dir_all(&ext_creds).unwrap();
+        let nested_state = home.join(".local/state/patmat-nested-cred-sym");
+        fs::create_dir_all(&nested_state).unwrap();
+        symlink(&ext_creds, nested_state.join("credentials")).unwrap();
+        let nested_env = make_env(nested_state);
+        for (pairings, comp) in [
+            (
+                vec!["claude-desktop".to_string()],
+                SnapshotCompleteness::Complete,
+            ),
+            (
+                vec!["wal-app".to_string()],
+                SnapshotCompleteness::MainDatabaseOnly,
+            ),
+            (vec![], SnapshotCompleteness::Unavailable),
+        ] {
+            let entries = build_purged_left_in_place(&nested_env, &pairings, comp);
+            let d = entries
+                .iter()
+                .find(|e| e.category == "desktop_app_configs")
+                .expect("expected desktop_app_configs entry");
+            assert!(
+                !d.summary.contains("pairing credentials will be purged")
+                    && !d.summary.contains("will be deleted"),
+                "nested credentials symlink summary must not claim pairing credentials are purged/deleted: {}",
+                d.summary
+            );
+            assert!(
+                d.summary.contains("local state directory will be purged")
+                    && d.summary.contains("credentials symlink is unlinked only")
+                    && d.summary
+                        .contains("outside the state directory is preserved"),
+                "nested credentials symlink summary must distinguish local state purge vs external credentials preservation: {}",
+                d.summary
+            );
+            let next = d.next_step.as_deref().unwrap_or_default();
+            assert!(
+                next.contains("external credentials target directory")
+                    && next.contains("outside the state directory")
+                    && next.contains("patmat-manage"),
+                "nested credentials symlink next_step must mention external credentials target & patmat-manage: {next}"
+            );
+        }
+    }
+}

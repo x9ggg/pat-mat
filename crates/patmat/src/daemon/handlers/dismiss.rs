@@ -10,17 +10,24 @@
 //!   peers or unrelated work.
 
 use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_core::evidence::ManagedTurnState;
 use patmat_core::identity::{HostKind, Incarnation};
 use patmat_core::ids::{IdKind, is_id};
 use patmat_host::herdr::{
     HERDR_SPAWN_TERMINAL_KIND, HERDR_SPAWN_TERMINAL_SOURCE, herdr_codex_spawn_terminal_incarnation,
 };
-use patmat_host::{DismissSpec, HostAddress, HostAgent, VerifiedInstance};
+use patmat_host::{
+    DismissSpec, HostAdapter, HostAddress, HostAgent, TransientLiveAgent, VerifiedInstance,
+    WorkspaceSession,
+};
 use patmat_proto::{DismissArgs, DismissResult, OrdinaryParams, RpcError, rpc_code};
 use patmat_store::{InstanceRecord, OperationReservation};
 use serde_json::{Value, json};
 
-use crate::daemon::handlers::ask::project_codex_caller_identity;
+use crate::daemon::handlers::ask::project_codex_caller_identity_with_rule;
+use crate::daemon::handlers::card::load_patmat_config_or_warn;
+use crate::daemon::handlers::me::live_agent_matches_instance;
+use crate::daemon::handlers::who::collect_preserved_live_panes;
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
 
@@ -195,7 +202,8 @@ pub fn handle_dismiss(
         let caller_lock = state.instance_locks.lock_for(&caller_rec.instance_id);
         let _caller_guard = caller_lock.lock().unwrap_or_else(|e| e.into_inner());
         let prev_name = caller_agent.name.clone();
-        caller_agent = project_codex_caller_identity(
+        let (cfg, _) = load_patmat_config_or_warn(&state.paths);
+        caller_agent = project_codex_caller_identity_with_rule(
             adapter,
             host_kind,
             &caller.session,
@@ -204,6 +212,7 @@ pub fn handle_dismiss(
             &caller_incarnation,
             &parsed.caller,
             now,
+            cfg.naming.default_full_name,
         )
         .map_err(|e| RpcError::application(&e))?;
         if caller_agent.name != prev_name {
@@ -229,15 +238,38 @@ pub fn handle_dismiss(
         ReplacedPreTurnChild { pane_id: String },
     }
 
-    let resolved_target = {
+    let (resolved_target, archived_during_reconcile) = {
         let sess_lock = state.session_reconcile_lock(&caller.session);
         let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-        let roster = adapter
-            .roster(&caller.session, now)
+        let snapshot = adapter
+            .roster_snapshot(&caller.session, now)
             .map_err(|e| RpcError::application(&e))?;
-        let target_agent = resolve_dismiss_target(&roster, target_input, host_kind)
-            .map_err(|e| RpcError::application(&e))?;
+        let roster = snapshot.agents;
+        let target_agent = match resolve_dismiss_target(&roster, target_input, host_kind) {
+            Ok(agent) => agent,
+            Err(resolve_err)
+                if host_kind == HostKind::Hc
+                    && is_roster_absence_dismiss_error(&resolve_err, &roster, target_input) =>
+            {
+                try_resolve_hc_transient_dismiss_target(
+                    state,
+                    adapter,
+                    &caller.session,
+                    &sess_rec.session_id,
+                    &caller_rec.instance_id,
+                    &caller_pane,
+                    target_input,
+                    parsed.args.force,
+                    &roster,
+                    &snapshot.transient_live,
+                    now,
+                    resolve_err,
+                )
+                .map_err(|e| RpcError::application(&e))?
+            }
+            Err(e) => return Err(RpcError::application(&e)),
+        };
 
         if let Some(child_incarnation) = target_agent
             .identity_verified
@@ -245,8 +277,8 @@ pub fn handle_dismiss(
             .flatten()
         {
             let mut store = state.store();
-            let child_rec = store
-                .reconcile_instance(
+            let (child_rec, archived) = store
+                .reconcile_instance_with_archived_turns(
                     &sess_rec.session_id,
                     &target_agent.pane_id,
                     &target_agent.kind,
@@ -256,7 +288,10 @@ pub fn handle_dismiss(
                     random_16,
                 )
                 .map_err(|e| RpcError::application(&e))?;
-            ResolvedDismissTarget::Live(Box::new((target_agent, child_incarnation, child_rec)))
+            (
+                ResolvedDismissTarget::Live(Box::new((target_agent, child_incarnation, child_rec))),
+                archived,
+            )
         } else if let Some(placeholder_inc) = (host_kind == HostKind::Herdr)
             .then(|| herdr_codex_spawn_terminal_incarnation(&target_agent))
             .flatten()
@@ -278,7 +313,14 @@ pub fn handle_dismiss(
                         .map_err(|e| RpcError::application(&e))?
                         .is_some();
                     if has_active_rel {
-                        ResolvedDismissTarget::Live(Box::new((target_agent, placeholder_inc, inst)))
+                        (
+                            ResolvedDismissTarget::Live(Box::new((
+                                target_agent,
+                                placeholder_inc,
+                                inst,
+                            ))),
+                            Vec::new(),
+                        )
                     } else {
                         return Err(RpcError::application(
                             &PatmatError::new(
@@ -299,45 +341,59 @@ pub fn handle_dismiss(
                     // Never auto-escalate to `end_spawn_relation`, never delete historical
                     // parent-child evidence, and never swallow `end_instance` or ownership query
                     // failures.
-                    let end_res = store.end_instance(&inst.instance_id, now);
+                    let end_res = store
+                        .end_instance_archive_turns_and_release_reservation(&inst.instance_id, now);
+                    if end_res.is_ok() {
+                        state.prompts.observe_unblocked(&inst.instance_id, now);
+                    }
                     let owned_prior_res = store.has_replaced_child_on_pane(
                         &sess_rec.session_id,
                         &target_agent.pane_id,
                         &caller_rec.instance_id,
                         "",
                     );
-                    if let Err(end_err) = end_res {
-                        let msg = match owned_prior_res {
-                            Ok(true) => format!(
-                                "{target_input} at {} is a replacement instance (stale_instance) and was not closed, but failed to mark prior stale instance {} ended: {}",
-                                target_agent.pane_id, inst.instance_id, end_err.message
-                            ),
-                            Ok(false) => format!(
-                                "{target_input} at {} changed incarnation and was not closed, but failed to mark prior stale instance {} ended: {}",
-                                target_agent.pane_id, inst.instance_id, end_err.message
-                            ),
-                            Err(query_err) => format!(
-                                "{target_input} at {} changed incarnation and was not closed, but failed to mark prior stale instance {} ended ({}) and failed to verify prior ownership ({})",
-                                target_agent.pane_id,
-                                inst.instance_id,
-                                end_err.message,
-                                query_err.message
-                            ),
-                        };
-                        return Err(RpcError::application(
-                            &PatmatError::new(ErrorCode::StoreFailure, msg)
-                                .with_stage("store")
-                                .with_host(host_kind.as_str())
-                                .with_target(&target_agent.pane_id)
-                                .with_operation_id(&operation_id),
-                        ));
-                    }
+                    let archived = match end_res {
+                        Ok(a) => a,
+                        Err(end_err) => {
+                            let msg = match owned_prior_res {
+                                Ok(true) => format!(
+                                    "{target_input} at {} is a replacement instance (stale_instance) and was not closed, but failed to mark prior stale instance {} ended: {}",
+                                    target_agent.pane_id, inst.instance_id, end_err.message
+                                ),
+                                Ok(false) => format!(
+                                    "{target_input} at {} changed incarnation and was not closed, but failed to mark prior stale instance {} ended: {}",
+                                    target_agent.pane_id, inst.instance_id, end_err.message
+                                ),
+                                Err(query_err) => format!(
+                                    "{target_input} at {} changed incarnation and was not closed, but failed to mark prior stale instance {} ended ({}) and failed to verify prior ownership ({})",
+                                    target_agent.pane_id,
+                                    inst.instance_id,
+                                    end_err.message,
+                                    query_err.message
+                                ),
+                            };
+                            return Err(RpcError::application(
+                                &PatmatError::new(ErrorCode::StoreFailure, msg)
+                                    .with_stage("store")
+                                    .with_host(host_kind.as_str())
+                                    .with_target(&target_agent.pane_id)
+                                    .with_operation_id(&operation_id),
+                            ));
+                        }
+                    };
                     let owned_prior = owned_prior_res.map_err(|e| RpcError::application(&e))?;
                     if owned_prior {
-                        ResolvedDismissTarget::ReplacedPreTurnChild {
-                            pane_id: target_agent.pane_id.clone(),
-                        }
+                        (
+                            ResolvedDismissTarget::ReplacedPreTurnChild {
+                                pane_id: target_agent.pane_id.clone(),
+                            },
+                            archived,
+                        )
                     } else {
+                        drop(store);
+                        for ask_id in archived {
+                            state.waiters.notify_ask(&ask_id);
+                        }
                         return Err(RpcError::application(
                             &PatmatError::new(
                                 ErrorCode::NotParent,
@@ -361,9 +417,12 @@ pub fn handle_dismiss(
                     )
                     .map_err(|e| RpcError::application(&e))?;
                 if owned_prior {
-                    ResolvedDismissTarget::ReplacedPreTurnChild {
-                        pane_id: target_agent.pane_id.clone(),
-                    }
+                    (
+                        ResolvedDismissTarget::ReplacedPreTurnChild {
+                            pane_id: target_agent.pane_id.clone(),
+                        },
+                        Vec::new(),
+                    )
                 } else {
                     return Err(RpcError::application(
                         &PatmatError::new(
@@ -394,6 +453,9 @@ pub fn handle_dismiss(
             ));
         }
     };
+    for ask_id in archived_during_reconcile {
+        state.waiters.notify_ask(&ask_id);
+    }
 
     let (target_agent, child_incarnation, child_rec) = match resolved_target {
         ResolvedDismissTarget::Live(boxed) => *boxed,
@@ -647,6 +709,32 @@ pub fn handle_dismiss(
             && child_inst_live.incarnation_value == child_incarnation.value
     };
     if !live_child_matches {
+        // SPEC-W5-A: if an `hc` child entered a foreground command right between target discovery
+        // and pre-kill `inspect`, return an accurate `child_working` (default) or
+        // `identity_unverified` (`--force`) diagnosis and NEVER kill without verified incarnation!
+        if host_kind == HostKind::Hc && !live_child.listed {
+            if let Ok(snap) = adapter.roster_snapshot(&caller.session, now_utc_ms()) {
+                let is_preserved = {
+                    let store = state.store();
+                    collect_preserved_live_panes(
+                        &store,
+                        HostKind::Hc,
+                        &sess_rec.session_id,
+                        &snap.agents,
+                        &snap.transient_live,
+                    )
+                    .ok()
+                    .is_some_and(|panes| panes.iter().any(|p| p == &target_agent.pane_id))
+                };
+                if is_preserved {
+                    return Err(fail_op(hc_transient_dismiss_error(
+                        target_input,
+                        &target_agent.pane_id,
+                        parsed.args.force,
+                    )));
+                }
+            }
+        }
         return Err(fail_op(
             PatmatError::new(
                 ErrorCode::StaleInstance,
@@ -673,6 +761,34 @@ pub fn handle_dismiss(
             .with_host(host_kind.as_str())
             .with_target(target_input),
         ));
+    }
+
+    // #29 / ADR 0006: protect a managed turn currently in `stopping` from non-`--force` dismiss so
+    // an in-flight `stop` confirmation finishes cleanly (or `--force` explicitly closes and
+    // archives `stopping -> closed(exited)` with waiter wakeup).
+    if !parsed.args.force {
+        let open_turn = {
+            let store = state.store();
+            store.get_open_managed_turn(&child_rec.instance_id)
+        }
+        .map_err(fail_op)?;
+        if let Some(mt) = open_turn {
+            if mt.state == ManagedTurnState::Stopping {
+                return Err(fail_op(
+                    PatmatError::new(
+                        ErrorCode::ChildWorking,
+                        format!(
+                            "{target_input} is currently stopping turn {} (ask {}). Wait for stop to finish before dismissing, or add --force to close it immediately.",
+                            mt.turn, mt.ask_id
+                        ),
+                    )
+                    .with_stage("protection")
+                    .with_host(host_kind.as_str())
+                    .with_target(target_input)
+                    .with_request_id(&mt.ask_id),
+                ));
+            }
+        }
     }
 
     // On hc, corroborate native parent if reported and non-empty so a host contradiction aborts.
@@ -775,18 +891,18 @@ pub fn handle_dismiss(
     let outcome_json = serde_json::to_string(&result)
         .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
 
-    // 8. Mark the relation and child instance ended after confirmed termination (Q24 step 8).
-    //    If persistence fails after confirmed host closure, surface `StoreFailure` explicitly and
-    //    leave `operations.state = 'pending'` so replay reports `OperationUnknown` with zero
-    //    automatic re-close attempts.
-    {
+    // 8. Mark the relation and child instance ended AND atomically archive any open managed turns
+    //    as `closed(exited)` after confirmed termination (Q24 step 8 + #27), then wake blocked
+    //    waiters immediately after releasing SQLite lock.
+    let end_now = now_utc_ms();
+    let archived_asks = {
         let mut store = state.store();
         store
-            .end_spawn_relation(
+            .end_spawn_relation_archive_turns_and_release_reservation(
                 &child_rec.instance_id,
                 &operation_id,
                 &outcome_json,
-                now_utc_ms(),
+                end_now,
             )
             .map_err(|e| {
                 RpcError::application(
@@ -805,7 +921,13 @@ pub fn handle_dismiss(
                         "Inspect the roster before taking further action; do not automatically retry closing.",
                     ),
                 )
-            })?;
+            })?
+    };
+    state
+        .prompts
+        .observe_unblocked(&child_rec.instance_id, end_now);
+    for ask_id in archived_asks {
+        state.waiters.notify_ask(&ask_id);
     }
 
     serde_json::to_value(result).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
@@ -820,7 +942,7 @@ fn finish_dismiss_op_err(
     op_state: &str,
     mut err: PatmatError,
 ) -> RpcError {
-    let err_json = serde_json::to_string(&err).ok();
+    let err_json = Some(err.to_persisted_json().to_string());
     let finish_res = {
         let mut store = state.store();
         store.finish_operation(
@@ -971,6 +1093,256 @@ fn resolve_dismiss_target(
     .with_stage("resolution")
     .with_host(host.as_str())
     .with_target(target))
+}
+
+fn hc_transient_dismiss_error(target_input: &str, pane_id: &str, force: bool) -> PatmatError {
+    if force {
+        PatmatError::new(
+            ErrorCode::IdentityUnverified,
+            format!(
+                "{target_input} ({pane_id}) is currently executing a foreground command on hc and its live agent incarnation cannot be verified; refusing to close even with --force."
+            ),
+        )
+        .with_stage("identity")
+        .with_host("hc")
+        .with_target(target_input)
+        .with_next_step(format!(
+            "Wait for the foreground command on {target_input} to finish or interrupt it with `patmat stop {target_input}`, then retry `patmat dismiss {target_input}`."
+        ))
+    } else {
+        PatmatError::new(
+            ErrorCode::ChildWorking,
+            format!(
+                "{target_input} ({pane_id}) is still working (executing a foreground command on hc; live agent identity is temporarily masked). Wait for it to finish before dismissing, or interrupt it with `patmat stop {target_input}`."
+            ),
+        )
+        .with_stage("protection")
+        .with_host("hc")
+        .with_target(target_input)
+        .with_next_step(format!(
+            "Wait for the foreground command on {target_input} to finish, or interrupt it with `patmat stop {target_input}` before dismissing."
+        ))
+    }
+}
+
+fn is_roster_absence_dismiss_error(
+    err: &PatmatError,
+    roster: &[HostAgent],
+    target_input: &str,
+) -> bool {
+    if err.code == ErrorCode::TargetNotFound {
+        return true;
+    }
+    if err.code == ErrorCode::StaleInstance {
+        if let Some((_, pane)) = target_input.split_once('@') {
+            return !roster.iter().any(|a| a.pane_id == pane);
+        }
+    }
+    false
+}
+
+fn matches_transient_dismiss_selector(
+    inst: &InstanceRecord,
+    live: Option<&HostAgent>,
+    selector: &str,
+) -> bool {
+    if let Some((name_part, pane_part)) = selector.split_once('@') {
+        if inst.pane_id != pane_part {
+            return false;
+        }
+        return inst.current_name.as_deref() == Some(name_part)
+            || live.and_then(|a| a.name.as_deref()) == Some(name_part);
+    }
+    if inst.pane_id == selector || inst.current_name.as_deref() == Some(selector) {
+        return true;
+    }
+    if let Some(a) = live {
+        if a.name.as_deref() == Some(selector)
+            || a.raw.pointer("/tokens/short").and_then(Value::as_str) == Some(selector)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// SPEC-W5-A: When `hc` briefly masks a live sub-agent behind a foreground command, recover
+/// diagnosis ONLY from daemon-recorded active `spawn_relations` corroborated by
+/// `collect_preserved_live_panes` (PID start-time + process-tree ancestry or incarnation).
+///
+/// - Never holds `store()` across any `adapter.inspect()` call.
+/// - Never authorizes dismissal for non-parents (`NotParent`, exit 9, zero kills).
+/// - Never allows closing an unlisted/unverified terminal EVEN WITH `--force`.
+#[allow(clippy::too_many_arguments)]
+fn try_resolve_hc_transient_dismiss_target(
+    state: &DaemonState,
+    adapter: &dyn HostAdapter,
+    session: &WorkspaceSession,
+    sess_id: &str,
+    caller_instance_id: &str,
+    caller_pane: &str,
+    target_input: &str,
+    force: bool,
+    roster: &[HostAgent],
+    transient_live: &[TransientLiveAgent],
+    now: i64,
+    fallback_err: PatmatError,
+) -> Result<HostAgent, PatmatError> {
+    if transient_live.is_empty() {
+        return Err(fallback_err);
+    }
+
+    let (caller_preserved, other_preserved, other_parent_by_selector) = {
+        let store = state.store();
+        let preserved_panes =
+            collect_preserved_live_panes(&store, HostKind::Hc, sess_id, roster, transient_live)?;
+        if preserved_panes.is_empty() {
+            return Err(fallback_err);
+        }
+        let active_rels = store.list_active_spawn_relations_in_session(sess_id)?;
+        let mut caller_insts = Vec::new();
+        let mut other_insts = Vec::new();
+        for (rel, inst) in active_rels {
+            if inst.ended_at.is_some() || !preserved_panes.iter().any(|p| p == &inst.pane_id) {
+                continue;
+            }
+            if rel.parent_instance_id == caller_instance_id {
+                caller_insts.push(inst);
+            } else {
+                other_insts.push(inst);
+            }
+        }
+        let other_sel =
+            store.other_parent_owns_child_selector(caller_instance_id, sess_id, target_input)?;
+        (caller_insts, other_insts, other_sel)
+    };
+
+    // 1. Check caller's own verified active preserved children (NO `store()` held across inspect!).
+    let mut caller_matches: Vec<(InstanceRecord, Option<HostAgent>)> = Vec::new();
+    for inst in caller_preserved {
+        if matches_transient_dismiss_selector(&inst, None, target_input) {
+            caller_matches.push((inst, None));
+            continue;
+        }
+        if let Ok(live) = adapter.inspect(
+            &HostAddress {
+                session: session.clone(),
+                pane_id: inst.pane_id.clone(),
+            },
+            now,
+        ) {
+            if matches_transient_dismiss_selector(&inst, Some(&live), target_input) {
+                caller_matches.push((inst, Some(live)));
+            }
+        }
+    }
+
+    if caller_matches.len() > 1 {
+        return Err(PatmatError::new(
+            ErrorCode::AmbiguousTarget,
+            format!(
+                "multiple agents match {target_input}; use fullname@pane or a pane id from patmat who --json"
+            ),
+        )
+        .with_stage("resolution")
+        .with_host("hc")
+        .with_target(target_input));
+    }
+
+    if let Some((inst, cached_live)) = caller_matches.into_iter().next() {
+        let live = match cached_live {
+            Some(a) => a,
+            None => adapter
+                .inspect(
+                    &HostAddress {
+                        session: session.clone(),
+                        pane_id: inst.pane_id.clone(),
+                    },
+                    now_utc_ms(),
+                )
+                .map_err(|e| {
+                    if e.code == ErrorCode::TargetNotFound {
+                        PatmatError::new(
+                            ErrorCode::TargetGone,
+                            format!("{target_input} ({}) is already gone.", inst.pane_id),
+                        )
+                        .with_stage("dismiss")
+                        .with_host("hc")
+                        .with_target(&inst.pane_id)
+                    } else {
+                        e
+                    }
+                })?,
+        };
+
+        if let Some(native_parent) = live
+            .raw
+            .get("tokens")
+            .and_then(|t| t.get("parent"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            if native_parent != caller_pane {
+                return Err(PatmatError::new(
+                    ErrorCode::NotParent,
+                    format!(
+                        "{target_input} is not a sub-agent you started (host parent={native_parent}, caller={caller_pane})."
+                    ),
+                )
+                .with_stage("authorization")
+                .with_host("hc")
+                .with_target(target_input));
+            }
+        }
+
+        // Only continue to closure if live inspection confirms the exact verified agent returned!
+        if live_agent_matches_instance(HostKind::Hc, &live, &inst) {
+            return Ok(live);
+        }
+
+        // Still transiently masked behind a foreground command -> refuse to kill EVEN with `--force`!
+        return Err(hc_transient_dismiss_error(
+            target_input,
+            &inst.pane_id,
+            force,
+        ));
+    }
+
+    // 2. Non-parent probing another parent's preserved transient child -> fail closed `NotParent`!
+    let mut is_other_parent_child = other_parent_by_selector;
+    if !is_other_parent_child {
+        for inst in other_preserved {
+            if matches_transient_dismiss_selector(&inst, None, target_input) {
+                is_other_parent_child = true;
+                break;
+            }
+            if let Ok(live) = adapter.inspect(
+                &HostAddress {
+                    session: session.clone(),
+                    pane_id: inst.pane_id.clone(),
+                },
+                now,
+            ) {
+                if matches_transient_dismiss_selector(&inst, Some(&live), target_input) {
+                    is_other_parent_child = true;
+                    break;
+                }
+            }
+        }
+    }
+    if is_other_parent_child {
+        return Err(PatmatError::new(
+            ErrorCode::NotParent,
+            format!(
+                "{target_input} is not a sub-agent you started; only the agent that started it, or the user, can close it."
+            ),
+        )
+        .with_stage("authorization")
+        .with_host("hc")
+        .with_target(target_input));
+    }
+
+    Err(fallback_err)
 }
 
 fn format_candidates(agents: &[&HostAgent]) -> String {
