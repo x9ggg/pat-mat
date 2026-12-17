@@ -918,6 +918,68 @@ pub fn resolve_spawn_with_preset(
     host: HostKind,
     config_path: Option<&str>,
 ) -> Result<SpawnPresetPlan, PatmatError> {
+    resolve_preset_for_scope(
+        cfg,
+        PresetScope::Sub,
+        preset_name,
+        explicit_kind,
+        explicit_name,
+        explicit_role,
+        explicit_cwd,
+        cli_extra_args,
+        host,
+        config_path,
+    )
+}
+
+/// Resolve a named Main Agent preset (`PresetScope::Main`: built-in `main`, `[main]`, or
+/// `[main.presets.<name>]`) + explicit overrides into a validated [`SpawnPresetPlan`] for
+/// `start_agent` (Phase 3 Issue #36).
+///
+/// Enforces:
+/// - Preset exists and has `scope == PresetScope::Main` (sub-agent presets cannot be passed to `start_agent`).
+/// - Effective `kind` is normalized and allowed (`dsh` -> `ClientUnsupported` exit 12; shells -> `UnsupportedKind` exit 2).
+/// - Runtime CLI `-- <extra>` overrides NEVER weaken the preset's safety baseline.
+/// - Explicit `--cwd`, `--name`, `--role`, `<kind>`, and `-- <args>` override preset defaults cleanly.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_main_agent_with_preset(
+    cfg: &PatmatConfig,
+    preset_name: &str,
+    explicit_kind: Option<&str>,
+    explicit_name: Option<&str>,
+    explicit_role: Option<&str>,
+    explicit_cwd: Option<&str>,
+    cli_extra_args: &[String],
+    host: HostKind,
+    config_path: Option<&str>,
+) -> Result<SpawnPresetPlan, PatmatError> {
+    resolve_preset_for_scope(
+        cfg,
+        PresetScope::Main,
+        preset_name,
+        explicit_kind,
+        explicit_name,
+        explicit_role,
+        explicit_cwd,
+        cli_extra_args,
+        host,
+        config_path,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_preset_for_scope(
+    cfg: &PatmatConfig,
+    expected_scope: PresetScope,
+    preset_name: &str,
+    explicit_kind: Option<&str>,
+    explicit_name: Option<&str>,
+    explicit_role: Option<&str>,
+    explicit_cwd: Option<&str>,
+    cli_extra_args: &[String],
+    host: HostKind,
+    config_path: Option<&str>,
+) -> Result<SpawnPresetPlan, PatmatError> {
     let (resolved_list, issues) = resolve_and_validate_presets(cfg);
     if issues
         .iter()
@@ -926,21 +988,34 @@ pub fn resolve_spawn_with_preset(
         return Err(ConfigError { issues }.to_patmat_error(config_path));
     }
 
+    let (scope_label, list_cmd, example_usage) = match expected_scope {
+        PresetScope::Sub => (
+            "sub-agent",
+            "patmat presets --scope sub",
+            "patmat spawn codex --preset",
+        ),
+        PresetScope::Main => (
+            "Main Agent",
+            "patmat presets --scope main",
+            "patmat manage start --host herdr --cwd <dir> codex --preset",
+        ),
+    };
+
     let trimmed_name = preset_name.trim();
     if trimmed_name.is_empty() {
         return Err(
             PatmatError::new(ErrorCode::InvalidArgument, "Preset name must not be empty.")
                 .with_stage("validation")
-                .with_next_step(
-                    "Run `patmat presets --scope sub` to list available sub-agent presets.",
-                ),
+                .with_next_step(format!(
+                    "Run `{list_cmd}` to list available {scope_label} presets."
+                )),
         );
     }
 
     let Some(preset) = resolved_list.iter().find(|p| p.name == trimmed_name) else {
         let available: Vec<&str> = resolved_list
             .iter()
-            .filter(|p| p.scope == PresetScope::Sub)
+            .filter(|p| p.scope == expected_scope)
             .map(|p| p.name.as_str())
             .collect();
         return Err(PatmatError::new(
@@ -951,24 +1026,37 @@ pub fn resolve_spawn_with_preset(
         .with_recovery(ErrorRecovery::NeedsUser)
         .with_retry_safe(false)
         .with_next_step(format!(
-            "Available sub-agent presets: {}. Run `patmat presets` to inspect or configure ~/.config/patmat/config.toml.",
+            "Available {scope_label} presets: {}. Run `{list_cmd}` to inspect or configure ~/.config/patmat/config.toml.",
             available.join(", ")
         )));
     };
 
-    if preset.scope != PresetScope::Sub {
-        return Err(PatmatError::new(
-            ErrorCode::InvalidArgument,
-            format!(
-                "Preset '{}' has scope '{}' and is intended for Main Agent sessions, not sub-agent spawn.",
-                preset.name,
-                preset.scope.as_str()
+    if preset.scope != expected_scope {
+        let (msg, next_step) = match expected_scope {
+            PresetScope::Sub => (
+                format!(
+                    "Preset '{}' has scope '{}' and is intended for Main Agent sessions, not sub-agent spawn.",
+                    preset.name,
+                    preset.scope.as_str()
+                ),
+                "Choose a sub-agent preset (e.g. `patmat spawn --preset review` or `patmat spawn --preset implement`) or run `patmat presets --scope sub`."
+                    .to_string(),
             ),
-        )
-        .with_stage("validation")
-        .with_recovery(ErrorRecovery::NeedsUser)
-        .with_retry_safe(false)
-        .with_next_step("Choose a sub-agent preset (e.g. `patmat spawn --preset review` or `patmat spawn --preset implement`) or run `patmat presets --scope sub`."));
+            PresetScope::Main => (
+                format!(
+                    "Preset '{}' has scope '{}' and is intended for sub-agent spawn, not independent Main Agent start.",
+                    preset.name,
+                    preset.scope.as_str()
+                ),
+                "Choose a Main Agent preset (e.g. `--preset main` or `[main.presets.<name>]`) or run `patmat presets --scope main`."
+                    .to_string(),
+            ),
+        };
+        return Err(PatmatError::new(ErrorCode::InvalidArgument, msg)
+            .with_stage("validation")
+            .with_recovery(ErrorRecovery::NeedsUser)
+            .with_retry_safe(false)
+            .with_next_step(next_step));
     }
 
     // 1. Resolve and validate effective CLI kind (explicit `<kind>` overrides preset's `kind`).
@@ -980,7 +1068,7 @@ pub fn resolve_spawn_with_preset(
             PatmatError::new(
                 ErrorCode::InvalidArgument,
                 format!(
-                    "Preset '{}' does not specify a CLI kind; pass `<kind>` explicitly (e.g. `patmat spawn codex --preset {}`).",
+                    "Preset '{}' does not specify a CLI kind; pass `<kind>` explicitly (e.g. `{example_usage} {}`).",
                     preset.name, preset.name
                 ),
             )
@@ -2561,5 +2649,125 @@ kind = "kimi-cli"
         assert!(kr.allowed);
         assert_eq!(kr.installed, Some(true));
         assert_eq!(kr.verified, Some(false));
+    }
+
+    #[test]
+    fn resolve_main_agent_with_preset_accepts_main_scope_and_rejects_sub_scope() {
+        let cfg = parse_config_toml(
+            r#"
+[main]
+model = "o3"
+
+[main.presets.backend]
+kind = "codex"
+role = "backend lead"
+cwd = "/tmp/backend"
+name = "Backend"
+args = ["--search"]
+
+[main.presets.backend.after_start]
+mode = "first_prompt_prefix"
+text = "Always include file paths."
+"#,
+        )
+        .unwrap();
+
+        // Built-in `main` preset requires explicit kind if `[main]` sets no kind.
+        let missing_kind = resolve_main_agent_with_preset(
+            &cfg,
+            "main",
+            None,
+            None,
+            None,
+            Some("/tmp/work"),
+            &[],
+            HostKind::Herdr,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(missing_kind.code, ErrorCode::InvalidArgument);
+
+        let main_plan = resolve_main_agent_with_preset(
+            &cfg,
+            "main",
+            Some("codex"),
+            None,
+            None,
+            Some("/tmp/work"),
+            &[],
+            HostKind::Herdr,
+            None,
+        )
+        .unwrap();
+        assert_eq!(main_plan.canonical_kind, "codex");
+        assert_eq!(
+            main_plan.effective_args,
+            vec!["-c", "check_for_update_on_startup=false", "-m", "o3"]
+        );
+
+        // Named `[main.presets.backend]` preset carries kind, role, cwd, display_name, args, after_start.
+        let backend = resolve_main_agent_with_preset(
+            &cfg,
+            "backend",
+            None,
+            None,
+            None,
+            None,
+            &[],
+            HostKind::Hc,
+            None,
+        )
+        .unwrap();
+        assert_eq!(backend.canonical_kind, "codex");
+        assert_eq!(backend.role.as_deref(), Some("backend lead"));
+        assert_eq!(backend.cwd.as_deref(), Some("/tmp/backend"));
+        assert_eq!(backend.display_name.as_deref(), Some("Backend"));
+        assert_eq!(
+            backend.effective_args,
+            vec![
+                "--no-daemon",
+                "-c",
+                "check_for_update_on_startup=false",
+                "--search"
+            ]
+        );
+        assert_eq!(
+            backend.after_start.as_ref().map(|a| a.text.as_str()),
+            Some("Always include file paths.")
+        );
+
+        // Sub-agent preset (`review`, `implement`) MUST be rejected for Main Agent start.
+        for sub_name in ["review", "implement"] {
+            let err = resolve_main_agent_with_preset(
+                &cfg,
+                sub_name,
+                None,
+                None,
+                None,
+                Some("/tmp/work"),
+                &[],
+                HostKind::Herdr,
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidArgument);
+            assert!(err.message.contains("sub-agent"));
+        }
+
+        // `dsh` kind MUST return `ClientUnsupported` (exit 12; belongs to #45).
+        let dsh_err = resolve_main_agent_with_preset(
+            &cfg,
+            "main",
+            Some("dsh"),
+            None,
+            None,
+            Some("/tmp/work"),
+            &[],
+            HostKind::Herdr,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(dsh_err.code, ErrorCode::ClientUnsupported);
+        assert_eq!(dsh_err.exit_code, 12);
     }
 }

@@ -66,6 +66,8 @@ pub enum Method {
     ListAgents,
     AskAgent,
     SendMessage,
+    StartAgent,
+    RenameAgent,
     ListTasks,
     Selftest,
 }
@@ -100,6 +102,8 @@ impl Method {
         Method::ListAgents,
         Method::AskAgent,
         Method::SendMessage,
+        Method::StartAgent,
+        Method::RenameAgent,
         Method::ListTasks,
         Method::Selftest,
     ];
@@ -134,6 +138,8 @@ impl Method {
             Method::ListAgents => "list_agents",
             Method::AskAgent => "ask_agent",
             Method::SendMessage => "send_message",
+            Method::StartAgent => "start_agent",
+            Method::RenameAgent => "rename_agent",
             Method::ListTasks => "list_tasks",
             Method::Selftest => "selftest",
         }
@@ -353,6 +359,9 @@ pub mod capability {
     /// Daemon supports optional loopback-only local network entry with bearer token, Host/Origin,
     /// and body-size enforcement (`#48`).
     pub const LOOPBACK_HTTP_V1: &str = "transport.loopback_http.v1";
+    /// Daemon supports full-management independent Main Agent launch (`start_agent`) and
+    /// Main-Agent-only safe rename (`rename_agent`) (`#36`).
+    pub const MANAGEMENT_START_RENAME_V1: &str = "management.start_rename.v1";
 }
 
 /// Capabilities actively supported and advertised by this daemon build.
@@ -382,6 +391,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     capability::SHARED_TURNS_RESULTS_V1,
     capability::RESTRICTED_RELAY_V1,
     capability::LOOPBACK_HTTP_V1,
+    capability::MANAGEMENT_START_RENAME_V1,
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2380,6 +2390,8 @@ pub enum ManageCliOperation {
     Connections,
     Ask { args: AskArgs },
     SendMessage { args: SendMessageArgs },
+    StartAgent { args: StartAgentArgs },
+    RenameAgent { args: RenameAgentArgs },
     ListTasks { args: ListTasksArgs },
     Result { args: GetResultArgs },
     Pair { args: ManagePairArgs },
@@ -2804,6 +2816,200 @@ pub struct SendMessageParams {
     pub operation_id: String,
     pub auth: ManagementAuth,
     pub args: SendMessageArgs,
+}
+
+/// Arguments for full-management independent Main Agent launch (`start_agent`, Phase 3 #36).
+///
+/// Launches a standalone Main Agent (NOT a parent's sub-agent) on the selected host, workspace
+/// session, directory, CLI or Main Agent preset, name, and optional first prompt.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartAgentArgs {
+    /// Target host (`herdr` or `hc`; `dsh` returns `client_unsupported` exit 12 — belongs to #45).
+    pub host: String,
+    /// Optional workspace session name or `session_id` on `host`.
+    /// Required when multiple running sessions exist on `host`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// Working directory (absolute existing directory) for the new Main Agent.
+    /// Optional only when a Main Agent preset supplies `cwd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Explicit CLI kind (`claude`, `codex`, `kimi`, `agy`); optional when `preset` supplies `kind`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Optional Main Agent preset (`PresetScope::Main`: built-in `main` or `[main.presets.<name>]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    /// Optional short display label (`<= 12` display cols).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional Main Agent full name / address name (validated against target host rules).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_name: Option<String>,
+    /// Optional card role ("what it owns").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Optional extra CLI flags (merged after preset flags and checked against preset safety baseline).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Optional self-contained first prompt dispatched with input protection after startup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    /// Optional single-line subject for the first prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    /// Explicit opt-out of first prompt (`--no-prompt`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_prompt: bool,
+}
+
+/// Parameters for `start_agent` (Phase 3 #36).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartAgentParams {
+    pub operation_id: String,
+    pub auth: ManagementAuth,
+    pub args: StartAgentArgs,
+}
+
+/// Separate lifecycle stage of an independent Main Agent `start_agent` operation (Phase 3 #36).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartAgentStage {
+    Admitted,
+    Started,
+    FirstPromptQueued,
+    FirstPromptDelivered,
+    FirstPromptFailed,
+    FirstPromptUnknown,
+}
+
+impl StartAgentStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StartAgentStage::Admitted => "admitted",
+            StartAgentStage::Started => "started",
+            StartAgentStage::FirstPromptQueued => "first_prompt_queued",
+            StartAgentStage::FirstPromptDelivered => "first_prompt_delivered",
+            StartAgentStage::FirstPromptFailed => "first_prompt_failed",
+            StartAgentStage::FirstPromptUnknown => "first_prompt_unknown",
+        }
+    }
+}
+
+/// Result returned by `start_agent` (Phase 3 #36).
+///
+/// Clearly separates operation ID, independent Main Agent instance identity, and first-prompt
+/// progress or failure stage so a launched Main Agent remains recoverable even if post-start or
+/// first-prompt dispatch fails or ends with uncertain delivery.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartAgentResult {
+    pub operation_id: String,
+    pub host: HostKind,
+    pub session_id: String,
+    pub session_name: String,
+    pub instance_id: String,
+    pub address: String,
+    pub full_name: String,
+    pub display_name: String,
+    pub pane_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_id: Option<String>,
+    pub kind: String,
+    pub cwd: String,
+    /// Always `"main"` (independent Main Agent, never a sub-agent).
+    pub agent_role: String,
+    /// Always `None` (independent Main Agent has no parent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_instance_id: Option<String>,
+    pub readiness: SpawnReadiness,
+    pub stage: StartAgentStage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_ask_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_delivery: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_queue_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_defer_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_ask: Option<RequestRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_prompt_error: Option<PatmatError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effective_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_stage: Option<StartupIdentityStage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_state: Option<InputState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking_prompt: Option<ScreenPromptKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_working: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_dialog_skipped: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_start: Option<AfterStartSummary>,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Arguments for Main-Agent-only safe rename (`rename_agent`, Phase 3 #36).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenameAgentArgs {
+    /// Target Main Agent selector (`instance:<instance_id>`, `herdr/<session>/<target>`,
+    /// `hc/app/<target>`, or globally unique name/label).
+    pub to: String,
+    /// New full name for the Main Agent (validated against target host rules).
+    pub full_name: String,
+    /// Optional new short display label (`<= 12` display cols). Defaults to display-width-safe
+    /// truncation of `full_name` when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// Parameters for `rename_agent` (Phase 3 #36).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenameAgentParams {
+    pub operation_id: String,
+    pub auth: ManagementAuth,
+    pub args: RenameAgentArgs,
+}
+
+/// Result returned by `rename_agent` (Phase 3 #36).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameAgentResult {
+    pub operation_id: String,
+    pub instance_id: String,
+    pub host: HostKind,
+    pub session_id: String,
+    pub session_name: String,
+    pub pane_id: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_name: Option<String>,
+    pub previous_address: String,
+    pub full_name: String,
+    pub short: String,
+    pub address: String,
+    pub role: String,
+    pub doing: String,
+    pub preserved_child_count: usize,
+    pub preserved_pending_queue_count: usize,
+    pub preserved_open_ask_count: usize,
+    /// Always `false`: `rename_agent` never mutates `long_term_cards` (requires explicit `card --remember`).
+    pub long_term_card_modified: bool,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Arguments for `list_tasks` cross-entry task history query (Phase 3 #43 AC5).
@@ -3376,5 +3582,54 @@ mod tests {
         assert!(text.contains("status=still_blocked"));
         assert!(text.contains("prm_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
         assert!(text.contains("human_handoff:"));
+    }
+
+    #[test]
+    fn start_agent_and_rename_agent_protocol_types_round_trip() {
+        assert!(DAEMON_CAPABILITIES.contains(&capability::MANAGEMENT_START_RENAME_V1));
+        assert_eq!(Method::parse("start_agent"), Some(Method::StartAgent));
+        assert_eq!(Method::parse("rename_agent"), Some(Method::RenameAgent));
+
+        assert!(
+            serde_json::from_str::<StartAgentArgs>(r#"{"host":"herdr","cwd":"/tmp","unknown":1}"#)
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<RenameAgentArgs>(
+                r#"{"to":"instance:i_1","full_name":"alpha","extra":true}"#
+            )
+            .is_err()
+        );
+
+        let start_args = StartAgentArgs {
+            host: "herdr".into(),
+            session: Some("default".into()),
+            cwd: Some("/tmp/repo".into()),
+            kind: Some("codex".into()),
+            preset: Some("main".into()),
+            name: Some("Alpha".into()),
+            full_name: Some("alpha".into()),
+            role: Some("lead".into()),
+            args: vec!["--search".into()],
+            prompt: Some("Check status".into()),
+            subject: Some("Status".into()),
+            no_prompt: false,
+        };
+        let enc = serde_json::to_string(&start_args).unwrap();
+        assert_eq!(
+            serde_json::from_str::<StartAgentArgs>(&enc).unwrap(),
+            start_args
+        );
+
+        let rename_args = RenameAgentArgs {
+            to: "instance:i_0123456789abcdef0123456789abcdef".into(),
+            full_name: "alpha-v2".into(),
+            name: Some("Alpha2".into()),
+        };
+        let enc_r = serde_json::to_string(&rename_args).unwrap();
+        assert_eq!(
+            serde_json::from_str::<RenameAgentArgs>(&enc_r).unwrap(),
+            rename_args
+        );
     }
 }

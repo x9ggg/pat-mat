@@ -171,6 +171,14 @@ pub struct DesktopAdmissionCheck<'a> {
     pub connection_id: &'a str,
 }
 
+/// Counts of preserved relationships verified atomically during Main-Agent-only `rename_agent` (#36).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RenamePreservedCounts {
+    pub preserved_child_count: usize,
+    pub preserved_pending_queue_count: usize,
+    pub preserved_open_ask_count: usize,
+}
+
 /// Result of Transaction A for a persistent `ask`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AskAdmission {
@@ -1716,6 +1724,152 @@ impl Store {
         Ok((child_rec, rel_rec))
     }
 
+    /// Atomically commit a newly launched independent Main Agent (`start_agent`, Phase 3 #36):
+    /// - Ends any stale live instance previously recorded at `(session_id, pane_id)`.
+    /// - Inserts the new live Main Agent `instances` row.
+    /// - Strictly DOES NOT insert into `spawn_relations` or `spawn_reservations` (NOT a sub-agent,
+    ///   NEVER consumes sub-agent concurrency quota).
+    /// - Seeds optional `after_start_states` rows (`post_start_once` / `first_prompt_prefix`).
+    /// - Updates the `operations` row (`state = op_state`, `outcome_json`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_started_main_agent(
+        &mut self,
+        session_id: &str,
+        pane_id: &str,
+        kind: &str,
+        incarnation: &Incarnation,
+        current_name: Option<&str>,
+        operation_id: &str,
+        after_start_seeds: &[NewAfterStartSeed],
+        op_state: &str,
+        now_ms: i64,
+        new_random: impl FnOnce() -> [u8; 16],
+        build_outcome_json: impl FnOnce(&str) -> String,
+    ) -> Result<InstanceRecord, PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("commit_started_main_agent tx: {e}"),
+                )
+            })?;
+
+        let stale_ids: Vec<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT instance_id FROM instances WHERE session_id = ?1 AND pane_id = ?2 AND ended_at IS NULL",
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("select stale main-agent pane instance: {e}"),
+                    )
+                })?;
+            let rows = stmt
+                .query_map(params![session_id, pane_id], |row| row.get(0))
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("query stale main-agent pane instance: {e}"),
+                    )
+                })?;
+            rows.collect::<Result<Vec<String>, _>>().map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("read stale main-agent pane instance: {e}"),
+                )
+            })?
+        };
+        tx.execute(
+            "UPDATE instances SET ended_at = ?1 WHERE session_id = ?2 AND pane_id = ?3 AND ended_at IS NULL",
+            params![now_ms, session_id, pane_id],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("end stale main-agent pane instance: {e}"),
+            )
+        })?;
+        for stale_id in stale_ids {
+            turns::close_open_turns_for_child_in_tx(&tx, self.schema_version, &stale_id, now_ms)?;
+            reservations::release_reservation_for_child_in_tx(
+                &tx,
+                self.schema_version,
+                &stale_id,
+                now_ms,
+            )?;
+        }
+
+        let instance_id = format_id(IdKind::Instance, new_random());
+        tx.execute(
+            "INSERT INTO instances (instance_id, session_id, pane_id, kind, incarnation_kind, incarnation_value, current_name, first_seen_at, last_seen_at, ended_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
+            params![
+                instance_id,
+                session_id,
+                pane_id,
+                kind,
+                incarnation.kind,
+                incarnation.value,
+                current_name,
+                now_ms,
+                now_ms
+            ],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("insert started main agent instance: {e}"),
+            )
+        })?;
+
+        for seed in after_start_seeds {
+            after_start::insert_after_start_in_tx(
+                &tx,
+                &instance_id,
+                operation_id,
+                seed.mode,
+                &seed.payload,
+                now_ms,
+            )?;
+        }
+
+        let outcome_json = build_outcome_json(&instance_id);
+        validate_persisted_outcome_json(&outcome_json)?;
+        tx.execute(
+            "UPDATE operations SET state = ?1, outcome_json = ?2, updated_at = ?3 WHERE operation_id = ?4",
+            params![op_state, outcome_json, now_ms, operation_id],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("update start_agent operation stage 2: {e}"),
+            )
+        })?;
+
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("commit_started_main_agent commit: {e}"),
+            )
+        })?;
+
+        Ok(InstanceRecord {
+            instance_id,
+            session_id: session_id.to_string(),
+            pane_id: pane_id.to_string(),
+            kind: kind.to_string(),
+            incarnation_kind: incarnation.kind.clone(),
+            incarnation_value: incarnation.value.clone(),
+            current_name: current_name.map(str::to_string),
+            first_seen_at: now_ms,
+            last_seen_at: now_ms,
+            ended_at: None,
+        })
+    }
+
     /// Look up the active authoritative parent-child ownership record for `child_instance_id`
     /// (rulings Q24). Returns `None` if this instance was not spawned through the daemon or its
     /// relation has already ended.
@@ -2023,6 +2177,269 @@ impl Store {
         tx.commit()
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("commit card update: {e}")))?;
         Ok(())
+    }
+
+    /// Atomically commit a Main-Agent-only safe rename (`rename_agent`, Phase 3 #36) inside one
+    /// `BEGIN IMMEDIATE` transaction:
+    /// - Re-verifies desktop client/connection validity (if desktop caller).
+    /// - Re-verifies target instance is still live (`ended_at IS NULL`) with exact 5-field identity.
+    /// - Re-verifies target is NOT a sub-agent (active `spawn_relations` or `spawn_reservations`).
+    /// - Updates ONLY `instances.current_name` and pending `delivery_queue` display metadata,
+    ///   strictly preserving `instance_id`, `spawn_relations`, `delivery_queue` IDs/order, `asks`,
+    ///   and `replies`, and NEVER mutating `long_term_cards`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_manage_rename_agent(
+        &mut self,
+        operation_id: &str,
+        instance_id: &str,
+        expected_session_id: &str,
+        expected_pane_id: &str,
+        expected_kind: &str,
+        expected_incarnation_kind: &str,
+        expected_incarnation_value: &str,
+        new_full_name: &str,
+        new_address: &str,
+        desktop_check: Option<&DesktopAdmissionCheck<'_>>,
+        now_ms: i64,
+        build_outcome_json: impl FnOnce(RenamePreservedCounts) -> String,
+    ) -> Result<RenamePreservedCounts, PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("complete_manage_rename_agent tx: {e}"),
+                )
+            })?;
+
+        if let Some(chk) = desktop_check {
+            let client_row: Option<(Vec<u8>, i64, Option<i64>)> = tx
+                .query_row(
+                    "SELECT credential_hash, paired_at, revoked_at
+                     FROM management_clients WHERE client_id = ?1",
+                    params![chk.client_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("verify desktop client in rename_agent: {e}"),
+                    )
+                })?;
+            let Some((cred_hash, paired_at, revoked_at)) = client_row else {
+                return Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!("desktop client {} is no longer paired.", chk.client_id),
+                )
+                .with_stage("auth"));
+            };
+            if revoked_at.is_some()
+                || paired_at != chk.expected_paired_at
+                || !constant_time_eq(&cred_hash, chk.expected_credential_hash)
+            {
+                return Err(PatmatError::new(
+                    ErrorCode::CredentialRevoked,
+                    format!(
+                        "desktop client {} was revoked before rename_agent completed.",
+                        chk.client_id
+                    ),
+                )
+                .with_stage("auth"));
+            }
+            let conn_row: Option<(String, Option<i64>)> = tx
+                .query_row(
+                    "SELECT client_id, disconnected_at
+                     FROM management_connections WHERE connection_id = ?1",
+                    params![chk.connection_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("verify desktop connection in rename_agent: {e}"),
+                    )
+                })?;
+            if !matches!(conn_row, Some((cid, None)) if cid == chk.client_id) {
+                return Err(PatmatError::new(
+                    ErrorCode::CredentialRevoked,
+                    "management connection was disconnected or revoked before rename_agent completed.",
+                )
+                .with_stage("auth"));
+            }
+        }
+
+        type StoredInstRow = (String, String, String, String, String, Option<i64>);
+        let stored: Option<StoredInstRow> = tx
+            .query_row(
+                "SELECT session_id, pane_id, kind, incarnation_kind, incarnation_value, ended_at
+                 FROM instances WHERE instance_id = ?1",
+                params![instance_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("load target instance in rename_agent: {e}"),
+                )
+            })?;
+        match stored {
+            Some((sess_id, pane_id, kind, inc_kind, inc_val, None))
+                if sess_id == expected_session_id
+                    && pane_id == expected_pane_id
+                    && kind == expected_kind
+                    && inc_kind == expected_incarnation_kind
+                    && inc_val == expected_incarnation_value => {}
+            _ => {
+                return Err(PatmatError::new(
+                    ErrorCode::StaleInstance,
+                    format!(
+                        "target instance {instance_id} is no longer live or its identity changed; rename_agent refused."
+                    ),
+                )
+                .with_stage("identity"));
+            }
+        }
+
+        if cards::is_sub_agent_in_tx(
+            &tx,
+            self.schema_version,
+            instance_id,
+            expected_session_id,
+            expected_pane_id,
+        )? {
+            return Err(PatmatError::new(
+                ErrorCode::NotAuthorized,
+                "rename_agent is only permitted for Main Agents; sub-agent renaming is forbidden.",
+            )
+            .with_stage("auth")
+            .with_target(instance_id));
+        }
+
+        let inst_rows = tx
+            .execute(
+                "UPDATE instances SET current_name = ?1, last_seen_at = ?2 WHERE instance_id = ?3",
+                params![new_full_name, now_ms, instance_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("update renamed instance current_name: {e}"),
+                )
+            })?;
+        if inst_rows != 1 {
+            return Err(store_err(
+                ErrorCode::StoreFailure,
+                format!("expected 1 instance row for {instance_id}, updated {inst_rows}"),
+            ));
+        }
+
+        if self.schema_version >= 3 {
+            tx.execute(
+                "UPDATE delivery_queue
+                 SET target_address = ?1, target_display = ?2, updated_at = ?3
+                 WHERE target_instance_id = ?4 AND state IN ('queued', 'sending')",
+                params![new_address, new_full_name, now_ms, instance_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("refresh pending queue display after rename: {e}"),
+                )
+            })?;
+        }
+
+        let preserved_child_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM spawn_relations WHERE parent_instance_id = ?1 AND ended_at IS NULL",
+                params![instance_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("count active child relations on rename: {e}"),
+                )
+            })?;
+
+        let preserved_pending_queue_count: i64 = if self.schema_version >= 3 {
+            tx.query_row(
+                "SELECT COUNT(*) FROM delivery_queue WHERE target_instance_id = ?1 AND state IN ('queued', 'sending')",
+                params![instance_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("count pending queue items on rename: {e}"),
+                )
+            })?
+        } else {
+            0
+        };
+
+        let preserved_open_ask_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*)
+                 FROM asks a
+                 LEFT JOIN replies r ON r.ask_id = a.id
+                 WHERE (a.to_instance_id = ?1 OR (a.from_type = 'agent' AND a.from_id = ?1))
+                   AND r.ask_id IS NULL
+                   AND a.expires_at > ?2",
+                params![instance_id, now_ms],
+                |row| row.get(0),
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("count open asks on rename: {e}"),
+                )
+            })?;
+
+        let counts = RenamePreservedCounts {
+            preserved_child_count: preserved_child_count.max(0) as usize,
+            preserved_pending_queue_count: preserved_pending_queue_count.max(0) as usize,
+            preserved_open_ask_count: preserved_open_ask_count.max(0) as usize,
+        };
+        let outcome_json = build_outcome_json(counts);
+        validate_persisted_outcome_json(&outcome_json)?;
+        let op_rows = tx
+            .execute(
+                "UPDATE operations SET state = 'completed', outcome_json = ?1, updated_at = ?2 WHERE operation_id = ?3",
+                params![outcome_json, now_ms, operation_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("complete rename_agent op: {e}"),
+                )
+            })?;
+        if op_rows != 1 {
+            return Err(store_err(
+                ErrorCode::StoreFailure,
+                format!("expected 1 operation row for {operation_id}, updated {op_rows}"),
+            ));
+        }
+
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("commit complete_manage_rename_agent: {e}"),
+            )
+        })?;
+        Ok(counts)
     }
 
     /// Transaction A for one-way `tell` notices (rulings Q8, Q10, Q14):

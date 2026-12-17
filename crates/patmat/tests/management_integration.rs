@@ -5512,9 +5512,11 @@ fn phase3_issue35_ac2_shared_auth_legacy_upgrade_and_ambiguous_provenance() {
             "ask_agent",
             "get_result",
             "send_message",
+            "start_agent",
+            "rename_agent",
             "list_tasks"
         ],
-        "upgraded client must expose implemented #43 tools without prematurely advertising unimplemented #36-#42 tools"
+        "upgraded client must expose implemented #43/#36 tools without prematurely advertising unimplemented #37/#38/#40/#42 tools"
     );
     claude_mcp_post.send_raw(&json!({
         "jsonrpc":"2.0","id":3,"method":"tools/call",
