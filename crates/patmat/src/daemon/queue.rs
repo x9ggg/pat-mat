@@ -1,0 +1,1440 @@
+//! Per-target asynchronous delivery queue scheduler and unified host-protected dispatch engine
+//! (Phase 3 Issue #39; ADR 0007, ADR 0008).
+//!
+//! Design invariants:
+//! - Independent per-target serialization keyed by `target_instance_id` (scoped to
+//!   `(target_host, target_session_id, target_instance_id)`): a busy, blocked, drafted,
+//!   unreachable, or paused target NEVER delays or blocks delivery to any other target.
+//! - Never holds SQLite locks across external host subprocess calls (`inspect`, `read_screen`,
+//!   `deliver`).
+//! - Claims send right in SQLite (`delivery_queue.state = 'sending'`, `claim_state = 'claimed'`)
+//!   strictly BEFORE invoking the host once (never auto-retrying uncertain outcomes).
+//! - Applies host-specific input protection: `hc` uses native host protection (`hc get` + `hc send`),
+//!   while `herdr` checks BOTH live host status AND ANSI tri-state screen classification
+//!   (`empty` / `nonempty` / `unknown` + blocking dialogs). NEVER sends blind Enter.
+//! - Pauses ONLY the affected target upon `delivery_unknown`, preserving evidence for #42.
+//! - Ends queued items as `ended_target_gone` upon confirmed target exit/replacement and NEVER
+//!   redirects them to a same-name reopened instance.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::thread;
+use std::time::Duration;
+
+use patmat_core::envelope::{MAX_RENDERED_MESSAGE_BYTES, escape_body_for_envelope};
+use patmat_core::error::{DeliveryCertainty, ErrorCode, PatmatError};
+use patmat_core::evidence::{DeliveryState, ExecutionState, ManagedTurnState};
+use patmat_core::identity::{HostKind, Incarnation};
+use patmat_core::queue::{
+    DeliveryDeferReason, InputProtectionDecision, QueueItemState, QueueMessageKind,
+    classify_deferrable_host_rejection, evaluate_target_input_protection,
+    is_confirmed_target_gone_code,
+};
+use patmat_host::{Envelope, HostAddress, HostAgent, VerifiedInstance, WorkspaceSession};
+use patmat_proto::{AskResult, SessionSummary, TellResult};
+use patmat_store::{DeliveryQueueItem, QueueClaimResult, turns::ManagedTurnRecord};
+use serde_json::Value;
+
+use crate::daemon::dsh;
+use crate::daemon::handlers::ask::classify_deliver_err_certainty;
+use crate::daemon::handlers::reply::persisted_to_request_record;
+use crate::daemon::state::DaemonState;
+use crate::sys::now_utc_ms;
+
+const WORKER_POLL_TEST_MS: u64 = 40;
+const WORKER_POLL_PROD_MS: u64 = 350;
+const HERDR_PROTECTION_READ_LINES: usize = 40;
+
+struct TargetWorkerSignal {
+    epoch: Mutex<u64>,
+    cv: Condvar,
+    active: AtomicBool,
+}
+
+impl TargetWorkerSignal {
+    fn new() -> Self {
+        TargetWorkerSignal {
+            epoch: Mutex::new(0),
+            cv: Condvar::new(),
+            active: AtomicBool::new(false),
+        }
+    }
+
+    fn bump(&self) {
+        let mut g = self.epoch.lock().unwrap_or_else(|e| e.into_inner());
+        *g = g.wrapping_add(1);
+        self.cv.notify_all();
+    }
+
+    fn current_epoch(&self) -> u64 {
+        *self.epoch.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wait_timeout(&self, seen_epoch: u64, timeout: Duration) -> u64 {
+        let g = self.epoch.lock().unwrap_or_else(|e| e.into_inner());
+        if *g != seen_epoch {
+            return *g;
+        }
+        let (g, _) = self
+            .cv
+            .wait_timeout(g, timeout)
+            .unwrap_or_else(|e| e.into_inner());
+        *g
+    }
+}
+
+/// Manages one independent background worker thread per active `target_instance_id`.
+#[derive(Default)]
+pub struct DeliveryQueueScheduler {
+    daemon: Mutex<Option<Weak<DaemonState>>>,
+    workers: Mutex<HashMap<String, Arc<TargetWorkerSignal>>>,
+    active_workers: AtomicUsize,
+}
+
+impl DeliveryQueueScheduler {
+    /// Attach the owning `Arc<DaemonState>` weak handle right after daemon initialization.
+    pub fn attach(&self, state: Weak<DaemonState>) {
+        let mut g = self.daemon.lock().unwrap_or_else(|e| e.into_inner());
+        *g = Some(state);
+    }
+
+    /// Wake or spawn the independent background worker for `target_instance_id`.
+    pub fn nudge_target(&self, target_instance_id: &str) {
+        let state = {
+            let g = self.daemon.lock().unwrap_or_else(|e| e.into_inner());
+            g.as_ref().and_then(Weak::upgrade)
+        };
+        let Some(state) = state else {
+            return;
+        };
+        if state.is_stopping() {
+            return;
+        }
+
+        let signal = {
+            let mut map = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+            map.entry(target_instance_id.to_string())
+                .or_insert_with(|| Arc::new(TargetWorkerSignal::new()))
+                .clone()
+        };
+        signal.bump();
+
+        if signal
+            .active
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            self.active_workers.fetch_add(1, Ordering::SeqCst);
+            let target_id = target_instance_id.to_string();
+            let worker_state = Arc::clone(&state);
+            let worker_sig = Arc::clone(&signal);
+            let spawn_res = thread::Builder::new()
+                .name(format!("queue-{}", &target_id[..target_id.len().min(12)]))
+                .spawn(move || {
+                    worker_loop(worker_state, target_id, worker_sig);
+                });
+            if spawn_res.is_err() {
+                signal.active.store(false, Ordering::SeqCst);
+                self.active_workers.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Resume all live, unpaused targets that have recovered `queued` items after daemon startup.
+    pub fn resume_unpaused_targets(&self, state: &Arc<DaemonState>) {
+        let targets = {
+            let store = state.store();
+            store.list_resumable_queued_targets().unwrap_or_default()
+        };
+        for target_id in targets {
+            self.nudge_target(&target_id);
+        }
+    }
+
+    /// Wake all sleeping target workers immediately during graceful daemon shutdown.
+    pub fn notify_shutdown(&self) {
+        let signals: Vec<Arc<TargetWorkerSignal>> = {
+            let map = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+            map.values().cloned().collect()
+        };
+        for sig in signals {
+            sig.bump();
+        }
+    }
+}
+
+enum WorkerPollOutcome {
+    /// Delivered or failed one head item; re-check immediately for the next FIFO item.
+    ContinueImmediately,
+    /// Head item stayed queued due to protection/busy/unreachable; sleep until backoff or nudge.
+    Backoff,
+    /// No more dispatchable queued items (queue empty, target paused, or target ended).
+    StopWorker,
+}
+
+fn worker_loop(
+    state: Arc<DaemonState>,
+    target_instance_id: String,
+    signal: Arc<TargetWorkerSignal>,
+) {
+    let poll_interval = Duration::from_millis(if state.paths.test_mode {
+        WORKER_POLL_TEST_MS
+    } else {
+        WORKER_POLL_PROD_MS
+    });
+
+    while !state.is_stopping() {
+        let seen_epoch = signal.current_epoch();
+        match poll_target_once(&state, &target_instance_id) {
+            WorkerPollOutcome::ContinueImmediately => continue,
+            WorkerPollOutcome::Backoff => {
+                if state.is_stopping() {
+                    break;
+                }
+                let _ = signal.wait_timeout(seen_epoch, poll_interval);
+            }
+            WorkerPollOutcome::StopWorker => {
+                // Re-check epoch before releasing active slot so a concurrent enqueue nudge is never lost.
+                if signal.current_epoch() != seen_epoch && !state.is_stopping() {
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+
+    signal.active.store(false, Ordering::SeqCst);
+    state.queue.active_workers.fetch_sub(1, Ordering::SeqCst);
+
+    // If a concurrent nudge arrived right as we cleared `active`, re-nudge so no queued item strands.
+    if !state.is_stopping() {
+        let has_work = {
+            let store = state.store();
+            let paused = store
+                .get_target_queue_state(&target_instance_id)
+                .ok()
+                .flatten()
+                .and_then(|s| s.paused_reason)
+                .is_some();
+            !paused
+                && store
+                    .peek_head_queued_item(&target_instance_id)
+                    .ok()
+                    .flatten()
+                    .is_some()
+        };
+        if has_work {
+            state.queue.nudge_target(&target_instance_id);
+        }
+    }
+}
+
+fn poll_target_once(state: &DaemonState, target_instance_id: &str) -> WorkerPollOutcome {
+    if state.is_stopping() {
+        return WorkerPollOutcome::StopWorker;
+    }
+    let _mut_guard = match state.try_enter_mutation() {
+        Ok(g) => g,
+        Err(_) => return WorkerPollOutcome::StopWorker,
+    };
+
+    let target_lock = state.instance_locks.lock_for(target_instance_id);
+    let target_guard = Some(target_lock.lock().unwrap_or_else(|e| e.into_inner()));
+
+    let head = {
+        let store = state.store();
+        if let Ok(Some(tqs)) = store.get_target_queue_state(target_instance_id) {
+            if tqs.paused_reason.is_some() {
+                return WorkerPollOutcome::StopWorker;
+            }
+        }
+        match store.peek_head_queued_item(target_instance_id) {
+            Ok(Some(item)) => item,
+            _ => return WorkerPollOutcome::StopWorker,
+        }
+    };
+
+    match dispatch_head_under_lock(state, &head, None, target_guard, Vec::new()) {
+        DispatchOutcome::Delivered { .. } | DispatchOutcome::Failed(_) => {
+            WorkerPollOutcome::ContinueImmediately
+        }
+        DispatchOutcome::Queued {
+            target_paused_reason: Some(_),
+            ..
+        }
+        | DispatchOutcome::Unknown(_) => WorkerPollOutcome::StopWorker,
+        DispatchOutcome::Queued { .. } => WorkerPollOutcome::Backoff,
+        DispatchOutcome::StoreFailure(_) => WorkerPollOutcome::Backoff,
+    }
+}
+
+/// Result of attempting immediate or queued dispatch of one `delivery_queue` item.
+#[derive(Debug)]
+pub enum DispatchOutcome {
+    /// Confirmed delivered to the host (`receipt = true`).
+    Delivered {
+        execution: ExecutionState,
+        to_brief: String,
+        opened_turn: Option<ManagedTurnRecord>,
+    },
+    /// Durably queued and deferred (protection, busy, unreachable, paused, or queue ahead).
+    Queued {
+        defer_reason: Option<DeliveryDeferReason>,
+        last_attempt_at: Option<i64>,
+        target_paused_reason: Option<String>,
+        to_brief: String,
+    },
+    /// Confirmed NOT delivered (permanent host rejection or confirmed target exit/replacement).
+    Failed(PatmatError),
+    /// Uncertain post-send outcome (`delivery_unknown`); THIS target's queue is now paused.
+    Unknown(PatmatError),
+    /// SQLite persistence failure during Transaction C (exit 10, carries `request_id`).
+    StoreFailure(PatmatError),
+}
+
+/// Record an immediately-unreachable deferral right after Transaction A (when live pre-dispatch
+/// `adapter.inspect` returned transient `HostUnavailable` / `ReadFailed`), persisting
+/// `defer_reason = target_unreachable` and `last_attempt_at` and waking the target worker.
+pub fn defer_unreachable_after_enqueue(
+    state: &DaemonState,
+    target_instance_id: &str,
+    message_id: &str,
+    err: &PatmatError,
+    target_display: &str,
+    target_kind: &str,
+) -> DispatchOutcome {
+    let now = now_utc_ms();
+    {
+        let mut store = state.store();
+        let _ = store.defer_queue_item(
+            message_id,
+            false,
+            DeliveryDeferReason::TargetUnreachable,
+            Some(err.code.as_str()),
+            Some(&err.message),
+            false,
+            now,
+        );
+    }
+    state.queue.nudge_target(target_instance_id);
+    DispatchOutcome::Queued {
+        defer_reason: Some(DeliveryDeferReason::TargetUnreachable),
+        last_attempt_at: Some(now),
+        target_paused_reason: None,
+        to_brief: format!("{target_display} ({target_kind}, unreachable)"),
+    }
+}
+
+/// Synchronous fast-path called right after Transaction A in `ask`, `tell`, and `ask_agent`.
+///
+/// Reuses `prefetched_target` (already inspected under `target_guard`) so there is no redundant
+/// `adapter.inspect()` round-trip on the inline path while still enforcing full host-specific
+/// input protection (`herdr` `read_screen`, `hc` native protection), FIFO ordering, per-target
+/// pause isolation, and crash-safe send claiming.
+pub fn try_dispatch_item_now(
+    state: &DaemonState,
+    target_instance_id: &str,
+    message_id: &str,
+    prefetched_target: HostAgent,
+    target_guard: Option<MutexGuard<'_, ()>>,
+    warnings: Vec<String>,
+) -> DispatchOutcome {
+    let now = now_utc_ms();
+    let target_display = prefetched_target
+        .name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&prefetched_target.pane_id)
+        .to_string();
+    let to_brief = format!(
+        "{target_display} ({}, {})",
+        prefetched_target.kind, prefetched_target.status
+    );
+
+    // 1. Check per-target pause state & FIFO head order before attempting inline dispatch.
+    let (item, paused_reason, is_head) = {
+        let store = state.store();
+        let paused = store
+            .get_target_queue_state(target_instance_id)
+            .ok()
+            .flatten()
+            .and_then(|s| s.paused_reason);
+        let pending = store
+            .list_pending_queue_items_for_target(target_instance_id)
+            .unwrap_or_default();
+        let head_matches = pending
+            .first()
+            .is_some_and(|first| first.message_id == message_id);
+        let ours = pending
+            .into_iter()
+            .find(|it| it.message_id == message_id)
+            .or_else(|| store.get_queue_item(message_id).ok().flatten());
+        (ours, paused, head_matches)
+    };
+
+    let Some(item) = item else {
+        return DispatchOutcome::Failed(
+            PatmatError::new(
+                ErrorCode::OperationUnknown,
+                format!("queued item {message_id} not found immediately after admission"),
+            )
+            .with_stage("delivery")
+            .with_request_id(message_id),
+        );
+    };
+
+    if let Some(reason) = paused_reason {
+        let mut store = state.store();
+        let _ = store.defer_queue_item(
+            message_id,
+            false,
+            DeliveryDeferReason::TargetPaused,
+            Some(&reason),
+            Some("target queue is paused pending uncertain delivery resolution"),
+            false,
+            now,
+        );
+        drop(store);
+        state.waiters.notify_ask(message_id);
+        return DispatchOutcome::Queued {
+            defer_reason: Some(DeliveryDeferReason::TargetPaused),
+            last_attempt_at: Some(now),
+            target_paused_reason: Some(reason),
+            to_brief,
+        };
+    }
+
+    if !is_head {
+        let mut store = state.store();
+        let _ = store.defer_queue_item(
+            message_id,
+            false,
+            DeliveryDeferReason::QueueAhead,
+            None,
+            Some(DeliveryDeferReason::QueueAhead.human_summary()),
+            false,
+            now,
+        );
+        drop(store);
+        drop(target_guard);
+        state.queue.nudge_target(target_instance_id);
+        return DispatchOutcome::Queued {
+            defer_reason: Some(DeliveryDeferReason::QueueAhead),
+            last_attempt_at: Some(now),
+            target_paused_reason: None,
+            to_brief,
+        };
+    }
+
+    let outcome =
+        dispatch_head_under_lock(state, &item, Some(prefetched_target), target_guard, warnings);
+    match &outcome {
+        DispatchOutcome::Queued {
+            target_paused_reason: None,
+            ..
+        } => {
+            state.queue.nudge_target(target_instance_id);
+        }
+        DispatchOutcome::Delivered { .. } => {
+            // If more items arrived behind this one while we dispatched, wake worker immediately.
+            let has_more = {
+                let store = state.store();
+                store
+                    .peek_head_queued_item(target_instance_id)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            };
+            if has_more {
+                state.queue.nudge_target(target_instance_id);
+            }
+        }
+        _ => {}
+    }
+    outcome
+}
+
+fn dispatch_head_under_lock(
+    state: &DaemonState,
+    head: &DeliveryQueueItem,
+    prefetched_target: Option<HostAgent>,
+    mut target_guard: Option<MutexGuard<'_, ()>>,
+    warnings: Vec<String>,
+) -> DispatchOutcome {
+    let now = now_utc_ms();
+
+    // 1. Load live instance & session metadata from SQLite.
+    let (target_inst, target_sess) = {
+        let store = state.store();
+        let inst = match store.get_instance(&head.target_instance_id) {
+            Ok(Some(i)) => i,
+            Ok(None) => {
+                return DispatchOutcome::Failed(
+                    PatmatError::new(
+                        ErrorCode::TargetGone,
+                        format!("target instance {} no longer exists", head.target_address),
+                    )
+                    .with_stage("delivery")
+                    .with_host(head.target_host.as_str())
+                    .with_target(&head.target_address)
+                    .with_request_id(&head.message_id)
+                    .with_operation_id(&head.operation_id)
+                    .with_delivery(DeliveryCertainty::Failed),
+                );
+            }
+            Err(e) => return DispatchOutcome::StoreFailure(e),
+        };
+        let sess = match store.get_session(&head.target_session_id) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                return DispatchOutcome::Failed(
+                    PatmatError::new(
+                        ErrorCode::TargetGone,
+                        format!(
+                            "workspace session for {} no longer exists",
+                            head.target_address
+                        ),
+                    )
+                    .with_stage("delivery")
+                    .with_host(head.target_host.as_str())
+                    .with_target(&head.target_address)
+                    .with_request_id(&head.message_id)
+                    .with_operation_id(&head.operation_id)
+                    .with_delivery(DeliveryCertainty::Failed),
+                );
+            }
+            Err(e) => return DispatchOutcome::StoreFailure(e),
+        };
+        (inst, sess)
+    };
+
+    if target_inst.ended_at.is_some() {
+        let affected = {
+            let mut store = state.store();
+            store
+                .end_target_and_terminate_queue(&head.target_instance_id, "target_gone", now)
+                .unwrap_or_default()
+        };
+        for id in affected {
+            state.waiters.notify_ask(&id);
+        }
+        return DispatchOutcome::Failed(
+            PatmatError::new(
+                ErrorCode::TargetGone,
+                format!(
+                    "Target {} exited before delivery of {}; confirmed not delivered.",
+                    head.target_address, head.message_id
+                ),
+            )
+            .with_stage("delivery")
+            .with_host(head.target_host.as_str())
+            .with_target(&head.target_address)
+            .with_request_id(&head.message_id)
+            .with_operation_id(&head.operation_id)
+            .with_delivery(DeliveryCertainty::Failed)
+            .normalized(),
+        );
+    }
+
+    // 2. For sub-agents, check if another open managed turn occupies the single turn slot BEFORE
+    //    touching host I/O so queued management tasks wait cleanly without noisy screen reads.
+    {
+        let store = state.store();
+        if let Ok(Some(open)) = store.get_open_managed_turn(&head.target_instance_id) {
+            if open.ask_id != head.message_id {
+                drop(store);
+                let mut store = state.store();
+                let _ = store.defer_queue_item(
+                    &head.message_id,
+                    false,
+                    DeliveryDeferReason::TurnActive,
+                    Some("turn_active"),
+                    Some(DeliveryDeferReason::TurnActive.human_summary()),
+                    false,
+                    now,
+                );
+                return DispatchOutcome::Queued {
+                    defer_reason: Some(DeliveryDeferReason::TurnActive),
+                    last_attempt_at: Some(now),
+                    target_paused_reason: None,
+                    to_brief: format!("{} ({}, busy)", head.target_display, target_inst.kind),
+                };
+            }
+        }
+    }
+
+    let ws = WorkspaceSession {
+        host: target_sess.host,
+        session_name: target_sess.session_name,
+        endpoint: target_sess.endpoint,
+        host_generation: target_sess.host_generation,
+    };
+    let target_addr = HostAddress {
+        session: ws.clone(),
+        pane_id: target_inst.pane_id.clone(),
+    };
+    let adapter = state.adapter(head.target_host);
+    let is_dsh = dsh::inspect_if_dsh(state, &target_addr).is_some();
+
+    // 3. Live target verification & host-specific input protection (NO SQLite lock held!).
+    let fresh_target = match prefetched_target {
+        Some(t) => t,
+        None => {
+            let inspect_res = match dsh::inspect_if_dsh(state, &target_addr) {
+                Some(res) => res,
+                None => adapter.inspect(&target_addr, now),
+            };
+            match inspect_res {
+                Ok(t) => t,
+                Err(e) if matches!(e.code, ErrorCode::TargetNotFound | ErrorCode::TargetGone) => {
+                    let affected = {
+                        let mut store = state.store();
+                        store
+                            .end_target_and_terminate_queue(
+                                &head.target_instance_id,
+                                "target_gone",
+                                now,
+                            )
+                            .unwrap_or_default()
+                    };
+                    for id in affected {
+                        state.waiters.notify_ask(&id);
+                    }
+                    return DispatchOutcome::Failed(
+                        PatmatError::new(
+                            ErrorCode::TargetGone,
+                            format!(
+                                "Target {} exited before delivery of {}; confirmed not delivered.",
+                                head.target_address, head.message_id
+                            ),
+                        )
+                        .with_stage("delivery")
+                        .with_host(head.target_host.as_str())
+                        .with_target(&head.target_address)
+                        .with_request_id(&head.message_id)
+                        .with_operation_id(&head.operation_id)
+                        .with_delivery(DeliveryCertainty::Failed)
+                        .normalized(),
+                    );
+                }
+                Err(e) => {
+                    let mut store = state.store();
+                    let _ = store.defer_queue_item(
+                        &head.message_id,
+                        false,
+                        DeliveryDeferReason::TargetUnreachable,
+                        Some(e.code.as_str()),
+                        Some(&e.message),
+                        false,
+                        now,
+                    );
+                    return DispatchOutcome::Queued {
+                        defer_reason: Some(DeliveryDeferReason::TargetUnreachable),
+                        last_attempt_at: Some(now),
+                        target_paused_reason: None,
+                        to_brief: format!(
+                            "{} ({}, unreachable)",
+                            head.target_display, target_inst.kind
+                        ),
+                    };
+                }
+            }
+        }
+    };
+
+    let target_display = fresh_target
+        .name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&fresh_target.pane_id)
+        .to_string();
+    let to_brief = format!(
+        "{target_display} ({}, {})",
+        fresh_target.kind, fresh_target.status
+    );
+
+    // Verify exact incarnation & delivery eligibility (replacement / exit to shell MUST terminate,
+    // NEVER redirecting queued messages to a same-name reopened instance!).
+    let same_incarnation = fresh_target.incarnation.as_ref().is_some_and(|inc| {
+        inc.kind == target_inst.incarnation_kind && inc.value == target_inst.incarnation_value
+    });
+    if !fresh_target.listed
+        || !fresh_target.identity_verified
+        || !fresh_target.delivery_eligible
+        || fresh_target.kind != target_inst.kind
+        || !same_incarnation
+    {
+        let affected = {
+            let mut store = state.store();
+            store
+                .end_target_and_terminate_queue(&head.target_instance_id, "stale_instance", now)
+                .unwrap_or_default()
+        };
+        for id in affected {
+            state.waiters.notify_ask(&id);
+        }
+        return DispatchOutcome::Failed(
+            PatmatError::new(
+                ErrorCode::StaleInstance,
+                format!(
+                    "Target {} was replaced or exited before delivery of {}; confirmed not delivered.",
+                    head.target_address, head.message_id
+                ),
+            )
+            .with_stage("delivery")
+            .with_host(head.target_host.as_str())
+            .with_target(&head.target_address)
+            .with_request_id(&head.message_id)
+            .with_operation_id(&head.operation_id)
+            .with_delivery(DeliveryCertainty::Failed)
+            .normalized(),
+        );
+    }
+
+    // Evaluate host-specific input protection (AC2):
+    // - Check host status first (avoids unnecessary `read_screen` subprocess when already working/blocked).
+    // - On `herdr` non-`dsh`, when status is `idle`/`done`, ALSO read the real terminal screen in
+    //   memory and classify via `assess_screen_for_host(..., true)` (zero persistence!).
+    // - On `hc`, rely on `hc` native status + `hc send` native protection (never failing closed on
+    //   plain-text `hc read` placeholders).
+    let status_only_check = evaluate_target_input_protection(
+        HostKind::Hc,
+        is_dsh,
+        &fresh_target.status,
+        None,
+    );
+    let protection_decision = match status_only_check {
+        InputProtectionDecision::Defer(reason) => InputProtectionDecision::Defer(reason),
+        InputProtectionDecision::SafeToSend => {
+            if head.target_host == HostKind::Herdr && !is_dsh {
+                match adapter.read_screen(&target_addr, HERDR_PROTECTION_READ_LINES) {
+                    Ok(snap) => {
+                        let assessment = snap.assess_for_host();
+                        evaluate_target_input_protection(
+                            HostKind::Herdr,
+                            false,
+                            &fresh_target.status,
+                            Some(assessment),
+                        )
+                    }
+                    Err(e)
+                        if matches!(e.code, ErrorCode::TargetNotFound | ErrorCode::TargetGone) =>
+                    {
+                        let affected = {
+                            let mut store = state.store();
+                            store
+                                .end_target_and_terminate_queue(
+                                    &head.target_instance_id,
+                                    "target_gone",
+                                    now,
+                                )
+                                .unwrap_or_default()
+                        };
+                        for id in affected {
+                            state.waiters.notify_ask(&id);
+                        }
+                        return DispatchOutcome::Failed(
+                            PatmatError::new(
+                                ErrorCode::TargetGone,
+                                format!(
+                                    "Target {} exited before delivery of {}; confirmed not delivered.",
+                                    head.target_address, head.message_id
+                                ),
+                            )
+                            .with_stage("delivery")
+                            .with_host(head.target_host.as_str())
+                            .with_target(&head.target_address)
+                            .with_request_id(&head.message_id)
+                            .with_operation_id(&head.operation_id)
+                            .with_delivery(DeliveryCertainty::Failed)
+                            .normalized(),
+                        );
+                    }
+                    Err(e) => {
+                        let mut store = state.store();
+                        let _ = store.defer_queue_item(
+                            &head.message_id,
+                            false,
+                            DeliveryDeferReason::TargetUnreachable,
+                            Some(e.code.as_str()),
+                            Some(&e.message),
+                            false,
+                            now,
+                        );
+                        return DispatchOutcome::Queued {
+                            defer_reason: Some(DeliveryDeferReason::TargetUnreachable),
+                            last_attempt_at: Some(now),
+                            target_paused_reason: None,
+                            to_brief,
+                        };
+                    }
+                }
+            } else {
+                evaluate_target_input_protection(
+                    head.target_host,
+                    is_dsh,
+                    &fresh_target.status,
+                    None,
+                )
+            }
+        }
+    };
+
+    if let InputProtectionDecision::Defer(reason) = protection_decision {
+        let mut store = state.store();
+        let _ = store.defer_queue_item(
+            &head.message_id,
+            false,
+            reason,
+            Some(reason.as_str()),
+            Some(reason.human_summary()),
+            false,
+            now,
+        );
+        return DispatchOutcome::Queued {
+            defer_reason: Some(reason),
+            last_attempt_at: Some(now),
+            target_paused_reason: None,
+            to_brief,
+        };
+    }
+
+    // 4. Transaction B: atomically claim send right in SQLite BEFORE invoking host!
+    let claim_now = now_utc_ms();
+    let claim_res = {
+        let mut store = state.store();
+        store.claim_queue_item_sending(&head.message_id, claim_now)
+    };
+    let (claimed_item, opened_turn, claimed_prefix) = match claim_res {
+        Ok(QueueClaimResult::Claimed {
+            item,
+            opened_turn,
+            claimed_first_prompt_prefix,
+        }) => (*item, opened_turn, claimed_first_prompt_prefix),
+        Ok(QueueClaimResult::TargetPaused(tqs)) => {
+            let mut store = state.store();
+            let _ = store.defer_queue_item(
+                &head.message_id,
+                false,
+                DeliveryDeferReason::TargetPaused,
+                tqs.paused_reason.as_deref(),
+                Some(DeliveryDeferReason::TargetPaused.human_summary()),
+                false,
+                claim_now,
+            );
+            return DispatchOutcome::Queued {
+                defer_reason: Some(DeliveryDeferReason::TargetPaused),
+                last_attempt_at: Some(claim_now),
+                target_paused_reason: tqs.paused_reason,
+                to_brief,
+            };
+        }
+        Ok(QueueClaimResult::NotHead) => {
+            let mut store = state.store();
+            let _ = store.defer_queue_item(
+                &head.message_id,
+                false,
+                DeliveryDeferReason::QueueAhead,
+                None,
+                Some(DeliveryDeferReason::QueueAhead.human_summary()),
+                false,
+                claim_now,
+            );
+            return DispatchOutcome::Queued {
+                defer_reason: Some(DeliveryDeferReason::QueueAhead),
+                last_attempt_at: Some(claim_now),
+                target_paused_reason: None,
+                to_brief,
+            };
+        }
+        Ok(QueueClaimResult::TurnBusy(_)) => {
+            let mut store = state.store();
+            let _ = store.defer_queue_item(
+                &head.message_id,
+                false,
+                DeliveryDeferReason::TurnActive,
+                Some("turn_active"),
+                Some(DeliveryDeferReason::TurnActive.human_summary()),
+                false,
+                claim_now,
+            );
+            return DispatchOutcome::Queued {
+                defer_reason: Some(DeliveryDeferReason::TurnActive),
+                last_attempt_at: Some(claim_now),
+                target_paused_reason: None,
+                to_brief,
+            };
+        }
+        Ok(QueueClaimResult::TargetEnded { ended_ask_ids }) => {
+            for id in ended_ask_ids {
+                state.waiters.notify_ask(&id);
+            }
+            return DispatchOutcome::Failed(
+                PatmatError::new(
+                    ErrorCode::TargetGone,
+                    format!(
+                        "Target {} exited before delivery of {}; confirmed not delivered.",
+                        head.target_address, head.message_id
+                    ),
+                )
+                .with_stage("delivery")
+                .with_host(head.target_host.as_str())
+                .with_target(&head.target_address)
+                .with_request_id(&head.message_id)
+                .with_operation_id(&head.operation_id)
+                .with_delivery(DeliveryCertainty::Failed)
+                .normalized(),
+            );
+        }
+        Ok(QueueClaimResult::NotQueued) => {
+            return DispatchOutcome::Failed(
+                PatmatError::new(
+                    ErrorCode::OperationUnknown,
+                    format!(
+                        "item {} was already claimed or finished; not dispatching again",
+                        head.message_id
+                    ),
+                )
+                .with_stage("delivery")
+                .with_host(head.target_host.as_str())
+                .with_target(&head.target_address)
+                .with_request_id(&head.message_id)
+                .with_operation_id(&head.operation_id),
+            );
+        }
+        Err(e) => return DispatchOutcome::StoreFailure(e),
+    };
+
+    // Deterministic test-only crash hook right AFTER SQLite send claim (BEFORE host send) so
+    // crash-recovery tests can prove `sending` -> `delivery_unknown` + target paused.
+    #[cfg(feature = "test-support")]
+    if state.paths.test_mode {
+        let crash_flag = state.paths.state_dir.join("test_crash_after_claim.flag");
+        if crash_flag.exists() {
+            let _ = std::fs::remove_file(&crash_flag);
+            let _ = std::fs::write(
+                state.paths.state_dir.join("test_crashed_after_claim.marker"),
+                &claimed_item.message_id,
+            );
+            std::process::exit(99);
+        }
+    }
+
+    // Apply claimed `first_prompt_prefix` cleanly if present.
+    let final_envelope_text = match claimed_prefix.as_deref() {
+        Some(prefix) => match apply_first_prompt_prefix(&claimed_item.rendered_envelope, prefix) {
+            Ok(text) => text,
+            Err(e) => {
+                let err = e
+                    .with_host(claimed_item.target_host.as_str())
+                    .with_target(&claimed_item.target_address)
+                    .with_request_id(&claimed_item.message_id)
+                    .with_operation_id(&claimed_item.operation_id)
+                    .with_delivery(DeliveryState::Failed);
+                let mut store = state.store();
+                let _ = store.finish_queue_item_failed(
+                    &claimed_item,
+                    QueueItemState::Failed,
+                    ExecutionState::Unknown,
+                    Some(err.code.as_str()),
+                    &err.message,
+                    r#"{"receipt":false}"#,
+                    Some(&err.to_persisted_json().to_string()),
+                    true,
+                    now_utc_ms(),
+                );
+                drop(store);
+                state.waiters.notify_ask(&claimed_item.message_id);
+                return DispatchOutcome::Failed(err);
+            }
+        },
+        None => claimed_item.rendered_envelope.clone(),
+    };
+
+    // 5. External host delivery ONCE (NO SQLite lock held, NEVER auto-retried on unknown!).
+    let seq_before = fresh_target
+        .raw
+        .get("state_change_seq")
+        .and_then(Value::as_i64);
+    let verified_target = VerifiedInstance {
+        instance_id: target_inst.instance_id.clone(),
+        session: ws.clone(),
+        pane_id: fresh_target.pane_id.clone(),
+        kind: fresh_target.kind.clone(),
+        incarnation: fresh_target.incarnation.clone().unwrap_or(Incarnation {
+            kind: target_inst.incarnation_kind.clone(),
+            value: target_inst.incarnation_value.clone(),
+            source: "store".into(),
+        }),
+    };
+    let envelope = Envelope {
+        marker: claimed_item.input_marker.clone(),
+        text: final_envelope_text,
+        seq_before,
+        target_label: target_display.clone(),
+    };
+
+    if dsh::is_dsh_target(state, &verified_target) {
+        drop(target_guard.take());
+    }
+
+    let delivery_result = dsh::deliver_or_host(state, adapter, &verified_target, &envelope);
+    let finish_now = now_utc_ms();
+
+    // 6. Transaction C: persist observed outcome, pause target on `delivery_unknown`, or re-queue
+    //    ONLY on explicit `receipt = false` deferrable host protection refusals.
+    match delivery_result {
+        Err(err) => {
+            let deliv_state = classify_deliver_err_certainty(&err);
+            if deliv_state == DeliveryState::Failed {
+                // Explicit pre-dispatch deferrable protection refusal (proven NOT sent).
+                if let Some(defer_reason) =
+                    defer_reason_from_error_code(claimed_item.target_host, err.code)
+                {
+                    let mut store = state.store();
+                    let _ = store.defer_queue_item(
+                        &claimed_item.message_id,
+                        true,
+                        defer_reason,
+                        Some(err.code.as_str()),
+                        Some(&err.message),
+                        claimed_prefix.is_some(),
+                        finish_now,
+                    );
+                    return DispatchOutcome::Queued {
+                        defer_reason: Some(defer_reason),
+                        last_attempt_at: Some(finish_now),
+                        target_paused_reason: None,
+                        to_brief,
+                    };
+                }
+
+                let is_gone = matches!(
+                    err.code,
+                    ErrorCode::TargetGone | ErrorCode::TargetNotFound | ErrorCode::StaleInstance
+                );
+                let term_state = if is_gone {
+                    QueueItemState::EndedTargetGone
+                } else {
+                    QueueItemState::Failed
+                };
+                let err = err
+                    .with_request_id(&claimed_item.message_id)
+                    .with_operation_id(&claimed_item.operation_id)
+                    .with_delivery(DeliveryState::Failed);
+                let err_json = Some(err.to_persisted_json().to_string());
+                let ev_json = serde_json::json!({
+                    "host": claimed_item.target_host.as_str(),
+                    "receipt": false,
+                    "error_code": err.code.as_str(),
+                    "delivery": DeliveryState::Failed.as_str(),
+                })
+                .to_string();
+                let tx_res = {
+                    let mut store = state.store();
+                    store.finish_queue_item_failed(
+                        &claimed_item,
+                        term_state,
+                        ExecutionState::Unknown,
+                        Some(err.code.as_str()),
+                        &err.message,
+                        &ev_json,
+                        err_json.as_deref(),
+                        claimed_prefix.is_some(),
+                        finish_now,
+                    )
+                };
+                state.waiters.notify_ask(&claimed_item.message_id);
+                if let Err(e) = tx_res {
+                    return DispatchOutcome::StoreFailure(tx_c_store_error(
+                        &claimed_item,
+                        DeliveryState::Failed,
+                        &e.message,
+                    ));
+                }
+                if is_gone {
+                    let affected = {
+                        let mut store = state.store();
+                        store
+                            .end_target_and_terminate_queue(
+                                &claimed_item.target_instance_id,
+                                err.code.as_str(),
+                                finish_now,
+                            )
+                            .unwrap_or_default()
+                    };
+                    for id in affected {
+                        state.waiters.notify_ask(&id);
+                    }
+                }
+                return DispatchOutcome::Failed(err);
+            }
+
+            // Uncertain error -> delivery_unknown + PAUSE ONLY THIS TARGET!
+            let err = err
+                .with_request_id(&claimed_item.message_id)
+                .with_operation_id(&claimed_item.operation_id)
+                .with_delivery(DeliveryState::Unknown);
+            let err_json = Some(err.to_persisted_json().to_string());
+            let ev_json = serde_json::json!({
+                "host": claimed_item.target_host.as_str(),
+                "receipt": false,
+                "error_code": err.code.as_str(),
+                "delivery": DeliveryState::Unknown.as_str(),
+            })
+            .to_string();
+            let tx_res = {
+                let mut store = state.store();
+                store.finish_queue_item_unknown_and_pause_target(
+                    &claimed_item,
+                    ExecutionState::Unknown,
+                    Some(err.code.as_str()),
+                    &err.message,
+                    &ev_json,
+                    err_json.as_deref(),
+                    claimed_prefix.is_some(),
+                    finish_now,
+                )
+            };
+            state.waiters.notify_ask(&claimed_item.message_id);
+            if let Err(e) = tx_res {
+                return DispatchOutcome::StoreFailure(tx_c_store_error(
+                    &claimed_item,
+                    DeliveryState::Unknown,
+                    &e.message,
+                ));
+            }
+            DispatchOutcome::Unknown(err)
+        }
+        Ok(ev) => {
+            let class = ev.classification;
+            let evidence_json =
+                serde_json::to_string(&class.evidence).unwrap_or_else(|_| "{}".into());
+
+            if class.delivery == DeliveryState::Delivered {
+                let outcome_json = build_delivered_outcome_json(
+                    state,
+                    &claimed_item,
+                    &ws,
+                    class.execution,
+                    &to_brief,
+                    opened_turn.as_ref(),
+                    &warnings,
+                );
+                let tx_res = {
+                    let mut store = state.store();
+                    store.finish_queue_item_delivered(
+                        &claimed_item,
+                        class.execution,
+                        class.host_code.as_deref(),
+                        &evidence_json,
+                        outcome_json.as_deref(),
+                        claimed_prefix.is_some(),
+                        finish_now,
+                    )
+                };
+                state.waiters.notify_ask(&claimed_item.message_id);
+                if let Err(e) = tx_res {
+                    return DispatchOutcome::StoreFailure(tx_c_store_error(
+                        &claimed_item,
+                        DeliveryState::Delivered,
+                        &e.message,
+                    ));
+                }
+
+                // Update compact sub-agent progress projection under already-held target_guard (#28).
+                if opened_turn.is_some() && target_guard.is_some() {
+                    let sync_now = now_utc_ms();
+                    state
+                        .prompts
+                        .observe_unblocked(&claimed_item.target_instance_id, sync_now);
+                    let proj_status = match class.execution {
+                        ExecutionState::Blocked => "blocked",
+                        ExecutionState::Started => "working",
+                        ExecutionState::TurnEnded => "idle",
+                        ExecutionState::Unknown => fresh_target.status.as_str(),
+                    };
+                    let _ = crate::daemon::handlers::peek::sync_subagent_progress_under_lock(
+                        state,
+                        adapter,
+                        &ws,
+                        &claimed_item.target_instance_id,
+                        &fresh_target.pane_id,
+                        proj_status,
+                        None,
+                        None,
+                        None,
+                        sync_now,
+                    );
+                }
+
+                return DispatchOutcome::Delivered {
+                    execution: class.execution,
+                    to_brief,
+                    opened_turn,
+                };
+            }
+
+            if class.delivery == DeliveryState::Failed {
+                // Explicit `receipt = false` from host! Check if transient protection refusal
+                // (e.g. `hc send` native busy/draft/blocked, or `herdr` `agent_blocked`).
+                if let Some(defer_reason) = classify_deferrable_host_rejection(
+                    claimed_item.target_host,
+                    class.host_code.as_deref(),
+                ) {
+                    let mut store = state.store();
+                    let _ = store.defer_queue_item(
+                        &claimed_item.message_id,
+                        true,
+                        defer_reason,
+                        class.host_code.as_deref(),
+                        Some(&class.message),
+                        claimed_prefix.is_some(),
+                        finish_now,
+                    );
+                    return DispatchOutcome::Queued {
+                        defer_reason: Some(defer_reason),
+                        last_attempt_at: Some(finish_now),
+                        target_paused_reason: None,
+                        to_brief,
+                    };
+                }
+
+                let is_gone = is_confirmed_target_gone_code(class.host_code.as_deref());
+                let term_state = if is_gone {
+                    QueueItemState::EndedTargetGone
+                } else {
+                    QueueItemState::Failed
+                };
+                let err = class
+                    .into_error(
+                        claimed_item.target_host.as_str(),
+                        &claimed_item.target_address,
+                        &claimed_item.message_id,
+                        &claimed_item.operation_id,
+                    )
+                    .unwrap_or_else(|| {
+                        PatmatError::new(ErrorCode::DeliveryFailed, "host rejected delivery")
+                            .with_stage("delivery")
+                            .with_host(claimed_item.target_host.as_str())
+                            .with_target(&claimed_item.target_address)
+                            .with_request_id(&claimed_item.message_id)
+                            .with_operation_id(&claimed_item.operation_id)
+                            .with_delivery(DeliveryState::Failed)
+                    });
+                let err_json = Some(err.to_persisted_json().to_string());
+                let tx_res = {
+                    let mut store = state.store();
+                    store.finish_queue_item_failed(
+                        &claimed_item,
+                        term_state,
+                        class.execution,
+                        class.host_code.as_deref(),
+                        &err.message,
+                        &evidence_json,
+                        err_json.as_deref(),
+                        claimed_prefix.is_some(),
+                        finish_now,
+                    )
+                };
+                state.waiters.notify_ask(&claimed_item.message_id);
+                if let Err(e) = tx_res {
+                    return DispatchOutcome::StoreFailure(tx_c_store_error(
+                        &claimed_item,
+                        DeliveryState::Failed,
+                        &e.message,
+                    ));
+                }
+                if is_gone {
+                    let affected = {
+                        let mut store = state.store();
+                        store
+                            .end_target_and_terminate_queue(
+                                &claimed_item.target_instance_id,
+                                class.host_code.as_deref().unwrap_or("target_gone"),
+                                finish_now,
+                            )
+                            .unwrap_or_default()
+                    };
+                    for id in affected {
+                        state.waiters.notify_ask(&id);
+                    }
+                }
+                return DispatchOutcome::Failed(err);
+            }
+
+            // `DeliveryState::Unknown` -> persist evidence & PAUSE ONLY THIS TARGET!
+            let err = class
+                .into_error(
+                    claimed_item.target_host.as_str(),
+                    &claimed_item.target_address,
+                    &claimed_item.message_id,
+                    &claimed_item.operation_id,
+                )
+                .unwrap_or_else(|| {
+                    PatmatError::new(ErrorCode::DeliveryUnknown, class.message.clone())
+                        .with_stage("delivery")
+                        .with_host(claimed_item.target_host.as_str())
+                        .with_target(&claimed_item.target_address)
+                        .with_request_id(&claimed_item.message_id)
+                        .with_operation_id(&claimed_item.operation_id)
+                        .with_delivery(DeliveryState::Unknown)
+                });
+            let err_json = Some(err.to_persisted_json().to_string());
+            let tx_res = {
+                let mut store = state.store();
+                store.finish_queue_item_unknown_and_pause_target(
+                    &claimed_item,
+                    class.execution,
+                    class.host_code.as_deref(),
+                    &err.message,
+                    &evidence_json,
+                    err_json.as_deref(),
+                    claimed_prefix.is_some(),
+                    finish_now,
+                )
+            };
+            state.waiters.notify_ask(&claimed_item.message_id);
+            if let Err(e) = tx_res {
+                return DispatchOutcome::StoreFailure(tx_c_store_error(
+                    &claimed_item,
+                    DeliveryState::Unknown,
+                    &e.message,
+                ));
+            }
+            DispatchOutcome::Unknown(err)
+        }
+    }
+}
+
+fn defer_reason_from_error_code(host: HostKind, code: ErrorCode) -> Option<DeliveryDeferReason> {
+    match code {
+        ErrorCode::Busy => Some(DeliveryDeferReason::HostBusy),
+        ErrorCode::Blocked => Some(DeliveryDeferReason::TargetBlocked),
+        ErrorCode::InputNotEmpty => Some(DeliveryDeferReason::InputNotEmpty),
+        ErrorCode::InputStateUnknown => Some(DeliveryDeferReason::InputStateUnknown),
+        _ => classify_deferrable_host_rejection(host, Some(code.as_str())),
+    }
+}
+
+fn apply_first_prompt_prefix(envelope: &str, prefix: &str) -> Result<String, PatmatError> {
+    let trimmed = prefix.trim();
+    if trimmed.is_empty() {
+        return Ok(envelope.to_string());
+    }
+    let escaped_prefix = escape_body_for_envelope(trimmed);
+    let combined = if let Some(nl) = envelope.find('\n') {
+        let (header, rest) = envelope.split_at(nl + 1);
+        format!("{header}{escaped_prefix}\n\n{rest}")
+    } else {
+        format!("{envelope}\n{escaped_prefix}")
+    };
+    if combined.len() > MAX_RENDERED_MESSAGE_BYTES {
+        return Err(PatmatError::new(
+            ErrorCode::MessageTooLarge,
+            format!("rendered host message exceeds {MAX_RENDERED_MESSAGE_BYTES} bytes"),
+        )
+        .with_stage("envelope"));
+    }
+    Ok(combined)
+}
+
+fn tx_c_store_error(
+    item: &DeliveryQueueItem,
+    deliv_state: DeliveryState,
+    store_msg: &str,
+) -> PatmatError {
+    let kind_label = if item.message_kind == QueueMessageKind::Tell {
+        "notice"
+    } else {
+        "ask"
+    };
+    PatmatError::new(
+        ErrorCode::StoreFailure,
+        format!(
+            "failed to persist delivery outcome for {kind_label} {}: {store_msg}; host delivery may already have occurred",
+            item.message_id
+        ),
+    )
+    .with_stage("store")
+    .with_host(item.target_host.as_str())
+    .with_target(&item.target_address)
+    .with_request_id(&item.message_id)
+    .with_operation_id(&item.operation_id)
+    .with_delivery(deliv_state)
+    .with_next_step("Check the original target and request ID before deciding whether to resend.")
+    .normalized()
+}
+
+fn build_delivered_outcome_json(
+    state: &DaemonState,
+    item: &DeliveryQueueItem,
+    ws: &WorkspaceSession,
+    execution: ExecutionState,
+    to_brief: &str,
+    opened_turn: Option<&ManagedTurnRecord>,
+    warnings: &[String],
+) -> Option<String> {
+    match item.message_kind {
+        QueueMessageKind::Ask | QueueMessageKind::SendMessage => {
+            let store = state.store();
+            let persisted = store.get_ask_record(&item.message_id).ok().flatten()?;
+            let mut record = persisted_to_request_record(&persisted);
+            record.delivery = DeliveryState::Delivered.as_str().to_string();
+            record.execution = execution.as_str().to_string();
+            record.queue_state = Some(QueueItemState::Delivered.as_str().to_string());
+            record.defer_reason = None;
+            if let Some(mt) = opened_turn {
+                record.turn = Some(mt.turn);
+                record.turn_state = Some(if execution == ExecutionState::TurnEnded {
+                    ManagedTurnState::AwaitingReply
+                } else {
+                    mt.state
+                });
+            }
+            let res = AskResult {
+                record,
+                to_brief: to_brief.to_string(),
+                warnings: warnings.to_vec(),
+            };
+            serde_json::to_string(&res).ok()
+        }
+        QueueMessageKind::Tell => {
+            let from_address = {
+                let store = state.store();
+                match store.get_instance(&item.from_id).ok().flatten() {
+                    Some(inst) => match inst.current_name.as_deref().filter(|s| !s.is_empty()) {
+                        Some(n) => format!("{n}@{}", inst.pane_id),
+                        None => inst.pane_id,
+                    },
+                    None => item.from_id.clone(),
+                }
+            };
+            let res = TellResult {
+                id: item.message_id.clone(),
+                operation_id: item.operation_id.clone(),
+                from_instance_id: item.from_id.clone(),
+                from_address,
+                to_instance_id: item.target_instance_id.clone(),
+                to_pane_id: item.target_pane_id.clone(),
+                to_address: item.target_address.clone(),
+                to_brief: to_brief.to_string(),
+                delivery: DeliveryState::Delivered.as_str().to_string(),
+                execution: execution.as_str().to_string(),
+                session: SessionSummary {
+                    host: ws.host,
+                    name: Some(ws.session_name.clone()),
+                    endpoint: Some(ws.endpoint.clone()),
+                },
+                warnings: warnings.to_vec(),
+                queue_state: Some(QueueItemState::Delivered.as_str().to_string()),
+                defer_reason: None,
+                last_attempt_at: item.last_attempt_at,
+                target_paused_reason: None,
+            };
+            serde_json::to_string(&res).ok()
+        }
+        QueueMessageKind::ReplyNotification => None,
+    }
+}

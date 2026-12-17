@@ -769,6 +769,11 @@ pub const PERSISTED_EVIDENCE_ALLOWED_KEYS: &[&str] = &[
     "pane_input_writes",
     "forbidden_pane_input_attempts",
     "acp_deliveries",
+    "defer_reason",
+    "queue_state",
+    "claim_state",
+    "paused_reason",
+    "target_gone_reason",
 ];
 
 /// Strict allowlist of JSON keys permitted in persisted `PatmatError` objects.

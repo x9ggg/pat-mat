@@ -4950,6 +4950,10 @@ mod tests {
             turn_state: None,
             terminal_outcome: None,
             result_status: None,
+            queue_state: None,
+            defer_reason: None,
+            last_attempt_at: None,
+            target_paused_reason: None,
         };
 
         // Raw IPC error gets full correlation, target, host, delivery, and concrete recovery hint.
@@ -5098,6 +5102,10 @@ mod tests {
             turn_state: None,
             terminal_outcome: None,
             result_status: None,
+            queue_state: None,
+            defer_reason: None,
+            last_attempt_at: None,
+            target_paused_reason: None,
         };
 
         // Pending -> no_reply (exit 14, waitable, retry_safe=true)

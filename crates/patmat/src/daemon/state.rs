@@ -25,6 +25,7 @@ use patmat_store::Store;
 
 use crate::daemon::dsh::DshManager;
 use crate::daemon::handlers::manage::ManagementRuntime;
+use crate::daemon::queue::DeliveryQueueScheduler;
 use crate::daemon::reattach::ExecutionReattachRegistry;
 use crate::paths::RuntimePaths;
 
@@ -740,6 +741,8 @@ pub struct DaemonState {
     pub prompts: PromptRegistry,
     pub management: ManagementRuntime,
     pub dsh: DshManager,
+    /// Per-target durable delivery queue scheduler (#39).
+    pub queue: DeliveryQueueScheduler,
     pub next_ipc_conn_id: AtomicU64,
     pub active_connections: AtomicUsize,
     pub active_waiters: AtomicUsize,
@@ -781,6 +784,7 @@ impl DaemonState {
             prompts: PromptRegistry::default(),
             management: ManagementRuntime::default(),
             dsh: DshManager::with_limiter(limiter),
+            queue: DeliveryQueueScheduler::default(),
             next_ipc_conn_id: AtomicU64::new(1),
             active_connections: AtomicUsize::new(0),
             active_waiters: AtomicUsize::new(0),
@@ -835,6 +839,7 @@ impl DaemonState {
     pub fn request_stop(&self) {
         self.stopping.store(true, Ordering::SeqCst);
         self.waiters.notify_all();
+        self.queue.notify_shutdown();
     }
 
     pub fn request_stop_with_reason(&self, reason: DaemonStopReason) {

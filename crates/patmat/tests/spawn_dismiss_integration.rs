@@ -164,6 +164,16 @@ case "${1:-}" in
         fi
         printf '{"result":{"ok":true,"agent_status":"working"}}\n'
         ;;
+      read)
+        target=$1
+        if [ -f "$state/screen_${target}" ]; then
+          cat "$state/screen_${target}"
+        elif [ -f "$state/screen" ]; then
+          cat "$state/screen"
+        else
+          printf '\033[1m›\033[0m \033[2mAsk to do anything\033[0m\n  ? for shortcuts\n'
+        fi
+        ;;
       start)
         name=$1; kind=""; pane=""; shift
         while [ $# -gt 0 ]; do

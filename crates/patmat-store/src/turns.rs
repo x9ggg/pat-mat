@@ -327,36 +327,14 @@ pub(crate) fn prepare_managed_turn_in_tx(
         return Ok(None);
     }
 
-    // 3. Enforce single open managed turn per child instance (`ChildWorking`, exit 11).
-    let open_turn: Option<(String, i64, String)> = tx
-        .query_row(
-            "SELECT ask_id, turn, state FROM managed_turns
-             WHERE child_instance_id = ?1 AND state != 'closed'
-             LIMIT 1",
-            params![req.to_instance_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()
-        .map_err(|e| {
-            store_err(
-                ErrorCode::StoreFailure,
-                format!("check open managed_turn in admit_ask: {e}"),
-            )
-        })?;
-    if let Some((open_ask_id, open_turn_no, open_state)) = open_turn {
-        return Err(PatmatError::new(
-            ErrorCode::ChildWorking,
-            format!(
-                "sub-agent {} already has an open managed turn (turn {open_turn_no}, state {open_state}, ask {open_ask_id}); wait for it to finish before starting a new turn.",
-                req.to_address
-            ),
-        )
-        .with_stage("admission")
-        .with_target(req.to_address)
-        .with_request_id(&open_ask_id)
-        .with_next_step(format!(
-            "Inspect or wait for the current turn with `patmat result {open_ask_id} --wait 60` before sending a follow-up ask."
-        )));
+    // 3. Enforce single open managed turn AND pending management queue / paused target guard
+    //    per child instance (`ChildWorking`, exit 11; Issue #39 AC3 / #43).
+    if let Some(busy) = crate::queue::check_subagent_busy_in_conn(
+        tx,
+        schema_version,
+        req.to_instance_id,
+    )? {
+        return Err(busy.into_error(req.to_address, None));
     }
 
     // 4. Allocate strictly monotonic per-child turn number (1, 2, ...).
@@ -569,6 +547,13 @@ pub(crate) fn close_managed_turn_on_reply_in_tx(
     rec.terminal_outcome = Some(outcome);
     rec.updated_at = now_ms;
     rec.closed_at = Some(now_ms);
+    crate::queue::cancel_queued_delivery_for_closed_turn_in_tx(
+        tx,
+        schema_version,
+        ask_id,
+        outcome.as_str(),
+        now_ms,
+    )?;
     Ok(Some(rec))
 }
 
@@ -1004,6 +989,15 @@ impl Store {
                     format!("close_managed_turn update {ask_id}: {e}"),
                 )
             })?;
+        if changed == 1 {
+            crate::queue::cancel_queued_delivery_for_closed_turn_in_tx(
+                &tx,
+                self.schema_version,
+                ask_id,
+                outcome.as_str(),
+                now_ms,
+            )?;
+        }
         tx.commit().map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
@@ -1467,6 +1461,13 @@ impl Store {
             .with_stage("state")
             .with_request_id(ask_id));
         }
+        crate::queue::cancel_queued_delivery_for_closed_turn_in_tx(
+            &tx,
+            self.schema_version,
+            ask_id,
+            outcome.as_str(),
+            now_ms,
+        )?;
         tx.commit().map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
@@ -1615,6 +1616,13 @@ impl Store {
             .with_stage("state")
             .with_request_id(&rec.ask_id));
         }
+        crate::queue::cancel_queued_delivery_for_closed_turn_in_tx(
+            &tx,
+            self.schema_version,
+            &rec.ask_id,
+            "abandoned",
+            now_ms,
+        )?;
         tx.commit().map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
@@ -1853,8 +1861,22 @@ impl Store {
             params![now_ms, instance_id],
         )
         .map_err(|e| store_err(ErrorCode::StoreFailure, format!("end_instance: {e}")))?;
-        let archived =
+        let mut archived =
             close_open_turns_for_child_in_tx(&tx, self.schema_version, instance_id, now_ms)?;
+        let answered_ms = crate::retention_days_to_ms(self.retention.answered_ask_days);
+        let mut ended_queued = crate::queue::terminate_queued_items_for_ended_target_in_tx(
+            &tx,
+            self.schema_version,
+            instance_id,
+            "target_gone",
+            answered_ms,
+            now_ms,
+        )?;
+        for id in ended_queued.drain(..) {
+            if !archived.contains(&id) {
+                archived.push(id);
+            }
+        }
         tx.commit().map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
@@ -1896,8 +1918,22 @@ impl Store {
         )
         .map_err(|e| store_err(ErrorCode::StoreFailure, format!("end child instance: {e}")))?;
 
-        let archived =
+        let mut archived =
             close_open_turns_for_child_in_tx(&tx, self.schema_version, child_instance_id, now_ms)?;
+        let answered_ms = crate::retention_days_to_ms(self.retention.answered_ask_days);
+        let mut ended_queued = crate::queue::terminate_queued_items_for_ended_target_in_tx(
+            &tx,
+            self.schema_version,
+            child_instance_id,
+            "target_gone",
+            answered_ms,
+            now_ms,
+        )?;
+        for id in ended_queued.drain(..) {
+            if !archived.contains(&id) {
+                archived.push(id);
+            }
+        }
 
         tx.execute(
             "UPDATE operations SET state = 'completed', outcome_json = ?1, updated_at = ?2 WHERE operation_id = ?3",
@@ -1992,6 +2028,20 @@ impl Store {
                     now_ms,
                 )?;
                 archived_asks.append(&mut archived);
+                let answered_ms = crate::retention_days_to_ms(self.retention.answered_ask_days);
+                let mut ended_queued = crate::queue::terminate_queued_items_for_ended_target_in_tx(
+                    &tx,
+                    self.schema_version,
+                    &instance_id,
+                    "target_gone",
+                    answered_ms,
+                    now_ms,
+                )?;
+                for id in ended_queued.drain(..) {
+                    if !archived_asks.contains(&id) {
+                        archived_asks.push(id);
+                    }
+                }
                 ended += 1;
             }
         }

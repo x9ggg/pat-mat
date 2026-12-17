@@ -252,7 +252,14 @@ case "${1:-}" in
         ;;
       read)
         : >"$state/read_called"
-        cat "$state/screen" 2>/dev/null || true
+        target=$1
+        if [ -f "$state/screen_${target}" ]; then
+          cat "$state/screen_${target}"
+        elif [ -f "$state/screen" ]; then
+          cat "$state/screen"
+        else
+          printf '────────────────────────────────────────\n\033[1m›\033[0m \033[2mAsk to do anything\033[0m\n────────────────────────────────────────\n  ? for shortcuts\n'
+        fi
         ;;
       send-keys)
         printf '{"result":{"sent":true}}\n'
@@ -770,15 +777,29 @@ fn collect_parity_matrix(is_herdr: bool) -> Vec<(&'static str, ErrorShape, Error
     let mcp = sb.mcp_call(&alice_env, "tell", json!({"to": "重名", "body": "hi"}));
     results.push(("ambiguous_target", cli_shape, extract_mcp_error(&mcp)));
 
-    // 3. blocked via normalized raw host `"error"` status (exit 6, needs_user, retry_safe=true)
-    let cli = sb.run_with_stdin(&["ask", "err-peer", "--json"], &alice_env, "ping\n");
-    let (cli_shape, _) = extract_cli_json_error(&cli);
-    let mcp = sb.mcp_call(&alice_env, "ask", json!({"to": "err-peer", "body": "ping"}));
-    results.push((
-        "blocked_from_error_status",
-        cli_shape,
-        extract_mcp_error(&mcp),
-    ));
+    // 3. Phase 3 #39 AC2: raw host `"error"` status normalizes to `"blocked"` and durably defers
+    //    on BOTH hosts (`delivery = "queued"`, `defer_reason = "target_blocked"` -> `"queue_ahead"`).
+    let cli_blk = sb.run_with_stdin(&["ask", "err-peer", "--json"], &alice_env, "ping\n");
+    assert!(
+        cli_blk.status.success(),
+        "blocked target must durably queue (is_herdr={is_herdr}): stdout={} stderr={}",
+        String::from_utf8_lossy(&cli_blk.stdout),
+        String::from_utf8_lossy(&cli_blk.stderr)
+    );
+    let cli_blk_doc: Value = serde_json::from_slice(&cli_blk.stdout).unwrap();
+    assert_eq!(cli_blk_doc["data"]["delivery"], "queued");
+    assert_eq!(cli_blk_doc["data"]["defer_reason"], "target_blocked");
+    let mcp_blk = sb.mcp_call(&alice_env, "ask", json!({"to": "err-peer", "body": "ping"}));
+    assert_ne!(mcp_blk["result"]["isError"].as_bool(), Some(true));
+    assert_eq!(mcp_blk["result"]["structuredContent"]["ok"], true);
+    assert_eq!(
+        mcp_blk["result"]["structuredContent"]["data"]["delivery"],
+        "queued"
+    );
+    assert_eq!(
+        mcp_blk["result"]["structuredContent"]["data"]["defer_reason"],
+        "queue_ahead"
+    );
 
     // 4. delivery_failed (exit 6)
     set_deliver_mode("rejected");
@@ -787,15 +808,24 @@ fn collect_parity_matrix(is_herdr: bool) -> Vec<(&'static str, ErrorShape, Error
     let mcp = sb.mcp_call(&alice_env, "tell", json!({"to": "bob", "body": "hi"}));
     results.push(("delivery_failed", cli_shape, extract_mcp_error(&mcp)));
 
-    // 5. delivery_unknown (exit 7, needs_user, retry_safe=false)
+    // 5. delivery_unknown (exit 7, waitable, retry_safe=false) + Phase 3 #39 AC4 per-target pause:
+    //    CLI pauses `amb-one`, MCP pauses `amb-two`, while `bob` remains completely unpaused!
     set_deliver_mode(if is_herdr {
         "stalled_advance"
     } else {
         "not_started_turn_advances"
     });
-    let cli = sb.run_with_stdin(&["tell", "bob", "--json"], &alice_env, "hi\n");
+    let cli = sb.run_with_stdin(&["tell", "amb-one", "--json"], &alice_env, "hi\n");
     let (cli_shape, _) = extract_cli_json_error(&cli);
-    let mcp = sb.mcp_call(&alice_env, "tell", json!({"to": "bob", "body": "hi"}));
+    // Subsequent send to paused `amb-one` defers with `target_paused` on BOTH hosts!
+    let paused_cli = sb.run_with_stdin(&["tell", "amb-one", "--json"], &alice_env, "still paused\n");
+    assert!(paused_cli.status.success());
+    let paused_doc: Value = serde_json::from_slice(&paused_cli.stdout).unwrap();
+    assert_eq!(paused_doc["data"]["delivery"], "queued");
+    assert_eq!(paused_doc["data"]["defer_reason"], "target_paused");
+    assert_eq!(paused_doc["data"]["target_paused_reason"], "delivery_unknown");
+
+    let mcp = sb.mcp_call(&alice_env, "tell", json!({"to": "amb-two", "body": "hi"}));
     results.push(("delivery_unknown", cli_shape, extract_mcp_error(&mcp)));
 
     // Restore normal delivery
@@ -921,11 +951,6 @@ fn dual_host_error_parity_matrix_cli_json_and_mcp() {
     // Spot-check key structured recovery / retry_safe invariants.
     let by_name =
         |name: &str| -> &ErrorShape { &herdr_rows.iter().find(|(n, _, _)| *n == name).unwrap().1 };
-    let blocked = by_name("blocked_from_error_status");
-    assert_eq!(blocked.code, "blocked");
-    assert_eq!(blocked.exit_code, 6);
-    assert_eq!(blocked.recovery, "needs_user");
-    assert!(blocked.retry_safe);
 
     let unknown = by_name("delivery_unknown");
     assert_eq!(unknown.code, "delivery_unknown");
@@ -1351,6 +1376,10 @@ fn ipc_hello_capabilities_bidirectional_compatibility_and_fail_closed() {
                                     turn_state: None,
                                     terminal_outcome: None,
                                     result_status: Some("answered".into()),
+                                    queue_state: None,
+                                    defer_reason: None,
+                                    last_attempt_at: None,
+                                    target_paused_reason: None,
                                 },
                                 error: None,
                             };

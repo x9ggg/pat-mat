@@ -3,6 +3,7 @@
 
 pub mod dsh;
 pub mod handlers;
+pub mod queue;
 pub mod reattach;
 pub mod state;
 
@@ -469,6 +470,7 @@ pub fn run_foreground_with_options(opts: DaemonRunOptions) -> Result<(), PatmatE
     })?;
 
     let daemon_id = format_id(IdKind::Daemon, random_16());
+    let queue_resume_paused = queue_resume_gate.is_some();
     let state = Arc::new(
         DaemonState::new(
             daemon_id.clone(),
@@ -486,6 +488,10 @@ pub fn run_foreground_with_options(opts: DaemonRunOptions) -> Result<(), PatmatE
             reattach_decisions,
         ),
     );
+    state.queue.attach(Arc::downgrade(&state));
+    if !queue_resume_paused {
+        state.queue.resume_unpaused_targets(&state);
+    }
 
     let running_record = ServiceLifecycleRecord {
         generation,

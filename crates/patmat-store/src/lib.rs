@@ -4,6 +4,7 @@
 pub mod after_start;
 pub mod cards;
 pub mod projections;
+pub mod queue;
 pub mod reservations;
 pub mod turns;
 
@@ -14,6 +15,10 @@ pub use cards::{
 };
 pub use patmat_core::evidence::{ManagedTurnOutcome, ManagedTurnState};
 pub use projections::{CardProjectionRecord, ProjectionUpdateOutcome};
+pub use queue::{
+    DeliveryQueueItem, QueueClaimResult, QueueCrashRecoveryReport, QueueEnqueueMeta,
+    TargetQueueState,
+};
 pub use reservations::{
     NewSpawnReservationParams, SpawnAdmission, SpawnCapacitySnapshot, SpawnReservationDetail,
     SpawnReservationRecord, SpawnReservationState,
@@ -46,11 +51,12 @@ use rusqlite::{
 use sha2::{Digest, Sha256};
 
 /// Current schema `PRAGMA user_version` supported by this build.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("migrations/0001_initial.sql")),
     (2, include_str!("migrations/0002_phase2.sql")),
+    (3, include_str!("migrations/0003_delivery_queue.sql")),
 ];
 
 const DAY_MS: i64 = 86_400_000;
@@ -205,6 +211,10 @@ pub struct PersistedAskRecord {
     pub turn: Option<i64>,
     pub turn_state: Option<ManagedTurnState>,
     pub terminal_outcome: Option<ManagedTurnOutcome>,
+    pub queue_state: Option<String>,
+    pub defer_reason: Option<String>,
+    pub last_attempt_at: Option<i64>,
+    pub target_paused_reason: Option<String>,
 }
 
 /// Persisted operation record from `operations` (used by `result --operation`, rulings Q5, Q16).
@@ -654,20 +664,35 @@ impl Store {
         &mut self.conn
     }
 
-    /// Mark incomplete Phase 1 deliveries/notifications interrupted by a prior daemon crash
-    /// without resending automatically (rulings Q8, Q18).
+    /// Mark incomplete Phase 1/2/3 deliveries and notifications interrupted by a prior daemon crash
+    /// without resending automatically (rulings Q8, Q18; Issue #39 AC1 & AC4).
     fn recover_interrupted_on_startup(&mut self, now_ms: i64) -> Result<(), PatmatError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("startup recovery tx: {e}")))?;
-        tx.execute(
+
+        // Phase 3 #39: recover durable `delivery_queue` FIRST so:
+        // - `sending` items become `delivery_unknown` (`uncertain_sent`) AND pause their target;
+        // - `queued` items stay `queued` (`confirmed_not_sent`) and are NOT flipped to `failed`.
+        let _ = queue::recover_queue_on_startup_in_tx(&tx, self.schema_version, now_ms)?;
+
+        let queued_op_sql = if self.schema_version >= 3 {
             "UPDATE operations SET state = 'failed', updated_at = ?1
              WHERE state = 'pending'
-               AND operation_id IN (SELECT operation_id FROM deliveries WHERE state = 'queued')",
-            params![now_ms],
-        )
-        .map_err(|e| {
+               AND operation_id IN (
+                   SELECT d.operation_id FROM deliveries d
+                   WHERE d.state = 'queued'
+                     AND d.message_id NOT IN (
+                         SELECT dq.message_id FROM delivery_queue dq WHERE dq.state = 'queued'
+                     )
+               )"
+        } else {
+            "UPDATE operations SET state = 'failed', updated_at = ?1
+             WHERE state = 'pending'
+               AND operation_id IN (SELECT operation_id FROM deliveries WHERE state = 'queued')"
+        };
+        tx.execute(queued_op_sql, params![now_ms]).map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
                 format!("recover queued operations: {e}"),
@@ -700,11 +725,15 @@ impl Store {
                 format!("recover pending spawn operations: {e}"),
             )
         })?;
-        tx.execute(
-            "UPDATE deliveries SET state = 'failed', host_code = 'interrupted_before_send', finished_at = ?1 WHERE state = 'queued'",
-            params![now_ms],
-        )
-        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("recover queued deliveries: {e}")))?;
+        let queued_deliv_sql = if self.schema_version >= 3 {
+            "UPDATE deliveries SET state = 'failed', host_code = 'interrupted_before_send', finished_at = ?1
+             WHERE state = 'queued'
+               AND message_id NOT IN (SELECT message_id FROM delivery_queue WHERE state = 'queued')"
+        } else {
+            "UPDATE deliveries SET state = 'failed', host_code = 'interrupted_before_send', finished_at = ?1 WHERE state = 'queued'"
+        };
+        tx.execute(queued_deliv_sql, params![now_ms])
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("recover queued deliveries: {e}")))?;
         tx.execute(
             "UPDATE deliveries SET state = 'unknown', host_code = 'interrupted_during_send', finished_at = ?1 WHERE state = 'sending'",
             params![now_ms],
@@ -1255,6 +1284,20 @@ impl Store {
                     &old_id,
                     now_ms,
                 )?;
+                let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
+                let mut ended_queued = queue::terminate_queued_items_for_ended_target_in_tx(
+                    &tx,
+                    self.schema_version,
+                    &old_id,
+                    "stale_instance",
+                    answered_ms,
+                    now_ms,
+                )?;
+                for id in ended_queued.drain(..) {
+                    if !archived_asks.contains(&id) {
+                        archived_asks.push(id);
+                    }
+                }
                 let _ = reservations::release_reservation_for_child_in_tx(
                     &tx,
                     self.schema_version,
@@ -1988,7 +2031,66 @@ impl Store {
         to_instance_id: &str,
         id_prefix: &str,
         now_ms: i64,
+        next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+    ) -> Result<NoticeAdmission, PatmatError> {
+        self.admit_notice_inner(
+            operation_id,
+            principal_id,
+            canonical_args,
+            from_instance_id,
+            to_instance_id,
+            id_prefix,
+            now_ms,
+            None,
+            next_random,
+            |_| Ok((String::new(), String::new())),
+        )
+    }
+
+    /// Transaction A for one-way `tell` notices with atomic v3 `delivery_queue` persistence
+    /// (Issue #39 AC1): persists `operations`, `notices`, `deliveries(queued)`, AND
+    /// `delivery_queue(queued)` in one `BEGIN IMMEDIATE` transaction before reporting acceptance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_notice_with_queue(
+        &mut self,
+        operation_id: &str,
+        principal_id: &str,
+        canonical_args: &[u8],
+        from_instance_id: &str,
+        to_instance_id: &str,
+        id_prefix: &str,
+        now_ms: i64,
+        queue_meta: &QueueEnqueueMeta<'_>,
+        next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
+    ) -> Result<NoticeAdmission, PatmatError> {
+        self.admit_notice_inner(
+            operation_id,
+            principal_id,
+            canonical_args,
+            from_instance_id,
+            to_instance_id,
+            id_prefix,
+            now_ms,
+            Some(queue_meta),
+            next_random,
+            render_envelope,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn admit_notice_inner(
+        &mut self,
+        operation_id: &str,
+        principal_id: &str,
+        canonical_args: &[u8],
+        from_instance_id: &str,
+        to_instance_id: &str,
+        id_prefix: &str,
+        now_ms: i64,
+        queue_meta: Option<&QueueEnqueueMeta<'_>>,
         mut next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
     ) -> Result<NoticeAdmission, PatmatError> {
         let digest = sha256_hex(canonical_args);
         let tx = self
@@ -2106,6 +2208,20 @@ impl Store {
         )
         .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert delivery: {e}")))?;
 
+        if let Some(meta) = queue_meta {
+            let (input_marker, rendered_envelope) = render_envelope(&message_id)?;
+            queue::insert_queue_item_in_tx(
+                &tx,
+                self.schema_version,
+                &message_id,
+                operation_id,
+                meta,
+                &input_marker,
+                &rendered_envelope,
+                now_ms,
+            )?;
+        }
+
         tx.commit()
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("commit admit_notice: {e}")))?;
 
@@ -2190,7 +2306,22 @@ impl Store {
         req: &NewAskParams<'_>,
         next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
     ) -> Result<AskAdmission, PatmatError> {
-        self.admit_ask_inner(req, None, next_random)
+        self.admit_ask_inner(req, None, None, next_random, |_| {
+            Ok((String::new(), String::new()))
+        })
+    }
+
+    /// Transaction A for persistent `ask` requests with atomic v3 `delivery_queue` persistence
+    /// (Issue #39 AC1): atomically writes `operations`, `asks`, `deliveries(queued)`, optional
+    /// `managed_turns`, and `delivery_queue(queued)` before acceptance is reported.
+    pub fn admit_ask_with_queue(
+        &mut self,
+        req: &NewAskParams<'_>,
+        queue_meta: &QueueEnqueueMeta<'_>,
+        next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
+    ) -> Result<AskAdmission, PatmatError> {
+        self.admit_ask_inner(req, None, Some(queue_meta), next_random, render_envelope)
     }
 
     /// Transaction A for management `ask_agent` requests (F7): executes the same atomic admission
@@ -2205,14 +2336,37 @@ impl Store {
         desktop_check: Option<&DesktopAdmissionCheck<'_>>,
         next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
     ) -> Result<AskAdmission, PatmatError> {
-        self.admit_ask_inner(req, desktop_check, next_random)
+        self.admit_ask_inner(req, desktop_check, None, next_random, |_| {
+            Ok((String::new(), String::new()))
+        })
+    }
+
+    /// Transaction A for management `ask_agent` requests with atomic v3 `delivery_queue`
+    /// persistence (Issue #39 AC1 + F7).
+    pub fn admit_management_ask_with_queue(
+        &mut self,
+        req: &NewAskParams<'_>,
+        desktop_check: Option<&DesktopAdmissionCheck<'_>>,
+        queue_meta: &QueueEnqueueMeta<'_>,
+        next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
+    ) -> Result<AskAdmission, PatmatError> {
+        self.admit_ask_inner(
+            req,
+            desktop_check,
+            Some(queue_meta),
+            next_random,
+            render_envelope,
+        )
     }
 
     fn admit_ask_inner(
         &mut self,
         req: &NewAskParams<'_>,
         desktop_check: Option<&DesktopAdmissionCheck<'_>>,
+        queue_meta: Option<&QueueEnqueueMeta<'_>>,
         mut next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
     ) -> Result<AskAdmission, PatmatError> {
         let digest = sha256_hex(req.canonical_args);
         let tx = self
@@ -2494,6 +2648,20 @@ impl Store {
 
         if let Some(ref pending) = pending_turn {
             turns::insert_managed_turn_in_tx(&tx, &ask_id, pending, req.now_ms)?;
+        }
+
+        if let Some(meta) = queue_meta {
+            let (input_marker, rendered_envelope) = render_envelope(&ask_id)?;
+            queue::insert_queue_item_in_tx(
+                &tx,
+                self.schema_version,
+                &ask_id,
+                req.operation_id,
+                meta,
+                &input_marker,
+                &rendered_envelope,
+                req.now_ms,
+            )?;
         }
 
         tx.commit()
@@ -4600,7 +4768,23 @@ impl Store {
               )";
 
         // Tombstone expired open asks for 7 additional days before deleting expired asks (Q10).
-        let tombstone_sql = if self.schema_version >= 2 {
+        const ACTIVE_OR_PAUSED_QUEUE_IDS_SQL: &str = "SELECT message_id FROM delivery_queue
+            WHERE state IN ('queued', 'sending', 'delivery_unknown')
+            UNION
+            SELECT paused_item_id FROM target_queue_states WHERE paused_item_id IS NOT NULL";
+
+        let tombstone_sql = if self.schema_version >= 3 {
+            format!(
+                "INSERT OR IGNORE INTO expired_tombstones (id, expired_at)
+                 SELECT a.id, ?1
+                 FROM asks a
+                 LEFT JOIN replies r ON r.ask_id = a.id
+                 WHERE a.expires_at <= ?1
+                   AND r.ask_id IS NULL
+                   AND a.id NOT IN ({LIVE_PROTECTED_MANAGED_ASK_IDS_SQL})
+                   AND a.id NOT IN ({ACTIVE_OR_PAUSED_QUEUE_IDS_SQL})"
+            )
+        } else if self.schema_version >= 2 {
             format!(
                 "INSERT OR IGNORE INTO expired_tombstones (id, expired_at)
                  SELECT a.id, ?1
@@ -4628,12 +4812,23 @@ impl Store {
         // MF-08 (rulings Q10): bump `operations.updated_at = now_ms` for every operation detaching
         // from an expiring ask/reply/notice or closing spawn_relation/v2 row right now, so detached
         // operations survive for 7 additional days post-expiry (`result --operation` tombstone window).
-        let expiring_asks_subquery = if self.schema_version >= 2 {
+        let expiring_asks_subquery = if self.schema_version >= 3 {
+            format!(
+                "SELECT id FROM asks WHERE expires_at <= ?1
+                 AND id NOT IN ({LIVE_PROTECTED_MANAGED_ASK_IDS_SQL})
+                 AND id NOT IN ({ACTIVE_OR_PAUSED_QUEUE_IDS_SQL})"
+            )
+        } else if self.schema_version >= 2 {
             format!(
                 "SELECT id FROM asks WHERE expires_at <= ?1 AND id NOT IN ({LIVE_PROTECTED_MANAGED_ASK_IDS_SQL})"
             )
         } else {
             "SELECT id FROM asks WHERE expires_at <= ?1".to_string()
+        };
+        let expiring_notices_subquery = if self.schema_version >= 3 {
+            format!("SELECT id FROM notices WHERE expires_at <= ?1 AND id NOT IN ({ACTIVE_OR_PAUSED_QUEUE_IDS_SQL})")
+        } else {
+            "SELECT id FROM notices WHERE expires_at <= ?1".to_string()
         };
         let extend_ops_sql = format!(
             "UPDATE operations
@@ -4643,7 +4838,7 @@ impl Store {
                  UNION
                  SELECT operation_id FROM replies WHERE ask_id IN ({expiring_asks_subquery})
                  UNION
-                 SELECT operation_id FROM notices WHERE expires_at <= ?1
+                 SELECT operation_id FROM notices WHERE id IN ({expiring_notices_subquery})
                  UNION
                  SELECT operation_id FROM spawn_relations WHERE ended_at IS NOT NULL AND ended_at <= ?2
              )"
@@ -4714,6 +4909,31 @@ impl Store {
                 })?;
         }
 
+        if self.schema_version >= 3 {
+            // Delete expired terminal delivery_queue rows referencing expiring asks/notices BEFORE
+            // deleting asks, notices, instances, or operations (strict FK order).
+            tx.execute(
+                &format!(
+                    "DELETE FROM delivery_queue
+                     WHERE state NOT IN ('queued', 'sending', 'delivery_unknown')
+                       AND message_id NOT IN (
+                           SELECT paused_item_id FROM target_queue_states WHERE paused_item_id IS NOT NULL
+                       )
+                       AND (
+                           message_id IN ({expiring_asks_subquery})
+                           OR message_id IN ({expiring_notices_subquery})
+                       )"
+                ),
+                params![now_ms],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("cleanup delivery_queue: {e}"),
+                )
+            })?;
+        }
+
         tx.execute(
             &format!(
                 "DELETE FROM deliveries
@@ -4738,9 +4958,11 @@ impl Store {
 
         // Delete notice delivery metadata alongside expired notices (rulings Q10: 7 days).
         tx.execute(
-            "DELETE FROM deliveries
-             WHERE message_kind = 'tell'
-               AND message_id IN (SELECT id FROM notices WHERE expires_at <= ?1)",
+            &format!(
+                "DELETE FROM deliveries
+                 WHERE message_kind = 'tell'
+                   AND message_id IN ({expiring_notices_subquery})"
+            ),
             params![now_ms],
         )
         .map_err(|e| {
@@ -4752,7 +4974,7 @@ impl Store {
 
         report.expired_notices = tx
             .execute(
-                "DELETE FROM notices WHERE expires_at <= ?1",
+                &format!("DELETE FROM notices WHERE id IN ({expiring_notices_subquery})"),
                 params![now_ms],
             )
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("cleanup notices: {e}")))?;
@@ -4817,7 +5039,44 @@ impl Store {
                 })?;
         }
 
-        let instances_cleanup_sql = if self.schema_version >= 2 {
+        if self.schema_version >= 3 {
+            tx.execute(
+                "DELETE FROM target_queue_states
+                 WHERE paused_reason IS NULL
+                   AND target_instance_id IN (
+                       SELECT instance_id FROM instances WHERE ended_at IS NOT NULL AND ended_at <= ?1
+                   )",
+                params![inst_cutoff],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("cleanup target_queue_states: {e}"),
+                )
+            })?;
+        }
+
+        let instances_cleanup_sql = if self.schema_version >= 3 {
+            "DELETE FROM instances
+             WHERE ended_at IS NOT NULL AND ended_at <= ?1
+               AND instance_id NOT IN (SELECT from_id FROM asks WHERE from_type = 'agent')
+               AND instance_id NOT IN (SELECT to_instance_id FROM asks)
+               AND instance_id NOT IN (SELECT target_instance_id FROM deliveries)
+               AND instance_id NOT IN (SELECT target_instance_id FROM delivery_queue)
+               AND instance_id NOT IN (SELECT target_instance_id FROM target_queue_states)
+               AND instance_id NOT IN (SELECT by_instance_id FROM replies)
+               AND instance_id NOT IN (SELECT target_instance_id FROM notifications WHERE target_instance_id IS NOT NULL)
+               AND instance_id NOT IN (SELECT from_instance_id FROM notices)
+               AND instance_id NOT IN (SELECT to_instance_id FROM notices)
+               AND instance_id NOT IN (SELECT child_instance_id FROM spawn_relations)
+               AND instance_id NOT IN (SELECT parent_instance_id FROM spawn_relations)
+               AND instance_id NOT IN (SELECT child_instance_id FROM after_start_states)
+               AND instance_id NOT IN (SELECT child_instance_id FROM managed_turns)
+               AND instance_id NOT IN (SELECT parent_instance_id FROM managed_turns)
+               AND instance_id NOT IN (SELECT instance_id FROM card_projections)
+               AND instance_id NOT IN (SELECT parent_instance_id FROM spawn_reservations)
+               AND instance_id NOT IN (SELECT child_instance_id FROM spawn_reservations WHERE child_instance_id IS NOT NULL)"
+        } else if self.schema_version >= 2 {
             "DELETE FROM instances
              WHERE ended_at IS NOT NULL AND ended_at <= ?1
                AND instance_id NOT IN (SELECT from_id FROM asks WHERE from_type = 'agent')
@@ -4853,7 +5112,18 @@ impl Store {
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("cleanup instances: {e}")))?;
 
         let op_cutoff = now_ms.saturating_sub(tombstone_ms);
-        let ops_cleanup_sql = if self.schema_version >= 2 {
+        let ops_cleanup_sql = if self.schema_version >= 3 {
+            "DELETE FROM operations
+             WHERE updated_at <= ?1
+               AND operation_id NOT IN (SELECT operation_id FROM asks)
+               AND operation_id NOT IN (SELECT operation_id FROM deliveries)
+               AND operation_id NOT IN (SELECT operation_id FROM delivery_queue)
+               AND operation_id NOT IN (SELECT operation_id FROM replies)
+               AND operation_id NOT IN (SELECT operation_id FROM notices)
+               AND operation_id NOT IN (SELECT operation_id FROM spawn_relations)
+               AND operation_id NOT IN (SELECT operation_id FROM after_start_states)
+               AND operation_id NOT IN (SELECT operation_id FROM spawn_reservations)"
+        } else if self.schema_version >= 2 {
             "DELETE FROM operations
              WHERE updated_at <= ?1
                AND operation_id NOT IN (SELECT operation_id FROM asks)
@@ -5414,6 +5684,10 @@ fn load_ask_in_conn(
                     turn: None,
                     turn_state: None,
                     terminal_outcome: None,
+                    queue_state: None,
+                    defer_reason: None,
+                    last_attempt_at: None,
+                    target_paused_reason: None,
                 })
             },
         )
@@ -5425,6 +5699,12 @@ fn load_ask_in_conn(
         rec.turn = turn;
         rec.turn_state = turn_state;
         rec.terminal_outcome = terminal_outcome;
+        let (queue_state, defer_reason, last_attempt_at, target_paused_reason) =
+            queue::load_ask_queue_summary_in_conn(conn, schema_version, ask_id, &rec.to_instance_id)?;
+        rec.queue_state = queue_state;
+        rec.defer_reason = defer_reason;
+        rec.last_attempt_at = last_attempt_at;
+        rec.target_paused_reason = target_paused_reason;
     }
     Ok(row_opt)
 }
@@ -8163,9 +8443,9 @@ mod tests {
             .unwrap();
         assert_eq!(count, 1, "WAL contents must survive online backup");
 
-        // Verify a valid v1 -> v2 upgrade succeeds and leaves no stray `.tmp` backup files.
+        // Verify a valid v1 -> current SCHEMA_VERSION upgrade succeeds and leaves no stray `.tmp` backup files.
         let upgraded = Store::open(dir_up.path(), t0 + 20).unwrap();
-        assert_eq!(upgraded.schema_version(), 2);
+        assert_eq!(upgraded.schema_version(), SCHEMA_VERSION);
         let entries: Vec<_> = fs::read_dir(dir_up.path().join("backups"))
             .unwrap()
             .filter_map(|e| e.ok())
@@ -9571,15 +9851,15 @@ mod tests {
             )
         };
 
-        // 2. Open with production `Store::open` (SCHEMA_VERSION = 2): MUST auto-backup v1,
-        //    upgrade to v2, pass `PRAGMA foreign_key_check`, and preserve 100% of v1 rows.
+        // 2. Open with production `Store::open` (current SCHEMA_VERSION): MUST auto-backup v1,
+        //    upgrade forward, pass `PRAGMA foreign_key_check`, and preserve 100% of v1 rows.
         let store = Store::open(dir.path(), t0 + 100).unwrap();
-        assert_eq!(store.schema_version(), 2);
+        assert_eq!(store.schema_version(), SCHEMA_VERSION);
         let user_ver: i64 = store
             .connection()
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(user_ver, 2);
+        assert_eq!(user_ver, SCHEMA_VERSION);
 
         let backup_path = dir
             .path()
