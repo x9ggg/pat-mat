@@ -37,8 +37,10 @@ use patmat_proto::{
     AnswerArgs, AskArgs, CardArgs, ClientKind, DismissArgs, GetResultArgs,
     MAX_STOP_TIMEOUT_SECONDS, MAX_WAIT_SECONDS, ManagementAuth, PeekArgs, ReleaseReservationArgs,
     ReplyArgs, RequestRecord, SpawnArgs, SteerArgs, StopArgs, TellArgs, WhoArgs,
-    management_mcp_tools, ordinary_mcp_tools, rpc_code,
+    management_mcp_tools_for_scope, management_tool_descriptor, ordinary_mcp_tools, rpc_code,
 };
+#[cfg(test)]
+use patmat_proto::management_mcp_tools;
 use serde_json::{Map, Value, json};
 
 use crate::cli::{
@@ -51,8 +53,9 @@ use crate::client::{CancelToken, CancellableCall};
 use crate::doctor::{DoctorOptions, run_doctor};
 use crate::manage::{
     DesktopMcpSession, call_desktop_ask_agent, call_desktop_get_result, call_desktop_list_agents,
-    desktop_mcp_is_authorized, format_list_agents_text, format_manage_ask_line,
+    desktop_mcp_auth_state, format_list_agents_text, format_manage_ask_line, read_credential_file,
 };
+use crate::paths::RuntimePaths;
 use crate::sys::{RedactedLogEntry, append_redacted_log, is_write_fd_closed};
 
 /// Default and supported MCP protocol versions (rulings Q20).
@@ -715,20 +718,37 @@ fn handle_tools_list(
             }
         }
         McpMode::Management { client_id } => {
-            // Q22 L2072 & L2093: Expose management tools ONLY when this desktop client has a
-            // verified paired credential, valid desktop origin, and has not been revoked.
-            if let Some(ref sess) = *mgmt_session {
-                if desktop_mcp_is_authorized(sess) {
-                    management_mcp_tools()
+            // Q22 L2072 & L2093, Issue #35 AC2: Expose management tools ONLY when this desktop
+            // client has a verified paired credential, valid desktop origin, non-revoked state,
+            // and filter strictly by its granted per-client `ManagementScope` AND implemented
+            // tool catalog (never advertising unimplemented tools from later Phase 3 tickets).
+            if let Some(ref mut sess) = *mgmt_session {
+                if let Some(auth_state) = desktop_mcp_auth_state(sess) {
+                    sess.management_scope = auth_state.management_scope;
+                    sess.provenance_ambiguous = auth_state.provenance_ambiguous;
+                    management_mcp_tools_for_scope(auth_state.management_scope)
                 } else {
-                    *mgmt_session = None;
+                    // Only clear the cached session when the local credential file itself is gone
+                    // or unreadable (e.g. revoked or unsafe permissions), so `tools/call` surfaces
+                    // `read_credential_file`'s explicit `auth_denied` diagnostic. When a readable
+                    // credential file still exists on disk (e.g. scope upgrade or token rotation),
+                    // KEEP the invalidated session in place so this already-open MCP process never
+                    // silently reconnects or elevates scope on a subsequent `tools/call`.
+                    let cred_unreadable = RuntimePaths::resolve()
+                        .ok()
+                        .and_then(|p| read_credential_file(&p, client_id).ok())
+                        .is_none();
+                    if cred_unreadable {
+                        *mgmt_session = None;
+                    }
                     json!([])
                 }
             } else {
                 match DesktopMcpSession::connect(client_id) {
                     Ok(sess) => {
+                        let scope = sess.management_scope;
                         *mgmt_session = Some(sess);
-                        management_mcp_tools()
+                        management_mcp_tools_for_scope(scope)
                     }
                     Err(_) => json!([]),
                 }
@@ -888,13 +908,22 @@ fn prepare_management_tool_call(
     name_str: &str,
     params_obj: &Map<String, Value>,
 ) -> PreparedCall {
-    let Some(&tool_name) = MANAGEMENT_TOOL_NAMES.iter().find(|&&n| n == name_str) else {
+    let Some(desc) = management_tool_descriptor(name_str) else {
         return PreparedCall::RpcError {
             code: rpc_code::INVALID_PARAMS,
             message: "unknown tool",
             tag: "unknown_tool",
         };
     };
+    // Never advertise or accept unimplemented Phase 3 tools prematurely (#36-#43).
+    if !desc.implemented || !MANAGEMENT_TOOL_NAMES.contains(&desc.name) {
+        return PreparedCall::RpcError {
+            code: rpc_code::INVALID_PARAMS,
+            message: "unknown tool",
+            tag: "unknown_tool",
+        };
+    }
+    let tool_name = desc.name;
 
     let args_map = match params_obj.get("arguments") {
         None | Some(Value::Null) => Map::new(),

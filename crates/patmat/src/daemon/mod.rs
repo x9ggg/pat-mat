@@ -191,7 +191,7 @@ impl Default for DaemonRunOptions {
 
 /// Scrub inherited starter terminal / agent identity environment variables while single-threaded
 /// at daemon entry so `patmat daemon run` (foreground debug or service-manager launch) isolates
-/// starter terminal identity identically to `spawn_detached_daemon` (Issue #47 AC1, rulings Q4).
+/// starter terminal identity identically to `spawn_detached_daemon` (Issue #35 item 85, Issue #47 AC1, rulings Q4).
 fn scrub_starter_identity_env(#[allow(unused_variables)] test_mode: bool) {
     const EXTRA_XDG_ALLOWLIST: &[&str] =
         &["XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR"];
@@ -240,7 +240,6 @@ fn is_daemon_service_error(code: &str) -> bool {
             | "protocol_mismatch"
     )
 }
-
 /// Run the daemon in the foreground until graceful stop or fatal error (rulings Q4, Q7, Q9).
 #[allow(dead_code)]
 pub fn run_foreground() -> Result<(), PatmatError> {
@@ -256,7 +255,8 @@ pub fn run_foreground_with_options(opts: DaemonRunOptions) -> Result<(), PatmatE
     install_signal_handlers();
 
     let paths = RuntimePaths::resolve()?;
-    // Isolate starter terminal/agent identity unconditionally before spawning any thread.
+    // Isolate starter terminal/agent identity unconditionally before spawning any thread
+    // (Issue #35 item 85, Issue #47 AC1, rulings Q4).
     scrub_starter_identity_env(paths.test_mode);
     paths.ensure_private_dirs()?;
 

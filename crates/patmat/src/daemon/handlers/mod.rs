@@ -46,6 +46,7 @@ fn is_allowed_for_management_client(method: Method) -> bool {
             | Method::Doctor
             | Method::ManageAuthorize
             | Method::ManagePair
+            | Method::ManageUpgrade
             | Method::ManageConnections
             | Method::ManageRevoke
             | Method::ListAgents
@@ -137,6 +138,9 @@ pub fn dispatch(
         }
         Method::ManagePair => {
             manage::handle_manage_pair(state, client_kind, ipc_conn_id, peer, req.params)
+        }
+        Method::ManageUpgrade => {
+            manage::handle_manage_upgrade(state, client_kind, ipc_conn_id, peer, req.params)
         }
         Method::ManageConnections => {
             manage::handle_manage_connections(state, client_kind, ipc_conn_id, peer, req.params)
