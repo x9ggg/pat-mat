@@ -5513,12 +5513,14 @@ fn phase3_issue35_ac2_shared_auth_legacy_upgrade_and_ambiguous_provenance() {
             "get_result",
             "peek_agent",
             "send_message",
+            "start_agent",
             "interrupt_agent",
             "answer_dialog",
+            "rename_agent",
             "list_tasks",
             "cancel_task"
         ],
-        "upgraded client must expose implemented #37/#40/#43 tools without prematurely advertising unimplemented #36/#38/#42 tools"
+        "upgraded client must expose implemented #36/#37/#40/#43 tools without prematurely advertising unimplemented #38/#42 tools"
     );
     claude_mcp_post.send_raw(&json!({
         "jsonrpc":"2.0","id":3,"method":"tools/call",
@@ -6235,7 +6237,7 @@ fn phase3_issue35_ac4_four_desktop_clients_plan_isolation_and_zero_credentials()
             .as_array()
             .unwrap()
             .len(),
-        9
+        11
     );
 
     let plan_after_out = sb.run_cmd(

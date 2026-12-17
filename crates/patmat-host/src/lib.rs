@@ -478,6 +478,21 @@ pub trait HostAdapter: Send + Sync {
         ))
     }
 
+    /// Launch an independent Main Agent (NO parent relationship, NO `parent` metadata token, NO
+    /// `HC_TERMINAL_ID` inheritance) in the specified workspace session (Phase 3 Issue #36).
+    fn start_main_agent(
+        &self,
+        _session: &WorkspaceSession,
+        _spec: &SpawnSpec,
+    ) -> HostResult<SpawnEvidence> {
+        Err(PatmatError::new(
+            ErrorCode::CapabilityUnverified,
+            "independent Main Agent launch not enabled on this adapter",
+        )
+        .with_stage("start_agent")
+        .with_host(self.host_kind().as_str()))
+    }
+
     fn dismiss(&self, _child: &VerifiedInstance, _spec: &DismissSpec) -> HostResult<CloseEvidence> {
         Err(PatmatError::new(
             ErrorCode::CapabilityUnverified,

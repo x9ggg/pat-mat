@@ -15,6 +15,7 @@ pub mod get_result;
 pub mod isolation;
 pub mod manage;
 pub mod manage_control;
+pub mod manage_lifecycle;
 pub mod me;
 pub mod peek;
 pub mod presets;
@@ -56,6 +57,8 @@ fn is_allowed_for_management_client(method: Method) -> bool {
             | Method::ListAgents
             | Method::AskAgent
             | Method::SendMessage
+            | Method::StartAgent
+            | Method::RenameAgent
             | Method::ListTasks
             | Method::PeekAgent
             | Method::InterruptAgent
@@ -346,6 +349,22 @@ pub fn dispatch_on_transport(
             req.params,
         ),
         Method::SendMessage => manage::handle_send_message(
+            state,
+            client_kind,
+            ipc_conn_id,
+            peer,
+            transport,
+            req.params,
+        ),
+        Method::StartAgent => manage_lifecycle::handle_start_agent(
+            state,
+            client_kind,
+            ipc_conn_id,
+            peer,
+            transport,
+            req.params,
+        ),
+        Method::RenameAgent => manage_lifecycle::handle_rename_agent(
             state,
             client_kind,
             ipc_conn_id,

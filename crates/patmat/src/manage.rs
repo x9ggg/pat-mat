@@ -29,9 +29,11 @@ use patmat::desktop::{
 use patmat::desktop::evaluate_origin_with_invariants;
 use patmat_core::address::{desktop_display_name, parse_management_target};
 use patmat_core::answer::normalize_structured_choice;
+use patmat_core::config::{PatmatConfig, PresetScope, parse_config_toml};
 use patmat_core::envelope::{normalize_body, sanitize_single_line};
-use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_core::error::{ErrorCode, ErrorRecovery, PatmatError};
 use patmat_core::ids::{IdKind, format_id, hex, is_id, validate_opaque_id};
+use patmat_core::presets::resolve_and_validate_presets;
 use patmat_core::projection::{
     PEEK_MAX_LINES, PEEK_MIN_LINES, format_elapsed_compact, validate_peek_lines,
 };
@@ -45,7 +47,9 @@ use patmat_proto::{
     ManageGetResultParams, ManagePairArgs, ManagePairParams, ManagePairResult, ManageRevokeArgs,
     ManageRevokeParams, ManageRevokeResult, ManageUpgradeArgs, ManageUpgradeParams,
     ManageUpgradeResult, ManagementAuth, ManagementScope, PeekAgentArgs, PeekAgentParams,
-    PeekAgentResult, SendMessageArgs, SendMessageParams, SessionDiscoveryStatus, capability,
+    PeekAgentResult, RenameAgentArgs, RenameAgentParams, RenameAgentResult, SendMessageArgs,
+    SendMessageParams, SessionDiscoveryStatus, StartAgentArgs, StartAgentParams, StartAgentResult,
+    capability,
 };
 #[cfg(feature = "test-support")]
 use serde::Deserialize;
@@ -58,7 +62,7 @@ use crate::cli::{
     enrich_wait_error_for_known_ask, want_json_flag,
 };
 use crate::client::{CancelToken, CancellableCall, DaemonClient};
-use crate::paths::{RuntimePaths, ensure_private_dir};
+use crate::paths::{RuntimePaths, ensure_private_dir, read_config_file};
 use crate::sys::random_16;
 
 /// Local user authentication timeout in seconds (rulings Q21).
@@ -70,6 +74,8 @@ const MANAGE_PEEK_IPC_TIMEOUT: Duration = Duration::from_secs(20);
 const MANAGE_ANSWER_IPC_TIMEOUT: Duration = Duration::from_secs(30);
 const MANAGE_INTERRUPT_IPC_HEADROOM_SECS: u64 = 15;
 const MANAGE_ASK_IPC_TIMEOUT: Duration = Duration::from_secs(50);
+const MANAGE_START_IPC_TIMEOUT: Duration = Duration::from_secs(90);
+const MANAGE_RENAME_IPC_TIMEOUT: Duration = Duration::from_secs(30);
 const MANAGE_ADMIN_IPC_TIMEOUT: Duration = Duration::from_secs(20);
 const RESULT_IPC_HEADROOM_SECS: u64 = 5;
 const DESKTOP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
@@ -3088,6 +3094,42 @@ pub fn call_desktop_send_message(
         .map_err(|err| attach_uncertain_manage_op(err, &op_id))
 }
 
+pub fn call_desktop_start_agent(
+    auth: ManagementAuth,
+    args: StartAgentArgs,
+) -> Result<StartAgentResult, PatmatError> {
+    let paths = RuntimePaths::resolve()?;
+    let mut client = DaemonClient::connect_or_start(&paths, ClientKind::ManageMcp)?;
+    client.require_capability(capability::MANAGEMENT_START_RENAME_V1, "start_agent")?;
+    let op_id = format_id(IdKind::Operation, random_16());
+    let params = StartAgentParams {
+        operation_id: op_id.clone(),
+        auth,
+        args,
+    };
+    client
+        .call_with_timeout("start_agent", &params, MANAGE_START_IPC_TIMEOUT)
+        .map_err(|err| attach_uncertain_manage_op(err, &op_id))
+}
+
+pub fn call_desktop_rename_agent(
+    auth: ManagementAuth,
+    args: RenameAgentArgs,
+) -> Result<RenameAgentResult, PatmatError> {
+    let paths = RuntimePaths::resolve()?;
+    let mut client = DaemonClient::connect_or_start(&paths, ClientKind::ManageMcp)?;
+    client.require_capability(capability::MANAGEMENT_START_RENAME_V1, "rename_agent")?;
+    let op_id = format_id(IdKind::Operation, random_16());
+    let params = RenameAgentParams {
+        operation_id: op_id.clone(),
+        auth,
+        args,
+    };
+    client
+        .call_with_timeout("rename_agent", &params, MANAGE_RENAME_IPC_TIMEOUT)
+        .map_err(|err| attach_uncertain_manage_op(err, &op_id))
+}
+
 pub fn call_desktop_list_tasks(
     auth: ManagementAuth,
     args: ListTasksArgs,
@@ -3231,7 +3273,7 @@ pub fn run_manage(args: &[String]) -> i32 {
     if args.is_empty() {
         let err = PatmatError::new(
             ErrorCode::Usage,
-            "usage: patmat manage <who|peek|ask|send|interrupt|answer|tasks|result|cancel|pair|upgrade|connections|revoke|session|desktop-plan> ...",
+            "usage: patmat manage <who|peek|ask|send|start|interrupt|answer|rename|tasks|result|cancel|pair|upgrade|connections|revoke|session|desktop-plan> ...",
         )
         .normalized();
         eprintln!("{}", err.cli_text());
@@ -3263,8 +3305,10 @@ pub fn run_manage(args: &[String]) -> i32 {
         "peek" => run_manage_peek(&args[1..]),
         "ask" => run_manage_ask(&args[1..]),
         "send" => run_manage_send(&args[1..]),
+        "start" => run_manage_start(&args[1..]),
         "interrupt" => run_manage_interrupt(&args[1..]),
         "answer" => run_manage_answer(&args[1..]),
+        "rename" => run_manage_rename(&args[1..]),
         "tasks" => run_manage_tasks(&args[1..]),
         "result" => run_manage_result(&args[1..]),
         "cancel" | "cancel-task" | "cancel_task" => run_manage_cancel(&args[1..]),
@@ -3278,7 +3322,7 @@ pub fn run_manage(args: &[String]) -> i32 {
             let err = PatmatError::new(
                 ErrorCode::Usage,
                 format!(
-                    "manage: unknown subcommand {other} (expected who, peek, ask, send, interrupt, answer, tasks, result, cancel, pair, upgrade, connections, revoke, session, desktop-plan)"
+                    "manage: unknown subcommand {other} (expected who, peek, ask, send, start, interrupt, answer, rename, tasks, result, cancel, pair, upgrade, connections, revoke, session, desktop-plan)"
                 ),
             )
             .with_next_step("Run `patmat manage --help` for usage.")
@@ -3292,7 +3336,7 @@ pub fn run_manage(args: &[String]) -> i32 {
 fn print_manage_help(sub: &str) {
     let text = match sub {
         "manage" => "\
-usage: patmat manage <who|peek|ask|send|interrupt|answer|tasks|result|cancel|pair|upgrade|connections|revoke|session|desktop-plan> [options]
+usage: patmat manage <who|peek|ask|send|start|interrupt|answer|rename|tasks|result|cancel|pair|upgrade|connections|revoke|session|desktop-plan> [options]
 
 Explicit cross-session management CLI (works in plain terminals and inside herdr/Herdr app
 without borrowing any pane's agent identity). Every live operation requires local macOS user
@@ -3305,8 +3349,10 @@ Subcommands:
   peek          Read bounded recent screen output, current turn, status, and eligible dialog options of any live agent
   ask           Ask a live Main Agent or Sub-Agent across sessions (explicit reply, UTF-8 body on stdin)
   send          Send a management message/task to a live Main Agent or Sub-Agent (Codex auto-result + reply fallback)
+  start         Independently launch a new Main Agent (never a sub-agent) on a chosen host, session, dir, CLI/preset, and optional first prompt
   interrupt     Interrupt only the targeted live turn of a Main Agent or Sub-Agent without closing its session
   answer        Answer a recognized blocking dialog using a one-shot daemon-issued prompt_id and structured choice
+  rename        Safely rename a live Main Agent (preserves sub-agents, queue, asks, IDs; rejects sub-agent/stale/conflict; leaves long-term cards untouched)
   tasks         List in-flight and historical cross-entry tasks (summary by default; read full body with `result`)
   result        Query status/reply/auto-result of a task by `<id>` or `--operation`
   cancel        Cancel any unstarted queued task by `<id>` or `--operation`
@@ -3468,6 +3514,47 @@ Common failures:
   exit 2 (usage)            Stdin is a TTY, `--yes` passed, or `--body-only` without `--wait`
   exit 5 (ambiguous_target) Disambiguate target using session-qualified address
   exit 9 (auth_denied)      Local user authentication cancelled",
+
+        "start" => "\
+usage: patmat manage start --host <herdr|hc> [--session NAME] [--cwd DIR] [<kind>] [--preset NAME] [--full-name NAME] [--name SHORT] [--role TEXT] [--prompt TEXT [-s SUBJECT] | --no-prompt] [--wait SECONDS] [--body-only | --json] [-- CLI args...]
+
+Independently launch a new Main Agent (never a parent's sub-agent) in the selected host, workspace
+session, and working directory. Closing this CLI does not terminate the launched Main Agent.
+Returns operation_id, instance identity, and first-prompt progress or failure stage separately;
+if startup succeeds but the first prompt fails, the original Main Agent instance stays recoverable.
+
+Options:
+  --host HOST           Target workspace host (`herdr` or `hc`; `dsh` returns exit 12)
+  --session NAME        Target workspace session name or session_id (required if multiple run on host)
+  --cwd DIR             Working directory for the new Main Agent (defaults to preset cwd or current dir)
+  --preset NAME         Main Agent preset (scope=main: `main` or `[main.presets.<name>]`)
+  --full-name NAME      Explicit Main Agent full name / address name
+  --name, --short TEXT  Optional short display label (<= 12 display cols)
+  --role TEXT           Optional card role text
+  --prompt TEXT         Optional first prompt (or pipe non-empty UTF-8 on non-TTY stdin)
+  -s, --subject TEXT    Optional single-line subject for the first prompt
+  --no-prompt           Explicitly launch start-only without reading stdin
+  --wait, --timeout S   With a first prompt, wait up to S seconds (0..=3600) for the result
+  --body-only           With `--wait S` (S > 0), print ONLY the result body to stdout
+  --json                Emit structured JSON output (mutually exclusive with --body-only)
+  --                    Forward all remaining tokens as extra CLI arguments
+  -h, --help            Show this help message (never triggers auth)",
+
+        "rename" => "\
+usage: patmat manage rename <target> <new-full-name> [--name SHORT] [--json] [--help]
+       patmat manage rename <target> --full-name <new-full-name> [--name SHORT] [--json] [--help]
+
+Safely rename a live Main Agent (sub-agent renaming is rejected). Preserves instance_id, active
+sub-agents, pending delivery queue items, open asks, receive addresses, and reply paths. Rejects
+same-name conflicts and stale instances. Does NOT modify long-term cards (`patmat card --remember`
+is still required to persist across restarts).
+
+Options:
+  --full-name NAME      New full name for the Main Agent (alternative to second positional arg)
+  --name, --short TEXT  Optional new short display label (<= 12 display cols)
+  --json                Emit structured JSON output
+  --                    End option parsing
+  -h, --help            Show this help message (never triggers auth)",
 
         "tasks" => "\
 usage: patmat manage tasks [--project TEXT] [--agent TEXT] [--status STATUS] [--kind KIND] [--since MS] [--until MS] [--limit N] [--poll] [--json] [--help]
@@ -4542,6 +4629,696 @@ fn run_manage_ask(args: &[String]) -> i32 {
 
 fn run_manage_send(args: &[String]) -> i32 {
     run_manage_dispatch(args, true)
+}
+
+fn read_optional_manage_start_stdin() -> Result<Option<String>, PatmatError> {
+    // TTY defaults to start-only: never block waiting on interactive terminal stdin.
+    if unsafe { libc::isatty(libc::STDIN_FILENO) == 1 } {
+        return Ok(None);
+    }
+    let mut raw_bytes = Vec::new();
+    std::io::stdin().read_to_end(&mut raw_bytes).map_err(|e| {
+        PatmatError::new(ErrorCode::InvalidBody, format!("failed to read stdin: {e}"))
+    })?;
+    let text = String::from_utf8(raw_bytes).map_err(|_| {
+        PatmatError::new(ErrorCode::InvalidBody, "message body must be valid UTF-8")
+    })?;
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(text))
+}
+
+fn preset_config_supplies_main_cwd(paths: &RuntimePaths, preset_name: &str) -> bool {
+    let config_path = paths.config_path();
+    let cfg = match read_config_file(&config_path) {
+        Ok(Some(raw)) => parse_config_toml(&raw).unwrap_or_else(|_| PatmatConfig::default()),
+        _ => PatmatConfig::default(),
+    };
+    let (resolved, _) = resolve_and_validate_presets(&cfg);
+    resolved
+        .iter()
+        .find(|p| p.scope == PresetScope::Main && p.name == preset_name.trim())
+        .and_then(|p| p.cwd.as_deref())
+        .is_some_and(|c| !c.trim().is_empty())
+}
+
+fn run_manage_start(args: &[String]) -> i32 {
+    const START_USAGE: &str = "usage: patmat manage start --host <herdr|hc> [--session NAME] [--cwd DIR] [<kind>] [--preset NAME] [--full-name NAME] [--name SHORT] [--role TEXT] [--prompt TEXT [-s SUBJECT] | --no-prompt] [--wait SECONDS] [--body-only | --json] [-- CLI args...]";
+    let want_json_hint = want_json_flag(args);
+    let mut spec = StartAgentArgs::default();
+    let mut as_json = false;
+    let mut body_only = false;
+    let mut wait_seconds: Option<u64> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let cur = args[i].as_str();
+        match cur {
+            "-h" | "--help" => {
+                print_manage_help("start");
+                return 0;
+            }
+            "--" => {
+                spec.args = args[i + 1..].to_vec();
+                break;
+            }
+            "--host" => {
+                let Some(v) = args.get(i + 1).filter(|s| !s.is_empty()) else {
+                    let err = PatmatError::new(ErrorCode::Usage, "--host needs a value");
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                };
+                spec.host = v.clone();
+                i += 2;
+            }
+            s if s.starts_with("--host=") => {
+                spec.host = s["--host=".len()..].to_string();
+                i += 1;
+            }
+            "--session" => {
+                let Some(v) = args.get(i + 1).filter(|s| !s.is_empty()) else {
+                    let err = PatmatError::new(ErrorCode::Usage, "--session needs a value");
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                };
+                spec.session = Some(v.clone());
+                i += 2;
+            }
+            s if s.starts_with("--session=") => {
+                spec.session = Some(s["--session=".len()..].to_string());
+                i += 1;
+            }
+            "--cwd" => {
+                let Some(v) = args.get(i + 1).filter(|s| !s.is_empty()) else {
+                    let err = PatmatError::new(ErrorCode::Usage, "--cwd needs a value");
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                };
+                spec.cwd = Some(v.clone());
+                i += 2;
+            }
+            s if s.starts_with("--cwd=") => {
+                spec.cwd = Some(s["--cwd=".len()..].to_string());
+                i += 1;
+            }
+            "--kind" => {
+                let Some(v) = args.get(i + 1).filter(|s| !s.is_empty()) else {
+                    let err = PatmatError::new(ErrorCode::Usage, "--kind needs a value");
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                };
+                spec.kind = Some(v.clone());
+                i += 2;
+            }
+            s if s.starts_with("--kind=") => {
+                spec.kind = Some(s["--kind=".len()..].to_string());
+                i += 1;
+            }
+            "--preset" => {
+                let Some(v) = args.get(i + 1).filter(|s| !s.is_empty()) else {
+                    let err = PatmatError::new(ErrorCode::Usage, "--preset needs a value");
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                };
+                spec.preset = Some(v.clone());
+                i += 2;
+            }
+            s if s.starts_with("--preset=") => {
+                spec.preset = Some(s["--preset=".len()..].to_string());
+                i += 1;
+            }
+            "--full-name" => {
+                let Some(v) = args.get(i + 1).filter(|s| !s.is_empty()) else {
+                    let err = PatmatError::new(ErrorCode::Usage, "--full-name needs a value");
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                };
+                spec.full_name = Some(v.clone());
+                i += 2;
+            }
+            s if s.starts_with("--full-name=") => {
+                spec.full_name = Some(s["--full-name=".len()..].to_string());
+                i += 1;
+            }
+            "--name" | "--short" => {
+                let flag = cur;
+                let Some(v) = args.get(i + 1).filter(|s| !s.is_empty()) else {
+                    let err = PatmatError::new(ErrorCode::Usage, format!("{flag} needs a value"));
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                };
+                spec.name = Some(v.clone());
+                i += 2;
+            }
+            s if s.starts_with("--name=") => {
+                spec.name = Some(s["--name=".len()..].to_string());
+                i += 1;
+            }
+            s if s.starts_with("--short=") => {
+                spec.name = Some(s["--short=".len()..].to_string());
+                i += 1;
+            }
+            "--role" => {
+                let Some(v) = args.get(i + 1).filter(|s| !s.is_empty()) else {
+                    let err = PatmatError::new(ErrorCode::Usage, "--role needs a value");
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                };
+                spec.role = Some(v.clone());
+                i += 2;
+            }
+            s if s.starts_with("--role=") => {
+                spec.role = Some(s["--role=".len()..].to_string());
+                i += 1;
+            }
+            "--prompt" => {
+                let Some(v) = args.get(i + 1).filter(|s| !s.is_empty()) else {
+                    let err = PatmatError::new(ErrorCode::Usage, "--prompt needs a value");
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                };
+                spec.prompt = Some(v.clone());
+                i += 2;
+            }
+            s if s.starts_with("--prompt=") => {
+                spec.prompt = Some(s["--prompt=".len()..].to_string());
+                i += 1;
+            }
+            "-s" | "--subject" => {
+                let flag = cur;
+                let Some(v) = args.get(i + 1).filter(|s| !s.is_empty()) else {
+                    let err = PatmatError::new(ErrorCode::Usage, format!("{flag} needs a value"));
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                };
+                spec.subject = Some(v.clone());
+                i += 2;
+            }
+            s if s.starts_with("--subject=") => {
+                spec.subject = Some(s["--subject=".len()..].to_string());
+                i += 1;
+            }
+            "--no-prompt" => {
+                spec.no_prompt = true;
+                i += 1;
+            }
+            "--wait" | "--timeout" => {
+                let flag = cur;
+                if i + 1 >= args.len() {
+                    let err = PatmatError::new(ErrorCode::Usage, format!("{flag} needs a value"));
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                }
+                match parse_wait_seconds(flag, &args[i + 1]) {
+                    Ok(v) => wait_seconds = Some(v),
+                    Err(err) => {
+                        print_manage_err(&err, want_json_hint);
+                        return err.exit_code;
+                    }
+                }
+                i += 2;
+            }
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            "--body-only" => {
+                body_only = true;
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                let err = PatmatError::new(
+                    ErrorCode::Usage,
+                    format!("manage start: unknown argument {other}"),
+                )
+                .with_next_step("Run `patmat manage start --help` for usage.");
+                print_manage_err(&err, want_json_hint);
+                return err.exit_code;
+            }
+            pos => {
+                if spec.kind.is_some() {
+                    let err = PatmatError::new(
+                        ErrorCode::Usage,
+                        format!("manage start: unexpected positional argument {pos}"),
+                    )
+                    .with_next_step("Run `patmat manage start --help` for usage.");
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                }
+                spec.kind = Some(pos.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    let mode = match ResultOutputMode::from_flags(as_json, body_only) {
+        Ok(m) => m,
+        Err(err) => {
+            print_manage_err(&err, false);
+            return err.exit_code;
+        }
+    };
+    let wait_secs = wait_seconds.unwrap_or(0);
+    if mode.is_body_only() && wait_secs == 0 {
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            "manage start: --body-only requires --wait SECONDS (with SECONDS > 0)",
+        )
+        .with_stage("input");
+        print_manage_err(&err, false);
+        return err.exit_code;
+    }
+    if spec.host.trim().is_empty() {
+        let err = PatmatError::new(ErrorCode::Usage, START_USAGE);
+        print_manage_err(&err, mode.is_json());
+        return err.exit_code;
+    }
+    if spec.kind.is_none() && spec.preset.is_none() {
+        let err = PatmatError::new(ErrorCode::Usage, START_USAGE);
+        print_manage_err(&err, mode.is_json());
+        return err.exit_code;
+    }
+    if spec.no_prompt && spec.prompt.is_some() {
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            "manage start: cannot combine --no-prompt with --prompt",
+        )
+        .with_stage("input");
+        print_manage_err(&err, mode.is_json());
+        return err.exit_code;
+    }
+    if spec.no_prompt && spec.subject.is_some() {
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            "manage start: cannot combine --no-prompt with --subject",
+        )
+        .with_stage("input");
+        print_manage_err(&err, mode.is_json());
+        return err.exit_code;
+    }
+    if spec.prompt.is_none() && !spec.no_prompt {
+        match read_optional_manage_start_stdin() {
+            Ok(Some(body)) => spec.prompt = Some(body),
+            Ok(None) => {}
+            Err(err) => {
+                print_manage_err(&err, mode.is_json());
+                return err.exit_code;
+            }
+        }
+    }
+    if spec.subject.is_some() && spec.prompt.is_none() {
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            "manage start: --subject requires a first prompt (--prompt or non-empty stdin)",
+        )
+        .with_stage("input");
+        print_manage_err(&err, mode.is_json());
+        return err.exit_code;
+    }
+    if wait_secs > 0 && spec.prompt.is_none() {
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            "manage start: --wait requires a first prompt (--prompt or non-empty stdin)",
+        )
+        .with_stage("input");
+        print_manage_err(&err, mode.is_json());
+        return err.exit_code;
+    }
+
+    let paths = match RuntimePaths::resolve() {
+        Ok(p) => p,
+        Err(err) => {
+            print_manage_err(&err, mode.is_json());
+            return err.exit_code;
+        }
+    };
+
+    // Resolve relative `--cwd` against the caller's cwd (never daemon `/`), or default to
+    // caller's cwd unless a Main Agent preset supplies its own `cwd`.
+    if let Some(ref raw_cwd) = spec.cwd {
+        let p = Path::new(raw_cwd);
+        if !p.is_absolute() {
+            if let Ok(cur) = std::env::current_dir() {
+                spec.cwd = Some(cur.join(p).to_string_lossy().into_owned());
+            }
+        }
+    } else {
+        let preset_has_cwd = spec
+            .preset
+            .as_deref()
+            .is_some_and(|p| preset_config_supplies_main_cwd(&paths, p));
+        if !preset_has_cwd {
+            if let Ok(cur) = std::env::current_dir() {
+                spec.cwd = Some(cur.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    let mut client = match DaemonClient::connect_or_start(&paths, ClientKind::ManageCli) {
+        Ok(c) => c,
+        Err(err) => {
+            print_manage_err(&err, mode.is_json());
+            return err.exit_code;
+        }
+    };
+    if let Err(err) =
+        client.require_capability(capability::MANAGEMENT_START_RENAME_V1, "manage start")
+    {
+        print_manage_err(&err, mode.is_json());
+        return err.exit_code;
+    }
+
+    let (dispatch_auth, grant_id_opt) = match authorize_cli_or_session(
+        &mut client,
+        ManageCliOperation::StartAgent { args: spec.clone() },
+        false,
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            print_manage_err(&err, mode.is_json());
+            return err.exit_code;
+        }
+    };
+    let followup_auth = match &dispatch_auth {
+        ManagementAuth::CliSession {
+            session_id, caller, ..
+        } => ManagementAuth::CliSession {
+            session_id: session_id.clone(),
+            passive: true,
+            caller: caller.clone(),
+        },
+        _ => ManagementAuth::Cli {
+            grant_id: grant_id_opt.clone().unwrap_or_default(),
+        },
+    };
+
+    let op_id = format_id(IdKind::Operation, random_16());
+    let params = StartAgentParams {
+        operation_id: op_id.clone(),
+        auth: dispatch_auth,
+        args: spec,
+    };
+    let res: StartAgentResult = match client
+        .call_with_timeout("start_agent", &params, MANAGE_START_IPC_TIMEOUT)
+        .map_err(|e| attach_uncertain_manage_op(e, &op_id))
+    {
+        Ok(r) => r,
+        Err(err) => {
+            print_manage_err(&err, mode.is_json());
+            return err.exit_code;
+        }
+    };
+
+    if wait_secs == 0 {
+        if let Some(ref stage_err) = res.initial_prompt_error {
+            let stage_err = stage_err.clone().normalized();
+            if mode.is_json() {
+                let doc = json!({
+                    "ok": false,
+                    "data": res,
+                    "error": stage_err,
+                    "warnings": res.warnings,
+                });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                eprintln!("{}", stage_err.cli_text());
+            } else {
+                println!("{}", format_start_agent_text(&res));
+                eprintln!("{}", stage_err.cli_text());
+            }
+            return stage_err.exit_code;
+        }
+        if mode.is_json() {
+            let doc = json!({ "ok": true, "data": res, "warnings": res.warnings });
+            println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+        } else {
+            println!("{}", format_start_agent_text(&res));
+        }
+        return 0;
+    }
+
+    // If Stage 3 first prompt definitely failed (not `DeliveryUnknown`), preserve the created
+    // Main Agent identity and fail immediately without waiting.
+    if let Some(ref stage_err) = res.initial_prompt_error {
+        if stage_err.code != ErrorCode::DeliveryUnknown {
+            let stage_err = stage_err.clone().normalized();
+            if mode.is_body_only() {
+                eprintln!("{}", stage_err.cli_text());
+            } else if mode.is_json() {
+                let doc = json!({
+                    "ok": false,
+                    "data": res,
+                    "error": stage_err,
+                    "warnings": res.warnings,
+                });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                eprintln!("{}", stage_err.cli_text());
+            } else {
+                println!("{}", format_start_agent_text(&res));
+                eprintln!("{}", stage_err.cli_text());
+            }
+            return stage_err.exit_code;
+        }
+    }
+
+    let Some(ask_id) = res.initial_ask_id.clone().filter(|s| !s.is_empty()) else {
+        let err = PatmatError::new(
+            ErrorCode::NoReply,
+            format!(
+                "Started Main Agent {}, but no first prompt was admitted.",
+                res.address
+            ),
+        )
+        .with_stage("start_agent")
+        .with_host(res.host.as_str())
+        .with_target(&res.address)
+        .with_operation_id(&res.operation_id)
+        .with_recovery(ErrorRecovery::Terminal)
+        .with_retry_safe(false);
+        print_manage_err(&err, mode.is_json());
+        return err.exit_code;
+    };
+
+    if mode == ResultOutputMode::Text {
+        println!("{}", format_start_agent_text(&res));
+        let _ = std::io::stdout().flush();
+    }
+    install_manage_wait_sigint();
+    let get_params = ManageGetResultParams {
+        auth: followup_auth,
+        args: GetResultArgs {
+            id: Some(ask_id.clone()),
+            operation_id: None,
+            child: None,
+            turn: None,
+            wait_seconds: wait_secs,
+        },
+    };
+    let timeout = Duration::from_secs(wait_secs.saturating_add(RESULT_IPC_HEADROOM_SECS));
+    match client.call_cancellable::<_, GetResultResult>(
+        "get_result",
+        &get_params,
+        timeout,
+        None,
+        manage_interrupted,
+    ) {
+        CancellableCall::Ok(get_res) => emit_cli_get_result(&get_res, mode),
+        CancellableCall::Err(err) => {
+            let err = match res.initial_ask.as_ref() {
+                Some(rec) => enrich_wait_error_for_known_ask(err, rec),
+                None => err
+                    .with_request_id(&ask_id)
+                    .with_operation_id(&res.operation_id)
+                    .with_host(res.host.as_str())
+                    .with_target(&res.address)
+                    .normalized(),
+            };
+            if mode.is_json() {
+                let doc = json!({ "ok": false, "data": res, "error": err });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                eprintln!("{}", err.cli_text());
+            } else {
+                print_manage_err(&err, false);
+            }
+            err.exit_code
+        }
+        CancellableCall::Cancelled => {
+            eprintln!(
+                "patmat: interrupted while waiting for {ask_id}; Main Agent {} remains running. Run `patmat manage result {ask_id}` later to check.",
+                res.address
+            );
+            130
+        }
+    }
+}
+
+fn run_manage_rename(args: &[String]) -> i32 {
+    const RENAME_USAGE: &str =
+        "usage: patmat manage rename <target> <new-full-name> [--name SHORT] [--json] [--help]";
+    let want_json_hint = want_json_flag(args);
+    let mut as_json = false;
+    let mut target: Option<String> = None;
+    let mut full_name: Option<String> = None;
+    let mut short_name: Option<String> = None;
+    let mut after_sep = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        if !after_sep {
+            match args[i].as_str() {
+                "--" => {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    print_manage_help("rename");
+                    return 0;
+                }
+                "--json" => {
+                    as_json = true;
+                    i += 1;
+                    continue;
+                }
+                "--full-name" => {
+                    let Some(v) = args.get(i + 1).filter(|s| !s.is_empty()) else {
+                        let err = PatmatError::new(ErrorCode::Usage, "--full-name needs a value");
+                        print_manage_err(&err, want_json_hint);
+                        return err.exit_code;
+                    };
+                    full_name = Some(v.clone());
+                    i += 2;
+                    continue;
+                }
+                s if s.starts_with("--full-name=") => {
+                    full_name = Some(s["--full-name=".len()..].to_string());
+                    i += 1;
+                    continue;
+                }
+                "--name" | "--short" => {
+                    let flag = args[i].as_str();
+                    let Some(v) = args.get(i + 1).filter(|s| !s.is_empty()) else {
+                        let err =
+                            PatmatError::new(ErrorCode::Usage, format!("{flag} needs a value"));
+                        print_manage_err(&err, want_json_hint);
+                        return err.exit_code;
+                    };
+                    short_name = Some(v.clone());
+                    i += 2;
+                    continue;
+                }
+                s if s.starts_with("--name=") => {
+                    short_name = Some(s["--name=".len()..].to_string());
+                    i += 1;
+                    continue;
+                }
+                s if s.starts_with("--short=") => {
+                    short_name = Some(s["--short=".len()..].to_string());
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    let err = PatmatError::new(
+                        ErrorCode::Usage,
+                        format!("manage rename: unknown argument {other}"),
+                    )
+                    .with_next_step("Run `patmat manage rename --help` for usage.");
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                }
+                _ => {}
+            }
+        }
+        if target.is_none() {
+            target = Some(args[i].clone());
+        } else if full_name.is_none() {
+            full_name = Some(args[i].clone());
+        } else {
+            let err = PatmatError::new(ErrorCode::Usage, RENAME_USAGE);
+            print_manage_err(&err, want_json_hint);
+            return err.exit_code;
+        }
+        i += 1;
+    }
+
+    let (Some(to), Some(new_full)) = (target, full_name) else {
+        let err = PatmatError::new(ErrorCode::Usage, RENAME_USAGE);
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    };
+    if let Err(err) = parse_management_target(&to) {
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    }
+
+    let paths = match RuntimePaths::resolve() {
+        Ok(p) => p,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    let mut client = match DaemonClient::connect_or_start(&paths, ClientKind::ManageCli) {
+        Ok(c) => c,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    if let Err(err) =
+        client.require_capability(capability::MANAGEMENT_START_RENAME_V1, "manage rename")
+    {
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    }
+
+    let rename_args = RenameAgentArgs {
+        to,
+        full_name: new_full,
+        name: short_name,
+    };
+    let (auth, _) = match authorize_cli_or_session(
+        &mut client,
+        ManageCliOperation::RenameAgent {
+            args: rename_args.clone(),
+        },
+        false,
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+
+    let op_id = format_id(IdKind::Operation, random_16());
+    let params = RenameAgentParams {
+        operation_id: op_id.clone(),
+        auth,
+        args: rename_args,
+    };
+    match client
+        .call_with_timeout::<_, RenameAgentResult>(
+            "rename_agent",
+            &params,
+            MANAGE_RENAME_IPC_TIMEOUT,
+        )
+        .map_err(|e| attach_uncertain_manage_op(e, &op_id))
+    {
+        Ok(res) => {
+            if as_json {
+                let doc = json!({ "ok": true, "data": res, "warnings": res.warnings });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            } else {
+                println!("{}", format_rename_agent_text(&res));
+            }
+            0
+        }
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            err.exit_code
+        }
+    }
 }
 
 fn run_manage_dispatch(args: &[String], is_send: bool) -> i32 {
@@ -6374,6 +7151,56 @@ pub fn format_manage_send_line(res: &AskResult) -> String {
         "Delivered management task {} → {}. Inspect result with patmat manage result {} (or MCP get_result).",
         res.record.id, res.to_brief, res.record.id
     )
+}
+
+/// Format `start_agent` result for CLI & MCP text output (#36).
+pub fn format_start_agent_text(res: &StartAgentResult) -> String {
+    let mut lines = vec![res.message.clone()];
+    lines.push(format!(
+        "operation_id={}  instance_id={}  address={}  role={}  stage={}",
+        res.operation_id,
+        res.instance_id,
+        res.address,
+        res.agent_role,
+        res.stage.as_str()
+    ));
+    if let Some(ref fs) = res.failure_stage {
+        lines.push(format!("failure_stage={fs}"));
+    }
+    if let Some(ref ask_id) = res.initial_ask_id {
+        let mut line = format!("first_prompt_id={ask_id}");
+        if let Some(ref deliv) = res.initial_delivery {
+            line.push_str(&format!("  delivery={deliv}"));
+        }
+        if let Some(ref qs) = res.initial_queue_state {
+            line.push_str(&format!("  queue={qs}"));
+        }
+        if let Some(ref defer) = res.initial_defer_reason {
+            line.push_str(&format!("  defer={defer}"));
+        }
+        lines.push(line);
+    }
+    for w in &res.warnings {
+        lines.push(format!("Warning: {w}"));
+    }
+    lines.join("\n")
+}
+
+/// Format `rename_agent` result for CLI & MCP text output (#36).
+pub fn format_rename_agent_text(res: &RenameAgentResult) -> String {
+    let mut lines = vec![res.message.clone()];
+    lines.push(format!(
+        "operation_id={}  instance_id={}  address={}  short={}  long_term_card_modified={}",
+        res.operation_id,
+        res.instance_id,
+        res.address,
+        res.short,
+        res.long_term_card_modified
+    ));
+    for w in &res.warnings {
+        lines.push(format!("Warning: {w}"));
+    }
+    lines.join("\n")
 }
 
 /// Format summary-only cross-entry task history table for CLI & MCP text output (#43 AC5).
