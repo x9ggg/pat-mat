@@ -18,12 +18,13 @@ use patmat_core::address::{
     format_management_address, parse_management_target, parse_target, resolve_management_target,
 };
 use patmat_core::envelope::{
-    derive_stored_subject, normalize_body, render_management_ask_envelope, sanitize_single_line,
+    derive_stored_subject, normalize_body, render_management_ask_envelope,
+    render_management_send_envelope, sanitize_single_line,
 };
-use patmat_core::error::{DeliveryCertainty, ErrorCode, PatmatError};
+use patmat_core::error::{DeliveryCertainty, ErrorCode, ErrorRecovery, PatmatError};
 use patmat_core::evidence::{
     AcceptanceState, AnswerState, DeliveryState, ExecutionState, GUIDANCE_FAILED, GUIDANCE_UNKNOWN,
-    ManagedTurnState,
+    ManagedTurnOutcome, ManagedTurnState, ReplyKind,
 };
 use patmat_core::identity::{CallerClaims, HostKind};
 use patmat_core::ids::{
@@ -35,6 +36,7 @@ use patmat_core::queue::{
     QueueItemState, QueueMessageKind, QueueOriginClass, SendClaimState,
     format_management_client_auth_scope,
 };
+use patmat_core::results::{AutoResultKind, ResultAvailability, ResultMode, ResultSource, TaskKind};
 use patmat_core::transport::TransportChannel;
 use patmat_host::{
     HostAdapter, HostAddress, HostAgent, WorkspaceSession, process::is_process_descendant,
@@ -42,22 +44,26 @@ use patmat_host::{
 use patmat_proto::{
     AgentReachability, AskAgentParams, AskFromInfo, AskResult, AskToInfo, CancelTaskResult,
     CliManagementSessionInfo, ClientKind, GetResultResult, ListAgentsParams, ListAgentsResult,
-    MAX_WAIT_SECONDS, ManageAuthorizeParams, ManageAuthorizeResult, ManageCancelTaskParams,
+    ListTasksParams, ListTasksResult, MAX_WAIT_SECONDS, ManageAuthorizeParams,
+    ManageAuthorizeResult, ManageCancelTaskParams,
     ManageCliOperation, ManageConnectionInfo, ManageConnectionsParams, ManageConnectionsResult,
     ManageGetResultParams, ManagePairParams, ManagePairResult, ManageRevokeParams,
     ManageRevokeResult, ManageUpgradeParams, ManageUpgradeResult, ManagementAgentEntry,
     ManagementAuth, ManagementOperation, ManagementScope, ManagementSessionEntry, RequestRecord,
-    RpcError, SessionDiscoveryStatus, UnavailableSessionInfo, rpc_code,
+    RpcError, SendMessageParams, SessionDiscoveryStatus, TaskSummary, UnavailableSessionInfo,
+    rpc_code,
 };
 use patmat_store::{
     AskAdmission, CancelAuthority, CancelSelector, DesktopAdmissionCheck, InstanceRecord,
-    ManagementClientRecord, NewAskParams, PersistedAskRecord, QueueEnqueueMeta, SessionRecord,
+    ManagementClientRecord, NewAskParams, NewTaskMetaParams, PersistedAskRecord, QueueEnqueueMeta,
+    SessionRecord, TaskHistoryFilter,
     constant_time_eq, sha256_bytes, sha256_hex,
 };
 use serde_json::Value;
 
+use crate::daemon::auto_result;
 use crate::daemon::dsh;
-use crate::daemon::handlers::get_result::build_queue_tell_result;
+use crate::daemon::handlers::get_result::{self, build_queue_tell_result};
 use crate::daemon::handlers::isolation;
 use crate::daemon::handlers::reply::persisted_to_request_record;
 use crate::daemon::handlers::who::collect_preserved_live_panes;
@@ -455,9 +461,9 @@ impl ManagementRuntime {
             .with_stage("auth"));
         }
 
-        // Special Q21 L1941 allowance: the single bounded wait immediately following an authorized
-        // `ask` on the SAME connection for the SAME admitted ask ID.
-        if verb == "result" && grant.verb == "ask" && grant.consumed {
+        // Special Q21 L1941 + #43 allowance: the single bounded wait immediately following an
+        // authorized `ask` or `send` on the SAME connection for the SAME admitted ask ID.
+        if verb == "result" && matches!(grant.verb.as_str(), "ask" | "send") && grant.consumed {
             if !grant.wait_consumed
                 && wait_ask_id.is_some()
                 && grant.allowed_wait_ask_id.as_deref() == wait_ask_id
@@ -587,6 +593,8 @@ fn cli_verb_for_operation(op: ManagementOperation) -> &'static str {
     match op {
         ManagementOperation::ListAgents => "who",
         ManagementOperation::AskAgent => "ask",
+        ManagementOperation::SendMessage => "send",
+        ManagementOperation::ListTasks => "tasks",
         ManagementOperation::GetResult => "result",
         ManagementOperation::Connections => "connections",
         ManagementOperation::Pair => "pair",
@@ -781,6 +789,19 @@ fn derive_cli_auth_binding(
                 PatmatError::new(ErrorCode::InternalError, e.to_string()).with_stage("auth")
             })?;
             Ok(("ask", sha256_hex(&canonical), Some(summary)))
+        }
+        ManageCliOperation::SendMessage { args } => {
+            let summary = sanitize_non_empty(&args.to, "target")?;
+            let canonical = serde_json::to_vec(args).map_err(|e| {
+                PatmatError::new(ErrorCode::InternalError, e.to_string()).with_stage("auth")
+            })?;
+            Ok(("send", sha256_hex(&canonical), Some(summary)))
+        }
+        ManageCliOperation::ListTasks { args } => {
+            let canonical = serde_json::to_vec(args).map_err(|e| {
+                PatmatError::new(ErrorCode::InternalError, e.to_string()).with_stage("auth")
+            })?;
+            Ok(("tasks", sha256_hex(&canonical), None))
         }
         ManageCliOperation::Result { args } => {
             let id = args.id.as_deref().filter(|s| !s.is_empty());
@@ -3248,7 +3269,7 @@ fn classify_missing_management_target(
 }
 
 pub fn handle_ask_agent(
-    state: &DaemonState,
+    state: &Arc<DaemonState>,
     client_kind: ClientKind,
     ipc_conn_id: u64,
     peer: PeerCreds,
@@ -3261,22 +3282,87 @@ pub fn handle_ask_agent(
             format!("invalid ask_agent parameters: {e}"),
         )
     })?;
+    let canonical_args = serde_json::to_vec(&parsed.args)
+        .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
+    handle_management_dispatch(
+        state,
+        client_kind,
+        ipc_conn_id,
+        peer,
+        transport,
+        ManagementOperation::AskAgent,
+        "ask",
+        &parsed.operation_id,
+        &parsed.auth,
+        &parsed.args.to,
+        parsed.args.subject.as_deref(),
+        &parsed.args.body,
+        &canonical_args,
+    )
+}
 
+pub fn handle_send_message(
+    state: &Arc<DaemonState>,
+    client_kind: ClientKind,
+    ipc_conn_id: u64,
+    peer: PeerCreds,
+    transport: TransportChannel,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let parsed: SendMessageParams = serde_json::from_value(params).map_err(|e| {
+        RpcError::new(
+            rpc_code::INVALID_PARAMS,
+            format!("invalid send_message parameters: {e}"),
+        )
+    })?;
+    let canonical_args = serde_json::to_vec(&parsed.args)
+        .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
+    handle_management_dispatch(
+        state,
+        client_kind,
+        ipc_conn_id,
+        peer,
+        transport,
+        ManagementOperation::SendMessage,
+        "send_message",
+        &parsed.operation_id,
+        &parsed.auth,
+        &parsed.args.to,
+        parsed.args.subject.as_deref(),
+        &parsed.args.body,
+        &canonical_args,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_management_dispatch(
+    state: &Arc<DaemonState>,
+    client_kind: ClientKind,
+    ipc_conn_id: u64,
+    peer: PeerCreds,
+    transport: TransportChannel,
+    operation: ManagementOperation,
+    op_method: &str,
+    op_id: &str,
+    auth: &ManagementAuth,
+    raw_to: &str,
+    raw_subject: Option<&str>,
+    raw_body: &str,
+    canonical_args: &[u8],
+) -> Result<Value, RpcError> {
     let _mut_guard = MutationGuard::enter(state).map_err(|e| RpcError::application(&e))?;
 
-    if !is_id(IdKind::Operation, &parsed.operation_id) {
+    if !is_id(IdKind::Operation, op_id) {
         return Err(RpcError::application(
             &PatmatError::new(
                 ErrorCode::InvalidArgument,
-                format!("invalid operation_id: {}", parsed.operation_id),
+                format!("invalid operation_id: {op_id}"),
             )
             .with_stage("admission"),
         ));
     }
 
-    let canonical_args = serde_json::to_vec(&parsed.args)
-        .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
-    let expected_summary = sanitize_single_line(&parsed.args.to)
+    let expected_summary = sanitize_single_line(raw_to)
         .ok()
         .filter(|s| !s.is_empty());
     let caller = authorize_management_operation(
@@ -3285,10 +3371,10 @@ pub fn handle_ask_agent(
         ipc_conn_id,
         peer,
         transport,
-        &parsed.auth,
+        auth,
         ManagementAuthRequest {
-            operation: ManagementOperation::AskAgent,
-            canonical_args: &canonical_args,
+            operation,
+            canonical_args,
             expected_target_summary: expected_summary.as_deref(),
             wait_ask_id: None,
             targets_subagent: false,
@@ -3300,8 +3386,7 @@ pub fn handle_ask_agent(
     //    inspection, or blocked checks so replaying an already-admitted operation_id returns its
     //    recorded outcome even if the target later became blocked or disappeared, and altered
     //    arguments return `operation_conflict` (exit 11).
-    let op_id = &parsed.operation_id;
-    let args_digest = sha256_hex(&canonical_args);
+    let args_digest = sha256_hex(canonical_args);
     let existing_replay = {
         let store = state.store();
         match store
@@ -3314,7 +3399,7 @@ pub fn handle_ask_agent(
                     .connection()
                     .query_row(
                         "SELECT args_sha256 FROM operations WHERE operation_id = ?1",
-                        [op_id.as_str()],
+                        [op_id],
                         |row| row.get(0),
                     )
                     .map_err(|e| {
@@ -3328,7 +3413,7 @@ pub fn handle_ask_agent(
                         )
                     })?;
                 if op.principal_id == caller.principal_id
-                    && op.method == "ask"
+                    && op.method == op_method
                     && stored_digest == args_digest
                 {
                     let ask_meta = store
@@ -3360,7 +3445,7 @@ pub fn handle_ask_agent(
         }
         let (fallback_host, fallback_target) = match ask_meta {
             Some((h, addr)) => (Some(h), addr),
-            None => (None, parsed.args.to.clone()),
+            None => (None, raw_to.to_string()),
         };
         return replay_manage_ask_outcome(
             state,
@@ -3375,7 +3460,7 @@ pub fn handle_ask_agent(
 
     // 1. Validate target syntax, normalize body, derive unescaped stored subject (Q19).
     let parsed_query =
-        parse_management_target(&parsed.args.to).map_err(|e| RpcError::application(&e))?;
+        parse_management_target(raw_to).map_err(|e| RpcError::application(&e))?;
     let qualified_expected_name = match &parsed_query {
         ManagementTargetQuery::Herdr { ordinary, .. }
         | ManagementTargetQuery::Hc { ordinary }
@@ -3386,9 +3471,9 @@ pub fn handle_ask_agent(
         ManagementTargetQuery::Instance(_) => None,
     };
     let normalized_body =
-        normalize_body(&parsed.args.body).map_err(|e| RpcError::application(&e))?;
+        normalize_body(raw_body).map_err(|e| RpcError::application(&e))?;
     let (stored_subject, subject_source) =
-        derive_stored_subject(parsed.args.subject.as_deref(), &normalized_body)
+        derive_stored_subject(raw_subject, &normalized_body)
             .map_err(|e| RpcError::application(&e))?;
 
     // 2. Discover across all reachable local workspace sessions and disambiguate target (Q23).
@@ -3401,11 +3486,11 @@ pub fn handle_ask_agent(
         .map(|d| d.candidate.clone())
         .collect();
 
-    let resolved = match resolve_management_target(&parsed.args.to, &candidates, discovery_complete) {
+    let resolved = match resolve_management_target(raw_to, &candidates, discovery_complete) {
         Ok(c) => c,
         Err(orig_err) => {
             // Distinguish temporarily unreachable vs confirmed exited vs undiscovered targets (AC1).
-            let refined = classify_missing_management_target(&parsed_query, &parsed.args.to, &snapshot.sessions)
+            let refined = classify_missing_management_target(&parsed_query, raw_to, &snapshot.sessions)
                 .unwrap_or(orig_err);
             return Err(RpcError::application(&refined));
         }
@@ -3454,16 +3539,38 @@ pub fn handle_ask_agent(
         ));
     };
 
-    // 2b. ADR 0006: management clients MUST NOT dispatch requests directly to any sub-agent.
-    {
+    // 2b. ADR 0005 / ADR 0006 / #43 AC1:
+    //     - `LegacyBasic` pairings MUST NOT target sub-agents (`NotAuthorized`, 0 deliveries).
+    //     - Unbound `spawn_reservations` ALWAYS reject (`NotAuthorized`).
+    //     - `Full` scope (upgraded desktop MCP & explicit CLI) MAY target live bound sub-agents
+    //       and share the sub-agent's single monotonic `managed_turns` sequence via `delivery_queue`.
+    let target_parent_id = {
         let store = state.store();
-        isolation::ensure_manage_can_ask_agent(
+        isolation::ensure_manage_target_allowed(
             &store,
+            caller.management_scope,
             &target_inst.instance_id,
             &target_disc.entry.address,
             host_kind,
         )
-        .map_err(|e| RpcError::application(&e))?;
+        .map_err(|e| RpcError::application(&e))?
+    };
+    let targets_subagent = target_parent_id.is_some();
+
+    // Ambiguous-provenance desktop confirmation when `ask_agent` targets a sub-agent
+    // (`send_message` already enforced this in initial `authorize_management_operation`).
+    if targets_subagent && operation == ManagementOperation::AskAgent {
+        if let Some(ref desktop) = caller.desktop_client {
+            if caller.provenance_ambiguous {
+                verify_sensitive_operation_local_auth(
+                    &state.paths,
+                    &desktop.client_id,
+                    operation.as_str(),
+                    Some(&target_disc.entry.address),
+                )
+                .map_err(|e| RpcError::application(&e))?;
+            }
+        }
     }
 
     // 3. Serialize per-target delivery & re-inspect live instance immediately before Tx A.
@@ -3479,14 +3586,14 @@ pub fn handle_ask_agent(
     {
         let _ = std::fs::write(
             state.paths.state_dir.join("test_ask_lock_waiting.marker"),
-            &parsed.operation_id,
+            op_id,
         );
     }
     let target_guard = Some(target_lock.lock().unwrap_or_else(|e| e.into_inner()));
 
     // F7: Fast-fail immediately after acquiring target lock if the desktop pairing was revoked,
     // rotated, or disconnected while queued on `target_lock` (authoritative atomic check also runs
-    // inside Transaction A `admit_management_ask_with_queue` below).
+    // inside Transaction A admission below).
     let desktop_check = caller
         .desktop_client
         .as_ref()
@@ -3605,17 +3712,29 @@ pub fn handle_ask_agent(
         }
     }
 
-    // 4. Validate rendered envelope size BEFORE Transaction A (rulings Q5, Q19, Q23).
+    // 4. Validate rendered envelope size BEFORE Transaction A (rulings Q5, Q19, Q23, #43 AC2).
+    let is_send_message = operation == ManagementOperation::SendMessage;
     let id_prefix = derive_message_prefix(None, None, true);
     let probe_id = format_message_id(&id_prefix, [0u8; 16]);
-    render_management_ask_envelope(
-        &probe_id,
-        &caller.address,
-        &stored_subject,
-        subject_source,
-        &normalized_body,
-    )
-    .map_err(|e| RpcError::application(&e))?;
+    if is_send_message {
+        render_management_send_envelope(
+            &probe_id,
+            &caller.address,
+            &stored_subject,
+            subject_source,
+            &normalized_body,
+        )
+        .map_err(|e| RpcError::application(&e))?;
+    } else {
+        render_management_ask_envelope(
+            &probe_id,
+            &caller.address,
+            &stored_subject,
+            subject_source,
+            &normalized_body,
+        )
+        .map_err(|e| RpcError::application(&e))?;
+    }
 
     let target_display = fresh_target
         .name
@@ -3631,16 +3750,34 @@ pub fn handle_ask_agent(
     );
 
     // 5. Transaction A: durable admission with real pane-less management provenance (Q8, Q23),
-    //    atomic v3 `delivery_queue` row (#39 AC1), AND atomic re-verification of desktop pairing
-    //    generation & active connection (F7).
-    let op_id = &parsed.operation_id;
+    //    atomic v3 `delivery_queue` row (#39 AC1), v4 `task_results_meta` (#43), AND atomic
+    //    re-verification of desktop pairing generation & active connection (F7).
     let admit_now = daemon_now_ms(&state.paths);
     let auth_scope = match caller.desktop_client.as_ref() {
         Some(d) => format_management_client_auth_scope(&d.client_id, d.paired_at),
         None => format!("management_cli:{}", caller.principal_id),
     };
+    let (message_kind, task_kind, result_mode) = if is_send_message {
+        (
+            QueueMessageKind::SendMessage,
+            TaskKind::ManagementSend,
+            ResultMode::AutoResult,
+        )
+    } else {
+        (
+            QueueMessageKind::Ask,
+            TaskKind::ManagementAsk,
+            ResultMode::ExplicitReply,
+        )
+    };
+    let target_cwd = fresh_target.raw.get("cwd").and_then(Value::as_str);
+    let target_codex_sid = auto_result::extract_codex_session_id_from_target(
+        &fresh_target.kind,
+        Some(&target_inc),
+        Some(&fresh_target.raw),
+    );
     let queue_meta = QueueEnqueueMeta {
-        message_kind: QueueMessageKind::Ask,
+        message_kind,
         origin_class: QueueOriginClass::Management,
         from_type: "management",
         from_id: &caller.principal_id,
@@ -3655,46 +3792,86 @@ pub fn handle_ask_agent(
         target_display: &target_display,
         subject: Some(&stored_subject),
     };
+    let task_meta = NewTaskMetaParams {
+        task_kind,
+        result_mode,
+        parent_instance_id: target_parent_id.as_deref(),
+        target_cwd,
+        target_kind: Some(&fresh_target.kind),
+        target_name: Some(&target_display),
+        codex_session_id: target_codex_sid.as_deref(),
+        input_marker: None,
+        transcript_path: None,
+        transcript_baseline_offset: None,
+    };
+    let new_ask = NewAskParams {
+        operation_id: op_id,
+        principal_id: &caller.principal_id,
+        canonical_args,
+        from_type: "management",
+        from_id: &caller.principal_id,
+        from_connection_id: Some(&caller.connection_id),
+        from_conversation_id: Some(&caller.conversation_id),
+        from_address: &caller.address,
+        from_session_id: None,
+        from_pane_id: None,
+        to_instance_id: &target_inst.instance_id,
+        to_session_id: &target_disc.session_id,
+        to_pane_id: &fresh_target.pane_id,
+        to_address: &target_qualified,
+        subject: &stored_subject,
+        subject_source,
+        body: &normalized_body,
+        id_prefix: &id_prefix,
+        now_ms: admit_now,
+    };
+    let render_fn = |allocated_id: &str| {
+        let r = if is_send_message {
+            render_management_send_envelope(
+                allocated_id,
+                &caller.address,
+                &stored_subject,
+                subject_source,
+                &normalized_body,
+            )?
+        } else {
+            render_management_ask_envelope(
+                allocated_id,
+                &caller.address,
+                &stored_subject,
+                subject_source,
+                &normalized_body,
+            )?
+        };
+        Ok((r.marker, r.text))
+    };
     let admission = {
         let mut store = state.store();
-        store
-            .admit_management_ask_with_queue(
-                &NewAskParams {
-                    operation_id: op_id,
-                    principal_id: &caller.principal_id,
-                    canonical_args: &canonical_args,
-                    from_type: "management",
-                    from_id: &caller.principal_id,
-                    from_connection_id: Some(&caller.connection_id),
-                    from_conversation_id: Some(&caller.conversation_id),
-                    from_address: &caller.address,
-                    from_session_id: None,
-                    from_pane_id: None,
-                    to_instance_id: &target_inst.instance_id,
-                    to_session_id: &target_disc.session_id,
-                    to_pane_id: &fresh_target.pane_id,
-                    to_address: &target_qualified,
-                    subject: &stored_subject,
-                    subject_source,
-                    body: &normalized_body,
-                    id_prefix: &id_prefix,
-                    now_ms: admit_now,
-                },
-                desktop_check.as_ref(),
-                &queue_meta,
-                || Ok(random_16()),
-                |allocated_id| {
-                    let r = render_management_ask_envelope(
-                        allocated_id,
-                        &caller.address,
-                        &stored_subject,
-                        subject_source,
-                        &normalized_body,
-                    )?;
-                    Ok((r.marker, r.text))
-                },
-            )
-            .map_err(|e| RpcError::application(&e))?
+        if targets_subagent {
+            store
+                .admit_management_subagent_queue_item_full(
+                    &new_ask,
+                    op_method,
+                    desktop_check.as_ref(),
+                    &queue_meta,
+                    Some(&task_meta),
+                    || Ok(random_16()),
+                    render_fn,
+                )
+                .map_err(|e| RpcError::application(&e))?
+        } else {
+            store
+                .admit_management_task_with_queue(
+                    &new_ask,
+                    op_method,
+                    desktop_check.as_ref(),
+                    &queue_meta,
+                    Some(&task_meta),
+                    || Ok(random_16()),
+                    render_fn,
+                )
+                .map_err(|e| RpcError::application(&e))?
+        }
     };
 
     let ask_id = match admission {
@@ -3721,12 +3898,13 @@ pub fn handle_ask_agent(
         }
     };
 
-    // Allow CLI `--wait` on the SAME connection to reuse this ask's authorization once (Q21 L1941).
+    // Allow CLI `--wait` on the SAME connection to reuse this ask/send authorization once (Q21 L1941).
     if let Some(ref gid) = caller.cli_grant_id {
         state.management.bind_ask_wait_to_grant(gid, &ask_id);
     }
 
-    // 6. Immediate single-target dispatch fast-path (input protection, send claim, or defer).
+    // 6. Immediate single-target dispatch fast-path (input protection, shared sub-agent turn
+    //    serialization without interrupting active parent turns, send claim, or defer).
     let dispatch = if let Some(err) = unreachable_err {
         drop(target_guard);
         defer_unreachable_after_enqueue(
@@ -3754,7 +3932,22 @@ pub fn handle_ask_agent(
     );
 
     match dispatch {
-        DispatchOutcome::Delivered { execution, .. } => {
+        DispatchOutcome::Delivered {
+            execution,
+            opened_turn,
+            ..
+        } => {
+            let (turn, turn_state) = match opened_turn {
+                Some(mt) => {
+                    let st = if execution == ExecutionState::TurnEnded {
+                        ManagedTurnState::AwaitingReply
+                    } else {
+                        mt.state
+                    };
+                    (Some(mt.turn), Some(st))
+                }
+                None => (None, None),
+            };
             let record = RequestRecord {
                 id: ask_id,
                 operation_id: op_id.to_string(),
@@ -3784,8 +3977,8 @@ pub fn handle_ask_agent(
                 reply: None,
                 notification: None,
                 timed_out: false,
-                turn: None,
-                turn_state: None,
+                turn,
+                turn_state,
                 terminal_outcome: None,
                 result_status: None,
                 queue_state: Some(QueueItemState::Delivered.as_str().to_string()),
@@ -3794,6 +3987,16 @@ pub fn handle_ask_agent(
                 target_paused_reason: None,
                 replaced_by: None,
                 cancel_reason: None,
+                task_kind: Some(task_kind.as_str().to_string()),
+                result_mode: Some(result_mode.as_str().to_string()),
+                result_source: Some(ResultSource::None.as_str().to_string()),
+                result_availability: Some(ResultAvailability::Pending.as_str().to_string()),
+                auto_result: None,
+                discrepancy: None,
+                parent_instance_id: target_parent_id,
+                elapsed_ms: Some(now_utc_ms().saturating_sub(admit_now).max(0)),
+                completed_at: None,
+                notification_suppressed: None,
             };
             let res = AskResult {
                 record,
@@ -3849,6 +4052,16 @@ pub fn handle_ask_agent(
                 target_paused_reason,
                 replaced_by: None,
                 cancel_reason: None,
+                task_kind: Some(task_kind.as_str().to_string()),
+                result_mode: Some(result_mode.as_str().to_string()),
+                result_source: Some(ResultSource::None.as_str().to_string()),
+                result_availability: Some(ResultAvailability::Pending.as_str().to_string()),
+                auto_result: None,
+                discrepancy: None,
+                parent_instance_id: target_parent_id,
+                elapsed_ms: Some(now_utc_ms().saturating_sub(admit_now).max(0)),
+                completed_at: None,
+                notification_suppressed: None,
             };
             let res = AskResult {
                 record,
@@ -3863,6 +4076,144 @@ pub fn handle_ask_agent(
         | DispatchOutcome::Unknown(err)
         | DispatchOutcome::StoreFailure(err) => Err(RpcError::application(&err)),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Cross-entry task history (`list_tasks`, Phase 3 #43 AC5)
+// ---------------------------------------------------------------------------
+
+pub fn handle_list_tasks(
+    state: &Arc<DaemonState>,
+    client_kind: ClientKind,
+    ipc_conn_id: u64,
+    peer: PeerCreds,
+    transport: TransportChannel,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let parsed: ListTasksParams = serde_json::from_value(params).map_err(|e| {
+        RpcError::new(
+            rpc_code::INVALID_PARAMS,
+            format!("invalid list_tasks parameters: {e}"),
+        )
+    })?;
+
+    if let Some(limit) = parsed.args.limit {
+        if limit == 0 {
+            return Err(RpcError::application(
+                &PatmatError::new(ErrorCode::InvalidArgument, "limit must be >= 1")
+                    .with_stage("input"),
+            ));
+        }
+    }
+    if let (Some(since), Some(until)) = (parsed.args.since_ms, parsed.args.until_ms) {
+        if since > until {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "since_ms cannot be greater than until_ms",
+                )
+                .with_stage("input"),
+            ));
+        }
+    }
+
+    let canonical_args = serde_json::to_vec(&parsed.args)
+        .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
+    let _caller = authorize_management_operation(
+        state,
+        client_kind,
+        ipc_conn_id,
+        peer,
+        transport,
+        &parsed.auth,
+        ManagementAuthRequest {
+            operation: ManagementOperation::ListTasks,
+            canonical_args: &canonical_args,
+            expected_target_summary: None,
+            wait_ask_id: None,
+            targets_subagent: false,
+        },
+    )
+    .map_err(|e| RpcError::application(&e))?;
+
+    // Refresh any open Codex auto-results on demand so returned summaries are up to date
+    // (strictly non-fatal and NEVER suppresses any notifications!).
+    auto_result::observe_open_auto_results_sweep(state);
+
+    // Best-effort discovery snapshot solely to report `unavailable_sessions`; partial host/session
+    // failures MUST NEVER fail `list_tasks` or hide SQLite task history (#43 AC5).
+    let now = daemon_now_ms(&state.paths);
+    let snapshot = discover_all_workspace_agents(state, now);
+    let mut warnings = Vec::new();
+    if !snapshot.unavailable_sessions.is_empty() {
+        warnings.push(format!(
+            "{} workspace session(s) were unreachable during live status refresh; showing durable task history for all recorded sessions.",
+            snapshot.unavailable_sessions.len()
+        ));
+    }
+
+    let limit = parsed.args.limit.unwrap_or(50).clamp(1, 500);
+    let filter = TaskHistoryFilter {
+        project: parsed.args.project.as_deref().filter(|s| !s.trim().is_empty()),
+        agent: parsed.args.agent.as_deref().filter(|s| !s.trim().is_empty()),
+        status: parsed.args.status.as_deref().filter(|s| !s.trim().is_empty()),
+        kind: parsed.args.kind.as_deref().filter(|s| !s.trim().is_empty()),
+        since_ms: parsed.args.since_ms,
+        until_ms: parsed.args.until_ms,
+        limit,
+    };
+
+    let (rows, total_matched) = {
+        let store = state.store();
+        store
+            .list_task_history(&filter, now)
+            .map_err(|e| RpcError::application(&e))?
+    };
+
+    let tasks = rows
+        .into_iter()
+        .map(|row| TaskSummary {
+            id: row.id,
+            operation_id: row.operation_id,
+            task_kind: row.task_kind,
+            result_mode: row.result_mode,
+            origin_type: row.origin_type,
+            origin_id: row.origin_id,
+            origin_address: row.origin_address,
+            parent_instance_id: row.parent_instance_id,
+            target_instance_id: row.target_instance_id,
+            target_host: row.target_host,
+            target_session_id: row.target_session_id,
+            target_pane_id: row.target_pane_id,
+            target_address: row.target_address,
+            target_kind: row.target_kind,
+            project: row.project,
+            subject: row.subject,
+            status: row.status,
+            delivery: row.delivery,
+            execution: row.execution,
+            answer: row.answer,
+            acceptance: row.acceptance,
+            turn: row.turn,
+            turn_state: row.turn_state,
+            terminal_outcome: row.terminal_outcome,
+            result_source: row.result_source,
+            result_availability: row.result_availability,
+            discrepancy_detected: row.discrepancy_detected,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+            completed_at: row.completed_at,
+            elapsed_ms: row.elapsed_ms,
+        })
+        .collect();
+
+    let result = ListTasksResult {
+        tasks,
+        total_matched,
+        unavailable_sessions: snapshot.unavailable_sessions,
+        warnings,
+    };
+    serde_json::to_value(result).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
 }
 
 fn replay_manage_ask_outcome(
@@ -4088,7 +4439,7 @@ pub fn handle_manage_cancel_task(
 // ---------------------------------------------------------------------------
 
 pub fn handle_manage_get_result(
-    state: &DaemonState,
+    state: &Arc<DaemonState>,
     client_kind: ClientKind,
     ipc_conn_id: u64,
     peer: PeerCreds,
@@ -4187,10 +4538,13 @@ pub fn handle_manage_get_result(
     )
     .map_err(|e| RpcError::application(&e))?;
 
-    // 1. Initial lookup (Q16 L1501-1505: authorized management principal may read by exact ID
-    //    across sessions without rewriting original principal/conversation; `--operation` lookup
-    //    requires matching principal_id).
-    let initial_ask = {
+    let is_full_scope = caller.management_scope.allows(ManagementScope::Full);
+
+    // 1. Initial lookup (Q16 L1501-1505 + #43 AC5: authorized management principal may read by
+    //    exact ID across sessions without rewriting original principal/conversation; `Full` scope
+    //    entries can also track tasks cross-entry by `operation_id`, while `LegacyBasic` pairings
+    //    remain restricted on `operation_id` to their own `principal_id`).
+    let mut initial_ask = {
         let store = state.store();
         match (lookup_id, lookup_op) {
             (Some(id), None) => match store
@@ -4216,16 +4570,20 @@ pub fn handle_manage_get_result(
                 .map_err(|e| RpcError::application(&e))?
             {
                 Some(rec) => {
-                    if let Ok(Some(op)) = store.get_operation(op_id) {
-                        if op.principal_id != caller.principal_id {
-                            return Err(RpcError::application(
-                                &PatmatError::new(
-                                    ErrorCode::NotAuthorized,
-                                    format!("caller is not authorized to query operation {op_id}."),
-                                )
-                                .with_stage("auth")
-                                .with_operation_id(op_id),
-                            ));
+                    if !is_full_scope {
+                        if let Ok(Some(op)) = store.get_operation(op_id) {
+                            if op.principal_id != caller.principal_id {
+                                return Err(RpcError::application(
+                                    &PatmatError::new(
+                                        ErrorCode::NotAuthorized,
+                                        format!(
+                                            "caller is not authorized to query operation {op_id}."
+                                        ),
+                                    )
+                                    .with_stage("auth")
+                                    .with_operation_id(op_id),
+                                ));
+                            }
                         }
                     }
                     rec
@@ -4245,7 +4603,7 @@ pub fn handle_manage_get_result(
                             .with_delivery(DeliveryCertainty::Unknown),
                         ));
                     };
-                    if op.principal_id != caller.principal_id {
+                    if !is_full_scope && op.principal_id != caller.principal_id {
                         return Err(RpcError::application(
                             &PatmatError::new(
                                 ErrorCode::NotAuthorized,
@@ -4255,9 +4613,14 @@ pub fn handle_manage_get_result(
                             .with_operation_id(op_id),
                         ));
                     }
-                    if op.method == "ask" {
+                    if matches!(op.method.as_str(), "ask" | "send_message" | "spawn") {
                         if let Some(rid) = op.request_id.as_deref() {
-                            if store.has_expired_tombstone(rid).unwrap_or(false) {
+                            if let Some(rec) = store
+                                .get_ask_record(rid)
+                                .map_err(|e| RpcError::application(&e))?
+                            {
+                                rec
+                            } else if store.has_expired_tombstone(rid).unwrap_or(false) {
                                 return Err(RpcError::application(
                                     &PatmatError::new(
                                         ErrorCode::RequestExpired,
@@ -4267,28 +4630,72 @@ pub fn handle_manage_get_result(
                                     .with_request_id(rid)
                                     .with_operation_id(op_id),
                                 ));
+                            } else {
+                                return Err(RpcError::application(
+                                    &PatmatError::new(
+                                        ErrorCode::OperationUnknown,
+                                        format!(
+                                            "operation {op_id} has no durable ask record (method={}, state={}).",
+                                            op.method, op.state
+                                        ),
+                                    )
+                                    .with_stage("request")
+                                    .with_operation_id(op_id)
+                                    .with_delivery(DeliveryCertainty::Unknown),
+                                ));
                             }
+                        } else {
+                            return Err(RpcError::application(
+                                &PatmatError::new(
+                                    ErrorCode::OperationUnknown,
+                                    format!(
+                                        "operation {op_id} has no durable ask record (method={}, state={}).",
+                                        op.method, op.state
+                                    ),
+                                )
+                                .with_stage("request")
+                                .with_operation_id(op_id)
+                                .with_delivery(DeliveryCertainty::Unknown),
+                            ));
                         }
+                    } else {
+                        return Err(RpcError::application(
+                            &PatmatError::new(
+                                ErrorCode::OperationUnknown,
+                                format!(
+                                    "operation {op_id} has no durable ask record (method={}, state={}).",
+                                    op.method, op.state
+                                ),
+                            )
+                            .with_stage("request")
+                            .with_operation_id(op_id)
+                            .with_delivery(DeliveryCertainty::Unknown),
+                        ));
                     }
-                    return Err(RpcError::application(
-                        &PatmatError::new(
-                            ErrorCode::OperationUnknown,
-                            format!(
-                                "operation {op_id} has no durable ask record (method={}, state={}).",
-                                op.method, op.state
-                            ),
-                        )
-                        .with_stage("request")
-                        .with_operation_id(op_id)
-                        .with_delivery(DeliveryCertainty::Unknown),
-                    ));
                 }
             },
             _ => unreachable!(),
         }
     };
 
-    if let Some(ready) = evaluate_manage_immediate(&initial_ask, args.wait_seconds) {
+    // 1a. On-demand Codex auto-result observation & open managed turn probe (#43 AC1/AC2).
+    if get_result::should_observe_auto_result(&initial_ask) {
+        if let Ok(Some(updated)) = auto_result::observe_auto_result_for_ask(state, &initial_ask.id)
+        {
+            initial_ask = updated;
+        }
+    }
+    if get_result::should_probe_open_managed_turn(&initial_ask) {
+        let adapter = state.adapter(initial_ask.to_host);
+        if let Ok(Some(updated)) =
+            get_result::observe_open_managed_turn(state, adapter, &initial_ask)
+        {
+            initial_ask = updated;
+        }
+    }
+
+    if let Some(mut ready) = evaluate_manage_immediate(&initial_ask, args.wait_seconds) {
+        maybe_record_manage_initiator_pull(state, &initial_ask, &caller, &mut ready);
         return serialize_manage_result(ready);
     }
 
@@ -4300,6 +4707,10 @@ pub fn handle_manage_get_result(
     let ask_id = initial_ask.id.clone();
     let sub = state.waiters.subscribe(&ask_id);
     let deadline = Instant::now() + Duration::from_secs(args.wait_seconds);
+    let mut last_auto_probe = Instant::now();
+    let mut last_live_probe = Instant::now();
+    let auto_probe_interval = Duration::from_millis(if state.paths.test_mode { 50 } else { 200 });
+    let live_probe_interval = Duration::from_millis(250);
 
     loop {
         if state.is_stopping() {
@@ -4349,7 +4760,7 @@ pub fn handle_manage_get_result(
         }
 
         let seen_epoch = sub.epoch();
-        let latest = {
+        let mut latest = {
             let store = state.store();
             match store
                 .get_ask_record(&ask_id)
@@ -4364,8 +4775,38 @@ pub fn handle_manage_get_result(
             }
         };
 
-        if let Some(ready) = evaluate_manage_terminal(&latest) {
+        if let Some(mut ready) = evaluate_manage_terminal(&latest, true) {
+            maybe_record_manage_initiator_pull(state, &latest, &caller, &mut ready);
             return serialize_manage_result(ready);
+        }
+
+        if get_result::should_observe_auto_result(&latest)
+            && last_auto_probe.elapsed() >= auto_probe_interval
+        {
+            last_auto_probe = Instant::now();
+            if let Ok(Some(updated)) = auto_result::observe_auto_result_for_ask(state, &latest.id) {
+                latest = updated;
+                if let Some(mut ready) = evaluate_manage_terminal(&latest, true) {
+                    maybe_record_manage_initiator_pull(state, &latest, &caller, &mut ready);
+                    return serialize_manage_result(ready);
+                }
+            }
+        }
+
+        if get_result::should_probe_open_managed_turn(&latest)
+            && last_live_probe.elapsed() >= live_probe_interval
+        {
+            last_live_probe = Instant::now();
+            let adapter = state.adapter(latest.to_host);
+            if let Ok(Some(updated)) =
+                get_result::observe_open_managed_turn(state, adapter, &latest)
+            {
+                latest = updated;
+                if let Some(mut ready) = evaluate_manage_terminal(&latest, true) {
+                    maybe_record_manage_initiator_pull(state, &latest, &caller, &mut ready);
+                    return serialize_manage_result(ready);
+                }
+            }
         }
 
         if is_peer_disconnected(peer_fd) {
@@ -4380,6 +4821,12 @@ pub fn handle_manage_get_result(
         if remaining.is_zero() {
             let mut record = persisted_to_request_record(&latest);
             record.timed_out = true;
+            if latest.turn_state == Some(ManagedTurnState::AwaitingReply) {
+                return serialize_manage_result(GetResultResult {
+                    record,
+                    error: Some(manage_no_reply_error(&latest, false)),
+                });
+            }
             let mut err = PatmatError::new(
                 ErrorCode::WaitTimeout,
                 format!(
@@ -4412,7 +4859,33 @@ pub fn handle_manage_get_result(
     }
 }
 
-fn evaluate_manage_terminal(ask: &PersistedAskRecord) -> Option<GetResultResult> {
+fn maybe_record_manage_initiator_pull(
+    state: &DaemonState,
+    ask: &PersistedAskRecord,
+    caller: &VerifiedManagementCaller,
+    ready: &mut GetResultResult,
+) {
+    // Only record initiator pull when the ORIGINAL management initiator receives a positive
+    // success result; bystander management queries NEVER affect notification or initiator metadata.
+    if ask.from_type != "management" || ask.from_id != caller.principal_id || ready.error.is_some()
+    {
+        return;
+    }
+    let is_success = if let Some(ref reply) = ask.reply {
+        reply.kind == ReplyKind::Answer && !reply.body.trim().is_empty()
+    } else {
+        ask.task_meta.as_ref().and_then(|m| m.auto_result_kind) == Some(AutoResultKind::FinalAnswer)
+    };
+    if is_success {
+        let mut store = state.store();
+        let _ = store.suppress_pending_success_notification(&ask.id, false, now_utc_ms());
+    }
+}
+
+fn evaluate_manage_terminal(
+    ask: &PersistedAskRecord,
+    allow_unknown_wait: bool,
+) -> Option<GetResultResult> {
     if let Some(ref reply) = ask.reply {
         if reply.body.trim().is_empty() {
             let err = PatmatError::new(
@@ -4436,6 +4909,83 @@ fn evaluate_manage_terminal(ask: &PersistedAskRecord) -> Option<GetResultResult>
             record: persisted_to_request_record(ask),
             error: None,
         });
+    }
+    if let Some(auto_kind) = ask.task_meta.as_ref().and_then(|m| m.auto_result_kind) {
+        return match auto_kind {
+            AutoResultKind::FinalAnswer | AutoResultKind::Clarification => Some(GetResultResult {
+                record: persisted_to_request_record(ask),
+                error: None,
+            }),
+            AutoResultKind::NoOutput => Some(GetResultResult {
+                record: persisted_to_request_record(ask),
+                error: Some(
+                    PatmatError::new(
+                        ErrorCode::NoReply,
+                        format!(
+                            "Codex turn for {} on {} finished with no new assistant output (no_output); explicit `patmat reply {}` remains open.",
+                            ask.id, ask.to_address, ask.id
+                        ),
+                    )
+                    .with_stage("result")
+                    .with_host(ask.to_host.as_str())
+                    .with_target(&ask.to_address)
+                    .with_request_id(&ask.id)
+                    .with_operation_id(&ask.operation_id)
+                    .with_recovery(ErrorRecovery::Waitable)
+                    .with_retry_safe(true)
+                    .normalized(),
+                ),
+            }),
+            AutoResultKind::Interrupted => Some(GetResultResult {
+                record: persisted_to_request_record(ask),
+                error: Some(
+                    PatmatError::new(
+                        ErrorCode::Interrupted,
+                        format!(
+                            "Task {} on {} was interrupted before producing a final output.",
+                            ask.id, ask.to_address
+                        ),
+                    )
+                    .with_stage("result")
+                    .with_host(ask.to_host.as_str())
+                    .with_target(&ask.to_address)
+                    .with_request_id(&ask.id)
+                    .with_operation_id(&ask.operation_id)
+                    .with_recovery(ErrorRecovery::Terminal)
+                    .with_retry_safe(false)
+                    .normalized(),
+                ),
+            }),
+            AutoResultKind::Failed => {
+                let detail = ask
+                    .task_meta
+                    .as_ref()
+                    .and_then(|m| m.auto_result_body.as_deref())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| format!(": {s}"))
+                    .unwrap_or_default();
+                Some(GetResultResult {
+                    record: persisted_to_request_record(ask),
+                    error: Some(
+                        PatmatError::new(
+                            ErrorCode::NoReply,
+                            format!(
+                                "Task turn for {} on {} ended in failure without a final answer{detail}.",
+                                ask.id, ask.to_address
+                            ),
+                        )
+                        .with_stage("result")
+                        .with_host(ask.to_host.as_str())
+                        .with_target(&ask.to_address)
+                        .with_request_id(&ask.id)
+                        .with_operation_id(&ask.operation_id)
+                        .with_recovery(ErrorRecovery::Terminal)
+                        .with_retry_safe(false)
+                        .normalized(),
+                    ),
+                })
+            }
+        };
     }
     if ask.delivery == "failed" {
         if ask.queue_state.as_deref() == Some("replaced") {
@@ -4530,7 +5080,35 @@ fn evaluate_manage_terminal(ask: &PersistedAskRecord) -> Option<GetResultResult>
             error: Some(err),
         });
     }
-    if ask.delivery == "unknown" {
+    if ask.turn_state == Some(ManagedTurnState::Closed) {
+        return match ask.terminal_outcome {
+            Some(ManagedTurnOutcome::Interrupted) => Some(GetResultResult {
+                record: persisted_to_request_record(ask),
+                error: Some(
+                    PatmatError::new(
+                        ErrorCode::Interrupted,
+                        format!(
+                            "Managed turn for ask {} on {} was interrupted before producing a reply.",
+                            ask.id, ask.to_address
+                        ),
+                    )
+                    .with_stage("result")
+                    .with_host(ask.to_host.as_str())
+                    .with_target(&ask.to_address)
+                    .with_request_id(&ask.id)
+                    .with_operation_id(&ask.operation_id)
+                    .with_recovery(ErrorRecovery::Terminal)
+                    .with_retry_safe(false)
+                    .normalized(),
+                ),
+            }),
+            _ => Some(GetResultResult {
+                record: persisted_to_request_record(ask),
+                error: Some(manage_no_reply_error(ask, true)),
+            }),
+        };
+    }
+    if ask.delivery == "unknown" && !(allow_unknown_wait && ask.turn.is_some()) {
         let err = PatmatError::new(
             ErrorCode::DeliveryUnknown,
             format!(
@@ -4553,14 +5131,51 @@ fn evaluate_manage_terminal(ask: &PersistedAskRecord) -> Option<GetResultResult>
     None
 }
 
+fn manage_no_reply_error(ask: &PersistedAskRecord, closed: bool) -> PatmatError {
+    let msg = if closed {
+        let reason = ask
+            .terminal_outcome
+            .map(ManagedTurnOutcome::as_str)
+            .unwrap_or("closed");
+        format!(
+            "Managed turn for {} on {} ended ({reason}) without a reply.",
+            ask.id, ask.to_address
+        )
+    } else {
+        format!(
+            "Sub-agent {} finished its turn for {} without calling `patmat reply` (state: awaiting_reply).",
+            ask.to_address, ask.id
+        )
+    };
+    PatmatError::new(ErrorCode::NoReply, msg)
+        .with_stage("result")
+        .with_host(ask.to_host.as_str())
+        .with_target(&ask.to_address)
+        .with_request_id(&ask.id)
+        .with_operation_id(&ask.operation_id)
+        .with_recovery(if closed {
+            ErrorRecovery::Terminal
+        } else {
+            ErrorRecovery::Waitable
+        })
+        .with_retry_safe(!closed)
+        .normalized()
+}
+
 fn evaluate_manage_immediate(
     ask: &PersistedAskRecord,
     wait_seconds: u64,
 ) -> Option<GetResultResult> {
-    if let Some(term) = evaluate_manage_terminal(ask) {
+    if let Some(term) = evaluate_manage_terminal(ask, wait_seconds > 0) {
         return Some(term);
     }
     if wait_seconds == 0 {
+        if ask.turn_state == Some(ManagedTurnState::AwaitingReply) {
+            return Some(GetResultResult {
+                record: persisted_to_request_record(ask),
+                error: Some(manage_no_reply_error(ask, false)),
+            });
+        }
         return Some(GetResultResult {
             record: persisted_to_request_record(ask),
             error: None,

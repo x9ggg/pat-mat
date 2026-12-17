@@ -35,8 +35,9 @@ use patmat_core::projection::{PEEK_MAX_LINES, PEEK_MIN_LINES, validate_peek_line
 use patmat_core::roster::RosterScope;
 use patmat_proto::{
     AnswerArgs, AskArgs, CancelTaskArgs, CardArgs, ClientKind, DismissArgs, GetResultArgs,
+    ListTasksArgs,
     MAX_STOP_TIMEOUT_SECONDS, MAX_WAIT_SECONDS, ManagementAuth, PeekArgs, ReleaseReservationArgs,
-    ReplyArgs, RequestRecord, SpawnArgs, SteerArgs, StopArgs, TellArgs, WhoArgs,
+    ReplyArgs, RequestRecord, SendMessageArgs, SpawnArgs, SteerArgs, StopArgs, TellArgs, WhoArgs,
     management_mcp_tools_for_scope, management_tool_descriptor, ordinary_mcp_tools, rpc_code,
 };
 #[cfg(test)]
@@ -53,8 +54,9 @@ use crate::client::{CancelToken, CancellableCall};
 use crate::doctor::{DoctorOptions, run_doctor};
 use crate::manage::{
     DesktopMcpSession, call_desktop_ask_agent, call_desktop_cancel_task, call_desktop_get_result,
-    call_desktop_list_agents, desktop_mcp_auth_state, format_list_agents_text,
-    format_manage_ask_line, read_credential_file,
+    call_desktop_list_agents, call_desktop_list_tasks, call_desktop_send_message,
+    desktop_mcp_auth_state, format_list_agents_text, format_list_tasks_text,
+    format_manage_ask_line, format_manage_send_line, read_credential_file,
 };
 use crate::paths::RuntimePaths;
 use crate::sys::{RedactedLogEntry, append_redacted_log, is_write_fd_closed};
@@ -807,7 +809,15 @@ struct ManagementToolCall {
 
 enum ParsedManagementTool {
     ListAgents,
-    AskAgent { args: AskArgs, wait_seconds: u64 },
+    AskAgent {
+        args: AskArgs,
+        wait_seconds: u64,
+    },
+    SendMessage {
+        args: SendMessageArgs,
+        wait_seconds: u64,
+    },
+    ListTasks(ListTasksArgs),
     GetResult(GetResultArgs),
     CancelTask(CancelTaskArgs),
 }
@@ -920,9 +930,10 @@ fn prepare_management_tool_call(
             tag: "unknown_tool",
         };
     };
-    // Never advertise or accept unimplemented Phase 3 tools prematurely (#36-#43).
-    // Implemented Full-scope Phase 3 tools (e.g. `cancel_task`) pass here and are scope-enforced
-    // by daemon `authorize_management_operation` (legacy pairings get `NotAuthorized`).
+    // Never advertise or accept unimplemented Phase 3 tools prematurely (#36/#37/#38/#42).
+    // Implemented Full-scope Phase 3 tools (`send_message`, `list_tasks`, `cancel_task`) pass here
+    // and are scope-enforced by daemon `authorize_management_operation` (legacy pairings get
+    // `NotAuthorized`).
     if !desc.implemented {
         return PreparedCall::RpcError {
             code: rpc_code::INVALID_PARAMS,
@@ -948,6 +959,41 @@ fn prepare_management_tool_call(
         }
     };
 
+    // Establish or verify authenticated desktop session BEFORE checking granted scope so
+    // `LegacyBasic` pairings strictly see ONLY the 3 legacy tools (`-32602` on `send_message` /
+    // `list_tasks`) while upgraded `Full` pairings access implemented Phase 3 tools (#35 / #43).
+    if mgmt_session.is_none() {
+        match DesktopMcpSession::connect(client_id) {
+            Ok(sess) => *mgmt_session = Some(sess),
+            Err(err) => {
+                // Keep legacy 3-tool error behavior: unauthenticated calls to `Full`-only tools
+                // still fail closed without leaking tool capabilities.
+                if !MANAGEMENT_TOOL_NAMES.contains(&tool_name) {
+                    return PreparedCall::RpcError {
+                        code: rpc_code::INVALID_PARAMS,
+                        message: "unknown tool",
+                        tag: "unknown_tool",
+                    };
+                }
+                return PreparedCall::ImmediateOutcome {
+                    tool_name: tool_name.into(),
+                    outcome: ToolOutcome::err(&err),
+                };
+            }
+        }
+    }
+    let session_scope = mgmt_session
+        .as_ref()
+        .expect("management session established above")
+        .management_scope;
+    if !session_scope.allows(desc.min_scope) {
+        return PreparedCall::RpcError {
+            code: rpc_code::INVALID_PARAMS,
+            message: "unknown tool",
+            tag: "unknown_tool",
+        };
+    }
+
     let parsed = match parse_management_tool_arguments(tool_name, args_map) {
         Ok(p) => p,
         Err(err) => {
@@ -958,18 +1004,6 @@ fn prepare_management_tool_call(
         }
     };
 
-    // Establish or verify authenticated desktop session BEFORE executing any management tool.
-    if mgmt_session.is_none() {
-        match DesktopMcpSession::connect(client_id) {
-            Ok(sess) => *mgmt_session = Some(sess),
-            Err(err) => {
-                return PreparedCall::ImmediateOutcome {
-                    tool_name: tool_name.into(),
-                    outcome: ToolOutcome::err(&err),
-                };
-            }
-        }
-    }
     let conv_key = extract_management_conversation_key(client_id, params_obj);
     let auth = mgmt_session
         .as_ref()
@@ -978,7 +1012,9 @@ fn prepare_management_tool_call(
 
     let is_wait = matches!(
         parsed,
-        ParsedManagementTool::AskAgent { wait_seconds, .. } if wait_seconds > 0
+        ParsedManagementTool::AskAgent { wait_seconds, .. }
+            | ParsedManagementTool::SendMessage { wait_seconds, .. }
+            if wait_seconds > 0
     ) || matches!(
         parsed,
         ParsedManagementTool::GetResult(ref a) if a.wait_seconds > 0
@@ -2394,6 +2430,151 @@ fn parse_management_tool_arguments(
                 wait_seconds,
             })
         }
+        "send_message" => {
+            let mut to: Option<String> = None;
+            let mut subject: Option<String> = None;
+            let mut body: Option<String> = None;
+            let mut wait_seconds: u64 = 0;
+            for (k, v) in map {
+                match k.as_str() {
+                    "to" => match v.as_str() {
+                        Some(s) if !s.is_empty() => to = Some(s.to_string()),
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "send_message requires a non-empty string \"to\"",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "subject" => match v {
+                        Value::Null => {}
+                        Value::String(s) if s.is_empty() => {}
+                        Value::String(s) => subject = Some(s),
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "send_message: subject must be a string",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "body" => match v.as_str() {
+                        Some(s) => body = Some(s.to_string()),
+                        None => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "send_message requires a string \"body\"",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "wait_seconds" => {
+                        wait_seconds = parse_mcp_wait_seconds("send_message", &v)?;
+                    }
+                    other => {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("send_message: unknown argument {other}"),
+                        )
+                        .with_stage("mcp"));
+                    }
+                }
+            }
+            let Some(to) = to else {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "send_message requires a non-empty string \"to\"",
+                )
+                .with_stage("mcp"));
+            };
+            let Some(body) = body else {
+                return Err(
+                    PatmatError::new(ErrorCode::InvalidBody, "The body is empty").with_stage("mcp"),
+                );
+            };
+            Ok(ParsedManagementTool::SendMessage {
+                args: SendMessageArgs { to, subject, body },
+                wait_seconds,
+            })
+        }
+        "list_tasks" => {
+            let mut args = ListTasksArgs::default();
+            for (k, v) in map {
+                match k.as_str() {
+                    "project" | "agent" | "status" | "kind" => match v {
+                        Value::Null => {}
+                        Value::String(s) if s.trim().is_empty() => {}
+                        Value::String(s) => match k.as_str() {
+                            "project" => args.project = Some(s),
+                            "agent" => args.agent = Some(s),
+                            "status" => args.status = Some(s),
+                            "kind" => args.kind = Some(s),
+                            _ => unreachable!(),
+                        },
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                format!("list_tasks: {k} must be a string"),
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "since_ms" | "until_ms" => match v {
+                        Value::Null => {}
+                        Value::Number(n) => {
+                            let Some(ms) = n.as_i64() else {
+                                return Err(PatmatError::new(
+                                    ErrorCode::InvalidArgument,
+                                    format!("list_tasks: {k} must be an integer"),
+                                )
+                                .with_stage("mcp"));
+                            };
+                            if k == "since_ms" {
+                                args.since_ms = Some(ms);
+                            } else {
+                                args.until_ms = Some(ms);
+                            }
+                        }
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                format!("list_tasks: {k} must be an integer"),
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "limit" => match v {
+                        Value::Null => {}
+                        Value::Number(n) => {
+                            let Some(u) = n.as_u64().filter(|&x| x >= 1) else {
+                                return Err(PatmatError::new(
+                                    ErrorCode::InvalidArgument,
+                                    "list_tasks: limit must be an integer >= 1",
+                                )
+                                .with_stage("mcp"));
+                            };
+                            args.limit = Some(usize::try_from(u).unwrap_or(500));
+                        }
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "list_tasks: limit must be an integer >= 1",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    other => {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("list_tasks: unknown argument {other}"),
+                        )
+                        .with_stage("mcp"));
+                    }
+                }
+            }
+            Ok(ParsedManagementTool::ListTasks(args))
+        }
         "get_result" => match parse_tool_arguments("get_result", map)? {
             ParsedTool::GetResult(args) => {
                 if args.child.is_some() || args.turn.is_some() {
@@ -2466,6 +2647,45 @@ fn execute_management_tool(call: ManagementToolCall, cancel: Option<&CancelToken
             };
             run_mcp_manage_get_result(call.auth, get_args, Some(&ask_res.record), cancel)
         }
+        ParsedManagementTool::SendMessage { args, wait_seconds } => {
+            let ask_res = match call_desktop_send_message(call.auth.clone(), args) {
+                Ok(r) => r,
+                Err(err) => {
+                    let err = err.normalized();
+                    if let Some(lookup_args) = durable_ask_lookup_args(&err) {
+                        if let CancellableCall::Ok(res) =
+                            call_desktop_get_result(call.auth, lookup_args, cancel)
+                        {
+                            let data = serde_json::to_value(&res.record).unwrap_or(Value::Null);
+                            let text = format!("{}\n{}", res.record.render_text(), err.cli_text());
+                            return ToolOutcome::err_with_data(text, data, &err);
+                        }
+                    }
+                    return ToolOutcome::err(&err);
+                }
+            };
+            if wait_seconds == 0 {
+                let text = format_manage_send_line(&ask_res);
+                let data = serde_json::to_value(&ask_res.record).unwrap_or(Value::Null);
+                return ToolOutcome::ok(text, data, Vec::new());
+            }
+            let get_args = GetResultArgs {
+                id: Some(ask_res.record.id.clone()),
+                operation_id: None,
+                child: None,
+                turn: None,
+                wait_seconds,
+            };
+            run_mcp_manage_get_result(call.auth, get_args, Some(&ask_res.record), cancel)
+        }
+        ParsedManagementTool::ListTasks(args) => match call_desktop_list_tasks(call.auth, args) {
+            Ok(res) => {
+                let text = format_list_tasks_text(&res);
+                let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                ToolOutcome::ok(text, data, res.warnings)
+            }
+            Err(err) => ToolOutcome::err(&err),
+        },
         ParsedManagementTool::GetResult(args) => {
             run_mcp_manage_get_result(call.auth, args, None, cancel)
         }

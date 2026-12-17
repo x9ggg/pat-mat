@@ -1120,14 +1120,20 @@ pub fn handle_peek(
     };
     let handoff = build_human_handoff_path(&caller.session, &live_child.pane_id, &address);
 
-    // 7. RAM-only one-time `prompt_id` issuance (#30): ONLY when `parent_answerable == true`,
-    //    `!requires_human`, AND the managed turn is NOT `stopping` or `closed` (MF-1).
-    //    Human-only dialogs, stopping/closed turns, or unblocked screens NEVER receive a
-    //    `prompt_id` and immediately invalidate any stale ones for this child.
-    let turn_allows_prompt = !matches!(
-        turn_state,
-        Some(ManagedTurnState::Stopping | ManagedTurnState::Closed)
-    );
+    // 7. RAM-only one-time `prompt_id` issuance (#30, #43 AC1): ONLY when `parent_answerable == true`,
+    //    `!requires_human`, the managed turn is NOT `stopping`/`closed` (MF-1), AND the open turn
+    //    is NOT owned by a management caller (parent may inspect progress/screen on management turns
+    //    without receiving a parent-answerable prompt token or interfering!).
+    let management_turn_open = turn_state.is_some_and(ManagedTurnState::is_open)
+        && ask_id.as_deref().is_some_and(|aid| {
+            let store = state.store();
+            store.is_ask_management_initiated(aid).unwrap_or(false)
+        });
+    let turn_allows_prompt = !management_turn_open
+        && !matches!(
+            turn_state,
+            Some(ManagedTurnState::Stopping | ManagedTurnState::Closed)
+        );
     let issued_prompt = if turn_allows_prompt {
         if let Some((prompt_kind, allowed_actions, screen_fingerprint)) = answerable_meta {
             let ttl_ms = effective_prompt_ttl_ms(&state.paths);

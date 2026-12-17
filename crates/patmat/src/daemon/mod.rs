@@ -1,6 +1,7 @@
 //! Resident daemon server: lifetime `flock`, stale-socket validation, bounded IPC worker
 //! threads, same-UID handshake, periodic cleanup, and graceful shutdown (rulings Q1, Q4–Q10).
 
+pub mod auto_result;
 pub mod dsh;
 pub mod handlers;
 pub mod http;
@@ -469,6 +470,7 @@ pub fn run_foreground_with_options(opts: DaemonRunOptions) -> Result<(), PatmatE
     if !queue_resume_paused {
         state.queue.resume_unpaused_targets(&state);
     }
+    auto_result::start_auto_result_observer(Arc::clone(&state));
 
     // 4b. Initialize optional host-permitted private file-relay & loopback-only HTTP entry BEFORE
     //     binding the primary IPC socket so `relay.json`, `loopback.token`, and `loopback.addr`

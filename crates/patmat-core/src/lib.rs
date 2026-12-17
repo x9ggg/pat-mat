@@ -6,6 +6,7 @@
 pub mod address;
 pub mod answer;
 pub mod bundle;
+pub mod codex_transcript;
 pub mod config;
 pub mod doctor;
 pub mod envelope;
@@ -19,6 +20,7 @@ pub mod projection;
 pub mod queue;
 pub mod readiness;
 pub mod reattach;
+pub mod results;
 pub mod roster;
 pub mod screen;
 pub mod service;
@@ -49,6 +51,13 @@ pub use queue::{
     evaluate_target_input_protection, format_management_client_auth_scope,
     is_confirmed_target_gone_code, is_ordinary_shared_slot_item, is_peer_batch_merge_eligible,
     parse_management_client_auth_scope, plan_compatible_delivery_batch,
+};
+pub use results::{
+    AutoAfterExplicitDecision, AutoResultKind, ExplicitAfterAutoDecision, ResultAvailability,
+    ResultMode, ResultSource, SUPPRESSED_BY_INITIATOR_PULL, SuppressionCheck, TaskKind,
+    derive_task_summary_status, is_in_flight_task_status, normalize_for_discrepancy,
+    reconcile_auto_after_explicit, reconcile_explicit_after_auto,
+    should_suppress_success_notification,
 };
 pub use readiness::{
     ContextInjectionStrategy, ContextInjectionSummary, StartupIdentityStage, StartupReadinessKind,

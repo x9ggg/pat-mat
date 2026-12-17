@@ -24,6 +24,7 @@ use patmat_core::ids::{
 };
 use patmat_core::queue::{QueueItemState, QueueMessageKind, QueueOriginClass, SubagentBusyReason};
 use patmat_core::readiness::compose_first_prompt_body;
+use patmat_core::results::{ResultAvailability, ResultMode, ResultSource, TaskKind};
 use patmat_host::herdr::herdr_codex_spawn_terminal_incarnation;
 use patmat_host::{CardPatch, HostAdapter, HostAddress, HostAgent, VerifiedInstance, WorkspaceSession};
 use patmat_proto::{
@@ -31,8 +32,8 @@ use patmat_proto::{
     RequestRecord, RpcError, rpc_code,
 };
 use patmat_store::{
-    ExistingPendingSlot, InstanceRecord, NewAskParams, OperationReservation, PendingSlotPolicy,
-    QueueEnqueueMeta, QueuedAskAdmission,
+    ExistingPendingSlot, InstanceRecord, NewAskParams, NewTaskMetaParams, OperationReservation,
+    PendingSlotPolicy, QueueEnqueueMeta, QueuedAskAdmission,
 };
 use serde_json::Value;
 
@@ -1048,6 +1049,34 @@ pub fn handle_ask(
     #[cfg(feature = "test-support")]
     let inject_replace_fault = slot_policy.replace
         && crate::daemon::queue::take_test_queue_commit_fault(&state.paths, "replace");
+    let task_kind = if target_is_subagent {
+        TaskKind::ParentChildAsk
+    } else {
+        TaskKind::PeerAsk
+    };
+    let result_mode = if target_is_subagent {
+        ResultMode::AutoResult
+    } else {
+        ResultMode::ExplicitReply
+    };
+    let target_cwd = fresh_target.raw.get("cwd").and_then(Value::as_str);
+    let target_codex_sid = crate::daemon::auto_result::extract_codex_session_id_from_target(
+        &fresh_target.kind,
+        Some(&target_inc),
+        Some(&fresh_target.raw),
+    );
+    let task_meta = NewTaskMetaParams {
+        task_kind,
+        result_mode,
+        parent_instance_id: target_is_subagent.then_some(caller_inst.instance_id.as_str()),
+        target_cwd,
+        target_kind: Some(&fresh_target.kind),
+        target_name: Some(&target_display),
+        codex_session_id: target_codex_sid.as_deref(),
+        input_marker: None,
+        transcript_path: None,
+        transcript_baseline_offset: None,
+    };
     let ask_params = NewAskParams {
         operation_id: op_id,
         principal_id: &caller_inst.instance_id,
@@ -1086,18 +1115,20 @@ pub fn handle_ask(
         #[cfg(feature = "test-support")]
         {
             if inject_replace_fault {
-                store.admit_ask_with_slot_commit_fault(
+                store.admit_ask_with_slot_and_meta_commit_fault(
                     &ask_params,
                     &queue_meta,
                     slot_policy,
+                    Some(&task_meta),
                     || Ok(random_16()),
                     render_env,
                 )
             } else {
-                store.admit_ask_with_slot(
+                store.admit_ask_with_slot_and_meta(
                     &ask_params,
                     &queue_meta,
                     slot_policy,
+                    Some(&task_meta),
                     || Ok(random_16()),
                     render_env,
                 )
@@ -1105,10 +1136,11 @@ pub fn handle_ask(
         }
         #[cfg(not(feature = "test-support"))]
         {
-            store.admit_ask_with_slot(
+            store.admit_ask_with_slot_and_meta(
                 &ask_params,
                 &queue_meta,
                 slot_policy,
+                Some(&task_meta),
                 || Ok(random_16()),
                 render_env,
             )
@@ -1194,6 +1226,7 @@ pub fn handle_ask(
                 }
                 None => (None, None),
             };
+            let parent_inst_id = target_is_subagent.then(|| caller_inst.instance_id.clone());
             let record = RequestRecord {
                 id: ask_id,
                 operation_id: op_id.to_string(),
@@ -1233,6 +1266,16 @@ pub fn handle_ask(
                 target_paused_reason: None,
                 replaced_by: None,
                 cancel_reason: None,
+                task_kind: Some(task_kind.as_str().to_string()),
+                result_mode: Some(result_mode.as_str().to_string()),
+                result_source: Some(ResultSource::None.as_str().to_string()),
+                result_availability: Some(ResultAvailability::Pending.as_str().to_string()),
+                auto_result: None,
+                discrepancy: None,
+                parent_instance_id: parent_inst_id,
+                elapsed_ms: Some(now_utc_ms().saturating_sub(admit_now).max(0)),
+                completed_at: None,
+                notification_suppressed: None,
             };
             let res = AskResult {
                 record,
@@ -1253,6 +1296,7 @@ pub fn handle_ask(
                 Some(mt) => (Some(mt.turn), Some(mt.state)),
                 None => (None, None),
             };
+            let parent_inst_id = target_is_subagent.then(|| caller_inst.instance_id.clone());
             let record = RequestRecord {
                 id: ask_id,
                 operation_id: op_id.to_string(),
@@ -1292,6 +1336,16 @@ pub fn handle_ask(
                 target_paused_reason,
                 replaced_by: None,
                 cancel_reason: None,
+                task_kind: Some(task_kind.as_str().to_string()),
+                result_mode: Some(result_mode.as_str().to_string()),
+                result_source: Some(ResultSource::None.as_str().to_string()),
+                result_availability: Some(ResultAvailability::Pending.as_str().to_string()),
+                auto_result: None,
+                discrepancy: None,
+                parent_instance_id: parent_inst_id,
+                elapsed_ms: Some(now_utc_ms().saturating_sub(admit_now).max(0)),
+                completed_at: None,
+                notification_suppressed: None,
             };
             let res = AskResult {
                 record,

@@ -749,6 +749,43 @@ pub fn handle_dismiss(
         ));
     }
 
+    // #43 AC1: Parent CANNOT dismiss (even with `--force`!) while a management-owned turn is open
+    // or a management-originated task is queued/sending for this sub-agent.
+    {
+        let mgmt_block_res: Result<Option<(String, bool)>, PatmatError> = (|| {
+            let store = state.store();
+            if let Some(mt) = store.get_open_managed_turn(&child_rec.instance_id)? {
+                if store.is_ask_management_initiated(&mt.ask_id)? {
+                    return Ok(Some((mt.ask_id, true)));
+                }
+            }
+            if let Some(qid) =
+                store.find_pending_management_queue_item_for_child(&child_rec.instance_id)?
+            {
+                return Ok(Some((qid, false)));
+            }
+            Ok(None)
+        })();
+        if let Some((mgmt_id, is_open_turn)) = mgmt_block_res.map_err(fail_op)? {
+            let detail = if is_open_turn {
+                format!(
+                    "cannot dismiss {target_input} while management-owned turn ({mgmt_id}) is open; parent agents may observe status without interfering."
+                )
+            } else {
+                format!(
+                    "cannot dismiss {target_input} while management task ({mgmt_id}) is queued for delivery; wait for it to finish."
+                )
+            };
+            return Err(fail_op(
+                PatmatError::new(ErrorCode::NotAuthorized, detail)
+                    .with_stage("auth")
+                    .with_host(host_kind.as_str())
+                    .with_target(target_input)
+                    .with_request_id(&mgmt_id),
+            ));
+        }
+    }
+
     if live_child.status == "working" && !parsed.args.force {
         return Err(fail_op(
             PatmatError::new(

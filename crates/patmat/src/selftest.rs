@@ -12438,6 +12438,16 @@ mod tests {
             target_paused_reason: None,
             replaced_by: None,
             cancel_reason: None,
+            task_kind: None,
+            result_mode: None,
+            result_source: None,
+            result_availability: None,
+            auto_result: None,
+            discrepancy: None,
+            parent_instance_id: None,
+            elapsed_ms: None,
+            completed_at: None,
+            notification_suppressed: None,
         }
     }
 
@@ -13488,6 +13498,16 @@ mod tests {
                 target_paused_reason: None,
                 replaced_by: None,
                 cancel_reason: None,
+                task_kind: None,
+                result_mode: None,
+                result_source: None,
+                result_availability: None,
+                auto_result: None,
+                discrepancy: None,
+                parent_instance_id: None,
+                elapsed_ms: None,
+                completed_at: None,
+                notification_suppressed: None,
             }
         };
 
@@ -14192,6 +14212,16 @@ mod tests {
             target_paused_reason: None,
             replaced_by: None,
             cancel_reason: None,
+            task_kind: None,
+            result_mode: None,
+            result_source: None,
+            result_availability: None,
+            auto_result: None,
+            discrepancy: None,
+            parent_instance_id: None,
+            elapsed_ms: None,
+            completed_at: None,
+            notification_suppressed: None,
         };
         let rep = evaluate_round_trip(&RoundTripCheckInput {
             scenario_name: "round_trip_receive",
@@ -14271,6 +14301,16 @@ mod tests {
             target_paused_reason: None,
             replaced_by: None,
             cancel_reason: None,
+            task_kind: None,
+            result_mode: None,
+            result_source: None,
+            result_availability: None,
+            auto_result: None,
+            discrepancy: None,
+            parent_instance_id: None,
+            elapsed_ms: None,
+            completed_at: None,
+            notification_suppressed: None,
         };
 
         let t0 = Instant::now();

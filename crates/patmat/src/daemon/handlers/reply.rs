@@ -7,19 +7,26 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use patmat_core::address::{RosterCandidate, parse_target};
-use patmat_core::envelope::{format_sender_desc, normalize_body, render_reply_envelope};
+use patmat_core::envelope::{
+    RenderedEnvelope, format_sender_desc, normalize_body, render_reply_correction_envelope,
+    render_reply_envelope,
+};
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::evidence::{AnswerState, DeliveryState, NotificationState, ReplyKind};
 use patmat_core::identity::Incarnation;
 use patmat_core::ids::{IdKind, is_id, validate_opaque_id};
+use patmat_core::results::{AutoResultKind, SUPPRESSED_BY_INITIATOR_PULL};
 use patmat_host::{Envelope, HostAddress, VerifiedInstance, WorkspaceSession};
 use patmat_proto::{
-    AskFromInfo, AskToInfo, ClientKind, OrdinaryParams, ReplyArgs, ReplyInfo, ReplyResult,
-    RequestRecord, RpcError, rpc_code,
+    AskFromInfo, AskToInfo, AutoResultInfo, ClientKind, OrdinaryParams, ReplyArgs, ReplyInfo,
+    ReplyResult, RequestRecord, ResultDiscrepancyInfo, ResultRevisionInfo, RpcError, rpc_code,
 };
-use patmat_store::{CommitReplyParams, InstanceRecord, PersistedAskRecord, ReplyCommitOutcome};
+use patmat_store::{
+    CommitReplyParams, InstanceRecord, PersistedAskRecord, ReplyCommitOutcome, ReplyReconcileMode,
+};
 use serde_json::Value;
 
 use crate::daemon::dsh;
@@ -448,7 +455,7 @@ pub fn handle_reply(
     // management task can immediately claim the next turn (#39 AC3 / #43).
     state.queue.nudge_target(&caller_inst.instance_id);
 
-    // 6. Best-effort post-commit notification (Q18 & board #61).
+    // 6. Best-effort post-commit notification (Q18, board #61, #43 AC3 & AC4).
     //    The reply is ALREADY durably saved; notification failure MUST NEVER fail `reply`!
     let mut to_brief: Option<String> = None;
     let mut warnings: Vec<String> = Vec::new();
@@ -457,53 +464,95 @@ pub fn handle_reply(
         persisted.id, persisted.id
     );
 
+    let reconcile_mode = persisted
+        .last_reply_reconcile
+        .unwrap_or(ReplyReconcileMode::Standard);
+
     if persisted.from_type == "agent" {
-        let home = std::env::var("HOME").ok();
-        let caller_cwd = caller_agent
-            .raw
-            .get("cwd")
-            .and_then(Value::as_str)
-            .or(parsed.caller.cwd.as_deref());
-        let from_desc = format_sender_desc(
-            &caller_agent.kind,
-            caller_cwd,
-            home.as_deref(),
-            &caller_pane,
-        );
-
-        let notify_res = attempt_agent_notification(
-            state,
-            &persisted,
-            &caller_addr,
-            from_desc,
-            reply_kind,
-            &normalized_body,
-        );
-
-        match notify_res {
-            NotifyOutcome::Delivered { brief } => {
-                persisted.notification_state = Some(NotificationState::Delivered.as_str().into());
-                to_brief = Some(brief);
+        if reconcile_mode == ReplyReconcileMode::DeduplicatedAgainstAuto {
+            // Identical explicit reply after auto-result: deduplicated without double notification.
+        } else {
+            let is_correction = reconcile_mode == ReplyReconcileMode::CorrectedAuto;
+            // Only wait briefly for original-initiator suppression on unstarted SUCCESS replies
+            // (NEVER suppress refusals or discrepancy corrections, #43 AC4!).
+            if !is_correction
+                && reply_kind == ReplyKind::Answer
+                && !normalized_body.trim().is_empty()
+                && state.waiters.has_initiator_waiter(&persisted.id)
+            {
+                state
+                    .waiters
+                    .wait_for_initiator_suppression(&persisted.id, Duration::from_millis(250));
             }
-            NotifyOutcome::Pending { brief } => {
-                persisted.notification_state = Some(NotificationState::Pending.as_str().into());
-                to_brief = Some(brief);
-            }
-            NotifyOutcome::NotDelivered {
-                state: nstate,
-                detail,
-            } => {
-                persisted.notification_state = Some(nstate.as_str().into());
-                warnings.push(warn_msg);
-                if let Some(d) = detail {
-                    warnings.push(d);
+
+            let home = std::env::var("HOME").ok();
+            let caller_cwd = caller_agent
+                .raw
+                .get("cwd")
+                .and_then(Value::as_str)
+                .or(parsed.caller.cwd.as_deref());
+            let from_desc = format_sender_desc(
+                &caller_agent.kind,
+                caller_cwd,
+                home.as_deref(),
+                &caller_pane,
+            );
+
+            let notify_res = attempt_agent_notification(
+                state,
+                &persisted,
+                &caller_addr,
+                from_desc,
+                reply_kind,
+                &normalized_body,
+                is_correction,
+            );
+
+            match notify_res {
+                NotifyOutcome::Delivered { brief } => {
+                    persisted.notification_state =
+                        Some(NotificationState::Delivered.as_str().into());
+                    if is_correction {
+                        let mut store = state.store();
+                        let _ = store.mark_discrepancy_notified(&persisted.id, now_utc_ms());
+                        if let Ok(Some(latest)) = store.get_ask_record(&persisted.id) {
+                            persisted = latest;
+                        }
+                    }
+                    to_brief = Some(brief);
                 }
-            }
-            NotifyOutcome::AlreadyClaimed => {
-                // Reload latest notification state.
-                let store = state.store();
-                if let Ok(Some(latest)) = store.get_ask_record(&persisted.id) {
-                    persisted.notification_state = latest.notification_state;
+                NotifyOutcome::Pending { brief } => {
+                    persisted.notification_state = Some(NotificationState::Pending.as_str().into());
+                    if is_correction {
+                        let mut store = state.store();
+                        let _ = store.mark_discrepancy_notified(&persisted.id, now_utc_ms());
+                    }
+                    to_brief = Some(brief);
+                }
+                NotifyOutcome::Suppressed => {
+                    let store = state.store();
+                    if let Ok(Some(latest)) = store.get_ask_record(&persisted.id) {
+                        persisted = latest;
+                    } else {
+                        persisted.notification_state =
+                            Some(NotificationState::Skipped.as_str().into());
+                    }
+                }
+                NotifyOutcome::NotDelivered {
+                    state: nstate,
+                    detail,
+                } => {
+                    persisted.notification_state = Some(nstate.as_str().into());
+                    warnings.push(warn_msg);
+                    if let Some(d) = detail {
+                        warnings.push(d);
+                    }
+                }
+                NotifyOutcome::AlreadyClaimed => {
+                    let store = state.store();
+                    if let Ok(Some(latest)) = store.get_ask_record(&persisted.id) {
+                        persisted = latest;
+                    }
                 }
             }
         }
@@ -530,13 +579,14 @@ pub fn handle_reply(
     serde_json::to_value(result).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
 }
 
-enum NotifyOutcome {
+pub(crate) enum NotifyOutcome {
     Delivered {
         brief: String,
     },
     Pending {
         brief: String,
     },
+    Suppressed,
     NotDelivered {
         state: NotificationState,
         detail: Option<String>,
@@ -551,6 +601,7 @@ fn attempt_agent_notification(
     from_desc: Result<String, PatmatError>,
     reply_kind: ReplyKind,
     normalized_body: &str,
+    is_correction: bool,
 ) -> NotifyOutcome {
     let from_desc = match from_desc {
         Ok(d) => d,
@@ -564,14 +615,26 @@ fn attempt_agent_notification(
         }
     };
 
-    let rendered = match render_reply_envelope(
-        &ask.id,
-        caller_addr,
-        &from_desc,
-        &ask.subject,
-        reply_kind,
-        normalized_body,
-    ) {
+    let rendered = if is_correction {
+        render_reply_correction_envelope(
+            &ask.id,
+            caller_addr,
+            &from_desc,
+            &ask.subject,
+            reply_kind,
+            normalized_body,
+        )
+    } else {
+        render_reply_envelope(
+            &ask.id,
+            caller_addr,
+            &from_desc,
+            &ask.subject,
+            reply_kind,
+            normalized_body,
+        )
+    };
+    let rendered = match rendered {
         Ok(r) => r,
         Err(e) => {
             let mut store = state.store();
@@ -582,6 +645,21 @@ fn attempt_agent_notification(
             };
         }
     };
+
+    deliver_agent_notification_envelope(state, ask, rendered)
+}
+
+/// Shared best-effort, at-most-once notification delivery helper used by both explicit `reply`
+/// and automatic Codex result notifications (respects persisted initiator-pull suppression).
+pub(crate) fn deliver_agent_notification_envelope(
+    state: &Arc<DaemonState>,
+    ask: &PersistedAskRecord,
+    rendered: RenderedEnvelope,
+) -> NotifyOutcome {
+    // Fast-path suppression check BEFORE any host inspection or `dsh` enqueue (#43 AC4).
+    if is_notification_suppressed_in_store(state, &ask.id) {
+        return NotifyOutcome::Suppressed;
+    }
 
     // Load original requester session & instance metadata from SQLite (never trust user-supplied `to`).
     let (orig_session, orig_inst) = {
@@ -664,13 +742,24 @@ fn attempt_agent_notification(
             dsh::DshReplyNotifyResult::NotDelivered { state, detail } => {
                 NotifyOutcome::NotDelivered { state, detail }
             }
-            dsh::DshReplyNotifyResult::AlreadyClaimed => NotifyOutcome::AlreadyClaimed,
+            dsh::DshReplyNotifyResult::AlreadyClaimed => {
+                if is_notification_suppressed_in_store(state, &ask.id) {
+                    NotifyOutcome::Suppressed
+                } else {
+                    NotifyOutcome::AlreadyClaimed
+                }
+            }
         };
     }
 
     // Serialize delivery to the original non-dsh requester instance (no SQLite tx held across host calls).
     let target_lock = state.instance_locks.lock_for(&orig_inst.instance_id);
     let _target_guard = target_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Re-check suppression under the target lock right before host inspection.
+    if is_notification_suppressed_in_store(state, &ask.id) {
+        return NotifyOutcome::Suppressed;
+    }
 
     // F6: Re-verify in SQLite inside the instance lock that a concurrent `dismiss` did not end
     //     the original requester instance while we waited on `_target_guard`.
@@ -746,6 +835,9 @@ fn attempt_agent_notification(
         let claimed = store
             .claim_notification(&ask.id, now_utc_ms())
             .unwrap_or(false);
+        if !claimed && is_notification_suppressed_in_store_conn(&store, &ask.id) {
+            return NotifyOutcome::Suppressed;
+        }
         if claimed {
             let _ = store.finish_notification(
                 &ask.id,
@@ -777,6 +869,9 @@ fn attempt_agent_notification(
         }
     };
     if !claimed {
+        if is_notification_suppressed_in_store(state, &ask.id) {
+            return NotifyOutcome::Suppressed;
+        }
         return NotifyOutcome::AlreadyClaimed;
     }
 
@@ -859,8 +954,33 @@ fn attempt_agent_notification(
     }
 }
 
+fn is_notification_suppressed_in_store(state: &DaemonState, ask_id: &str) -> bool {
+    let store = state.store();
+    is_notification_suppressed_in_store_conn(&store, ask_id)
+}
+
+fn is_notification_suppressed_in_store_conn(store: &patmat_store::Store, ask_id: &str) -> bool {
+    store
+        .connection()
+        .query_row(
+            "SELECT state, error_code FROM notifications WHERE ask_id = ?1",
+            [ask_id],
+            |row| {
+                let st: String = row.get(0)?;
+                let code: Option<String> = row.get(1)?;
+                Ok(st == "skipped" && code.as_deref() == Some(SUPPRESSED_BY_INITIATOR_PULL))
+            },
+        )
+        .unwrap_or(false)
+}
+
 pub fn persisted_to_request_record(p: &PersistedAskRecord) -> RequestRecord {
-    let answer = if p.reply.is_some() {
+    let auto_kind = p.task_meta.as_ref().and_then(|m| m.auto_result_kind);
+    let answer = if p.reply.is_some()
+        || matches!(
+            auto_kind,
+            Some(AutoResultKind::FinalAnswer | AutoResultKind::Clarification)
+        ) {
         AnswerState::Answered.as_str().to_string()
     } else {
         AnswerState::Pending.as_str().to_string()
@@ -872,6 +992,71 @@ pub fn persisted_to_request_record(p: &PersistedAskRecord) -> RequestRecord {
         body: r.body.clone(),
         saved_at: r.saved_at,
     });
+    let auto_result = p.task_meta.as_ref().and_then(|m| {
+        let kind = m.auto_result_kind?;
+        let saved_at = m.auto_result_saved_at?;
+        let ev: Option<Value> = m
+            .auto_result_evidence_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok());
+        Some(AutoResultInfo {
+            kind: kind.as_str().to_string(),
+            body: m.auto_result_body.clone(),
+            saved_at,
+            session_id: ev
+                .as_ref()
+                .and_then(|v| v.get("session_id"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| m.codex_session_id.clone()),
+            turn_id: ev
+                .as_ref()
+                .and_then(|v| v.get("turn_id"))
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            duration_ms: ev
+                .as_ref()
+                .and_then(|v| v.get("duration_ms"))
+                .and_then(Value::as_i64),
+        })
+    });
+    let discrepancy = p.task_meta.as_ref().and_then(|m| {
+        if m.discrepancy_detected || p.result_revisions.len() > 1 {
+            Some(ResultDiscrepancyInfo {
+                detected: m.discrepancy_detected,
+                notified_at: m.discrepancy_notified_at,
+                revisions: p
+                    .result_revisions
+                    .iter()
+                    .map(|rev| ResultRevisionInfo {
+                        revision_seq: rev.revision_seq,
+                        source: rev.source.clone(),
+                        kind: rev.kind.clone(),
+                        body: rev.body.clone(),
+                        discrepancy_against_prev: rev.discrepancy_against_prev,
+                        created_at: rev.created_at,
+                    })
+                    .collect(),
+            })
+        } else {
+            None
+        }
+    });
+    let completed_at = p
+        .task_meta
+        .as_ref()
+        .and_then(|m| m.completed_at)
+        .or_else(|| p.reply.as_ref().map(|r| r.saved_at));
+    let elapsed_ms = Some(
+        completed_at
+            .unwrap_or_else(now_utc_ms)
+            .saturating_sub(p.created_at)
+            .max(0),
+    );
+    let notification_suppressed = p
+        .task_meta
+        .as_ref()
+        .and_then(|m| m.notification_suppressed_at.map(|_| true));
     RequestRecord {
         id: p.id.clone(),
         operation_id: p.operation_id.clone(),
@@ -911,6 +1096,31 @@ pub fn persisted_to_request_record(p: &PersistedAskRecord) -> RequestRecord {
         target_paused_reason: p.target_paused_reason.clone(),
         replaced_by: p.replaced_by.clone(),
         cancel_reason: p.cancel_reason.clone(),
+        task_kind: p
+            .task_meta
+            .as_ref()
+            .map(|m| m.task_kind.as_str().to_string()),
+        result_mode: p
+            .task_meta
+            .as_ref()
+            .map(|m| m.result_mode.as_str().to_string()),
+        result_source: p
+            .task_meta
+            .as_ref()
+            .map(|m| m.result_source.as_str().to_string()),
+        result_availability: p
+            .task_meta
+            .as_ref()
+            .map(|m| m.result_availability.as_str().to_string()),
+        auto_result,
+        discrepancy,
+        parent_instance_id: p
+            .task_meta
+            .as_ref()
+            .and_then(|m| m.parent_instance_id.clone()),
+        elapsed_ms,
+        completed_at,
+        notification_suppressed,
     }
 }
 
@@ -979,5 +1189,15 @@ pub fn queue_item_to_request_record(
         target_paused_reason,
         replaced_by,
         cancel_reason,
+        task_kind: None,
+        result_mode: None,
+        result_source: None,
+        result_availability: None,
+        auto_result: None,
+        discrepancy: None,
+        parent_instance_id: None,
+        elapsed_ms: None,
+        completed_at: None,
+        notification_suppressed: None,
     }
 }

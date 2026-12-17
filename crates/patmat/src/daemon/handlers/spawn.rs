@@ -28,6 +28,7 @@ use patmat_core::readiness::{
     compose_first_prompt_body, evaluate_startup_readiness, plan_context_injection,
     validate_after_start_payload,
 };
+use patmat_core::results::{ResultAvailability, ResultMode, ResultSource, TaskKind};
 use patmat_core::screen::{InputState, ScreenPromptKind};
 use patmat_core::spawn::{
     build_spawn_cli_args, check_display_name_width, derive_spawn_base, is_hc_reserved_name,
@@ -49,7 +50,7 @@ use patmat_proto::{
 };
 use patmat_store::{
     AfterStartState, AskAdmission, NewAfterStartSeed, NewAskParams, NewSpawnReservationParams,
-    OperationReservation, SpawnAdmission, SpawnReservationState,
+    NewTaskMetaParams, OperationReservation, SpawnAdmission, SpawnReservationState,
 };
 use serde_json::{Value, json};
 
@@ -1757,6 +1758,27 @@ fn deliver_initial_prompt_turn1(
                 }
             };
             let _ = store.link_spawn_operation_request_id(spawn_operation_id, &ask_id, admit_now);
+            let child_codex_sid = crate::daemon::auto_result::extract_codex_session_id_from_target(
+                canonical_kind,
+                fresh_child.incarnation.as_ref().or(Some(active_child_incarnation)),
+                Some(&fresh_child.raw),
+            );
+            let _ = store.upsert_task_results_meta(
+                &ask_id,
+                &NewTaskMetaParams {
+                    task_kind: TaskKind::ParentSpawnPrompt,
+                    result_mode: ResultMode::AutoResult,
+                    parent_instance_id: Some(parent_instance_id),
+                    target_cwd: Some(&result.cwd),
+                    target_kind: Some(canonical_kind),
+                    target_name: Some(&child_name),
+                    codex_session_id: child_codex_sid.as_deref(),
+                    input_marker: None,
+                    transcript_path: None,
+                    transcript_baseline_offset: None,
+                },
+                admit_now,
+            );
             ask_id
         };
         state.waiters.notify_ask(spawn_operation_id);
@@ -1893,6 +1915,25 @@ fn deliver_initial_prompt_turn1(
             seq_before,
             target_label: child_name.clone(),
         };
+
+        // #43 AC2: Capture Codex transcript baseline byte offset & input marker BEFORE delivery.
+        {
+            let (sid, path, offset) = crate::daemon::auto_result::capture_codex_baseline(
+                &state.exec_env,
+                canonical_kind,
+                Some(&verified_child.incarnation),
+                Some(&fresh_child.raw),
+            );
+            let mut store = state.store();
+            let _ = store.update_task_transcript_binding(
+                &ask_id,
+                sid.as_deref(),
+                Some(&envelope.marker),
+                path.as_deref(),
+                offset,
+                now_utc_ms(),
+            );
+        }
 
         // External host delivery ONCE (zero SQLite lock held, zero auto-retry).
         let (deliv_state, exec_state, host_code, evidence_json, stage_err) = match adapter
@@ -2048,6 +2089,16 @@ fn deliver_initial_prompt_turn1(
             target_paused_reason: None,
             replaced_by: None,
             cancel_reason: None,
+            task_kind: Some(TaskKind::ParentSpawnPrompt.as_str().to_string()),
+            result_mode: Some(ResultMode::AutoResult.as_str().to_string()),
+            result_source: Some(ResultSource::None.as_str().to_string()),
+            result_availability: Some(ResultAvailability::Pending.as_str().to_string()),
+            auto_result: None,
+            discrepancy: None,
+            parent_instance_id: Some(parent_instance_id.to_string()),
+            elapsed_ms: Some(now_utc_ms().saturating_sub(admit_now).max(0)),
+            completed_at: None,
+            notification_suppressed: None,
         };
 
         let ask_outcome_json = match stage_err.as_ref() {
@@ -2276,6 +2327,22 @@ fn deliver_initial_prompt_turn1(
                     now_utc_ms(),
                     random_16,
                 );
+                let upgraded_sid =
+                    crate::daemon::auto_result::extract_codex_session_id_from_target(
+                        canonical_kind,
+                        Some(new_inc),
+                        Some(&upgraded.raw),
+                    );
+                if upgraded_sid.is_some() {
+                    let _ = store.update_task_transcript_binding(
+                        &linked_ask_id,
+                        upgraded_sid.as_deref(),
+                        None,
+                        None,
+                        None,
+                        now_utc_ms(),
+                    );
+                }
                 result.identity_stage = Some(StartupIdentityStage::IdentityVerifiedNotReady);
                 if result.readiness == SpawnReadiness::IdentityPending {
                     result.readiness = match upgraded.status.as_str() {

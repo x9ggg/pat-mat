@@ -6,6 +6,7 @@ pub mod cards;
 pub mod projections;
 pub mod queue;
 pub mod reservations;
+pub mod results;
 pub mod turns;
 
 pub use after_start::{AfterStartRecord, AfterStartState, NewAfterStartSeed};
@@ -24,6 +25,10 @@ pub use queue::{
 pub use reservations::{
     NewSpawnReservationParams, SpawnAdmission, SpawnCapacitySnapshot, SpawnReservationDetail,
     SpawnReservationRecord, SpawnReservationState,
+};
+pub use results::{
+    AutoResultCommitOutcome, NewTaskMetaParams, OpenAutoResultCandidate, ReplyReconcileMode,
+    ResultRevisionRecord, TaskHistoryFilter, TaskHistoryRow, TaskResultMetaRecord,
 };
 pub use turns::{
     ChildTurnCandidate, ManagedTurnFinalizeResult, ManagedTurnRecord, StopPrepareOutcome,
@@ -54,12 +59,13 @@ use rusqlite::{
 use sha2::{Digest, Sha256};
 
 /// Current schema `PRAGMA user_version` supported by this build.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("migrations/0001_initial.sql")),
     (2, include_str!("migrations/0002_phase2.sql")),
     (3, include_str!("migrations/0003_delivery_queue.sql")),
+    (4, include_str!("migrations/0004_phase3_turns_results.sql")),
 ];
 
 const DAY_MS: i64 = 86_400_000;
@@ -220,6 +226,9 @@ pub struct PersistedAskRecord {
     pub target_paused_reason: Option<String>,
     pub replaced_by: Option<String>,
     pub cancel_reason: Option<String>,
+    pub task_meta: Option<TaskResultMetaRecord>,
+    pub result_revisions: Vec<ResultRevisionRecord>,
+    pub last_reply_reconcile: Option<ReplyReconcileMode>,
 }
 
 /// Persisted operation record from `operations` (used by `result --operation`, rulings Q5, Q16).
@@ -2496,30 +2505,18 @@ impl Store {
         req: &NewAskParams<'_>,
         next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
     ) -> Result<AskAdmission, PatmatError> {
-        match self.admit_ask_inner(
+        Self::unwrap_non_slot_ask_admission(self.admit_ask_inner(
             req,
+            "ask",
             None,
             None,
             PendingSlotPolicy::default(),
+            None,
             next_random,
             |_| Ok((String::new(), String::new())),
             #[cfg(any(test, feature = "test-support"))]
             false,
-        )? {
-            QueuedAskAdmission::Admitted { ask_id, .. } => Ok(AskAdmission::Admitted { ask_id }),
-            QueuedAskAdmission::Replay {
-                state,
-                request_id,
-                outcome_json,
-            } => Ok(AskAdmission::Replay {
-                state,
-                request_id,
-                outcome_json,
-            }),
-            QueuedAskAdmission::PendingSlotOccupied(_) => {
-                unreachable!("PendingSlotPolicy::default() never returns PendingSlotOccupied")
-            }
-        }
+        )?)
     }
 
     /// Transaction A for persistent `ask` requests with atomic v3 `delivery_queue` persistence
@@ -2532,30 +2529,42 @@ impl Store {
         next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
         render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
     ) -> Result<AskAdmission, PatmatError> {
-        match self.admit_ask_inner(
+        Self::unwrap_non_slot_ask_admission(self.admit_ask_inner(
             req,
+            "ask",
             None,
             Some(queue_meta),
             PendingSlotPolicy::default(),
+            None,
             next_random,
             render_envelope,
             #[cfg(any(test, feature = "test-support"))]
             false,
-        )? {
-            QueuedAskAdmission::Admitted { ask_id, .. } => Ok(AskAdmission::Admitted { ask_id }),
-            QueuedAskAdmission::Replay {
-                state,
-                request_id,
-                outcome_json,
-            } => Ok(AskAdmission::Replay {
-                state,
-                request_id,
-                outcome_json,
-            }),
-            QueuedAskAdmission::PendingSlotOccupied(_) => {
-                unreachable!("PendingSlotPolicy::default() never returns PendingSlotOccupied")
-            }
-        }
+        )?)
+    }
+
+    /// Transaction A for persistent `ask` requests with atomic v3 `delivery_queue` AND v4
+    /// `task_results_meta` persistence (Issue #43).
+    pub fn admit_ask_with_meta_and_queue(
+        &mut self,
+        req: &NewAskParams<'_>,
+        queue_meta: Option<&QueueEnqueueMeta<'_>>,
+        task_meta: Option<&NewTaskMetaParams<'_>>,
+        next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
+    ) -> Result<AskAdmission, PatmatError> {
+        Self::unwrap_non_slot_ask_admission(self.admit_ask_inner(
+            req,
+            "ask",
+            None,
+            queue_meta,
+            PendingSlotPolicy::default(),
+            task_meta,
+            next_random,
+            render_envelope,
+            #[cfg(any(test, feature = "test-support"))]
+            false,
+        )?)
     }
 
     /// Transaction A for persistent `ask` requests with atomic v3 `delivery_queue` persistence AND
@@ -2570,9 +2579,37 @@ impl Store {
     ) -> Result<QueuedAskAdmission, PatmatError> {
         self.admit_ask_inner(
             req,
+            "ask",
             None,
             Some(queue_meta),
             slot_policy,
+            None,
+            next_random,
+            render_envelope,
+            #[cfg(any(test, feature = "test-support"))]
+            false,
+        )
+    }
+
+    /// Transaction A for persistent `ask` requests combining ordinary single-pending-slot
+    /// deduplication/replacement (#40) with v4 `task_results_meta` persistence (#43).
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_ask_with_slot_and_meta(
+        &mut self,
+        req: &NewAskParams<'_>,
+        queue_meta: &QueueEnqueueMeta<'_>,
+        slot_policy: PendingSlotPolicy<'_>,
+        task_meta: Option<&NewTaskMetaParams<'_>>,
+        next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
+    ) -> Result<QueuedAskAdmission, PatmatError> {
+        self.admit_ask_inner(
+            req,
+            "ask",
+            None,
+            Some(queue_meta),
+            slot_policy,
+            task_meta,
             next_random,
             render_envelope,
             #[cfg(any(test, feature = "test-support"))]
@@ -2594,13 +2631,60 @@ impl Store {
     ) -> Result<QueuedAskAdmission, PatmatError> {
         self.admit_ask_inner(
             req,
+            "ask",
             None,
             Some(queue_meta),
             slot_policy,
+            None,
             next_random,
             render_envelope,
             true,
         )
+    }
+
+    /// Test-only fault-injection entry point combining slot replacement + v4 `task_results_meta`
+    /// with a real SQLite deferred-FK `COMMIT` failure (#40 AC4 + #43).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_ask_with_slot_and_meta_commit_fault(
+        &mut self,
+        req: &NewAskParams<'_>,
+        queue_meta: &QueueEnqueueMeta<'_>,
+        slot_policy: PendingSlotPolicy<'_>,
+        task_meta: Option<&NewTaskMetaParams<'_>>,
+        next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
+    ) -> Result<QueuedAskAdmission, PatmatError> {
+        self.admit_ask_inner(
+            req,
+            "ask",
+            None,
+            Some(queue_meta),
+            slot_policy,
+            task_meta,
+            next_random,
+            render_envelope,
+            true,
+        )
+    }
+
+    fn unwrap_non_slot_ask_admission(adm: QueuedAskAdmission) -> Result<AskAdmission, PatmatError> {
+        match adm {
+            QueuedAskAdmission::Admitted { ask_id, .. } => Ok(AskAdmission::Admitted { ask_id }),
+            QueuedAskAdmission::Replay {
+                state,
+                request_id,
+                outcome_json,
+            } => Ok(AskAdmission::Replay {
+                state,
+                request_id,
+                outcome_json,
+            }),
+            QueuedAskAdmission::PendingSlotOccupied(_) => {
+                unreachable!("PendingSlotPolicy::default() never returns PendingSlotOccupied")
+            }
+        }
     }
 
     /// Transaction A for management `ask_agent` requests (F7): executes the same atomic admission
@@ -2615,30 +2699,18 @@ impl Store {
         desktop_check: Option<&DesktopAdmissionCheck<'_>>,
         next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
     ) -> Result<AskAdmission, PatmatError> {
-        match self.admit_ask_inner(
+        Self::unwrap_non_slot_ask_admission(self.admit_ask_inner(
             req,
+            "ask",
             desktop_check,
             None,
             PendingSlotPolicy::default(),
+            None,
             next_random,
             |_| Ok((String::new(), String::new())),
             #[cfg(any(test, feature = "test-support"))]
             false,
-        )? {
-            QueuedAskAdmission::Admitted { ask_id, .. } => Ok(AskAdmission::Admitted { ask_id }),
-            QueuedAskAdmission::Replay {
-                state,
-                request_id,
-                outcome_json,
-            } => Ok(AskAdmission::Replay {
-                state,
-                request_id,
-                outcome_json,
-            }),
-            QueuedAskAdmission::PendingSlotOccupied(_) => {
-                unreachable!("PendingSlotPolicy::default() never returns PendingSlotOccupied")
-            }
-        }
+        )?)
     }
 
     /// Transaction A for management `ask_agent` requests with atomic v3 `delivery_queue`
@@ -2653,9 +2725,11 @@ impl Store {
     ) -> Result<AskAdmission, PatmatError> {
         match self.admit_ask_inner(
             req,
+            "ask",
             desktop_check,
             Some(queue_meta),
             PendingSlotPolicy::default(),
+            None,
             next_random,
             render_envelope,
             #[cfg(any(test, feature = "test-support"))]
@@ -2677,13 +2751,42 @@ impl Store {
         }
     }
 
+    /// Transaction A for management `ask_agent` or `send_message` targeting a Main Agent with
+    /// atomic v3 `delivery_queue` + v4 `task_results_meta` persistence and F7 desktop re-check (#43).
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_management_task_with_queue(
+        &mut self,
+        req: &NewAskParams<'_>,
+        op_method: &str,
+        desktop_check: Option<&DesktopAdmissionCheck<'_>>,
+        queue_meta: &QueueEnqueueMeta<'_>,
+        task_meta: Option<&NewTaskMetaParams<'_>>,
+        next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
+    ) -> Result<AskAdmission, PatmatError> {
+        Self::unwrap_non_slot_ask_admission(self.admit_ask_inner(
+            req,
+            op_method,
+            desktop_check,
+            Some(queue_meta),
+            PendingSlotPolicy::default(),
+            task_meta,
+            next_random,
+            render_envelope,
+            #[cfg(any(test, feature = "test-support"))]
+            false,
+        )?)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn admit_ask_inner(
         &mut self,
         req: &NewAskParams<'_>,
+        op_method: &str,
         desktop_check: Option<&DesktopAdmissionCheck<'_>>,
         queue_meta: Option<&QueueEnqueueMeta<'_>>,
         slot_policy: PendingSlotPolicy<'_>,
+        task_meta: Option<&NewTaskMetaParams<'_>>,
         mut next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
         render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
         #[cfg(any(test, feature = "test-support"))] inject_commit_fault: bool,
@@ -2723,7 +2826,7 @@ impl Store {
 
         if let Some(row) = existing {
             if row.principal_id == req.principal_id
-                && row.method == "ask"
+                && row.method == op_method
                 && row.args_sha256 == digest
             {
                 return Ok(QueuedAskAdmission::Replay {
@@ -2903,8 +3006,8 @@ impl Store {
 
         tx.execute(
             "INSERT INTO operations (operation_id, principal_id, method, args_sha256, state, request_id, outcome_json, created_at, updated_at)
-             VALUES (?1, ?2, 'ask', ?3, 'pending', ?4, NULL, ?5, ?5)",
-            params![req.operation_id, req.principal_id, digest, ask_id, req.now_ms],
+             VALUES (?1, ?2, ?3, ?4, 'pending', ?5, NULL, ?6, ?6)",
+            params![req.operation_id, req.principal_id, op_method, digest, ask_id, req.now_ms],
         )
         .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert ask op: {e}")))?;
 
@@ -2955,8 +3058,10 @@ impl Store {
             turns::insert_managed_turn_in_tx(&tx, &ask_id, pending, req.now_ms)?;
         }
 
+        let mut rendered_marker_for_meta: Option<String> = None;
         if let Some(meta) = queue_meta {
             let (input_marker, rendered_envelope) = render_envelope(&ask_id)?;
+            rendered_marker_for_meta = Some(input_marker.clone());
             queue::insert_queue_item_in_tx(
                 &tx,
                 self.schema_version,
@@ -2965,6 +3070,25 @@ impl Store {
                 meta,
                 &input_marker,
                 &rendered_envelope,
+                req.now_ms,
+            )?;
+        }
+
+        if let Some(tmeta) = task_meta {
+            let mut eff_meta = tmeta.clone();
+            if eff_meta.input_marker.is_none() {
+                eff_meta.input_marker = rendered_marker_for_meta.as_deref();
+            }
+            if eff_meta.parent_instance_id.is_none() {
+                eff_meta.parent_instance_id = pending_turn
+                    .as_ref()
+                    .map(|p| p.parent_instance_id.as_str());
+            }
+            results::insert_task_results_meta_in_tx(
+                &tx,
+                self.schema_version,
+                &ask_id,
+                &eff_meta,
                 req.now_ms,
             )?;
         }
@@ -3407,6 +3531,21 @@ impl Store {
             .with_operation_id(req.operation_id));
         }
 
+        // 7a. Reconcile against any earlier auto-result (both arrival orders, #43 AC3) BEFORE
+        //     closing the managed turn, so an explicit reply superseding an auto-closed turn
+        //     succeeds without reopening or double-advancing while still rejecting terminal
+        //     `interrupted`/`exited`/`abandoned` turns.
+        let reconcile_mode = results::reconcile_explicit_reply_in_tx(
+            &tx,
+            self.schema_version,
+            req.ask_id,
+            ask.turn_state,
+            ask.terminal_outcome,
+            req.kind,
+            req.body,
+            req.now_ms,
+        )?;
+
         // 7b. If this ask belongs to a managed turn, atomically close it as `closed(answered|refused)`
         //     or reject late replies after `closed(interrupted|exited|abandoned)` (rolling back tx).
         let closed_turn = turns::close_managed_turn_on_reply_in_tx(
@@ -3414,6 +3553,7 @@ impl Store {
             self.schema_version,
             req.ask_id,
             req.kind,
+            reconcile_mode != ReplyReconcileMode::Standard,
             req.now_ms,
         )?;
 
@@ -3431,28 +3571,104 @@ impl Store {
             )
         })?;
 
-        // 9. Insert exactly one notification row (Q18).
-        let (notif_state, notif_error) = if ask.from_type == "agent" {
-            tx.execute(
-                "INSERT INTO notifications (ask_id, target_instance_id, state, claimed_at, finished_at, error_code)
-                 VALUES (?1, ?2, 'pending', NULL, NULL, NULL)",
-                params![req.ask_id, ask.from_id],
-            )
-            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert notification: {e}")))?;
-            ("pending".to_string(), None)
-        } else {
-            tx.execute(
-                "INSERT INTO notifications (ask_id, target_instance_id, state, claimed_at, finished_at, error_code)
-                 VALUES (?1, NULL, 'skipped', NULL, ?2, 'no_pane')",
-                params![req.ask_id, req.now_ms],
-            )
-            .map_err(|e| {
-                store_err(
-                    ErrorCode::StoreFailure,
-                    format!("insert management notification: {e}"),
+        // 9. Insert or update notification row (Q18 + #43 AC3 reconciliation):
+        //    - `Standard`: insert exactly one notification row (`pending` for agent, `skipped/no_pane` for management).
+        //    - `DeduplicatedAgainstAuto`: preserve existing notification row (or insert skipped/dedup),
+        //      never sending a duplicate notification.
+        //    - `CorrectedAuto`: for agent initiator, arm a `pending` notification slot so the
+        //      discrepancy correction is delivered to the original initiator!
+        let (notif_state, notif_error) = match reconcile_mode {
+            ReplyReconcileMode::Standard => {
+                if ask.from_type == "agent" {
+                    tx.execute(
+                        "INSERT INTO notifications (ask_id, target_instance_id, state, claimed_at, finished_at, error_code)
+                         VALUES (?1, ?2, 'pending', NULL, NULL, NULL)",
+                        params![req.ask_id, ask.from_id],
+                    )
+                    .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert notification: {e}")))?;
+                    ("pending".to_string(), None)
+                } else {
+                    tx.execute(
+                        "INSERT INTO notifications (ask_id, target_instance_id, state, claimed_at, finished_at, error_code)
+                         VALUES (?1, NULL, 'skipped', NULL, ?2, 'no_pane')",
+                        params![req.ask_id, req.now_ms],
+                    )
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("insert management notification: {e}"),
+                        )
+                    })?;
+                    ("skipped".to_string(), Some("no_pane".to_string()))
+                }
+            }
+            ReplyReconcileMode::DeduplicatedAgainstAuto => {
+                let err_code = if ask.from_type == "agent" {
+                    "deduplicated_against_auto"
+                } else {
+                    "no_pane"
+                };
+                tx.execute(
+                    "INSERT OR IGNORE INTO notifications (ask_id, target_instance_id, state, claimed_at, finished_at, error_code)
+                     VALUES (?1, NULL, 'skipped', NULL, ?2, ?3)",
+                    params![req.ask_id, req.now_ms, err_code],
                 )
-            })?;
-            ("skipped".to_string(), Some("no_pane".to_string()))
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("ensure dedup notification: {e}"),
+                    )
+                })?;
+                let existing_n: Option<(String, Option<String>)> = tx
+                    .query_row(
+                        "SELECT state, error_code FROM notifications WHERE ask_id = ?1",
+                        params![req.ask_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("load dedup notification: {e}"),
+                        )
+                    })?;
+                existing_n.unwrap_or_else(|| ("skipped".to_string(), Some(err_code.to_string())))
+            }
+            ReplyReconcileMode::CorrectedAuto => {
+                if ask.from_type == "agent" {
+                    tx.execute(
+                        "INSERT INTO notifications (ask_id, target_instance_id, state, claimed_at, finished_at, error_code)
+                         VALUES (?1, ?2, 'pending', NULL, NULL, NULL)
+                         ON CONFLICT(ask_id) DO UPDATE SET
+                            target_instance_id = excluded.target_instance_id,
+                            state = 'pending',
+                            claimed_at = NULL,
+                            finished_at = NULL,
+                            error_code = NULL",
+                        params![req.ask_id, ask.from_id],
+                    )
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("arm correction notification: {e}"),
+                        )
+                    })?;
+                    ("pending".to_string(), None)
+                } else {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO notifications (ask_id, target_instance_id, state, claimed_at, finished_at, error_code)
+                         VALUES (?1, NULL, 'skipped', NULL, ?2, 'no_pane')",
+                        params![req.ask_id, req.now_ms],
+                    )
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("ensure management correction notification: {e}"),
+                        )
+                    })?;
+                    ("skipped".to_string(), Some("no_pane".to_string()))
+                }
+            }
         };
 
         tx.execute(
@@ -3460,6 +3676,10 @@ impl Store {
             params![req.now_ms, req.operation_id],
         )
         .map_err(|e| store_err(ErrorCode::StoreFailure, format!("complete reply op: {e}")))?;
+
+        let refreshed_meta = results::load_task_meta_in_conn(&tx, self.schema_version, req.ask_id)?;
+        let refreshed_revs =
+            results::load_result_revisions_in_conn(&tx, self.schema_version, req.ask_id)?;
 
         tx.commit()
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("commit reply tx: {e}")))?;
@@ -3476,6 +3696,9 @@ impl Store {
         });
         ask.notification_state = Some(notif_state);
         ask.notification_error = notif_error;
+        ask.task_meta = refreshed_meta;
+        ask.result_revisions = refreshed_revs;
+        ask.last_reply_reconcile = Some(reconcile_mode);
         if let Some(mt) = closed_turn {
             ask.turn = Some(mt.turn);
             ask.turn_state = Some(mt.state);
@@ -5363,6 +5586,29 @@ impl Store {
             )
         })?;
 
+        if self.schema_version >= 4 {
+            tx.execute(
+                &format!("DELETE FROM result_revisions WHERE ask_id IN ({expiring_asks_subquery})"),
+                params![now_ms],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("cleanup result_revisions: {e}"),
+                )
+            })?;
+            tx.execute(
+                &format!("DELETE FROM task_results_meta WHERE ask_id IN ({expiring_asks_subquery})"),
+                params![now_ms],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("cleanup task_results_meta: {e}"),
+                )
+            })?;
+        }
+
         report.expired_asks = tx
             .execute(
                 &format!("DELETE FROM asks WHERE id IN ({expiring_asks_subquery})"),
@@ -6196,6 +6442,9 @@ fn load_ask_in_conn(
                     target_paused_reason: None,
                     replaced_by,
                     cancel_reason,
+                    task_meta: None,
+                    result_revisions: Vec::new(),
+                    last_reply_reconcile: None,
                 })
             },
         )
@@ -6213,6 +6462,9 @@ fn load_ask_in_conn(
         rec.defer_reason = defer_reason;
         rec.last_attempt_at = last_attempt_at;
         rec.target_paused_reason = target_paused_reason;
+        rec.task_meta = results::load_task_meta_in_conn(conn, schema_version, ask_id)?;
+        rec.result_revisions =
+            results::load_result_revisions_in_conn(conn, schema_version, ask_id)?;
     }
     Ok(row_opt)
 }
