@@ -1001,6 +1001,11 @@ pub fn persisted_to_request_record(p: &PersistedAskRecord) -> RequestRecord {
             .and_then(|raw| serde_json::from_str(raw).ok());
         Some(AutoResultInfo {
             kind: kind.as_str().to_string(),
+            source: ev
+                .as_ref()
+                .and_then(|v| v.get("source"))
+                .and_then(Value::as_str)
+                .map(str::to_string),
             body: m.auto_result_body.clone(),
             saved_at,
             session_id: ev

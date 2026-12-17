@@ -1758,11 +1758,12 @@ fn deliver_initial_prompt_turn1(
                 }
             };
             let _ = store.link_spawn_operation_request_id(spawn_operation_id, &ask_id, admit_now);
-            let child_codex_sid = crate::daemon::auto_result::extract_codex_session_id_from_target(
-                canonical_kind,
-                fresh_child.incarnation.as_ref().or(Some(active_child_incarnation)),
-                Some(&fresh_child.raw),
-            );
+            let child_session_sid =
+                crate::daemon::auto_result::extract_transcript_session_id_from_target(
+                    canonical_kind,
+                    fresh_child.incarnation.as_ref().or(Some(active_child_incarnation)),
+                    Some(&fresh_child.raw),
+                );
             let _ = store.upsert_task_results_meta(
                 &ask_id,
                 &NewTaskMetaParams {
@@ -1772,7 +1773,7 @@ fn deliver_initial_prompt_turn1(
                     target_cwd: Some(&result.cwd),
                     target_kind: Some(canonical_kind),
                     target_name: Some(&child_name),
-                    codex_session_id: child_codex_sid.as_deref(),
+                    codex_session_id: child_session_sid.as_deref(),
                     input_marker: None,
                     transcript_path: None,
                     transcript_baseline_offset: None,
@@ -1916,9 +1917,9 @@ fn deliver_initial_prompt_turn1(
             target_label: child_name.clone(),
         };
 
-        // #43 AC2: Capture Codex transcript baseline byte offset & input marker BEFORE delivery.
+        // #43/#44 AC2: Capture transcript baseline byte offset & input marker BEFORE delivery.
         {
-            let (sid, path, offset) = crate::daemon::auto_result::capture_codex_baseline(
+            let (sid, path, offset) = crate::daemon::auto_result::capture_transcript_baseline(
                 &state.exec_env,
                 canonical_kind,
                 Some(&verified_child.incarnation),
@@ -2326,7 +2327,7 @@ fn deliver_initial_prompt_turn1(
                     random_16,
                 );
                 let upgraded_sid =
-                    crate::daemon::auto_result::extract_codex_session_id_from_target(
+                    crate::daemon::auto_result::extract_transcript_session_id_from_target(
                         canonical_kind,
                         Some(new_inc),
                         Some(&upgraded.raw),
