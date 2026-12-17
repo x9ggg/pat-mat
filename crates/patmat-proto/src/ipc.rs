@@ -2,6 +2,9 @@
 //! daemon. Request arguments reject unknown fields; readers ignore unknown response fields.
 
 use patmat_core::answer::AnswerStatus;
+use patmat_core::close::{
+    AffectedTaskOutcomeKind, CloseImpactReason, CloseItemOutcomeKind, CloseStatus,
+};
 use patmat_core::config::{AfterStartMode, ConfigValidationIssue};
 use patmat_core::envelope::SubjectSource;
 use patmat_core::evidence::{ManagedTurnOutcome, ManagedTurnState, SteerStatus, StopStatus};
@@ -73,6 +76,7 @@ pub enum Method {
     SendMessage,
     StartAgent,
     RenameAgent,
+    CloseAgent,
     ListTasks,
     PeekAgent,
     InterruptAgent,
@@ -114,6 +118,7 @@ impl Method {
         Method::SendMessage,
         Method::StartAgent,
         Method::RenameAgent,
+        Method::CloseAgent,
         Method::ListTasks,
         Method::PeekAgent,
         Method::InterruptAgent,
@@ -155,6 +160,7 @@ impl Method {
             Method::SendMessage => "send_message",
             Method::StartAgent => "start_agent",
             Method::RenameAgent => "rename_agent",
+            Method::CloseAgent => "close_agent",
             Method::ListTasks => "list_tasks",
             Method::PeekAgent => "peek_agent",
             Method::InterruptAgent => "interrupt_agent",
@@ -410,6 +416,10 @@ pub mod capability {
     /// Daemon supports full-management independent Main Agent launch (`start_agent`) and
     /// Main-Agent-only safe rename (`rename_agent`) (`#36`).
     pub const MANAGEMENT_START_RENAME_V1: &str = "management.start_rename.v1";
+    /// Daemon supports full-management safe `close_agent` with verified idle direct close,
+    /// zero-draft-leak impact snapshot confirmation/re-verification, cascade sub-agent cleanup,
+    /// and confirmed parent-exit cleanup (`#38`).
+    pub const MANAGEMENT_CLOSE_AGENT_V1: &str = "management.close_agent.v1";
 }
 
 /// Capabilities actively supported and advertised by this daemon build.
@@ -443,6 +453,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     capability::MANAGEMENT_OBSERVE_CONTROL_V1,
     capability::DELIVERY_RECOVERY_V1,
     capability::MANAGEMENT_START_RENAME_V1,
+    capability::MANAGEMENT_CLOSE_AGENT_V1,
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2646,6 +2657,7 @@ pub enum ManageCliOperation {
     SendMessage { args: SendMessageArgs },
     StartAgent { args: StartAgentArgs },
     RenameAgent { args: RenameAgentArgs },
+    CloseAgent { args: CloseAgentArgs },
     ListTasks { args: ListTasksArgs },
     PeekAgent { args: PeekAgentArgs },
     InterruptAgent { args: InterruptAgentArgs },
@@ -3924,6 +3936,356 @@ impl AnswerDialogResult {
     }
 }
 
+/// Arguments for full-management `close_agent` (Phase 3 Issue #38; ADR 0005 / ADR 0007 / ADR 0008).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloseAgentArgs {
+    /// Target address (`instance:<instance_id>`, `herdr/<session>/<target>`, `hc/app/<target>`,
+    /// or a globally unique name/label when discovery is complete).
+    pub to: String,
+    /// Explicit force flag for closing when impact exists or idle cannot be verified.
+    /// MUST be paired with `confirm_snapshot_id` from a prior impact preview whenever impact
+    /// exists; NEVER bypasses auth, scope, stale-instance, or ownership checks.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub force: bool,
+    /// Short-lived RAM-only snapshot token (`cls_<32 hex>`) returned by a prior `close_agent`
+    /// impact preview for this caller and target instance. Re-verified against live state right
+    /// before force execution; any drift triggers re-verification without closing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_snapshot_id: Option<String>,
+}
+
+/// Parameters for management `close_agent` RPC (Phase 3 Issue #38).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloseAgentParams {
+    pub operation_id: String,
+    pub auth: ManagementAuth,
+    pub args: CloseAgentArgs,
+}
+
+/// Strictly metadata-only summary of one impacted task or queued item (zero draft/screen text).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloseImpactTaskSummary {
+    pub task_id: String,
+    /// `"managed_turn"`, `"open_ask"`, `"queued_ask"`, `"queued_tell"`, `"queued_send_message"`,
+    /// or `"delivery_unknown"`.
+    pub kind: String,
+    pub target_instance_id: String,
+    pub target_address: String,
+    pub origin_type: String,
+    pub origin_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_address: Option<String>,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<i64>,
+}
+
+/// Strictly metadata-only impact summary for one actual owned sub-agent of a Main Agent target.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloseImpactSubAgentSummary {
+    pub instance_id: String,
+    pub pane_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_name: Option<String>,
+    pub address: String,
+    pub kind: String,
+    pub host_status: String,
+    pub idle_verified: bool,
+    pub has_unsent_draft: bool,
+    pub multiline_draft: bool,
+    pub input_state: InputState,
+    pub blocking_prompt: ScreenPromptKind,
+    pub active_work: bool,
+    pub has_impact: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub impact_reasons: Vec<CloseImpactReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_turn_ask_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_turn: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_turn_origin_type: Option<String>,
+    pub pending_queue_count: usize,
+    pub unknown_delivery_count: usize,
+}
+
+/// Verified zero-draft-leak impact scope for `close_agent` (Phase 3 Issue #38).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloseImpactScope {
+    pub has_impact: bool,
+    pub direct_close_allowed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub impact_reasons: Vec<CloseImpactReason>,
+    pub target_host_status: String,
+    pub target_idle_verified: bool,
+    pub target_has_unsent_draft: bool,
+    pub target_multiline_draft: bool,
+    pub target_input_state: InputState,
+    pub target_blocking_prompt: ScreenPromptKind,
+    pub target_active_work: bool,
+    pub target_is_stopping: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_queue_paused_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub running_turns: Vec<CloseImpactTaskSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_queue_items: Vec<CloseImpactTaskSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unknown_delivery_items: Vec<CloseImpactTaskSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owned_subagents: Vec<CloseImpactSubAgentSummary>,
+    pub working_subagent_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_spawn_reservations: Vec<String>,
+    pub snapshot_digest: String,
+}
+
+/// Per-agent actual close outcome (for the primary target and each actual owned sub-agent).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloseAgentItemOutcome {
+    pub instance_id: String,
+    pub role: String,
+    pub pane_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_name: Option<String>,
+    pub address: String,
+    pub outcome: CloseItemOutcomeKind,
+    pub closed_tab: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    pub detail: String,
+}
+
+/// Per-task actual outcome reported to the caller and actual originator after close/exit cleanup.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloseAffectedTaskOutcome {
+    pub task_id: String,
+    pub kind: String,
+    pub target_instance_id: String,
+    pub target_address: String,
+    pub origin_type: String,
+    pub origin_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_address: Option<String>,
+    pub previous_state: String,
+    pub actual_outcome: AffectedTaskOutcomeKind,
+    pub waiter_notified: bool,
+    pub originator_notified: String,
+    pub detail: String,
+}
+
+/// Response returned by management `close_agent` (Phase 3 Issue #38).
+/// Strictly metadata-only: NEVER carries draft text, terminal screen lines, or raw host stderr.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloseAgentResult {
+    pub operation_id: String,
+    pub status: CloseStatus,
+    pub all_succeeded: bool,
+    pub host: HostKind,
+    pub session: SessionSummary,
+    pub session_id: String,
+    pub instance_id: String,
+    pub agent_role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_instance_id: Option<String>,
+    pub pane_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_name: Option<String>,
+    pub address: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_expires_at: Option<i64>,
+    pub impact: CloseImpactScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_outcome: Option<CloseAgentItemOutcome>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagent_outcomes: Vec<CloseAgentItemOutcome>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub affected_tasks: Vec<CloseAffectedTaskOutcome>,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<PatmatError>,
+}
+
+impl CloseAgentResult {
+    pub fn render_text(&self) -> String {
+        let mut out = vec![
+            self.message.clone(),
+            format!(
+                "close_agent: {} [{}, {}] ({})  |  status={}  |  all_succeeded={}",
+                self.address,
+                self.agent_role,
+                self.instance_id,
+                self.kind,
+                self.status.as_str(),
+                self.all_succeeded
+            ),
+        ];
+
+        if matches!(
+            self.status,
+            CloseStatus::ConfirmationRequired | CloseStatus::ImpactChanged
+        ) {
+            let reason_list = if self.impact.impact_reasons.is_empty() {
+                "none".to_string()
+            } else {
+                self.impact
+                    .impact_reasons
+                    .iter()
+                    .map(|r| r.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            out.push(format!(
+                "impact: host_status={}  idle_verified={}  unsent_draft={}  input_state={}  blocking={}  reasons=[{}]",
+                self.impact.target_host_status,
+                self.impact.target_idle_verified,
+                self.impact.target_has_unsent_draft,
+                self.impact.target_input_state.as_str(),
+                self.impact.target_blocking_prompt.as_str(),
+                reason_list
+            ));
+            if !self.impact.running_turns.is_empty() {
+                out.push(format!(
+                    "running_turns ({}):",
+                    self.impact.running_turns.len()
+                ));
+                for t in &self.impact.running_turns {
+                    let turn_part = t.turn.map(|n| format!(" turn={n}")).unwrap_or_default();
+                    out.push(format!(
+                        "  - {} [{}]{} target={} origin={}:{} state={}",
+                        t.task_id,
+                        t.kind,
+                        turn_part,
+                        t.target_address,
+                        t.origin_type,
+                        t.origin_id,
+                        t.state
+                    ));
+                }
+            }
+            if !self.impact.pending_queue_items.is_empty() {
+                out.push(format!(
+                    "pending_queue ({}):",
+                    self.impact.pending_queue_items.len()
+                ));
+                for q in &self.impact.pending_queue_items {
+                    out.push(format!(
+                        "  - {} [{}] target={} origin={}:{} state={}",
+                        q.task_id, q.kind, q.target_address, q.origin_type, q.origin_id, q.state
+                    ));
+                }
+            }
+            if !self.impact.unknown_delivery_items.is_empty() {
+                out.push(format!(
+                    "delivery_unknown ({}):",
+                    self.impact.unknown_delivery_items.len()
+                ));
+                for u in &self.impact.unknown_delivery_items {
+                    out.push(format!(
+                        "  - {} [{}] target={} origin={}:{} state={}",
+                        u.task_id, u.kind, u.target_address, u.origin_type, u.origin_id, u.state
+                    ));
+                }
+            }
+            if !self.impact.owned_subagents.is_empty() {
+                out.push(format!(
+                    "owned_subagents ({}, working/impacted={}):",
+                    self.impact.owned_subagents.len(),
+                    self.impact.working_subagent_count
+                ));
+                for s in &self.impact.owned_subagents {
+                    let s_reasons = if s.impact_reasons.is_empty() {
+                        "idle".to_string()
+                    } else {
+                        s.impact_reasons
+                            .iter()
+                            .map(|r| r.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    };
+                    out.push(format!(
+                        "  - {} [{}] ({}, status={}, idle_verified={}, unsent_draft={}, pending_queue={}, impact=[{}])",
+                        s.address,
+                        s.instance_id,
+                        s.kind,
+                        s.host_status,
+                        s.idle_verified,
+                        s.has_unsent_draft,
+                        s.pending_queue_count,
+                        s_reasons
+                    ));
+                }
+            }
+            if !self.impact.active_spawn_reservations.is_empty() {
+                out.push(format!(
+                    "active_spawn_reservations: [{}]",
+                    self.impact.active_spawn_reservations.join(", ")
+                ));
+            }
+            if let Some(ref snap_id) = self.confirm_snapshot_id {
+                out.push(format!("confirm_snapshot_id: {snap_id}"));
+                out.push(format!(
+                    "next: review the impact scope above, then confirm with `patmat manage close instance:{} --force --confirm-snapshot {snap_id}`",
+                    self.instance_id
+                ));
+            }
+        } else {
+            if let Some(ref to) = self.target_outcome {
+                out.push(format!(
+                    "target_outcome: {} [{}] -> {} ({})",
+                    to.address,
+                    to.instance_id,
+                    to.outcome.as_str(),
+                    to.detail
+                ));
+            }
+            if !self.subagent_outcomes.is_empty() {
+                out.push(format!(
+                    "subagent_outcomes ({}):",
+                    self.subagent_outcomes.len()
+                ));
+                for so in &self.subagent_outcomes {
+                    out.push(format!(
+                        "  - {} [{}] -> {} ({})",
+                        so.address,
+                        so.instance_id,
+                        so.outcome.as_str(),
+                        so.detail
+                    ));
+                }
+            }
+            if !self.affected_tasks.is_empty() {
+                out.push(format!("affected_tasks ({}):", self.affected_tasks.len()));
+                for at in &self.affected_tasks {
+                    out.push(format!(
+                        "  - {} [{}] origin={}:{} outcome={} waiter_notified={} originator_notified={}",
+                        at.task_id,
+                        at.kind,
+                        at.origin_type,
+                        at.origin_id,
+                        at.actual_outcome.as_str(),
+                        at.waiter_notified,
+                        at.originator_notified
+                    ));
+                }
+            }
+        }
+        for w in &self.warnings {
+            out.push(format!("warning: {w}"));
+        }
+        out.join("\n")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4452,5 +4814,83 @@ mod tests {
             serde_json::from_str::<RenameAgentArgs>(&enc_r).unwrap(),
             rename_args
         );
+    }
+
+    #[test]
+    fn close_agent_protocol_types_round_trip_and_advertise_capability() {
+        assert!(DAEMON_CAPABILITIES.contains(&capability::MANAGEMENT_CLOSE_AGENT_V1));
+        assert_eq!(Method::parse("close_agent"), Some(Method::CloseAgent));
+        assert!(
+            serde_json::from_str::<CloseAgentArgs>(r#"{"to":"instance:i_1","yes":true}"#).is_err(),
+            "CloseAgentArgs must reject unknown fields such as yes"
+        );
+        let args = CloseAgentArgs {
+            to: "instance:i_0123456789abcdef0123456789abcdef".into(),
+            force: true,
+            confirm_snapshot_id: Some("cls_0123456789abcdef0123456789abcdef".into()),
+        };
+        let enc = serde_json::to_string(&args).unwrap();
+        assert_eq!(serde_json::from_str::<CloseAgentArgs>(&enc).unwrap(), args);
+
+        let res = CloseAgentResult {
+            operation_id: "op_0123456789abcdef0123456789abcdef".into(),
+            status: CloseStatus::ConfirmationRequired,
+            all_succeeded: false,
+            host: HostKind::Herdr,
+            session: SessionSummary {
+                host: HostKind::Herdr,
+                name: Some("s1".into()),
+                endpoint: Some("/tmp/s1.sock".into()),
+            },
+            session_id: "ws_0123456789abcdef0123456789abcdef".into(),
+            instance_id: "i_0123456789abcdef0123456789abcdef".into(),
+            agent_role: "main".into(),
+            parent_instance_id: None,
+            pane_id: "w1:p1".into(),
+            full_name: Some("lead".into()),
+            address: "herdr/s1/lead@w1:p1".into(),
+            kind: "codex".into(),
+            confirm_snapshot_id: Some("cls_0123456789abcdef0123456789abcdef".into()),
+            snapshot_expires_at: Some(1_700_000_120_000),
+            impact: CloseImpactScope {
+                has_impact: true,
+                direct_close_allowed: false,
+                impact_reasons: vec![CloseImpactReason::UnsentDraft],
+                target_host_status: "idle".into(),
+                target_idle_verified: false,
+                target_has_unsent_draft: true,
+                target_multiline_draft: false,
+                target_input_state: InputState::NonEmpty,
+                target_blocking_prompt: ScreenPromptKind::None,
+                target_active_work: false,
+                target_is_stopping: false,
+                target_queue_paused_reason: None,
+                running_turns: Vec::new(),
+                pending_queue_items: Vec::new(),
+                unknown_delivery_items: Vec::new(),
+                owned_subagents: Vec::new(),
+                working_subagent_count: 0,
+                active_spawn_reservations: Vec::new(),
+                snapshot_digest: "abc123".into(),
+            },
+            target_outcome: None,
+            subagent_outcomes: Vec::new(),
+            affected_tasks: Vec::new(),
+            message: "Close requires explicit force confirmation.".into(),
+            warnings: Vec::new(),
+            error: None,
+        };
+        let enc_res = serde_json::to_string(&res).unwrap();
+        assert!(
+            patmat_core::error::validate_persisted_outcome_json(&enc_res).is_ok(),
+            "CloseAgentResult MUST stay free of forbidden screen/draft persistence keys"
+        );
+        assert_eq!(
+            serde_json::from_str::<CloseAgentResult>(&enc_res).unwrap(),
+            res
+        );
+        let text = res.render_text();
+        assert!(text.contains("unsent_draft=true"));
+        assert!(text.contains("cls_0123456789abcdef0123456789abcdef"));
     }
 }

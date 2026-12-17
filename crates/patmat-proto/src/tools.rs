@@ -611,7 +611,7 @@ pub const MANAGEMENT_TOOL_CATALOG: &[ManagementToolDescriptor] = &[
         name: "close_agent",
         operation: ManagementOperation::CloseAgent,
         min_scope: ManagementScope::Full,
-        implemented: false,
+        implemented: true,
         sensitive_on_ambiguous_origin: true,
     },
     ManagementToolDescriptor {
@@ -969,6 +969,33 @@ fn phase3_management_mcp_tools() -> Vec<Value> {
                         "type": "string",
                         "maxLength": MAX_DISPLAY_COLS,
                         "description": "Optional new short display label (<=12 display cols). Defaults to display-width-safe truncation of full_name."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "close_agent",
+            "description": "Safely close a live Main Agent (cleaning up its actual owned sub-agents while preserving independent colleagues) or a bound Sub-Agent across local workspace sessions. Closes directly ONLY when confirmed idle with zero running turns, zero pending queue items, zero unsent draft, and zero working/impacted sub-agents. Otherwise returns the zero-draft-leak impact scope and a short-lived confirm_snapshot_id; pass force=true together with confirm_snapshot_id to execute after re-verifying that target instance, turns, and impact scope have not changed.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["to"],
+                "properties": {
+                    "to": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256,
+                        "description": "Target address: preferred instance:<instance_id>, herdr/<session>/<target>, hc/app/<target>, or a globally unique name/label when discovery is complete."
+                    },
+                    "force": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Explicitly force close when impact exists or idle cannot be verified (must be paired with confirm_snapshot_id from the impact preview; never bypasses auth, scope, stale-instance, or ownership checks)."
+                    },
+                    "confirm_snapshot_id": {
+                        "type": "string",
+                        "pattern": "^cls_[0-9a-f]{32}$",
+                        "description": "Short-lived RAM-only snapshot token (cls_<32 hex>) returned by a prior close_agent impact preview. Re-verified against live state right before closing; requires force=true."
                     }
                 }
             }
@@ -1357,10 +1384,8 @@ mod tests {
     fn management_scope_gating_keeps_legacy_three_tools_and_never_advertises_unimplemented() {
         assert_eq!(MANAGEMENT_TOOL_CATALOG.len(), 13);
         // LegacyBasic ALWAYS stays strictly locked to the original 3 baseline tools,
-        // while Full exposes ONLY currently implemented tools (`send_message` + `list_tasks` from
-        // #43, `cancel_task` from #40, `start_agent` + `rename_agent` from #36, `resolve_delivery`
-        // from #42, and `peek_agent` + `interrupt_agent` + `answer_dialog` from #37) and NEVER
-        // advertises unimplemented `#38` `close_agent`.
+        // while Full now exposes all 13 implemented Phase 3 management tools (including #38
+        // `close_agent`).
         assert_eq!(
             visible_management_tool_names_for_scope(ManagementScope::LegacyBasic),
             vec!["list_agents", "ask_agent", "get_result"]
@@ -1377,6 +1402,7 @@ mod tests {
                 "interrupt_agent",
                 "answer_dialog",
                 "rename_agent",
+                "close_agent",
                 "list_tasks",
                 "cancel_task",
                 "resolve_delivery"
@@ -1400,10 +1426,21 @@ mod tests {
                 "interrupt_agent",
                 "answer_dialog",
                 "rename_agent",
+                "close_agent",
                 "list_tasks",
                 "cancel_task",
                 "resolve_delivery"
             ]
+        );
+        let close_tool = full_arr.iter().find(|t| t["name"] == "close_agent").unwrap();
+        assert_eq!(close_tool["inputSchema"]["required"], json!(["to"]));
+        assert_eq!(
+            close_tool["inputSchema"]["properties"]["force"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            close_tool["inputSchema"]["properties"]["confirm_snapshot_id"]["pattern"],
+            "^cls_[0-9a-f]{32}$"
         );
         let answer_dialog = full_arr
             .iter()

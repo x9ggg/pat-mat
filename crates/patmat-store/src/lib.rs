@@ -3,6 +3,7 @@
 
 pub mod after_start;
 pub mod cards;
+pub mod close;
 pub mod projections;
 pub mod queue;
 pub mod reservations;
@@ -13,6 +14,10 @@ pub use after_start::{AfterStartRecord, AfterStartState, NewAfterStartSeed};
 pub use cards::{
     InstanceReconcileStatus, LongTermCardKey, LongTermCardMutation, LongTermCardRecord,
     canonicalize_card_kind,
+};
+pub use close::{
+    ClosedAskTermination, ClosedInstanceTerminationSummary, ClosedQueueTermination,
+    ClosedTurnTermination, ClosedUnknownDeliveryItem, OpenTargetAskSummary,
 };
 pub use patmat_core::evidence::{ManagedTurnOutcome, ManagedTurnState};
 pub use projections::{CardProjectionRecord, ProjectionUpdateOutcome};

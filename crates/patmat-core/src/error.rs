@@ -838,6 +838,9 @@ pub const PERSISTED_EVIDENCE_ALLOWED_KEYS: &[&str] = &[
     "duration_ms",
     "match_kind",
     "outcome",
+    // Global close & parent-exit cleanup metadata (Phase 3 #38; scalar metadata only).
+    "close_reason",
+    "closed_by",
 ];
 
 /// Strict allowlist of JSON keys permitted in persisted `PatmatError` objects.

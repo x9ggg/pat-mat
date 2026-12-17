@@ -1234,8 +1234,8 @@ fn ac1_dual_entry_peek_and_turn_scoped_interrupt_herdr_and_hc() {
         .unwrap()
         .to_string();
 
-    // 2. Verify Full Desktop MCP advertises exactly 8 implemented tools (including #37's 3 tools)
-    //    and rejects unimplemented #36/#38/#40/#42 tools with -32602.
+    // 2. Verify Full Desktop MCP advertises all 13 implemented management tools and rejects
+    //    unknown tools with -32602.
     let mut claude_mcp = sb.spawn_manage_mcp("claude-desktop");
     let _ = claude_mcp.initialize();
     let tools: Vec<String> = claude_mcp.tools_list(2)["result"]["tools"]
@@ -1256,15 +1256,16 @@ fn ac1_dual_entry_peek_and_turn_scoped_interrupt_herdr_and_hc() {
             "interrupt_agent",
             "answer_dialog",
             "rename_agent",
+            "close_agent",
             "list_tasks",
             "cancel_task",
             "resolve_delivery"
         ]
     );
-    let resp = claude_mcp.call_tool(3, "close_agent", json!({}));
+    let resp = claude_mcp.call_tool(3, "nonexistent_tool", json!({}));
     assert_eq!(
         resp["error"]["code"], -32602,
-        "unimplemented tool close_agent must stay -32602"
+        "unknown tool must return -32602"
     );
 
     // 3. Populate a 45-line screen ending with an approval dialog on `worker-h` (`blocked`),

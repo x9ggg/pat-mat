@@ -40,18 +40,18 @@ use patmat_core::projection::{
 use patmat_core::queue::ResolveDeliveryAction;
 use patmat_proto::{
     AnswerDialogArgs, AnswerDialogParams, AnswerDialogResult, AskAgentParams, AskArgs, AskResult,
-    CancelTaskArgs, CancelTaskResult, ClientKind, DEFAULT_STOP_TIMEOUT_SECONDS, GetResultArgs,
-    GetResultResult, InterruptAgentArgs, InterruptAgentParams, InterruptAgentResult,
-    ListAgentsParams, ListAgentsResult, ListTasksArgs, ListTasksParams, ListTasksResult,
-    MAX_STOP_TIMEOUT_SECONDS, MAX_WAIT_SECONDS, ManageAuthorizeParams, ManageAuthorizeResult,
-    ManageCancelTaskParams, ManageCliOperation, ManageConnectionsParams, ManageConnectionsResult,
-    ManageGetResultParams, ManagePairArgs, ManagePairParams, ManagePairResult,
-    ManageResolveDeliveryParams, ManageRevokeArgs, ManageRevokeParams, ManageRevokeResult,
-    ManageUpgradeArgs, ManageUpgradeParams, ManageUpgradeResult, ManagementAuth, ManagementScope,
-    PeekAgentArgs, PeekAgentParams, PeekAgentResult, RenameAgentArgs, RenameAgentParams,
-    RenameAgentResult, ResolveDeliveryArgs, ResolveDeliveryResult, SendMessageArgs,
-    SendMessageParams, SessionDiscoveryStatus, StartAgentArgs, StartAgentParams, StartAgentResult,
-    capability,
+    CancelTaskArgs, CancelTaskResult, ClientKind, CloseAgentArgs, CloseAgentParams,
+    CloseAgentResult, DEFAULT_STOP_TIMEOUT_SECONDS, GetResultArgs, GetResultResult,
+    InterruptAgentArgs, InterruptAgentParams, InterruptAgentResult, ListAgentsParams,
+    ListAgentsResult, ListTasksArgs, ListTasksParams, ListTasksResult, MAX_STOP_TIMEOUT_SECONDS,
+    MAX_WAIT_SECONDS, ManageAuthorizeParams, ManageAuthorizeResult, ManageCancelTaskParams,
+    ManageCliOperation, ManageConnectionsParams, ManageConnectionsResult, ManageGetResultParams,
+    ManagePairArgs, ManagePairParams, ManagePairResult, ManageResolveDeliveryParams,
+    ManageRevokeArgs, ManageRevokeParams, ManageRevokeResult, ManageUpgradeArgs,
+    ManageUpgradeParams, ManageUpgradeResult, ManagementAuth, ManagementScope, PeekAgentArgs,
+    PeekAgentParams, PeekAgentResult, RenameAgentArgs, RenameAgentParams, RenameAgentResult,
+    ResolveDeliveryArgs, ResolveDeliveryResult, SendMessageArgs, SendMessageParams,
+    SessionDiscoveryStatus, StartAgentArgs, StartAgentParams, StartAgentResult, capability,
 };
 #[cfg(feature = "test-support")]
 use serde::Deserialize;
@@ -78,6 +78,7 @@ const MANAGE_INTERRUPT_IPC_HEADROOM_SECS: u64 = 15;
 const MANAGE_ASK_IPC_TIMEOUT: Duration = Duration::from_secs(50);
 const MANAGE_START_IPC_TIMEOUT: Duration = Duration::from_secs(90);
 const MANAGE_RENAME_IPC_TIMEOUT: Duration = Duration::from_secs(30);
+const MANAGE_CLOSE_IPC_TIMEOUT: Duration = Duration::from_secs(60);
 const MANAGE_ADMIN_IPC_TIMEOUT: Duration = Duration::from_secs(20);
 const RESULT_IPC_HEADROOM_SECS: u64 = 5;
 const DESKTOP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
@@ -3132,6 +3133,45 @@ pub fn call_desktop_rename_agent(
         .map_err(|err| attach_uncertain_manage_op(err, &op_id))
 }
 
+pub fn call_desktop_close_agent(
+    auth: ManagementAuth,
+    args: CloseAgentArgs,
+) -> Result<CloseAgentResult, PatmatError> {
+    if let Some(ref snap_id) = args.confirm_snapshot_id {
+        if !is_id(IdKind::CloseSnapshot, snap_id.trim()) {
+            return Err(PatmatError::new(
+                ErrorCode::InvalidId,
+                "close_agent confirm_snapshot_id must be a daemon-issued cls_<32 hex> token.",
+            )
+            .with_stage("input"));
+        }
+        if !args.force {
+            return Err(PatmatError::new(
+                ErrorCode::InvalidArgument,
+                "close_agent confirm_snapshot_id requires force=true.",
+            )
+            .with_stage("input"));
+        }
+    }
+    let clean_args = CloseAgentArgs {
+        to: args.to.trim().to_string(),
+        force: args.force,
+        confirm_snapshot_id: args.confirm_snapshot_id.map(|s| s.trim().to_string()),
+    };
+    let paths = RuntimePaths::resolve()?;
+    let mut client = DaemonClient::connect_or_start(&paths, ClientKind::ManageMcp)?;
+    client.require_capability(capability::MANAGEMENT_CLOSE_AGENT_V1, "close_agent")?;
+    let op_id = format_id(IdKind::Operation, random_16());
+    let params = CloseAgentParams {
+        operation_id: op_id.clone(),
+        auth,
+        args: clean_args,
+    };
+    client
+        .call_with_timeout("close_agent", &params, MANAGE_CLOSE_IPC_TIMEOUT)
+        .map_err(|err| attach_uncertain_manage_control_op(err, &op_id, "close_agent"))
+}
+
 pub fn call_desktop_list_tasks(
     auth: ManagementAuth,
     args: ListTasksArgs,
@@ -3293,7 +3333,7 @@ pub fn run_manage(args: &[String]) -> i32 {
     if args.is_empty() {
         let err = PatmatError::new(
             ErrorCode::Usage,
-            "usage: patmat manage <who|peek|ask|send|start|interrupt|answer|rename|tasks|result|cancel|resolve-delivery|pair|upgrade|connections|revoke|session|desktop-plan> ...",
+            "usage: patmat manage <who|peek|ask|send|start|interrupt|answer|rename|close|tasks|result|cancel|resolve-delivery|pair|upgrade|connections|revoke|session|desktop-plan> ...",
         )
         .normalized();
         eprintln!("{}", err.cli_text());
@@ -3329,6 +3369,7 @@ pub fn run_manage(args: &[String]) -> i32 {
         "interrupt" => run_manage_interrupt(&args[1..]),
         "answer" => run_manage_answer(&args[1..]),
         "rename" => run_manage_rename(&args[1..]),
+        "close" | "close-agent" | "close_agent" => run_manage_close(&args[1..]),
         "tasks" => run_manage_tasks(&args[1..]),
         "result" => run_manage_result(&args[1..]),
         "cancel" | "cancel-task" | "cancel_task" => run_manage_cancel(&args[1..]),
@@ -3345,7 +3386,7 @@ pub fn run_manage(args: &[String]) -> i32 {
             let err = PatmatError::new(
                 ErrorCode::Usage,
                 format!(
-                    "manage: unknown subcommand {other} (expected who, peek, ask, send, start, interrupt, answer, rename, tasks, result, cancel, resolve-delivery, pair, upgrade, connections, revoke, session, desktop-plan)"
+                    "manage: unknown subcommand {other} (expected who, peek, ask, send, start, interrupt, answer, rename, close, tasks, result, cancel, resolve-delivery, pair, upgrade, connections, revoke, session, desktop-plan)"
                 ),
             )
             .with_next_step("Run `patmat manage --help` for usage.")
@@ -3359,7 +3400,7 @@ pub fn run_manage(args: &[String]) -> i32 {
 fn print_manage_help(sub: &str) {
     let text = match sub {
         "manage" => "\
-usage: patmat manage <who|peek|ask|send|start|interrupt|answer|rename|tasks|result|cancel|resolve-delivery|pair|upgrade|connections|revoke|session|desktop-plan> [options]
+usage: patmat manage <who|peek|ask|send|start|interrupt|answer|rename|close|tasks|result|cancel|resolve-delivery|pair|upgrade|connections|revoke|session|desktop-plan> [options]
 
 Explicit cross-session management CLI (works in plain terminals and inside herdr/Herdr app
 without borrowing any pane's agent identity). Every live operation requires local macOS user
@@ -3376,6 +3417,7 @@ Subcommands:
   interrupt         Interrupt only the targeted live turn of a Main Agent or Sub-Agent without closing its session
   answer            Answer a recognized blocking dialog using a one-shot daemon-issued prompt_id and structured choice
   rename            Safely rename a live Main Agent (preserves sub-agents, queue, asks, IDs; rejects sub-agent/stale/conflict; leaves long-term cards untouched)
+  close             Safely close a live Main Agent or Sub-Agent (direct only when verified idle; otherwise lists impact scope and requires --force --confirm-snapshot)
   tasks             List in-flight and historical cross-entry tasks (summary by default; read full body with `result`)
   result            Query status/reply/auto-result of a task by `<id>` or `--operation`
   cancel            Cancel any unstarted queued task by `<id>` or `--operation`
@@ -3607,6 +3649,36 @@ Options:
   --json                Emit structured JSON output
   --                    End option parsing
   -h, --help            Show this help message (never triggers auth)",
+
+        "close" => "\
+usage: patmat manage close <target> [--force --confirm-snapshot <cls_id>] [--json] [--help]
+
+Safely close a live Main Agent or Sub-Agent across workspace sessions. Direct close succeeds ONLY
+when the target is positively verified idle with zero running turns, zero pending/unknown queue
+items, zero unsent draft input, and zero working/impacted owned sub-agents.
+
+If any impact exists (or idle cannot be verified), close is refused without touching the host and
+an impact scope summary (never leaking draft text) is returned together with a one-shot
+`confirm_snapshot_id` (`cls_<32 hex>`). Re-run with `--force --confirm-snapshot <cls_id>` after
+explicitly confirming the listed impact; the daemon re-verifies live state right before closing
+and refuses again with a fresh snapshot if impact changed.
+
+Closing a Main Agent cascades ONLY to its actual owned sub-agents (never independent colleagues),
+wakes blocked waiters, and reports per-item actual outcomes. `--yes` / `-y` is forbidden.
+
+Options:
+  --force                     Execute a confirmed close after reviewing the impact scope
+  --confirm-snapshot ID       One-shot `cls_<32 hex>` snapshot token from the prior close preview
+  --json                      Emit structured JSON output
+  --                          End option parsing
+  -h, --help                  Show this help message (never triggers auth)
+
+Common failures:
+  exit 2 (usage)              Invalid flags or `--yes` / `-y` passed
+  exit 5 (stale_instance)     Target instance already exited or was replaced
+  exit 9 (auth_denied)        Local user authentication cancelled
+  exit 11 (invalid_argument)  `--confirm-snapshot` passed without `--force`
+  exit 12 (operation_conflict) Confirmation required or impact changed since preview",
 
         "tasks" => "\
 usage: patmat manage tasks [--project TEXT] [--agent TEXT] [--status STATUS] [--kind KIND] [--since MS] [--until MS] [--limit N] [--poll] [--json] [--help]
@@ -5366,6 +5438,199 @@ fn run_manage_rename(args: &[String]) -> i32 {
             }
             0
         }
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            err.exit_code
+        }
+    }
+}
+
+fn run_manage_close(args: &[String]) -> i32 {
+    const CLOSE_USAGE: &str =
+        "usage: patmat manage close <target> [--force --confirm-snapshot <cls_id>] [--json] [--help]";
+    let want_json_hint = want_json_flag(args);
+    let mut as_json = false;
+    let mut target: Option<String> = None;
+    let mut force = false;
+    let mut confirm_snapshot_id: Option<String> = None;
+    let mut after_sep = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        if !after_sep {
+            match args[i].as_str() {
+                "--" => {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    print_manage_help("close");
+                    return 0;
+                }
+                "--json" => {
+                    as_json = true;
+                    i += 1;
+                    continue;
+                }
+                "--force" => {
+                    force = true;
+                    i += 1;
+                    continue;
+                }
+                "--confirm-snapshot" | "--confirm-snapshot-id" => {
+                    let flag = args[i].as_str();
+                    let Some(v) = args.get(i + 1).filter(|s| !s.is_empty()) else {
+                        let err =
+                            PatmatError::new(ErrorCode::Usage, format!("{flag} needs a value"));
+                        print_manage_err(&err, want_json_hint);
+                        return err.exit_code;
+                    };
+                    confirm_snapshot_id = Some(v.clone());
+                    i += 2;
+                    continue;
+                }
+                s if s.starts_with("--confirm-snapshot=") => {
+                    confirm_snapshot_id = Some(s["--confirm-snapshot=".len()..].to_string());
+                    i += 1;
+                    continue;
+                }
+                s if s.starts_with("--confirm-snapshot-id=") => {
+                    confirm_snapshot_id = Some(s["--confirm-snapshot-id=".len()..].to_string());
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    let err = PatmatError::new(
+                        ErrorCode::Usage,
+                        format!("manage close: unknown argument {other}"),
+                    )
+                    .with_next_step("Run `patmat manage close --help` for usage.");
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                }
+                _ => {}
+            }
+        }
+        if target.is_none() {
+            target = Some(args[i].clone());
+        } else {
+            let err = PatmatError::new(ErrorCode::Usage, CLOSE_USAGE);
+            print_manage_err(&err, want_json_hint);
+            return err.exit_code;
+        }
+        i += 1;
+    }
+
+    let Some(to) = target.filter(|s| !s.trim().is_empty()) else {
+        let err = PatmatError::new(ErrorCode::Usage, CLOSE_USAGE)
+            .with_next_step("Run `patmat manage close --help` for usage.");
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    };
+    if let Err(err) = parse_management_target(&to) {
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    }
+    if let Some(ref snap_id) = confirm_snapshot_id {
+        if !is_id(IdKind::CloseSnapshot, snap_id.trim()) {
+            let err = PatmatError::new(
+                ErrorCode::InvalidId,
+                "manage close --confirm-snapshot requires a daemon-issued cls_<32 hex> token.",
+            )
+            .with_stage("input");
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+        if !force {
+            let err = PatmatError::new(
+                ErrorCode::InvalidArgument,
+                "manage close --confirm-snapshot requires --force.",
+            )
+            .with_stage("input");
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    }
+
+    let paths = match RuntimePaths::resolve() {
+        Ok(p) => p,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    let mut client = match DaemonClient::connect_or_start(&paths, ClientKind::ManageCli) {
+        Ok(c) => c,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    if let Err(err) =
+        client.require_capability(capability::MANAGEMENT_CLOSE_AGENT_V1, "manage close")
+    {
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    }
+
+    let close_args = CloseAgentArgs {
+        to: to.trim().to_string(),
+        force,
+        confirm_snapshot_id: confirm_snapshot_id.map(|s| s.trim().to_string()),
+    };
+    let (auth, _) = match authorize_cli_or_session(
+        &mut client,
+        ManageCliOperation::CloseAgent {
+            args: close_args.clone(),
+        },
+        false,
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+
+    let op_id = format_id(IdKind::Operation, random_16());
+    let params = CloseAgentParams {
+        operation_id: op_id.clone(),
+        auth,
+        args: close_args,
+    };
+    match client
+        .call_with_timeout::<_, CloseAgentResult>("close_agent", &params, MANAGE_CLOSE_IPC_TIMEOUT)
+        .map_err(|e| attach_uncertain_manage_control_op(e, &op_id, "close_agent"))
+    {
+        Ok(res) => match &res.error {
+            None => {
+                if as_json {
+                    let doc = json!({ "ok": true, "data": res, "warnings": res.warnings });
+                    println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                } else {
+                    println!("{}", res.render_text());
+                    for w in &res.warnings {
+                        eprintln!("patmat: warning: {w}");
+                    }
+                }
+                0
+            }
+            Some(err) => {
+                let err = err.clone().normalized();
+                if as_json {
+                    let doc = json!({ "ok": false, "data": res, "error": err });
+                    println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                } else {
+                    println!("{}", res.render_text());
+                    for w in &res.warnings {
+                        eprintln!("patmat: warning: {w}");
+                    }
+                    eprintln!("{}", err.cli_text());
+                }
+                err.exit_code
+            }
+        },
         Err(err) => {
             print_manage_err(&err, as_json);
             err.exit_code
