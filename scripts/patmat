@@ -24,12 +24,14 @@ patmat: messenger between coding agents on herdr and in the Herdr app
   patmat card [--name NAME] [--full-name N] [--role TEXT] [--doing TEXT] [--remember|--forget]
                                           post or update your own card (--doing "" clears it; Main Agents may --remember/--forget a long-term card).
                                           NAME is for the user and leads the sidebar row; full name N is the address between agents
-  patmat ask <target> [-s SUBJECT] [--wait SECONDS] [--body-only | --json]
+  patmat ask <target> [-s SUBJECT] [--replace] [--replace-id ID] [--wait SECONDS] [--body-only | --json]
                                           ask a question or request work; UTF-8 body on stdin; prints this ask's id (async by default)
   patmat reply <id> [--refuse] [--json]   reply to an ask (legacy: patmat reply <target> --re <id>); UTF-8 body on stdin
   patmat result <id> [--wait SECONDS] [--body-only | --json]
                                           query an ask's status and reply (also --operation <op_id> or --child <name|instance_id> [--turn N])
-  patmat tell <target> [--json]           one-way notice; UTF-8 body on stdin
+  patmat tell <target> [--replace] [--replace-id ID] [--json]
+                                          one-way notice; UTF-8 body on stdin
+  patmat cancel <id> [--json]             cancel your own unstarted queued ask or tell (also --operation <op_id>)
   patmat spawn [<kind>] [--preset NAME] [--name NAME] [--full-name N] [--cwd DIR] [--role TEXT] [--prompt TEXT [-s SUBJECT] | --no-prompt] [--wait SECONDS] [--body-only | --json] [-- CLI args...]
                                           start another CLI as a sub-agent (directly or via a named sub-agent preset; optional initial prompt on --prompt or non-empty stdin): on herdr in a new tab labelled with
                                           its name, in the Herdr app under you in the Agents list
@@ -45,7 +47,7 @@ patmat: messenger between coding agents on herdr and in the Herdr app
                                           answer a parent-answerable blocking dialog on a sub-agent using a one-time prompt_id from peek (never persisted; login/trust/hook stay human-handled)
   patmat presets [--scope main|sub|all] [--validate] [--json]
                                           list and validate Main Agent and sub-agent launch presets (~/.config/patmat/config.toml)
-  patmat manage <who|ask|result|pair|upgrade|connections|revoke|session|desktop-plan>
+  patmat manage <who|ask|result|cancel|pair|upgrade|connections|revoke|session|desktop-plan>
                                           explicit cross-session management CLI (works in plain terminals and inside Herdr)
   patmat install [--dry-run] [--json]     install into every supported CLI on this machine (Claude Code, Codex, Grok, Antigravity); safe to rerun
   patmat uninstall [--dry-run] [--purge-data] [--json]
@@ -218,6 +220,13 @@ cmd_tell() {
   local bin
   bin=$(resolve_rust_bin)
   exec "$bin" tell "$@"
+}
+
+cmd_cancel() {
+  # Phase 3 #40: cancel sender's own unstarted queued ask or tell.
+  local bin
+  bin=$(resolve_rust_bin)
+  exec "$bin" cancel "$@"
 }
 
 cmd_spawn() {
@@ -1412,6 +1421,7 @@ main() {
     reply) cmd_reply "$@" ;;
     result) cmd_result "$@" ;;
     tell) cmd_tell "$@" ;;
+    cancel) cmd_cancel "$@" ;;
     spawn) cmd_spawn "$@" ;;
     steer) cmd_steer "$@" ;;
     stop) cmd_stop "$@" ;;

@@ -1372,7 +1372,7 @@ fn auth_denials_grant_tampering_origin_mismatch_and_zero_ambient_escalation() {
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(names.len(), 15);
+        assert_eq!(names.len(), 16);
         assert!(!names.contains(&"list_agents".to_string()));
         assert!(!names.contains(&"ask_agent".to_string()));
         host_mcp.close_and_wait();
@@ -5478,8 +5478,8 @@ fn phase3_issue35_ac2_shared_auth_legacy_upgrade_and_ambiguous_provenance() {
         .collect();
     assert_eq!(
         post_tools,
-        vec!["list_agents", "ask_agent", "get_result"],
-        "upgraded client must NOT prematurely advertise unimplemented #36-#43 tools"
+        vec!["list_agents", "ask_agent", "get_result", "cancel_task"],
+        "upgraded client must expose implemented Phase 3 tools (`cancel_task`) and NOT unimplemented #36-#38/#42-#43 tools"
     );
     claude_mcp_post.send_raw(&json!({
         "jsonrpc":"2.0","id":3,"method":"tools/call",
@@ -6196,7 +6196,7 @@ fn phase3_issue35_ac4_four_desktop_clients_plan_isolation_and_zero_credentials()
             .as_array()
             .unwrap()
             .len(),
-        3
+        4
     );
 
     let plan_after_out = sb.run_cmd(

@@ -25,13 +25,13 @@ use patmat_core::service::{
     format_uptime_compact,
 };
 use patmat_proto::{
-    AnswerArgs, AnswerResult, AskArgs, AskResult, CardArgs, CardResult, ClientKind,
-    DEFAULT_STOP_TIMEOUT_SECONDS, DismissArgs, DismissResult, GetResultArgs, GetResultResult,
-    MAX_STOP_TIMEOUT_SECONDS, MAX_WAIT_SECONDS, MeArgs, MeResult, OrdinaryParams, PeekArgs,
-    PeekResult, PresetsParams, PresetsResult, ProgressProjectionInfo, ReleaseReservationArgs,
-    ReleaseReservationResult, ReplyArgs, ReplyResult, RequestRecord, SpawnArgs, SpawnResult,
-    SteerArgs, SteerResult, StopArgs, StopResult, TellArgs, TellResult, WhoArgs, WhoResult,
-    capability,
+    AnswerArgs, AnswerResult, AskArgs, AskResult, CancelTaskArgs, CancelTaskResult, CardArgs,
+    CardResult, ClientKind, DEFAULT_STOP_TIMEOUT_SECONDS, DismissArgs, DismissResult,
+    GetResultArgs, GetResultResult, MAX_STOP_TIMEOUT_SECONDS, MAX_WAIT_SECONDS, MeArgs, MeResult,
+    OrdinaryParams, PeekArgs, PeekResult, PendingSlotInfo, PresetsParams, PresetsResult,
+    ProgressProjectionInfo, ReleaseReservationArgs, ReleaseReservationResult, ReplyArgs,
+    ReplyResult, RequestRecord, SpawnArgs, SpawnResult, SteerArgs, SteerResult, StopArgs,
+    StopResult, TellArgs, TellResult, WhoArgs, WhoResult, capability,
 };
 use serde_json::{Value, json};
 
@@ -56,6 +56,7 @@ const STOP_IPC_HEADROOM_SECS: u64 = 15;
 const DISMISS_IPC_TIMEOUT: Duration = Duration::from_secs(20);
 const PEEK_IPC_TIMEOUT: Duration = Duration::from_secs(15);
 const ANSWER_IPC_TIMEOUT: Duration = Duration::from_secs(20);
+const CANCEL_IPC_TIMEOUT: Duration = Duration::from_secs(20);
 const RESULT_IPC_HEADROOM_SECS: u64 = 5;
 /// Q7 / MF-16: Allow the full 60s daemon graceful shutdown drain window plus teardown margin.
 const DAEMON_STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(65);
@@ -135,7 +136,7 @@ pub fn run(args: &[String]) -> i32 {
     if args.is_empty() {
         let err = PatmatError::new(
             ErrorCode::Usage,
-            "patmat-rs requires a subcommand (me, who, find, card, ask, reply, result, tell, spawn, steer, stop, dismiss, peek, answer, presets, manage, daemon, doctor, selftest, install, uninstall, mcp, version)",
+            "patmat-rs requires a subcommand (me, who, find, card, ask, reply, result, tell, cancel, spawn, steer, stop, dismiss, peek, answer, presets, manage, daemon, doctor, selftest, install, uninstall, mcp, version)",
         )
         .normalized();
         eprintln!("{}", err.cli_text());
@@ -151,6 +152,7 @@ pub fn run(args: &[String]) -> i32 {
         "reply" => run_reply(&args[1..]),
         "result" => run_result(&args[1..]),
         "tell" => run_tell(&args[1..]),
+        "cancel" => run_cancel(&args[1..]),
         "spawn" => run_spawn(&args[1..]),
         "steer" => run_steer(&args[1..]),
         "stop" => run_stop(&args[1..]),
@@ -2400,14 +2402,24 @@ pub(crate) fn call_card(
         .map_err(|e| attach_uncertain_op_id(e, &op_id))
 }
 
-pub(crate) fn call_ask(
+fn extract_pending_slot_info(data: Option<Value>) -> Option<PendingSlotInfo> {
+    let raw = data?.get("pending_item")?.clone();
+    serde_json::from_value::<PendingSlotInfo>(raw).ok()
+}
+
+pub(crate) fn call_ask_rich(
     client_kind: ClientKind,
     thread_override: Option<String>,
     args: AskArgs,
-) -> Result<AskResult, PatmatError> {
-    let claims = collect_caller_claims(thread_override)?;
-    let paths = RuntimePaths::resolve()?;
-    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+) -> Result<AskResult, (PatmatError, Option<PendingSlotInfo>)> {
+    let claims = collect_caller_claims(thread_override).map_err(|e| (e, None))?;
+    let paths = RuntimePaths::resolve().map_err(|e| (e, None))?;
+    let mut client = DaemonClient::connect_or_start(&paths, client_kind).map_err(|e| (e, None))?;
+    if args.requires_queue_control_cap() {
+        client
+            .require_capability(capability::QUEUE_CONTROL_V1, "ask --replace")
+            .map_err(|e| (e, None))?;
+    }
     let op_id = format_id(IdKind::Operation, random_16());
     let params = OrdinaryParams {
         operation_id: Some(op_id.clone()),
@@ -2415,8 +2427,34 @@ pub(crate) fn call_ask(
         args,
     };
     client
-        .call_with_timeout("ask", &params, ASK_IPC_TIMEOUT)
-        .map_err(|e| attach_uncertain_op_id(e, &op_id))
+        .call_with_timeout_rich("ask", &params, ASK_IPC_TIMEOUT)
+        .map_err(|(e, data)| (attach_uncertain_op_id(e, &op_id), extract_pending_slot_info(data)))
+}
+
+#[allow(dead_code)]
+pub(crate) fn call_ask(
+    client_kind: ClientKind,
+    thread_override: Option<String>,
+    args: AskArgs,
+) -> Result<AskResult, PatmatError> {
+    call_ask_rich(client_kind, thread_override, args).map_err(|(e, _)| e)
+}
+
+pub(crate) fn call_cancel_task(
+    client_kind: ClientKind,
+    thread_override: Option<String>,
+    args: CancelTaskArgs,
+) -> Result<CancelTaskResult, PatmatError> {
+    let claims = collect_caller_claims(thread_override)?;
+    let paths = RuntimePaths::resolve()?;
+    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    client.require_capability(capability::QUEUE_CONTROL_V1, "cancel")?;
+    let params = OrdinaryParams {
+        operation_id: None,
+        caller: claims,
+        args,
+    };
+    client.call_with_timeout("cancel_task", &params, CANCEL_IPC_TIMEOUT)
 }
 
 pub(crate) fn call_reply(
@@ -2627,6 +2665,8 @@ fn run_ask(args: &[String]) -> i32 {
     let mut target: Option<String> = None;
     let mut subject: Option<String> = None;
     let mut wait_seconds: Option<u64> = None;
+    let mut replace = false;
+    let mut replace_id: Option<String> = None;
     let mut after_sep = false;
     let mut i = 0;
     while i < args.len() {
@@ -2649,6 +2689,30 @@ fn run_ask(args: &[String]) -> i32 {
                 "--body-only" => {
                     body_only = true;
                     i += 1;
+                    continue;
+                }
+                "--replace" => {
+                    replace = true;
+                    i += 1;
+                    continue;
+                }
+                "--replace-id" => {
+                    if i + 1 >= args.len() || args[i + 1].is_empty() {
+                        let err = PatmatError::new(ErrorCode::Usage, "--replace-id needs a value");
+                        print_daemon_err(&err, want_json);
+                        return err.exit_code;
+                    }
+                    if replace_id.is_some() {
+                        let err = PatmatError::new(
+                            ErrorCode::Usage,
+                            "ask: duplicate --replace-id flag",
+                        );
+                        print_daemon_err(&err, want_json);
+                        return err.exit_code;
+                    }
+                    replace = true;
+                    replace_id = Some(args[i + 1].clone());
+                    i += 2;
                     continue;
                 }
                 "-s" | "--subject" => {
@@ -2752,10 +2816,35 @@ fn run_ask(args: &[String]) -> i32 {
         }
     };
 
-    let ask_res = match call_ask(ClientKind::Cli, None, AskArgs { to, subject, body }) {
+    let ask_res = match call_ask_rich(
+        ClientKind::Cli,
+        None,
+        AskArgs {
+            to,
+            subject,
+            body,
+            replace,
+            replace_id,
+        },
+    ) {
         Ok(res) => res,
-        Err(err) => {
+        Err((err, pending_item)) => {
             let err = err.normalized();
+            if let Some(pending) = pending_item {
+                if mode.is_json() {
+                    let doc = json!({
+                        "ok": false,
+                        "data": { "existing": pending },
+                        "error": err,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                    eprintln!("{}", err.cli_text());
+                } else {
+                    eprintln!("{}", pending.render_text());
+                    eprintln!("{}", err.cli_text());
+                }
+                return err.exit_code;
+            }
             // Phase 2 #27 AC2: for managed sub-agent turns (`turn.is_some()`), when `--wait > 0`
             // hits `delivery_unknown` (e.g. `agent_prompt_stalled`), DO NOT resend and DO NOT
             // abort early — continue into `get_result --wait` to observe any late explicit reply!
@@ -2822,7 +2911,13 @@ fn run_ask(args: &[String]) -> i32 {
 
     if wait_secs == 0 {
         if mode.is_json() {
-            let doc = json!({ "ok": true, "data": ask_res.record, "warnings": ask_res.warnings });
+            let mut data_val = serde_json::to_value(&ask_res.record).unwrap_or(Value::Null);
+            if let Some(ref old_id) = ask_res.replaced_id {
+                if let Some(obj) = data_val.as_object_mut() {
+                    obj.insert("replaced_id".to_string(), Value::String(old_id.clone()));
+                }
+            }
+            let doc = json!({ "ok": true, "data": data_val, "warnings": ask_res.warnings });
             println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
         } else {
             println!("{}", ask_res.cli_line());
@@ -3458,14 +3553,19 @@ fn run_reply(args: &[String]) -> i32 {
     }
 }
 
-pub(crate) fn call_tell(
+pub(crate) fn call_tell_rich(
     client_kind: ClientKind,
     thread_override: Option<String>,
     args: TellArgs,
-) -> Result<TellResult, PatmatError> {
-    let claims = collect_caller_claims(thread_override)?;
-    let paths = RuntimePaths::resolve()?;
-    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+) -> Result<TellResult, (PatmatError, Option<PendingSlotInfo>)> {
+    let claims = collect_caller_claims(thread_override).map_err(|e| (e, None))?;
+    let paths = RuntimePaths::resolve().map_err(|e| (e, None))?;
+    let mut client = DaemonClient::connect_or_start(&paths, client_kind).map_err(|e| (e, None))?;
+    if args.requires_queue_control_cap() {
+        client
+            .require_capability(capability::QUEUE_CONTROL_V1, "tell --replace")
+            .map_err(|e| (e, None))?;
+    }
     let op_id = format_id(IdKind::Operation, random_16());
     let params = OrdinaryParams {
         operation_id: Some(op_id.clone()),
@@ -3473,8 +3573,17 @@ pub(crate) fn call_tell(
         args,
     };
     client
-        .call_with_timeout("tell", &params, TELL_IPC_TIMEOUT)
-        .map_err(|e| attach_uncertain_op_id(e, &op_id))
+        .call_with_timeout_rich("tell", &params, TELL_IPC_TIMEOUT)
+        .map_err(|(e, data)| (attach_uncertain_op_id(e, &op_id), extract_pending_slot_info(data)))
+}
+
+#[allow(dead_code)]
+pub(crate) fn call_tell(
+    client_kind: ClientKind,
+    thread_override: Option<String>,
+    args: TellArgs,
+) -> Result<TellResult, PatmatError> {
+    call_tell_rich(client_kind, thread_override, args).map_err(|(e, _)| e)
 }
 
 /// If an IPC transport failure occurred after a mutation may already have been sent to the daemon,
@@ -3614,13 +3723,17 @@ fn run_card(args: &[String]) -> i32 {
 fn run_tell(args: &[String]) -> i32 {
     let want_json = want_json_flag(args);
     let mut as_json = false;
+    let mut replace = false;
+    let mut replace_id: Option<String> = None;
     let mut target: Option<String> = None;
     let mut after_sep = false;
-    for arg in args {
+    let mut i = 0;
+    while i < args.len() {
         if !after_sep {
-            match arg.as_str() {
+            match args[i].as_str() {
                 "--" => {
                     after_sep = true;
+                    i += 1;
                     continue;
                 }
                 "-h" | "--help" => {
@@ -3629,6 +3742,31 @@ fn run_tell(args: &[String]) -> i32 {
                 }
                 "--json" => {
                     as_json = true;
+                    i += 1;
+                    continue;
+                }
+                "--replace" => {
+                    replace = true;
+                    i += 1;
+                    continue;
+                }
+                "--replace-id" => {
+                    if i + 1 >= args.len() || args[i + 1].is_empty() {
+                        let err = PatmatError::new(ErrorCode::Usage, "--replace-id needs a value");
+                        print_daemon_err(&err, want_json);
+                        return err.exit_code;
+                    }
+                    if replace_id.is_some() {
+                        let err = PatmatError::new(
+                            ErrorCode::Usage,
+                            "tell: duplicate --replace-id flag",
+                        );
+                        print_daemon_err(&err, want_json);
+                        return err.exit_code;
+                    }
+                    replace = true;
+                    replace_id = Some(args[i + 1].clone());
+                    i += 2;
                     continue;
                 }
                 other if other.starts_with('-') => {
@@ -3646,17 +3784,18 @@ fn run_tell(args: &[String]) -> i32 {
         if target.is_some() {
             let err = PatmatError::new(
                 ErrorCode::Usage,
-                "usage: patmat tell <target> [--json] <<'EOF' ...",
+                "usage: patmat tell <target> [--replace] [--replace-id ID] [--json] <<'EOF' ...",
             );
             print_daemon_err(&err, want_json);
             return err.exit_code;
         }
-        target = Some(arg.to_string());
+        target = Some(args[i].clone());
+        i += 1;
     }
     let Some(to) = target else {
         let err = PatmatError::new(
             ErrorCode::Usage,
-            "usage: patmat tell <target> [--json] <<'EOF' ...",
+            "usage: patmat tell <target> [--replace] [--replace-id ID] [--json] <<'EOF' ...",
         );
         print_daemon_err(&err, want_json);
         return err.exit_code;
@@ -3670,7 +3809,16 @@ fn run_tell(args: &[String]) -> i32 {
         }
     };
 
-    match call_tell(ClientKind::Cli, None, TellArgs { to, body }) {
+    match call_tell_rich(
+        ClientKind::Cli,
+        None,
+        TellArgs {
+            to,
+            body,
+            replace,
+            replace_id,
+        },
+    ) {
         Ok(res) => {
             if as_json {
                 let doc = json!({ "ok": true, "data": res, "warnings": res.warnings });
@@ -3680,6 +3828,141 @@ fn run_tell(args: &[String]) -> i32 {
                 for w in &res.warnings {
                     eprintln!("patmat: warning: {w}");
                 }
+            }
+            0
+        }
+        Err((err, pending_item)) => {
+            let err = err.normalized();
+            if let Some(pending) = pending_item {
+                if as_json {
+                    let doc = json!({
+                        "ok": false,
+                        "data": { "existing": pending },
+                        "error": err,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                    eprintln!("{}", err.cli_text());
+                } else {
+                    eprintln!("{}", pending.render_text());
+                    eprintln!("{}", err.cli_text());
+                }
+                return err.exit_code;
+            }
+            print_daemon_err(&err, as_json);
+            err.exit_code
+        }
+    }
+}
+
+fn run_cancel(args: &[String]) -> i32 {
+    let want_json = want_json_flag(args);
+    let mut as_json = false;
+    let mut id: Option<String> = None;
+    let mut operation_id: Option<String> = None;
+    let mut after_sep = false;
+    let mut i = 0;
+    while i < args.len() {
+        if !after_sep {
+            match args[i].as_str() {
+                "--" => {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    print_subcommand_help("cancel");
+                    return 0;
+                }
+                "--json" => {
+                    as_json = true;
+                    i += 1;
+                    continue;
+                }
+                "--operation" => {
+                    if i + 1 >= args.len() || args[i + 1].is_empty() {
+                        let err = PatmatError::new(ErrorCode::Usage, "--operation needs a value");
+                        print_daemon_err(&err, want_json);
+                        return err.exit_code;
+                    }
+                    if operation_id.is_some() {
+                        let err = PatmatError::new(
+                            ErrorCode::Usage,
+                            "cancel: duplicate --operation flag",
+                        );
+                        print_daemon_err(&err, want_json);
+                        return err.exit_code;
+                    }
+                    operation_id = Some(args[i + 1].clone());
+                    i += 2;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    let err = PatmatError::new(
+                        ErrorCode::Usage,
+                        format!("cancel: unknown argument {other}"),
+                    )
+                    .with_next_step("Run `patmat cancel --help` for usage.");
+                    print_daemon_err(&err, want_json);
+                    return err.exit_code;
+                }
+                _ => {}
+            }
+        }
+        if id.is_some() {
+            let err = PatmatError::new(
+                ErrorCode::Usage,
+                "usage: patmat cancel <id> [--json] | patmat cancel --operation <op_id> [--json]",
+            );
+            print_daemon_err(&err, want_json);
+            return err.exit_code;
+        }
+        id = Some(args[i].clone());
+        i += 1;
+    }
+
+    match (id.as_deref(), operation_id.as_deref()) {
+        (Some(req_id), None) => {
+            if let Err(err) = validate_opaque_id(req_id) {
+                print_daemon_err(&err, as_json);
+                return err.exit_code;
+            }
+        }
+        (None, Some(op_id)) => {
+            if !is_id(IdKind::Operation, op_id) {
+                let err = PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("cancel: invalid operation_id {op_id}"),
+                )
+                .with_stage("input");
+                print_daemon_err(&err, as_json);
+                return err.exit_code;
+            }
+        }
+        (Some(_), Some(_)) => {
+            let err = PatmatError::new(
+                ErrorCode::Usage,
+                "cancel: specify either <id> or --operation <op_id>, not both",
+            );
+            print_daemon_err(&err, as_json);
+            return err.exit_code;
+        }
+        (None, None) => {
+            let err = PatmatError::new(
+                ErrorCode::Usage,
+                "usage: patmat cancel <id> [--json] | patmat cancel --operation <op_id> [--json]",
+            );
+            print_daemon_err(&err, as_json);
+            return err.exit_code;
+        }
+    }
+
+    match call_cancel_task(ClientKind::Cli, None, CancelTaskArgs { id, operation_id }) {
+        Ok(res) => {
+            if as_json {
+                let doc = json!({ "ok": true, "data": res, "warnings": [] });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            } else {
+                println!("{}", res.cli_line());
             }
             0
         }
@@ -4348,7 +4631,7 @@ fn print_subcommand_help(cmd: &str) {
 usage: patmat <subcommand> [options]
 
 Subcommands:
-  me, who, find, card, ask, reply, result, tell, spawn, steer, stop, dismiss, peek, answer,
+  me, who, find, card, ask, reply, result, tell, cancel, spawn, steer, stop, dismiss, peek, answer,
   presets, manage, daemon, doctor, selftest, install, uninstall, pointer, mcp, version
 
 Run `patmat <subcommand> --help` for options, `--` separator rules, examples, and common failures.
@@ -4427,12 +4710,14 @@ Common failures:
   exit 9 (not_authorized)   Sub-agents cannot read, write, or forget long-term cards",
 
         "ask" => "\
-usage: patmat ask <target> [-s SUBJECT] [--wait SECONDS] [--body-only | --json] [--help] <<'EOF'
+usage: patmat ask <target> [-s SUBJECT] [--replace] [--replace-id ID] [--wait SECONDS] [--body-only | --json] [--help] <<'EOF'
   <UTF-8 message body>
 EOF
 
 Send a question or work delegation to `<target>` and print its persistent request ID.
 Async by default; pass `--wait SECONDS` (0..=3600) to wait for a reply.
+Only one unstarted queued message is kept per sender -> target across `ask` and `tell`;
+duplicates return the existing pending item without overwriting it unless `--replace` is passed.
 
 Stdin body specification:
   The message body MUST be provided on non-TTY stdin as valid UTF-8 (never as a CLI argument).
@@ -4441,6 +4726,8 @@ Stdin body specification:
 
 Options:
   -s, --subject TEXT    Explicit single-line subject (otherwise derived from first line)
+  --replace             Atomically replace your existing unstarted queued `ask`/`tell` to `<target>`
+  --replace-id ID       Replace only if the unstarted queued item has this exact ID (implies --replace)
   --wait, --timeout S   Wait up to S seconds (0..=3600) for a reply
   --body-only           With `--wait S` (S > 0), print ONLY the reply body to stdout (mutually exclusive with --json)
   --json                Emit structured JSON output (mutually exclusive with --body-only)
@@ -4452,6 +4739,9 @@ Examples:
   Goal & context: confirm index (user_id, created_at) on orders_v2.
   Boundary: read-only. Return: index definition and migration path.
   EOF
+  patmat ask db --replace <<'EOF'
+  Updated question replacing my still-queued ask.
+  EOF
   patmat ask db --wait 60 --body-only <<'EOF'
   Return only the schema version number.
   EOF
@@ -4461,7 +4751,8 @@ Common failures:
   exit 5 (ambiguous_target) Multiple peers share the name; disambiguate with `name@pane`
   exit 6 (blocked)          Target is blocked on an interactive prompt (retry_safe=true after unblocking)
   exit 7 (delivery_unknown) Delivery receipt lost (retry_safe=false; check `patmat result <id>` before resending)
-  exit 8 (wait_timeout)     Wait timed out (retry_safe=false; ask stays open — poll `patmat result <id>`)",
+  exit 8 (wait_timeout)     Wait timed out (retry_safe=false; ask stays open — poll `patmat result <id>`)
+  exit 11 (pending_slot_occupied) You already have an unstarted queued message to this target",
 
         "reply" => "\
 usage: patmat reply <id> [--refuse] [--json] [--help] <<'EOF'
@@ -4526,19 +4817,22 @@ Common failures:
   exit 14 (no_reply)        With `--body-only`, ask has not received a reply yet",
 
         "tell" => "\
-usage: patmat tell <target> [--json] [--help] <<'EOF'
+usage: patmat tell <target> [--replace] [--replace-id ID] [--json] [--help] <<'EOF'
   <UTF-8 notice body>
 EOF
 
 Send a one-way notice to `<target>` without expecting a reply.
+Shares one unstarted pending slot with `ask` for the same sender -> target; pass `--replace` to overwrite.
 
 Stdin body specification:
   The notice body MUST be valid UTF-8 on non-TTY stdin (prefer `<<'EOF'`).
 
 Options:
-  --json      Emit structured JSON output
-  --          End option parsing; next argument is `<target>` even if it starts with `-`
-  -h, --help  Show this help message (does not read stdin)
+  --replace         Atomically replace your existing unstarted queued `ask`/`tell` to `<target>`
+  --replace-id ID   Replace only if the unstarted queued item has this exact ID (implies --replace)
+  --json            Emit structured JSON output
+  --                End option parsing; next argument is `<target>` even if it starts with `-`
+  -h, --help        Show this help message (does not read stdin)
 
 Examples:
   patmat tell db <<'EOF'
@@ -4546,9 +4840,29 @@ Examples:
   EOF
 
 Common failures:
-  exit 2 (usage)            Stdin is a TTY or missing `<target>`
-  exit 5 (target_not_found) No live peer matches `<target>`
-  exit 6 (blocked)          Target is blocked on an interactive prompt",
+  exit 2 (usage)                  Stdin is a TTY or missing `<target>`
+  exit 5 (target_not_found)       No live peer matches `<target>`
+  exit 6 (blocked)                Target is blocked on an interactive prompt
+  exit 11 (pending_slot_occupied) You already have an unstarted queued message to this target",
+
+        "cancel" => "\
+usage: patmat cancel <id> [--json] [--help]
+       patmat cancel --operation <operation_id> [--json] [--help]
+
+Cancel your own unstarted queued `ask` or `tell` before delivery begins.
+Once delivery has started (`sending`), outcome is unknown, or the task is running, cancellation
+fails cleanly without falsely reporting cancelled (use `patmat stop` to interrupt a running sub-agent).
+
+Options:
+  --operation OP_ID  Cancel by `op_<hex>` operation ID instead of message `<id>`
+  --json             Emit structured JSON output
+  --                 End option parsing; next argument is `<id>`
+  -h, --help         Show this help message
+
+Common failures:
+  exit 5 (unknown_id)      Task ID not found
+  exit 9 (not_authorized)  Item belongs to another sender or management principal
+  exit 11 (cannot_cancel)  Delivery already started, unknown, running, or already terminal",
 
         "spawn" => "\
 usage: patmat spawn [<kind>] [--preset NAME] [--name NAME] [--full-name N] [--cwd DIR] [--role TEXT] [--prompt TEXT [-s SUBJECT] | --no-prompt] [--wait SECONDS] [--body-only | --json] [-- CLI args...]
@@ -4954,6 +5268,8 @@ mod tests {
             defer_reason: None,
             last_attempt_at: None,
             target_paused_reason: None,
+            replaced_by: None,
+            cancel_reason: None,
         };
 
         // Raw IPC error gets full correlation, target, host, delivery, and concrete recovery hint.
@@ -5106,6 +5422,8 @@ mod tests {
             defer_reason: None,
             last_attempt_at: None,
             target_paused_reason: None,
+            replaced_by: None,
+            cancel_reason: None,
         };
 
         // Pending -> no_reply (exit 14, waitable, retry_safe=true)

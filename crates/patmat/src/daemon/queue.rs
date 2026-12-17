@@ -46,6 +46,27 @@ const WORKER_POLL_TEST_MS: u64 = 40;
 const WORKER_POLL_PROD_MS: u64 = 350;
 const HERDR_PROTECTION_READ_LINES: usize = 40;
 
+/// One-shot test-only SQLite commit fault hook (`<state_dir>/test_queue_fault.json`) enabled ONLY
+/// under `--features test-support` AND isolated `PATMAT_TEST_MODE=1` (Issue #40 AC4).
+#[cfg(feature = "test-support")]
+pub fn take_test_queue_commit_fault(paths: &crate::paths::RuntimePaths, expected_op: &str) -> bool {
+    if !paths.test_mode {
+        return false;
+    }
+    let fault_path = paths.state_dir.join("test_queue_fault.json");
+    let Ok(raw) = std::fs::read_to_string(&fault_path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    if val.get("fail_op").and_then(Value::as_str) == Some(expected_op) {
+        let _ = std::fs::remove_file(&fault_path);
+        return true;
+    }
+    false
+}
+
 struct TargetWorkerSignal {
     epoch: Mutex<u64>,
     cv: Condvar,
@@ -800,6 +821,43 @@ fn dispatch_head_under_lock(
         };
     }
 
+    // Deterministic test-only pre-claim pause gate (`<state_dir>/test_pause_before_claim.gate`) so
+    // concurrency tests can deterministically run `revoke` / `cancel` / `replace` strictly AFTER
+    // host input-protection returned `SafeToSend` and strictly BEFORE `claim_queue_item_sending`
+    // acquires the SQLite send claim (#40 AC2/AC4).
+    #[cfg(feature = "test-support")]
+    let mut _reacquired_lock: Option<Arc<Mutex<()>>> = None;
+    #[cfg(feature = "test-support")]
+    let mut _reacquired_guard: Option<MutexGuard<'_, ()>> = None;
+    #[cfg(feature = "test-support")]
+    if state.paths.test_mode {
+        let gate_path = state.paths.state_dir.join("test_pause_before_claim.gate");
+        if let Ok(filter) = std::fs::read_to_string(&gate_path) {
+            let trimmed = filter.trim();
+            if trimmed.is_empty() || trimmed == head.message_id {
+                let marker_path = state.paths.state_dir.join("test_paused_before_claim.marker");
+                let _ = std::fs::write(&marker_path, &head.message_id);
+                let held_guard = target_guard.take();
+                drop(held_guard);
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while gate_path.exists()
+                    && !state.is_stopping()
+                    && std::time::Instant::now() < deadline
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                _reacquired_lock = Some(state.instance_locks.lock_for(&head.target_instance_id));
+                _reacquired_guard = Some(
+                    _reacquired_lock
+                        .as_ref()
+                        .unwrap()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()),
+                );
+            }
+        }
+    }
+
     // 4. Transaction B: atomically claim send right in SQLite BEFORE invoking host!
     let claim_now = now_utc_ms();
     let claim_res = {
@@ -887,21 +945,76 @@ fn dispatch_head_under_lock(
                 .normalized(),
             );
         }
-        Ok(QueueClaimResult::NotQueued) => {
+        Ok(QueueClaimResult::AuthRevoked {
+            message_id,
+            client_id,
+        }) => {
+            state.waiters.notify_ask(&message_id);
             return DispatchOutcome::Failed(
                 PatmatError::new(
+                    ErrorCode::CredentialRevoked,
+                    format!(
+                        "Management authorization for {client_id} was revoked before send claim of {message_id}; cancelled and confirmed not delivered."
+                    ),
+                )
+                .with_stage("auth")
+                .with_host(head.target_host.as_str())
+                .with_target(&head.target_address)
+                .with_request_id(&message_id)
+                .with_operation_id(&head.operation_id)
+                .with_delivery(DeliveryCertainty::Failed)
+                .normalized(),
+            );
+        }
+        Ok(QueueClaimResult::NotQueued) => {
+            let latest_state = {
+                let store = state.store();
+                store
+                    .get_queue_item(&head.message_id)
+                    .ok()
+                    .flatten()
+                    .map(|it| it.state)
+            };
+            let err = match latest_state {
+                Some(QueueItemState::Cancelled) => PatmatError::new(
+                    ErrorCode::Cancelled,
+                    format!(
+                        "Item {} was cancelled before send claim; confirmed not delivered.",
+                        head.message_id
+                    ),
+                )
+                .with_delivery(DeliveryCertainty::Failed),
+                Some(QueueItemState::Replaced) => PatmatError::new(
+                    ErrorCode::Replaced,
+                    format!(
+                        "Item {} was replaced before send claim; confirmed not delivered.",
+                        head.message_id
+                    ),
+                )
+                .with_delivery(DeliveryCertainty::Failed),
+                Some(QueueItemState::EndedTargetGone) => PatmatError::new(
+                    ErrorCode::TargetGone,
+                    format!(
+                        "Target {} exited before delivery of {}; confirmed not delivered.",
+                        head.target_address, head.message_id
+                    ),
+                )
+                .with_delivery(DeliveryCertainty::Failed),
+                _ => PatmatError::new(
                     ErrorCode::OperationUnknown,
                     format!(
                         "item {} was already claimed or finished; not dispatching again",
                         head.message_id
                     ),
-                )
-                .with_stage("delivery")
-                .with_host(head.target_host.as_str())
-                .with_target(&head.target_address)
-                .with_request_id(&head.message_id)
-                .with_operation_id(&head.operation_id),
-            );
+                ),
+            }
+            .with_stage("delivery")
+            .with_host(head.target_host.as_str())
+            .with_target(&head.target_address)
+            .with_request_id(&head.message_id)
+            .with_operation_id(&head.operation_id)
+            .normalized();
+            return DispatchOutcome::Failed(err);
         }
         Err(e) => return DispatchOutcome::StoreFailure(e),
     };
@@ -1144,7 +1257,11 @@ fn dispatch_head_under_lock(
                 }
 
                 // Update compact sub-agent progress projection under already-held target_guard (#28).
-                if opened_turn.is_some() && target_guard.is_some() {
+                #[cfg(feature = "test-support")]
+                let holds_target_lock = target_guard.is_some() || _reacquired_guard.is_some();
+                #[cfg(not(feature = "test-support"))]
+                let holds_target_lock = target_guard.is_some();
+                if opened_turn.is_some() && holds_target_lock {
                     let sync_now = now_utc_ms();
                     state
                         .prompts
@@ -1397,6 +1514,7 @@ fn build_delivered_outcome_json(
                 record,
                 to_brief: to_brief.to_string(),
                 warnings: warnings.to_vec(),
+                replaced_id: None,
             };
             serde_json::to_string(&res).ok()
         }
@@ -1432,6 +1550,7 @@ fn build_delivered_outcome_json(
                 defer_reason: None,
                 last_attempt_at: item.last_attempt_at,
                 target_paused_reason: None,
+                replaced_id: None,
             };
             serde_json::to_string(&res).ok()
         }

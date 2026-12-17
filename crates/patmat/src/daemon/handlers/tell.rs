@@ -12,17 +12,24 @@ use patmat_core::envelope::{format_sender_desc, normalize_body, render_tell_enve
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::evidence::{DeliveryState, ExecutionState};
 use patmat_core::identity::HostKind;
-use patmat_core::ids::{IdKind, derive_message_prefix, format_message_id, is_id};
+use patmat_core::ids::{
+    IdKind, derive_message_prefix, format_message_id, is_id, validate_opaque_id,
+};
 use patmat_core::queue::{QueueItemState, QueueMessageKind, QueueOriginClass};
 use patmat_host::HostAddress;
 use patmat_proto::{
     ClientKind, OrdinaryParams, RpcError, SessionSummary, TellArgs, TellResult, rpc_code,
 };
-use patmat_store::{InstanceRecord, NoticeAdmission, OperationReservation, QueueEnqueueMeta};
+use patmat_store::{
+    InstanceRecord, OperationReservation, PendingSlotPolicy, QueueEnqueueMeta,
+    QueuedNoticeAdmission,
+};
 use serde_json::Value;
 
 use crate::daemon::dsh;
-use crate::daemon::handlers::ask::project_codex_caller_identity_with_rule;
+use crate::daemon::handlers::ask::{
+    pending_slot_occupied_rpc_error, project_codex_caller_identity_with_rule,
+};
 use crate::daemon::handlers::card::evaluate_collab_card_policy;
 use crate::daemon::handlers::isolation;
 use crate::daemon::handlers::who::collect_preserved_live_panes;
@@ -63,6 +70,10 @@ pub fn handle_tell(
             )
             .with_stage("admission"),
         ));
+    }
+
+    if let Some(replace_id) = parsed.args.replace_id.as_deref() {
+        validate_opaque_id(replace_id).map_err(|e| RpcError::application(&e))?;
     }
 
     let Some(host_kind) = parsed.caller.host else {
@@ -631,10 +642,55 @@ pub fn handle_tell(
         target_display: &target_display,
         subject: None,
     };
+    let slot_policy = PendingSlotPolicy {
+        enforce_ordinary_slot: true,
+        replace: parsed.args.replace || parsed.args.replace_id.is_some(),
+        replace_id: parsed.args.replace_id.as_deref(),
+    };
+    #[cfg(feature = "test-support")]
+    let inject_replace_fault = slot_policy.replace
+        && crate::daemon::queue::take_test_queue_commit_fault(&state.paths, "replace");
+    let render_env = |allocated_id: &str| {
+        let r = render_tell_envelope(allocated_id, &caller_addr, &from_desc, &normalized_body)?;
+        Ok((r.marker, r.text))
+    };
     let admission = {
         let mut store = state.store();
-        store
-            .admit_notice_with_queue(
+        #[cfg(feature = "test-support")]
+        {
+            if inject_replace_fault {
+                store.admit_notice_with_slot_commit_fault(
+                    op_id,
+                    &caller_inst.instance_id,
+                    &canonical_args,
+                    &caller_inst.instance_id,
+                    &target_inst.instance_id,
+                    &id_prefix,
+                    now,
+                    &queue_meta,
+                    slot_policy,
+                    || Ok(random_16()),
+                    render_env,
+                )
+            } else {
+                store.admit_notice_with_slot(
+                    op_id,
+                    &caller_inst.instance_id,
+                    &canonical_args,
+                    &caller_inst.instance_id,
+                    &target_inst.instance_id,
+                    &id_prefix,
+                    now,
+                    &queue_meta,
+                    slot_policy,
+                    || Ok(random_16()),
+                    render_env,
+                )
+            }
+        }
+        #[cfg(not(feature = "test-support"))]
+        {
+            store.admit_notice_with_slot(
                 op_id,
                 &caller_inst.instance_id,
                 &canonical_args,
@@ -643,23 +699,28 @@ pub fn handle_tell(
                 &id_prefix,
                 now,
                 &queue_meta,
+                slot_policy,
                 || Ok(random_16()),
-                |allocated_id| {
-                    let r = render_tell_envelope(
-                        allocated_id,
-                        &caller_addr,
-                        &from_desc,
-                        &normalized_body,
-                    )?;
-                    Ok((r.marker, r.text))
-                },
+                render_env,
             )
-            .map_err(|e| RpcError::application(&e))?
-    };
+        }
+    }
+    .map_err(|e| RpcError::application(&e))?;
 
-    let message_id = match admission {
-        NoticeAdmission::Admitted { message_id } => message_id,
-        NoticeAdmission::Replay {
+    let (message_id, replaced_id) = match admission {
+        QueuedNoticeAdmission::Admitted {
+            message_id,
+            replaced_id,
+        } => {
+            if let Some(ref old_id) = replaced_id {
+                state.waiters.notify_ask(old_id);
+            }
+            (message_id, replaced_id)
+        }
+        QueuedNoticeAdmission::PendingSlotOccupied(existing) => {
+            return Err(pending_slot_occupied_rpc_error(&existing, host_kind));
+        }
+        QueuedNoticeAdmission::Replay {
             state: op_state,
             request_id,
             outcome_json,
@@ -725,6 +786,7 @@ pub fn handle_tell(
                 defer_reason: None,
                 last_attempt_at: None,
                 target_paused_reason: None,
+                replaced_id,
             };
             serde_json::to_value(res)
                 .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
@@ -756,6 +818,7 @@ pub fn handle_tell(
                 defer_reason: defer_reason.map(|r| r.as_str().to_string()),
                 last_attempt_at,
                 target_paused_reason,
+                replaced_id,
             };
             serde_json::to_value(res)
                 .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
@@ -829,6 +892,7 @@ fn replay_tell_outcome(
                         defer_reason: item.defer_reason.map(|r| r.as_str().to_string()),
                         last_attempt_at: item.last_attempt_at,
                         target_paused_reason: paused_reason,
+                        replaced_id: None,
                     };
                     return serde_json::to_value(res)
                         .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()));

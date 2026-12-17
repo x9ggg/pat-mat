@@ -31,7 +31,8 @@ pub fn spawn_kind_enum() -> Vec<&'static str> {
 }
 
 /// Ordinary in-host MCP tools (Phase 1 9 tools + Phase 2 #21 `me` + Phase 2 #23 `list_presets`
-/// + Phase 2 #28 `peek` + Phase 2 #29 `steer`/`stop` + Phase 2 #30 `answer` = 15 tools).
+/// + Phase 2 #28 `peek` + Phase 2 #29 `steer`/`stop` + Phase 2 #30 `answer` + Phase 3 #40
+/// `cancel_task` = 16 tools).
 pub fn ordinary_mcp_tools() -> Value {
     let kinds: Vec<Value> = spawn_kind_enum().into_iter().map(Value::from).collect();
     json!([
@@ -147,6 +148,17 @@ pub fn ordinary_mcp_tools() -> Value {
                         "maximum": 3600,
                         "default": 0,
                         "description": "Optional bounded wait in seconds for the final reply (0 = async default, max 3600)."
+                    },
+                    "replace": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Explicitly replace your existing unstarted queued ask or tell to this target (never auto-replaces without replace=true)."
+                    },
+                    "replace_id": {
+                        "type": "string",
+                        "pattern": "^\\S+$",
+                        "maxLength": 128,
+                        "description": "Optional specific pending message id to replace (implies replace=true; fails if that id already started delivery or changed)."
                     }
                 }
             }
@@ -234,6 +246,38 @@ pub fn ordinary_mcp_tools() -> Value {
                     },
                     "body": {
                         "type": "string"
+                    },
+                    "replace": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Explicitly replace your existing unstarted queued ask or tell to this target (never auto-replaces without replace=true)."
+                    },
+                    "replace_id": {
+                        "type": "string",
+                        "pattern": "^\\S+$",
+                        "maxLength": 128,
+                        "description": "Optional specific pending message id to replace (implies replace=true; fails if that id already started delivery or changed)."
+                    }
+                }
+            }
+        },
+        {
+            "name": "cancel_task",
+            "description": "Cancel one of your own unstarted queued ask or tell messages by id or operation_id before host delivery starts. Cannot cancel another sender's tasks or items that have already started delivery.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "pattern": "^\\S+$",
+                        "maxLength": 128,
+                        "description": "Original message/ask id to cancel (mutually exclusive with operation_id)."
+                    },
+                    "operation_id": {
+                        "type": "string",
+                        "pattern": "^op_[0-9a-f]{32}$",
+                        "description": "Original operation_id to cancel (mutually exclusive with id)."
                     }
                 }
             }
@@ -580,7 +624,7 @@ pub const MANAGEMENT_TOOL_CATALOG: &[ManagementToolDescriptor] = &[
         name: "cancel_task",
         operation: ManagementOperation::CancelTask,
         min_scope: ManagementScope::Full,
-        implemented: false,
+        implemented: true,
         sensitive_on_ambiguous_origin: true,
     },
     ManagementToolDescriptor {
@@ -694,20 +738,50 @@ pub fn management_mcp_tools() -> Value {
     ])
 }
 
+/// Look up the JSON Schema object for an implemented management MCP tool by name (Issue #35/#40).
+pub fn management_tool_schema_by_name(name: &str) -> Option<Value> {
+    let baseline = management_mcp_tools();
+    if let Some(arr) = baseline.as_array() {
+        if let Some(found) = arr
+            .iter()
+            .find(|t| t.get("name").and_then(Value::as_str) == Some(name))
+        {
+            return Some(found.clone());
+        }
+    }
+    match name {
+        "cancel_task" => Some(json!({
+            "name": "cancel_task",
+            "description": "Cancel any unstarted queued task across workspace sessions by message/ask id or operation_id before host delivery starts. Refuses tasks that have already started delivery, have unknown outcome, or are running (use interrupt_agent instead).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "pattern": "^\\S+$",
+                        "maxLength": 128,
+                        "description": "Original task/message id to cancel (mutually exclusive with operation_id)."
+                    },
+                    "operation_id": {
+                        "type": "string",
+                        "pattern": "^op_[0-9a-f]{32}$",
+                        "description": "Original operation_id to cancel (mutually exclusive with id)."
+                    }
+                }
+            }
+        })),
+        _ => None,
+    }
+}
+
 /// Management MCP tools filtered by `scope` and currently implemented status (Issue #35; ADR 0005).
 /// Unimplemented tools from later Phase 3 tickets are NEVER advertised.
 pub fn management_mcp_tools_for_scope(scope: ManagementScope) -> Value {
     let visible = visible_management_tool_names_for_scope(scope);
-    let baseline = management_mcp_tools();
-    let baseline_arr = baseline.as_array().cloned().unwrap_or_default();
     let tools: Vec<Value> = visible
         .into_iter()
-        .filter_map(|name| {
-            baseline_arr
-                .iter()
-                .find(|t| t.get("name").and_then(Value::as_str) == Some(name))
-                .cloned()
-        })
+        .filter_map(management_tool_schema_by_name)
         .collect();
     Value::Array(tools)
 }
@@ -720,7 +794,23 @@ mod tests {
     fn ordinary_tools_include_me_list_presets_peek_answer_doctor_get_result_and_exclude_dsh() {
         let tools = ordinary_mcp_tools();
         let arr = tools.as_array().unwrap();
-        assert_eq!(arr.len(), 15);
+        assert_eq!(arr.len(), 16);
+        let cancel_task = arr.iter().find(|t| t["name"] == "cancel_task").unwrap();
+        assert_eq!(cancel_task["inputSchema"]["additionalProperties"], false);
+        assert_eq!(
+            cancel_task["inputSchema"]["properties"]["id"]["type"],
+            "string"
+        );
+        assert_eq!(
+            cancel_task["inputSchema"]["properties"]["operation_id"]["type"],
+            "string"
+        );
+        let tell = arr.iter().find(|t| t["name"] == "tell").unwrap();
+        assert_eq!(tell["inputSchema"]["properties"]["replace"]["type"], "boolean");
+        assert_eq!(
+            tell["inputSchema"]["properties"]["replace_id"]["type"],
+            "string"
+        );
         let steer = arr.iter().find(|t| t["name"] == "steer").unwrap();
         assert_eq!(steer["inputSchema"]["additionalProperties"], false);
         assert_eq!(steer["inputSchema"]["required"], json!(["child", "body"]));
@@ -798,6 +888,11 @@ mod tests {
         assert_eq!(
             ask["inputSchema"]["properties"]["wait_seconds"]["type"],
             "integer"
+        );
+        assert_eq!(ask["inputSchema"]["properties"]["replace"]["type"], "boolean");
+        assert_eq!(
+            ask["inputSchema"]["properties"]["replace_id"]["type"],
+            "string"
         );
         assert_eq!(
             ask["inputSchema"]["properties"]["wait_seconds"]["maximum"],
@@ -945,16 +1040,35 @@ mod tests {
     #[test]
     fn management_scope_gating_keeps_legacy_three_tools_and_never_advertises_unimplemented() {
         assert_eq!(MANAGEMENT_TOOL_CATALOG.len(), 13);
-        // Currently implemented set is strictly the 3 baseline tools; even `Full` never
-        // prematurely advertises unimplemented tools from #36-#43.
+        // LegacyBasic MUST ALWAYS remain strictly the 3 baseline tools; Full exposes ONLY the
+        // implemented Phase 3 tools (`cancel_task` from #40) and NEVER advertises unimplemented
+        // tools from #36-#38/#42/#43.
         assert_eq!(
             visible_management_tool_names_for_scope(ManagementScope::LegacyBasic),
             vec!["list_agents", "ask_agent", "get_result"]
         );
         assert_eq!(
             visible_management_tool_names_for_scope(ManagementScope::Full),
-            vec!["list_agents", "ask_agent", "get_result"]
+            vec!["list_agents", "ask_agent", "get_result", "cancel_task"]
         );
+        let full_schemas = management_mcp_tools_for_scope(ManagementScope::Full);
+        let full_arr = full_schemas.as_array().unwrap();
+        assert_eq!(full_arr.len(), 4);
+        let cancel = full_arr
+            .iter()
+            .find(|t| t["name"] == "cancel_task")
+            .unwrap();
+        assert_eq!(cancel["inputSchema"]["additionalProperties"], false);
+        assert_eq!(
+            cancel["inputSchema"]["properties"]["id"]["type"],
+            "string"
+        );
+        assert_eq!(
+            cancel["inputSchema"]["properties"]["operation_id"]["type"],
+            "string"
+        );
+        let legacy_schemas = management_mcp_tools_for_scope(ManagementScope::LegacyBasic);
+        assert_eq!(legacy_schemas.as_array().unwrap().len(), 3);
 
         // Once downstream Phase 3 tools are implemented, `LegacyBasic` MUST still expose ONLY
         // the original 3 tools while `Full` unlocks the implemented Phase 3 tools.

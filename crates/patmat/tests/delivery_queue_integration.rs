@@ -657,7 +657,12 @@ fn ac1_durable_enqueue_write_failure_crash_claim_and_lifecycle_observability() {
     assert_eq!(ask_a_j["data"]["queue_state"], "queued");
     assert_eq!(ask_a_j["data"]["defer_reason"], "input_not_empty");
 
-    let tell_a = sb.run_with_stdin(&["tell", "db", "--json"], &web_env, "AC1_TELL_A_BODY");
+    let other_env = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p3"),
+        ("HERDR_SOCKET_PATH", sock_s.as_str()),
+    ];
+    let tell_a = sb.run_with_stdin(&["tell", "db", "--json"], &other_env, "AC1_TELL_A_BODY");
     assert_eq!(tell_a.status.code(), Some(0));
     let tell_a_j: Value = serde_json::from_slice(&tell_a.stdout).unwrap();
     let tell_a_id = tell_a_j["data"]["id"].as_str().unwrap().to_string();
@@ -976,9 +981,39 @@ fn ac2_herdr_3state_screen_fixtures_hc_native_protection_and_concurrent_dual_tar
     assert_eq!(sb.hc_read_count(), 0);
 
     // 3. Concurrent dual-target isolation + strict per-target FIFO:
-    //    Hold `db` (`w1:p2`) with a draft and enqueue `[A1, A2, A3]`, while concurrently sending
-    //    `[B1, B2, B3]` to `other` (`w1:p3`). `other` MUST deliver all 3 immediately with zero delay,
-    //    and `db` MUST drain `[A1, A2, A3]` in exact FIFO order once cleared!
+    //    Seed two extra peers (`p4`, `p5`) so distinct ordinary senders enqueue `[A1, A2, A3]`
+    //    behind `db`'s draft (respecting #40 single-pending-slot-per-sender), while concurrently
+    //    sending `[B1, B2, B3]` to `other` (`w1:p3`). `other` MUST deliver all 3 immediately with
+    //    zero delay, and `db` MUST drain `[A1, A2, A3]` in exact FIFO order once cleared!
+    let mut five_agents = standard_herdr_three();
+    five_agents
+        .as_array_mut()
+        .unwrap()
+        .extend([
+            json!({
+                "pane_id":"w1:p4","name":"peer4","agent":"codex","agent_status":"idle",
+                "cwd":"/tmp/peer4","tab_id":"t4","state_change_seq":1,
+                "agent_session":{"value":"s-peer4"},
+                "tokens":{"name":"peer4","short":"四号"}
+            }),
+            json!({
+                "pane_id":"w1:p5","name":"peer5","agent":"codex","agent_status":"idle",
+                "cwd":"/tmp/peer5","tab_id":"t5","state_change_seq":1,
+                "agent_session":{"value":"s-peer5"},
+                "tokens":{"name":"peer5","short":"五号"}
+            }),
+        ]);
+    sb.seed_herdr_agents(five_agents);
+    let other_env = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p3"),
+        ("HERDR_SOCKET_PATH", sock_s.as_str()),
+    ];
+    let peer4_env = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p4"),
+        ("HERDR_SOCKET_PATH", sock_s.as_str()),
+    ];
     let draft_ansi = fs::read(fixtures_dir().join("codex_nonempty_cjk_multiline_draft.ansi")).unwrap();
     atomic_write(&sb.mock_state.join("screen_w1:p2"), &draft_ansi);
     let db_before = sb
@@ -987,21 +1022,25 @@ fn ac2_herdr_3state_screen_fixtures_hc_native_protection_and_concurrent_dual_tar
         .filter(|d| d["pane"] == "w1:p2")
         .count();
 
-    for (idx, body) in [(1, "FIFO_A1"), (2, "FIFO_A2"), (3, "FIFO_A3")] {
+    for (idx, body, sender_env) in [
+        (1, "FIFO_A1", &web_env),
+        (2, "FIFO_A2", &other_env),
+        (3, "FIFO_A3", &peer4_env),
+    ] {
         let out = if idx == 2 {
-            sb.run_with_stdin(&["tell", "db", "--json"], &web_env, body)
+            sb.run_with_stdin(&["tell", "db", "--json"], sender_env, body)
         } else {
-            sb.run_with_stdin(&["ask", "db", "-s", body, "--json"], &web_env, body)
+            sb.run_with_stdin(&["ask", "db", "-s", body, "--json"], sender_env, body)
         };
         assert_eq!(out.status.code(), Some(0));
         let j: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(j["data"]["delivery"], "queued");
     }
 
-    // Concurrently fire 3 sends to `other` (`w1:p3`) while `db` stays blocked on draft!
+    // Concurrently fire 3 sends to `other` (`w1:p3`) from 3 distinct peers while `db` stays blocked on draft!
     let barrier = Arc::new(Barrier::new(3));
     let mut handles = Vec::new();
-    for i in 1..=3 {
+    for (i, pane) in [(1, "w1:p1"), (2, "w1:p4"), (3, "w1:p5")] {
         let b = barrier.clone();
         let bin = sb.patmat_bin();
         let path_env = sb.path_env();
@@ -1022,7 +1061,7 @@ fn ac2_herdr_3state_screen_fixtures_hc_native_protection_and_concurrent_dual_tar
                 .env("PATMAT_STATE_DIR", state_dir)
                 .env("PATMAT_SOCKET", sock_path)
                 .env("HERDR_ENV", "1")
-                .env("HERDR_PANE_ID", "w1:p1")
+                .env("HERDR_PANE_ID", pane)
                 .env("HERDR_SOCKET_PATH", sock_env)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -1450,9 +1489,14 @@ fn ac4_unreachable_retention_confirmed_exit_same_name_reopen_and_delivery_unknow
         .as_str()
         .unwrap()
         .to_string();
+    let other_env = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p3"),
+        ("HERDR_SOCKET_PATH", sock_s.as_str()),
+    ];
     let tell_old = sb.run_with_stdin(
         &["tell", "db", "--json"],
-        &web_env,
+        &other_env,
         "AC4_NEVER_REDIRECT_TELL",
     );
     assert_eq!(tell_old.status.code(), Some(0));

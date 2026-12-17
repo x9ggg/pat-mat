@@ -1380,6 +1380,8 @@ fn ipc_hello_capabilities_bidirectional_compatibility_and_fail_closed() {
                                     defer_reason: None,
                                     last_attempt_at: None,
                                     target_paused_reason: None,
+                                    replaced_by: None,
+                                    cancel_reason: None,
                                 },
                                 error: None,
                             };

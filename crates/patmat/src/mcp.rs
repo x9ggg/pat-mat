@@ -34,7 +34,7 @@ use patmat_core::presets::{PresetScopeFilter, render_presets_text};
 use patmat_core::projection::{PEEK_MAX_LINES, PEEK_MIN_LINES, validate_peek_lines};
 use patmat_core::roster::RosterScope;
 use patmat_proto::{
-    AnswerArgs, AskArgs, CardArgs, ClientKind, DismissArgs, GetResultArgs,
+    AnswerArgs, AskArgs, CancelTaskArgs, CardArgs, ClientKind, DismissArgs, GetResultArgs,
     MAX_STOP_TIMEOUT_SECONDS, MAX_WAIT_SECONDS, ManagementAuth, PeekArgs, ReleaseReservationArgs,
     ReplyArgs, RequestRecord, SpawnArgs, SteerArgs, StopArgs, TellArgs, WhoArgs,
     management_mcp_tools_for_scope, management_tool_descriptor, ordinary_mcp_tools, rpc_code,
@@ -44,16 +44,17 @@ use patmat_proto::management_mcp_tools;
 use serde_json::{Map, Value, json};
 
 use crate::cli::{
-    call_answer, call_ask, call_card, call_dismiss, call_get_result, call_peek, call_presets,
-    call_release_reservation, call_reply, call_spawn, call_steer, call_stop, call_tell,
-    durable_ask_lookup_args, enrich_wait_error_for_known_ask, fetch_me, fetch_who,
-    format_who_output, lookup_durable_ask_record,
+    call_answer, call_ask_rich, call_cancel_task, call_card, call_dismiss, call_get_result,
+    call_peek, call_presets, call_release_reservation, call_reply, call_spawn, call_steer,
+    call_stop, call_tell_rich, durable_ask_lookup_args, enrich_wait_error_for_known_ask, fetch_me,
+    fetch_who, format_who_output, lookup_durable_ask_record,
 };
 use crate::client::{CancelToken, CancellableCall};
 use crate::doctor::{DoctorOptions, run_doctor};
 use crate::manage::{
-    DesktopMcpSession, call_desktop_ask_agent, call_desktop_get_result, call_desktop_list_agents,
-    desktop_mcp_auth_state, format_list_agents_text, format_manage_ask_line, read_credential_file,
+    DesktopMcpSession, call_desktop_ask_agent, call_desktop_cancel_task, call_desktop_get_result,
+    call_desktop_list_agents, desktop_mcp_auth_state, format_list_agents_text,
+    format_manage_ask_line, read_credential_file,
 };
 use crate::paths::RuntimePaths;
 use crate::sys::{RedactedLogEntry, append_redacted_log, is_write_fd_closed};
@@ -78,6 +79,7 @@ pub const ORDINARY_TOOL_NAMES: &[&str] = &[
     "reply",
     "get_result",
     "tell",
+    "cancel_task",
     "spawn",
     "steer",
     "stop",
@@ -89,6 +91,7 @@ pub const ORDINARY_TOOL_NAMES: &[&str] = &[
 ];
 
 /// Known Phase 1 management tools matching `patmat_proto::management_mcp_tools()` 1-to-1 (Q23).
+#[allow(dead_code)]
 pub const MANAGEMENT_TOOL_NAMES: &[&str] = &["list_agents", "ask_agent", "get_result"];
 
 /// Operating mode for the MCP stdio server (rulings Q13, Q22, Q23).
@@ -806,6 +809,7 @@ enum ParsedManagementTool {
     ListAgents,
     AskAgent { args: AskArgs, wait_seconds: u64 },
     GetResult(GetResultArgs),
+    CancelTask(CancelTaskArgs),
 }
 
 enum ParsedTool {
@@ -822,6 +826,7 @@ enum ParsedTool {
     Reply(ReplyArgs),
     GetResult(GetResultArgs),
     Tell(TellArgs),
+    CancelTask(CancelTaskArgs),
     Spawn {
         args: SpawnArgs,
         wait_seconds: u64,
@@ -916,7 +921,9 @@ fn prepare_management_tool_call(
         };
     };
     // Never advertise or accept unimplemented Phase 3 tools prematurely (#36-#43).
-    if !desc.implemented || !MANAGEMENT_TOOL_NAMES.contains(&desc.name) {
+    // Implemented Full-scope Phase 3 tools (e.g. `cancel_task`) pass here and are scope-enforced
+    // by daemon `authorize_management_operation` (legacy pairings get `NotAuthorized`).
+    if !desc.implemented {
         return PreparedCall::RpcError {
             code: rpc_code::INVALID_PARAMS,
             message: "unknown tool",
@@ -1308,6 +1315,8 @@ fn parse_tool_arguments(
             let mut subject: Option<String> = None;
             let mut body: Option<String> = None;
             let mut wait_seconds: u64 = 0;
+            let mut replace = false;
+            let mut replace_id: Option<String> = None;
             for (k, v) in map {
                 match k.as_str() {
                     "to" => match v.as_str() {
@@ -1345,6 +1354,32 @@ fn parse_tool_arguments(
                     "wait_seconds" => {
                         wait_seconds = parse_mcp_wait_seconds("ask", &v)?;
                     }
+                    "replace" => match v {
+                        Value::Null => {}
+                        Value::Bool(b) => replace = b,
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "ask: replace must be a boolean",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "replace_id" => match v {
+                        Value::Null => {}
+                        Value::String(s) if !s.is_empty() => {
+                            validate_opaque_id(&s)?;
+                            replace = true;
+                            replace_id = Some(s);
+                        }
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "ask: replace_id must be a non-empty string",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
                     other => {
                         return Err(PatmatError::new(
                             ErrorCode::InvalidArgument,
@@ -1367,7 +1402,13 @@ fn parse_tool_arguments(
                 );
             };
             Ok(ParsedTool::Ask {
-                args: AskArgs { to, subject, body },
+                args: AskArgs {
+                    to,
+                    subject,
+                    body,
+                    replace,
+                    replace_id,
+                },
                 wait_seconds,
             })
         }
@@ -1584,6 +1625,8 @@ fn parse_tool_arguments(
         "tell" => {
             let mut to: Option<String> = None;
             let mut body: Option<String> = None;
+            let mut replace = false;
+            let mut replace_id: Option<String> = None;
             for (k, v) in map {
                 match k.as_str() {
                     "to" => match v.as_str() {
@@ -1602,6 +1645,32 @@ fn parse_tool_arguments(
                             return Err(PatmatError::new(
                                 ErrorCode::InvalidArgument,
                                 "tell requires a string \"body\"",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "replace" => match v {
+                        Value::Null => {}
+                        Value::Bool(b) => replace = b,
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "tell: replace must be a boolean",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "replace_id" => match v {
+                        Value::Null => {}
+                        Value::String(s) if !s.is_empty() => {
+                            validate_opaque_id(&s)?;
+                            replace = true;
+                            replace_id = Some(s);
+                        }
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "tell: replace_id must be a non-empty string",
                             )
                             .with_stage("mcp"));
                         }
@@ -1627,7 +1696,76 @@ fn parse_tool_arguments(
                     PatmatError::new(ErrorCode::InvalidBody, "The body is empty").with_stage("mcp"),
                 );
             };
-            Ok(ParsedTool::Tell(TellArgs { to, body }))
+            Ok(ParsedTool::Tell(TellArgs {
+                to,
+                body,
+                replace,
+                replace_id,
+            }))
+        }
+        "cancel_task" => {
+            let mut id: Option<String> = None;
+            let mut operation_id: Option<String> = None;
+            for (k, v) in map {
+                match k.as_str() {
+                    "id" => match v {
+                        Value::Null => {}
+                        Value::String(s) if !s.is_empty() => id = Some(s),
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "cancel_task: id must be a non-empty string",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "operation_id" => match v {
+                        Value::Null => {}
+                        Value::String(s) if !s.is_empty() => operation_id = Some(s),
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "cancel_task: operation_id must be a non-empty string",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    other => {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("cancel_task: unknown argument {other}"),
+                        )
+                        .with_stage("mcp"));
+                    }
+                }
+            }
+            match (id.as_deref(), operation_id.as_deref()) {
+                (Some(req_id), None) => validate_opaque_id(req_id)?,
+                (None, Some(op_id)) => {
+                    if !is_id(IdKind::Operation, op_id) {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("cancel_task: invalid operation_id {op_id}"),
+                        )
+                        .with_stage("mcp"));
+                    }
+                }
+                (Some(_), Some(_)) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "cancel_task accepts either \"id\" or \"operation_id\", not both",
+                    )
+                    .with_stage("mcp"));
+                }
+                (None, None) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "cancel_task requires either \"id\" or \"operation_id\"",
+                    )
+                    .with_stage("mcp"));
+                }
+            }
+            Ok(ParsedTool::CancelTask(CancelTaskArgs { id, operation_id }))
         }
         "spawn" => {
             const ALLOWED: &[&str] = &[
@@ -2246,7 +2384,13 @@ fn parse_management_tool_arguments(
                 );
             };
             Ok(ParsedManagementTool::AskAgent {
-                args: AskArgs { to, subject, body },
+                args: AskArgs {
+                    to,
+                    subject,
+                    body,
+                    replace: false,
+                    replace_id: None,
+                },
                 wait_seconds,
             })
         }
@@ -2261,6 +2405,10 @@ fn parse_management_tool_arguments(
                 }
                 Ok(ParsedManagementTool::GetResult(args))
             }
+            _ => unreachable!(),
+        },
+        "cancel_task" => match parse_tool_arguments("cancel_task", map)? {
+            ParsedTool::CancelTask(args) => Ok(ParsedManagementTool::CancelTask(args)),
             _ => unreachable!(),
         },
         _ => Err(PatmatError::new(
@@ -2320,6 +2468,15 @@ fn execute_management_tool(call: ManagementToolCall, cancel: Option<&CancelToken
         }
         ParsedManagementTool::GetResult(args) => {
             run_mcp_manage_get_result(call.auth, args, None, cancel)
+        }
+        ParsedManagementTool::CancelTask(args) => {
+            match call_desktop_cancel_task(call.auth, args) {
+                Ok(res) => {
+                    let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                    ToolOutcome::ok(res.cli_line(), data, Vec::new())
+                }
+                Err(err) => ToolOutcome::err(&err),
+            }
         }
     }
 }
@@ -2411,10 +2568,15 @@ fn execute_ordinary_tool(call: OrdinaryToolCall, cancel: Option<&CancelToken>) -
             Err(err) => ToolOutcome::err(&err),
         },
         ParsedTool::Ask { args, wait_seconds } => {
-            let ask_res = match call_ask(ClientKind::Mcp, call.thread_override.clone(), args) {
+            let ask_res = match call_ask_rich(ClientKind::Mcp, call.thread_override.clone(), args) {
                 Ok(r) => r,
-                Err(err) => {
+                Err((err, pending_item)) => {
                     let err = err.normalized();
+                    if let Some(pending) = pending_item {
+                        let data = json!({ "existing": pending });
+                        let text = format!("{}\n{}", pending.render_text(), err.cli_text());
+                        return ToolOutcome::err_with_data(text, data, &err);
+                    }
                     // MF-19a / F9 / Q20 L1862: Match CLI `--json` parity by attaching the durable
                     // `RequestRecord` in `structuredContent.data` on exit 6/7 persisted failures.
                     // Phase 2 #27 AC2: for managed sub-agent turns (`turn.is_some()`), when
@@ -2454,7 +2616,12 @@ fn execute_ordinary_tool(call: OrdinaryToolCall, cancel: Option<&CancelToken>) -
             };
             if wait_seconds == 0 {
                 let text = append_mcp_warnings(ask_res.cli_line(), &ask_res.warnings);
-                let data = serde_json::to_value(&ask_res.record).unwrap_or(Value::Null);
+                let mut data = serde_json::to_value(&ask_res.record).unwrap_or(Value::Null);
+                if let Some(ref old_id) = ask_res.replaced_id {
+                    if let Some(obj) = data.as_object_mut() {
+                        obj.insert("replaced_id".to_string(), Value::String(old_id.clone()));
+                    }
+                }
                 return ToolOutcome::ok(text, data, ask_res.warnings);
             }
             let get_args = GetResultArgs {
@@ -2483,14 +2650,31 @@ fn execute_ordinary_tool(call: OrdinaryToolCall, cancel: Option<&CancelToken>) -
         ParsedTool::GetResult(args) => {
             run_mcp_get_result(call.thread_override, args, None, Vec::new(), cancel)
         }
-        ParsedTool::Tell(args) => match call_tell(ClientKind::Mcp, call.thread_override, args) {
+        ParsedTool::Tell(args) => match call_tell_rich(ClientKind::Mcp, call.thread_override, args)
+        {
             Ok(res) => {
                 let text = append_mcp_warnings(res.cli_line(), &res.warnings);
                 let data = serde_json::to_value(&res).unwrap_or(Value::Null);
                 ToolOutcome::ok(text, data, res.warnings)
             }
-            Err(err) => ToolOutcome::err(&err),
+            Err((err, pending_item)) => {
+                if let Some(pending) = pending_item {
+                    let data = json!({ "existing": pending });
+                    let text = format!("{}\n{}", pending.render_text(), err.cli_text());
+                    return ToolOutcome::err_with_data(text, data, &err);
+                }
+                ToolOutcome::err(&err)
+            }
         },
+        ParsedTool::CancelTask(args) => {
+            match call_cancel_task(ClientKind::Mcp, call.thread_override, args) {
+                Ok(res) => {
+                    let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                    ToolOutcome::ok(res.cli_line(), data, Vec::new())
+                }
+                Err(err) => ToolOutcome::err(&err),
+            }
+        }
         ParsedTool::Spawn { args, wait_seconds } => {
             if cancel.is_some_and(CancelToken::is_cancelled) {
                 return ToolOutcome::err(

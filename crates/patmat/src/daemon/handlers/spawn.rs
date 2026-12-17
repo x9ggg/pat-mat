@@ -2046,6 +2046,8 @@ fn deliver_initial_prompt_turn1(
             defer_reason: None,
             last_attempt_at: None,
             target_paused_reason: None,
+            replaced_by: None,
+            cancel_reason: None,
         };
 
         let ask_outcome_json = match stage_err.as_ref() {

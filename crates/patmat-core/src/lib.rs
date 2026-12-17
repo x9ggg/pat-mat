@@ -41,9 +41,12 @@ pub use projection::{
     WaitingOn,
 };
 pub use queue::{
-    DeliveryDeferReason, InputProtectionDecision, QueueItemState, QueueMessageKind,
-    QueueOriginClass, SendClaimState, SubagentBusyReason, classify_deferrable_host_rejection,
-    evaluate_target_input_protection, is_confirmed_target_gone_code,
+    CancelRejectionContext, DeliveryDeferReason, InputProtectionDecision, QueueItemState,
+    QueueMessageKind, QueueOriginClass, SendClaimState, SubagentBusyReason,
+    auth_scope_belongs_to_management_client, classify_deferrable_host_rejection,
+    classify_non_cancellable_state, evaluate_target_input_protection,
+    format_management_client_auth_scope, is_confirmed_target_gone_code,
+    is_ordinary_shared_slot_item, parse_management_client_auth_scope,
 };
 pub use readiness::{
     ContextInjectionStrategy, ContextInjectionSummary, StartupIdentityStage, StartupReadinessKind,

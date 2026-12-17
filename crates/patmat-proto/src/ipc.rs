@@ -65,6 +65,7 @@ pub enum Method {
     ManageRevoke,
     ListAgents,
     AskAgent,
+    CancelTask,
     Selftest,
 }
 
@@ -97,6 +98,7 @@ impl Method {
         Method::ManageRevoke,
         Method::ListAgents,
         Method::AskAgent,
+        Method::CancelTask,
         Method::Selftest,
     ];
 
@@ -129,6 +131,7 @@ impl Method {
             Method::ManageRevoke => "manage_revoke",
             Method::ListAgents => "list_agents",
             Method::AskAgent => "ask_agent",
+            Method::CancelTask => "cancel_task",
             Method::Selftest => "selftest",
         }
     }
@@ -182,6 +185,25 @@ impl RpcError {
             code: rpc_code::APPLICATION_ERROR,
             message: err.message.clone(),
             data: serde_json::to_value(err).ok(),
+        }
+    }
+
+    /// An application failure carrying the Q20 error object plus one structured extra payload
+    /// field (e.g. `pending_item` for `pending_slot_occupied`). Standard [`Self::into_patmat_error`]
+    /// continues to deserialize [`PatmatError`] cleanly while rich callers can read the extra field.
+    pub fn application_with_extra(
+        err: &PatmatError,
+        extra_key: &str,
+        extra_val: Value,
+    ) -> Self {
+        let mut data = serde_json::to_value(err).unwrap_or_else(|_| Value::Object(Default::default()));
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert(extra_key.to_string(), extra_val);
+        }
+        RpcError {
+            code: rpc_code::APPLICATION_ERROR,
+            message: err.message.clone(),
+            data: Some(data),
         }
     }
 
@@ -324,6 +346,10 @@ pub mod capability {
     /// Daemon supports per-target durable delivery queueing, crash-safe send claim, host-specific
     /// input protection, sub-agent busy reasons, and per-target pause on `delivery_unknown` (`#39`).
     pub const DELIVERY_QUEUE_V1: &str = "delivery.queue.v1";
+    /// Daemon supports ordinary shared pending-slot dedup & explicit replace (`ask`/`tell`),
+    /// atomic `cancel_task` (ordinary self-only + full management), and revocation-coupled queue
+    /// cancellation (`#40`).
+    pub const QUEUE_CONTROL_V1: &str = "delivery.queue_control.v1";
     /// Daemon enforces shared Phase 3 management provenance/scope authorization, per-client
     /// legacy-to-full desktop upgrade (`Method::ManageUpgrade`), ambiguous-provenance local
     /// confirmation, and enriched per-session `list_agents` discovery (`#35`).
@@ -359,6 +385,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     capability::PEEK_AND_PROGRESS_V1,
     capability::MANAGED_ANSWER_V1,
     capability::DELIVERY_QUEUE_V1,
+    capability::QUEUE_CONTROL_V1,
     capability::MANAGEMENT_PHASE3_AUTH_V1,
     capability::MANAGEMENT_CLI_SESSION_V1,
     capability::MANAGEMENT_DESKTOP_PLAN_V1,
@@ -442,6 +469,10 @@ pub struct OrdinaryParams<A> {
 
 fn is_false(v: &bool) -> bool {
     !*v
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 fn is_default_scope(scope: &RosterScope) -> bool {
@@ -881,12 +912,65 @@ impl CardResult {
     }
 }
 
-/// Arguments for the `tell` IPC method (Issue #7; rulings Q13, Q14, Q17, Q19).
+/// Summary of an existing unstarted pending item occupying the caller's single ordinary pending
+/// slot (`ask` / `tell`) to a target (Phase 3 Issue #40 AC1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingSlotInfo {
+    pub id: String,
+    pub operation_id: String,
+    pub message_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    pub body: String,
+    pub target_instance_id: String,
+    pub target_address: String,
+    pub queue_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defer_reason: Option<String>,
+    pub created_at: i64,
+    pub waited_ms: i64,
+    pub waited_display: String,
+}
+
+impl PendingSlotInfo {
+    /// Human-readable summary showing original id, kind, waited duration, optional subject, and
+    /// full original content so the sender can decide whether to replace or cancel it.
+    pub fn render_text(&self) -> String {
+        let mut lines = vec![format!(
+            "Existing queued {} {} → {} (waited: {}{}):",
+            self.message_kind,
+            self.id,
+            self.target_address,
+            self.waited_display,
+            self.defer_reason
+                .as_deref()
+                .map(|r| format!(", reason: {r}"))
+                .unwrap_or_default()
+        )];
+        if let Some(subj) = self.subject.as_deref().filter(|s| !s.is_empty()) {
+            lines.push(format!("subject: {subj}"));
+        }
+        lines.push(format!("content:\n{}", self.body));
+        lines.join("\n")
+    }
+}
+
+/// Arguments for the `tell` IPC method (Issue #7; rulings Q13, Q14, Q17, Q19; extended in #40).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TellArgs {
     pub to: String,
     pub body: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub replace: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_id: Option<String>,
+}
+
+impl TellArgs {
+    pub fn requires_queue_control_cap(&self) -> bool {
+        self.replace || self.replace_id.is_some()
+    }
 }
 
 /// Result of the `tell` IPC method.
@@ -906,7 +990,7 @@ pub struct TellResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// Durable per-target queue state (`queued`, `sending`, `delivered`, `failed`,
-    /// `delivery_unknown`, `ended_target_gone`, #39).
+    /// `delivery_unknown`, `cancelled`, `replaced`, `ended_target_gone`, #39/#40).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_state: Option<String>,
     /// Canonical screen-text-free reason this notice was deferred while queued (#39).
@@ -918,26 +1002,33 @@ pub struct TellResult {
     /// Set when the target's queue is paused (e.g. `delivery_unknown`, #39 AC4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_paused_reason: Option<String>,
+    /// Set when this `tell` explicitly replaced a previous unstarted queued message (#40).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_id: Option<String>,
 }
 
 impl TellResult {
     /// Baseline one-line confirmation printed by `patmat tell` (distinguishes delivered vs queued).
     pub fn cli_line(&self) -> String {
+        let rep_suffix = match self.replaced_id.as_deref() {
+            Some(old) if !old.is_empty() => format!(" [replaced {old}]"),
+            _ => String::new(),
+        };
         if self.delivery == "queued" {
             let reason_suffix = match self.defer_reason.as_deref() {
                 Some(r) if !r.is_empty() => format!(" ({r})"),
                 _ => String::new(),
             };
             return format!(
-                "Queued tell {} → {}{}. Will deliver automatically when target is safe idle.",
-                self.id, self.to_brief, reason_suffix
+                "Queued tell {} → {}{}{}. Will deliver automatically when target is safe idle.",
+                self.id, self.to_brief, rep_suffix, reason_suffix
             );
         }
-        format!("Delivered tell {} → {}.", self.id, self.to_brief)
+        format!("Delivered tell {} → {}{}.", self.id, self.to_brief, rep_suffix)
     }
 }
 
-/// Arguments for the `ask` IPC method (Issue #8; rulings Q5, Q8, Q14, Q16, Q19).
+/// Arguments for the `ask` IPC method (Issue #8; rulings Q5, Q8, Q14, Q16, Q19; extended in #40).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AskArgs {
@@ -945,6 +1036,16 @@ pub struct AskArgs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
     pub body: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub replace: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_id: Option<String>,
+}
+
+impl AskArgs {
+    pub fn requires_queue_control_cap(&self) -> bool {
+        self.replace || self.replace_id.is_some()
+    }
 }
 
 /// Arguments for the `reply` IPC method (Issue #8; rulings Q15, Q18, Q19, Q29).
@@ -1042,9 +1143,15 @@ pub struct RequestRecord {
     /// Set when the target's queue is paused (e.g. `delivery_unknown`, #39 AC4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_paused_reason: Option<String>,
+    /// Replacement message ID when this queued request was explicitly replaced before delivery (#40).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_by: Option<String>,
+    /// Cancellation reason when this queued request was cancelled before delivery (#40).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_reason: Option<String>,
 }
 
-/// Result returned by the `ask` IPC method (Issue #8; rulings Q16, Q20).
+/// Result returned by the `ask` IPC method (Issue #8; rulings Q16, Q20; extended in #40).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AskResult {
     #[serde(flatten)]
@@ -1052,6 +1159,9 @@ pub struct AskResult {
     pub to_brief: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Set when this `ask` explicitly replaced a previous unstarted queued message (#40).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_id: Option<String>,
 }
 
 impl AskResult {
@@ -1061,19 +1171,23 @@ impl AskResult {
             Some(turn) => format!(" [turn {turn}]"),
             None => String::new(),
         };
+        let rep_suffix = match self.replaced_id.as_deref() {
+            Some(old) if !old.is_empty() => format!(" [replaced {old}]"),
+            _ => String::new(),
+        };
         if self.record.delivery == "queued" {
             let reason_suffix = match self.record.defer_reason.as_deref() {
                 Some(r) if !r.is_empty() => format!(" ({r})"),
                 _ => String::new(),
             };
             return format!(
-                "Queued ask {} → {}{}{}. Will deliver automatically when target is safe idle; inspect with \"patmat result {}\".",
-                self.record.id, self.to_brief, turn_suffix, reason_suffix, self.record.id
+                "Queued ask {} → {}{}{}{}. Will deliver automatically when target is safe idle; inspect with \"patmat result {}\".",
+                self.record.id, self.to_brief, turn_suffix, rep_suffix, reason_suffix, self.record.id
             );
         }
         format!(
-            "Delivered ask {} → {}{}. The reply will come back into this conversation as a new message starting with \"[pat&mat reply {}]\".",
-            self.record.id, self.to_brief, turn_suffix, self.record.id
+            "Delivered ask {} → {}{}{}. The reply will come back into this conversation as a new message starting with \"[pat&mat reply {}]\".",
+            self.record.id, self.to_brief, turn_suffix, rep_suffix, self.record.id
         )
     }
 }
@@ -1203,9 +1317,18 @@ impl RequestRecord {
         }
         if self.defer_reason.is_some()
             || self.target_paused_reason.is_some()
+            || self.replaced_by.is_some()
+            || self.cancel_reason.is_some()
             || matches!(
                 self.queue_state.as_deref(),
-                Some("queued" | "sending" | "ended_target_gone" | "delivery_unknown")
+                Some(
+                    "queued"
+                        | "sending"
+                        | "cancelled"
+                        | "replaced"
+                        | "ended_target_gone"
+                        | "delivery_unknown"
+                )
             )
         {
             let mut qparts = Vec::new();
@@ -1217,6 +1340,12 @@ impl RequestRecord {
             }
             if let Some(ref pr) = self.target_paused_reason {
                 qparts.push(format!("target_paused: {pr}"));
+            }
+            if let Some(ref rb) = self.replaced_by {
+                qparts.push(format!("replaced_by: {rb}"));
+            }
+            if let Some(ref cr) = self.cancel_reason {
+                qparts.push(format!("cancel_reason: {cr}"));
             }
             if !qparts.is_empty() {
                 lines.push(qparts.join("  "));
@@ -2241,6 +2370,59 @@ pub enum ManageCliOperation {
     Pair { args: ManagePairArgs },
     Upgrade { args: ManageUpgradeArgs },
     Revoke { args: ManageRevokeArgs },
+    CancelTask { args: CancelTaskArgs },
+}
+
+/// Arguments for `cancel_task` (ordinary senders may cancel ONLY their own unstarted items;
+/// full management callers may cancel ANY unstarted item; Phase 3 Issue #40).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancelTaskArgs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+}
+
+/// Parameters for management `cancel_task` RPC (`ManageCli` / `ManageMcp`, Phase 3 Issue #40).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManageCancelTaskParams {
+    pub operation_id: String,
+    pub auth: ManagementAuth,
+    pub args: CancelTaskArgs,
+}
+
+/// Result returned by `cancel_task` when an unstarted queued task was atomically cancelled.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelTaskResult {
+    pub id: String,
+    pub operation_id: String,
+    pub message_kind: String,
+    pub origin_class: String,
+    pub from_type: String,
+    pub from_id: String,
+    pub target_host: HostKind,
+    pub target_session_id: String,
+    pub target_instance_id: String,
+    pub target_address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    pub delivery: String,
+    pub queue_state: String,
+    pub claim_state: String,
+    pub cancelled_at: i64,
+    pub cancelled_by: String,
+    pub reason: String,
+}
+
+impl CancelTaskResult {
+    pub fn cli_line(&self) -> String {
+        format!(
+            "Cancelled queued {} {} → {} (confirmed not delivered).",
+            self.message_kind, self.id, self.target_address
+        )
+    }
 }
 
 /// Parameters for `manage_authorize` (rulings Q21, Q22, Phase 3 #35).
@@ -2474,6 +2656,12 @@ pub struct ManageRevokeResult {
     pub revoked_at: i64,
     pub disconnected_connections: usize,
     pub credential_removed: bool,
+    /// Number of unstarted `queued` tasks belonging to this pairing cancelled atomically (#40).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub cancelled_tasks: usize,
+    /// IDs of unstarted `queued` tasks cancelled atomically during revocation (#40).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cancelled_task_ids: Vec<String>,
 }
 
 /// Parameters for `list_agents` (rulings Q23).

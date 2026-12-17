@@ -560,6 +560,272 @@ impl SubagentBusyReason {
     }
 }
 
+/// True iff a queue item participates in the ordinary single-pending-slot rule between one sender
+/// agent instance and one target instance across `ask` and `tell` (Issue #40 AC1; ADR 0008).
+///
+/// Management instructions (`origin_class == Management`) and system / reply notifications
+/// (`origin_class == System` or `message_kind == ReplyNotification`) NEVER occupy or collide
+/// with this ordinary pending slot.
+pub fn is_ordinary_shared_slot_item(
+    from_type: &str,
+    origin_class: QueueOriginClass,
+    message_kind: QueueMessageKind,
+) -> bool {
+    from_type == "agent"
+        && matches!(origin_class, QueueOriginClass::Peer | QueueOriginClass::Parent)
+        && matches!(message_kind, QueueMessageKind::Ask | QueueMessageKind::Tell)
+}
+
+/// Format a generation-bound desktop management `auth_scope` tying queued items to one exact
+/// `(client_id, paired_at)` pairing authorization (Issue #40 AC3/AC4; ADR 0005 Q14).
+pub fn format_management_client_auth_scope(client_id: &str, paired_at: i64) -> String {
+    format!("management_client:{client_id}:{paired_at}")
+}
+
+/// Parse a desktop management `auth_scope`, supporting both generation-bound
+/// `management_client:<client_id>:<paired_at>` and legacy `management_client:<client_id>`.
+pub fn parse_management_client_auth_scope(auth_scope: &str) -> Option<(&str, Option<i64>)> {
+    let rest = auth_scope.strip_prefix("management_client:")?;
+    if rest.is_empty() {
+        return None;
+    }
+    if let Some((cid, gen_raw)) = rest.rsplit_once(':') {
+        if !cid.is_empty() {
+            if let Ok(paired_at) = gen_raw.parse::<i64>() {
+                return Some((cid, Some(paired_at)));
+            }
+        }
+    }
+    Some((rest, None))
+}
+
+/// True iff `auth_scope` belongs to the desktop management pairing for `client_id`.
+pub fn auth_scope_belongs_to_management_client(auth_scope: &str, client_id: &str) -> bool {
+    parse_management_client_auth_scope(auth_scope).is_some_and(|(cid, _)| cid == client_id)
+}
+
+/// Context for classifying why an existing item can no longer be cancelled or replaced
+/// (Issue #40 AC2; ADR 0008).
+#[derive(Clone, Debug)]
+pub struct CancelRejectionContext<'a> {
+    pub message_id: &'a str,
+    pub operation_id: &'a str,
+    pub target_host: HostKind,
+    pub target_address: &'a str,
+    pub state: QueueItemState,
+    pub claim_state: SendClaimState,
+    pub has_reply: bool,
+    pub turn_state: Option<ManagedTurnState>,
+    pub is_management_caller: bool,
+    pub is_parent_target: bool,
+    pub is_replace_attempt: bool,
+    pub replaced_by: Option<&'a str>,
+    pub cancel_reason: Option<&'a str>,
+}
+
+/// Build the canonical, truthful [`PatmatError`] when cancel or replace is refused because an
+/// item is no longer `queued` (Issue #40 AC2).
+///
+/// Guarantees:
+/// - Once delivery started (`sending`), outcome is unknown (`delivery_unknown`), or the task is
+///   running (`delivered` without completion), NEVER claims the item was cancelled/replaced,
+///   ALWAYS sets `retry_safe = false` and accurate `delivery`, and guides the caller to interrupt
+///   when running.
+pub fn classify_non_cancellable_state(ctx: &CancelRejectionContext<'_>) -> PatmatError {
+    let action = if ctx.is_replace_attempt {
+        "replace"
+    } else {
+        "cancel"
+    };
+    let action_past = if ctx.is_replace_attempt {
+        "replaced"
+    } else {
+        "cancelled"
+    };
+
+    let (message, delivery, recovery, next_step) = match ctx.state {
+        QueueItemState::Sending => {
+            let guide = if ctx.is_management_caller {
+                format!(
+                    "Delivery of {} to {} has already started (state: sending); check status with `patmat manage result {}` and interrupt the target (`interrupt_agent`) if it is running.",
+                    ctx.message_id, ctx.target_address, ctx.message_id
+                )
+            } else if ctx.is_parent_target {
+                format!(
+                    "Delivery of {} to {} has already started (state: sending); check status with `patmat result {}` and use `patmat stop` if it begins running.",
+                    ctx.message_id, ctx.target_address, ctx.message_id
+                )
+            } else {
+                format!(
+                    "Delivery of {} to {} has already started (state: sending); check status with `patmat result {}` instead of resending.",
+                    ctx.message_id, ctx.target_address, ctx.message_id
+                )
+            };
+            (
+                format!(
+                    "Cannot {action} {}: delivery to {} has already started (not {action_past}).",
+                    ctx.message_id, ctx.target_address
+                ),
+                DeliveryCertainty::Sending,
+                ErrorRecovery::NeedsUser,
+                guide,
+            )
+        }
+        QueueItemState::DeliveryUnknown => {
+            let guide = if ctx.is_management_caller {
+                format!(
+                    "Delivery outcome for {} on {} is unknown and the target queue is paused; inspect the target and resolve via `resolve_delivery` before acting.",
+                    ctx.message_id, ctx.target_address
+                )
+            } else {
+                format!(
+                    "Delivery outcome for {} on {} is unknown and the target queue is paused; inspect with `patmat result {}` and ask a management entry to resolve it.",
+                    ctx.message_id, ctx.target_address, ctx.message_id
+                )
+            };
+            (
+                format!(
+                    "Cannot {action} {}: delivery outcome on {} is unknown (not {action_past}).",
+                    ctx.message_id, ctx.target_address
+                ),
+                DeliveryCertainty::Unknown,
+                ErrorRecovery::NeedsUser,
+                guide,
+            )
+        }
+        QueueItemState::Delivered => {
+            let finished = ctx.has_reply || ctx.turn_state == Some(ManagedTurnState::Closed);
+            if finished {
+                (
+                    format!(
+                        "Cannot {action} {}: task on {} was already delivered and completed (not {action_past}).",
+                        ctx.message_id, ctx.target_address
+                    ),
+                    DeliveryCertainty::Delivered,
+                    ErrorRecovery::Terminal,
+                    format!(
+                        "Inspect the completed record with `{}`.",
+                        if ctx.is_management_caller {
+                            format!("patmat manage result {}", ctx.message_id)
+                        } else {
+                            format!("patmat result {}", ctx.message_id)
+                        }
+                    ),
+                )
+            } else {
+                let interrupt_guide = if ctx.is_management_caller {
+                    format!(
+                        "Task {} on {} is already delivered and running; cannot {action} after delivery. Interrupt the active turn with `interrupt_agent` (or inspect with `patmat manage result {}`).",
+                        ctx.message_id, ctx.target_address, ctx.message_id
+                    )
+                } else if ctx.is_parent_target {
+                    format!(
+                        "Task {} on {} is already delivered and running; cannot {action} after delivery. Interrupt the sub-agent turn with `patmat stop` (or inspect with `patmat result {}`).",
+                        ctx.message_id, ctx.target_address, ctx.message_id
+                    )
+                } else {
+                    format!(
+                        "Task {} on {} is already delivered and running; cannot {action} after delivery. Wait for the reply (`patmat result {}`) or interrupt the target via management (`interrupt_agent`).",
+                        ctx.message_id, ctx.target_address, ctx.message_id
+                    )
+                };
+                (
+                    format!(
+                        "Cannot {action} {}: task on {} was already delivered and is running (not {action_past}); interrupt the running turn instead.",
+                        ctx.message_id, ctx.target_address
+                    ),
+                    DeliveryCertainty::Delivered,
+                    ErrorRecovery::NeedsUser,
+                    interrupt_guide,
+                )
+            }
+        }
+        QueueItemState::Cancelled => {
+            let reason_part = match ctx.cancel_reason {
+                Some("credential_revoked") => " (pairing revoked)",
+                Some(r) if !r.is_empty() => r,
+                _ => "",
+            };
+            let suffix = if reason_part.starts_with(' ') || reason_part.is_empty() {
+                reason_part.to_string()
+            } else {
+                format!(" ({reason_part})")
+            };
+            (
+                format!(
+                    "Cannot {action} {}: task was already cancelled before delivery{suffix}.",
+                    ctx.message_id
+                ),
+                DeliveryCertainty::Failed,
+                ErrorRecovery::Terminal,
+                format!(
+                    "Original task {} is confirmed not delivered (cancelled).",
+                    ctx.message_id
+                ),
+            )
+        }
+        QueueItemState::Replaced => {
+            let rep_part = ctx
+                .replaced_by
+                .map(|id| format!(" by {id}"))
+                .unwrap_or_default();
+            let next = match ctx.replaced_by {
+                Some(id) => format!(
+                    "Task {} was already replaced by {id}; operate on {id} instead.",
+                    ctx.message_id
+                ),
+                None => format!(
+                    "Task {} was already replaced before delivery.",
+                    ctx.message_id
+                ),
+            };
+            (
+                format!(
+                    "Cannot {action} {}: task was already replaced{rep_part} before delivery.",
+                    ctx.message_id
+                ),
+                DeliveryCertainty::Failed,
+                ErrorRecovery::Terminal,
+                next,
+            )
+        }
+        QueueItemState::Failed | QueueItemState::EndedTargetGone => (
+            format!(
+                "Cannot {action} {}: task already ended ({}) before delivery.",
+                ctx.message_id,
+                ctx.state.as_str()
+            ),
+            DeliveryCertainty::Failed,
+            ErrorRecovery::Terminal,
+            format!(
+                "Task {} already terminated ({}); inspect with `patmat result {}`.",
+                ctx.message_id,
+                ctx.state.as_str(),
+                ctx.message_id
+            ),
+        ),
+        QueueItemState::Queued => (
+            format!("Cannot {action} {}: unexpected queued state.", ctx.message_id),
+            DeliveryCertainty::Queued,
+            ErrorRecovery::NeedsUser,
+            "Retry the operation.".to_string(),
+        ),
+    };
+
+    let _ = ctx.claim_state;
+    PatmatError::new(ErrorCode::CannotCancel, message)
+        .with_stage("queue")
+        .with_host(ctx.target_host.as_str())
+        .with_target(ctx.target_address)
+        .with_request_id(ctx.message_id)
+        .with_operation_id(ctx.operation_id)
+        .with_delivery(delivery)
+        .with_recovery(recovery)
+        .with_retry_safe(false)
+        .with_next_step(next_step)
+        .normalized()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -759,5 +1025,108 @@ mod tests {
             qerr.request_id(),
             Some("mgr-0123456789abcdef0123456789abcdef")
         );
+    }
+
+    #[test]
+    fn ordinary_slot_and_management_auth_scope_helpers_enforce_boundaries() {
+        assert!(is_ordinary_shared_slot_item(
+            "agent",
+            QueueOriginClass::Peer,
+            QueueMessageKind::Ask
+        ));
+        assert!(is_ordinary_shared_slot_item(
+            "agent",
+            QueueOriginClass::Peer,
+            QueueMessageKind::Tell
+        ));
+        assert!(is_ordinary_shared_slot_item(
+            "agent",
+            QueueOriginClass::Parent,
+            QueueMessageKind::Ask
+        ));
+        assert!(!is_ordinary_shared_slot_item(
+            "management",
+            QueueOriginClass::Management,
+            QueueMessageKind::Ask
+        ));
+        assert!(!is_ordinary_shared_slot_item(
+            "system",
+            QueueOriginClass::System,
+            QueueMessageKind::ReplyNotification
+        ));
+
+        let scope = format_management_client_auth_scope("claude-desktop", 1_700_000_000_000);
+        assert_eq!(scope, "management_client:claude-desktop:1700000000000");
+        assert_eq!(
+            parse_management_client_auth_scope(&scope),
+            Some(("claude-desktop", Some(1_700_000_000_000)))
+        );
+        assert_eq!(
+            parse_management_client_auth_scope("management_client:codex-desktop"),
+            Some(("codex-desktop", None))
+        );
+        assert!(auth_scope_belongs_to_management_client(
+            &scope,
+            "claude-desktop"
+        ));
+        assert!(!auth_scope_belongs_to_management_client(
+            &scope,
+            "codex-desktop"
+        ));
+        assert!(!auth_scope_belongs_to_management_client(
+            "management_cli:mgr:cli:501",
+            "claude-desktop"
+        ));
+    }
+
+    #[test]
+    fn non_cancellable_states_never_claim_cancelled_and_guide_interrupt_when_running() {
+        let base = CancelRejectionContext {
+            message_id: "web-0123456789abcdef0123456789abcdef",
+            operation_id: "op_0123456789abcdef0123456789abcdef",
+            target_host: HostKind::Herdr,
+            target_address: "db@w1:p2",
+            state: QueueItemState::Sending,
+            claim_state: SendClaimState::Claimed,
+            has_reply: false,
+            turn_state: None,
+            is_management_caller: true,
+            is_parent_target: false,
+            is_replace_attempt: false,
+            replaced_by: None,
+            cancel_reason: None,
+        };
+        let e_send = classify_non_cancellable_state(&base);
+        assert_eq!(e_send.code, ErrorCode::CannotCancel);
+        assert_eq!(e_send.delivery, Some(DeliveryCertainty::Sending));
+        assert!(!e_send.retry_safe);
+        assert!(e_send.message.contains("already started"));
+
+        let e_unk = classify_non_cancellable_state(&CancelRejectionContext {
+            state: QueueItemState::DeliveryUnknown,
+            claim_state: SendClaimState::UncertainSent,
+            ..base.clone()
+        });
+        assert_eq!(e_unk.delivery, Some(DeliveryCertainty::Unknown));
+        assert!(!e_unk.retry_safe);
+        assert!(e_unk.next_step.as_deref().unwrap().contains("resolve_delivery"));
+
+        let e_run = classify_non_cancellable_state(&CancelRejectionContext {
+            state: QueueItemState::Delivered,
+            claim_state: SendClaimState::Sent,
+            ..base.clone()
+        });
+        assert_eq!(e_run.delivery, Some(DeliveryCertainty::Delivered));
+        assert!(e_run.message.contains("interrupt"));
+        assert!(e_run.next_step.as_deref().unwrap().contains("interrupt_agent"));
+
+        let e_parent_run = classify_non_cancellable_state(&CancelRejectionContext {
+            state: QueueItemState::Delivered,
+            claim_state: SendClaimState::Sent,
+            is_management_caller: false,
+            is_parent_target: true,
+            ..base
+        });
+        assert!(e_parent_run.next_step.as_deref().unwrap().contains("patmat stop"));
     }
 }

@@ -194,5 +194,10 @@ pub fn derive_result_status(p: &PersistedAskRecord) -> Option<String> {
     if p.turn_state == Some(ManagedTurnState::AwaitingReply) {
         return Some("no_reply".to_string());
     }
-    None
+    match p.queue_state.as_deref() {
+        Some("replaced") => Some("replaced".to_string()),
+        Some("cancelled") => Some("cancelled".to_string()),
+        Some("ended_target_gone") => Some("target_gone".to_string()),
+        _ => None,
+    }
 }

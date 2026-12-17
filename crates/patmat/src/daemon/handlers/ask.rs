@@ -19,17 +19,20 @@ use patmat_core::evidence::{
     AcceptanceState, AnswerState, DeliveryState, ExecutionState, ManagedTurnState,
 };
 use patmat_core::identity::{CallerClaims, HostKind, Incarnation};
-use patmat_core::ids::{IdKind, derive_message_prefix, format_message_id, is_id};
-use patmat_core::queue::{QueueItemState, QueueMessageKind, QueueOriginClass};
+use patmat_core::ids::{
+    IdKind, derive_message_prefix, format_message_id, is_id, validate_opaque_id,
+};
+use patmat_core::queue::{QueueItemState, QueueMessageKind, QueueOriginClass, SubagentBusyReason};
 use patmat_core::readiness::compose_first_prompt_body;
 use patmat_host::herdr::herdr_codex_spawn_terminal_incarnation;
 use patmat_host::{CardPatch, HostAdapter, HostAddress, HostAgent, VerifiedInstance, WorkspaceSession};
 use patmat_proto::{
-    AskArgs, AskFromInfo, AskResult, AskToInfo, ClientKind, OrdinaryParams, RequestRecord,
-    RpcError, rpc_code,
+    AskArgs, AskFromInfo, AskResult, AskToInfo, ClientKind, OrdinaryParams, PendingSlotInfo,
+    RequestRecord, RpcError, rpc_code,
 };
 use patmat_store::{
-    AskAdmission, InstanceRecord, NewAskParams, OperationReservation, QueueEnqueueMeta,
+    ExistingPendingSlot, InstanceRecord, NewAskParams, OperationReservation, PendingSlotPolicy,
+    QueueEnqueueMeta, QueuedAskAdmission,
 };
 use serde_json::Value;
 
@@ -294,6 +297,54 @@ pub(crate) fn classify_deliver_err_certainty(err: &PatmatError) -> DeliveryState
     DeliveryState::Unknown
 }
 
+/// Build the canonical `PendingSlotOccupied` RPC error carrying the structured `pending_item`
+/// snapshot (`id`, `kind`, `subject`, `body`, `created_at`, `waited_ms`, `defer_reason`) so both
+/// CLI and MCP callers see the untouched existing pending message without mutating it (#40 AC1).
+pub(crate) fn pending_slot_occupied_rpc_error(
+    existing: &ExistingPendingSlot,
+    host: HostKind,
+) -> RpcError {
+    let info = PendingSlotInfo {
+        id: existing.message_id.clone(),
+        operation_id: existing.operation_id.clone(),
+        message_kind: existing.message_kind.as_str().to_string(),
+        subject: existing.subject.clone(),
+        body: existing.body.clone(),
+        target_instance_id: existing.target_instance_id.clone(),
+        target_address: existing.target_address.clone(),
+        queue_state: QueueItemState::Queued.as_str().to_string(),
+        defer_reason: existing.defer_reason.map(|r| r.as_str().to_string()),
+        created_at: existing.created_at,
+        waited_ms: existing.waited_ms,
+        waited_display: patmat_core::projection::format_elapsed_compact(existing.waited_ms),
+    };
+    let waited_secs = existing.waited_ms / 1000;
+    let err = PatmatError::new(
+        ErrorCode::PendingSlotOccupied,
+        format!(
+            "You already have a pending queued {} {} to {} (waited {}s); existing message was left unchanged. Pass --replace (or --replace-id {}) to replace it, or cancel it with `patmat cancel {}`.",
+            existing.message_kind.as_str(),
+            existing.message_id,
+            existing.target_address,
+            waited_secs,
+            existing.message_id,
+            existing.message_id,
+        ),
+    )
+    .with_stage("admission")
+    .with_host(host.as_str())
+    .with_target(&existing.target_address)
+    .with_request_id(&existing.message_id)
+    .with_operation_id(&existing.operation_id)
+    .with_next_step(format!(
+        "Pass --replace (or --replace-id {}) to overwrite it, or run `patmat cancel {}` first.",
+        existing.message_id, existing.message_id
+    ))
+    .normalized();
+    let extra = serde_json::to_value(&info).unwrap_or(Value::Null);
+    RpcError::application_with_extra(&err, "pending_item", extra)
+}
+
 pub fn handle_ask(
     state: &DaemonState,
     client_kind: ClientKind,
@@ -325,6 +376,10 @@ pub fn handle_ask(
             )
             .with_stage("admission"),
         ));
+    }
+
+    if let Some(replace_id) = parsed.args.replace_id.as_deref() {
+        validate_opaque_id(replace_id).map_err(|e| RpcError::application(&e))?;
     }
 
     let Some(host_kind) = parsed.caller.host else {
@@ -768,9 +823,27 @@ pub fn handle_ask(
                 .check_subagent_busy(&target_inst.instance_id)
                 .map_err(|e| RpcError::application(&e))?
             {
-                return Err(RpcError::application(
-                    &busy.into_error(&parsed.args.to, Some(host_kind)),
-                ));
+                let is_own_queued_turn = match &busy {
+                    SubagentBusyReason::OpenTurn {
+                        ask_id,
+                        initiator_type,
+                        initiator_id,
+                        ..
+                    } if initiator_type == "agent" && initiator_id == &caller_inst.instance_id => {
+                        store
+                            .get_queue_item(ask_id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|it| it.state == QueueItemState::Queued)
+                    }
+                    _ => false,
+                };
+                let explicit_replace = parsed.args.replace || parsed.args.replace_id.is_some();
+                if !is_own_queued_turn && !explicit_replace {
+                    return Err(RpcError::application(
+                        &busy.into_error(&parsed.args.to, Some(host_kind)),
+                    ));
+                }
             }
         }
         is_child
@@ -934,52 +1007,96 @@ pub fn handle_ask(
         target_display: &target_display,
         subject: Some(&stored_subject),
     };
+    let slot_policy = PendingSlotPolicy {
+        enforce_ordinary_slot: true,
+        replace: parsed.args.replace || parsed.args.replace_id.is_some(),
+        replace_id: parsed.args.replace_id.as_deref(),
+    };
+    #[cfg(feature = "test-support")]
+    let inject_replace_fault = slot_policy.replace
+        && crate::daemon::queue::take_test_queue_commit_fault(&state.paths, "replace");
+    let ask_params = NewAskParams {
+        operation_id: op_id,
+        principal_id: &caller_inst.instance_id,
+        canonical_args: &canonical_args,
+        from_type: "agent",
+        from_id: &caller_inst.instance_id,
+        from_connection_id: None,
+        from_conversation_id: None,
+        from_address: &from_qualified,
+        from_session_id: Some(&session_id),
+        from_pane_id: Some(&caller_pane),
+        to_instance_id: &target_inst.instance_id,
+        to_session_id: &session_id,
+        to_pane_id: &fresh_target.pane_id,
+        to_address: &target_qualified,
+        subject: &stored_subject,
+        subject_source,
+        body: &normalized_body,
+        id_prefix: &id_prefix,
+        now_ms: admit_now,
+    };
+    let render_env = |allocated_id: &str| {
+        let r = render_ask_envelope(
+            allocated_id,
+            &caller_addr,
+            &from_desc,
+            &from_qualified,
+            &stored_subject,
+            subject_source,
+            &normalized_body,
+        )?;
+        Ok((r.marker, r.text))
+    };
     let admission = {
         let mut store = state.store();
-        store
-            .admit_ask_with_queue(
-                &NewAskParams {
-                    operation_id: op_id,
-                    principal_id: &caller_inst.instance_id,
-                    canonical_args: &canonical_args,
-                    from_type: "agent",
-                    from_id: &caller_inst.instance_id,
-                    from_connection_id: None,
-                    from_conversation_id: None,
-                    from_address: &from_qualified,
-                    from_session_id: Some(&session_id),
-                    from_pane_id: Some(&caller_pane),
-                    to_instance_id: &target_inst.instance_id,
-                    to_session_id: &session_id,
-                    to_pane_id: &fresh_target.pane_id,
-                    to_address: &target_qualified,
-                    subject: &stored_subject,
-                    subject_source,
-                    body: &normalized_body,
-                    id_prefix: &id_prefix,
-                    now_ms: admit_now,
-                },
+        #[cfg(feature = "test-support")]
+        {
+            if inject_replace_fault {
+                store.admit_ask_with_slot_commit_fault(
+                    &ask_params,
+                    &queue_meta,
+                    slot_policy,
+                    || Ok(random_16()),
+                    render_env,
+                )
+            } else {
+                store.admit_ask_with_slot(
+                    &ask_params,
+                    &queue_meta,
+                    slot_policy,
+                    || Ok(random_16()),
+                    render_env,
+                )
+            }
+        }
+        #[cfg(not(feature = "test-support"))]
+        {
+            store.admit_ask_with_slot(
+                &ask_params,
                 &queue_meta,
+                slot_policy,
                 || Ok(random_16()),
-                |allocated_id| {
-                    let r = render_ask_envelope(
-                        allocated_id,
-                        &caller_addr,
-                        &from_desc,
-                        &from_qualified,
-                        &stored_subject,
-                        subject_source,
-                        &normalized_body,
-                    )?;
-                    Ok((r.marker, r.text))
-                },
+                render_env,
             )
-            .map_err(|e| RpcError::application(&e))?
-    };
+        }
+    }
+    .map_err(|e| RpcError::application(&e))?;
 
-    let ask_id = match admission {
-        AskAdmission::Admitted { ask_id } => ask_id,
-        AskAdmission::Replay {
+    let (ask_id, replaced_id) = match admission {
+        QueuedAskAdmission::Admitted {
+            ask_id,
+            replaced_id,
+        } => {
+            if let Some(ref old_id) = replaced_id {
+                state.waiters.notify_ask(old_id);
+            }
+            (ask_id, replaced_id)
+        }
+        QueuedAskAdmission::PendingSlotOccupied(existing) => {
+            return Err(pending_slot_occupied_rpc_error(&existing, host_kind));
+        }
+        QueuedAskAdmission::Replay {
             state: op_state,
             request_id,
             outcome_json,
@@ -1081,11 +1198,14 @@ pub fn handle_ask(
                 defer_reason: None,
                 last_attempt_at: None,
                 target_paused_reason: None,
+                replaced_by: None,
+                cancel_reason: None,
             };
             let res = AskResult {
                 record,
                 to_brief,
                 warnings: card_warnings,
+                replaced_id,
             };
             serde_json::to_value(res)
                 .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
@@ -1137,11 +1257,14 @@ pub fn handle_ask(
                 defer_reason: defer_reason.map(|r| r.as_str().to_string()),
                 last_attempt_at,
                 target_paused_reason,
+                replaced_by: None,
+                cancel_reason: None,
             };
             let res = AskResult {
                 record,
                 to_brief,
                 warnings: card_warnings,
+                replaced_id,
             };
             serde_json::to_value(res)
                 .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
@@ -1187,6 +1310,7 @@ fn replay_ask_outcome(
                         record,
                         to_brief,
                         warnings: Vec::new(),
+                        replaced_id: None,
                     };
                     return serde_json::to_value(res)
                         .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()));

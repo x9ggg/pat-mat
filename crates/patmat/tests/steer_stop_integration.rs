@@ -1764,7 +1764,7 @@ fn steer_and_stop_zero_screen_persistence_and_mcp_e2e() {
         json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
     );
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 15);
+    assert_eq!(tools.len(), 16);
     assert!(tools.iter().any(|t| t["name"] == "peek"));
     assert!(tools.iter().any(|t| t["name"] == "answer"));
     assert!(tools.iter().any(|t| t["name"] == "steer"));

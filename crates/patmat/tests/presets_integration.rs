@@ -445,7 +445,7 @@ fn presets_cli_and_mcp_scopes_defaults_allowed_installed_verified() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(lines[0]["result"]["tools"].as_array().unwrap().len(), 15);
+    assert_eq!(lines[0]["result"]["tools"].as_array().unwrap().len(), 16);
     assert_eq!(lines[1]["result"]["isError"], false);
     assert_eq!(lines[1]["result"]["structuredContent"]["ok"], true);
     assert_eq!(

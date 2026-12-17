@@ -6257,6 +6257,8 @@ fn daemon_ask(
             to: to.to_string(),
             subject,
             body,
+            replace: false,
+            replace_id: None,
         },
     };
     client.call_with_timeout("ask", &params, Duration::from_secs(45))
@@ -12434,6 +12436,8 @@ mod tests {
             defer_reason: None,
             last_attempt_at: None,
             target_paused_reason: None,
+            replaced_by: None,
+            cancel_reason: None,
         }
     }
 
@@ -13482,6 +13486,8 @@ mod tests {
                 defer_reason: None,
                 last_attempt_at: None,
                 target_paused_reason: None,
+                replaced_by: None,
+                cancel_reason: None,
             }
         };
 
@@ -14184,6 +14190,8 @@ mod tests {
             defer_reason: None,
             last_attempt_at: None,
             target_paused_reason: None,
+            replaced_by: None,
+            cancel_reason: None,
         };
         let rep = evaluate_round_trip(&RoundTripCheckInput {
             scenario_name: "round_trip_receive",
@@ -14261,6 +14269,8 @@ mod tests {
             defer_reason: None,
             last_attempt_at: None,
             target_paused_reason: None,
+            replaced_by: None,
+            cancel_reason: None,
         };
 
         let t0 = Instant::now();

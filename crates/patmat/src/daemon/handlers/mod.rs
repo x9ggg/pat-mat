@@ -6,6 +6,7 @@
 
 pub mod answer;
 pub mod ask;
+pub mod cancel_task;
 pub mod card;
 pub mod control;
 pub mod dismiss;
@@ -52,6 +53,7 @@ fn is_allowed_for_management_client(method: Method) -> bool {
             | Method::ListAgents
             | Method::AskAgent
             | Method::GetResult
+            | Method::CancelTask
     )
 }
 
@@ -83,7 +85,7 @@ pub fn dispatch(
                 &PatmatError::new(
                     ErrorCode::NotAuthorized,
                     format!(
-                        "method '{}' is not permitted on management connections; use management endpoints (`list_agents`, `ask_agent`, `get_result`, `manage_*`).",
+                        "method '{}' is not permitted on management connections; use management endpoints (`list_agents`, `ask_agent`, `get_result`, `cancel_task`, `manage_*`).",
                         method.as_str()
                     ),
                 )
@@ -153,6 +155,21 @@ pub fn dispatch(
         }
         Method::AskAgent => {
             manage::handle_ask_agent(state, client_kind, ipc_conn_id, peer, req.params)
+        }
+        Method::CancelTask => {
+            if matches!(client_kind, ClientKind::ManageCli | ClientKind::ManageMcp)
+                || req.params.get("auth").is_some()
+            {
+                manage::handle_manage_cancel_task(
+                    state,
+                    client_kind,
+                    ipc_conn_id,
+                    peer,
+                    req.params,
+                )
+            } else {
+                cancel_task::handle_ordinary_cancel_task(state, client_kind, peer, req.params)
+            }
         }
         Method::Selftest => crate::daemon::dsh::handle_selftest_dsh_rpc(
             state,
