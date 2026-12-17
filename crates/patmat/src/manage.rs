@@ -32,14 +32,16 @@ use patmat_core::envelope::{normalize_body, sanitize_single_line};
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::ids::{IdKind, format_id, hex, is_id, validate_opaque_id};
 use patmat_core::projection::format_elapsed_compact;
+use patmat_core::queue::ResolveDeliveryAction;
 use patmat_proto::{
     AskAgentParams, AskArgs, AskResult, CancelTaskArgs, CancelTaskResult, ClientKind,
     GetResultArgs, GetResultResult, ListAgentsParams, ListAgentsResult, ListTasksArgs,
     ListTasksParams, ListTasksResult, MAX_WAIT_SECONDS, ManageAuthorizeParams,
     ManageAuthorizeResult, ManageCancelTaskParams, ManageCliOperation, ManageConnectionsParams,
     ManageConnectionsResult, ManageGetResultParams, ManagePairArgs, ManagePairParams,
-    ManagePairResult, ManageRevokeArgs, ManageRevokeParams, ManageRevokeResult, ManageUpgradeArgs,
-    ManageUpgradeParams, ManageUpgradeResult, ManagementAuth, ManagementScope, SendMessageArgs,
+    ManagePairResult, ManageResolveDeliveryParams, ManageRevokeArgs, ManageRevokeParams,
+    ManageRevokeResult, ManageUpgradeArgs, ManageUpgradeParams, ManageUpgradeResult,
+    ManagementAuth, ManagementScope, ResolveDeliveryArgs, ResolveDeliveryResult, SendMessageArgs,
     SendMessageParams, SessionDiscoveryStatus, capability,
 };
 #[cfg(feature = "test-support")]
@@ -3126,6 +3128,24 @@ pub fn call_desktop_cancel_task(
         .map_err(|err| attach_uncertain_manage_op(err, &op_id))
 }
 
+pub fn call_desktop_resolve_delivery(
+    auth: ManagementAuth,
+    args: ResolveDeliveryArgs,
+) -> Result<ResolveDeliveryResult, PatmatError> {
+    let paths = RuntimePaths::resolve()?;
+    let mut client = DaemonClient::connect_or_start(&paths, ClientKind::ManageMcp)?;
+    client.require_capability(capability::DELIVERY_RECOVERY_V1, "resolve_delivery")?;
+    let op_id = format_id(IdKind::Operation, random_16());
+    let params = ManageResolveDeliveryParams {
+        operation_id: op_id.clone(),
+        auth,
+        args,
+    };
+    client
+        .call_with_timeout("resolve_delivery", &params, MANAGE_ADMIN_IPC_TIMEOUT)
+        .map_err(|err| attach_uncertain_manage_op(err, &op_id))
+}
+
 // ---------------------------------------------------------------------------
 // Explicit Management CLI (`patmat manage ...`, rulings Q21, Q22, Q23)
 // ---------------------------------------------------------------------------
@@ -3134,7 +3154,7 @@ pub fn run_manage(args: &[String]) -> i32 {
     if args.is_empty() {
         let err = PatmatError::new(
             ErrorCode::Usage,
-            "usage: patmat manage <who|ask|send|tasks|result|cancel|pair|upgrade|connections|revoke|session|desktop-plan> ...",
+            "usage: patmat manage <who|ask|send|tasks|result|cancel|resolve-delivery|pair|upgrade|connections|revoke|session|desktop-plan> ...",
         )
         .normalized();
         eprintln!("{}", err.cli_text());
@@ -3168,6 +3188,9 @@ pub fn run_manage(args: &[String]) -> i32 {
         "tasks" => run_manage_tasks(&args[1..]),
         "result" => run_manage_result(&args[1..]),
         "cancel" | "cancel-task" | "cancel_task" => run_manage_cancel(&args[1..]),
+        "resolve-delivery" | "resolve_delivery" | "resolve" => {
+            run_manage_resolve_delivery(&args[1..])
+        }
         "pair" => run_manage_pair(&args[1..]),
         "upgrade" => run_manage_upgrade(&args[1..]),
         "connections" => run_manage_connections(&args[1..]),
@@ -3178,7 +3201,7 @@ pub fn run_manage(args: &[String]) -> i32 {
             let err = PatmatError::new(
                 ErrorCode::Usage,
                 format!(
-                    "manage: unknown subcommand {other} (expected who, ask, send, tasks, result, cancel, pair, upgrade, connections, revoke, session, desktop-plan)"
+                    "manage: unknown subcommand {other} (expected who, ask, send, tasks, result, cancel, resolve-delivery, pair, upgrade, connections, revoke, session, desktop-plan)"
                 ),
             )
             .with_next_step("Run `patmat manage --help` for usage.")
@@ -3192,7 +3215,7 @@ pub fn run_manage(args: &[String]) -> i32 {
 fn print_manage_help(sub: &str) {
     let text = match sub {
         "manage" => "\
-usage: patmat manage <who|ask|send|tasks|result|cancel|pair|upgrade|connections|revoke|session|desktop-plan> [options]
+usage: patmat manage <who|ask|send|tasks|result|cancel|resolve-delivery|pair|upgrade|connections|revoke|session|desktop-plan> [options]
 
 Explicit cross-session management CLI (works in plain terminals and inside herdr/Herdr app
 without borrowing any pane's agent identity). Every live operation requires local macOS user
@@ -3201,23 +3224,52 @@ with `patmat manage session start`; `--yes` bypass is forbidden. `pair`, `upgrad
 ALWAYS require independent local user authentication.
 
 Subcommands:
-  who           List live agents across all workspace sessions (per-session with parent-child, role, task, turn, elapsed)
-  ask           Ask a live Main Agent or Sub-Agent across sessions (explicit reply, UTF-8 body on stdin)
-  send          Send a management message/task to a live Main Agent or Sub-Agent (Codex auto-result + reply fallback)
-  tasks         List in-flight and historical cross-entry tasks (summary by default; read full body with `result`)
-  result        Query status/reply/auto-result of a task by `<id>` or `--operation`
-  cancel        Cancel any unstarted queued task by `<id>` or `--operation`
-  pair          Pair a macOS Desktop app for `patmat-manage` MCP access
-  upgrade       Explicitly confirm upgrading one paired Desktop client from legacy 3-tool scope to Phase 3 scope
-  connections   List paired/revoked Desktop management clients, scope, and active connections
-  revoke        Revoke a paired Desktop management client's credentials
-  session       Start, inspect, or stop a kernel-bound continuous CLI management session (15m idle expiry)
-  desktop-plan  Show read-only discovery, config isolation, and credential-free registration plan for all 4 desktop clients
+  who               List live agents across all workspace sessions (per-session with parent-child, role, task, turn, elapsed)
+  ask               Ask a live Main Agent or Sub-Agent across sessions (explicit reply, UTF-8 body on stdin)
+  send              Send a management message/task to a live Main Agent or Sub-Agent (Codex auto-result + reply fallback)
+  tasks             List in-flight and historical cross-entry tasks (summary by default; read full body with `result`)
+  result            Query status/reply/auto-result of a task by `<id>` or `--operation`
+  cancel            Cancel any unstarted queued task by `<id>` or `--operation`
+  resolve-delivery  Resolve a paused `delivery_unknown` item (`confirm-received`, `abandon`, or confirmed `redispatch`)
+  pair              Pair a macOS Desktop app for `patmat-manage` MCP access
+  upgrade           Explicitly confirm upgrading one paired Desktop client from legacy 3-tool scope to Phase 3 scope
+  connections       List paired/revoked Desktop management clients, scope, and active connections
+  revoke            Revoke a paired Desktop management client's credentials
+  session           Start, inspect, or stop a kernel-bound continuous CLI management session (15m idle expiry)
+  desktop-plan      Show read-only discovery, config isolation, and credential-free registration plan for all 4 desktop clients
 
 Run `patmat manage <subcommand> --help` for options, `--` rules, and common failures.
 Common failures:
   exit 2 (usage)        `--yes` / `-y` passed (forbidden for management auth)
   exit 9 (auth_denied)  Local user authentication cancelled or failed",
+
+        "resolve-delivery" | "resolve" => "\
+usage: patmat manage resolve-delivery <id> --action <confirm-received|abandon|redispatch> [options]
+       patmat manage resolve-delivery --operation <operation_id> --action <confirm-received|abandon|redispatch> [options]
+       patmat manage resolve <id> --action <...> [options]
+
+Resolve a paused `delivery_unknown` item after automatic verification by original instance, input
+marker, and turn. Uses an active bound CLI management session or requires local user auth.
+Human decisions are stored separately from host delivery evidence (`delivery` stays `unknown` and
+`host_receipt_recorded` stays `false`; human confirmation is never execution or acceptance).
+
+Options:
+  --operation OP_ID       Resolve by `op_<hex>` operation ID instead of message `<id>`
+  --action ACTION         Required: `confirm-received` (or `confirm_received`), `abandon`, or `redispatch`
+  --confirm-not-received  Required for `redispatch`: confirms original target was verified not to have received it
+  --confirm-redispatch    Required for `redispatch`: explicit user confirmation to allocate a linked new ID and re-dispatch
+  --user-confirmed        Alias for `--confirm-redispatch`
+  --note TEXT             Optional single-line audit note (<= 256 bytes, stored separately from host receipt)
+  --json                  Emit structured JSON output
+  --                      End option parsing; next argument is `<id>`
+  -h, --help              Show this help message (never triggers auth)
+
+Common failures:
+  exit 2 (usage)             Invalid flags or missing `--action`
+  exit 5 (unknown_id)        Task ID not found
+  exit 9 (auth_denied)       Local user authentication cancelled
+  exit 11 (invalid_argument) `redispatch` attempted without both `--confirm-not-received` and `--confirm-redispatch`
+  exit 12 (operation_conflict) Already resolved by another entry, or late evidence/auto-verification confirmed receipt",
 
         "cancel" => "\
 usage: patmat manage cancel <id> [--json] [--help]
@@ -5242,6 +5294,295 @@ fn run_manage_cancel(args: &[String]) -> i32 {
                 println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
             } else {
                 println!("{}", res.cli_line());
+            }
+            0
+        }
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            err.exit_code
+        }
+    }
+}
+
+fn parse_resolve_delivery_action_cli(raw: &str) -> Option<ResolveDeliveryAction> {
+    match raw {
+        "confirm-received" | "confirm_received" => Some(ResolveDeliveryAction::ConfirmReceived),
+        "abandon" => Some(ResolveDeliveryAction::Abandon),
+        "redispatch" | "re-dispatch" => Some(ResolveDeliveryAction::Redispatch),
+        _ => None,
+    }
+}
+
+fn run_manage_resolve_delivery(args: &[String]) -> i32 {
+    let want_json_hint = want_json_flag(args);
+    let mut as_json = false;
+    let mut id: Option<String> = None;
+    let mut operation_id: Option<String> = None;
+    let mut action: Option<ResolveDeliveryAction> = None;
+    let mut confirm_not_received = false;
+    let mut user_confirmed = false;
+    let mut note: Option<String> = None;
+    let mut after_dd = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        if !after_dd {
+            match args[i].as_str() {
+                "-h" | "--help" => {
+                    print_manage_help("resolve-delivery");
+                    return 0;
+                }
+                "--" => {
+                    after_dd = true;
+                    i += 1;
+                    continue;
+                }
+                "--json" => {
+                    as_json = true;
+                    i += 1;
+                    continue;
+                }
+                "--operation" => {
+                    if i + 1 >= args.len() {
+                        let err = PatmatError::new(ErrorCode::Usage, "--operation needs a value");
+                        print_manage_err(&err, want_json_hint);
+                        return err.exit_code;
+                    }
+                    if operation_id.is_some() {
+                        let err = PatmatError::new(
+                            ErrorCode::Usage,
+                            "manage resolve-delivery: duplicate --operation flag",
+                        );
+                        print_manage_err(&err, want_json_hint);
+                        return err.exit_code;
+                    }
+                    operation_id = Some(args[i + 1].clone());
+                    i += 2;
+                    continue;
+                }
+                "--action" => {
+                    if i + 1 >= args.len() {
+                        let err = PatmatError::new(
+                            ErrorCode::Usage,
+                            "--action needs a value (confirm-received, abandon, or redispatch)",
+                        );
+                        print_manage_err(&err, want_json_hint);
+                        return err.exit_code;
+                    }
+                    if action.is_some() {
+                        let err = PatmatError::new(
+                            ErrorCode::Usage,
+                            "manage resolve-delivery: duplicate --action flag",
+                        );
+                        print_manage_err(&err, want_json_hint);
+                        return err.exit_code;
+                    }
+                    let Some(parsed_act) = parse_resolve_delivery_action_cli(&args[i + 1]) else {
+                        let err = PatmatError::new(
+                            ErrorCode::Usage,
+                            format!(
+                                "manage resolve-delivery: invalid --action {:?} (expected confirm-received, abandon, or redispatch)",
+                                args[i + 1]
+                            ),
+                        );
+                        print_manage_err(&err, want_json_hint);
+                        return err.exit_code;
+                    };
+                    action = Some(parsed_act);
+                    i += 2;
+                    continue;
+                }
+                "--confirm-not-received" => {
+                    confirm_not_received = true;
+                    i += 1;
+                    continue;
+                }
+                "--confirm-redispatch" | "--user-confirmed" => {
+                    user_confirmed = true;
+                    i += 1;
+                    continue;
+                }
+                "--note" => {
+                    if i + 1 >= args.len() {
+                        let err = PatmatError::new(ErrorCode::Usage, "--note needs a value");
+                        print_manage_err(&err, want_json_hint);
+                        return err.exit_code;
+                    }
+                    if note.is_some() {
+                        let err = PatmatError::new(
+                            ErrorCode::Usage,
+                            "manage resolve-delivery: duplicate --note flag",
+                        );
+                        print_manage_err(&err, want_json_hint);
+                        return err.exit_code;
+                    }
+                    note = Some(args[i + 1].clone());
+                    i += 2;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    let err = PatmatError::new(
+                        ErrorCode::Usage,
+                        format!("manage resolve-delivery: unknown argument {other}"),
+                    )
+                    .with_next_step("Run `patmat manage resolve-delivery --help` for usage.");
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                }
+                _ => {}
+            }
+        }
+        if id.is_some() {
+            let err = PatmatError::new(
+                ErrorCode::Usage,
+                "usage: patmat manage resolve-delivery <id> --action <confirm-received|abandon|redispatch> [options]",
+            );
+            print_manage_err(&err, want_json_hint);
+            return err.exit_code;
+        }
+        id = Some(args[i].clone());
+        i += 1;
+    }
+
+    let Some(action) = action else {
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            "manage resolve-delivery requires --action <confirm-received|abandon|redispatch>",
+        )
+        .with_next_step("Run `patmat manage resolve-delivery --help` for usage.");
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    };
+
+    match (id.as_deref(), operation_id.as_deref()) {
+        (Some(req_id), None) => {
+            if let Err(err) = validate_opaque_id(req_id) {
+                print_manage_err(&err, as_json);
+                return err.exit_code;
+            }
+        }
+        (None, Some(op_id)) => {
+            if !is_id(IdKind::Operation, op_id) {
+                let err = PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("manage resolve-delivery: invalid operation_id {op_id}"),
+                )
+                .with_stage("input");
+                print_manage_err(&err, as_json);
+                return err.exit_code;
+            }
+        }
+        (Some(_), Some(_)) => {
+            let err = PatmatError::new(
+                ErrorCode::Usage,
+                "manage resolve-delivery: specify either <id> or --operation <op_id>, not both",
+            );
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+        (None, None) => {
+            let err = PatmatError::new(
+                ErrorCode::Usage,
+                "usage: patmat manage resolve-delivery <id> --action <confirm-received|abandon|redispatch> [options]",
+            );
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    }
+
+    let clean_note = match note.as_deref() {
+        Some(raw) => match sanitize_single_line(raw) {
+            Ok(cleaned) => {
+                if cleaned.len() > 256 {
+                    let err = PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "manage resolve-delivery: --note exceeds 256 bytes",
+                    )
+                    .with_stage("input");
+                    print_manage_err(&err, as_json);
+                    return err.exit_code;
+                }
+                if cleaned.is_empty() {
+                    None
+                } else {
+                    Some(cleaned)
+                }
+            }
+            Err(err) => {
+                let err = err.with_stage("input");
+                print_manage_err(&err, as_json);
+                return err.exit_code;
+            }
+        },
+        None => None,
+    };
+
+    let resolve_args = ResolveDeliveryArgs {
+        id,
+        operation_id,
+        action,
+        confirm_not_received,
+        user_confirmed,
+        note: clean_note,
+    };
+
+    let paths = match RuntimePaths::resolve() {
+        Ok(p) => p,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    let mut client = match DaemonClient::connect_or_start(&paths, ClientKind::ManageCli) {
+        Ok(c) => c,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    if let Err(err) =
+        client.require_capability(capability::DELIVERY_RECOVERY_V1, "manage resolve-delivery")
+    {
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    }
+    let (auth, _) = match authorize_cli_or_session(
+        &mut client,
+        ManageCliOperation::ResolveDelivery {
+            args: resolve_args.clone(),
+        },
+        false,
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+
+    let op_id = format_id(IdKind::Operation, random_16());
+    let params = ManageResolveDeliveryParams {
+        operation_id: op_id.clone(),
+        auth,
+        args: resolve_args,
+    };
+    match client
+        .call_with_timeout::<_, ResolveDeliveryResult>(
+            "resolve_delivery",
+            &params,
+            MANAGE_ADMIN_IPC_TIMEOUT,
+        )
+        .map_err(|err| attach_uncertain_manage_op(err, &op_id))
+    {
+        Ok(res) => {
+            if as_json {
+                let doc = json!({ "ok": true, "data": res, "warnings": res.warnings });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            } else {
+                println!("{}", res.cli_line());
+                for w in &res.warnings {
+                    eprintln!("warning: {w}");
+                }
             }
             0
         }

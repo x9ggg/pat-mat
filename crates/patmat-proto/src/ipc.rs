@@ -8,6 +8,9 @@ use patmat_core::evidence::{ManagedTurnOutcome, ManagedTurnState, SteerStatus, S
 use patmat_core::identity::{CallerClaims, HostKind};
 use patmat_core::presets::{PresetClientStatus, PresetScopeFilter, PresetView};
 use patmat_core::projection::{WaitingOn, format_elapsed_compact};
+use patmat_core::queue::{
+    AutoVerificationReport, ResolutionSource, ResolutionState, ResolveDeliveryAction,
+};
 use patmat_core::readiness::{ContextInjectionSummary, StartupIdentityStage};
 use patmat_core::roster::{RosterMatchKind, RosterScope, tilde_path};
 use patmat_core::screen::{InputState, ScreenAssessment, ScreenPromptKind};
@@ -66,6 +69,7 @@ pub enum Method {
     ListAgents,
     AskAgent,
     CancelTask,
+    ResolveDelivery,
     SendMessage,
     ListTasks,
     Selftest,
@@ -101,6 +105,7 @@ impl Method {
         Method::ListAgents,
         Method::AskAgent,
         Method::CancelTask,
+        Method::ResolveDelivery,
         Method::SendMessage,
         Method::ListTasks,
         Method::Selftest,
@@ -136,6 +141,7 @@ impl Method {
             Method::ListAgents => "list_agents",
             Method::AskAgent => "ask_agent",
             Method::CancelTask => "cancel_task",
+            Method::ResolveDelivery => "resolve_delivery",
             Method::SendMessage => "send_message",
             Method::ListTasks => "list_tasks",
             Method::Selftest => "selftest",
@@ -379,6 +385,9 @@ pub mod capability {
     /// Daemon supports optional loopback-only local network entry with bearer token, Host/Origin,
     /// and body-size enforcement (`#48`).
     pub const LOOPBACK_HTTP_V1: &str = "transport.loopback_http.v1";
+    /// Daemon supports durable queue restart recovery, batch traceability, automatic
+    /// `delivery_unknown` verification, and full-management `resolve_delivery` (`#42`).
+    pub const DELIVERY_RECOVERY_V1: &str = "delivery.recovery.v1";
 }
 
 /// Capabilities actively supported and advertised by this daemon build.
@@ -409,6 +418,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     capability::SHARED_TURNS_RESULTS_V1,
     capability::RESTRICTED_RELAY_V1,
     capability::LOOPBACK_HTTP_V1,
+    capability::DELIVERY_RECOVERY_V1,
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1153,6 +1163,54 @@ pub struct ResultDiscrepancyInfo {
     pub revisions: Vec<ResultRevisionInfo>,
 }
 
+/// Persisted batch-membership traceability for merged ordinary peer batches (#41 / #42).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryBatchInfo {
+    pub batch_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_marker: Option<String>,
+    pub batch_size: i64,
+    pub batch_index: i64,
+}
+
+/// Separate persisted resolution record for a `delivery_unknown` item (#42; ADR 0008).
+///
+/// Strictly separates original delivery evidence (`host_receipt_recorded` stays `false`,
+/// `deliveries.state` stays `"unknown"`), automatic verification findings, explicit human
+/// management choice, any linked re-dispatched new ID, and observed actual outcome.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryResolutionInfo {
+    pub resolution_state: ResolutionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_source: Option<ResolutionSource>,
+    /// Always `false` for `delivery_unknown` records: human choice is NEVER forged as a host receipt.
+    pub host_receipt_recorded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_host_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_verification: Option<AutoVerificationReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_checked_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_decision: Option<ResolveDeliveryAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_operation_id: Option<String>,
+    pub user_confirmed: bool,
+    pub not_received_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redispatched_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redispatched_operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_outcome: Option<String>,
+}
+
 /// Standard Q16 request record shared by `ask`, `reply`, and (#9) `get_result`.
 ///
 /// Independently records `delivery`, `execution`, `answer`, `acceptance`, and `notification`
@@ -1239,6 +1297,15 @@ pub struct RequestRecord {
     /// notification (#43 AC4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notification_suppressed: Option<bool>,
+    /// Separate `delivery_unknown` verification & resolution audit record (#42; ADR 0008).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_resolution: Option<DeliveryResolutionInfo>,
+    /// Item-by-item merged batch membership metadata when sent inside a peer batch (#41/#42).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<DeliveryBatchInfo>,
+    /// Original `delivery_unknown` message ID when this request was created via confirmed redispatch (#42).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_of_id: Option<String>,
 }
 
 impl RequestRecord {
@@ -1453,6 +1520,33 @@ impl RequestRecord {
             if !qparts.is_empty() {
                 lines.push(qparts.join("  "));
             }
+        }
+        if let Some(ref res) = self.delivery_resolution {
+            let mut dparts = vec![format!("resolution: {}", res.resolution_state.as_str())];
+            if let Some(src) = res.resolution_source {
+                dparts.push(format!("source: {}", src.as_str()));
+            }
+            if let Some(act) = res.human_decision {
+                dparts.push(format!("decision: {}", act.as_str()));
+            }
+            if let Some(ref rid) = res.redispatched_id {
+                dparts.push(format!("redispatched_id: {rid}"));
+            }
+            if let Some(ref out) = res.actual_outcome {
+                dparts.push(format!("outcome: {out}"));
+            }
+            lines.push(dparts.join("  "));
+        }
+        if let Some(ref orig_id) = self.retry_of_id {
+            lines.push(format!("retry_of_id: {orig_id}"));
+        }
+        if let Some(ref batch) = self.batch {
+            lines.push(format!(
+                "batch: {} ({}/{})",
+                batch.batch_id,
+                batch.batch_index.saturating_add(1),
+                batch.batch_size
+            ));
         }
         if self.auto_result.is_some()
             || self.discrepancy.is_some()
@@ -2515,6 +2609,115 @@ pub enum ManageCliOperation {
     Upgrade { args: ManageUpgradeArgs },
     Revoke { args: ManageRevokeArgs },
     CancelTask { args: CancelTaskArgs },
+    ResolveDelivery { args: ResolveDeliveryArgs },
+}
+
+/// Arguments for full-management `resolve_delivery` (Phase 3 Issue #42; ADR 0008).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolveDeliveryArgs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    pub action: ResolveDeliveryAction,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub confirm_not_received: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub user_confirmed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Parameters for management `resolve_delivery` RPC (`ManageCli` / `ManageMcp`, Phase 3 Issue #42).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManageResolveDeliveryParams {
+    pub operation_id: String,
+    pub auth: ManagementAuth,
+    pub args: ResolveDeliveryArgs,
+}
+
+/// Structured result returned by `resolve_delivery` (Phase 3 Issue #42; ADR 0008).
+///
+/// Explicitly preserves original `delivery = "unknown"` and `host_receipt_recorded = false`
+/// separately from the human decision, any linked new ID, and observed actual outcome.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolveDeliveryResult {
+    pub id: String,
+    pub operation_id: String,
+    pub message_kind: String,
+    pub origin_class: String,
+    pub target_host: HostKind,
+    pub target_session_id: String,
+    pub target_instance_id: String,
+    pub target_address: String,
+    /// Original `deliveries.state` (remains `"unknown"` — human decision NEVER forges a host receipt).
+    pub delivery: String,
+    /// Always `false`: confirms human decision was NOT recorded as a host receipt.
+    pub host_receipt_recorded: bool,
+    pub execution: String,
+    pub acceptance: String,
+    pub queue_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_host_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_evidence: Option<Value>,
+    pub resolution: DeliveryResolutionInfo,
+    pub target_unpaused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_paused_item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<DeliveryBatchInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+impl ResolveDeliveryResult {
+    pub fn cli_line(&self) -> String {
+        let queue_note = if self.target_unpaused {
+            "target queue resumed".to_string()
+        } else if let Some(rem) = self.remaining_paused_item_id.as_deref() {
+            format!("target queue still paused on {rem}")
+        } else {
+            "target queue unchanged".to_string()
+        };
+        match self.resolution.resolution_state {
+            ResolutionState::AutoConfirmedReceived => format!(
+                "Auto-verified delivery {} → {} as received ({}); original delivery stays unknown; {queue_note}.",
+                self.id,
+                self.target_address,
+                self.resolution
+                    .auto_verification
+                    .as_ref()
+                    .map(|a| a.basis.as_str())
+                    .unwrap_or("verified")
+            ),
+            ResolutionState::HumanConfirmReceived => format!(
+                "Resolved unknown delivery {} → {} as confirmed received (human decision, not a host receipt; tracking original task); {queue_note}.",
+                self.id, self.target_address
+            ),
+            ResolutionState::HumanAbandoned => format!(
+                "Abandoned unknown delivery {} → {}; original unknown record preserved; {queue_note}.",
+                self.id, self.target_address
+            ),
+            ResolutionState::HumanRedispatched => {
+                let new_id = self
+                    .resolution
+                    .redispatched_id
+                    .as_deref()
+                    .unwrap_or("(unknown)");
+                format!(
+                    "Redispatched unknown delivery {} → {} as linked new ID {} (original unknown record preserved); {queue_note}.",
+                    self.id, self.target_address, new_id
+                )
+            }
+            ResolutionState::Pending => format!(
+                "Unknown delivery {} → {} remains pending; {queue_note}.",
+                self.id, self.target_address
+            ),
+        }
+    }
 }
 
 /// Arguments for `cancel_task` (ordinary senders may cancel ONLY their own unstarted items;

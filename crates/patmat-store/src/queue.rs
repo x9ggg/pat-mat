@@ -2,20 +2,25 @@
 //! target-exit termination, and sub-agent busy-reason queries (Phase 3 Issue #39; schema v3).
 
 use patmat_core::config::AfterStartMode;
-use patmat_core::envelope::{SubjectSource, extract_tell_body_from_envelope};
+use patmat_core::envelope::{
+    SubjectSource, extract_tell_body_from_envelope, rebind_envelope_for_redispatch,
+};
 use patmat_core::error::{
     DeliveryCertainty, ErrorCode, PatmatError, sanitize_persisted_error_message,
     validate_persisted_evidence_json, validate_persisted_outcome_json,
 };
 use patmat_core::evidence::{ExecutionState, ManagedTurnState};
 use patmat_core::identity::HostKind;
-use patmat_core::ids::{format_message_id, is_legacy_ask_id};
+use patmat_core::ids::{
+    IdKind, derive_message_prefix, format_id, format_message_id, is_legacy_ask_id,
+};
 use patmat_core::queue::{
-    BatchSelectionCandidate, CancelRejectionContext, DeliveryDeferReason, QueueItemState,
-    QueueMessageKind, QueueOriginClass, SendClaimState, SubagentBusyReason,
-    auth_scope_belongs_to_management_client, classify_non_cancellable_state,
+    AutoVerificationReport, AutoVerificationVerdict, BatchSelectionCandidate,
+    CancelRejectionContext, DeliveryDeferReason, QueueItemState, QueueMessageKind,
+    QueueOriginClass, ResolutionSource, ResolutionState, ResolveDeliveryAction, SendClaimState,
+    SubagentBusyReason, auth_scope_belongs_to_management_client, classify_non_cancellable_state,
     is_ordinary_shared_slot_item, parse_management_client_auth_scope,
-    plan_compatible_delivery_batch,
+    plan_compatible_delivery_batch, validate_human_resolve_decision,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
@@ -76,6 +81,116 @@ pub struct DeliveryQueueItem {
     pub created_at: i64,
     pub updated_at: i64,
     pub finished_at: Option<i64>,
+    /// Merged peer-batch identifier persisted at Transaction B claim time (#42).
+    pub batch_id: Option<String>,
+    /// Merged peer-batch host delivery marker persisted at claim time (#42).
+    pub batch_marker: Option<String>,
+    /// Total member count of the merged batch (`>= 2`) when sent in a batch (#42).
+    pub batch_size: Option<i64>,
+    /// 1-based member index within the merged batch (#42).
+    pub batch_index: Option<i64>,
+    /// Host `state_change_seq` baseline captured immediately prior to send (`herdr`, #42).
+    pub pre_send_seq: Option<i64>,
+    /// Host `turn` baseline captured immediately prior to send (`hc`, #42).
+    pub pre_send_turn: Option<i64>,
+    /// Codex session UUID baseline captured immediately prior to send (#42).
+    pub pre_send_codex_session_id: Option<String>,
+    /// Codex transcript path baseline captured immediately prior to send (#42).
+    pub pre_send_transcript_path: Option<String>,
+    /// Codex transcript byte offset baseline captured immediately prior to send (#42).
+    pub pre_send_transcript_offset: Option<i64>,
+    /// Inherited FIFO ordering key for confirmed redispatches so retries NEVER fall behind
+    /// dependent subsequent queued items (#42).
+    pub priority_seq: Option<i64>,
+    /// Original `delivery_unknown` message ID when created via confirmed redispatch (#42).
+    pub retry_of_message_id: Option<String>,
+}
+
+/// Persisted batch-membership summary attached to `PersistedAskRecord` (#42).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeliveryBatchRecord {
+    pub batch_id: String,
+    pub batch_marker: Option<String>,
+    pub batch_size: i64,
+    pub batch_index: i64,
+}
+
+/// Separate persisted verification & resolution audit row from `delivery_resolutions` (#42; ADR 0008).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeliveryResolutionRecord {
+    pub message_id: String,
+    pub target_instance_id: String,
+    pub original_host_code: Option<String>,
+    pub original_evidence_json: Option<String>,
+    pub auto_check_verdict: AutoVerificationVerdict,
+    pub auto_check_evidence_json: Option<String>,
+    pub auto_checked_at: Option<i64>,
+    pub resolution_state: ResolutionState,
+    pub resolution_source: Option<ResolutionSource>,
+    pub human_decision: Option<ResolveDeliveryAction>,
+    pub decided_by: Option<String>,
+    pub decided_at: Option<i64>,
+    pub decision_operation_id: Option<String>,
+    pub user_confirmed: bool,
+    pub not_received_verified: bool,
+    pub decision_note: Option<String>,
+    pub redispatched_message_id: Option<String>,
+    pub redispatched_operation_id: Option<String>,
+    pub actual_outcome: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Parameters for atomic full-management `resolve_delivery` (`BEGIN IMMEDIATE`, #42).
+#[derive(Clone, Debug)]
+pub struct ResolveDeliveryParams<'a> {
+    pub operation_id: &'a str,
+    pub principal_id: &'a str,
+    pub canonical_args: &'a [u8],
+    pub selector: CancelSelector<'a>,
+    pub action: ResolveDeliveryAction,
+    pub confirm_not_received: bool,
+    pub user_confirmed: bool,
+    pub note: Option<&'a str>,
+    pub auto_report: &'a AutoVerificationReport,
+    pub desktop_check: Option<&'a DesktopAdmissionCheck<'a>>,
+    pub now_ms: i64,
+}
+
+/// Outcome of [`Store::resolve_delivery_human`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HumanResolveOutcome {
+    Resolved {
+        item: Box<DeliveryQueueItem>,
+        resolution: Box<DeliveryResolutionRecord>,
+        target_unpaused: bool,
+        remaining_paused_item_id: Option<String>,
+        redispatched_item: Option<Box<DeliveryQueueItem>>,
+        auto_reconciled_late_evidence: bool,
+    },
+    Replay {
+        state: String,
+        request_id: Option<String>,
+        outcome_json: Option<String>,
+    },
+}
+
+/// Outcome of recording an automatic verification pass on a `delivery_unknown` item (#42).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutoVerifyCommitOutcome {
+    pub resolution: DeliveryResolutionRecord,
+    pub resolved_now: bool,
+    pub target_unpaused: bool,
+    pub remaining_paused_item_id: Option<String>,
+    pub cancelled_redispatch_id: Option<String>,
+}
+
+/// Outcome of reconciling late explicit reply / automatic transcript evidence against
+/// `delivery_resolutions` and any unstarted linked redispatch (#42).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LateEvidenceReconcile {
+    pub unpaused_target_instance_id: Option<String>,
+    pub cancelled_redispatch_id: Option<String>,
 }
 
 /// One persisted row from `target_queue_states`.
@@ -274,6 +389,13 @@ pub enum QueueBatchClaimResult {
         message_id: String,
         client_id: String,
     },
+    /// Head queued item was a confirmed redispatch whose original `delivery_unknown` item received
+    /// late evidence (`reply` / `auto_result` / `auto_confirmed_received`) before this retry claimed
+    /// send right; atomically cancelled (`superseded_by_late_evidence`) with ZERO duplicate send (#42).
+    SupersededByLateEvidence {
+        message_id: String,
+        original_message_id: String,
+    },
     /// No active `queued` head item is currently claimable for this target.
     NotQueued,
 }
@@ -379,15 +501,463 @@ fn decode_queue_item_row(row: &Row<'_>) -> rusqlite::Result<DeliveryQueueItem> {
         created_at: row.get(27)?,
         updated_at: row.get(28)?,
         finished_at: row.get(29)?,
+        batch_id: row.get(30)?,
+        batch_marker: row.get(31)?,
+        batch_size: row.get(32)?,
+        batch_index: row.get(33)?,
+        pre_send_seq: row.get(34)?,
+        pre_send_turn: row.get(35)?,
+        pre_send_codex_session_id: row.get(36)?,
+        pre_send_transcript_path: row.get(37)?,
+        pre_send_transcript_offset: row.get(38)?,
+        priority_seq: row.get(39)?,
+        retry_of_message_id: row.get(40)?,
     })
 }
 
-const SELECT_QUEUE_ITEM_COLS: &str = "seq, message_id, operation_id, message_kind, origin_class,
+const SELECT_QUEUE_ITEM_COLS_V3: &str = "seq, message_id, operation_id, message_kind, origin_class,
     from_type, from_id, auth_scope, auth_connection_id, auth_conversation_id,
     target_host, target_session_id, target_instance_id, target_pane_id, target_address,
     target_display, input_marker, rendered_envelope, subject, state, claim_state,
     attempt_count, defer_reason, last_error_code, last_error_message, last_attempt_at,
-    claimed_at, created_at, updated_at, finished_at";
+    claimed_at, created_at, updated_at, finished_at,
+    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL";
+
+const SELECT_QUEUE_ITEM_COLS_V5: &str = "seq, message_id, operation_id, message_kind, origin_class,
+    from_type, from_id, auth_scope, auth_connection_id, auth_conversation_id,
+    target_host, target_session_id, target_instance_id, target_pane_id, target_address,
+    target_display, input_marker, rendered_envelope, subject, state, claim_state,
+    attempt_count, defer_reason, last_error_code, last_error_message, last_attempt_at,
+    claimed_at, created_at, updated_at, finished_at,
+    batch_id, batch_marker, batch_size, batch_index, pre_send_seq, pre_send_turn,
+    pre_send_codex_session_id, pre_send_transcript_path, pre_send_transcript_offset,
+    priority_seq, retry_of_message_id";
+
+fn queue_item_select_cols(schema_version: i64) -> &'static str {
+    if schema_version >= 5 {
+        SELECT_QUEUE_ITEM_COLS_V5
+    } else {
+        SELECT_QUEUE_ITEM_COLS_V3
+    }
+}
+
+fn queue_fifo_order_by(schema_version: i64) -> &'static str {
+    if schema_version >= 5 {
+        "COALESCE(priority_seq, seq) ASC, seq ASC"
+    } else {
+        "seq ASC"
+    }
+}
+
+const SELECT_RESOLUTION_COLS: &str = "message_id, target_instance_id, original_host_code,
+    original_evidence_json, auto_check_verdict, auto_check_evidence_json, auto_checked_at,
+    resolution_state, resolution_source, human_decision, decided_by, decided_at,
+    decision_operation_id, user_confirmed, not_received_verified, decision_note,
+    redispatched_message_id, redispatched_operation_id, actual_outcome, created_at, updated_at";
+
+fn decode_resolution_row(row: &Row<'_>) -> rusqlite::Result<DeliveryResolutionRecord> {
+    let verdict_raw: String = row.get(4)?;
+    let auto_check_verdict = AutoVerificationVerdict::parse(&verdict_raw).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            4,
+            rusqlite::types::Type::Text,
+            format!("invalid delivery_resolutions.auto_check_verdict: {verdict_raw}").into(),
+        )
+    })?;
+    let state_raw: String = row.get(7)?;
+    let resolution_state = ResolutionState::parse(&state_raw).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            7,
+            rusqlite::types::Type::Text,
+            format!("invalid delivery_resolutions.resolution_state: {state_raw}").into(),
+        )
+    })?;
+    let source_raw: Option<String> = row.get(8)?;
+    let resolution_source = source_raw.as_deref().and_then(ResolutionSource::parse);
+    let decision_raw: Option<String> = row.get(9)?;
+    let human_decision = decision_raw.as_deref().and_then(ResolveDeliveryAction::parse);
+    let user_confirmed: i64 = row.get(13)?;
+    let not_received_verified: i64 = row.get(14)?;
+    Ok(DeliveryResolutionRecord {
+        message_id: row.get(0)?,
+        target_instance_id: row.get(1)?,
+        original_host_code: row.get(2)?,
+        original_evidence_json: row.get(3)?,
+        auto_check_verdict,
+        auto_check_evidence_json: row.get(5)?,
+        auto_checked_at: row.get(6)?,
+        resolution_state,
+        resolution_source,
+        human_decision,
+        decided_by: row.get(10)?,
+        decided_at: row.get(11)?,
+        decision_operation_id: row.get(12)?,
+        user_confirmed: user_confirmed != 0,
+        not_received_verified: not_received_verified != 0,
+        decision_note: row.get(15)?,
+        redispatched_message_id: row.get(16)?,
+        redispatched_operation_id: row.get(17)?,
+        actual_outcome: row.get(18)?,
+        created_at: row.get(19)?,
+        updated_at: row.get(20)?,
+    })
+}
+
+pub(crate) fn load_delivery_resolution_in_conn(
+    conn: &Connection,
+    schema_version: i64,
+    message_id: &str,
+) -> Result<Option<DeliveryResolutionRecord>, PatmatError> {
+    if schema_version < 5 {
+        return Ok(None);
+    }
+    let sql = format!(
+        "SELECT {SELECT_RESOLUTION_COLS} FROM delivery_resolutions WHERE message_id = ?1"
+    );
+    conn.query_row(&sql, params![message_id], decode_resolution_row)
+        .optional()
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("load delivery_resolution {message_id}: {e}"),
+            )
+        })
+}
+
+pub(crate) fn load_ask_recovery_meta_in_conn(
+    conn: &Connection,
+    schema_version: i64,
+    ask_id: &str,
+) -> Result<(Option<DeliveryBatchRecord>, Option<String>), PatmatError> {
+    if schema_version < 5 {
+        return Ok((None, None));
+    }
+    let row_opt: Option<(
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
+    )> = conn
+        .query_row(
+            "SELECT batch_id, batch_marker, batch_size, batch_index, retry_of_message_id
+             FROM delivery_queue WHERE message_id = ?1",
+            params![ask_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("load delivery_queue recovery meta {ask_id}: {e}"),
+            )
+        })?;
+    let Some((batch_id, batch_marker, batch_size, batch_index, retry_of)) = row_opt else {
+        return Ok((None, None));
+    };
+    let batch = match (batch_id, batch_size, batch_index) {
+        (Some(bid), Some(bs), Some(bi)) if bs >= 2 => Some(DeliveryBatchRecord {
+            batch_id: bid,
+            batch_marker,
+            batch_size: bs,
+            batch_index: bi,
+        }),
+        _ => None,
+    };
+    Ok((batch, retry_of))
+}
+
+fn insert_pending_resolution_in_tx(
+    tx: &Transaction<'_>,
+    schema_version: i64,
+    message_id: &str,
+    target_instance_id: &str,
+    original_host_code: Option<&str>,
+    original_evidence_json: Option<&str>,
+    now_ms: i64,
+) -> Result<(), PatmatError> {
+    if schema_version < 5 {
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO delivery_resolutions (
+            message_id, target_instance_id, original_host_code, original_evidence_json,
+            auto_check_verdict, auto_check_evidence_json, auto_checked_at,
+            resolution_state, resolution_source, human_decision, decided_by, decided_at,
+            decision_operation_id, user_confirmed, not_received_verified, decision_note,
+            redispatched_message_id, redispatched_operation_id, actual_outcome,
+            created_at, updated_at
+         ) VALUES (
+            ?1, ?2, ?3, ?4,
+            'pending', NULL, NULL,
+            'pending', NULL, NULL, NULL, NULL,
+            NULL, 0, 0, NULL,
+            NULL, NULL, NULL,
+            ?5, ?5
+         )",
+        params![
+            message_id,
+            target_instance_id,
+            original_host_code,
+            original_evidence_json,
+            now_ms,
+        ],
+    )
+    .map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!("insert pending delivery_resolution {message_id}: {e}"),
+        )
+    })?;
+    Ok(())
+}
+
+/// Synchronize `target_queue_states` pause state after resolving one `delivery_unknown` item.
+///
+/// If another `delivery_resolutions` row on `target_instance_id` is STILL `pending` (e.g. a
+/// multi-item merged peer batch), keep the target paused pointing to the next pending item;
+/// otherwise atomically unpause the target (`paused_reason = NULL`).
+fn sync_target_pause_after_resolution_in_tx(
+    tx: &Transaction<'_>,
+    schema_version: i64,
+    target_instance_id: &str,
+    now_ms: i64,
+) -> Result<(bool, Option<String>), PatmatError> {
+    if schema_version < 5 {
+        return Ok((false, None));
+    }
+    let next_pending: Option<String> = tx
+        .query_row(
+            "SELECT message_id FROM delivery_resolutions
+             WHERE target_instance_id = ?1 AND resolution_state = 'pending'
+             ORDER BY created_at ASC, message_id ASC
+             LIMIT 1",
+            params![target_instance_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("check remaining pending resolutions for {target_instance_id}: {e}"),
+            )
+        })?;
+    if let Some(next_id) = next_pending {
+        tx.execute(
+            "UPDATE target_queue_states
+             SET paused_reason = 'delivery_unknown',
+                 paused_item_id = ?1,
+                 updated_at = ?2
+             WHERE target_instance_id = ?3",
+            params![next_id, now_ms, target_instance_id],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("advance paused_item_id for {target_instance_id}: {e}"),
+            )
+        })?;
+        Ok((false, Some(next_id)))
+    } else {
+        let changed = tx
+            .execute(
+                "UPDATE target_queue_states
+                 SET paused_reason = NULL,
+                     paused_item_id = NULL,
+                     paused_at = NULL,
+                     updated_at = ?1
+                 WHERE target_instance_id = ?2 AND paused_reason = 'delivery_unknown'",
+                params![now_ms, target_instance_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("unpause target_queue_states for {target_instance_id}: {e}"),
+                )
+            })?;
+        Ok((changed > 0, None))
+    }
+}
+
+/// Update the original `delivery_resolutions.actual_outcome` when a linked redispatched item
+/// reaches a delivery or reply milestone (without altering original delivery evidence!).
+pub(crate) fn update_parent_resolution_outcome_for_retry_in_tx(
+    tx: &Transaction<'_>,
+    schema_version: i64,
+    redispatched_message_id: &str,
+    actual_outcome: &str,
+    now_ms: i64,
+) -> Result<(), PatmatError> {
+    if schema_version < 5 {
+        return Ok(());
+    }
+    tx.execute(
+        "UPDATE delivery_resolutions
+         SET actual_outcome = ?1, updated_at = ?2
+         WHERE redispatched_message_id = ?3",
+        params![actual_outcome, now_ms, redispatched_message_id],
+    )
+    .map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!("update parent resolution actual_outcome for {redispatched_message_id}: {e}"),
+        )
+    })?;
+    Ok(())
+}
+
+/// Reconcile late authoritative evidence (`commit_reply` or `commit_auto_result`) atomically
+/// inside the caller's `BEGIN IMMEDIATE` transaction (#42 AC4):
+/// - If `ask_id` has a `pending` `delivery_resolutions` row -> transition to
+///   `auto_confirmed_received` (`resolution_source = 'late_evidence'`), keep `deliveries.state =
+///   'unknown'` intact, and unpause the target if no other pending resolutions remain.
+/// - If `ask_id` already has a `human_redispatched` row whose linked retry is STILL `queued` ->
+///   atomically cancel the unstarted retry (`superseded_by_late_evidence`) so ZERO duplicate host
+///   delivery can ever happen!
+/// - If `ask_id` IS ITSELF a linked `redispatched_message_id` -> propagate actual outcome back to
+///   the original item's `delivery_resolutions.actual_outcome`.
+pub(crate) fn reconcile_late_evidence_in_tx(
+    tx: &Transaction<'_>,
+    schema_version: i64,
+    ask_id: &str,
+    target_instance_id: &str,
+    outcome_label: &str,
+    answered_ask_ms: i64,
+    now_ms: i64,
+) -> Result<LateEvidenceReconcile, PatmatError> {
+    if schema_version < 5 {
+        return Ok(LateEvidenceReconcile::default());
+    }
+    let mut out = LateEvidenceReconcile::default();
+
+    // 1. Check if `ask_id` itself has a `delivery_resolutions` record.
+    if let Some(res) = load_delivery_resolution_in_conn(tx, schema_version, ask_id)? {
+        match res.resolution_state {
+            ResolutionState::Pending => {
+                let ev_json = serde_json::json!({
+                    "auto_check_verdict": "confirmed_received",
+                    "auto_check_basis": outcome_label,
+                    "original_instance_verified": true,
+                    "input_submitted": true,
+                    "reply_committed": outcome_label == "answered" || outcome_label == "refused",
+                })
+                .to_string();
+                validate_persisted_evidence_json(&ev_json)?;
+                tx.execute(
+                    "UPDATE delivery_resolutions
+                     SET auto_check_verdict = 'confirmed_received',
+                         auto_check_evidence_json = ?1,
+                         auto_checked_at = COALESCE(auto_checked_at, ?2),
+                         resolution_state = 'auto_confirmed_received',
+                         resolution_source = 'late_evidence',
+                         actual_outcome = ?3,
+                         updated_at = ?2
+                     WHERE message_id = ?4 AND resolution_state = 'pending'",
+                    params![ev_json, now_ms, outcome_label, ask_id],
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("auto-confirm pending resolution on late evidence {ask_id}: {e}"),
+                    )
+                })?;
+                let (unpaused, _) = sync_target_pause_after_resolution_in_tx(
+                    tx,
+                    schema_version,
+                    target_instance_id,
+                    now_ms,
+                )?;
+                if unpaused {
+                    out.unpaused_target_instance_id = Some(target_instance_id.to_string());
+                }
+            }
+            ResolutionState::AutoConfirmedReceived | ResolutionState::HumanConfirmReceived => {
+                tx.execute(
+                    "UPDATE delivery_resolutions
+                     SET actual_outcome = ?1, updated_at = ?2
+                     WHERE message_id = ?3",
+                    params![outcome_label, now_ms, ask_id],
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("update resolution actual_outcome on late evidence {ask_id}: {e}"),
+                    )
+                })?;
+            }
+            ResolutionState::HumanRedispatched => {
+                let late_outcome = format!("original_{outcome_label}");
+                tx.execute(
+                    "UPDATE delivery_resolutions
+                     SET actual_outcome = ?1, updated_at = ?2
+                     WHERE message_id = ?3",
+                    params![late_outcome, now_ms, ask_id],
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("update redispatched resolution on late original evidence {ask_id}: {e}"),
+                    )
+                })?;
+                if let Some(ref retry_id) = res.redispatched_message_id {
+                    if let Some(retry_item) =
+                        load_queue_item_by_message_id_in_conn(tx, schema_version, retry_id)?
+                    {
+                        if retry_item.state == QueueItemState::Queued {
+                            if transition_queued_item_terminal_in_tx(
+                                tx,
+                                schema_version,
+                                &retry_item,
+                                QueueCancelMode::CancelledByLateEvidence {
+                                    original_message_id: ask_id,
+                                },
+                                answered_ask_ms,
+                                now_ms,
+                            )? {
+                                out.cancelled_redispatch_id = Some(retry_id.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            ResolutionState::HumanAbandoned => {
+                let late_outcome = format!("late_{outcome_label}");
+                tx.execute(
+                    "UPDATE delivery_resolutions
+                     SET actual_outcome = ?1, updated_at = ?2
+                     WHERE message_id = ?3",
+                    params![late_outcome, now_ms, ask_id],
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("update abandoned resolution on late evidence {ask_id}: {e}"),
+                    )
+                })?;
+            }
+        }
+    }
+
+    // 2. If `ask_id` is itself a linked redispatch, propagate its reply/auto outcome to parent.
+    let retry_outcome = format!("redispatch_{outcome_label}");
+    update_parent_resolution_outcome_for_retry_in_tx(
+        tx,
+        schema_version,
+        ask_id,
+        &retry_outcome,
+        now_ms,
+    )?;
+
+    Ok(out)
+}
 
 fn decode_target_state_row(row: &Row<'_>) -> rusqlite::Result<TargetQueueState> {
     let host_raw: String = row.get(1)?;
@@ -501,6 +1071,19 @@ pub(crate) fn check_subagent_busy_in_conn(
     schema_version: i64,
     child_instance_id: &str,
 ) -> Result<Option<SubagentBusyReason>, PatmatError> {
+    if schema_version >= 3 {
+        if let Some(tqs) =
+            load_target_queue_state_in_conn(conn, schema_version, child_instance_id)?
+        {
+            if let Some(paused_reason) = tqs.paused_reason {
+                return Ok(Some(SubagentBusyReason::TargetQueuePaused {
+                    paused_reason,
+                    paused_item_id: tqs.paused_item_id,
+                }));
+            }
+        }
+    }
+
     if schema_version >= 2 {
         let open_turn: Option<(String, i64, String, String, String)> = conn
             .query_row(
@@ -556,15 +1139,19 @@ pub(crate) fn check_subagent_busy_in_conn(
                 )
             })?;
         if pending_count > 0 {
+            let order_by = queue_fifo_order_by(schema_version);
+            let sql = format!(
+                "SELECT message_id, operation_id, from_id, state, defer_reason
+                 FROM delivery_queue
+                 WHERE target_instance_id = ?1
+                   AND origin_class = 'management'
+                   AND state IN ('queued', 'sending')
+                 ORDER BY {order_by}
+                 LIMIT 1"
+            );
             let head: Option<(String, String, String, String, Option<String>)> = conn
                 .query_row(
-                    "SELECT message_id, operation_id, from_id, state, defer_reason
-                     FROM delivery_queue
-                     WHERE target_instance_id = ?1
-                       AND origin_class = 'management'
-                       AND state IN ('queued', 'sending')
-                     ORDER BY seq ASC
-                     LIMIT 1",
+                    &sql,
                     params![child_instance_id],
                     |row| {
                         Ok((
@@ -591,17 +1178,6 @@ pub(crate) fn check_subagent_busy_in_conn(
                     initiator_id: from_id,
                     queue_state: QueueItemState::parse(&st_raw).unwrap_or(QueueItemState::Queued),
                     defer_reason: defer_raw.as_deref().and_then(DeliveryDeferReason::parse),
-                }));
-            }
-        }
-
-        if let Some(tqs) =
-            load_target_queue_state_in_conn(conn, schema_version, child_instance_id)?
-        {
-            if let Some(paused_reason) = tqs.paused_reason {
-                return Ok(Some(SubagentBusyReason::TargetQueuePaused {
-                    paused_reason,
-                    paused_item_id: tqs.paused_item_id,
                 }));
             }
         }
@@ -672,13 +1248,15 @@ pub(crate) fn terminate_queued_items_for_ended_target_in_tx(
         return Ok(Vec::new());
     }
     let queued_rows: Vec<(String, String, String, String, String)> = {
+        let order_by = queue_fifo_order_by(schema_version);
+        let sql = format!(
+            "SELECT message_id, operation_id, message_kind, target_host, target_address
+             FROM delivery_queue
+             WHERE target_instance_id = ?1 AND state = 'queued'
+             ORDER BY {order_by}"
+        );
         let mut stmt = tx
-            .prepare(
-                "SELECT message_id, operation_id, message_kind, target_host, target_address
-                 FROM delivery_queue
-                 WHERE target_instance_id = ?1 AND state = 'queued'
-                 ORDER BY seq ASC",
-            )
+            .prepare(&sql)
             .map_err(|e| {
                 store_err(
                     ErrorCode::StoreFailure,
@@ -801,8 +1379,15 @@ pub(crate) fn terminate_queued_items_for_ended_target_in_tx(
                 )
             })?;
             turns::release_failed_undelivered_turn_in_tx(tx, schema_version, &msg_id)?;
-            affected_asks.push(msg_id);
+            affected_asks.push(msg_id.clone());
         }
+        update_parent_resolution_outcome_for_retry_in_tx(
+            tx,
+            schema_version,
+            &msg_id,
+            "redispatch_target_gone",
+            now_ms,
+        )?;
     }
 
     Ok(affected_asks)
@@ -878,9 +1463,11 @@ pub(crate) fn extract_evidence_str(evidence_json: Option<&str>, key: &str) -> Op
 
 fn load_queue_item_by_message_id_in_conn(
     conn: &Connection,
+    schema_version: i64,
     message_id: &str,
 ) -> Result<Option<DeliveryQueueItem>, PatmatError> {
-    let sql = format!("SELECT {SELECT_QUEUE_ITEM_COLS} FROM delivery_queue WHERE message_id = ?1");
+    let cols = queue_item_select_cols(schema_version);
+    let sql = format!("SELECT {cols} FROM delivery_queue WHERE message_id = ?1");
     conn.query_row(&sql, params![message_id], decode_queue_item_row)
         .optional()
         .map_err(|e| {
@@ -893,9 +1480,11 @@ fn load_queue_item_by_message_id_in_conn(
 
 fn load_queue_item_by_operation_id_in_conn(
     conn: &Connection,
+    schema_version: i64,
     operation_id: &str,
 ) -> Result<Option<DeliveryQueueItem>, PatmatError> {
-    let sql = format!("SELECT {SELECT_QUEUE_ITEM_COLS} FROM delivery_queue WHERE operation_id = ?1");
+    let cols = queue_item_select_cols(schema_version);
+    let sql = format!("SELECT {cols} FROM delivery_queue WHERE operation_id = ?1");
     conn.query_row(&sql, params![operation_id], decode_queue_item_row)
         .optional()
         .map_err(|e| {
@@ -982,6 +1571,9 @@ enum QueueCancelMode<'a> {
     },
     CancelledByRevocation {
         client_id: &'a str,
+    },
+    CancelledByLateEvidence {
+        original_message_id: &'a str,
     },
 }
 
@@ -1078,6 +1670,33 @@ fn transition_queued_item_terminal_in_tx(
                     item.message_kind.as_str(),
                     item.message_id,
                     item.target_address,
+                ),
+            )
+        }
+        QueueCancelMode::CancelledByLateEvidence {
+            original_message_id,
+        } => {
+            let safe_orig = sanitize_persisted_error_message(original_message_id);
+            let ev = serde_json::json!({
+                "receipt": false,
+                "queue_state": "cancelled",
+                "error_code": "superseded_by_late_evidence",
+                "cancel_reason": "superseded_by_late_evidence",
+                "retry_of_message_id": safe_orig,
+            })
+            .to_string();
+            (
+                QueueItemState::Cancelled.as_str(),
+                "superseded_by_late_evidence",
+                format!("cancelled before delivery: original delivery {original_message_id} was confirmed by late evidence"),
+                ev,
+                ErrorCode::Cancelled,
+                format!(
+                    "Queued redispatch {} {} to {} was cancelled before delivery because original {} was confirmed received by late evidence; zero duplicate delivery.",
+                    item.message_kind.as_str(),
+                    item.message_id,
+                    item.target_address,
+                    original_message_id,
                 ),
             )
         }
@@ -1264,7 +1883,7 @@ pub(crate) fn check_and_prepare_ordinary_slot_in_tx(
     let replace_requested = policy.replace || policy.replace_id.is_some();
 
     if let Some(explicit_id) = policy.replace_id {
-        if let Some(item) = load_queue_item_by_message_id_in_conn(tx, explicit_id)? {
+        if let Some(item) = load_queue_item_by_message_id_in_conn(tx, schema_version, explicit_id)? {
             if !is_ordinary_shared_slot_item(&item.from_type, item.origin_class, item.message_kind)
                 || item.from_id != from_instance_id
             {
@@ -1313,8 +1932,10 @@ pub(crate) fn check_and_prepare_ordinary_slot_in_tx(
     }
 
     // Look for an existing unstarted `queued` ordinary item from this sender to this target.
+    let cols = queue_item_select_cols(schema_version);
+    let order_by = queue_fifo_order_by(schema_version);
     let queued_sql = format!(
-        "SELECT {SELECT_QUEUE_ITEM_COLS}
+        "SELECT {cols}
          FROM delivery_queue
          WHERE from_type = 'agent'
            AND from_id = ?1
@@ -1322,7 +1943,7 @@ pub(crate) fn check_and_prepare_ordinary_slot_in_tx(
            AND origin_class IN ('peer', 'parent')
            AND message_kind IN ('ask', 'tell')
            AND state = 'queued'
-         ORDER BY seq ASC
+         ORDER BY {order_by}
          LIMIT 1"
     );
     let existing_queued: Option<DeliveryQueueItem> = tx
@@ -1365,7 +1986,7 @@ pub(crate) fn check_and_prepare_ordinary_slot_in_tx(
         // exact truthful state (`CannotCancel` + interrupt guidance when running) and NEVER admit
         // a duplicate second message.
         let recent_sql = format!(
-            "SELECT {SELECT_QUEUE_ITEM_COLS}
+            "SELECT {cols}
              FROM delivery_queue
              WHERE from_type = 'agent'
                AND from_id = ?1
@@ -1469,11 +2090,13 @@ pub(crate) fn cancel_queued_items_for_revoked_client_in_tx(
         return Ok((Vec::new(), Vec::new()));
     }
     let queued_mgmt_items: Vec<DeliveryQueueItem> = {
+        let cols = queue_item_select_cols(schema_version);
+        let order_by = queue_fifo_order_by(schema_version);
         let sql = format!(
-            "SELECT {SELECT_QUEUE_ITEM_COLS}
+            "SELECT {cols}
              FROM delivery_queue
              WHERE state = 'queued' AND origin_class = 'management'
-             ORDER BY seq ASC"
+             ORDER BY {order_by}"
         );
         let mut stmt = tx.prepare(&sql).map_err(|e| {
             store_err(
@@ -1734,36 +2357,27 @@ pub(crate) fn recover_queue_on_startup_in_tx(
         return Ok(QueueCrashRecoveryReport::default());
     }
 
-    let sending_rows: Vec<(String, String, String, String, String)> = {
-        let mut stmt = tx
-            .prepare(
-                "SELECT message_id, operation_id, target_instance_id, target_host, target_session_id
-                 FROM delivery_queue
-                 WHERE state = 'sending'
-                 ORDER BY seq ASC",
+    let cols = queue_item_select_cols(schema_version);
+    let order_by = queue_fifo_order_by(schema_version);
+    let sending_rows: Vec<DeliveryQueueItem> = {
+        let sql = format!(
+            "SELECT {cols}
+             FROM delivery_queue
+             WHERE state = 'sending'
+             ORDER BY {order_by}"
+        );
+        let mut stmt = tx.prepare(&sql).map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("select sending queue rows on startup: {e}"),
             )
-            .map_err(|e| {
-                store_err(
-                    ErrorCode::StoreFailure,
-                    format!("select sending queue rows on startup: {e}"),
-                )
-            })?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            })
-            .map_err(|e| {
-                store_err(
-                    ErrorCode::StoreFailure,
-                    format!("query sending queue rows on startup: {e}"),
-                )
-            })?;
+        })?;
+        let rows = stmt.query_map([], decode_queue_item_row).map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("query sending queue rows on startup: {e}"),
+            )
+        })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
@@ -1773,7 +2387,30 @@ pub(crate) fn recover_queue_on_startup_in_tx(
     };
 
     let mut report = QueueCrashRecoveryReport::default();
-    for (msg_id, op_id, target_inst, target_host, target_sess) in sending_rows {
+    for item in sending_rows {
+        let mut ev = serde_json::json!({
+            "host": item.target_host.as_str(),
+            "receipt": false,
+            "error_code": "interrupted_during_send",
+            "delivery": "unknown",
+        });
+        if let Some(obj) = ev.as_object_mut() {
+            if let Some(ref bid) = item.batch_id {
+                obj.insert("batch_id".into(), serde_json::Value::from(bid.clone()));
+            }
+            if let Some(ref bm) = item.batch_marker {
+                obj.insert("batch_marker".into(), serde_json::Value::from(bm.clone()));
+            }
+            if let Some(bs) = item.batch_size {
+                obj.insert("batch_size".into(), serde_json::Value::from(bs));
+            }
+            if let Some(bi) = item.batch_index {
+                obj.insert("batch_index".into(), serde_json::Value::from(bi));
+            }
+        }
+        let ev_json = ev.to_string();
+        validate_persisted_evidence_json(&ev_json)?;
+
         tx.execute(
             "UPDATE delivery_queue
              SET state = 'delivery_unknown',
@@ -1784,64 +2421,173 @@ pub(crate) fn recover_queue_on_startup_in_tx(
                  updated_at = ?1,
                  finished_at = ?1
              WHERE message_id = ?2 AND state = 'sending'",
-            params![now_ms, msg_id],
+            params![now_ms, item.message_id],
         )
         .map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
-                format!("recover sending queue item {msg_id}: {e}"),
+                format!("recover sending queue item {}: {e}", item.message_id),
             )
         })?;
 
         tx.execute(
             "UPDATE deliveries
-             SET state = 'unknown', host_code = 'interrupted_during_send', finished_at = ?1
-             WHERE message_id = ?2 AND state = 'sending'",
-            params![now_ms, msg_id],
+             SET state = 'unknown',
+                 host_code = 'interrupted_during_send',
+                 evidence_json = COALESCE(evidence_json, ?1),
+                 finished_at = ?2
+             WHERE message_id = ?3 AND state = 'sending'",
+            params![ev_json, now_ms, item.message_id],
         )
         .map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
-                format!("recover sending delivery {msg_id}: {e}"),
+                format!("recover sending delivery {}: {e}", item.message_id),
             )
         })?;
 
         tx.execute(
             "UPDATE operations SET state = 'unknown', updated_at = ?1
              WHERE operation_id = ?2 AND state = 'pending'",
-            params![now_ms, op_id],
+            params![now_ms, item.operation_id],
         )
         .map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
-                format!("recover sending op {op_id}: {e}"),
+                format!("recover sending op {}: {e}", item.operation_id),
             )
         })?;
 
-        if !report.paused_targets.contains(&target_inst) {
+        insert_pending_resolution_in_tx(
+            tx,
+            schema_version,
+            &item.message_id,
+            &item.target_instance_id,
+            Some("interrupted_during_send"),
+            Some(&ev_json),
+            now_ms,
+        )?;
+        update_parent_resolution_outcome_for_retry_in_tx(
+            tx,
+            schema_version,
+            &item.message_id,
+            "redispatch_unknown",
+            now_ms,
+        )?;
+
+        if !report.paused_targets.contains(&item.target_instance_id) {
             upsert_target_paused_in_tx(
                 tx,
-                &target_inst,
-                &target_host,
-                &target_sess,
+                &item.target_instance_id,
+                item.target_host.as_str(),
+                &item.target_session_id,
                 "delivery_unknown",
-                &msg_id,
+                &item.message_id,
                 Some("interrupted_during_send"),
                 now_ms,
             )?;
-            report.paused_targets.push(target_inst);
+            report.paused_targets.push(item.target_instance_id);
         }
         report.paused_unknown += 1;
+    }
+
+    // Backfill `delivery_resolutions(pending)` for any pre-v5 `delivery_unknown` rows lacking one
+    // (preserving existing original host code & evidence_json; never re-pausing already-resolved rows).
+    if schema_version >= 5 {
+        let missing_res: Vec<(String, String, Option<String>, Option<String>)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT dq.message_id, dq.target_instance_id, d.host_code, d.evidence_json
+                     FROM delivery_queue dq
+                     LEFT JOIN deliveries d ON d.message_id = dq.message_id
+                     LEFT JOIN delivery_resolutions dr ON dr.message_id = dq.message_id
+                     WHERE dq.state = 'delivery_unknown' AND dr.message_id IS NULL
+                     ORDER BY dq.seq ASC",
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("prepare backfill delivery_resolutions: {e}"),
+                    )
+                })?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("query backfill delivery_resolutions: {e}"),
+                    )
+                })?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("read backfill delivery_resolutions: {e}"),
+                )
+            })?
+        };
+        for (msg_id, target_inst, host_code, ev_json) in missing_res {
+            insert_pending_resolution_in_tx(
+                tx,
+                schema_version,
+                &msg_id,
+                &target_inst,
+                host_code.as_deref(),
+                ev_json.as_deref(),
+                now_ms,
+            )?;
+        }
+    }
+
+    // Terminate any `queued` items whose target instance (or sub-agent spawn_relation) is ALREADY
+    // confirmed ended so confirmed-exited targets never recover or dispatch queued items (#42 AC1).
+    let ended_target_ids: Vec<String> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT DISTINCT dq.target_instance_id
+                 FROM delivery_queue dq
+                 JOIN instances i ON i.instance_id = dq.target_instance_id
+                 LEFT JOIN spawn_relations sr ON sr.child_instance_id = dq.target_instance_id
+                 WHERE dq.state = 'queued'
+                   AND (i.ended_at IS NOT NULL OR sr.ended_at IS NOT NULL)",
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("prepare ended-target queued check on startup: {e}"),
+                )
+            })?;
+        let rows = stmt.query_map([], |row| row.get(0)).map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("query ended-target queued check on startup: {e}"),
+            )
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("read ended-target queued check on startup: {e}"),
+            )
+        })?
+    };
+    for ended_target in ended_target_ids {
+        let _ = terminate_queued_items_for_ended_target_in_tx(
+            tx,
+            schema_version,
+            &ended_target,
+            "target_gone",
+            answered_ask_ms,
+            now_ms,
+        )?;
     }
 
     // Defense-in-depth (#40 AC3/AC4): cancel any remaining `queued` management item whose
     // desktop pairing was revoked or superseded before restart (never touching terminal rows).
     let queued_mgmt_items: Vec<DeliveryQueueItem> = {
         let sql = format!(
-            "SELECT {SELECT_QUEUE_ITEM_COLS}
+            "SELECT {cols}
              FROM delivery_queue
              WHERE state = 'queued' AND origin_class = 'management'
-             ORDER BY seq ASC"
+             ORDER BY {order_by}"
         );
         let mut stmt = tx.prepare(&sql).map_err(|e| {
             store_err(
@@ -1982,19 +2728,11 @@ impl Store {
         if self.schema_version < 3 {
             return Ok(None);
         }
-        let sql = format!("SELECT {SELECT_QUEUE_ITEM_COLS} FROM delivery_queue WHERE message_id = ?1");
-        self.conn
-            .query_row(&sql, params![message_id], decode_queue_item_row)
-            .optional()
-            .map_err(|e| {
-                store_err(
-                    ErrorCode::StoreFailure,
-                    format!("load delivery_queue item {message_id}: {e}"),
-                )
-            })
+        load_queue_item_by_message_id_in_conn(&self.conn, self.schema_version, message_id)
     }
 
-    /// List all pending (`queued` or `sending`) items for a target instance in strict FIFO order.
+    /// List all pending (`queued` or `sending`) items for a target instance in strict FIFO order
+    /// (preserving `priority_seq` ahead of dependent subsequent items for confirmed redispatches).
     pub fn list_pending_queue_items_for_target(
         &self,
         target_instance_id: &str,
@@ -2002,11 +2740,13 @@ impl Store {
         if self.schema_version < 3 {
             return Ok(Vec::new());
         }
+        let cols = queue_item_select_cols(self.schema_version);
+        let order_by = queue_fifo_order_by(self.schema_version);
         let sql = format!(
-            "SELECT {SELECT_QUEUE_ITEM_COLS}
+            "SELECT {cols}
              FROM delivery_queue
              WHERE target_instance_id = ?1 AND state IN ('queued', 'sending')
-             ORDER BY seq ASC"
+             ORDER BY {order_by}"
         );
         let mut stmt = self.conn.prepare(&sql).map_err(|e| {
             store_err(
@@ -2038,11 +2778,13 @@ impl Store {
         if self.schema_version < 3 {
             return Ok(None);
         }
+        let cols = queue_item_select_cols(self.schema_version);
+        let order_by = queue_fifo_order_by(self.schema_version);
         let sql = format!(
-            "SELECT {SELECT_QUEUE_ITEM_COLS}
+            "SELECT {cols}
              FROM delivery_queue
              WHERE target_instance_id = ?1 AND state = 'queued'
-             ORDER BY seq ASC
+             ORDER BY {order_by}
              LIMIT 1"
         );
         self.conn
@@ -2138,7 +2880,8 @@ impl Store {
                 )
             })?;
 
-        let sql = format!("SELECT {SELECT_QUEUE_ITEM_COLS} FROM delivery_queue WHERE message_id = ?1");
+        let cols = queue_item_select_cols(self.schema_version);
+        let sql = format!("SELECT {cols} FROM delivery_queue WHERE message_id = ?1");
         let Some(mut item) = tx
             .query_row(&sql, params![message_id], decode_queue_item_row)
             .optional()
@@ -2230,13 +2973,17 @@ impl Store {
             }
         }
 
-        // 3. Enforce strict FIFO per target: `message_id` must be the head pending row (`MIN(seq)`).
+        // 3. Enforce strict FIFO per target (honoring `priority_seq` for confirmed redispatches).
+        let order_by = queue_fifo_order_by(self.schema_version);
+        let head_sql = format!(
+            "SELECT message_id FROM delivery_queue
+             WHERE target_instance_id = ?1 AND state IN ('queued', 'sending')
+             ORDER BY {order_by}
+             LIMIT 1"
+        );
         let head_id: Option<String> = tx
             .query_row(
-                "SELECT message_id FROM delivery_queue
-                 WHERE target_instance_id = ?1 AND state IN ('queued', 'sending')
-                 ORDER BY seq ASC
-                 LIMIT 1",
+                &head_sql,
                 params![item.target_instance_id],
                 |row| row.get(0),
             )
@@ -2559,13 +3306,17 @@ impl Store {
             }
         }
 
-        // 3. Load ALL actual active pending items (`queued` or `sending`) in strict FIFO order.
+        // 3. Load ALL actual active pending items (`queued` or `sending`) in strict FIFO order
+        //    (honoring `priority_seq` so confirmed redispatches deliver strictly BEFORE dependent
+        //    subsequent queued items, #42 AC3).
         let mut pending: Vec<DeliveryQueueItem> = {
+            let cols = queue_item_select_cols(self.schema_version);
+            let order_by = queue_fifo_order_by(self.schema_version);
             let sql = format!(
-                "SELECT {SELECT_QUEUE_ITEM_COLS}
+                "SELECT {cols}
                  FROM delivery_queue
                  WHERE target_instance_id = ?1 AND state IN ('queued', 'sending')
-                 ORDER BY seq ASC"
+                 ORDER BY {order_by}"
             );
             let mut stmt = tx.prepare(&sql).map_err(|e| {
                 store_err(
@@ -2594,7 +3345,58 @@ impl Store {
         }
 
         if pending[0].state != QueueItemState::Queued {
-            if let Some(req_id) = required_head_message_id {
+            // 3c. (#42 AC4) If the head queued item is a confirmed redispatch, atomically verify inside
+        //     `BEGIN IMMEDIATE` that the original `delivery_unknown` item did NOT receive late
+        //     authoritative evidence (`replies`, `auto_result`, or `auto_confirmed_received`)
+        //     before this retry claims send right — guaranteeing ZERO duplicate host deliveries!
+        if let Some(ref orig_id) = pending[0].retry_of_message_id {
+            let orig_has_late_evidence: bool = tx
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM replies WHERE ask_id = ?1
+                        UNION ALL
+                        SELECT 1 FROM task_results_meta WHERE ask_id = ?1 AND auto_result_saved_at IS NOT NULL
+                        UNION ALL
+                        SELECT 1 FROM delivery_resolutions WHERE message_id = ?1 AND resolution_state = 'auto_confirmed_received'
+                    )",
+                    params![orig_id],
+                    |row| row.get(0),
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("check late evidence before retry claim {orig_id}: {e}"),
+                    )
+                })?;
+            if orig_has_late_evidence {
+                let head = &pending[0];
+                let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
+                transition_queued_item_terminal_in_tx(
+                    &tx,
+                    self.schema_version,
+                    head,
+                    QueueCancelMode::CancelledByLateEvidence {
+                        original_message_id: orig_id,
+                    },
+                    answered_ms,
+                    now_ms,
+                )?;
+                let head_id = head.message_id.clone();
+                let orig_cloned = orig_id.clone();
+                tx.commit().map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("commit late-evidence retry cancellation in batch claim: {e}"),
+                    )
+                })?;
+                return Ok(QueueBatchClaimResult::SupersededByLateEvidence {
+                    message_id: head_id,
+                    original_message_id: orig_cloned,
+                });
+            }
+        }
+
+        if let Some(req_id) = required_head_message_id {
                 if pending
                     .iter()
                     .any(|it| it.message_id == req_id && it.state == QueueItemState::Queued)
@@ -2635,6 +3437,57 @@ impl Store {
                 return Ok(QueueBatchClaimResult::AuthRevoked {
                     message_id: head_id,
                     client_id: revoked_client_id,
+                });
+            }
+        }
+
+        // 3c. (#42 AC4) If the head queued item is a confirmed redispatch, atomically verify inside
+        //     `BEGIN IMMEDIATE` that the original `delivery_unknown` item did NOT receive late
+        //     authoritative evidence (`replies`, `auto_result`, or `auto_confirmed_received`)
+        //     before this retry claims send right — guaranteeing ZERO duplicate host deliveries!
+        if let Some(ref orig_id) = pending[0].retry_of_message_id {
+            let orig_has_late_evidence: bool = tx
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM replies WHERE ask_id = ?1
+                        UNION ALL
+                        SELECT 1 FROM task_results_meta WHERE ask_id = ?1 AND auto_result_saved_at IS NOT NULL
+                        UNION ALL
+                        SELECT 1 FROM delivery_resolutions WHERE message_id = ?1 AND resolution_state = 'auto_confirmed_received'
+                    )",
+                    params![orig_id],
+                    |row| row.get(0),
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("check late evidence before retry claim {orig_id}: {e}"),
+                    )
+                })?;
+            if orig_has_late_evidence {
+                let head = &pending[0];
+                let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
+                transition_queued_item_terminal_in_tx(
+                    &tx,
+                    self.schema_version,
+                    head,
+                    QueueCancelMode::CancelledByLateEvidence {
+                        original_message_id: orig_id,
+                    },
+                    answered_ms,
+                    now_ms,
+                )?;
+                let head_id = head.message_id.clone();
+                let orig_cloned = orig_id.clone();
+                tx.commit().map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("commit late-evidence retry cancellation in batch claim: {e}"),
+                    )
+                })?;
+                return Ok(QueueBatchClaimResult::SupersededByLateEvidence {
+                    message_id: head_id,
+                    original_message_id: orig_cloned,
                 });
             }
         }
@@ -2807,12 +3660,19 @@ impl Store {
         };
 
         // 6. Plan exact compatible active FIFO prefix inside the IMMEDIATE write transaction.
+        //    Confirmed redispatches (`retry_of_message_id.is_some()`) always deliver standalone
+        //    ahead of dependent subsequent queued items (never merged with trailing items, #42).
+        let prevent_merge_for_retry = pending[0].retry_of_message_id.is_some();
         let plan = {
             let candidates: Vec<BatchSelectionCandidate<'_>> = pending
                 .iter()
                 .map(|it| BatchSelectionCandidate {
                     message_id: &it.message_id,
-                    origin_class: it.origin_class,
+                    origin_class: if it.retry_of_message_id.is_some() {
+                        QueueOriginClass::Management
+                    } else {
+                        it.origin_class
+                    },
                     message_kind: it.message_kind,
                     state: it.state,
                     created_at: it.created_at,
@@ -2822,7 +3682,7 @@ impl Store {
                 .collect();
             match plan_compatible_delivery_batch(
                 &candidates,
-                target_is_subagent,
+                target_is_subagent || prevent_merge_for_retry,
                 pending_prefix_payload.is_some(),
                 now_ms,
             )? {
@@ -2832,10 +3692,61 @@ impl Store {
         };
         pending.truncate(plan.member_count);
 
+        // Compute durable batch traceability metadata at Transaction B send-claim time so even a
+        // crash BEFORE Transaction C preserves exact item-by-item batch membership (#42 AC1).
+        let claimed_batch_id: Option<String> = if plan.merged && pending.len() >= 2 {
+            let mut seed = format!("{target_instance_id}|{now_ms}");
+            for it in &pending {
+                seed.push('|');
+                seed.push_str(&it.message_id);
+                seed.push(':');
+                seed.push_str(&(it.attempt_count + 1).to_string());
+            }
+            let hash = sha256_hex(seed.as_bytes());
+            Some(format!("bat_{}", &hash[..32]))
+        } else {
+            None
+        };
+        let claimed_batch_marker: Option<String> = if claimed_batch_id.is_some() {
+            Some(plan.marker.clone())
+        } else {
+            None
+        };
+        let claimed_batch_size: Option<i64> = if claimed_batch_id.is_some() {
+            Some(pending.len() as i64)
+        } else {
+            None
+        };
+
         // 7. Atomically claim send right for EVERY exact member of the planned batch.
-        for item in &mut pending {
-            let changed = tx
-                .execute(
+        for (idx, item) in pending.iter_mut().enumerate() {
+            let member_batch_index = claimed_batch_id.as_ref().map(|_| (idx + 1) as i64);
+            let changed = if self.schema_version >= 5 {
+                tx.execute(
+                    "UPDATE delivery_queue
+                     SET state = 'sending',
+                         claim_state = 'claimed',
+                         attempt_count = attempt_count + 1,
+                         defer_reason = NULL,
+                         claimed_at = ?1,
+                         last_attempt_at = ?1,
+                         updated_at = ?1,
+                         batch_id = ?2,
+                         batch_marker = ?3,
+                         batch_size = ?4,
+                         batch_index = ?5
+                     WHERE message_id = ?6 AND state = 'queued'",
+                    params![
+                        now_ms,
+                        claimed_batch_id,
+                        claimed_batch_marker,
+                        claimed_batch_size,
+                        member_batch_index,
+                        item.message_id,
+                    ],
+                )
+            } else {
+                tx.execute(
                     "UPDATE delivery_queue
                      SET state = 'sending',
                          claim_state = 'claimed',
@@ -2847,12 +3758,13 @@ impl Store {
                      WHERE message_id = ?2 AND state = 'queued'",
                     params![now_ms, item.message_id],
                 )
-                .map_err(|e| {
-                    store_err(
-                        ErrorCode::StoreFailure,
-                        format!("claim batch delivery_queue {}: {e}", item.message_id),
-                    )
-                })?;
+            }
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("claim batch delivery_queue {}: {e}", item.message_id),
+                )
+            })?;
             if changed != 1 {
                 return Err(store_err(
                     ErrorCode::StoreFailure,
@@ -2881,6 +3793,10 @@ impl Store {
             item.claimed_at = Some(now_ms);
             item.last_attempt_at = Some(now_ms);
             item.updated_at = now_ms;
+            item.batch_id = claimed_batch_id.clone();
+            item.batch_marker = claimed_batch_marker.clone();
+            item.batch_size = claimed_batch_size;
+            item.batch_index = member_batch_index;
         }
 
         // 8. Claim pending `first_prompt_prefix` atomically when single-item ask claimed.
@@ -3009,8 +3925,33 @@ impl Store {
                 target_meta = Some((target_inst, target_host, target_sess));
             }
 
-            let changed = tx
-                .execute(
+            let changed = if from_sending && self.schema_version >= 5 {
+                tx.execute(
+                    "UPDATE delivery_queue
+                     SET state = 'queued',
+                         claim_state = ?1,
+                         defer_reason = ?2,
+                         last_error_code = ?3,
+                         last_error_message = ?4,
+                         last_attempt_at = ?5,
+                         updated_at = ?5,
+                         batch_id = NULL,
+                         batch_marker = NULL,
+                         batch_size = NULL,
+                         batch_index = NULL
+                     WHERE message_id = ?6 AND state = ?7",
+                    params![
+                        new_claim_state,
+                        reason.as_str(),
+                        clean_code,
+                        clean_msg,
+                        now_ms,
+                        message_id,
+                        expected_state,
+                    ],
+                )
+            } else {
+                tx.execute(
                     "UPDATE delivery_queue
                      SET state = 'queued',
                          claim_state = CASE WHEN ?1 THEN ?2 ELSE claim_state END,
@@ -3031,12 +3972,13 @@ impl Store {
                         expected_state,
                     ],
                 )
-                .map_err(|e| {
-                    store_err(
-                        ErrorCode::StoreFailure,
-                        format!("update deferred queue item {message_id}: {e}"),
-                    )
-                })?;
+            }
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("update deferred queue item {message_id}: {e}"),
+                )
+            })?;
             if changed == 1 {
                 updated_count += 1;
                 if from_sending {
@@ -3266,6 +4208,13 @@ impl Store {
                     format!("complete op {}: {e}", item.operation_id),
                 )
             })?;
+            update_parent_resolution_outcome_for_retry_in_tx(
+                &tx,
+                self.schema_version,
+                &item.message_id,
+                "redispatch_delivered",
+                now_ms,
+            )?;
         }
 
         if claimed_first_prompt_prefix {
@@ -3479,6 +4428,18 @@ impl Store {
                     format!("fail op {}: {e}", item.operation_id),
                 )
             })?;
+            let retry_outcome = if terminal_queue_state == QueueItemState::EndedTargetGone {
+                "redispatch_target_gone"
+            } else {
+                "redispatch_failed"
+            };
+            update_parent_resolution_outcome_for_retry_in_tx(
+                &tx,
+                self.schema_version,
+                &item.message_id,
+                retry_outcome,
+                now_ms,
+            )?;
         }
 
         if claimed_first_prompt_prefix {
@@ -3648,6 +4609,23 @@ impl Store {
                     format!("mark unknown op {}: {e}", item.operation_id),
                 )
             })?;
+
+            insert_pending_resolution_in_tx(
+                &tx,
+                self.schema_version,
+                &item.message_id,
+                &item.target_instance_id,
+                clean_code.as_deref(),
+                Some(evidence_json),
+                now_ms,
+            )?;
+            update_parent_resolution_outcome_for_retry_in_tx(
+                &tx,
+                self.schema_version,
+                &item.message_id,
+                "redispatch_unknown",
+                now_ms,
+            )?;
         }
 
         if claimed_first_prompt_prefix {
@@ -4118,7 +5096,7 @@ impl Store {
         if self.schema_version < 3 {
             return Ok(None);
         }
-        load_queue_item_by_operation_id_in_conn(&self.conn, operation_id)
+        load_queue_item_by_operation_id_in_conn(&self.conn, self.schema_version, operation_id)
     }
 
     /// Load `(state, host_code, evidence_json)` from `deliveries` for `message_id`.
@@ -4202,9 +5180,11 @@ impl Store {
         // 2. Locate the target item in `delivery_queue` (or classify legacy/missing rows cleanly).
         let item_opt = if self.schema_version >= 3 {
             match selector {
-                CancelSelector::MessageId(id) => load_queue_item_by_message_id_in_conn(&tx, id)?,
+                CancelSelector::MessageId(id) => {
+                    load_queue_item_by_message_id_in_conn(&tx, self.schema_version, id)?
+                }
                 CancelSelector::OperationId(op_id) => {
-                    load_queue_item_by_operation_id_in_conn(&tx, op_id)?
+                    load_queue_item_by_operation_id_in_conn(&tx, self.schema_version, op_id)?
                 }
             }
         } else {
@@ -4393,6 +5373,1275 @@ impl Store {
             reason: cancel_reason.to_string(),
         })
     }
+
+    /// Persist pre-send `(seq, turn, codex_session_id, transcript_path, transcript_offset)`
+    /// baseline on claimed `delivery_queue` rows immediately prior to invoking the host so
+    /// post-unknown automatic verification can verify `(original_instance, input_marker, turn)`
+    /// accurately across both `herdr` and `hc` (#42 AC2).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_pre_send_baseline(
+        &mut self,
+        message_ids: &[&str],
+        pre_send_seq: Option<i64>,
+        pre_send_turn: Option<i64>,
+        codex_session_id: Option<&str>,
+        transcript_path: Option<&str>,
+        transcript_offset: Option<i64>,
+        now_ms: i64,
+    ) -> Result<(), PatmatError> {
+        if self.schema_version < 5 || message_ids.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("record_pre_send_baseline tx: {e}"),
+                )
+            })?;
+        for &msg_id in message_ids {
+            tx.execute(
+                "UPDATE delivery_queue
+                 SET pre_send_seq = COALESCE(?1, pre_send_seq),
+                     pre_send_turn = COALESCE(?2, pre_send_turn),
+                     pre_send_codex_session_id = COALESCE(?3, pre_send_codex_session_id),
+                     pre_send_transcript_path = COALESCE(?4, pre_send_transcript_path),
+                     pre_send_transcript_offset = COALESCE(?5, pre_send_transcript_offset),
+                     updated_at = ?6
+                 WHERE message_id = ?7",
+                params![
+                    pre_send_seq,
+                    pre_send_turn,
+                    codex_session_id,
+                    transcript_path,
+                    transcript_offset,
+                    now_ms,
+                    msg_id,
+                ],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("record pre_send baseline for {msg_id}: {e}"),
+                )
+            })?;
+        }
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("commit record_pre_send_baseline: {e}"),
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Load the separate `delivery_resolutions` audit record for `message_id` (if any).
+    pub fn get_delivery_resolution(
+        &self,
+        message_id: &str,
+    ) -> Result<Option<DeliveryResolutionRecord>, PatmatError> {
+        load_delivery_resolution_in_conn(&self.conn, self.schema_version, message_id)
+    }
+
+    /// List all `delivery_queue` rows currently in `delivery_unknown` with a `pending` resolution
+    /// (used for startup automatic verification before waiting on human decisions, #42 AC2).
+    pub fn list_pending_unknown_resolutions(&self) -> Result<Vec<DeliveryQueueItem>, PatmatError> {
+        if self.schema_version < 5 {
+            return Ok(Vec::new());
+        }
+        let cols = queue_item_select_cols(self.schema_version);
+        let sql = format!(
+            "SELECT {cols}
+             FROM delivery_queue dq
+             JOIN delivery_resolutions dr ON dr.message_id = dq.message_id
+             WHERE dq.state = 'delivery_unknown'
+               AND dr.resolution_state = 'pending'
+             ORDER BY dq.seq ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql).map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("prepare list_pending_unknown_resolutions: {e}"),
+            )
+        })?;
+        let rows = stmt.query_map([], decode_queue_item_row).map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("query list_pending_unknown_resolutions: {e}"),
+            )
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("read list_pending_unknown_resolutions: {e}"),
+            )
+        })
+    }
+
+    /// Persist a fresh automatic verification snapshot for a `delivery_unknown` item (#42 AC2).
+    ///
+    /// - If `report.verdict == ConfirmedReceived` and `resolution_state == 'pending'`, atomically
+    ///   transitions `resolution_state -> 'auto_confirmed_received'`, preserves original
+    ///   `deliveries.state = 'unknown'` and `receipt = false`, and unpauses `target_queue_states`
+    ///   if no other pending resolution remains on that target!
+    /// - If `resolution_state == 'human_redispatched'` and late verification proves receipt while
+    ///   the linked retry is still `queued`, atomically cancels the unstarted retry.
+    pub fn record_auto_verification_result(
+        &mut self,
+        message_id: &str,
+        report: &AutoVerificationReport,
+        source: ResolutionSource,
+        now_ms: i64,
+    ) -> Result<Option<AutoVerifyCommitOutcome>, PatmatError> {
+        if self.schema_version < 5 {
+            return Ok(None);
+        }
+        let report_json = serde_json::to_string(report).map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("serialize auto verification report: {e}"),
+            )
+        })?;
+        validate_persisted_evidence_json(&report_json)?;
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("record_auto_verification_result tx: {e}"),
+                )
+            })?;
+
+        let Some(item) = load_queue_item_by_message_id_in_conn(&tx, self.schema_version, message_id)?
+        else {
+            return Ok(None);
+        };
+        if item.state != QueueItemState::DeliveryUnknown {
+            return Ok(None);
+        }
+
+        // Ensure a resolution row exists (backfill if upgraded from v4).
+        let existing = match load_delivery_resolution_in_conn(&tx, self.schema_version, message_id)? {
+            Some(r) => r,
+            None => {
+                let (hc, ev): (Option<String>, Option<String>) = tx
+                    .query_row(
+                        "SELECT host_code, evidence_json FROM deliveries WHERE message_id = ?1",
+                        params![message_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("load delivery for auto-verify backfill {message_id}: {e}"),
+                        )
+                    })?
+                    .unwrap_or((None, None));
+                insert_pending_resolution_in_tx(
+                    &tx,
+                    self.schema_version,
+                    message_id,
+                    &item.target_instance_id,
+                    hc.as_deref(),
+                    ev.as_deref(),
+                    now_ms,
+                )?;
+                load_delivery_resolution_in_conn(&tx, self.schema_version, message_id)?
+                    .ok_or_else(|| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("missing backfilled delivery_resolution {message_id}"),
+                        )
+                    })?
+            }
+        };
+
+        let mut resolved_now = false;
+        let mut target_unpaused = false;
+        let mut remaining_paused_item_id: Option<String> = None;
+        let mut cancelled_redispatch_id: Option<String> = None;
+
+        if existing.resolution_state == ResolutionState::Pending {
+            if report.verdict == AutoVerificationVerdict::ConfirmedReceived {
+                let outcome = if report.reply_committed {
+                    "answered"
+                } else if report.auto_result_committed {
+                    "auto_answered"
+                } else {
+                    "tracking_original"
+                };
+                tx.execute(
+                    "UPDATE delivery_resolutions
+                     SET auto_check_verdict = ?1,
+                         auto_check_evidence_json = ?2,
+                         auto_checked_at = ?3,
+                         resolution_state = 'auto_confirmed_received',
+                         resolution_source = ?4,
+                         actual_outcome = COALESCE(actual_outcome, ?5),
+                         updated_at = ?3
+                     WHERE message_id = ?6 AND resolution_state = 'pending'",
+                    params![
+                        report.verdict.as_str(),
+                        report_json,
+                        now_ms,
+                        source.as_str(),
+                        outcome,
+                        message_id,
+                    ],
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("commit auto_confirmed_received {message_id}: {e}"),
+                    )
+                })?;
+                let (unp, rem) = sync_target_pause_after_resolution_in_tx(
+                    &tx,
+                    self.schema_version,
+                    &item.target_instance_id,
+                    now_ms,
+                )?;
+                resolved_now = true;
+                target_unpaused = unp;
+                remaining_paused_item_id = rem;
+            } else {
+                tx.execute(
+                    "UPDATE delivery_resolutions
+                     SET auto_check_verdict = ?1,
+                         auto_check_evidence_json = ?2,
+                         auto_checked_at = ?3,
+                         updated_at = ?3
+                     WHERE message_id = ?4 AND resolution_state = 'pending'",
+                    params![report.verdict.as_str(), report_json, now_ms, message_id],
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("update auto_check snapshot {message_id}: {e}"),
+                    )
+                })?;
+                remaining_paused_item_id = tx
+                    .query_row(
+                        "SELECT paused_item_id FROM target_queue_states WHERE target_instance_id = ?1",
+                        params![item.target_instance_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .flatten();
+            }
+        } else if existing.resolution_state == ResolutionState::HumanRedispatched
+            && report.verdict == AutoVerificationVerdict::ConfirmedReceived
+        {
+            // Late verification proved original receipt while linked retry is still unstarted:
+            // cancel the unstarted retry atomically to prevent duplicate delivery!
+            if let Some(ref retry_id) = existing.redispatched_message_id {
+                if let Some(retry_item) =
+                    load_queue_item_by_message_id_in_conn(&tx, self.schema_version, retry_id)?
+                {
+                    if retry_item.state == QueueItemState::Queued {
+                        let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
+                        if transition_queued_item_terminal_in_tx(
+                            &tx,
+                            self.schema_version,
+                            &retry_item,
+                            QueueCancelMode::CancelledByLateEvidence {
+                                original_message_id: message_id,
+                            },
+                            answered_ms,
+                            now_ms,
+                        )? {
+                            cancelled_redispatch_id = Some(retry_id.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let updated = load_delivery_resolution_in_conn(&tx, self.schema_version, message_id)?
+            .unwrap_or(existing);
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("commit record_auto_verification_result {message_id}: {e}"),
+            )
+        })?;
+
+        Ok(Some(AutoVerifyCommitOutcome {
+            resolution: updated,
+            resolved_now,
+            target_unpaused,
+            remaining_paused_item_id,
+            cancelled_redispatch_id,
+        }))
+    }
+
+    /// Atomically resolve a `delivery_unknown` item inside ONE `BEGIN IMMEDIATE` transaction
+    /// (Phase 3 Issue #42 AC3 & AC4; ADR 0008).
+    ///
+    /// Guarantees:
+    /// - Exact `operation_id` replay/conflict protection.
+    /// - Atomic F7 desktop pairing + connection re-verification inside the same transaction.
+    /// - Single-winner serialization across concurrent management entries (`resolution_state ==
+    ///   'pending'` guard -> `OperationConflict` for any second concurrent decision).
+    /// - Atomic late-evidence check (`replies` / `auto_result` / live `auto_report`): refuses
+    ///   duplicate redispatch when original receipt is already proven!
+    /// - Preserves original `deliveries.state = 'unknown'`, `receipt = false`, `asks.acceptance =
+    ///   'unverified'`, and original evidence untouched (human choice is NEVER recorded as a host
+    ///   receipt!).
+    /// - On `Redispatch`, allocates a linked NEW message ID + new operation ID, rebinds the
+    ///   envelope, and assigns `priority_seq = COALESCE(orig.priority_seq, orig.seq)` so the retry
+    ///   delivers strictly AHEAD of dependent subsequent queued items!
+    pub fn resolve_delivery_human(
+        &mut self,
+        params: &ResolveDeliveryParams<'_>,
+        next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+    ) -> Result<HumanResolveOutcome, PatmatError> {
+        self.resolve_delivery_human_inner(
+            params,
+            next_random,
+            #[cfg(any(test, feature = "test-support"))]
+            false,
+        )
+    }
+
+    /// Test-only commit-fault entry point proving atomic rollback of `resolve_delivery` (#42).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn resolve_delivery_human_commit_fault(
+        &mut self,
+        params: &ResolveDeliveryParams<'_>,
+        next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+    ) -> Result<HumanResolveOutcome, PatmatError> {
+        self.resolve_delivery_human_inner(params, next_random, true)
+    }
+
+    fn resolve_delivery_human_inner(
+        &mut self,
+        req: &ResolveDeliveryParams<'_>,
+        mut next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        #[cfg(any(test, feature = "test-support"))] inject_commit_fault: bool,
+    ) -> Result<HumanResolveOutcome, PatmatError> {
+        if self.schema_version < 5 {
+            return Err(store_err(
+                ErrorCode::StoreFailure,
+                "resolve_delivery requires schema version >= 5",
+            ));
+        }
+
+        let digest = sha256_hex(req.canonical_args);
+        let auto_report_json = serde_json::to_string(req.auto_report).map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("serialize auto_report in resolve_delivery: {e}"),
+            )
+        })?;
+        validate_persisted_evidence_json(&auto_report_json)?;
+        let clean_note = req
+            .note
+            .map(sanitize_persisted_error_message)
+            .filter(|s| !s.is_empty());
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("resolve_delivery_human tx: {e}"),
+                )
+            })?;
+
+        // 1. Check `operation_id` replay / conflict.
+        type OpRow = (
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+        );
+        let existing_op: Option<OpRow> = tx
+            .query_row(
+                "SELECT principal_id, method, args_sha256, state, request_id, outcome_json
+                 FROM operations WHERE operation_id = ?1",
+                params![req.operation_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("select resolve_delivery op: {e}"),
+                )
+            })?;
+        if let Some((pid, method, sha, st, rid, out)) = existing_op {
+            if pid == req.principal_id && method == "resolve_delivery" && sha == digest {
+                return Ok(HumanResolveOutcome::Replay {
+                    state: st,
+                    request_id: rid,
+                    outcome_json: out,
+                });
+            }
+            return Err(PatmatError::new(
+                ErrorCode::OperationConflict,
+                format!(
+                    "operation_id {} was already used for a different request",
+                    req.operation_id
+                ),
+            )
+            .with_stage("admission")
+            .with_operation_id(req.operation_id));
+        }
+
+        // 2. Re-verify desktop pairing + active connection atomically inside BEGIN IMMEDIATE (F7).
+        if let Some(chk) = req.desktop_check {
+            verify_desktop_admission_in_tx(&tx, chk, "resolve_delivery")?;
+        }
+
+        // 3. Locate the `delivery_queue` row by message_id or operation_id.
+        let item_opt = match req.selector {
+            CancelSelector::MessageId(id) => {
+                load_queue_item_by_message_id_in_conn(&tx, self.schema_version, id)?
+            }
+            CancelSelector::OperationId(op_id) => {
+                load_queue_item_by_operation_id_in_conn(&tx, self.schema_version, op_id)?
+            }
+        };
+        let Some(item) = item_opt else {
+            return Err(match req.selector {
+                CancelSelector::MessageId(id) => {
+                    if is_legacy_ask_id(id) {
+                        PatmatError::new(
+                            ErrorCode::LegacyUnlinked,
+                            format!("item {id} has no durable delivery queue record."),
+                        )
+                        .with_stage("request")
+                        .with_request_id(id)
+                    } else {
+                        PatmatError::new(
+                            ErrorCode::UnknownId,
+                            format!("item {id} has no durable delivery queue record."),
+                        )
+                        .with_stage("request")
+                        .with_request_id(id)
+                    }
+                }
+                CancelSelector::OperationId(op_id) => PatmatError::new(
+                    ErrorCode::OperationUnknown,
+                    format!("operation {op_id} has no durable delivery queue record."),
+                )
+                .with_stage("request")
+                .with_operation_id(op_id),
+            });
+        };
+
+        if item.state != QueueItemState::DeliveryUnknown {
+            return Err(PatmatError::new(
+                ErrorCode::OperationConflict,
+                format!(
+                    "Item {} is in state '{}' (not 'delivery_unknown'); resolve_delivery only applies to delivery_unknown items.",
+                    item.message_id,
+                    item.state.as_str()
+                ),
+            )
+            .with_stage("resolve")
+            .with_host(item.target_host.as_str())
+            .with_target(&item.target_address)
+            .with_request_id(&item.message_id)
+            .with_operation_id(&item.operation_id)
+            .with_delivery(item.state.to_delivery_certainty())
+            .with_retry_safe(false)
+            .normalized());
+        }
+
+        // 4. Load (or backfill) the `delivery_resolutions` row and enforce single-winner lock.
+        let existing_res =
+            match load_delivery_resolution_in_conn(&tx, self.schema_version, &item.message_id)? {
+                Some(r) => r,
+                None => {
+                    let (hc, ev): (Option<String>, Option<String>) = tx
+                        .query_row(
+                            "SELECT host_code, evidence_json FROM deliveries WHERE message_id = ?1",
+                            params![item.message_id],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()
+                        .map_err(|e| {
+                            store_err(
+                                ErrorCode::StoreFailure,
+                                format!("load delivery for resolve backfill: {e}"),
+                            )
+                        })?
+                        .unwrap_or((None, None));
+                    insert_pending_resolution_in_tx(
+                        &tx,
+                        self.schema_version,
+                        &item.message_id,
+                        &item.target_instance_id,
+                        hc.as_deref(),
+                        ev.as_deref(),
+                        req.now_ms,
+                    )?;
+                    load_delivery_resolution_in_conn(&tx, self.schema_version, &item.message_id)?
+                        .ok_or_else(|| {
+                            store_err(
+                                ErrorCode::StoreFailure,
+                                format!("missing delivery_resolution row for {}", item.message_id),
+                            )
+                        })?
+                }
+            };
+
+        if existing_res.resolution_state != ResolutionState::Pending {
+            let linked_suffix = existing_res
+                .redispatched_message_id
+                .as_deref()
+                .map(|rid| format!(" (linked redispatch: {rid})"))
+                .unwrap_or_default();
+            let by_suffix = existing_res
+                .decided_by
+                .as_deref()
+                .map(|b| format!(" by {b}"))
+                .unwrap_or_default();
+            return Err(PatmatError::new(
+                ErrorCode::OperationConflict,
+                format!(
+                    "Unknown delivery {} was already resolved as '{}'{by_suffix}{linked_suffix}; duplicate decision rejected.",
+                    item.message_id,
+                    existing_res.resolution_state.as_str()
+                ),
+            )
+            .with_stage("resolve")
+            .with_host(item.target_host.as_str())
+            .with_target(&item.target_address)
+            .with_request_id(&item.message_id)
+            .with_operation_id(req.operation_id)
+            .with_delivery(DeliveryCertainty::Unknown)
+            .with_retry_safe(false)
+            .normalized());
+        }
+
+        // 5. Atomic late-evidence check inside `BEGIN IMMEDIATE` (replies OR auto_result committed
+        //    concurrently before we acquired the write lock!).
+        let db_reply_kind: Option<String> = tx
+            .query_row(
+                "SELECT kind FROM replies WHERE ask_id = ?1",
+                params![item.message_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("check late reply in resolve_delivery: {e}"),
+                )
+            })?;
+        let db_auto_kind: Option<String> = tx
+            .query_row(
+                "SELECT auto_result_kind FROM task_results_meta
+                 WHERE ask_id = ?1 AND auto_result_saved_at IS NOT NULL",
+                params![item.message_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("check late auto_result in resolve_delivery: {e}"),
+                )
+            })?
+            .flatten();
+
+        let confirmed_by_late_db = db_reply_kind.is_some() || db_auto_kind.is_some();
+        let confirmed_by_live_auto =
+            req.auto_report.verdict == AutoVerificationVerdict::ConfirmedReceived;
+
+        if confirmed_by_late_db || confirmed_by_live_auto {
+            let (source, outcome_label, basis_str) = if let Some(ref rk) = db_reply_kind {
+                let lbl = if rk == "refusal" { "refused" } else { "answered" };
+                (ResolutionSource::LateEvidence, lbl, "reply_committed")
+            } else if db_auto_kind.is_some() {
+                (
+                    ResolutionSource::LateEvidence,
+                    "auto_answered",
+                    "auto_result_committed",
+                )
+            } else {
+                (
+                    ResolutionSource::AutoVerified,
+                    "tracking_original",
+                    req.auto_report.basis.as_str(),
+                )
+            };
+
+            tx.execute(
+                "UPDATE delivery_resolutions
+                 SET auto_check_verdict = 'confirmed_received',
+                     auto_check_evidence_json = ?1,
+                     auto_checked_at = ?2,
+                     resolution_state = 'auto_confirmed_received',
+                     resolution_source = ?3,
+                     actual_outcome = COALESCE(actual_outcome, ?4),
+                     updated_at = ?2
+                 WHERE message_id = ?5 AND resolution_state = 'pending'",
+                params![
+                    auto_report_json,
+                    req.now_ms,
+                    source.as_str(),
+                    outcome_label,
+                    item.message_id,
+                ],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("commit late-evidence auto confirm in resolve_delivery: {e}"),
+                )
+            })?;
+            let (unpaused, rem) = sync_target_pause_after_resolution_in_tx(
+                &tx,
+                self.schema_version,
+                &item.target_instance_id,
+                req.now_ms,
+            )?;
+
+            if req.action == ResolveDeliveryAction::ConfirmReceived {
+                tx.execute(
+                    "INSERT INTO operations (operation_id, principal_id, method, args_sha256, state, request_id, outcome_json, created_at, updated_at)
+                     VALUES (?1, ?2, 'resolve_delivery', ?3, 'completed', ?4, NULL, ?5, ?5)",
+                    params![req.operation_id, req.principal_id, digest, item.message_id, req.now_ms],
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("insert resolve_delivery op (auto-confirmed): {e}"),
+                    )
+                })?;
+                let updated_res =
+                    load_delivery_resolution_in_conn(&tx, self.schema_version, &item.message_id)?
+                        .unwrap_or(existing_res);
+                tx.commit().map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("commit auto-confirmed resolve_delivery: {e}"),
+                    )
+                })?;
+                return Ok(HumanResolveOutcome::Resolved {
+                    item: Box::new(item),
+                    resolution: Box::new(updated_res),
+                    target_unpaused: unpaused,
+                    remaining_paused_item_id: rem,
+                    redispatched_item: None,
+                    auto_reconciled_late_evidence: true,
+                });
+            }
+
+            // Caller requested `redispatch` or `abandon`, but receipt is ALREADY confirmed!
+            // Commit the auto-confirmation & unpause so no subsequent caller can double-send,
+            // and return a crisp `OperationConflict` refusing the duplicate/abandon action!
+            tx.commit().map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("commit late-evidence reconciliation before conflict: {e}"),
+                )
+            })?;
+            let action_word = if req.action == ResolveDeliveryAction::Redispatch {
+                "redispatch"
+            } else {
+                "abandon"
+            };
+            return Err(PatmatError::new(
+                ErrorCode::OperationConflict,
+                format!(
+                    "Late evidence / automatic verification confirmed original target {} received {} ({basis_str}); {action_word} refused to prevent duplicate delivery and target queue was reconciled.",
+                    item.target_address, item.message_id
+                ),
+            )
+            .with_stage("resolve")
+            .with_host(item.target_host.as_str())
+            .with_target(&item.target_address)
+            .with_request_id(&item.message_id)
+            .with_operation_id(req.operation_id)
+            .with_delivery(DeliveryCertainty::Unknown)
+            .with_retry_safe(false)
+            .normalized());
+        }
+
+        // 6. Validate human decision against automatic verification report.
+        validate_human_resolve_decision(
+            req.action,
+            req.confirm_not_received,
+            req.user_confirmed,
+            req.auto_report,
+            &item.message_id,
+            &item.target_address,
+            item.target_host,
+        )?;
+
+        // 7. Record `operations` entry for `resolve_delivery`.
+        tx.execute(
+            "INSERT INTO operations (operation_id, principal_id, method, args_sha256, state, request_id, outcome_json, created_at, updated_at)
+             VALUES (?1, ?2, 'resolve_delivery', ?3, 'completed', ?4, NULL, ?5, ?5)",
+            params![req.operation_id, req.principal_id, digest, item.message_id, req.now_ms],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("insert resolve_delivery op: {e}"),
+            )
+        })?;
+
+        let mut redispatched_item: Option<Box<DeliveryQueueItem>> = None;
+
+        match req.action {
+            ResolveDeliveryAction::ConfirmReceived => {
+                // Human confirms original target received it; NEVER forge a host receipt!
+                // `deliveries.state` stays `'unknown'`, `asks.acceptance` stays `'unverified'`.
+                tx.execute(
+                    "UPDATE delivery_resolutions
+                     SET auto_check_verdict = ?1,
+                         auto_check_evidence_json = ?2,
+                         auto_checked_at = ?3,
+                         resolution_state = 'human_confirm_received',
+                         resolution_source = 'human_management',
+                         human_decision = 'confirm_received',
+                         decided_by = ?4,
+                         decided_at = ?3,
+                         decision_operation_id = ?5,
+                         user_confirmed = ?6,
+                         not_received_verified = 0,
+                         decision_note = ?7,
+                         actual_outcome = 'tracking_original',
+                         updated_at = ?3
+                     WHERE message_id = ?8 AND resolution_state = 'pending'",
+                    params![
+                        req.auto_report.verdict.as_str(),
+                        auto_report_json,
+                        req.now_ms,
+                        req.principal_id,
+                        req.operation_id,
+                        i64::from(req.user_confirmed),
+                        clean_note,
+                        item.message_id,
+                    ],
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("update resolution confirm_received: {e}"),
+                    )
+                })?;
+            }
+            ResolveDeliveryAction::Abandon => {
+                tx.execute(
+                    "UPDATE delivery_resolutions
+                     SET auto_check_verdict = ?1,
+                         auto_check_evidence_json = ?2,
+                         auto_checked_at = ?3,
+                         resolution_state = 'human_abandoned',
+                         resolution_source = 'human_management',
+                         human_decision = 'abandon',
+                         decided_by = ?4,
+                         decided_at = ?3,
+                         decision_operation_id = ?5,
+                         user_confirmed = ?6,
+                         not_received_verified = ?7,
+                         decision_note = ?8,
+                         actual_outcome = 'abandoned',
+                         updated_at = ?3
+                     WHERE message_id = ?9 AND resolution_state = 'pending'",
+                    params![
+                        req.auto_report.verdict.as_str(),
+                        auto_report_json,
+                        req.now_ms,
+                        req.principal_id,
+                        req.operation_id,
+                        i64::from(req.user_confirmed),
+                        i64::from(req.confirm_not_received),
+                        clean_note,
+                        item.message_id,
+                    ],
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("update resolution abandon: {e}"),
+                    )
+                })?;
+
+                // If this unknown item opened a sub-agent managed turn that is still open, close it
+                // as `abandoned` so subsequent turns on that sub-agent are not deadlocked.
+                if matches!(
+                    item.message_kind,
+                    QueueMessageKind::Ask | QueueMessageKind::SendMessage
+                ) {
+                    tx.execute(
+                        "UPDATE managed_turns
+                         SET state = 'closed', terminal_outcome = 'abandoned', updated_at = ?1, closed_at = ?1
+                         WHERE ask_id = ?2 AND state != 'closed'",
+                        params![req.now_ms, item.message_id],
+                    )
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("close managed_turn on abandon {}: {e}", item.message_id),
+                        )
+                    })?;
+                }
+            }
+            ResolveDeliveryAction::Redispatch => {
+                // Verify target instance (and sub-agent spawn_relation if any) is STILL LIVE inside
+                // BEGIN IMMEDIATE so a confirmed-exited target NEVER receives a redispatch!
+                let to_ended: Option<Option<i64>> = tx
+                    .query_row(
+                        "SELECT ended_at FROM instances WHERE instance_id = ?1",
+                        params![item.target_instance_id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("verify live target in redispatch: {e}"),
+                        )
+                    })?;
+                if !matches!(to_ended, Some(None)) {
+                    return Err(PatmatError::new(
+                        ErrorCode::TargetGone,
+                        format!(
+                            "Original target instance {} ({}) has ended; refusing redispatch to any same-name replacement.",
+                            item.target_instance_id, item.target_address
+                        ),
+                    )
+                    .with_stage("resolve")
+                    .with_host(item.target_host.as_str())
+                    .with_target(&item.target_address)
+                    .with_request_id(&item.message_id)
+                    .with_delivery(DeliveryCertainty::Unknown)
+                    .with_retry_safe(false)
+                    .normalized());
+                }
+                let sub_rel_ended: Option<Option<i64>> = tx
+                    .query_row(
+                        "SELECT ended_at FROM spawn_relations WHERE child_instance_id = ?1",
+                        params![item.target_instance_id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("verify live subagent spawn_relation in redispatch: {e}"),
+                        )
+                    })?;
+                if matches!(sub_rel_ended, Some(Some(_))) {
+                    return Err(PatmatError::new(
+                        ErrorCode::TargetGone,
+                        format!(
+                            "Sub-agent {} ownership has ended; refusing redispatch.",
+                            item.target_address
+                        ),
+                    )
+                    .with_stage("resolve")
+                    .with_host(item.target_host.as_str())
+                    .with_target(&item.target_address)
+                    .with_request_id(&item.message_id)
+                    .with_delivery(DeliveryCertainty::Unknown)
+                    .with_retry_safe(false)
+                    .normalized());
+                }
+
+                // Allocate brand-new unique message ID (preserving sender prefix) + new operation ID.
+                let prefix = derive_redispatch_prefix(&item.message_id, &item.from_type);
+                let mut allocated: Option<String> = None;
+                for _ in 0..3 {
+                    let bytes = next_random().map_err(|e| {
+                        PatmatError::new(ErrorCode::IdGenerationFailed, e.message)
+                            .with_stage("resolve")
+                    })?;
+                    let cand = format_message_id(&prefix, bytes);
+                    let taken: bool = tx
+                        .query_row(
+                            "SELECT EXISTS(
+                                SELECT 1 FROM deliveries WHERE message_id = ?1
+                                UNION ALL SELECT 1 FROM asks WHERE id = ?1
+                                UNION ALL SELECT 1 FROM notices WHERE id = ?1
+                                UNION ALL SELECT 1 FROM expired_tombstones WHERE id = ?1
+                            )",
+                            params![cand],
+                            |row| row.get(0),
+                        )
+                        .map_err(|e| {
+                            store_err(
+                                ErrorCode::StoreFailure,
+                                format!("check redispatch message_id uniqueness: {e}"),
+                            )
+                        })?;
+                    if !taken {
+                        allocated = Some(cand);
+                        break;
+                    }
+                }
+                let Some(new_message_id) = allocated else {
+                    return Err(PatmatError::new(
+                        ErrorCode::IdGenerationFailed,
+                        "failed to allocate a unique linked redispatch id after 3 attempts",
+                    )
+                    .with_stage("resolve"));
+                };
+                let new_op_bytes = next_random().map_err(|e| {
+                    PatmatError::new(ErrorCode::IdGenerationFailed, e.message).with_stage("resolve")
+                })?;
+                let new_op_id = format_id(IdKind::Operation, new_op_bytes);
+
+                let rebound = rebind_envelope_for_redispatch(
+                    &item.rendered_envelope,
+                    &item.input_marker,
+                    &item.message_id,
+                    &new_message_id,
+                )?;
+
+                let new_op_method = match item.message_kind {
+                    QueueMessageKind::Ask => "ask",
+                    QueueMessageKind::SendMessage => "send_message",
+                    QueueMessageKind::Tell => "tell",
+                    QueueMessageKind::ReplyNotification => "reply",
+                };
+                let new_op_digest = sha256_hex(
+                    format!("redispatch:{}:{}", item.message_id, new_message_id).as_bytes(),
+                );
+                let new_op_principal = if item.from_type == "agent" {
+                    item.from_id.as_str()
+                } else {
+                    req.principal_id
+                };
+                tx.execute(
+                    "INSERT INTO operations (operation_id, principal_id, method, args_sha256, state, request_id, outcome_json, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 'pending', ?5, NULL, ?6, ?6)",
+                    params![
+                        new_op_id,
+                        new_op_principal,
+                        new_op_method,
+                        new_op_digest,
+                        new_message_id,
+                        req.now_ms,
+                    ],
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("insert linked redispatch op: {e}"),
+                    )
+                })?;
+
+                match item.message_kind {
+                    QueueMessageKind::Ask | QueueMessageKind::SendMessage => {
+                        let open_ms = retention_days_to_ms(self.retention.open_ask_days);
+                        let expires_at = req.now_ms.saturating_add(open_ms);
+                        let copied = tx
+                            .execute(
+                                "INSERT INTO asks (
+                                    id, operation_id, from_type, from_id, from_connection_id, from_conversation_id,
+                                    from_address, from_session_id, from_pane_id, to_instance_id, to_session_id,
+                                    to_pane_id, to_address, subject, subject_source, body, created_at, expires_at,
+                                    execution, execution_evidence_json, acceptance
+                                 )
+                                 SELECT
+                                    ?1, ?2, from_type, from_id, from_connection_id, from_conversation_id,
+                                    from_address, from_session_id, from_pane_id, to_instance_id, to_session_id,
+                                    to_pane_id, to_address, subject, subject_source, body, ?3, ?4,
+                                    'unknown', NULL, 'unverified'
+                                 FROM asks WHERE id = ?5",
+                                params![
+                                    new_message_id,
+                                    new_op_id,
+                                    req.now_ms,
+                                    expires_at,
+                                    item.message_id,
+                                ],
+                            )
+                            .map_err(|e| {
+                                store_err(
+                                    ErrorCode::StoreFailure,
+                                    format!("copy ask row for redispatch: {e}"),
+                                )
+                            })?;
+                        if copied != 1 {
+                            return Err(store_err(
+                                ErrorCode::StoreFailure,
+                                format!("original ask {} missing during redispatch", item.message_id),
+                            ));
+                        }
+                        tx.execute(
+                            "INSERT INTO deliveries (message_id, operation_id, message_kind, target_instance_id, state, host_code, evidence_json, started_at, finished_at)
+                             VALUES (?1, ?2, 'ask', ?3, 'queued', NULL, NULL, NULL, NULL)",
+                            params![new_message_id, new_op_id, item.target_instance_id],
+                        )
+                        .map_err(|e| {
+                            store_err(
+                                ErrorCode::StoreFailure,
+                                format!("insert redispatch ask delivery: {e}"),
+                            )
+                        })?;
+
+                        // Copy `task_results_meta` cleanly if present on original ask.
+                        tx.execute(
+                            "INSERT INTO task_results_meta (
+                                ask_id, task_kind, result_mode, result_source, result_availability,
+                                target_kind, target_cwd, parent_instance_id,
+                                codex_session_id, input_marker, transcript_path, transcript_baseline_offset,
+                                auto_result_kind, auto_result_body, auto_result_evidence_json, auto_result_saved_at,
+                                discrepancy_detected, discrepancy_notified_at,
+                                initiator_pulled_at, notification_suppressed_at, completed_at, updated_at
+                             )
+                             SELECT
+                                ?1, task_kind, result_mode, 'none', 'pending',
+                                target_kind, target_cwd, parent_instance_id,
+                                codex_session_id, ?2, NULL, NULL,
+                                NULL, NULL, NULL, NULL,
+                                0, NULL,
+                                NULL, NULL, NULL, ?3
+                             FROM task_results_meta WHERE ask_id = ?4",
+                            params![new_message_id, rebound.marker, req.now_ms, item.message_id],
+                        )
+                        .map_err(|e| {
+                            store_err(
+                                ErrorCode::StoreFailure,
+                                format!("copy task_results_meta for redispatch: {e}"),
+                            )
+                        })?;
+
+                        // Close any open unreceived managed_turn on the original ask so the linked
+                        // redispatch can open the next monotonic turn cleanly at send-claim time!
+                        tx.execute(
+                            "UPDATE managed_turns
+                             SET state = 'closed', terminal_outcome = 'abandoned', updated_at = ?1, closed_at = ?1
+                             WHERE ask_id = ?2 AND state != 'closed'",
+                            params![req.now_ms, item.message_id],
+                        )
+                        .map_err(|e| {
+                            store_err(
+                                ErrorCode::StoreFailure,
+                                format!("close unreceived managed_turn on redispatch: {e}"),
+                            )
+                        })?;
+                    }
+                    QueueMessageKind::Tell => {
+                        let notice_ms = retention_days_to_ms(self.retention.notice_days);
+                        let expires_at = req.now_ms.saturating_add(notice_ms);
+                        tx.execute(
+                            "INSERT INTO notices (id, operation_id, from_instance_id, to_instance_id, created_at, expires_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                            params![
+                                new_message_id,
+                                new_op_id,
+                                item.from_id,
+                                item.target_instance_id,
+                                req.now_ms,
+                                expires_at,
+                            ],
+                        )
+                        .map_err(|e| {
+                            store_err(
+                                ErrorCode::StoreFailure,
+                                format!("insert redispatch notice: {e}"),
+                            )
+                        })?;
+                        tx.execute(
+                            "INSERT INTO deliveries (message_id, operation_id, message_kind, target_instance_id, state, host_code, evidence_json, started_at, finished_at)
+                             VALUES (?1, ?2, 'tell', ?3, 'queued', NULL, NULL, NULL, NULL)",
+                            params![new_message_id, new_op_id, item.target_instance_id],
+                        )
+                        .map_err(|e| {
+                            store_err(
+                                ErrorCode::StoreFailure,
+                                format!("insert redispatch tell delivery: {e}"),
+                            )
+                        })?;
+                    }
+                    QueueMessageKind::ReplyNotification => {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            "reply notifications cannot be redispatched via resolve_delivery",
+                        )
+                        .with_stage("resolve"));
+                    }
+                }
+
+                // Preserve strict queue order: inherit `priority_seq = COALESCE(orig.priority_seq, orig.seq)`
+                // so the linked redispatch is ALWAYS dispatched BEFORE dependent subsequent queued items!
+                let inherited_priority_seq = item.priority_seq.unwrap_or(item.seq);
+                tx.execute(
+                    "INSERT INTO delivery_queue (
+                        message_id, operation_id, message_kind, origin_class, from_type, from_id,
+                        auth_scope, auth_connection_id, auth_conversation_id,
+                        target_host, target_session_id, target_instance_id, target_pane_id,
+                        target_address, target_display, input_marker, rendered_envelope, subject,
+                        state, claim_state, attempt_count, defer_reason, last_error_code,
+                        last_error_message, last_attempt_at, claimed_at, created_at, updated_at, finished_at,
+                        priority_seq, retry_of_message_id
+                     ) VALUES (
+                        ?1, ?2, ?3, ?4, ?5, ?6,
+                        ?7, ?8, ?9,
+                        ?10, ?11, ?12, ?13,
+                        ?14, ?15, ?16, ?17, ?18,
+                        'queued', 'unclaimed', 0, NULL, NULL,
+                        NULL, NULL, NULL, ?19, ?19, NULL,
+                        ?20, ?21
+                     )",
+                    params![
+                        new_message_id,
+                        new_op_id,
+                        item.message_kind.as_str(),
+                        item.origin_class.as_str(),
+                        item.from_type,
+                        item.from_id,
+                        item.auth_scope,
+                        item.auth_connection_id,
+                        item.auth_conversation_id,
+                        item.target_host.as_str(),
+                        item.target_session_id,
+                        item.target_instance_id,
+                        item.target_pane_id,
+                        item.target_address,
+                        item.target_display,
+                        rebound.marker,
+                        rebound.text,
+                        item.subject,
+                        req.now_ms,
+                        inherited_priority_seq,
+                        item.message_id,
+                    ],
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("insert linked redispatch queue item: {e}"),
+                    )
+                })?;
+
+                tx.execute(
+                    "UPDATE delivery_resolutions
+                     SET auto_check_verdict = ?1,
+                         auto_check_evidence_json = ?2,
+                         auto_checked_at = ?3,
+                         resolution_state = 'human_redispatched',
+                         resolution_source = 'human_management',
+                         human_decision = 'redispatch',
+                         decided_by = ?4,
+                         decided_at = ?3,
+                         decision_operation_id = ?5,
+                         user_confirmed = 1,
+                         not_received_verified = 1,
+                         decision_note = ?6,
+                         redispatched_message_id = ?7,
+                         redispatched_operation_id = ?8,
+                         actual_outcome = 'redispatch_queued',
+                         updated_at = ?3
+                     WHERE message_id = ?9 AND resolution_state = 'pending'",
+                    params![
+                        req.auto_report.verdict.as_str(),
+                        auto_report_json,
+                        req.now_ms,
+                        req.principal_id,
+                        req.operation_id,
+                        clean_note,
+                        new_message_id,
+                        new_op_id,
+                        item.message_id,
+                    ],
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("update resolution human_redispatched: {e}"),
+                    )
+                })?;
+
+                if let Some(new_item) =
+                    load_queue_item_by_message_id_in_conn(&tx, self.schema_version, &new_message_id)?
+                {
+                    redispatched_item = Some(Box::new(new_item));
+                }
+            }
+        }
+
+        let (target_unpaused, remaining_paused_item_id) = sync_target_pause_after_resolution_in_tx(
+            &tx,
+            self.schema_version,
+            &item.target_instance_id,
+            req.now_ms,
+        )?;
+        let updated_res =
+            load_delivery_resolution_in_conn(&tx, self.schema_version, &item.message_id)?
+                .unwrap_or(existing_res);
+
+        #[cfg(any(test, feature = "test-support"))]
+        if inject_commit_fault {
+            tx.execute_batch(
+                "PRAGMA defer_foreign_keys = ON;
+                 INSERT INTO management_connections (
+                     connection_id, client_id, conversation_id, connected_at, disconnected_at
+                 ) VALUES (
+                     'c_fault_inject_resolve_commit', '__patmat_nonexistent_fault_client__', NULL, 0, NULL
+                 );",
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("inject resolve_delivery commit fault: {e}"),
+                )
+            })?;
+        }
+
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("commit resolve_delivery_human: {e}"),
+            )
+        })?;
+
+        Ok(HumanResolveOutcome::Resolved {
+            item: Box::new(item),
+            resolution: Box::new(updated_res),
+            target_unpaused,
+            remaining_paused_item_id,
+            redispatched_item,
+            auto_reconciled_late_evidence: false,
+        })
+    }
+}
+
+fn derive_redispatch_prefix(orig_id: &str, from_type: &str) -> String {
+    let is_management = from_type == "management";
+    if is_management {
+        return "mgr".to_string();
+    }
+    if let Some((prefix, suffix)) = orig_id.rsplit_once('-') {
+        if !prefix.is_empty()
+            && suffix.len() == 32
+            && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return derive_message_prefix(Some(prefix), None, false);
+        }
+    }
+    derive_message_prefix(None, None, false)
 }
 
 #[cfg(test)]
@@ -6205,6 +8454,667 @@ mod tests {
             .expect("target must be paused after mid-batch crash");
         assert_eq!(tqs.paused_reason.as_deref(), Some("delivery_unknown"));
         assert_eq!(tqs.paused_item_id.as_deref(), Some(p3.as_str()));
+    }
+
+    #[test]
+    fn issue42_batch_claim_crash_recovery_preserves_batch_traceability_and_terminates_ended_targets()
+    {
+        use patmat_core::envelope::render_ask_envelope;
+        let mut fx = setup_queue_fixture();
+        let target_a = fx.target_a.clone();
+        let target_b = fx.target_b.clone();
+        let t0 = fx.t0;
+
+        let mut enqueue_ask = |target: &InstanceRecord, addr: &str, op: &str, body: &str, b: u8| {
+            let meta = QueueEnqueueMeta {
+                message_kind: QueueMessageKind::Ask,
+                origin_class: QueueOriginClass::Peer,
+                from_type: "agent",
+                from_id: &fx.sender.instance_id,
+                auth_scope: "agent_instance:peer",
+                auth_connection_id: None,
+                auth_conversation_id: None,
+                target_host: HostKind::Herdr,
+                target_session_id: &fx.sess.session_id,
+                target_instance_id: &target.instance_id,
+                target_pane_id: &target.pane_id,
+                target_address: addr,
+                target_display: "db",
+                subject: Some("sub"),
+            };
+            match fx
+                .store
+                .admit_ask_with_queue(
+                    &NewAskParams {
+                        operation_id: op,
+                        principal_id: &fx.sender.instance_id,
+                        canonical_args: body.as_bytes(),
+                        from_type: "agent",
+                        from_id: &fx.sender.instance_id,
+                        from_connection_id: None,
+                        from_conversation_id: None,
+                        from_address: "lead@w1:p1",
+                        from_session_id: Some(&fx.sess.session_id),
+                        from_pane_id: Some("w1:p1"),
+                        to_instance_id: &target.instance_id,
+                        to_session_id: &fx.sess.session_id,
+                        to_pane_id: &target.pane_id,
+                        to_address: addr,
+                        subject: "sub",
+                        subject_source: SubjectSource::Explicit,
+                        body,
+                        id_prefix: "lead",
+                        now_ms: t0 + i64::from(b) * 100,
+                    },
+                    &meta,
+                    || Ok([b; 16]),
+                    |id| {
+                        let r = render_ask_envelope(
+                            id,
+                            "lead",
+                            "claude · ~/lead · w1:p1",
+                            "lead@w1:p1",
+                            "sub",
+                            SubjectSource::Explicit,
+                            body,
+                        )?;
+                        Ok((r.marker, r.text))
+                    },
+                )
+                .unwrap()
+            {
+                AskAdmission::Admitted { ask_id } => ask_id,
+                other => panic!("expected admitted ask, got {other:?}"),
+            }
+        };
+
+        let a1 = enqueue_ask(&target_a, "db@w1:p2", "op_42000000000000000000000000000001", "M1", 0x11);
+        let a2 = enqueue_ask(&target_a, "db@w1:p2", "op_42000000000000000000000000000002", "M2", 0x12);
+        let b_ended = enqueue_ask(
+            &target_b,
+            "api@w1:p3",
+            "op_42000000000000000000000000000003",
+            "EndedTarget",
+            0x13,
+        );
+
+        // Claim merged batch [a1, a2] on target_a (Transaction B persists batch_id/index/size).
+        let claimed = fx
+            .store
+            .claim_next_delivery_batch(&target_a.instance_id, None, t0 + 1_000)
+            .unwrap();
+        let batch_id = match claimed {
+            QueueBatchClaimResult::Claimed {
+                items,
+                merged: true,
+                ..
+            } => {
+                assert_eq!(items.len(), 2);
+                assert_eq!(items[0].batch_size, Some(2));
+                assert_eq!(items[0].batch_index, Some(1));
+                assert_eq!(items[1].batch_size, Some(2));
+                assert_eq!(items[1].batch_index, Some(2));
+                assert_eq!(items[0].batch_id, items[1].batch_id);
+                items[0].batch_id.clone().unwrap()
+            }
+            other => panic!("expected merged batch claim, got {other:?}"),
+        };
+
+        // Mark target_b ended directly in SQLite (simulating crash right after instance end).
+        fx.store
+            .connection()
+            .execute(
+                "UPDATE instances SET ended_at = ?1 WHERE instance_id = ?2",
+                params![t0 + 1_500, target_b.instance_id],
+            )
+            .unwrap();
+
+        // Simulate abrupt daemon crash & restart.
+        let dir_path = fx.dir.path().to_path_buf();
+        drop(fx.store);
+        let mut recovered = Store::open(&dir_path, t0 + 2_000).unwrap();
+
+        // 1. Merged batch items [a1, a2] remain traceable item-by-item with identical batch_id,
+        //    distinct batch_index (1 & 2), and pending `delivery_resolutions` rows!
+        let r1 = recovered.get_ask_record(&a1).unwrap().unwrap();
+        let r2 = recovered.get_ask_record(&a2).unwrap().unwrap();
+        assert_eq!(r1.delivery, "unknown");
+        assert_eq!(r2.delivery, "unknown");
+        assert_eq!(r1.batch.as_ref().unwrap().batch_id, batch_id);
+        assert_eq!(r1.batch.as_ref().unwrap().batch_size, 2);
+        assert_eq!(r1.batch.as_ref().unwrap().batch_index, 1);
+        assert_eq!(r2.batch.as_ref().unwrap().batch_id, batch_id);
+        assert_eq!(r2.batch.as_ref().unwrap().batch_size, 2);
+        assert_eq!(r2.batch.as_ref().unwrap().batch_index, 2);
+        assert_eq!(
+            r1.delivery_resolution.as_ref().unwrap().resolution_state,
+            ResolutionState::Pending
+        );
+        assert_eq!(
+            r2.delivery_resolution.as_ref().unwrap().resolution_state,
+            ResolutionState::Pending
+        );
+
+        // 2. Resolving only `a1` keeps target_a paused pointing to remaining pending `a2`;
+        //    resolving `a2` unpauses target_a!
+        let inconclusive = AutoVerificationReport {
+            verdict: AutoVerificationVerdict::Inconclusive,
+            basis: "no_receipt_evidence".into(),
+            original_instance_verified: true,
+            input_marker_matched: false,
+            input_submitted: false,
+            marker_only_in_draft: false,
+            turn_or_seq_advanced: false,
+            codex_session_matched: false,
+            codex_turn_id: None,
+            reply_committed: false,
+            auto_result_committed: false,
+            observed_status: Some("idle".into()),
+            seq_before: None,
+            seq_after: None,
+            turn_before: None,
+            turn_after: None,
+        };
+        let res1 = recovered
+            .resolve_delivery_human(
+                &ResolveDeliveryParams {
+                    operation_id: "op_42000000000000000000000000000011",
+                    principal_id: "mgr:cli:test",
+                    canonical_args: b"a1-abandon",
+                    selector: CancelSelector::MessageId(&a1),
+                    action: ResolveDeliveryAction::Abandon,
+                    confirm_not_received: false,
+                    user_confirmed: false,
+                    note: None,
+                    auto_report: &inconclusive,
+                    desktop_check: None,
+                    now_ms: t0 + 3_000,
+                },
+                || Ok([0xaa; 16]),
+            )
+            .unwrap();
+        match res1 {
+            HumanResolveOutcome::Resolved {
+                target_unpaused,
+                remaining_paused_item_id,
+                ..
+            } => {
+                assert!(!target_unpaused);
+                assert_eq!(remaining_paused_item_id.as_deref(), Some(a2.as_str()));
+            }
+            other => panic!("expected resolved a1, got {other:?}"),
+        }
+        let res2 = recovered
+            .resolve_delivery_human(
+                &ResolveDeliveryParams {
+                    operation_id: "op_42000000000000000000000000000012",
+                    principal_id: "mgr:cli:test",
+                    canonical_args: b"a2-abandon",
+                    selector: CancelSelector::MessageId(&a2),
+                    action: ResolveDeliveryAction::Abandon,
+                    confirm_not_received: false,
+                    user_confirmed: false,
+                    note: None,
+                    auto_report: &inconclusive,
+                    desktop_check: None,
+                    now_ms: t0 + 3_100,
+                },
+                || Ok([0xab; 16]),
+            )
+            .unwrap();
+        match res2 {
+            HumanResolveOutcome::Resolved {
+                target_unpaused,
+                remaining_paused_item_id,
+                ..
+            } => {
+                assert!(target_unpaused);
+                assert_eq!(remaining_paused_item_id, None);
+            }
+            other => panic!("expected resolved a2, got {other:?}"),
+        }
+
+        // 3. Queued item on already-ended `target_b` was terminated as `ended_target_gone` on restart!
+        let ended_q = recovered.get_queue_item(&b_ended).unwrap().unwrap();
+        assert_eq!(ended_q.state, QueueItemState::EndedTargetGone);
+        assert_eq!(ended_q.claim_state, SendClaimState::ConfirmedNotSent);
+    }
+
+    #[test]
+    fn issue42_resolve_delivery_priority_seq_ordering_separate_evidence_and_late_reply_race() {
+        use patmat_core::envelope::render_ask_envelope;
+        use patmat_core::evidence::ReplyKind;
+        use crate::CommitReplyParams;
+
+        let mut fx = setup_queue_fixture();
+        let target_a = fx.target_a.clone();
+        let t0 = fx.t0;
+
+        let enqueue = |fx: &mut QueueFixture, op: &str, body: &str, b: u8| {
+            let meta = QueueEnqueueMeta {
+                message_kind: QueueMessageKind::Ask,
+                origin_class: QueueOriginClass::Peer,
+                from_type: "agent",
+                from_id: &fx.sender.instance_id,
+                auth_scope: "agent_instance:peer",
+                auth_connection_id: None,
+                auth_conversation_id: None,
+                target_host: HostKind::Herdr,
+                target_session_id: &fx.sess.session_id,
+                target_instance_id: &target_a.instance_id,
+                target_pane_id: &target_a.pane_id,
+                target_address: "db@w1:p2",
+                target_display: "db",
+                subject: Some("order"),
+            };
+            match fx
+                .store
+                .admit_ask_with_queue(
+                    &NewAskParams {
+                        operation_id: op,
+                        principal_id: &fx.sender.instance_id,
+                        canonical_args: body.as_bytes(),
+                        from_type: "agent",
+                        from_id: &fx.sender.instance_id,
+                        from_connection_id: None,
+                        from_conversation_id: None,
+                        from_address: "lead@w1:p1",
+                        from_session_id: Some(&fx.sess.session_id),
+                        from_pane_id: Some("w1:p1"),
+                        to_instance_id: &target_a.instance_id,
+                        to_session_id: &fx.sess.session_id,
+                        to_pane_id: &target_a.pane_id,
+                        to_address: "db@w1:p2",
+                        subject: "order",
+                        subject_source: SubjectSource::Explicit,
+                        body,
+                        id_prefix: "lead",
+                        now_ms: t0 + i64::from(b) * 100,
+                    },
+                    &meta,
+                    || Ok([b; 16]),
+                    |id| {
+                        let r = render_ask_envelope(
+                            id,
+                            "lead",
+                            "claude · ~/lead · w1:p1",
+                            "lead@w1:p1",
+                            "order",
+                            SubjectSource::Explicit,
+                            body,
+                        )?;
+                        Ok((r.marker, r.text))
+                    },
+                )
+                .unwrap()
+            {
+                AskAdmission::Admitted { ask_id } => ask_id,
+                other => panic!("expected admitted ask, got {other:?}"),
+            }
+        };
+
+        // Item 1 -> claimed & finishes `delivery_unknown` (pauses target_a).
+        let id1 = enqueue(&mut fx, "op_42000000000000000000000000000101", "STEP_1", 0x21);
+        let claimed1 = match fx
+            .store
+            .claim_queue_item_sending(&id1, t0 + 500)
+            .unwrap()
+        {
+            QueueClaimResult::Claimed { item, .. } => *item,
+            other => panic!("expected claimed id1, got {other:?}"),
+        };
+        fx.store
+            .finish_queue_item_unknown_and_pause_target(
+                &claimed1,
+                ExecutionState::Unknown,
+                Some("agent_prompt_stalled"),
+                "stalled",
+                r#"{"host":"herdr","receipt":false,"host_code":"agent_prompt_stalled"}"#,
+                None,
+                false,
+                t0 + 600,
+            )
+            .unwrap();
+
+        // Item 2 queued BEHIND paused Item 1 (higher AUTOINCREMENT seq!).
+        let id2 = enqueue(
+            &mut fx,
+            "op_42000000000000000000000000000102",
+            "STEP_2_DEPENDS_ON_1",
+            0x22,
+        );
+
+        // Confirmed human redispatch of Item 1 -> generates linked NEW ID with inherited priority_seq
+        // STRICTLY AHEAD of Item 2, while preserving original Item 1 (`delivery = unknown`, `receipt = false`).
+        let inconclusive = AutoVerificationReport {
+            verdict: AutoVerificationVerdict::Inconclusive,
+            basis: "no_receipt_evidence".into(),
+            original_instance_verified: true,
+            input_marker_matched: false,
+            input_submitted: false,
+            marker_only_in_draft: false,
+            turn_or_seq_advanced: false,
+            codex_session_matched: false,
+            codex_turn_id: None,
+            reply_committed: false,
+            auto_result_committed: false,
+            observed_status: Some("idle".into()),
+            seq_before: None,
+            seq_after: None,
+            turn_before: None,
+            turn_after: None,
+        };
+        let mut rng_byte = 0x51u8;
+        let resolved = fx
+            .store
+            .resolve_delivery_human(
+                &ResolveDeliveryParams {
+                    operation_id: "op_42000000000000000000000000000103",
+                    principal_id: "mgr:cli:test",
+                    canonical_args: b"redispatch-1",
+                    selector: CancelSelector::MessageId(&id1),
+                    action: ResolveDeliveryAction::Redispatch,
+                    confirm_not_received: true,
+                    user_confirmed: true,
+                    note: Some("verified empty"),
+                    auto_report: &inconclusive,
+                    desktop_check: None,
+                    now_ms: t0 + 1_000,
+                },
+                || {
+                    let b = rng_byte;
+                    rng_byte = rng_byte.wrapping_add(1);
+                    Ok([b; 16])
+                },
+            )
+            .unwrap();
+        let new_id1 = match resolved {
+            HumanResolveOutcome::Resolved {
+                resolution,
+                target_unpaused,
+                redispatched_item: Some(new_item),
+                ..
+            } => {
+                assert!(target_unpaused);
+                assert_eq!(resolution.resolution_state, ResolutionState::HumanRedispatched);
+                assert_eq!(resolution.redispatched_message_id.as_deref(), Some(new_item.message_id.as_str()));
+                assert_ne!(new_item.message_id, id1);
+                assert_eq!(new_item.retry_of_message_id.as_deref(), Some(id1.as_str()));
+                assert_eq!(new_item.priority_seq, Some(claimed1.seq));
+                assert!(new_item.rendered_envelope.contains(&new_item.message_id));
+                new_item.message_id
+            }
+            other => panic!("expected redispatched outcome, got {other:?}"),
+        };
+
+        // Original `deliveries` row stays `'unknown'` and `receipt = false`!
+        let (d_state, _, d_ev) = fx.store.get_delivery_evidence(&id1).unwrap().unwrap();
+        assert_eq!(d_state, "unknown");
+        let ev_val: serde_json::Value = serde_json::from_str(d_ev.as_deref().unwrap()).unwrap();
+        assert_eq!(ev_val["receipt"], false);
+
+        // Queue FIFO order MUST place `new_id1` STRICTLY AHEAD of dependent subsequent `id2`!
+        let pending = fx
+            .store
+            .list_pending_queue_items_for_target(&target_a.instance_id)
+            .unwrap();
+        let pending_ids: Vec<&str> = pending.iter().map(|it| it.message_id.as_str()).collect();
+        assert_eq!(pending_ids, vec![new_id1.as_str(), id2.as_str()]);
+
+        // Second concurrent decision on `id1` MUST fail with `OperationConflict`!
+        let dup_err = fx
+            .store
+            .resolve_delivery_human(
+                &ResolveDeliveryParams {
+                    operation_id: "op_42000000000000000000000000000104",
+                    principal_id: "mgr:desktop:second",
+                    canonical_args: b"dup-decision",
+                    selector: CancelSelector::MessageId(&id1),
+                    action: ResolveDeliveryAction::Abandon,
+                    confirm_not_received: false,
+                    user_confirmed: false,
+                    note: None,
+                    auto_report: &inconclusive,
+                    desktop_check: None,
+                    now_ms: t0 + 1_100,
+                },
+                || Ok([0x77; 16]),
+            )
+            .unwrap_err();
+        assert_eq!(dup_err.code, ErrorCode::OperationConflict);
+
+        // If a late explicit `reply` arrives for `id1` BEFORE `new_id1` claims send right:
+        // `commit_reply` atomically cancels unstarted `new_id1` (`superseded_by_late_evidence`)!
+        let reply_out = fx
+            .store
+            .commit_reply(&CommitReplyParams {
+                operation_id: "op_42000000000000000000000000000105",
+                ask_id: &id1,
+                canonical_args: b"late-reply",
+                caller_inst: &target_a,
+                caller_by_address: "db@w1:p2",
+                explicit_target: None,
+                live_roster: &[],
+                kind: ReplyKind::Answer,
+                body: "Actually received STEP_1!",
+                now_ms: t0 + 1_200,
+            })
+            .unwrap();
+        assert!(matches!(reply_out, crate::ReplyCommitOutcome::Committed(_)));
+
+        let retry_row = fx.store.get_queue_item(&new_id1).unwrap().unwrap();
+        assert_eq!(retry_row.state, QueueItemState::Cancelled);
+        assert_eq!(
+            retry_row.last_error_code.as_deref(),
+            Some("superseded_by_late_evidence")
+        );
+        // Only `id2` remains claimable!
+        let next_head = fx
+            .store
+            .peek_head_queued_item(&target_a.instance_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(next_head.message_id, id2);
+    }
+
+    #[test]
+    fn issue42_v4_to_v5_upgrade_and_commit_fault_rollback_keep_foreign_keys_clean() {
+        use patmat_core::envelope::render_ask_envelope;
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = 1_700_000_000_000i64;
+        let v4_migrations: &[(i64, &str)] = &[
+            (1, include_str!("migrations/0001_initial.sql")),
+            (2, include_str!("migrations/0002_phase2.sql")),
+            (3, include_str!("migrations/0003_delivery_queue.sql")),
+            (4, include_str!("migrations/0004_phase3_turns_results.sql")),
+        ];
+        let (target_id, unk_id) = {
+            let mut v4 = Store::open_with_migrations(dir.path(), t0, 4, v4_migrations).unwrap();
+            let sess = v4
+                .upsert_workspace_session(HostKind::Herdr, "alpha", "/tmp/s", "g1", t0, || [0x11; 16])
+                .unwrap();
+            let sender = v4
+                .reconcile_instance(
+                    &sess.session_id,
+                    "w1:p1",
+                    "claude",
+                    &Incarnation {
+                        kind: "host_session".into(),
+                        value: "s-lead".into(),
+                        source: "t".into(),
+                    },
+                    Some("lead"),
+                    t0,
+                    || [0x12; 16],
+                )
+                .unwrap();
+            let target = v4
+                .reconcile_instance(
+                    &sess.session_id,
+                    "w1:p2",
+                    "codex",
+                    &Incarnation {
+                        kind: "host_session".into(),
+                        value: "s-db".into(),
+                        source: "t".into(),
+                    },
+                    Some("db"),
+                    t0,
+                    || [0x13; 16],
+                )
+                .unwrap();
+            let meta = QueueEnqueueMeta {
+                message_kind: QueueMessageKind::Ask,
+                origin_class: QueueOriginClass::Peer,
+                from_type: "agent",
+                from_id: &sender.instance_id,
+                auth_scope: "agent_instance:peer",
+                auth_connection_id: None,
+                auth_conversation_id: None,
+                target_host: HostKind::Herdr,
+                target_session_id: &sess.session_id,
+                target_instance_id: &target.instance_id,
+                target_pane_id: "w1:p2",
+                target_address: "db@w1:p2",
+                target_display: "db",
+                subject: Some("v4"),
+            };
+            let ask_id = match v4
+                .admit_ask_with_queue(
+                    &NewAskParams {
+                        operation_id: "op_42000000000000000000000000000201",
+                        principal_id: &sender.instance_id,
+                        canonical_args: b"v4-unk",
+                        from_type: "agent",
+                        from_id: &sender.instance_id,
+                        from_connection_id: None,
+                        from_conversation_id: None,
+                        from_address: "lead@w1:p1",
+                        from_session_id: Some(&sess.session_id),
+                        from_pane_id: Some("w1:p1"),
+                        to_instance_id: &target.instance_id,
+                        to_session_id: &sess.session_id,
+                        to_pane_id: "w1:p2",
+                        to_address: "db@w1:p2",
+                        subject: "v4",
+                        subject_source: SubjectSource::Explicit,
+                        body: "v4 unknown",
+                        id_prefix: "lead",
+                        now_ms: t0 + 10,
+                    },
+                    &meta,
+                    || Ok([0x31; 16]),
+                    |id| {
+                        let r = render_ask_envelope(
+                            id,
+                            "lead",
+                            "claude · ~/lead · w1:p1",
+                            "lead@w1:p1",
+                            "v4",
+                            SubjectSource::Explicit,
+                            "v4 unknown",
+                        )?;
+                        Ok((r.marker, r.text))
+                    },
+                )
+                .unwrap()
+            {
+                AskAdmission::Admitted { ask_id } => ask_id,
+                other => panic!("expected admitted ask, got {other:?}"),
+            };
+            let claimed = match v4.claim_queue_item_sending(&ask_id, t0 + 20).unwrap() {
+                QueueClaimResult::Claimed { item, .. } => *item,
+                other => panic!("expected claimed, got {other:?}"),
+            };
+            v4.finish_queue_item_unknown_and_pause_target(
+                &claimed,
+                ExecutionState::Unknown,
+                Some("agent_prompt_stalled"),
+                "stalled",
+                r#"{"host":"herdr","receipt":false}"#,
+                None,
+                false,
+                t0 + 30,
+            )
+            .unwrap();
+            (target.instance_id, ask_id)
+        };
+
+        // Upgrade v4 -> v5: backfills `delivery_resolutions(pending)` cleanly!
+        let mut v5 = Store::open(dir.path(), t0 + 100).unwrap();
+        assert_eq!(v5.schema_version(), SCHEMA_VERSION);
+        let res = v5.get_delivery_resolution(&unk_id).unwrap().unwrap();
+        assert_eq!(res.resolution_state, ResolutionState::Pending);
+        assert_eq!(res.original_host_code.as_deref(), Some("agent_prompt_stalled"));
+
+        // Inject SQLite COMMIT fault on `resolve_delivery(redispatch)`: MUST roll back atomically!
+        let inconclusive = AutoVerificationReport {
+            verdict: AutoVerificationVerdict::Inconclusive,
+            basis: "no_receipt_evidence".into(),
+            original_instance_verified: true,
+            input_marker_matched: false,
+            input_submitted: false,
+            marker_only_in_draft: false,
+            turn_or_seq_advanced: false,
+            codex_session_matched: false,
+            codex_turn_id: None,
+            reply_committed: false,
+            auto_result_committed: false,
+            observed_status: Some("idle".into()),
+            seq_before: None,
+            seq_after: None,
+            turn_before: None,
+            turn_after: None,
+        };
+        let fault = v5
+            .resolve_delivery_human_commit_fault(
+                &ResolveDeliveryParams {
+                    operation_id: "op_42000000000000000000000000000202",
+                    principal_id: "mgr:cli:test",
+                    canonical_args: b"fault-redispatch",
+                    selector: CancelSelector::MessageId(&unk_id),
+                    action: ResolveDeliveryAction::Redispatch,
+                    confirm_not_received: true,
+                    user_confirmed: true,
+                    note: None,
+                    auto_report: &inconclusive,
+                    desktop_check: None,
+                    now_ms: t0 + 200,
+                },
+                || Ok([0x61; 16]),
+            )
+            .unwrap_err();
+        assert_eq!(fault.code, ErrorCode::StoreFailure);
+        // Zero partial mutations: still pending, target still paused, zero new asks/queue rows!
+        assert_eq!(
+            v5.get_delivery_resolution(&unk_id)
+                .unwrap()
+                .unwrap()
+                .resolution_state,
+            ResolutionState::Pending
+        );
+        assert_eq!(
+            v5.get_target_queue_state(&target_id)
+                .unwrap()
+                .unwrap()
+                .paused_reason
+                .as_deref(),
+            Some("delivery_unknown")
+        );
+        let q_count: i64 = v5
+            .connection()
+            .query_row("SELECT COUNT(*) FROM delivery_queue", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(q_count, 1);
+
+        // Run cleanup & verify `PRAGMA foreign_key_check` == 0!
+        v5.run_cleanup_with_policy(t0 + 200 * 86_400_000, &RetentionConfig::default())
+            .unwrap();
+        let fk_violations: i64 = v5
+            .connection()
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fk_violations, 0);
     }
 }
 

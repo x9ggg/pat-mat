@@ -17,10 +17,11 @@ pub use cards::{
 pub use patmat_core::evidence::{ManagedTurnOutcome, ManagedTurnState};
 pub use projections::{CardProjectionRecord, ProjectionUpdateOutcome};
 pub use queue::{
-    CancelAuthority, CancelSelector, CancelledTaskRecord, DeliveryQueueItem, ExistingPendingSlot,
-    PendingSlotPolicy, QueueBatchClaimResult, QueueClaimResult, QueueCrashRecoveryReport,
-    QueueEnqueueMeta, QueuedAskAdmission, QueuedNoticeAdmission, RevokeClientOutcome,
-    TargetQueueState,
+    AutoVerifyCommitOutcome, CancelAuthority, CancelSelector, CancelledTaskRecord,
+    DeliveryBatchRecord, DeliveryQueueItem, DeliveryResolutionRecord, ExistingPendingSlot,
+    HumanResolveOutcome, LateEvidenceReconcile, PendingSlotPolicy, QueueBatchClaimResult,
+    QueueClaimResult, QueueCrashRecoveryReport, QueueEnqueueMeta, QueuedAskAdmission,
+    QueuedNoticeAdmission, ResolveDeliveryParams, RevokeClientOutcome, TargetQueueState,
 };
 pub use reservations::{
     NewSpawnReservationParams, SpawnAdmission, SpawnCapacitySnapshot, SpawnReservationDetail,
@@ -59,13 +60,14 @@ use rusqlite::{
 use sha2::{Digest, Sha256};
 
 /// Current schema `PRAGMA user_version` supported by this build.
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("migrations/0001_initial.sql")),
     (2, include_str!("migrations/0002_phase2.sql")),
     (3, include_str!("migrations/0003_delivery_queue.sql")),
     (4, include_str!("migrations/0004_phase3_turns_results.sql")),
+    (5, include_str!("migrations/0005_delivery_recovery.sql")),
 ];
 
 const DAY_MS: i64 = 86_400_000;
@@ -229,6 +231,9 @@ pub struct PersistedAskRecord {
     pub task_meta: Option<TaskResultMetaRecord>,
     pub result_revisions: Vec<ResultRevisionRecord>,
     pub last_reply_reconcile: Option<ReplyReconcileMode>,
+    pub delivery_resolution: Option<DeliveryResolutionRecord>,
+    pub batch: Option<DeliveryBatchRecord>,
+    pub retry_of_id: Option<String>,
 }
 
 /// Persisted operation record from `operations` (used by `result --operation`, rulings Q5, Q16).
@@ -3557,8 +3562,25 @@ impl Store {
             req.now_ms,
         )?;
 
-        // 8. Recalculate answered ask retention (default 30 days from saved_at, Q10 / #33).
+        // 7c. (#42 AC4) Reconcile late explicit reply against any pending `delivery_resolutions`
+        //     row (or linked unstarted redispatch) atomically inside this same transaction!
+        //     Never modifies original `deliveries.state` (`'unknown'`) or `receipt` (`false`).
         let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
+        let reply_outcome_label = match req.kind {
+            ReplyKind::Refusal => "refused",
+            ReplyKind::Answer => "answered",
+        };
+        let late_reconcile = queue::reconcile_late_evidence_in_tx(
+            &tx,
+            self.schema_version,
+            req.ask_id,
+            &ask.to_instance_id,
+            reply_outcome_label,
+            answered_ms,
+            req.now_ms,
+        )?;
+
+        // 8. Recalculate answered ask retention (default 30 days from saved_at, Q10 / #33).
         let answered_expires_at = req.now_ms.saturating_add(answered_ms);
         tx.execute(
             "UPDATE asks SET expires_at = ?1 WHERE id = ?2",
@@ -3680,6 +3702,8 @@ impl Store {
         let refreshed_meta = results::load_task_meta_in_conn(&tx, self.schema_version, req.ask_id)?;
         let refreshed_revs =
             results::load_result_revisions_in_conn(&tx, self.schema_version, req.ask_id)?;
+        let refreshed_resolution =
+            queue::load_delivery_resolution_in_conn(&tx, self.schema_version, req.ask_id)?;
 
         tx.commit()
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("commit reply tx: {e}")))?;
@@ -3699,6 +3723,10 @@ impl Store {
         ask.task_meta = refreshed_meta;
         ask.result_revisions = refreshed_revs;
         ask.last_reply_reconcile = Some(reconcile_mode);
+        ask.delivery_resolution = refreshed_resolution;
+        if late_reconcile.unpaused_target_instance_id.is_some() {
+            ask.target_paused_reason = None;
+        }
         if let Some(mt) = closed_turn {
             ask.turn = Some(mt.turn);
             ask.turn_state = Some(mt.state);
@@ -5546,6 +5574,35 @@ impl Store {
                 })?;
         }
 
+        if self.schema_version >= 5 {
+            // Delete resolved `delivery_resolutions` rows referencing expiring terminal queue rows
+            // BEFORE deleting `delivery_queue` to satisfy strict FK order (`PRAGMA foreign_key_check == 0`).
+            tx.execute(
+                &format!(
+                    "DELETE FROM delivery_resolutions
+                     WHERE resolution_state != 'pending'
+                       AND message_id IN (
+                           SELECT message_id FROM delivery_queue
+                           WHERE state NOT IN ('queued', 'sending', 'delivery_unknown')
+                             AND message_id NOT IN (
+                                 SELECT paused_item_id FROM target_queue_states WHERE paused_item_id IS NOT NULL
+                             )
+                             AND (
+                                 message_id IN ({expiring_asks_subquery})
+                                 OR message_id IN ({expiring_notices_subquery})
+                             )
+                       )"
+                ),
+                params![now_ms],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("cleanup delivery_resolutions: {e}"),
+                )
+            })?;
+        }
+
         if self.schema_version >= 3 {
             // Delete expired terminal delivery_queue rows referencing expiring asks/notices BEFORE
             // deleting asks, notices, instances, or operations (strict FK order).
@@ -5716,7 +5773,28 @@ impl Store {
             })?;
         }
 
-        let instances_cleanup_sql = if self.schema_version >= 3 {
+        let instances_cleanup_sql = if self.schema_version >= 5 {
+            "DELETE FROM instances
+             WHERE ended_at IS NOT NULL AND ended_at <= ?1
+               AND instance_id NOT IN (SELECT from_id FROM asks WHERE from_type = 'agent')
+               AND instance_id NOT IN (SELECT to_instance_id FROM asks)
+               AND instance_id NOT IN (SELECT target_instance_id FROM deliveries)
+               AND instance_id NOT IN (SELECT target_instance_id FROM delivery_queue)
+               AND instance_id NOT IN (SELECT target_instance_id FROM delivery_resolutions)
+               AND instance_id NOT IN (SELECT target_instance_id FROM target_queue_states)
+               AND instance_id NOT IN (SELECT by_instance_id FROM replies)
+               AND instance_id NOT IN (SELECT target_instance_id FROM notifications WHERE target_instance_id IS NOT NULL)
+               AND instance_id NOT IN (SELECT from_instance_id FROM notices)
+               AND instance_id NOT IN (SELECT to_instance_id FROM notices)
+               AND instance_id NOT IN (SELECT child_instance_id FROM spawn_relations)
+               AND instance_id NOT IN (SELECT parent_instance_id FROM spawn_relations)
+               AND instance_id NOT IN (SELECT child_instance_id FROM after_start_states)
+               AND instance_id NOT IN (SELECT child_instance_id FROM managed_turns)
+               AND instance_id NOT IN (SELECT parent_instance_id FROM managed_turns)
+               AND instance_id NOT IN (SELECT instance_id FROM card_projections)
+               AND instance_id NOT IN (SELECT parent_instance_id FROM spawn_reservations)
+               AND instance_id NOT IN (SELECT child_instance_id FROM spawn_reservations WHERE child_instance_id IS NOT NULL)"
+        } else if self.schema_version >= 3 {
             "DELETE FROM instances
              WHERE ended_at IS NOT NULL AND ended_at <= ?1
                AND instance_id NOT IN (SELECT from_id FROM asks WHERE from_type = 'agent')
@@ -6445,6 +6523,9 @@ fn load_ask_in_conn(
                     task_meta: None,
                     result_revisions: Vec::new(),
                     last_reply_reconcile: None,
+                    delivery_resolution: None,
+                    batch: None,
+                    retry_of_id: None,
                 })
             },
         )
@@ -6465,6 +6546,12 @@ fn load_ask_in_conn(
         rec.task_meta = results::load_task_meta_in_conn(conn, schema_version, ask_id)?;
         rec.result_revisions =
             results::load_result_revisions_in_conn(conn, schema_version, ask_id)?;
+        rec.delivery_resolution =
+            queue::load_delivery_resolution_in_conn(conn, schema_version, ask_id)?;
+        let (batch, retry_of_id) =
+            queue::load_ask_recovery_meta_in_conn(conn, schema_version, ask_id)?;
+        rec.batch = batch;
+        rec.retry_of_id = retry_of_id;
     }
     Ok(row_opt)
 }

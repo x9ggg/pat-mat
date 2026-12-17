@@ -1455,8 +1455,11 @@ fn ac3_subagent_single_active_turn_management_queue_and_verifiable_busy_reason()
     let rep4 = sb.run_with_stdin(&["reply", &ask4_id, "--json"], &child_env, "T4_DONE");
     assert!(rep4.status.success());
 
-    // 7. Pause sub-agent queue via `delivery_unknown` (`stalled_advance`), close Turn 5 via reply,
-    //    then confirm parent `ask` is STILL blocked with `ChildWorking` citing the paused queue!
+    // 7. Pause sub-agent queue via `delivery_unknown` (`stalled_advance`):
+    //    - While unresolved, parent `ask` is blocked with `ChildWorking` citing the paused queue!
+    //    - When the original target submits a verified late `reply` (#42 AC2/AC4), late evidence
+    //      reconciles `ask5` as `auto_confirmed_received` (keeping `deliveries.state == 'unknown'`)
+    //      and unpauses `sub1`, allowing Turn 6 to proceed cleanly.
     fs::write(sb.mock_state.join(format!("prompt_mode_{child_pane}")), "stalled_advance").unwrap();
     let ask5 = sb.run_with_stdin(&["ask", "sub1", "--json"], &lead_env, "TRIGGER_PAUSE");
     assert_eq!(ask5.status.code(), Some(7));
@@ -1465,8 +1468,6 @@ fn ac3_subagent_single_active_turn_management_queue_and_verifiable_busy_reason()
         .unwrap()
         .to_string();
     fs::remove_file(sb.mock_state.join(format!("prompt_mode_{child_pane}"))).unwrap();
-    let rep5 = sb.run_with_stdin(&["reply", &ask5_id, "--json"], &child_env, "T5_LATE_REPLY");
-    assert!(rep5.status.success());
 
     let busy_paused = sb.run_with_stdin(&["ask", "sub1", "--json"], &lead_env, "AFTER_PAUSE");
     assert_eq!(busy_paused.status.code(), Some(11));
@@ -1479,6 +1480,21 @@ fn ac3_subagent_single_active_turn_management_queue_and_verifiable_busy_reason()
             .contains("paused"),
         "paused sub-agent queue must block parent with verifiable paused reason: {bp_j}"
     );
+
+    let rep5 = sb.run_with_stdin(&["reply", &ask5_id, "--json"], &child_env, "T5_LATE_REPLY");
+    assert!(rep5.status.success());
+    let rep5_j: Value = serde_json::from_slice(&rep5.stdout).unwrap();
+    assert_eq!(rep5_j["data"]["delivery"], "unknown");
+    assert_eq!(
+        rep5_j["data"]["delivery_resolution"]["resolution_state"],
+        "auto_confirmed_received"
+    );
+    assert_eq!(
+        rep5_j["data"]["delivery_resolution"]["resolution_source"],
+        "late_evidence"
+    );
+    let ask6 = sb.run_with_stdin(&["ask", "sub1", "--json"], &lead_env, "AFTER_LATE_REPLY");
+    assert_eq!(ask6.status.code(), Some(0));
 }
 
 /// AC4:

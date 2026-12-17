@@ -1217,7 +1217,8 @@ fn ac1_management_mcp_cli_surface_legacy_isolation_and_ambiguous_confirmation() 
             "get_result",
             "send_message",
             "list_tasks",
-            "cancel_task"
+            "cancel_task",
+            "resolve_delivery"
         ]
     );
     assert_eq!(

@@ -461,7 +461,7 @@ pub fn handle_ask(
             .map_err(|e| RpcError::application(&e))?
             .is_some()
     };
-    let card_warnings = if !op_already_recorded {
+    let mut card_warnings = if !op_already_recorded {
         let (cfg, warnings) =
             evaluate_collab_card_policy(&state.paths, &caller_agent.raw, "ask", host_kind.as_str())
                 .map_err(|e| RpcError::application(&e))?;
@@ -1276,7 +1276,36 @@ pub fn handle_ask(
                 elapsed_ms: Some(now_utc_ms().saturating_sub(admit_now).max(0)),
                 completed_at: None,
                 notification_suppressed: None,
+                delivery_resolution: None,
+                batch: None,
+                retry_of_id: None,
             };
+            let res = AskResult {
+                record,
+                to_brief,
+                warnings: card_warnings,
+                replaced_id,
+            };
+            serde_json::to_value(res)
+                .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
+        }
+        DispatchOutcome::AutoConfirmed {
+            to_brief,
+            warnings: mut auto_warnings,
+            ..
+        } => {
+            let store = state.store();
+            let persisted = store.get_ask_record(&ask_id).ok().flatten();
+            let record = match persisted {
+                Some(p) => persisted_to_request_record(&p),
+                None => {
+                    return Err(RpcError::new(
+                        rpc_code::INTERNAL_ERROR,
+                        format!("missing persisted ask record for auto-confirmed {ask_id}"),
+                    ));
+                }
+            };
+            card_warnings.append(&mut auto_warnings);
             let res = AskResult {
                 record,
                 to_brief,
@@ -1346,6 +1375,9 @@ pub fn handle_ask(
                 elapsed_ms: Some(now_utc_ms().saturating_sub(admit_now).max(0)),
                 completed_at: None,
                 notification_suppressed: None,
+                delivery_resolution: None,
+                batch: None,
+                retry_of_id: None,
             };
             let res = AskResult {
                 record,

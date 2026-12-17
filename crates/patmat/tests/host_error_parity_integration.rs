@@ -1393,6 +1393,9 @@ fn ipc_hello_capabilities_bidirectional_compatibility_and_fail_closed() {
                                     elapsed_ms: None,
                                     completed_at: None,
                                     notification_suppressed: None,
+                                    delivery_resolution: None,
+                                    batch: None,
+                                    retry_of_id: None,
                                 },
                                 error: None,
                             };

@@ -58,6 +58,7 @@ fn is_allowed_for_management_client(method: Method) -> bool {
             | Method::ListTasks
             | Method::GetResult
             | Method::CancelTask
+            | Method::ResolveDelivery
     )
 }
 
@@ -222,7 +223,7 @@ pub fn dispatch_on_transport(
                 &PatmatError::new(
                     ErrorCode::NotAuthorized,
                     format!(
-                        "method '{}' is not permitted on management connections; use management endpoints (`list_agents`, `ask_agent`, `send_message`, `list_tasks`, `get_result`, `cancel_task`, `manage_*`).",
+                        "method '{}' is not permitted on management connections; use management endpoints (`list_agents`, `ask_agent`, `send_message`, `list_tasks`, `get_result`, `cancel_task`, `resolve_delivery`, `manage_*`).",
                         method.as_str()
                     ),
                 )
@@ -373,6 +374,14 @@ pub fn dispatch_on_transport(
                 cancel_task::handle_ordinary_cancel_task(state, client_kind, peer, req.params)
             }
         }
+        Method::ResolveDelivery => manage::handle_resolve_delivery(
+            state,
+            client_kind,
+            ipc_conn_id,
+            peer,
+            transport,
+            req.params,
+        ),
         Method::Selftest => {
             let Some(raw_fd) = disconnect.raw_socket_fd() else {
                 return RpcResponse::err(

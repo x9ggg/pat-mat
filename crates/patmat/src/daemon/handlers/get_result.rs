@@ -1302,13 +1302,40 @@ fn evaluate_terminal(
         };
     }
     // Phase 1 ruling #221: ordinary peer asks (`turn.is_none()`) return immediately on
-    // `delivery == "unknown"` without arming a waiter; Phase 2 #27 managed sub-agent turns
-    // (`turn.is_some()`) allow `--wait > 0` to keep observing late explicit replies without resending.
-    if ask.delivery == "unknown" && !(allow_unknown_wait && ask.turn.is_some()) {
-        return Some(GetResultResult {
-            record: persisted_to_request_record(ask),
-            error: Some(unknown_delivery_error(ask)),
-        });
+    // UNRESOLVED `delivery == "unknown"` without arming a waiter; Phase 2 #27 managed sub-agent
+    // turns (`turn.is_some()`) allow `--wait > 0` to keep observing late explicit replies without
+    // resending (and wait timeout NEVER unpauses the target, #42 AC2).
+    // Once resolved via #42:
+    // - `AutoConfirmedReceived` / `HumanConfirmReceived`: continues tracking original ask!
+    // - `HumanAbandoned` / `HumanRedispatched`: terminal resolution returned cleanly with linked ID!
+    if ask.delivery == "unknown" {
+        match ask
+            .delivery_resolution
+            .as_ref()
+            .map(|r| r.resolution_state)
+        {
+            Some(
+                patmat_core::queue::ResolutionState::AutoConfirmedReceived
+                | patmat_core::queue::ResolutionState::HumanConfirmReceived,
+            ) => {}
+            Some(
+                patmat_core::queue::ResolutionState::HumanAbandoned
+                | patmat_core::queue::ResolutionState::HumanRedispatched,
+            ) => {
+                return Some(GetResultResult {
+                    record: persisted_to_request_record(ask),
+                    error: None,
+                });
+            }
+            None | Some(patmat_core::queue::ResolutionState::Pending) => {
+                if !(allow_unknown_wait && ask.turn.is_some()) {
+                    return Some(GetResultResult {
+                        record: persisted_to_request_record(ask),
+                        error: Some(unknown_delivery_error(ask)),
+                    });
+                }
+            }
+        }
     }
     None
 }
@@ -1608,7 +1635,7 @@ pub(crate) fn build_queue_tell_result(
         .ok()
         .flatten()
         .and_then(|s| s.paused_reason);
-    let record = queue_item_to_request_record(
+    let mut record = queue_item_to_request_record(
         item,
         from_address,
         from_pane_id,
@@ -1618,6 +1645,23 @@ pub(crate) fn build_queue_tell_result(
         replaced_by.clone(),
         cancel_reason.clone(),
     );
+    let resolution = store
+        .get_delivery_resolution(&item.message_id)
+        .ok()
+        .flatten();
+    if let Some(ref res) = resolution {
+        record.delivery_resolution =
+            Some(crate::daemon::handlers::reply::resolution_record_to_info(res));
+        match res.resolution_state {
+            patmat_core::queue::ResolutionState::HumanAbandoned => {
+                record.result_status = Some("abandoned".to_string());
+            }
+            patmat_core::queue::ResolutionState::HumanRedispatched => {
+                record.result_status = Some("redispatched".to_string());
+            }
+            _ => {}
+        }
+    }
     let error = match item.state {
         QueueItemState::Replaced => {
             let by_suffix = replaced_by
@@ -1676,22 +1720,31 @@ pub(crate) fn build_queue_tell_result(
             .with_delivery(DeliveryCertainty::Failed)
             .normalized(),
         ),
-        QueueItemState::DeliveryUnknown => Some(
-            PatmatError::new(
-                ErrorCode::DeliveryUnknown,
-                format!(
-                    "Delivery of notice {} to {} could not be confirmed; no automatic retry was performed.",
-                    item.message_id, item.target_address
-                ),
-            )
-            .with_stage("delivery")
-            .with_host(item.target_host.as_str())
-            .with_target(&item.target_address)
-            .with_request_id(&item.message_id)
-            .with_operation_id(&item.operation_id)
-            .with_delivery(DeliveryCertainty::Unknown)
-            .normalized(),
-        ),
+        QueueItemState::DeliveryUnknown => {
+            let resolved = resolution
+                .as_ref()
+                .is_some_and(|r| r.resolution_state.is_resolved());
+            if resolved {
+                None
+            } else {
+                Some(
+                    PatmatError::new(
+                        ErrorCode::DeliveryUnknown,
+                        format!(
+                            "Delivery of notice {} to {} could not be confirmed; no automatic retry was performed.",
+                            item.message_id, item.target_address
+                        ),
+                    )
+                    .with_stage("delivery")
+                    .with_host(item.target_host.as_str())
+                    .with_target(&item.target_address)
+                    .with_request_id(&item.message_id)
+                    .with_operation_id(&item.operation_id)
+                    .with_delivery(DeliveryCertainty::Unknown)
+                    .normalized(),
+                )
+            }
+        }
         QueueItemState::Failed => Some(
             PatmatError::new(
                 ErrorCode::DeliveryFailed,
