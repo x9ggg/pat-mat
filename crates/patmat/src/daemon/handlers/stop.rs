@@ -621,6 +621,7 @@ pub fn handle_stop(
                 );
                 drop(_target_guard);
                 state.waiters.notify_ask(&mt.ask_id);
+                state.queue.nudge_target(&child_rec.instance_id);
                 StopResult {
                     operation_id: operation_id.clone(),
                     ask_id: mt.ask_id.clone(),
@@ -661,6 +662,7 @@ pub fn handle_stop(
                 );
                 drop(_target_guard);
                 state.waiters.notify_ask(&mt.ask_id);
+                state.queue.nudge_target(&child_rec.instance_id);
                 build_already_closed_result(
                     &operation_id,
                     &mt,
@@ -1557,6 +1559,9 @@ pub fn handle_stop(
 
     for ask_id in notify_asks {
         state.waiters.notify_ask(&ask_id);
+    }
+    if result.turn_state == ManagedTurnState::Closed {
+        state.queue.nudge_target(&result.child_instance_id);
     }
 
     persist_stop_result(state, &operation_id, op_state, &result);

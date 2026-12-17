@@ -321,6 +321,9 @@ pub mod capability {
     /// Daemon supports parent-only structured sub-agent dialog answering (`Method::Answer`) with
     /// ephemeral in-memory one-time `prompt_id` issuance in `peek` and zero persistence (`#30`).
     pub const MANAGED_ANSWER_V1: &str = "managed.answer.v1";
+    /// Daemon supports per-target durable delivery queueing, crash-safe send claim, host-specific
+    /// input protection, sub-agent busy reasons, and per-target pause on `delivery_unknown` (`#39`).
+    pub const DELIVERY_QUEUE_V1: &str = "delivery.queue.v1";
     /// Daemon enforces shared Phase 3 management provenance/scope authorization, per-client
     /// legacy-to-full desktop upgrade (`Method::ManageUpgrade`), ambiguous-provenance local
     /// confirmation, and enriched per-session `list_agents` discovery (`#35`).
@@ -361,6 +364,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     capability::SPAWN_RESERVATIONS_V1,
     capability::PEEK_AND_PROGRESS_V1,
     capability::MANAGED_ANSWER_V1,
+    capability::DELIVERY_QUEUE_V1,
     capability::MANAGEMENT_PHASE3_AUTH_V1,
     capability::MANAGEMENT_CLI_SESSION_V1,
     capability::MANAGEMENT_DESKTOP_PLAN_V1,
@@ -909,11 +913,34 @@ pub struct TellResult {
     pub session: SessionSummary,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Durable per-target queue state (`queued`, `sending`, `delivered`, `failed`,
+    /// `delivery_unknown`, `ended_target_gone`, #39).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_state: Option<String>,
+    /// Canonical screen-text-free reason this notice was deferred while queued (#39).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defer_reason: Option<String>,
+    /// Last delivery/readiness attempt timestamp in UTC ms (#39).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_attempt_at: Option<i64>,
+    /// Set when the target's queue is paused (e.g. `delivery_unknown`, #39 AC4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_paused_reason: Option<String>,
 }
 
 impl TellResult {
-    /// Baseline one-line confirmation printed by `patmat tell` when delivery is confirmed.
+    /// Baseline one-line confirmation printed by `patmat tell` (distinguishes delivered vs queued).
     pub fn cli_line(&self) -> String {
+        if self.delivery == "queued" {
+            let reason_suffix = match self.defer_reason.as_deref() {
+                Some(r) if !r.is_empty() => format!(" ({r})"),
+                _ => String::new(),
+            };
+            return format!(
+                "Queued tell {} → {}{}. Will deliver automatically when target is safe idle.",
+                self.id, self.to_brief, reason_suffix
+            );
+        }
         format!("Delivered tell {} → {}.", self.id, self.to_brief)
     }
 }
@@ -1010,6 +1037,19 @@ pub struct RequestRecord {
     /// `read_failed`, and `interrupted` (#27 AC3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_status: Option<String>,
+    /// Durable per-target queue state (`queued`, `sending`, `delivered`, `failed`,
+    /// `delivery_unknown`, `ended_target_gone`, #39).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_state: Option<String>,
+    /// Canonical screen-text-free reason this request is deferred while queued (#39).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defer_reason: Option<String>,
+    /// Last delivery/readiness attempt timestamp in UTC ms (#39).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_attempt_at: Option<i64>,
+    /// Set when the target's queue is paused (e.g. `delivery_unknown`, #39 AC4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_paused_reason: Option<String>,
 }
 
 /// Result returned by the `ask` IPC method (Issue #8; rulings Q16, Q20).
@@ -1023,12 +1063,22 @@ pub struct AskResult {
 }
 
 impl AskResult {
-    /// Baseline one-line confirmation printed by `patmat ask` when delivery is confirmed.
+    /// Baseline one-line confirmation printed by `patmat ask` (distinguishes delivered vs queued).
     pub fn cli_line(&self) -> String {
         let turn_suffix = match self.record.turn {
             Some(turn) => format!(" [turn {turn}]"),
             None => String::new(),
         };
+        if self.record.delivery == "queued" {
+            let reason_suffix = match self.record.defer_reason.as_deref() {
+                Some(r) if !r.is_empty() => format!(" ({r})"),
+                _ => String::new(),
+            };
+            return format!(
+                "Queued ask {} → {}{}{}. Will deliver automatically when target is safe idle; inspect with \"patmat result {}\".",
+                self.record.id, self.to_brief, turn_suffix, reason_suffix, self.record.id
+            );
+        }
         format!(
             "Delivered ask {} → {}{}. The reply will come back into this conversation as a new message starting with \"[pat&mat reply {}]\".",
             self.record.id, self.to_brief, turn_suffix, self.record.id
@@ -1158,6 +1208,27 @@ impl RequestRecord {
                 turn_line.push_str(&format!("  result_status: {rs}"));
             }
             lines.push(turn_line);
+        }
+        if self.defer_reason.is_some()
+            || self.target_paused_reason.is_some()
+            || matches!(
+                self.queue_state.as_deref(),
+                Some("queued" | "sending" | "ended_target_gone" | "delivery_unknown")
+            )
+        {
+            let mut qparts = Vec::new();
+            if let Some(ref qs) = self.queue_state {
+                qparts.push(format!("queue: {qs}"));
+            }
+            if let Some(ref dr) = self.defer_reason {
+                qparts.push(format!("defer_reason: {dr}"));
+            }
+            if let Some(ref pr) = self.target_paused_reason {
+                qparts.push(format!("target_paused: {pr}"));
+            }
+            if !qparts.is_empty() {
+                lines.push(qparts.join("  "));
+            }
         }
         if let Some(reply) = &self.reply {
             lines.push(format!("reply ({}, by {}):", reply.kind, reply.by_address));

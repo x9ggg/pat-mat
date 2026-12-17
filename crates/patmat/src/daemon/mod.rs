@@ -4,6 +4,7 @@
 pub mod dsh;
 pub mod handlers;
 pub mod http;
+pub mod queue;
 pub mod reattach;
 pub mod relay;
 pub mod state;
@@ -446,6 +447,7 @@ pub fn run_foreground_with_options(opts: DaemonRunOptions) -> Result<(), PatmatE
     let (binary_path, binary_sha256) = current_binary_identity();
 
     let daemon_id = format_id(IdKind::Daemon, random_16());
+    let queue_resume_paused = queue_resume_gate.is_some();
     let state = Arc::new(
         DaemonState::new(
             daemon_id.clone(),
@@ -463,6 +465,10 @@ pub fn run_foreground_with_options(opts: DaemonRunOptions) -> Result<(), PatmatE
             reattach_decisions,
         ),
     );
+    state.queue.attach(Arc::downgrade(&state));
+    if !queue_resume_paused {
+        state.queue.resume_unpaused_targets(&state);
+    }
 
     // 4b. Initialize optional host-permitted private file-relay & loopback-only HTTP entry BEFORE
     //     binding the primary IPC socket so `relay.json`, `loopback.token`, and `loopback.addr`

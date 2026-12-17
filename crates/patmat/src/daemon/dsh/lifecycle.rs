@@ -7299,6 +7299,9 @@ def main():
             f.write(json.dumps(args[2:]) + "\n")
         print(json.dumps({{"result": {{"agent_status": "working"}}}}))
         return
+    if args[0] == "agent" and len(args) >= 2 and args[1] == "read":
+        print("\x1b[1m›\x1b[0m \x1b[2mAsk to do anything\x1b[0m\n  ? for shortcuts")
+        return
     if args[0] == "pane" and len(args) >= 4 and args[1] == "run":
         pane_id = args[2]
         cmd_str = args[3]

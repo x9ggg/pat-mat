@@ -252,10 +252,18 @@ check_no_misdelivery() {
     assert_contains "$OUT" "target_mismatch" "reply via $e ambiguous wrong target"
     assert_eq "$n" "$(deliveries)" "ambiguous wrong reply via $e must deliver nothing"
   done
-  # A recipient stopped at a prompt does not get the text typed into that prompt.
+  # A recipient stopped at a prompt does not get the text typed into that prompt; under Phase 3 #39
+  # AC2, both CLI and MCP defer durably (1st `target_blocked`, 2nd `queue_ahead`) with zero deliveries!
   printf 'blocked\n' >"$MOCK_STATE/$BLOCK_FILE"
+  local expected_defer="target_blocked"
   for e in cli mcp; do
-    refused "$e" "$ASKER_PANE" ask "$PEER" "stopped at a confirmation or question prompt (blocked)"
+    n=$(deliveries)
+    via "$e" "$ASKER_PANE" ask "$PEER" <<<"should defer while blocked"
+    assert_eq 0 "$RC" "ask via $e to blocked $PEER must queue durably (#39 AC2): $OUT"
+    assert_contains "$OUT" "Queued ask " "ask via $e to blocked $PEER must report queued"
+    assert_contains "$OUT" "$expected_defer" "ask via $e to blocked $PEER must report $expected_defer"
+    assert_eq "$n" "$(deliveries)" "blocked $PEER via $e must receive zero deliveries"
+    expected_defer="queue_ahead"
   done
   # Q18: when the original requester is blocked at notification time, reply STILL commits durably
   # (exit 0) with a warning and delivers ZERO prompts into the blocked pane!
@@ -277,7 +285,13 @@ test_hc_no_misdelivery() {
   AMBIGUOUS=dup AMBIGUOUS_ERR="multiple agents are named dup" BLOCK_FILE=send_mode
   check_no_misdelivery
   # Both agents named dup are still reachable one by one through fullname@terminal.
+  # Unblock `send_mode` and let the 2 queued `api` asks drain cleanly before checking `dup@t6`.
   printf 'started\n' >"$MOCK_STATE/send_mode"
+  local i=0
+  while [ "$(grep -c '"pane":"t2"' "$MOCK_STATE/deliveries" 2>/dev/null || true)" -lt 3 ] && [ "$i" -lt 100 ]; do
+    sleep 0.05
+    i=$((i + 1))
+  done
   ask_from mcp t1 dup@t6 app t1 t6
 }
 
@@ -374,6 +388,11 @@ test_herdr_codex_unplaceable_thread_fails_closed() {
 
 test_hc_codex_terminals_are_isolated() {
   use_hc
+  # Mark `app` (t1) idle so `api` (t2) -> `app` (t1) delivers immediately under #39 AC2 input protection.
+  local tmp="$TEST_SANDBOX/terminals.tmp"
+  jq '.result.terminals |= map(if .address == "t1" then .status.state = "idle" else . end)' \
+    "$MOCK_STATE/terminals.json" >"$tmp"
+  mv "$tmp" "$MOCK_STATE/terminals.json"
   # In the Herdr app each terminal names itself in HC_TERMINAL_ID; a Codex thread id changes nothing on a Codex terminal.
   EXTRA_ENV=(CODEX_THREAD_ID=thread-x)
   ask_from cli t2 app api t2 t1 || return 1

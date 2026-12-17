@@ -311,6 +311,16 @@ case "${1:-}" in
           unknown) printf 'transport dropped after send\n' >&2; exit 1 ;;
         esac
         ;;
+      read)
+        target=$1
+        if [ -f "$state/screen_${target}" ]; then
+          cat "$state/screen_${target}"
+        elif [ -f "$state/screen" ]; then
+          cat "$state/screen"
+        else
+          printf '\033[1m›\033[0m \033[2mAsk to do anything\033[0m\n  ? for shortcuts\n'
+        fi
+        ;;
     esac
     ;;
 esac
@@ -2471,13 +2481,15 @@ fn mf09_mf15_ask_agent_idempotent_replay_conflict_and_tx_c_store_failure() {
 
     // Case B: Host delivery returns an error (`rejected`), Tx C ALSO fails -> MUST NOT swallow
     // Tx C error; MUST return `store_failure` (exit 10) with `request_id` and `operation_id`.
+    // Target a separate unblocked peer (`herdr/beta/qa@w1:p3`) because Case A left an uncommitted
+    // `sending` claim at the head of `herdr/alpha/db@w1:p2`'s queue (#39 AC1 FIFO).
     fs::write(sb.mock_state.join("prompt_mode"), "rejected").unwrap();
     let tx_c_err_host = rpc2.call(
         "ask_agent",
         json!({
             "operation_id": "op_cccccccccccccccccccccccccccccccc",
             "auth": desktop_auth2,
-            "args": { "to": "herdr/alpha/db@w1:p2", "body": "tx c fail after host err" }
+            "args": { "to": "herdr/beta/qa@w1:p3", "body": "tx c fail after host err" }
         }),
     );
     let err_b = tx_c_err_host.error.unwrap().data.unwrap();
@@ -3820,7 +3832,7 @@ fn f9_manage_cli_ask_attaches_durable_data_on_exit_6_7_and_wait_ipc_drop() {
     let sb = Sandbox::new();
     sb.install_mock_herdr();
     sb.install_mock_hc();
-    let (sock_a, _sock_b) = sb.seed_multi_session_roster();
+    let (_sock_a, sock_b) = sb.seed_multi_session_roster();
     sb.set_auth_policy(json!({ "mode": "approve" }));
 
     // 1. Post-admission exit 6 (`delivery_failed` via `rejected` prompt_mode) -> attaches durable `"data"`.
@@ -3873,33 +3885,47 @@ fn f9_manage_cli_ask_attaches_durable_data_on_exit_6_7_and_wait_ipc_drop() {
         "post-admission exit 7 must attach matching durable RequestRecord in data: {unk_doc}"
     );
 
-    // 3. Pre-admission `blocked` (target agent_status == "blocked" before Tx A) -> exit 6 with NO `"data"`.
+    // 3. Pre-admission rejection (`target_not_found`, exit 5 with NO `"data"`) AND Phase 3 #39
+    //    `blocked` queueing (`delivery = queued`, `defer_reason = target_blocked`) on an unpaused
+    //    target (`herdr/beta/qa@w1:p3`, while `herdr/alpha/db@w1:p2` stays paused from step 2).
     fs::write(sb.mock_state.join("prompt_mode"), "ok").unwrap();
+    let pre_err_out = sb.run_with_stdin(
+        &["manage", "ask", "nonexistent-target-f9", "--json"],
+        &[],
+        "pre-admission missing target body",
+    );
+    assert_eq!(pre_err_out.status.code(), Some(5));
+    let pre_err_doc: Value = serde_json::from_slice(&pre_err_out.stdout).unwrap();
+    assert_eq!(pre_err_doc["ok"], false);
+    assert_eq!(pre_err_doc["error"]["code"], "target_not_found");
+    assert!(
+        pre_err_doc.get("data").is_none(),
+        "pre-admission rejection MUST NOT fabricate data: {pre_err_doc}"
+    );
+
     let session_agents_path = sb.mock_state.join("session_agents.json");
     let orig_agents = fs::read_to_string(&session_agents_path).unwrap();
     let mut blocked_agents: Value = serde_json::from_str(&orig_agents).unwrap();
-    blocked_agents[&sock_a]["result"]["agents"][1]["agent_status"] = json!("blocked");
+    blocked_agents[&sock_b]["result"]["agents"][1]["agent_status"] = json!("blocked");
     fs::write(
         &session_agents_path,
         serde_json::to_string_pretty(&blocked_agents).unwrap(),
     )
     .unwrap();
     let pre_blk_out = sb.run_with_stdin(
-        &["manage", "ask", "herdr/alpha/db@w1:p2", "--json"],
+        &["manage", "ask", "herdr/beta/qa@w1:p3", "--json"],
         &[],
-        "pre-admission blocked body",
+        "blocked queued body",
     );
     fs::write(&session_agents_path, &orig_agents).unwrap();
-    assert_eq!(pre_blk_out.status.code(), Some(6));
+    assert_eq!(pre_blk_out.status.code(), Some(0));
     let pre_blk_doc: Value = serde_json::from_slice(&pre_blk_out.stdout).unwrap();
-    assert_eq!(pre_blk_doc["ok"], false);
-    assert_eq!(pre_blk_doc["error"]["code"], "blocked");
-    assert!(
-        pre_blk_doc.get("data").is_none(),
-        "pre-admission blocked MUST NOT fabricate data: {pre_blk_doc}"
-    );
+    assert_eq!(pre_blk_doc["ok"], true);
+    assert_eq!(pre_blk_doc["data"]["delivery"], "queued");
+    assert_eq!(pre_blk_doc["data"]["defer_reason"], "target_blocked");
 
     // 4. `--wait` IPC drop (daemon stops while waiting) -> attaches durable `"data"` + enriched error!
+    //    Use unpaused `herdr/beta/db@w1:p2` (`herdr/alpha/db@w1:p2` is paused from step 2 `delivery_unknown`).
     let deliveries_before = sb.deliveries().len();
     let wait_handle = {
         let bin = sb.patmat_bin();
@@ -3913,7 +3939,7 @@ fn f9_manage_cli_ask_attaches_durable_data_on_exit_6_7_and_wait_ipc_drop() {
                 .args([
                     "manage",
                     "ask",
-                    "herdr/alpha/db@w1:p2",
+                    "herdr/beta/db@w1:p2",
                     "--wait",
                     "10",
                     "--json",
@@ -3940,12 +3966,20 @@ fn f9_manage_cli_ask_attaches_durable_data_on_exit_6_7_and_wait_ipc_drop() {
         })
     };
 
+    let _ = deliveries_before;
     let deadline = Instant::now() + Duration::from_secs(5);
-    while sb.deliveries().len() <= deliveries_before && Instant::now() < deadline {
+    let saw_wait_drop_delivery = || {
+        sb.deliveries().iter().any(|d| {
+            d["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("F9_MANAGE_WAIT_DROP_BODY"))
+        })
+    };
+    while !saw_wait_drop_delivery() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
     }
     assert!(
-        sb.deliveries().len() > deliveries_before,
+        saw_wait_drop_delivery(),
         "manage ask did not deliver before stopping daemon"
     );
     thread::sleep(Duration::from_millis(120));
@@ -4269,6 +4303,16 @@ case "${1:-}" in
           exit 1
         fi
         printf '%s\n' "$out"
+        ;;
+      read)
+        target=$1
+        if [ -f "$state/screen_${target}" ]; then
+          cat "$state/screen_${target}"
+        elif [ -f "$state/screen" ]; then
+          cat "$state/screen"
+        else
+          printf '\033[1m›\033[0m \033[2mAsk to do anything\033[0m\n  ? for shortcuts\n'
+        fi
         ;;
       prompt)
         target=$1 text=$2

@@ -746,6 +746,23 @@ fn ac1_dual_host_progress_projection_parity_who_mine_tokens_and_main_js() {
         "none"
     );
 
+    // Child finishes Turn 1 and returns to idle prompt before Turn 2 ask.
+    {
+        let mut doc: Value =
+            serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
+                .unwrap();
+        for a in doc["result"]["agents"].as_array_mut().unwrap() {
+            if a["pane_id"] == child_h_pane {
+                a["agent_status"] = json!("idle");
+            }
+        }
+        fs::write(
+            sb.mock_state.join("agents.json"),
+            serde_json::to_string_pretty(&doc).unwrap(),
+        )
+        .unwrap();
+    }
+
     // Turn 2 via `ask` immediately advances projection to turn 2, `rev3 > rev2`!
     let ask2 = sb.run_with_stdin(
         &["ask", "sub-h", "--json"],

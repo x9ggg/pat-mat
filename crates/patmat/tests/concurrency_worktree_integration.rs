@@ -338,6 +338,10 @@ case "${1:-}" in
         printf '{"result":{"ok":true,"agent_status":"working"}}\n'
         exit 0
         ;;
+      read)
+        printf '\033[1m›\033[0m \033[2mAsk to do anything\033[0m\n  ? for shortcuts\n'
+        exit 0
+        ;;
       start)
         name=$3
         shift 3

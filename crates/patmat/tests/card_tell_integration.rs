@@ -171,6 +171,16 @@ case "${1:-}" in
             ;;
         esac
         ;;
+      read)
+        target=$1
+        if [ -f "$state/screen_${target}" ]; then
+          cat "$state/screen_${target}"
+        elif [ -f "$state/screen" ]; then
+          cat "$state/screen"
+        else
+          printf '────────────────────────────────────────\n\033[1m›\033[0m \033[2mAsk to do anything\033[0m\n────────────────────────────────────────\n  ? for shortcuts\n'
+        fi
+        ;;
     esac
     ;;
   pane)
@@ -384,17 +394,18 @@ fn herdr_card_rename_tell_delivery_evidence_replay_and_zero_asks() {
     assert_eq!(t2_json["error"]["code"], "delivery_unknown");
     assert_eq!(t2_json["error"]["delivery"], "unknown");
 
-    // 4. Blocked -> exit 6.
-    fs::write(sb.mock_state.join("prompt_mode"), "blocked\n").unwrap();
+    // 4. Phase 3 #39 AC4: after `stalled_advance` (`delivery_unknown`), `db` queue is paused so
+    //    subsequent `tell db` durably queues with `defer_reason = "target_paused"` (0 extra host sends).
     let t3 = sb.run_with_stdin(
         &["tell", "db", "--json"],
         &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")],
-        "check blocked",
+        "check paused after unknown",
     );
-    assert_eq!(t3.status.code(), Some(6));
+    assert_eq!(t3.status.code(), Some(0));
     let t3_json: Value = serde_json::from_slice(&t3.stdout).unwrap();
-    assert_eq!(t3_json["error"]["code"], "blocked");
-    assert_eq!(t3_json["error"]["delivery"], "failed");
+    assert_eq!(t3_json["data"]["delivery"], "queued");
+    assert_eq!(t3_json["data"]["defer_reason"], "target_paused");
+    assert_eq!(t3_json["data"]["target_paused_reason"], "delivery_unknown");
 
     // 5. Same-name replacement on another pane: db@w1:p2 after w1:p2 disappeared and db moved to w1:p9 -> stale_instance (exit 9).
     fs::write(sb.mock_state.join("prompt_mode"), "ok\n").unwrap();

@@ -1891,6 +1891,18 @@ fn hc_host_parity_spawn_prompt_multiturn_isolation_and_dismiss() {
     assert_eq!(q1_doc["data"]["terminal_outcome"], "answered");
     assert_eq!(q1_doc["data"]["result_status"], "answered");
 
+    // Child finishes Turn 1 and returns to idle before parent sends Turn 2.
+    {
+        let term_path = sb.mock_state.join("terminals.json");
+        let mut tdoc: Value = serde_json::from_str(&fs::read_to_string(&term_path).unwrap()).unwrap();
+        for t in tdoc["result"]["terminals"].as_array_mut().unwrap() {
+            if t["address"].as_str() == Some(child_addr.as_str()) {
+                t["status"]["state"] = json!("idle");
+            }
+        }
+        fs::write(&term_path, serde_json::to_string_pretty(&tdoc).unwrap()).unwrap();
+    }
+
     let ask2 = sb.run_hc_as("t1", &["ask", "hc-worker", "--json"], Some("hc turn 2"));
     assert!(ask2.status.success());
     let ask2_doc: Value = serde_json::from_slice(&ask2.stdout).unwrap();

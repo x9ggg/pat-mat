@@ -1169,23 +1169,39 @@ fn no_reply_error(ask: &PersistedAskRecord, closed: bool) -> PatmatError {
 }
 
 fn failed_delivery_error(ask: &PersistedAskRecord) -> PatmatError {
-    let code = match ask.delivery_host_code.as_deref() {
-        Some("agent_blocked" | "blocked") => ErrorCode::Blocked,
-        _ => ErrorCode::DeliveryFailed,
+    let ended_queued_target_gone = ask.queue_state.as_deref() == Some("ended_target_gone")
+        && matches!(
+            ask.delivery_host_code.as_deref(),
+            Some("target_gone" | "stale_instance")
+        );
+    let code = if ended_queued_target_gone {
+        ErrorCode::TargetGone
+    } else {
+        match ask.delivery_host_code.as_deref() {
+            Some("agent_blocked" | "blocked") => ErrorCode::Blocked,
+            _ => ErrorCode::DeliveryFailed,
+        }
     };
-    let detail = match ask.delivery_host_code.as_deref() {
-        Some("interrupted_before_send") => format!(
-            "Ask {} was interrupted before host delivery began (confirmed not delivered).",
-            ask.id
-        ),
-        Some(hc) => format!(
-            "Delivery of ask {} to {} failed ({hc}); confirmed not delivered.",
-            ask.id, ask.to_address
-        ),
-        None => format!(
-            "Delivery of ask {} to {} failed; confirmed not delivered.",
-            ask.id, ask.to_address
-        ),
+    let detail = if ended_queued_target_gone {
+        format!(
+            "Target {} exited or was replaced before delivery of ask {}; confirmed not delivered.",
+            ask.to_address, ask.id
+        )
+    } else {
+        match ask.delivery_host_code.as_deref() {
+            Some("interrupted_before_send") => format!(
+                "Ask {} was interrupted before host delivery began (confirmed not delivered).",
+                ask.id
+            ),
+            Some(hc) => format!(
+                "Delivery of ask {} to {} failed ({hc}); confirmed not delivered.",
+                ask.id, ask.to_address
+            ),
+            None => format!(
+                "Delivery of ask {} to {} failed; confirmed not delivered.",
+                ask.id, ask.to_address
+            ),
+        }
     };
     PatmatError::new(code, detail)
         .with_stage("delivery")
