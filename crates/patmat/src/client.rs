@@ -15,9 +15,11 @@ use std::time::{Duration, Instant};
 
 use patmat_core::VERSION;
 use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_core::service::{DaemonStartMode, DaemonStopReason};
 use patmat_proto::{
-    ClientKind, DaemonStatusResult, FrameError, HelloParams, HelloResult, MAX_FRAME_BYTES,
-    PROTO_VERSION, RpcRequest, RpcResponse, read_frame_cancellable, rpc_code, write_frame,
+    ClientKind, DaemonStatusResult, DaemonStopParams, FrameError, HelloParams, HelloResult,
+    MAX_FRAME_BYTES, PROTO_VERSION, RpcRequest, RpcResponse, capability, read_frame_cancellable,
+    rpc_code, write_frame,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -32,7 +34,7 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Daemon startup environment allowlist (rulings Q4).
-const DAEMON_ENV_ALLOWLIST: &[&str] = &[
+pub(crate) const DAEMON_ENV_ALLOWLIST: &[&str] = &[
     "HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR",
 ];
 
@@ -113,11 +115,29 @@ impl DaemonClient {
     /// Connect to the daemon, automatically starting it on demand under `spawn.lock` if absent
     /// (rulings Q4, Q7). Never falls back to direct host calls.
     pub fn connect_or_start(paths: &RuntimePaths, kind: ClientKind) -> Result<Self, PatmatError> {
+        let (client, _) = Self::connect_or_start_with_mode(paths, kind, DaemonStartMode::OnDemand)?;
+        Ok(client)
+    }
+
+    /// Explicitly start the daemon (`patmat daemon start`) under `spawn.lock`.
+    /// Returns `(client, already_running)`.
+    pub fn start_explicit(
+        paths: &RuntimePaths,
+        kind: ClientKind,
+    ) -> Result<(Self, bool), PatmatError> {
+        Self::connect_or_start_with_mode(paths, kind, DaemonStartMode::ExplicitStart)
+    }
+
+    fn connect_or_start_with_mode(
+        paths: &RuntimePaths,
+        kind: ClientKind,
+        start_mode: DaemonStartMode,
+    ) -> Result<(Self, bool), PatmatError> {
         // 1. Fast path: try connecting and completing hello.
         if paths.socket_path.exists() {
             paths.verify_socket_path_safe()?;
             match UnixStream::connect(&paths.socket_path) {
-                Ok(stream) => return Self::handshake(stream, paths.uid, kind),
+                Ok(stream) => return Ok((Self::handshake(stream, paths.uid, kind)?, true)),
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -136,7 +156,7 @@ impl DaemonClient {
         if paths.socket_path.exists() {
             paths.verify_socket_path_safe()?;
             match UnixStream::connect(&paths.socket_path) {
-                Ok(stream) => return Self::handshake(stream, paths.uid, kind),
+                Ok(stream) => return Ok((Self::handshake(stream, paths.uid, kind)?, true)),
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -147,9 +167,50 @@ impl DaemonClient {
         }
 
         // 4. Start exactly one detached daemon with scrubbed environment (rulings Q4).
-        spawn_detached_daemon(paths)?;
+        spawn_detached_daemon(paths, start_mode)?;
 
         // 5. Poll readiness every 50 ms until the 5-second deadline (rulings Q7).
+        let client = Self::poll_ready_after_spawn(paths, kind)?;
+        Ok((client, false))
+    }
+
+    /// Serialized single-dispatcher restart / upgrade handoff (`patmat daemon restart`):
+    /// holds `spawn.lock` across stop, `daemon.lock` release, respawn, and `hello` readiness so
+    /// concurrent clients can NEVER observe or spawn a second overlapping dispatcher.
+    pub fn restart_handoff(
+        paths: &RuntimePaths,
+        kind: ClientKind,
+        stop_timeout: Duration,
+    ) -> Result<(Self, Option<String>), PatmatError> {
+        paths.ensure_private_dirs()?;
+        paths.verify_socket_path_safe()?;
+        let spawn_lock_file = open_private_lock_file(&paths.spawn_lock, paths.uid)?;
+        let _spawn_guard = FlockGuard::lock_exclusive_blocking(spawn_lock_file)?;
+
+        let mut stopped_id = None;
+        if paths.socket_path.exists() {
+            if let Ok(stream) = UnixStream::connect(&paths.socket_path) {
+                if let Ok(mut old) = Self::handshake(stream, paths.uid, kind) {
+                    stopped_id = Some(old.hello().daemon_id.clone());
+                    old.daemon_stop_with_reason(DaemonStopReason::RestartHandoff)?;
+                    drop(old);
+                    wait_for_daemon_lock_release(paths, stop_timeout)?;
+                }
+            }
+        } else {
+            // Ensure any exiting daemon releasing daemon.lock finishes before respawn.
+            let _ = wait_for_daemon_lock_release(paths, Duration::from_secs(2));
+        }
+
+        spawn_detached_daemon(paths, DaemonStartMode::Restart)?;
+        let client = Self::poll_ready_after_spawn(paths, kind)?;
+        Ok((client, stopped_id))
+    }
+
+    fn poll_ready_after_spawn(
+        paths: &RuntimePaths,
+        kind: ClientKind,
+    ) -> Result<Self, PatmatError> {
         let deadline = Instant::now() + STARTUP_DEADLINE;
         loop {
             if paths.socket_path.exists() {
@@ -432,7 +493,23 @@ impl DaemonClient {
     }
 
     pub fn daemon_stop(&mut self) -> Result<Value, PatmatError> {
-        self.call("daemon_stop", &serde_json::json!({}))
+        self.daemon_stop_with_reason(DaemonStopReason::ManualStop)
+    }
+
+    pub fn daemon_stop_with_reason(
+        &mut self,
+        reason: DaemonStopReason,
+    ) -> Result<Value, PatmatError> {
+        if self.supports_capability(capability::SERVICE_LIFECYCLE_V1) {
+            self.call(
+                "daemon_stop",
+                &DaemonStopParams {
+                    reason: Some(reason),
+                },
+            )
+        } else {
+            self.call("daemon_stop", &serde_json::json!({}))
+        }
     }
 }
 
@@ -440,7 +517,10 @@ impl DaemonClient {
 /// stdin/stdout, stderr redirected to the private daemon log, and an allowlisted environment
 /// (explicitly scrubbing all `HERDR_*`, `HC_*`, `CODEX_*`, `CLAUDE_*`, `GEMINI_*`, `DSH_HOME`,
 /// `PATMAT_MCP_LOG`, `PATMAT_BIN`, etc. per rulings Q4).
-fn spawn_detached_daemon(paths: &RuntimePaths) -> Result<(), PatmatError> {
+fn spawn_detached_daemon(
+    paths: &RuntimePaths,
+    start_mode: DaemonStartMode,
+) -> Result<(), PatmatError> {
     let exe = std::env::current_exe().map_err(|e| {
         PatmatError::new(
             ErrorCode::DaemonUnavailable,
@@ -465,7 +545,7 @@ fn spawn_detached_daemon(paths: &RuntimePaths) -> Result<(), PatmatError> {
         })?;
 
     let mut cmd = Command::new(exe);
-    cmd.args(["daemon", "run"]);
+    cmd.args(["daemon", "run", "--start-mode", start_mode.as_str()]);
     cmd.current_dir("/");
     cmd.env_clear();
 
@@ -482,6 +562,12 @@ fn spawn_detached_daemon(paths: &RuntimePaths) -> Result<(), PatmatError> {
         cmd.env("PATMAT_STATE_DIR", &paths.state_dir);
         cmd.env("PATMAT_SOCKET", &paths.socket_path);
         cmd.env("PATMAT_CONFIG_DIR", &paths.config_dir);
+        if let Ok(sdir) = std::env::var("PATMAT_SERVICE_DIR") {
+            cmd.env("PATMAT_SERVICE_DIR", sdir);
+        }
+        if let Ok(sess) = std::env::var("PATMAT_LOGIN_SESSION_ID") {
+            cmd.env("PATMAT_LOGIN_SESSION_ID", sess);
+        }
         if let Ok(ms) = std::env::var("MOCK_STATE") {
             cmd.env("MOCK_STATE", ms);
         }

@@ -189,6 +189,7 @@ pub fn handle_doctor(
         }
     }
 
+    let uptime_ms = now.saturating_sub(state.started_at_ms).max(0);
     let payload = DoctorDaemonPayload {
         base: DoctorDaemonResult {
             daemon_id: state.daemon_id.clone(),
@@ -213,6 +214,13 @@ pub fn handle_doctor(
             identity_checks,
             delivery_summary,
             management_clients,
+            started_at_ms: Some(state.started_at_ms),
+            uptime_ms: Some(uptime_ms),
+            generation: Some(state.generation),
+            start_mode: Some(state.start_mode),
+            last_error: state.last_error(),
+            queue_paused_pending_confirm: Some(state.is_queue_paused_pending_confirm()),
+            preserved_exec_handles: Some(state.preserved_exec_handle_count()),
         },
         delivery_query_error,
         management_query_error,

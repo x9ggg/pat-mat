@@ -20,6 +20,10 @@ use patmat_core::roster::{
     RosterNoMatchReport, RosterScope, RosterSearchCandidateSummary, RosterSearchEntry,
     render_who_filtered_text, render_who_lines_with_session,
 };
+use patmat_core::service::{
+    DaemonStartMode, LoginItemState, PASSIVE_OPERATIONS, ServiceRunState, WAKE_OPERATIONS,
+    format_uptime_compact,
+};
 use patmat_proto::{
     AnswerArgs, AnswerResult, AskArgs, AskResult, CardArgs, CardResult, ClientKind,
     DEFAULT_STOP_TIMEOUT_SECONDS, DismissArgs, DismissResult, GetResultArgs, GetResultResult,
@@ -32,10 +36,14 @@ use patmat_proto::{
 use serde_json::{Value, json};
 
 use crate::client::{CancelToken, CancellableCall, DaemonClient, wait_for_daemon_lock_release};
-use crate::daemon;
+use crate::daemon::{self, DaemonRunOptions, reattach::ExecutionReattachRegistry};
 use crate::doctor::{DoctorOptions, run_doctor};
 use crate::mcp::{McpMode, run_stdio as run_mcp_stdio};
 use crate::paths::RuntimePaths;
+use crate::service::{
+    QueueResumeGateStore, ServiceStateStore, probe_available_hosts_readonly,
+    probe_login_autostart_readonly, read_last_daemon_error_readonly,
+};
 use crate::sys::random_16;
 
 const CARD_IPC_TIMEOUT: Duration = Duration::from_secs(15);
@@ -3686,7 +3694,7 @@ fn run_daemon(args: &[String]) -> i32 {
     if args.is_empty() {
         let err = PatmatError::new(
             ErrorCode::Usage,
-            "usage: patmat daemon <run|status [--json]|stop|restart>",
+            "usage: patmat daemon <start [--json]|stop [--json]|restart [--json]|status [--json]|run>",
         );
         eprintln!("{}", err.cli_text());
         return err.exit_code;
@@ -3697,18 +3705,56 @@ fn run_daemon(args: &[String]) -> i32 {
             print_subcommand_help("daemon");
             0
         }
+        "start" => run_daemon_start(&args[1..]),
         "run" => {
+            let mut opts = DaemonRunOptions::default();
             let mut after_sep = false;
-            for a in &args[1..] {
+            let mut i = 1usize;
+            while i < args.len() {
+                let a = &args[i];
                 if !after_sep {
                     match a.as_str() {
                         "--" => {
                             after_sep = true;
+                            i += 1;
                             continue;
                         }
                         "-h" | "--help" => {
                             print_subcommand_help("daemon run");
                             return 0;
+                        }
+                        "--login-autostart" => {
+                            opts.start_mode = DaemonStartMode::LoginAutostart;
+                            i += 1;
+                            continue;
+                        }
+                        "--service-restart" => {
+                            opts.service_restart = true;
+                            i += 1;
+                            continue;
+                        }
+                        "--start-mode" => {
+                            let Some(val) = args.get(i + 1) else {
+                                let err = PatmatError::new(
+                                    ErrorCode::Usage,
+                                    "daemon run: --start-mode requires a value",
+                                )
+                                .normalized();
+                                eprintln!("{}", err.cli_text());
+                                return err.exit_code;
+                            };
+                            let Some(mode) = DaemonStartMode::parse(val) else {
+                                let err = PatmatError::new(
+                                    ErrorCode::Usage,
+                                    format!("daemon run: invalid --start-mode '{val}'"),
+                                )
+                                .normalized();
+                                eprintln!("{}", err.cli_text());
+                                return err.exit_code;
+                            };
+                            opts.start_mode = mode;
+                            i += 2;
+                            continue;
                         }
                         _ => {}
                     }
@@ -3721,7 +3767,7 @@ fn run_daemon(args: &[String]) -> i32 {
                 eprintln!("{}", err.cli_text());
                 return err.exit_code;
             }
-            match daemon::run_foreground() {
+            match daemon::run_foreground_with_options(opts) {
                 Ok(()) => 0,
                 Err(err) => {
                     eprintln!("{}", err.cli_text());
@@ -3735,10 +3781,92 @@ fn run_daemon(args: &[String]) -> i32 {
         other => {
             let err = PatmatError::new(
                 ErrorCode::Usage,
-                format!("daemon: unknown subcommand {other} (expected run, status, stop, restart)"),
+                format!(
+                    "daemon: unknown subcommand {other} (expected start, stop, restart, status, run)"
+                ),
             )
             .with_next_step("Run `patmat daemon --help` for usage.");
             eprintln!("{}", err.cli_text());
+            err.exit_code
+        }
+    }
+}
+
+fn run_daemon_start(args: &[String]) -> i32 {
+    let want_json = want_json_flag(args);
+    let mut as_json = false;
+    let mut after_sep = false;
+    for a in args {
+        if !after_sep {
+            match a.as_str() {
+                "--" => {
+                    after_sep = true;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    print_subcommand_help("daemon start");
+                    return 0;
+                }
+                "--json" => {
+                    as_json = true;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            format!("daemon start: unexpected argument {a}"),
+        );
+        print_daemon_err(&err, want_json);
+        return err.exit_code;
+    }
+
+    let paths = match RuntimePaths::resolve() {
+        Ok(p) => p,
+        Err(err) => {
+            print_daemon_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+
+    match DaemonClient::start_explicit(&paths, ClientKind::Cli) {
+        Ok((mut client, already_running)) => {
+            let status = client.daemon_status().ok();
+            let h = client.hello();
+            if as_json {
+                let doc = json!({
+                    "ok": true,
+                    "data": {
+                        "started": !already_running,
+                        "already_running": already_running,
+                        "daemon_id": h.daemon_id,
+                        "pid": h.pid,
+                        "daemon_version": h.daemon_version,
+                        "proto": h.proto,
+                        "schema_version": h.schema_version,
+                        "generation": status.as_ref().and_then(|s| s.generation),
+                        "start_mode": status.as_ref().and_then(|s| s.start_mode),
+                        "socket": paths.socket_path.to_string_lossy(),
+                    },
+                    "warnings": [],
+                });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            } else if already_running {
+                println!(
+                    "patmat daemon already running: id={} pid={} version={}",
+                    h.daemon_id, h.pid, h.daemon_version
+                );
+            } else {
+                println!(
+                    "Started patmat daemon: id={} pid={} version={}",
+                    h.daemon_id, h.pid, h.daemon_version
+                );
+            }
+            0
+        }
+        Err(err) => {
+            print_daemon_err(&err, as_json);
             err.exit_code
         }
     }
@@ -3782,25 +3910,265 @@ fn run_daemon_status(args: &[String]) -> i32 {
         }
     };
 
-    // `status` never auto-starts (rulings Q7).
+    let login_item = probe_login_autostart_readonly(&paths);
+    let path_env = std::env::var("PATH").unwrap_or_default();
+    let home = std::env::var("HOME").ok();
+
+    // `status` never auto-starts and never creates directories/locks (rulings Q7, Issue #47 AC2).
     let mut client = match DaemonClient::connect_existing(&paths, ClientKind::Doctor) {
         Ok(c) => c,
         Err(err) => {
-            print_daemon_err(&err, as_json);
+            // Preserve strict exit 9 (unsafe perms) and exit 4 (symlink/non-dir) without masking.
+            if err.code != ErrorCode::DaemonUnavailable
+                || err.message.contains("symlink")
+                || err.message.contains("not a directory")
+            {
+                print_daemon_err(&err, as_json);
+                return err.exit_code;
+            }
+            let state_rec = ServiceStateStore::load_readonly(&paths).ok().flatten();
+            let last_error = read_last_daemon_error_readonly(&paths, state_rec.as_ref());
+            let queue_gate = QueueResumeGateStore::load_readonly(&paths.state_dir, paths.uid)
+                .ok()
+                .flatten();
+            let queue_paused = queue_gate.as_ref().is_some_and(|g| g.paused);
+            let preserved_handles = ExecutionReattachRegistry::count_surviving_readonly(&paths);
+            let hosts = probe_available_hosts_readonly(&path_env, home.as_deref(), !paths.test_mode);
+
+            let paused_by_manual_stop = state_rec
+                .as_ref()
+                .is_some_and(|r| r.paused_by_manual_stop);
+            let process_state = if paused_by_manual_stop {
+                "paused_by_manual_stop"
+            } else if state_rec
+                .as_ref()
+                .is_some_and(|r| r.state == ServiceRunState::Running)
+            {
+                "crashed"
+            } else {
+                "stopped"
+            };
+
+            let mut repair_guidance: Vec<String> = Vec::new();
+            if paused_by_manual_stop {
+                repair_guidance.push(
+                    "Scheduling is paused after manual `patmat daemon stop` (service manager will not auto-relaunch). Run `patmat daemon start` or any active `patmat` command to resume."
+                        .to_string(),
+                );
+            } else if process_state == "crashed" {
+                repair_guidance.push(
+                    "Previous daemon exited uncleanly. Run `patmat doctor --no-start` to inspect logs, then `patmat daemon start`."
+                        .to_string(),
+                );
+            } else {
+                repair_guidance.push(
+                    "Daemon is stopped. Run `patmat daemon start` (or any active `patmat` command) to start it."
+                        .to_string(),
+                );
+            }
+            if login_item.state == LoginItemState::Degraded {
+                if let Some(step) = &login_item.next_step {
+                    repair_guidance.push(step.clone());
+                }
+            }
+            if queue_paused {
+                repair_guidance.push(
+                    "Old queued work is paused pending explicit user confirmation after uninstall/reinstall."
+                        .to_string(),
+                );
+            }
+            if let Some(ref le) = last_error {
+                if let Some(ref step) = le.next_step {
+                    if !repair_guidance.contains(step) {
+                        repair_guidance.push(step.clone());
+                    }
+                }
+            }
+
+            let err = err.normalized();
+            if as_json {
+                let doc = json!({
+                    "ok": false,
+                    "error": err,
+                    "data": {
+                        "state": process_state,
+                        "running": false,
+                        "paused_by_manual_stop": paused_by_manual_stop,
+                        "last_daemon_id": state_rec.as_ref().and_then(|r| r.daemon_id.clone()),
+                        "last_pid": state_rec.as_ref().and_then(|r| r.pid),
+                        "generation": state_rec.as_ref().map(|r| r.generation),
+                        "last_start_mode": state_rec.as_ref().and_then(|r| r.start_mode),
+                        "last_stop_reason": state_rec.as_ref().and_then(|r| r.stop_reason),
+                        "stopped_at_ms": state_rec.as_ref().and_then(|r| r.stopped_at_ms),
+                        "client_version": VERSION,
+                        "daemon_version": state_rec.as_ref().and_then(|r| r.version.clone()),
+                        "uptime_ms": Value::Null,
+                        "socket": paths.socket_path.to_string_lossy(),
+                        "state_dir": paths.state_dir.to_string_lossy(),
+                        "test_mode": paths.test_mode,
+                        "login_item": login_item,
+                        "available_hosts": hosts,
+                        "last_error": last_error,
+                        "queue_paused_pending_confirm": queue_paused,
+                        "preserved_exec_handles": preserved_handles,
+                        "wake_operations": WAKE_OPERATIONS,
+                        "passive_operations": PASSIVE_OPERATIONS,
+                        "repair_guidance": repair_guidance,
+                    },
+                });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            } else {
+                println!(
+                    "patmat daemon {}: version={} (client={}) uptime=n/a socket={}",
+                    process_state,
+                    state_rec
+                        .as_ref()
+                        .and_then(|r| r.version.as_deref())
+                        .unwrap_or("unknown"),
+                    VERSION,
+                    paths.socket_path.display()
+                );
+                println!(
+                    "  login item: {} ({}) — {}",
+                    login_item.state.as_str(),
+                    login_item.manager.as_str(),
+                    login_item.summary
+                );
+                let hosts_txt: Vec<String> = hosts
+                    .iter()
+                    .map(|h| {
+                        format!(
+                            "{}={}",
+                            h.host,
+                            if h.installed { "installed" } else { "not_installed" }
+                        )
+                    })
+                    .collect();
+                println!("  hosts (passive): {}", hosts_txt.join(", "));
+                if preserved_handles > 0 {
+                    println!("  preserved execution handles: {preserved_handles}");
+                }
+                if queue_paused {
+                    println!("  queue resume gate: paused (awaiting explicit user confirmation)");
+                }
+                if let Some(ref le) = last_error {
+                    println!("  last error: {} — {}", le.code, le.summary);
+                } else {
+                    println!("  last error: none");
+                }
+                println!("  wake operations: {}", WAKE_OPERATIONS.join(", "));
+                for step in &repair_guidance {
+                    println!("  next: {step}");
+                }
+            }
+            eprintln!("{}", err.cli_text());
             return err.exit_code;
         }
     };
 
     match client.daemon_status() {
         Ok(st) => {
+            let hosts = if st.available_hosts.is_empty() {
+                probe_available_hosts_readonly(&path_env, home.as_deref(), !paths.test_mode)
+            } else {
+                st.available_hosts.clone()
+            };
+            let last_error = st
+                .last_error
+                .clone()
+                .or_else(|| read_last_daemon_error_readonly(&paths, None));
+            let mut repair_guidance: Vec<String> = Vec::new();
+            if login_item.state == LoginItemState::Degraded {
+                if let Some(step) = &login_item.next_step {
+                    repair_guidance.push(step.clone());
+                }
+            }
+            if st.queue_paused_pending_confirm == Some(true) {
+                repair_guidance.push(
+                    "Old queued work is paused pending explicit user confirmation after uninstall/reinstall."
+                        .to_string(),
+                );
+            }
+            if let Some(ref le) = last_error {
+                if let Some(ref step) = le.next_step {
+                    if !repair_guidance.contains(step) {
+                        repair_guidance.push(step.clone());
+                    }
+                }
+            }
+
             if as_json {
-                let doc = json!({ "ok": true, "data": st, "warnings": [] });
+                let mut data = serde_json::to_value(&st).unwrap_or_else(|_| json!({}));
+                if let Some(obj) = data.as_object_mut() {
+                    obj.insert("state".into(), json!("running"));
+                    obj.insert("running".into(), json!(true));
+                    obj.insert(
+                        "login_item".into(),
+                        serde_json::to_value(&login_item).unwrap_or(Value::Null),
+                    );
+                    obj.insert(
+                        "available_hosts".into(),
+                        serde_json::to_value(&hosts).unwrap_or_else(|_| json!([])),
+                    );
+                    if let Some(ref le) = last_error {
+                        obj.insert(
+                            "last_error".into(),
+                            serde_json::to_value(le).unwrap_or(Value::Null),
+                        );
+                    }
+                    obj.insert("wake_operations".into(), json!(WAKE_OPERATIONS));
+                    obj.insert("passive_operations".into(), json!(PASSIVE_OPERATIONS));
+                    obj.insert("repair_guidance".into(), json!(repair_guidance));
+                }
+                let doc = json!({ "ok": true, "data": data, "warnings": [] });
                 println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
             } else {
                 println!(
                     "patmat daemon running: id={} pid={} version={} proto={} schema={} socket={}",
                     st.daemon_id, st.pid, st.daemon_version, st.proto, st.schema_version, st.socket
                 );
+                let uptime_txt = st
+                    .uptime_ms
+                    .map(format_uptime_compact)
+                    .unwrap_or_else(|| "0s".to_string());
+                println!(
+                    "  uptime: {} (generation={}, start_mode={})",
+                    uptime_txt,
+                    st.generation.unwrap_or(1),
+                    st.start_mode.map_or("unknown", DaemonStartMode::as_str)
+                );
+                println!(
+                    "  login item: {} ({}) — {}",
+                    login_item.state.as_str(),
+                    login_item.manager.as_str(),
+                    login_item.summary
+                );
+                let hosts_txt: Vec<String> = hosts
+                    .iter()
+                    .map(|h| {
+                        format!(
+                            "{}={}",
+                            h.host,
+                            if h.installed { "installed" } else { "not_installed" }
+                        )
+                    })
+                    .collect();
+                println!("  hosts (passive): {}", hosts_txt.join(", "));
+                if let Some(n) = st.preserved_exec_handles.filter(|&n| n > 0) {
+                    println!("  preserved execution handles: {n}");
+                }
+                if st.queue_paused_pending_confirm == Some(true) {
+                    println!("  queue resume gate: paused (awaiting explicit user confirmation)");
+                }
+                if let Some(ref le) = last_error {
+                    println!("  last error: {} — {}", le.code, le.summary);
+                } else {
+                    println!("  last error: none");
+                }
+                println!("  wake operations: {}", WAKE_OPERATIONS.join(", "));
+                for step in &repair_guidance {
+                    println!("  next: {step}");
+                }
             }
             0
         }
@@ -3812,6 +4180,8 @@ fn run_daemon_status(args: &[String]) -> i32 {
 }
 
 fn run_daemon_stop(args: &[String]) -> i32 {
+    let want_json = want_json_flag(args);
+    let mut as_json = false;
     let mut after_sep = false;
     for a in args {
         if !after_sep {
@@ -3824,6 +4194,10 @@ fn run_daemon_stop(args: &[String]) -> i32 {
                     print_subcommand_help("daemon stop");
                     return 0;
                 }
+                "--json" => {
+                    as_json = true;
+                    continue;
+                }
                 _ => {}
             }
         }
@@ -3831,14 +4205,14 @@ fn run_daemon_stop(args: &[String]) -> i32 {
             ErrorCode::Usage,
             format!("daemon stop: unexpected argument {a}"),
         );
-        eprintln!("{}", err.cli_text());
+        print_daemon_err(&err, want_json);
         return err.exit_code;
     }
 
     let paths = match RuntimePaths::resolve() {
         Ok(p) => p,
         Err(err) => {
-            eprintln!("{}", err.cli_text());
+            print_daemon_err(&err, as_json);
             return err.exit_code;
         }
     };
@@ -3847,7 +4221,7 @@ fn run_daemon_stop(args: &[String]) -> i32 {
     let mut client = match DaemonClient::connect_existing(&paths, ClientKind::Cli) {
         Ok(c) => c,
         Err(err) => {
-            eprintln!("{}", err.cli_text());
+            print_daemon_err(&err, as_json);
             return err.exit_code;
         }
     };
@@ -3855,22 +4229,40 @@ fn run_daemon_stop(args: &[String]) -> i32 {
     let info: Value = match client.daemon_stop() {
         Ok(v) => v,
         Err(err) => {
-            eprintln!("{}", err.cli_text());
+            print_daemon_err(&err, as_json);
             return err.exit_code;
         }
     };
     drop(client);
 
     if let Err(err) = wait_for_daemon_lock_release(&paths, DAEMON_STOP_WAIT_TIMEOUT) {
-        eprintln!("{}", err.cli_text());
+        print_daemon_err(&err, as_json);
         return err.exit_code;
     }
     let id = info.get("daemon_id").and_then(Value::as_str).unwrap_or("");
-    println!("Stopped patmat daemon ({id}).");
+    if as_json {
+        let doc = json!({
+            "ok": true,
+            "data": {
+                "stopped": true,
+                "daemon_id": id,
+                "paused_by_manual_stop": true,
+                "preserved_exec_handles": info.get("preserved_exec_handles").and_then(Value::as_u64).unwrap_or(0),
+            },
+            "warnings": [],
+        });
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+    } else {
+        println!(
+            "Stopped patmat daemon ({id}); scheduling paused until next active call, `patmat daemon start`, or re-login."
+        );
+    }
     0
 }
 
 fn run_daemon_restart(args: &[String]) -> i32 {
+    let want_json = want_json_flag(args);
+    let mut as_json = false;
     let mut after_sep = false;
     for a in args {
         if !after_sep {
@@ -3883,6 +4275,10 @@ fn run_daemon_restart(args: &[String]) -> i32 {
                     print_subcommand_help("daemon restart");
                     return 0;
                 }
+                "--json" => {
+                    as_json = true;
+                    continue;
+                }
                 _ => {}
             }
         }
@@ -3890,41 +4286,48 @@ fn run_daemon_restart(args: &[String]) -> i32 {
             ErrorCode::Usage,
             format!("daemon restart: unexpected argument {a}"),
         );
-        eprintln!("{}", err.cli_text());
+        print_daemon_err(&err, want_json);
         return err.exit_code;
     }
 
     let paths = match RuntimePaths::resolve() {
         Ok(p) => p,
         Err(err) => {
-            eprintln!("{}", err.cli_text());
+            print_daemon_err(&err, as_json);
             return err.exit_code;
         }
     };
 
-    if let Ok(mut client) = DaemonClient::connect_existing(&paths, ClientKind::Cli) {
-        if let Err(err) = client.daemon_stop() {
-            eprintln!("{}", err.cli_text());
-            return err.exit_code;
-        }
-        drop(client);
-        if let Err(err) = wait_for_daemon_lock_release(&paths, DAEMON_STOP_WAIT_TIMEOUT) {
-            eprintln!("{}", err.cli_text());
-            return err.exit_code;
-        }
-    }
-
-    match DaemonClient::connect_or_start(&paths, ClientKind::Cli) {
-        Ok(client) => {
+    match DaemonClient::restart_handoff(&paths, ClientKind::Cli, DAEMON_STOP_WAIT_TIMEOUT) {
+        Ok((mut client, stopped_id)) => {
+            let status = client.daemon_status().ok();
             let h = client.hello();
-            println!(
-                "Started patmat daemon: id={} pid={} version={}",
-                h.daemon_id, h.pid, h.daemon_version
-            );
+            if as_json {
+                let doc = json!({
+                    "ok": true,
+                    "data": {
+                        "restarted": true,
+                        "previous_daemon_id": stopped_id,
+                        "daemon_id": h.daemon_id,
+                        "pid": h.pid,
+                        "daemon_version": h.daemon_version,
+                        "generation": status.as_ref().and_then(|s| s.generation),
+                        "start_mode": status.as_ref().and_then(|s| s.start_mode),
+                        "preserved_exec_handles": status.as_ref().and_then(|s| s.preserved_exec_handles),
+                    },
+                    "warnings": [],
+                });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            } else {
+                println!(
+                    "Started patmat daemon: id={} pid={} version={}",
+                    h.daemon_id, h.pid, h.daemon_version
+                );
+            }
             0
         }
         Err(err) => {
-            eprintln!("{}", err.cli_text());
+            print_daemon_err(&err, as_json);
             err.exit_code
         }
     }
@@ -4376,42 +4779,52 @@ Common failures:
   exit 9 (auth_denied) Management client not paired, revoked, or launcher provenance unverified",
 
         "daemon" => "\
-usage: patmat daemon <run | status [--json] | stop | restart> [--help]
+usage: patmat daemon <start [--json] | stop [--json] | restart [--json] | status [--json] | run> [--help]
 
 Manage the resident per-user pat&mat daemon (`~/.local/state/patmat/`).
 
 Subcommands:
-  run      Run the daemon in the foreground (holds `daemon.lock`, runs startup cleanup)
-  status   Check whether the daemon is running (never auto-starts)
-  stop     Gracefully drain and stop the running daemon (never auto-starts)
-  restart  Stop any running daemon and start a fresh one
+  start    Explicitly start the resident daemon if not already running (idempotent)
+  stop     Gracefully drain and pause scheduling (never auto-starts; preserves independent agents)
+  restart  Serialized single-dispatcher stop + start handoff using the current binary
+  status   Passively inspect daemon, login item, version, uptime, hosts, and errors (zero-wake)
+  run      Run the daemon in the foreground for debugging or login-service supervision
 
 Common failures:
   exit 4 (daemon_unavailable) Daemon is not running (`status`/`stop`) or lock is already held (`run`)
   exit 10 (schema_too_new)    Database was created by a newer patmat version",
 
-        "daemon run" => "\
-usage: patmat daemon run [--help]
+        "daemon start" => "\
+usage: patmat daemon start [--json] [--help]
 
-Run the patmat daemon in the foreground for debugging or service supervision.
-Fails with exit 4 (`daemon_unavailable`) if another daemon already holds `daemon.lock`.",
+Explicitly start the per-user resident daemon under `spawn.lock` (single-dispatcher invariant).
+Idempotent when a daemon is already running.",
+
+        "daemon run" => "\
+usage: patmat daemon run [--login-autostart] [--service-restart] [--start-mode MODE] [--help]
+
+Run the patmat daemon in the foreground for debugging or OS service supervision.
+Scrubs starter terminal/agent identity before starting and fails with exit 4 (`daemon_unavailable`)
+if another daemon already holds `daemon.lock`.",
 
         "daemon status" => "\
 usage: patmat daemon status [--json] [--help]
 
-Inspect the running patmat daemon without auto-starting it.
+Passively inspect daemon process, login auto-start item, version, uptime, available hosts,
+last error, wake operations, and repair guidance without starting any service (strictly zero-wake).
 Fails with exit 4 (`daemon_unavailable`) if the daemon is stopped.",
 
         "daemon stop" => "\
-usage: patmat daemon stop [--help]
+usage: patmat daemon stop [--json] [--help]
 
 Gracefully drain active mutations and stop the running patmat daemon (never auto-starts).
+Pauses scheduling without triggering service-manager relaunch; preserves independent agents.
 Required before running `patmat uninstall --purge-data`.",
 
         "daemon restart" => "\
-usage: patmat daemon restart [--help]
+usage: patmat daemon restart [--json] [--help]
 
-Gracefully stop any running patmat daemon and start a fresh instance using the current binary.",
+Perform a serialized single-dispatcher stop + start handoff using the current binary.",
 
         "version" => "\
 usage: patmat version [--help]

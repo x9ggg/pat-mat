@@ -1,50 +1,486 @@
 #!/usr/bin/env bash
-# pat&mat one-command install: clone (or update) the repository, then install into every supported CLI on this machine.
+# pat&mat one-command install: installs the matching-platform prebuilt release bundle by default
+# (verifying version, architecture, launcher, manifest, permissions, and integrity BEFORE replacing
+# any existing install), with source install (`--from-source` + `PATMAT_REF`) retained.
 #   curl -fsSL https://raw.githubusercontent.com/x9ggg/pat-mat/main/install.sh | bash
 # Optional flags:
-#   --dry-run       Zero-write preview (skips git clone/fetch/checkout and cargo build)
-#   --json          Emit structured JSON when combined with --dry-run (or delegated install)
+#   --dry-run              Zero-write, zero-download preview (skips downloads, git, and cargo build)
+#   --json                 Emit structured JSON when combined with --dry-run (or delegated install)
+#   --from-source          Install/build from git source instead of prebuilt release bundle
+#   --release              Force prebuilt release bundle installation
+#   --no-login-autostart   Keep on-demand service only (disable login auto-start in service plan)
+#   --pause-old-queue      Arm pre-reinstall old-queue pause gate
+#   --desktop <client-id>  Select a desktop client for registration/auth steps (repeatable)
 # Optional environment variables:
-#   PATMAT_HOME     install directory (default ~/pat-mat)
-#   PATMAT_REPO     repository URL (default https://github.com/x9ggg/pat-mat)
-#   PATMAT_REF      tag, branch, or commit to pin (default: track the repository's default branch)
-#   PATMAT_DRY_RUN  set to 1 to force --dry-run zero-write preview
+#   PATMAT_HOME             install directory (default ~/pat-mat)
+#   PATMAT_INSTALL_METHOD   auto (default) | release | source
+#   PATMAT_RELEASE_BASE_URL base URL or local dir/file:// path for release bundles and SHA256SUMS
+#   PATMAT_RELEASE_VERSION  release version to install (default 0.1.0, or derived from PATMAT_REF)
+#   PATMAT_TARGET           optional target override (macos-arm64|linux-x64|linux-arm64|windows-x64)
+#   PATMAT_REPO             git repository URL (default https://github.com/x9ggg/pat-mat)
+#   PATMAT_REF              tag, branch, or commit to pin (source install) or release version tag
+#   PATMAT_DRY_RUN          set to 1 to force --dry-run zero-write preview
 set -euo pipefail
 
+DEFAULT_REPO="https://github.com/x9ggg/pat-mat"
+DEFAULT_RELEASE_VERSION="0.1.0"
+
 dir=${PATMAT_HOME:-$HOME/pat-mat}
-repo=${PATMAT_REPO:-https://github.com/x9ggg/pat-mat}
+repo=${PATMAT_REPO:-$DEFAULT_REPO}
 ref=${PATMAT_REF:-}
+method=${PATMAT_INSTALL_METHOD:-auto}
+release_base_env=${PATMAT_RELEASE_BASE_URL:-}
+release_ver_env=${PATMAT_RELEASE_VERSION:-}
+target_override=${PATMAT_TARGET:-}
 dry_run=0
 want_json=0
+login_autostart=1
+pause_old_queue=0
+forward_args=()
 
 if [ "${PATMAT_DRY_RUN:-0}" = "1" ]; then
   dry_run=1
 fi
 
+expect_desktop=0
 for arg in "$@"; do
+  if [ "$expect_desktop" = "1" ]; then
+    forward_args+=("--desktop" "$arg")
+    expect_desktop=0
+    continue
+  fi
   case "$arg" in
     --dry-run) dry_run=1 ;;
     --json) want_json=1 ;;
+    --from-source) method="source" ;;
+    --release) method="release" ;;
+    --no-login-autostart)
+      login_autostart=0
+      forward_args+=("--no-login-autostart")
+      ;;
+    --pause-old-queue)
+      pause_old_queue=1
+      forward_args+=("--pause-old-queue")
+      ;;
+    --desktop)
+      expect_desktop=1
+      ;;
     -h | --help)
-      printf 'usage: install.sh [--dry-run] [--json] [--help]\n'
-      printf 'Environment: PATMAT_HOME, PATMAT_REPO, PATMAT_REF, PATMAT_BIN, PATMAT_DRY_RUN\n'
+      printf 'usage: install.sh [--dry-run] [--json] [--from-source | --release] [--no-login-autostart] [--pause-old-queue] [--desktop ID] [--help]\n'
+      printf 'Environment: PATMAT_HOME, PATMAT_INSTALL_METHOD, PATMAT_RELEASE_BASE_URL, PATMAT_RELEASE_VERSION, PATMAT_TARGET, PATMAT_REPO, PATMAT_REF, PATMAT_BIN, PATMAT_DRY_RUN\n'
       exit 0
       ;;
     *)
-      printf 'pat&mat: unknown argument %s (supported: --dry-run, --json, --help)\n' "$arg" >&2
+      printf 'pat&mat: unknown argument %s (supported: --dry-run, --json, --from-source, --release, --no-login-autostart, --pause-old-queue, --desktop, --help)\n' "$arg" >&2
       exit 2
       ;;
   esac
 done
 
+if [ "$expect_desktop" = "1" ]; then
+  printf 'pat&mat: --desktop requires a desktop client ID\n' >&2
+  exit 2
+fi
+
+case "$method" in
+  auto | release | source) ;;
+  *)
+    printf 'pat&mat: invalid PATMAT_INSTALL_METHOD=%s (expected auto, release, or source)\n' "$method" >&2
+    exit 2
+    ;;
+esac
+
+# Resolve effective install method:
+# - Default one-command install uses matching-platform prebuilt release bundle (`release`).
+# - Explicit `--from-source`, `PATMAT_INSTALL_METHOD=source`, custom `PATMAT_REPO`, or an existing
+#   git checkout at `$dir/.git` uses `source` (retaining `PATMAT_REF` and build preflight).
+effective_method="$method"
+if [ "$effective_method" = "auto" ]; then
+  if [ -n "$release_base_env" ]; then
+    effective_method="release"
+  elif [ "$repo" != "$DEFAULT_REPO" ] || [ -d "$dir/.git" ]; then
+    effective_method="source"
+  else
+    effective_method="release"
+  fi
+fi
+
+detect_target_platform() {
+  if [ -n "$target_override" ]; then
+    case "$target_override" in
+      macos-arm64 | linux-x64 | linux-arm64 | windows-x64)
+        printf '%s' "$target_override"
+        return 0
+        ;;
+      *)
+        return 1
+        ;;
+    esac
+  fi
+  local os arch
+  os=$(uname -s)
+  arch=$(uname -m)
+  case "$os:$arch" in
+    Darwin:arm64 | Darwin:aarch64) printf 'macos-arm64' ;;
+    Linux:x86_64 | Linux:amd64) printf 'linux-x64' ;;
+    Linux:aarch64 | Linux:arm64) printf 'linux-arm64' ;;
+    MINGW*:x86_64 | MSYS*:x86_64 | CYGWIN*:x86_64) printf 'windows-x64' ;;
+    *) return 1 ;;
+  esac
+}
+
+resolve_release_version() {
+  if [ -n "$release_ver_env" ]; then
+    printf '%s' "${release_ver_env#v}"
+    return 0
+  fi
+  if [ -n "$ref" ]; then
+    local stripped="${ref#v}"
+    case "$stripped" in
+      [0-9]*.[0-9]*.[0-9]*)
+        printf '%s' "$stripped"
+        return 0
+        ;;
+    esac
+  fi
+  printf '%s' "$DEFAULT_RELEASE_VERSION"
+}
+
+sha256_file() {
+  local path=$1
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print tolower($1)}'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print tolower($1)}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$path" | awk '{print tolower($NF)}'
+  else
+    return 1
+  fi
+}
+
 # Statically verify (strictly read-only; NEVER execute an unverified script) that an existing
-# checkout's scripts/patmat explicitly advertises zero-write --dry-run support.
-# Older Phase 1 scripts (e.g. 938b06b) ignore --dry-run and immediately run cargo build & install.
+# checkout/bundle's scripts/patmat explicitly advertises zero-write --dry-run support.
 checkout_supports_zero_write_dry_run() {
   local script=$1
   [ -f "$script" ] && [ -r "$script" ] && [ -x "$script" ] \
     && grep -q '^# patmat-capability: zero-write-dry-run-v1$' "$script" 2>/dev/null
 }
+
+fetch_artifact() {
+  local base=$1 name=$2 dest=$3
+  case "$base" in
+    file://*)
+      local local_dir="${base#file://}"
+      local src="${local_dir%/}/${name}"
+      [ -f "$src" ] && [ ! -L "$src" ] || return 1
+      cp "$src" "$dest"
+      ;;
+    /*)
+      local src="${base%/}/${name}"
+      [ -f "$src" ] && [ ! -L "$src" ] || return 1
+      cp "$src" "$dest"
+      ;;
+    *)
+      command -v curl >/dev/null 2>&1 || return 1
+      curl -fsSL "${base%/}/${name}" -o "$dest"
+      ;;
+  esac
+}
+
+verify_archive_sha256sums() {
+  local sums_file=$1 archive_file=$2 archive_name=$3
+  local expected="" count=0 line digest rest fname
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      "" | \#*) continue ;;
+    esac
+    digest=$(printf '%s\n' "$line" | awk '{print tolower($1)}')
+    rest=$(printf '%s\n' "$line" | awk '{print $2}')
+    fname=${rest#\*}
+    fname=${fname#./}
+    if [ "$fname" = "$archive_name" ]; then
+      expected="$digest"
+      count=$((count + 1))
+    fi
+  done <"$sums_file"
+
+  if [ "$count" -ne 1 ] || [ -z "$expected" ]; then
+    printf 'pat&mat: install_failed: SHA256SUMS missing unique checksum entry for %s (existing installation untouched)\n' "$archive_name" >&2
+    return 1
+  fi
+  case "$expected" in
+    *[!0-9a-f]*)
+      printf 'pat&mat: install_failed: invalid SHA-256 entry in SHA256SUMS for %s (existing installation untouched)\n' "$archive_name" >&2
+      return 1
+      ;;
+  esac
+  if [ "${#expected}" -ne 64 ]; then
+    printf 'pat&mat: install_failed: malformed SHA-256 length in SHA256SUMS for %s (existing installation untouched)\n' "$archive_name" >&2
+    return 1
+  fi
+
+  local actual
+  if ! actual=$(sha256_file "$archive_file"); then
+    printf 'pat&mat: install_failed: no SHA-256 tool (shasum/sha256sum/openssl) available to verify %s (existing installation untouched)\n' "$archive_name" >&2
+    return 1
+  fi
+  if [ "$actual" != "$expected" ]; then
+    printf 'pat&mat: install_failed: archive SHA-256 mismatch for %s (expected %s, got %s; existing installation untouched)\n' "$archive_name" "$expected" "$actual" >&2
+    return 1
+  fi
+  return 0
+}
+
+# =============================================================================
+# Prebuilt Release Bundle Path (default one-command install)
+# =============================================================================
+if [ "$effective_method" = "release" ]; then
+  target=""
+  if ! target=$(detect_target_platform); then
+    msg="unsupported platform ($(uname -s)/$(uname -m)) for prebuilt release bundles (supported: macos-arm64, linux-x64, linux-arm64, windows-x64); rerun with --from-source to build from source."
+    if [ "$want_json" = "1" ] && command -v jq >/dev/null 2>&1; then
+      jq -cn --arg msg "$msg" \
+        '{ok:false, error:{code:"install_failed", exit_code:1, stage:"install", message:$msg, next_step:"Rerun install.sh --from-source (with Rust >= 1.85.0) to build from source."}}'
+    else
+      printf 'pat&mat: install_failed: %s\n' "$msg" >&2
+    fi
+    exit 1
+  fi
+
+  rel_ver=$(resolve_release_version)
+  if [ "$target" = "windows-x64" ]; then
+    archive_name="patmat-${rel_ver}-${target}.zip"
+  else
+    archive_name="patmat-${rel_ver}-${target}.tar.gz"
+  fi
+  if [ -n "$release_base_env" ]; then
+    release_base=${release_base_env%/}
+  elif [ -n "$release_ver_env" ] || [ -n "$ref" ]; then
+    release_base="${repo%/}/releases/download/v${rel_ver}"
+  else
+    release_base="${repo%/}/releases/latest/download"
+  fi
+  archive_url="${release_base}/${archive_name}"
+  checksums_url="${release_base}/SHA256SUMS"
+
+  # Strictly zero-write, zero-download --dry-run preview!
+  if [ "$dry_run" = "1" ]; then
+    autostart_bool="true"
+    [ "$login_autostart" = "0" ] && autostart_bool="false"
+    pause_bool="false"
+    [ "$pause_old_queue" = "1" ] && pause_bool="true"
+    if [ "$want_json" = "1" ] && command -v jq >/dev/null 2>&1; then
+      jq -cn \
+        --arg dir "$dir" \
+        --arg target "$target" \
+        --arg ver "$rel_ver" \
+        --arg archive_url "$archive_url" \
+        --arg checksums_url "$checksums_url" \
+        --arg bin_link "$HOME/.local/bin/patmat" \
+        --arg manifest "$HOME/.local/state/patmat/install-manifest.json" \
+        --argjson autostart "$autostart_bool" \
+        --argjson pause_old_queue "$pause_bool" \
+        '{
+          ok: true,
+          data: {
+            mode: "install",
+            install_method: "release",
+            dry_run: true,
+            preview_level: "basic",
+            patmat_version: $ver,
+            target: $target,
+            repo_root: $dir,
+            release_url: $archive_url,
+            checksums_url: $checksums_url,
+            verification_checks: ["version", "architecture", "launcher", "manifest", "permissions", "integrity"],
+            service_plan: {
+              include_service: true,
+              login_autostart_enabled: $autostart,
+              manual_stop_exit_code: 0,
+              restart_on_failure_only: true
+            },
+            desktop_clients: ["antigravity-desktop", "codex-desktop", "deepseek-desktop", "claude-desktop"],
+            pause_old_queue: $pause_old_queue,
+            source_fallback: "install.sh --from-source (supports PATMAT_REF)",
+            items: [
+              {id:"release:download", kind:"release_bundle", component:"release", action:"download_and_verify", path:$dir, target:$archive_url, summary:("would download " + $archive_url + " + SHA256SUMS into temp staging and verify version, architecture, launcher, manifest, permissions, and integrity before replacing " + $dir)},
+              {id:"bin:patmat", kind:"symlink", component:"path", action:"ensure", path:$bin_link, target:($dir + "/scripts/patmat"), summary:"link patmat shim"},
+              {id:"service:login_autostart", kind:"service", component:"service", action:(if $autostart then "plan_login_autostart" else "service_on_demand_only" end), path:$dir, summary:"include per-user service and login auto-start plan"},
+              {id:"manifest:install", kind:"manifest", component:"manifest", action:"ensure", path:$manifest, permissions:"0600", summary:"record ownership manifest"}
+            ],
+            incomplete_checks: [
+              {check:"release_download_skipped", reason:"zero-download --dry-run preview skipped fetching release bundle and SHA256SUMS"},
+              {check:"bundle_verification_skipped", reason:"6-point bundle verification (version, architecture, launcher, manifest, permissions, integrity) runs before replacement during real install"},
+              {check:"live_service_checks", reason:"live herdr and daemon checks skipped in --dry-run"}
+            ]
+          }
+        }'
+      exit 0
+    fi
+
+    printf 'install.sh --dry-run (install_method=release, preview_level=basic, zero writes & zero downloads performed):\n'
+    printf '  PATMAT_HOME   : %s\n' "$dir"
+    printf '  target        : %s\n' "$target"
+    printf '  version       : %s\n' "$rel_ver"
+    printf '  release_url   : %s\n' "$archive_url"
+    printf '  checksums_url : %s\n' "$checksums_url"
+    printf '  pre-swap checks (6): version, architecture, launcher, manifest, permissions, integrity\n'
+    printf '  service plan  : per-user service included; login auto-start=%s (manual stop pauses without relaunch)\n' "$autostart_bool"
+    printf '  desktop plan  : antigravity-desktop, codex-desktop, deepseek-desktop, claude-desktop (credentials never written to config)\n'
+    printf '  source option : rerun with --from-source (and optional PATMAT_REF=<tag|branch|sha>)\n'
+    exit 0
+  fi
+
+  # Real release bundle install: stage in temp dir, verify ALL 6 dimensions BEFORE touching `$dir`.
+  if [ -e "$dir" ]; then
+    if [ ! -d "$dir" ] || { [ ! -f "$dir/scripts/patmat" ] && [ ! -f "$dir/bundle-manifest.json" ] && [ ! -f "$dir/SKILL.md" ]; }; then
+      printf 'pat&mat: install_failed: %s exists but is not a pat-mat installation. Set PATMAT_HOME=<dir> to use another location.\n' "$dir" >&2
+      exit 1
+    fi
+  fi
+
+  stage_root=$(mktemp -d "${TMPDIR:-/tmp}/patmat-release-stage.XXXXXX")
+  trap 'rm -rf "$stage_root"' EXIT
+  chmod 700 "$stage_root"
+
+  archive_path="$stage_root/$archive_name"
+  sums_path="$stage_root/SHA256SUMS"
+
+  if ! fetch_artifact "$release_base" "$archive_name" "$archive_path"; then
+    printf 'pat&mat: install_failed: failed to download release bundle %s (existing installation untouched). Retry or use `install.sh --from-source`.\n' "$archive_url" >&2
+    exit 1
+  fi
+  if ! fetch_artifact "$release_base" "SHA256SUMS" "$sums_path"; then
+    printf 'pat&mat: install_failed: failed to download %s (existing installation untouched). Retry or use `install.sh --from-source`.\n' "$checksums_url" >&2
+    exit 1
+  fi
+
+  # Integrity pre-check on archive before extracting anything.
+  verify_archive_sha256sums "$sums_path" "$archive_path" "$archive_name"
+
+  unpack_dir="$stage_root/unpacked"
+  mkdir -p "$unpack_dir"
+  if [ "$target" = "windows-x64" ]; then
+    command -v unzip >/dev/null 2>&1 || {
+      printf 'pat&mat: install_failed: unzip is required to extract %s (existing installation untouched)\n' "$archive_name" >&2
+      exit 1
+    }
+    if ! unzip -q "$archive_path" -d "$unpack_dir"; then
+      printf 'pat&mat: install_failed: failed to extract %s (existing installation untouched)\n' "$archive_name" >&2
+      exit 1
+    fi
+  else
+    command -v tar >/dev/null 2>&1 || {
+      printf 'pat&mat: install_failed: tar is required to extract %s (existing installation untouched)\n' "$archive_name" >&2
+      exit 1
+    }
+    # Reject tar archives containing absolute paths, `..` traversal, or symlinks before unpacking.
+    if tar -tzf "$archive_path" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
+      printf 'pat&mat: install_failed: archive %s contains unsafe path traversal (existing installation untouched)\n' "$archive_name" >&2
+      exit 1
+    fi
+    if ! tar -xzf "$archive_path" -C "$unpack_dir"; then
+      printf 'pat&mat: install_failed: failed to extract %s (existing installation untouched)\n' "$archive_name" >&2
+      exit 1
+    fi
+  fi
+
+  # Normalize unpacked bundle root (accepts flat root or single wrapper directory).
+  stage_dir="$unpack_dir"
+  if [ ! -f "$stage_dir/bundle-manifest.json" ]; then
+    candidate_count=0
+    candidate_dir=""
+    for entry in "$unpack_dir"/*; do
+      if [ -d "$entry" ] && [ ! -L "$entry" ] && [ -f "$entry/bundle-manifest.json" ]; then
+        candidate_dir="$entry"
+        candidate_count=$((candidate_count + 1))
+      fi
+    done
+    if [ "$candidate_count" -eq 1 ] && [ -n "$candidate_dir" ]; then
+      stage_dir="$candidate_dir"
+    fi
+  fi
+
+  # Shell pre-checks BEFORE executing any staged binary: reject symlinks, check manifest & launcher.
+  if [ -n "$(find "$stage_dir" -type l 2>/dev/null)" ]; then
+    printf 'pat&mat: install_failed: staged release bundle contains symlinks (permissions check failed; existing installation untouched)\n' >&2
+    exit 1
+  fi
+  if [ ! -f "$stage_dir/bundle-manifest.json" ]; then
+    printf 'pat&mat: install_failed: staged release bundle missing bundle-manifest.json (manifest check failed; existing installation untouched)\n' >&2
+    exit 1
+  fi
+  if [ "$target" != "windows-x64" ]; then
+    if ! checkout_supports_zero_write_dry_run "$stage_dir/scripts/patmat"; then
+      printf 'pat&mat: install_failed: staged launcher missing executable mode or zero-write-dry-run capability (launcher check failed; existing installation untouched)\n' >&2
+      exit 1
+    fi
+    if [ ! -f "$stage_dir/bin/patmat-rs" ] || [ ! -x "$stage_dir/bin/patmat-rs" ]; then
+      printf 'pat&mat: install_failed: staged bundle missing executable bin/patmat-rs (permissions/manifest check failed; existing installation untouched)\n' >&2
+      exit 1
+    fi
+  fi
+
+  # Full 6-point verification via trusted existing binary (preferred) or staged binary on matching host.
+  verifier_bin=""
+  if [ -n "${PATMAT_BIN:-}" ] && [ -f "$PATMAT_BIN" ] && [ -x "$PATMAT_BIN" ]; then
+    verifier_bin="$PATMAT_BIN"
+  elif [ -f "$dir/bin/patmat-rs" ] && [ -x "$dir/bin/patmat-rs" ]; then
+    verifier_bin="$dir/bin/patmat-rs"
+  elif [ -f "$dir/target/release/patmat-rs" ] && [ -x "$dir/target/release/patmat-rs" ]; then
+    verifier_bin="$dir/target/release/patmat-rs"
+  elif [ -f "$stage_dir/bin/patmat-rs" ] && [ -x "$stage_dir/bin/patmat-rs" ]; then
+    verifier_bin="$stage_dir/bin/patmat-rs"
+  fi
+
+  if [ -z "$verifier_bin" ]; then
+    printf 'pat&mat: install_failed: no runnable patmat-rs verifier available for target %s (existing installation untouched)\n' "$target" >&2
+    exit 1
+  fi
+
+  if ! "$verifier_bin" install --verify-bundle "$stage_dir" \
+      --target "$target" \
+      --expected-version "$rel_ver" \
+      --archive "$archive_path" \
+      --checksums "$sums_path" >/dev/null; then
+    printf 'pat&mat: install_failed: prebuilt release bundle failed 6-point verification (existing installation untouched)\n' >&2
+    exit 1
+  fi
+
+  # All 6 verification checks passed -> atomic swap into `$dir` with rollback on failure.
+  mkdir -p "$(dirname "$dir")"
+  backup_dir=""
+  if [ -e "$dir" ]; then
+    backup_dir="${dir}.prev.$$"
+    rm -rf "$backup_dir"
+    if ! mv "$dir" "$backup_dir"; then
+      printf 'pat&mat: install_failed: could not move existing %s aside safely (original untouched)\n' "$dir" >&2
+      exit 1
+    fi
+  fi
+  if ! mv "$stage_dir" "$dir"; then
+    if [ -n "$backup_dir" ] && [ -e "$backup_dir" ]; then
+      mv "$backup_dir" "$dir" || true
+    fi
+    printf 'pat&mat: install_failed: could not move verified bundle into %s (previous installation restored)\n' "$dir" >&2
+    exit 1
+  fi
+  if [ -n "$backup_dir" ] && [ -e "$backup_dir" ]; then
+    rm -rf "$backup_dir"
+  fi
+  rm -rf "$stage_root"
+  trap - EXIT
+
+  if [ "$want_json" = "1" ]; then
+    PATMAT_REF="$ref" exec "$dir/scripts/patmat" install --json ${forward_args[@]+"${forward_args[@]}"}
+  fi
+  PATMAT_REF="$ref" exec "$dir/scripts/patmat" install ${forward_args[@]+"${forward_args[@]}"}
+fi
+
+# =============================================================================
+# Source Install Path (`--from-source`, custom `PATMAT_REPO`, or existing git checkout)
+# =============================================================================
 
 # Zero-write --dry-run path: NEVER clone, fetch, pull, checkout, mkdir, or run cargo build.
 if [ "$dry_run" = "1" ]; then
@@ -55,7 +491,7 @@ if [ "$dry_run" = "1" ]; then
     fi
     if checkout_supports_zero_write_dry_run "$dir/scripts/patmat"; then
       if [ "$want_json" = "1" ]; then
-        PATMAT_REF="$ref" exec "$dir/scripts/patmat" install --dry-run --json
+        PATMAT_REF="$ref" exec "$dir/scripts/patmat" install --dry-run --json ${forward_args[@]+"${forward_args[@]}"}
       fi
       printf 'install.sh --dry-run (zero writes; git fetch/pull/checkout skipped):\n'
       printf '  PATMAT_HOME : %s (existing git checkout at %s)\n' "$dir" "$local_head"
@@ -66,7 +502,7 @@ if [ "$dry_run" = "1" ]; then
         printf '  PATMAT_REF  : <default branch> (would run git pull --ff-only)\n'
       fi
       printf '\n'
-      PATMAT_REF="$ref" exec "$dir/scripts/patmat" install --dry-run
+      PATMAT_REF="$ref" exec "$dir/scripts/patmat" install --dry-run ${forward_args[@]+"${forward_args[@]}"}
     fi
 
     # Existing checkout's scripts/patmat is missing or cannot be confirmed zero-write --dry-run
@@ -79,6 +515,7 @@ if [ "$dry_run" = "1" ]; then
           ok: true,
           data: {
             mode: "install",
+            install_method: "source",
             dry_run: true,
             preview_level: "basic",
             repo_root: $dir,
@@ -131,7 +568,7 @@ if [ "$dry_run" = "1" ]; then
   if [ -e "$dir" ] && [ ! -d "$dir/.git" ]; then
     if [ "$want_json" = "1" ] && command -v jq >/dev/null 2>&1; then
       jq -cn --arg dir "$dir" --arg repo "$repo" --arg ref "$ref" \
-        '{ok:false, error:{code:"install_failed", exit_code:1, stage:"install", message:($dir + " exists but is not a pat-mat repository.")}, data:{mode:"install", dry_run:true, preview_level:"basic", repo_root:$dir, repo_url:$repo, pinned_ref:(if $ref=="" then null else $ref end)}}'
+        '{ok:false, error:{code:"install_failed", exit_code:1, stage:"install", message:($dir + " exists but is not a pat-mat repository.")}, data:{mode:"install", install_method:"source", dry_run:true, preview_level:"basic", repo_root:$dir, repo_url:$repo, pinned_ref:(if $ref=="" then null else $ref end)}}'
     else
       printf 'pat&mat: %s exists but is not a pat-mat repository. Set PATMAT_HOME=<dir> to use another location and retry.\n' "$dir" >&2
     fi
@@ -147,6 +584,7 @@ if [ "$dry_run" = "1" ]; then
         ok: true,
         data: {
           mode: "install",
+          install_method: "source",
           dry_run: true,
           preview_level: "basic",
           repo_root: $dir,
@@ -297,6 +735,6 @@ else
 fi
 
 if [ "$want_json" = "1" ]; then
-  PATMAT_REF="$ref" exec "$dir/scripts/patmat" install --json
+  PATMAT_REF="$ref" exec "$dir/scripts/patmat" install --json ${forward_args[@]+"${forward_args[@]}"}
 fi
-PATMAT_REF="$ref" exec "$dir/scripts/patmat" install
+PATMAT_REF="$ref" exec "$dir/scripts/patmat" install ${forward_args[@]+"${forward_args[@]}"}
