@@ -385,11 +385,12 @@ esac
     }
 
     fn seed_herdr_agents(&self, agents: Value) {
-        fs::write(
-            self.mock_state.join("agents.json"),
-            serde_json::to_string_pretty(&json!({ "result": { "agents": agents } })).unwrap(),
-        )
-        .unwrap();
+        atomic_write(
+            &self.mock_state.join("agents.json"),
+            serde_json::to_string_pretty(&json!({ "result": { "agents": agents } }))
+                .unwrap()
+                .as_bytes(),
+        );
     }
 
     fn set_herdr_agent_status(&self, pane_id: &str, status: &str) {
@@ -400,15 +401,19 @@ esac
                 a["agent_status"] = json!(status);
             }
         }
-        fs::write(&path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+        atomic_write(
+            &path,
+            serde_json::to_string_pretty(&doc).unwrap().as_bytes(),
+        );
     }
 
     fn seed_hc_terminals(&self, terminals: Value) {
-        fs::write(
-            self.mock_state.join("terminals.json"),
-            serde_json::to_string_pretty(&json!({ "result": { "terminals": terminals } })).unwrap(),
-        )
-        .unwrap();
+        atomic_write(
+            &self.mock_state.join("terminals.json"),
+            serde_json::to_string_pretty(&json!({ "result": { "terminals": terminals } }))
+                .unwrap()
+                .as_bytes(),
+        );
     }
 
     fn set_hc_status(&self, addr: &str, state: &str) {
@@ -419,7 +424,10 @@ esac
                 t["status"]["state"] = json!(state);
             }
         }
-        fs::write(&path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+        atomic_write(
+            &path,
+            serde_json::to_string_pretty(&doc).unwrap().as_bytes(),
+        );
     }
 
     fn herdr_deliveries(&self) -> Vec<Value> {
@@ -451,6 +459,15 @@ impl Drop for QueueSandbox {
     fn drop(&mut self) {
         self.stop_daemon();
     }
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{n}", std::process::id()));
+    fs::write(&tmp, bytes).unwrap();
+    fs::rename(&tmp, path).unwrap();
 }
 
 fn write_exec(path: &Path, content: &str) {
@@ -626,7 +643,7 @@ fn ac1_durable_enqueue_write_failure_crash_claim_and_lifecycle_observability() {
     // 2. Enqueue `ask A` and `tell A` to `db` while `db` has a multiline CJK draft on screen
     //    (so BOTH stay `queued`, never claimed, zero host calls).
     let draft_ansi = fs::read(fixtures_dir().join("codex_nonempty_cjk_multiline_draft.ansi")).unwrap();
-    fs::write(sb.mock_state.join("screen_w1:p2"), &draft_ansi).unwrap();
+    atomic_write(&sb.mock_state.join("screen_w1:p2"), &draft_ansi);
 
     let ask_a = sb.run_with_stdin(
         &["ask", "db", "-s", "CrashA", "--json"],
@@ -754,7 +771,7 @@ fn ac1_durable_enqueue_write_failure_crash_claim_and_lifecycle_observability() {
 
     // Switch `db` screen to safe idle dim placeholder -> auto-drains `ask A` then `tell A`.
     let idle_ansi = fs::read(fixtures_dir().join("codex_empty_dim_placeholder.ansi")).unwrap();
-    fs::write(sb.mock_state.join("screen_w1:p2"), &idle_ansi).unwrap();
+    atomic_write(&sb.mock_state.join("screen_w1:p2"), &idle_ansi);
     assert!(
         wait_until(Duration::from_secs(6), || sb.herdr_deliveries().len() == 2),
         "queued ask A and tell A must auto-drain after db becomes safe idle; got {:?}",
@@ -837,7 +854,7 @@ fn ac2_herdr_3state_screen_fixtures_hc_native_protection_and_concurrent_dual_tar
             // Embed a unique canary in the draft to prove zero screen persistence across DB/logs.
             bytes.extend_from_slice(b" DRAFT_CANARY_ISSUE39_ZERO_PERSIST");
         }
-        fs::write(sb.mock_state.join("screen_w1:p2"), &bytes).unwrap();
+        atomic_write(&sb.mock_state.join("screen_w1:p2"), &bytes);
 
         let before = sb.herdr_deliveries().len();
         let out = sb.run_with_stdin(&["tell", "db", "--json"], &web_env, &format!("fx-{name}"));
@@ -871,7 +888,7 @@ fn ac2_herdr_3state_screen_fixtures_hc_native_protection_and_concurrent_dual_tar
                 "unsafe fixture {name} MUST NOT send to host"
             );
             // Switch back to clean idle so the queued item drains cleanly before next fixture.
-            fs::write(sb.mock_state.join("screen_w1:p2"), &clean_idle_ansi).unwrap();
+            atomic_write(&sb.mock_state.join("screen_w1:p2"), &clean_idle_ansi);
             assert!(
                 wait_until(Duration::from_secs(5), || {
                     sb.herdr_deliveries().len() == before + 1
@@ -963,7 +980,7 @@ fn ac2_herdr_3state_screen_fixtures_hc_native_protection_and_concurrent_dual_tar
     //    `[B1, B2, B3]` to `other` (`w1:p3`). `other` MUST deliver all 3 immediately with zero delay,
     //    and `db` MUST drain `[A1, A2, A3]` in exact FIFO order once cleared!
     let draft_ansi = fs::read(fixtures_dir().join("codex_nonempty_cjk_multiline_draft.ansi")).unwrap();
-    fs::write(sb.mock_state.join("screen_w1:p2"), &draft_ansi).unwrap();
+    atomic_write(&sb.mock_state.join("screen_w1:p2"), &draft_ansi);
     let db_before = sb
         .herdr_deliveries()
         .into_iter()
@@ -1038,7 +1055,7 @@ fn ac2_herdr_3state_screen_fixtures_hc_native_protection_and_concurrent_dual_tar
     assert_eq!(db_still, db_before);
 
     // Clear Target A draft -> drains strictly `[FIFO_A1, FIFO_A2, FIFO_A3]`!
-    fs::write(sb.mock_state.join("screen_w1:p2"), &clean_idle_ansi).unwrap();
+    atomic_write(&sb.mock_state.join("screen_w1:p2"), &clean_idle_ansi);
     assert!(
         wait_until(Duration::from_secs(6), || {
             sb.herdr_deliveries()
