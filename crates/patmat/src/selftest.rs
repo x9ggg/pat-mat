@@ -12430,6 +12430,10 @@ mod tests {
             turn_state: None,
             terminal_outcome: None,
             result_status: None,
+            queue_state: None,
+            defer_reason: None,
+            last_attempt_at: None,
+            target_paused_reason: None,
         }
     }
 
@@ -13474,6 +13478,10 @@ mod tests {
                 turn_state: None,
                 terminal_outcome: None,
                 result_status: None,
+                queue_state: None,
+                defer_reason: None,
+                last_attempt_at: None,
+                target_paused_reason: None,
             }
         };
 
@@ -14172,6 +14180,10 @@ mod tests {
             turn_state: None,
             terminal_outcome: None,
             result_status: None,
+            queue_state: None,
+            defer_reason: None,
+            last_attempt_at: None,
+            target_paused_reason: None,
         };
         let rep = evaluate_round_trip(&RoundTripCheckInput {
             scenario_name: "round_trip_receive",
@@ -14245,6 +14257,10 @@ mod tests {
             turn_state: None,
             terminal_outcome: None,
             result_status: None,
+            queue_state: None,
+            defer_reason: None,
+            last_attempt_at: None,
+            target_paused_reason: None,
         };
 
         let t0 = Instant::now();

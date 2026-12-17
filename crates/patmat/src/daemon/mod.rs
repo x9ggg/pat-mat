@@ -3,6 +3,7 @@
 
 pub mod dsh;
 pub mod handlers;
+pub mod queue;
 pub mod state;
 
 use std::fs;
@@ -324,6 +325,8 @@ pub fn run_foreground() -> Result<(), PatmatError> {
         store,
         exec_env,
     ));
+    state.queue.attach(Arc::downgrade(&state));
+    state.queue.resume_unpaused_targets(&state);
 
     append_redacted_log(
         &daemon_log,

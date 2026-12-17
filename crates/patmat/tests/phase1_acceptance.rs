@@ -518,6 +518,16 @@ case "${1:-}" in
             ;;
         esac
         ;;
+      read)
+        target=$1
+        if [ -f "$state/screen_${target}" ]; then
+          cat "$state/screen_${target}"
+        elif [ -f "$state/screen" ]; then
+          cat "$state/screen"
+        else
+          printf '\033[1m›\033[0m \033[2mAsk to do anything\033[0m\n  ? for shortcuts\n'
+        fi
+        ;;
       send-keys)
         target=${1:-}
         if [ -f "$state/dsh_panes" ] && grep -Fxq "$target" "$state/dsh_panes"; then

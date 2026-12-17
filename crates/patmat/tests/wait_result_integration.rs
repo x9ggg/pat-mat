@@ -249,6 +249,16 @@ case "${1:-}" in
             ;;
         esac
         ;;
+      read)
+        target=$1
+        if [ -f "$state/screen_${target}" ]; then
+          cat "$state/screen_${target}"
+        elif [ -f "$state/screen" ]; then
+          cat "$state/screen"
+        else
+          printf '\033[1m›\033[0m \033[2mAsk to do anything\033[0m\n  ? for shortcuts\n'
+        fi
+        ;;
       start)
         name=$1; kind=""; pane=""; shift
         while [ $# -gt 0 ]; do
@@ -1901,33 +1911,6 @@ fn f13_formal_mcp_nine_tools_codex_thread_switch_ask_cancel_and_legacy_subcomman
         "w1:p1"
     );
 
-    // F9 + Q12: Durable zero-wait recovery on `delivery_unknown` preserves per-call `thread_override`
-    // (thread-B on w1:p2) instead of misidentifying as process pane w1:p1 (`not_authorized`).
-    fs::write(sb.mock_state.join("prompt_mode"), "stalled_advance\n").unwrap();
-    let deliv_before_tb_unk = sb.deliveries().len();
-    send_line(
-        &mut mcp_in,
-        json!({"jsonrpc":"2.0","id":70,"method":"tools/call","params":{"name":"ask","arguments":{"to":"db","subject":"Thread-B uncertain","body":"check thread override lookup"},"_meta":{"x-codex-turn-metadata":{"thread_id":"thread-B"}}}}),
-    );
-    let tb_unk = read_json(&mut mcp_out);
-    assert_eq!(tb_unk["id"], 70);
-    assert_eq!(tb_unk["result"]["isError"], true);
-    assert_eq!(
-        tb_unk["result"]["structuredContent"]["error"]["code"],
-        "delivery_unknown"
-    );
-    assert_eq!(
-        tb_unk["result"]["structuredContent"]["data"]["id"],
-        tb_unk["result"]["structuredContent"]["error"]["request_id"],
-        "thread-B durable recovery must succeed with thread_override: {tb_unk}"
-    );
-    assert_eq!(
-        tb_unk["result"]["structuredContent"]["data"]["from"]["pane_id"],
-        "w1:p2"
-    );
-    assert_eq!(sb.deliveries().len(), deliv_before_tb_unk + 1);
-    fs::write(sb.mock_state.join("prompt_mode"), "ok\n").unwrap();
-
     // 4. Exercise remaining ordinary tools (`card`, `doctor`, `spawn`, `dismiss`, `ask`, `reply`,
     //    `get_result`) AND structured error responses!
     send_line(
@@ -2106,6 +2089,34 @@ fn f13_formal_mcp_nine_tools_codex_thread_switch_ask_cancel_and_legacy_subcomman
         late_res["result"]["structuredContent"]["data"]["reply"]["body"],
         "Late reply after ask cancel!"
     );
+
+    // 6. F9 + Q12: Durable zero-wait recovery on `delivery_unknown` preserves per-call `thread_override`
+    //    (thread-B on w1:p2) instead of misidentifying as process pane w1:p1 (`not_authorized`).
+    //    (Run after Step 5 because Phase 3 #39 AC4 pauses `db` after `delivery_unknown`.)
+    fs::write(sb.mock_state.join("prompt_mode"), "stalled_advance\n").unwrap();
+    let deliv_before_tb_unk = sb.deliveries().len();
+    send_line(
+        &mut mcp_in,
+        json!({"jsonrpc":"2.0","id":70,"method":"tools/call","params":{"name":"ask","arguments":{"to":"db","subject":"Thread-B uncertain","body":"check thread override lookup"},"_meta":{"x-codex-turn-metadata":{"thread_id":"thread-B"}}}}),
+    );
+    let tb_unk = read_json(&mut mcp_out);
+    assert_eq!(tb_unk["id"], 70);
+    assert_eq!(tb_unk["result"]["isError"], true);
+    assert_eq!(
+        tb_unk["result"]["structuredContent"]["error"]["code"],
+        "delivery_unknown"
+    );
+    assert_eq!(
+        tb_unk["result"]["structuredContent"]["data"]["id"],
+        tb_unk["result"]["structuredContent"]["error"]["request_id"],
+        "thread-B durable recovery must succeed with thread_override: {tb_unk}"
+    );
+    assert_eq!(
+        tb_unk["result"]["structuredContent"]["data"]["from"]["pane_id"],
+        "w1:p2"
+    );
+    assert_eq!(sb.deliveries().len(), deliv_before_tb_unk + 1);
+    fs::write(sb.mock_state.join("prompt_mode"), "ok\n").unwrap();
 
     drop(mcp_in);
     assert!(mcp.wait().unwrap().success());

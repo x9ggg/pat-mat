@@ -15,6 +15,7 @@ pub mod identity;
 pub mod ids;
 pub mod presets;
 pub mod projection;
+pub mod queue;
 pub mod readiness;
 pub mod roster;
 pub mod screen;
@@ -35,6 +36,11 @@ pub use host::HostCapabilities;
 pub use projection::{
     MAX_PROJECTION_LABEL_BYTES, PEEK_DEFAULT_LINES, PEEK_MAX_BYTES, PEEK_MAX_LINES, PEEK_MIN_LINES,
     WaitingOn,
+};
+pub use queue::{
+    DeliveryDeferReason, InputProtectionDecision, QueueItemState, QueueMessageKind,
+    QueueOriginClass, SendClaimState, SubagentBusyReason, classify_deferrable_host_rejection,
+    evaluate_target_input_protection, is_confirmed_target_gone_code,
 };
 pub use readiness::{
     ContextInjectionStrategy, ContextInjectionSummary, StartupIdentityStage, StartupReadinessKind,

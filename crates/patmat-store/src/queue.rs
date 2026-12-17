@@ -1,0 +1,2900 @@
+//! Per-target durable delivery queue persistence, crash-safe send claim, per-target pause state,
+//! target-exit termination, and sub-agent busy-reason queries (Phase 3 Issue #39; schema v3).
+
+use patmat_core::config::AfterStartMode;
+use patmat_core::envelope::SubjectSource;
+use patmat_core::error::{
+    DeliveryCertainty, ErrorCode, PatmatError, sanitize_persisted_error_message,
+    validate_persisted_evidence_json, validate_persisted_outcome_json,
+};
+use patmat_core::evidence::{ExecutionState, ManagedTurnState};
+use patmat_core::identity::HostKind;
+use patmat_core::ids::format_message_id;
+use patmat_core::queue::{
+    DeliveryDeferReason, QueueItemState, QueueMessageKind, QueueOriginClass, SendClaimState,
+    SubagentBusyReason,
+};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+
+use crate::{
+    AfterStartState, AskAdmission, NewAskParams, Store, retention_days_to_ms, sha256_hex,
+    store_err, turns,
+};
+
+/// Durable queue metadata supplied alongside Transaction A admission (`ask` / `tell` / management).
+#[derive(Clone, Debug)]
+pub struct QueueEnqueueMeta<'a> {
+    pub message_kind: QueueMessageKind,
+    pub origin_class: QueueOriginClass,
+    pub from_type: &'a str,
+    pub from_id: &'a str,
+    pub auth_scope: &'a str,
+    pub auth_connection_id: Option<&'a str>,
+    pub auth_conversation_id: Option<&'a str>,
+    pub target_host: HostKind,
+    pub target_session_id: &'a str,
+    pub target_instance_id: &'a str,
+    pub target_pane_id: &'a str,
+    pub target_address: &'a str,
+    pub target_display: &'a str,
+    pub subject: Option<&'a str>,
+}
+
+/// One persisted row from `delivery_queue`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeliveryQueueItem {
+    pub seq: i64,
+    pub message_id: String,
+    pub operation_id: String,
+    pub message_kind: QueueMessageKind,
+    pub origin_class: QueueOriginClass,
+    pub from_type: String,
+    pub from_id: String,
+    pub auth_scope: String,
+    pub auth_connection_id: Option<String>,
+    pub auth_conversation_id: Option<String>,
+    pub target_host: HostKind,
+    pub target_session_id: String,
+    pub target_instance_id: String,
+    pub target_pane_id: String,
+    pub target_address: String,
+    pub target_display: String,
+    pub input_marker: String,
+    pub rendered_envelope: String,
+    pub subject: Option<String>,
+    pub state: QueueItemState,
+    pub claim_state: SendClaimState,
+    pub attempt_count: i64,
+    pub defer_reason: Option<DeliveryDeferReason>,
+    pub last_error_code: Option<String>,
+    pub last_error_message: Option<String>,
+    pub last_attempt_at: Option<i64>,
+    pub claimed_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub finished_at: Option<i64>,
+}
+
+/// One persisted row from `target_queue_states`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TargetQueueState {
+    pub target_instance_id: String,
+    pub target_host: HostKind,
+    pub target_session_id: String,
+    pub paused_reason: Option<String>,
+    pub paused_item_id: Option<String>,
+    pub paused_at: Option<i64>,
+    pub unreachable_reason: Option<String>,
+    pub last_attempt_at: Option<i64>,
+    pub last_error_code: Option<String>,
+    pub updated_at: i64,
+}
+
+/// Result of attempting to atomically claim send right for a queued item (`BEGIN IMMEDIATE`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QueueClaimResult {
+    /// Send right claimed (`state = 'sending'`, `claim_state = 'claimed'`); caller may invoke host ONCE.
+    Claimed {
+        item: Box<DeliveryQueueItem>,
+        opened_turn: Option<turns::ManagedTurnRecord>,
+        claimed_first_prompt_prefix: Option<String>,
+    },
+    /// Target's queue is paused (e.g. `delivery_unknown`); must NOT dispatch until resolved (#42).
+    TargetPaused(TargetQueueState),
+    /// Earlier pending item(s) exist ahead of `message_id` for this target.
+    NotHead,
+    /// Target is a sub-agent currently busy with an active managed turn for another ask.
+    TurnBusy(SubagentBusyReason),
+    /// Target instance was already ended (`ended_at IS NOT NULL`); queued items terminated.
+    TargetEnded { ended_ask_ids: Vec<String> },
+    /// Item is not in `queued` state (already claimed, delivered, failed, or unknown).
+    NotQueued,
+}
+
+/// Summary returned by startup crash recovery of v3 queue rows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QueueCrashRecoveryReport {
+    pub recovered_unsent: usize,
+    pub paused_unknown: usize,
+    pub paused_targets: Vec<String>,
+}
+
+/// Optional queue observability tuple attached to `PersistedAskRecord`:
+/// `(queue_state, defer_reason, last_attempt_at, target_paused_reason)`.
+pub(crate) type AskQueueSummary = (
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+);
+
+fn parse_host_kind(raw: &str) -> rusqlite::Result<HostKind> {
+    match raw {
+        "herdr" => Ok(HostKind::Herdr),
+        "hc" => Ok(HostKind::Hc),
+        _ => Err(rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            format!("invalid target_host: {raw}").into(),
+        )),
+    }
+}
+
+fn decode_queue_item_row(row: &Row<'_>) -> rusqlite::Result<DeliveryQueueItem> {
+    let kind_raw: String = row.get(3)?;
+    let message_kind = QueueMessageKind::parse(&kind_raw).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            3,
+            rusqlite::types::Type::Text,
+            format!("invalid delivery_queue.message_kind: {kind_raw}").into(),
+        )
+    })?;
+    let origin_raw: String = row.get(4)?;
+    let origin_class = QueueOriginClass::parse(&origin_raw).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            4,
+            rusqlite::types::Type::Text,
+            format!("invalid delivery_queue.origin_class: {origin_raw}").into(),
+        )
+    })?;
+    let host_raw: String = row.get(10)?;
+    let target_host = parse_host_kind(&host_raw)?;
+    let state_raw: String = row.get(19)?;
+    let state = QueueItemState::parse(&state_raw).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            19,
+            rusqlite::types::Type::Text,
+            format!("invalid delivery_queue.state: {state_raw}").into(),
+        )
+    })?;
+    let claim_raw: String = row.get(20)?;
+    let claim_state = SendClaimState::parse(&claim_raw).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            20,
+            rusqlite::types::Type::Text,
+            format!("invalid delivery_queue.claim_state: {claim_raw}").into(),
+        )
+    })?;
+    let defer_raw: Option<String> = row.get(22)?;
+    let defer_reason = defer_raw.as_deref().and_then(DeliveryDeferReason::parse);
+
+    Ok(DeliveryQueueItem {
+        seq: row.get(0)?,
+        message_id: row.get(1)?,
+        operation_id: row.get(2)?,
+        message_kind,
+        origin_class,
+        from_type: row.get(5)?,
+        from_id: row.get(6)?,
+        auth_scope: row.get(7)?,
+        auth_connection_id: row.get(8)?,
+        auth_conversation_id: row.get(9)?,
+        target_host,
+        target_session_id: row.get(11)?,
+        target_instance_id: row.get(12)?,
+        target_pane_id: row.get(13)?,
+        target_address: row.get(14)?,
+        target_display: row.get(15)?,
+        input_marker: row.get(16)?,
+        rendered_envelope: row.get(17)?,
+        subject: row.get(18)?,
+        state,
+        claim_state,
+        attempt_count: row.get(21)?,
+        defer_reason,
+        last_error_code: row.get(23)?,
+        last_error_message: row.get(24)?,
+        last_attempt_at: row.get(25)?,
+        claimed_at: row.get(26)?,
+        created_at: row.get(27)?,
+        updated_at: row.get(28)?,
+        finished_at: row.get(29)?,
+    })
+}
+
+const SELECT_QUEUE_ITEM_COLS: &str = "seq, message_id, operation_id, message_kind, origin_class,
+    from_type, from_id, auth_scope, auth_connection_id, auth_conversation_id,
+    target_host, target_session_id, target_instance_id, target_pane_id, target_address,
+    target_display, input_marker, rendered_envelope, subject, state, claim_state,
+    attempt_count, defer_reason, last_error_code, last_error_message, last_attempt_at,
+    claimed_at, created_at, updated_at, finished_at";
+
+fn decode_target_state_row(row: &Row<'_>) -> rusqlite::Result<TargetQueueState> {
+    let host_raw: String = row.get(1)?;
+    let target_host = parse_host_kind(&host_raw)?;
+    Ok(TargetQueueState {
+        target_instance_id: row.get(0)?,
+        target_host,
+        target_session_id: row.get(2)?,
+        paused_reason: row.get(3)?,
+        paused_item_id: row.get(4)?,
+        paused_at: row.get(5)?,
+        unreachable_reason: row.get(6)?,
+        last_attempt_at: row.get(7)?,
+        last_error_code: row.get(8)?,
+        updated_at: row.get(9)?,
+    })
+}
+
+fn load_target_queue_state_in_conn(
+    conn: &Connection,
+    schema_version: i64,
+    target_instance_id: &str,
+) -> Result<Option<TargetQueueState>, PatmatError> {
+    if schema_version < 3 {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT target_instance_id, target_host, target_session_id, paused_reason, paused_item_id,
+                paused_at, unreachable_reason, last_attempt_at, last_error_code, updated_at
+         FROM target_queue_states WHERE target_instance_id = ?1",
+        params![target_instance_id],
+        decode_target_state_row,
+    )
+    .optional()
+    .map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!("load target_queue_state {target_instance_id}: {e}"),
+        )
+    })
+}
+
+/// Insert a new `delivery_queue` row atomically inside Transaction A (`BEGIN IMMEDIATE`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn insert_queue_item_in_tx(
+    tx: &Transaction<'_>,
+    schema_version: i64,
+    message_id: &str,
+    operation_id: &str,
+    meta: &QueueEnqueueMeta<'_>,
+    input_marker: &str,
+    rendered_envelope: &str,
+    now_ms: i64,
+) -> Result<(), PatmatError> {
+    if schema_version < 3 {
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT INTO delivery_queue (
+            message_id, operation_id, message_kind, origin_class, from_type, from_id,
+            auth_scope, auth_connection_id, auth_conversation_id,
+            target_host, target_session_id, target_instance_id, target_pane_id,
+            target_address, target_display, input_marker, rendered_envelope, subject,
+            state, claim_state, attempt_count, defer_reason, last_error_code,
+            last_error_message, last_attempt_at, claimed_at, created_at, updated_at, finished_at
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6,
+            ?7, ?8, ?9,
+            ?10, ?11, ?12, ?13,
+            ?14, ?15, ?16, ?17, ?18,
+            'queued', 'unclaimed', 0, NULL, NULL,
+            NULL, NULL, NULL, ?19, ?19, NULL
+         )",
+        params![
+            message_id,
+            operation_id,
+            meta.message_kind.as_str(),
+            meta.origin_class.as_str(),
+            meta.from_type,
+            meta.from_id,
+            meta.auth_scope,
+            meta.auth_connection_id,
+            meta.auth_conversation_id,
+            meta.target_host.as_str(),
+            meta.target_session_id,
+            meta.target_instance_id,
+            meta.target_pane_id,
+            meta.target_address,
+            meta.target_display,
+            input_marker,
+            rendered_envelope,
+            meta.subject,
+            now_ms,
+        ],
+    )
+    .map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!("insert delivery_queue for {message_id}: {e}"),
+        )
+    })?;
+    Ok(())
+}
+
+/// Check whether a sub-agent is currently busy for parent turn admission (Issue #39 AC3 / #43):
+/// 1. Open managed turn (`managed_turns.state != 'closed'`)
+/// 2. Pending management item(s) in `delivery_queue` (`origin_class = 'management' AND state IN ('queued', 'sending')`)
+/// 3. Paused target queue (`target_queue_states.paused_reason IS NOT NULL`)
+pub(crate) fn check_subagent_busy_in_conn(
+    conn: &Connection,
+    schema_version: i64,
+    child_instance_id: &str,
+) -> Result<Option<SubagentBusyReason>, PatmatError> {
+    if schema_version >= 2 {
+        let open_turn: Option<(String, i64, String, String, String)> = conn
+            .query_row(
+                "SELECT mt.ask_id, mt.turn, mt.state, a.from_type, a.from_id
+                 FROM managed_turns mt
+                 JOIN asks a ON a.id = mt.ask_id
+                 WHERE mt.child_instance_id = ?1 AND mt.state != 'closed'
+                 LIMIT 1",
+                params![child_instance_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("check open managed_turn for {child_instance_id}: {e}"),
+                )
+            })?;
+        if let Some((ask_id, turn, state_raw, initiator_type, initiator_id)) = open_turn {
+            let turn_state = ManagedTurnState::parse(&state_raw).unwrap_or(ManagedTurnState::Active);
+            return Ok(Some(SubagentBusyReason::OpenTurn {
+                ask_id,
+                turn,
+                turn_state,
+                initiator_type,
+                initiator_id,
+            }));
+        }
+    }
+
+    if schema_version >= 3 {
+        let pending_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM delivery_queue
+                 WHERE target_instance_id = ?1
+                   AND origin_class = 'management'
+                   AND state IN ('queued', 'sending')",
+                params![child_instance_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("count pending management queue for {child_instance_id}: {e}"),
+                )
+            })?;
+        if pending_count > 0 {
+            let head: Option<(String, String, String, String, Option<String>)> = conn
+                .query_row(
+                    "SELECT message_id, operation_id, from_id, state, defer_reason
+                     FROM delivery_queue
+                     WHERE target_instance_id = ?1
+                       AND origin_class = 'management'
+                       AND state IN ('queued', 'sending')
+                     ORDER BY seq ASC
+                     LIMIT 1",
+                    params![child_instance_id],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("load head pending management queue for {child_instance_id}: {e}"),
+                    )
+                })?;
+            if let Some((msg_id, op_id, from_id, st_raw, defer_raw)) = head {
+                return Ok(Some(SubagentBusyReason::PendingManagementQueue {
+                    pending_count: pending_count as usize,
+                    head_message_id: msg_id,
+                    head_operation_id: op_id,
+                    initiator_id: from_id,
+                    queue_state: QueueItemState::parse(&st_raw).unwrap_or(QueueItemState::Queued),
+                    defer_reason: defer_raw.as_deref().and_then(DeliveryDeferReason::parse),
+                }));
+            }
+        }
+
+        if let Some(tqs) =
+            load_target_queue_state_in_conn(conn, schema_version, child_instance_id)?
+        {
+            if let Some(paused_reason) = tqs.paused_reason {
+                return Ok(Some(SubagentBusyReason::TargetQueuePaused {
+                    paused_reason,
+                    paused_item_id: tqs.paused_item_id,
+                }));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+/// Load compact queue observability fields for `PersistedAskRecord` (zero screen text).
+pub(crate) fn load_ask_queue_summary_in_conn(
+    conn: &Connection,
+    schema_version: i64,
+    ask_id: &str,
+    target_instance_id: &str,
+) -> Result<AskQueueSummary, PatmatError> {
+    if schema_version < 3 {
+        return Ok((None, None, None, None));
+    }
+    let item_row: Option<(String, Option<String>, Option<i64>)> = conn
+        .query_row(
+            "SELECT state, defer_reason, last_attempt_at FROM delivery_queue WHERE message_id = ?1",
+            params![ask_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("load delivery_queue summary {ask_id}: {e}"),
+            )
+        })?;
+    let paused_reason: Option<String> = conn
+        .query_row(
+            "SELECT paused_reason FROM target_queue_states WHERE target_instance_id = ?1",
+            params![target_instance_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("load target_queue_states pause {target_instance_id}: {e}"),
+            )
+        })?
+        .flatten();
+    match item_row {
+        Some((st, defer_reason, last_attempt_at)) => {
+            Ok((Some(st), defer_reason, last_attempt_at, paused_reason))
+        }
+        None => Ok((None, None, None, paused_reason)),
+    }
+}
+
+/// Terminate all remaining `queued` (confirmed-not-sent) items for a confirmed-ended or replaced
+/// target instance inside an existing `BEGIN IMMEDIATE` transaction (Issue #39 AC4).
+///
+/// NEVER touches `sending` or `delivery_unknown` rows (those may already have been delivered).
+/// Returns all affected `ask_id`s so callers wake any blocked waiters.
+pub(crate) fn terminate_queued_items_for_ended_target_in_tx(
+    tx: &Transaction<'_>,
+    schema_version: i64,
+    target_instance_id: &str,
+    reason_code: &str,
+    answered_ask_ms: i64,
+    now_ms: i64,
+) -> Result<Vec<String>, PatmatError> {
+    if schema_version < 3 {
+        return Ok(Vec::new());
+    }
+    let queued_rows: Vec<(String, String, String, String, String)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT message_id, operation_id, message_kind, target_host, target_address
+                 FROM delivery_queue
+                 WHERE target_instance_id = ?1 AND state = 'queued'
+                 ORDER BY seq ASC",
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("select queued items for ended target {target_instance_id}: {e}"),
+                )
+            })?;
+        let rows = stmt
+            .query_map(params![target_instance_id], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("query queued items for ended target {target_instance_id}: {e}"),
+                )
+            })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("read queued items for ended target {target_instance_id}: {e}"),
+            )
+        })?
+    };
+
+    if queued_rows.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let safe_reason = sanitize_persisted_error_message(reason_code);
+    let evidence_json = serde_json::json!({
+        "receipt": false,
+        "target_gone_reason": safe_reason,
+    })
+    .to_string();
+    validate_persisted_evidence_json(&evidence_json)?;
+    let failed_expires_at = now_ms.saturating_add(answered_ask_ms);
+
+    let mut affected_asks = Vec::new();
+    for (msg_id, op_id, kind, host, target_addr) in queued_rows {
+        let clear_body = kind == "tell";
+        tx.execute(
+            "UPDATE delivery_queue
+             SET state = 'ended_target_gone',
+                 claim_state = 'confirmed_not_sent',
+                 defer_reason = NULL,
+                 last_error_code = ?1,
+                 last_error_message = 'target instance exited or was replaced before delivery',
+                 rendered_envelope = CASE WHEN ?2 THEN '' ELSE rendered_envelope END,
+                 updated_at = ?3,
+                 finished_at = ?3
+             WHERE message_id = ?4 AND state = 'queued'",
+            params![safe_reason, clear_body, now_ms, msg_id],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("terminate queued item {msg_id}: {e}"),
+            )
+        })?;
+
+        tx.execute(
+            "UPDATE deliveries
+             SET state = 'failed', host_code = ?1, evidence_json = ?2, finished_at = ?3
+             WHERE message_id = ?4 AND state = 'queued'",
+            params![safe_reason, evidence_json, now_ms, msg_id],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("fail delivery for ended target item {msg_id}: {e}"),
+            )
+        })?;
+
+        let err = PatmatError::new(
+            ErrorCode::TargetGone,
+            format!(
+                "Target {target_addr} exited or was replaced before delivery of {msg_id}; confirmed not delivered."
+            ),
+        )
+        .with_stage("delivery")
+        .with_host(host)
+        .with_target(&target_addr)
+        .with_request_id(&msg_id)
+        .with_operation_id(&op_id)
+        .with_delivery(DeliveryCertainty::Failed)
+        .normalized();
+        let err_json = err.to_persisted_json().to_string();
+        validate_persisted_outcome_json(&err_json)?;
+
+        tx.execute(
+            "UPDATE operations
+             SET state = 'failed', request_id = ?1, outcome_json = ?2, updated_at = ?3
+             WHERE operation_id = ?4 AND state = 'pending'",
+            params![msg_id, err_json, now_ms, op_id],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("fail operation for ended target item {msg_id}: {e}"),
+            )
+        })?;
+
+        if kind == "ask" || kind == "send_message" {
+            tx.execute(
+                "UPDATE asks
+                 SET expires_at = ?1
+                 WHERE id = ?2 AND NOT EXISTS (SELECT 1 FROM replies WHERE ask_id = ?2)",
+                params![failed_expires_at, msg_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("expire undelivered ask for ended target {msg_id}: {e}"),
+                )
+            })?;
+            turns::release_failed_undelivered_turn_in_tx(tx, schema_version, &msg_id)?;
+            affected_asks.push(msg_id);
+        }
+    }
+
+    Ok(affected_asks)
+}
+
+/// When a managed turn is explicitly closed (`abandoned`, `interrupted`, `answered`, `refused`,
+/// `exited`) while its `delivery_queue` row is STILL `queued` (confirmed never sent to the host),
+/// mark that `delivery_queue` row `failed` + `confirmed_not_sent` and fail its `queued` delivery
+/// row so a closed/abandoned turn can NEVER later be delivered or block subsequent turns.
+pub(crate) fn cancel_queued_delivery_for_closed_turn_in_tx(
+    tx: &Transaction<'_>,
+    schema_version: i64,
+    ask_id: &str,
+    outcome_code: &str,
+    now_ms: i64,
+) -> Result<(), PatmatError> {
+    if schema_version < 3 {
+        return Ok(());
+    }
+    let safe_reason = sanitize_persisted_error_message(&format!("turn_closed_{outcome_code}"));
+    let updated = tx
+        .execute(
+            "UPDATE delivery_queue
+             SET state = 'failed',
+                 claim_state = 'confirmed_not_sent',
+                 defer_reason = NULL,
+                 last_error_code = ?1,
+                 last_error_message = 'managed turn closed before queued delivery was sent',
+                 updated_at = ?2,
+                 finished_at = ?2
+             WHERE message_id = ?3 AND state = 'queued'",
+            params![safe_reason, now_ms, ask_id],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("cancel queued delivery for closed turn {ask_id}: {e}"),
+            )
+        })?;
+    if updated > 0 {
+        let evidence_json = serde_json::json!({
+            "receipt": false,
+            "error_code": safe_reason,
+        })
+        .to_string();
+        validate_persisted_evidence_json(&evidence_json)?;
+        tx.execute(
+            "UPDATE deliveries
+             SET state = 'failed', host_code = ?1, evidence_json = ?2, finished_at = ?3
+             WHERE message_id = ?4 AND state = 'queued'",
+            params![safe_reason, evidence_json, now_ms, ask_id],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("fail queued delivery row for closed turn {ask_id}: {e}"),
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Crash-safe startup recovery for schema v3 `delivery_queue` rows inside `recover_interrupted_on_startup`:
+/// - `state = 'sending'` (crash AFTER send claim, BEFORE Tx C):
+///   transitions to `delivery_unknown` (`claim_state = 'uncertain_sent'`), updates `deliveries` &
+///   `operations` to `'unknown'`, AND pauses ONLY that target in `target_queue_states`.
+/// - `state = 'queued'` (crash BEFORE send claim):
+///   preserved as `queued` (`claim_state = 'confirmed_not_sent'`,
+///   `defer_reason = COALESCE(defer_reason, 'recovered_unsent')`), keeping `deliveries = 'queued'`
+///   and `operations = 'pending'` so definite-not-sent items remain distinguishable from uncertain
+///   sends and can resume cleanly on unpaused targets.
+pub(crate) fn recover_queue_on_startup_in_tx(
+    tx: &Transaction<'_>,
+    schema_version: i64,
+    now_ms: i64,
+) -> Result<QueueCrashRecoveryReport, PatmatError> {
+    if schema_version < 3 {
+        return Ok(QueueCrashRecoveryReport::default());
+    }
+
+    let sending_rows: Vec<(String, String, String, String, String)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT message_id, operation_id, target_instance_id, target_host, target_session_id
+                 FROM delivery_queue
+                 WHERE state = 'sending'
+                 ORDER BY seq ASC",
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("select sending queue rows on startup: {e}"),
+                )
+            })?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("query sending queue rows on startup: {e}"),
+                )
+            })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("read sending queue rows on startup: {e}"),
+            )
+        })?
+    };
+
+    let mut report = QueueCrashRecoveryReport::default();
+    for (msg_id, op_id, target_inst, target_host, target_sess) in sending_rows {
+        tx.execute(
+            "UPDATE delivery_queue
+             SET state = 'delivery_unknown',
+                 claim_state = 'uncertain_sent',
+                 defer_reason = NULL,
+                 last_error_code = 'interrupted_during_send',
+                 last_error_message = 'daemon restarted after send claim before delivery outcome was persisted',
+                 updated_at = ?1,
+                 finished_at = ?1
+             WHERE message_id = ?2 AND state = 'sending'",
+            params![now_ms, msg_id],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("recover sending queue item {msg_id}: {e}"),
+            )
+        })?;
+
+        tx.execute(
+            "UPDATE deliveries
+             SET state = 'unknown', host_code = 'interrupted_during_send', finished_at = ?1
+             WHERE message_id = ?2 AND state = 'sending'",
+            params![now_ms, msg_id],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("recover sending delivery {msg_id}: {e}"),
+            )
+        })?;
+
+        tx.execute(
+            "UPDATE operations SET state = 'unknown', updated_at = ?1
+             WHERE operation_id = ?2 AND state = 'pending'",
+            params![now_ms, op_id],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("recover sending op {op_id}: {e}"),
+            )
+        })?;
+
+        upsert_target_paused_in_tx(
+            tx,
+            &target_inst,
+            &target_host,
+            &target_sess,
+            "delivery_unknown",
+            &msg_id,
+            Some("interrupted_during_send"),
+            now_ms,
+        )?;
+        report.paused_unknown += 1;
+        if !report.paused_targets.contains(&target_inst) {
+            report.paused_targets.push(target_inst);
+        }
+    }
+
+    report.recovered_unsent = tx
+        .execute(
+            "UPDATE delivery_queue
+             SET claim_state = 'confirmed_not_sent',
+                 defer_reason = COALESCE(defer_reason, 'recovered_unsent'),
+                 updated_at = ?1
+             WHERE state = 'queued'",
+            params![now_ms],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("mark queued items confirmed_not_sent on startup: {e}"),
+            )
+        })?;
+
+    Ok(report)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_target_paused_in_tx(
+    tx: &Transaction<'_>,
+    target_instance_id: &str,
+    target_host: &str,
+    target_session_id: &str,
+    paused_reason: &str,
+    paused_item_id: &str,
+    error_code: Option<&str>,
+    now_ms: i64,
+) -> Result<(), PatmatError> {
+    tx.execute(
+        "INSERT INTO target_queue_states (
+            target_instance_id, target_host, target_session_id,
+            paused_reason, paused_item_id, paused_at,
+            unreachable_reason, last_attempt_at, last_error_code, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?6, ?7, ?6)
+         ON CONFLICT(target_instance_id) DO UPDATE SET
+            paused_reason = excluded.paused_reason,
+            paused_item_id = excluded.paused_item_id,
+            paused_at = excluded.paused_at,
+            last_attempt_at = excluded.last_attempt_at,
+            last_error_code = excluded.last_error_code,
+            updated_at = excluded.updated_at",
+        params![
+            target_instance_id,
+            target_host,
+            target_session_id,
+            paused_reason,
+            paused_item_id,
+            now_ms,
+            error_code,
+        ],
+    )
+    .map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!("upsert paused target_queue_state {target_instance_id}: {e}"),
+        )
+    })?;
+    Ok(())
+}
+
+impl Store {
+    /// Load one durable queue item by `message_id`.
+    pub fn get_queue_item(
+        &self,
+        message_id: &str,
+    ) -> Result<Option<DeliveryQueueItem>, PatmatError> {
+        if self.schema_version < 3 {
+            return Ok(None);
+        }
+        let sql = format!("SELECT {SELECT_QUEUE_ITEM_COLS} FROM delivery_queue WHERE message_id = ?1");
+        self.conn
+            .query_row(&sql, params![message_id], decode_queue_item_row)
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("load delivery_queue item {message_id}: {e}"),
+                )
+            })
+    }
+
+    /// List all pending (`queued` or `sending`) items for a target instance in strict FIFO order.
+    pub fn list_pending_queue_items_for_target(
+        &self,
+        target_instance_id: &str,
+    ) -> Result<Vec<DeliveryQueueItem>, PatmatError> {
+        if self.schema_version < 3 {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT {SELECT_QUEUE_ITEM_COLS}
+             FROM delivery_queue
+             WHERE target_instance_id = ?1 AND state IN ('queued', 'sending')
+             ORDER BY seq ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql).map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("prepare pending queue items for {target_instance_id}: {e}"),
+            )
+        })?;
+        let rows = stmt
+            .query_map(params![target_instance_id], decode_queue_item_row)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("query pending queue items for {target_instance_id}: {e}"),
+                )
+            })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("read pending queue items for {target_instance_id}: {e}"),
+            )
+        })
+    }
+
+    /// Return the earliest `queued` item for `target_instance_id` (if any).
+    pub fn peek_head_queued_item(
+        &self,
+        target_instance_id: &str,
+    ) -> Result<Option<DeliveryQueueItem>, PatmatError> {
+        if self.schema_version < 3 {
+            return Ok(None);
+        }
+        let sql = format!(
+            "SELECT {SELECT_QUEUE_ITEM_COLS}
+             FROM delivery_queue
+             WHERE target_instance_id = ?1 AND state = 'queued'
+             ORDER BY seq ASC
+             LIMIT 1"
+        );
+        self.conn
+            .query_row(&sql, params![target_instance_id], decode_queue_item_row)
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("peek head queued item for {target_instance_id}: {e}"),
+                )
+            })
+    }
+
+    /// List distinct live, unpaused `target_instance_id`s that currently have `queued` items.
+    pub fn list_resumable_queued_targets(&self) -> Result<Vec<String>, PatmatError> {
+        if self.schema_version < 3 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT DISTINCT dq.target_instance_id
+                 FROM delivery_queue dq
+                 JOIN instances i ON i.instance_id = dq.target_instance_id
+                 LEFT JOIN target_queue_states tqs ON tqs.target_instance_id = dq.target_instance_id
+                 WHERE dq.state = 'queued'
+                   AND i.ended_at IS NULL
+                   AND (tqs.paused_reason IS NULL)",
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("prepare resumable queued targets: {e}"),
+                )
+            })?;
+        let rows = stmt
+            .query_map([], |row| row.get(0))
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("query resumable queued targets: {e}"),
+                )
+            })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("read resumable queued targets: {e}"),
+            )
+        })
+    }
+
+    /// Load per-target queue pause/reachability state.
+    pub fn get_target_queue_state(
+        &self,
+        target_instance_id: &str,
+    ) -> Result<Option<TargetQueueState>, PatmatError> {
+        load_target_queue_state_in_conn(&self.conn, self.schema_version, target_instance_id)
+    }
+
+    /// Check whether a sub-agent is busy (open turn, pending management queue, or paused target).
+    pub fn check_subagent_busy(
+        &self,
+        child_instance_id: &str,
+    ) -> Result<Option<SubagentBusyReason>, PatmatError> {
+        check_subagent_busy_in_conn(&self.conn, self.schema_version, child_instance_id)
+    }
+
+    /// Atomically claim send right in SQLite (`state: queued -> sending`, `claim_state = claimed`)
+    /// BEFORE invoking the host (Issue #39 AC1; ADR 0008).
+    ///
+    /// Guarantees:
+    /// - Target instance is still live (`ended_at IS NULL`); otherwise terminates queued items.
+    /// - Target queue is NOT paused (`target_queue_states.paused_reason IS NULL`).
+    /// - `message_id` is strictly the head (`MIN(seq)`) pending item for this target.
+    /// - For sub-agents, enforces single open managed turn and opens the turn atomically for
+    ///   queued management items (`ask` / `send_message`) when no turn is currently open.
+    /// - Claims any pending `first_prompt_prefix` atomically alongside the delivery claim.
+    pub fn claim_queue_item_sending(
+        &mut self,
+        message_id: &str,
+        now_ms: i64,
+    ) -> Result<QueueClaimResult, PatmatError> {
+        if self.schema_version < 3 {
+            return Ok(QueueClaimResult::NotQueued);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("claim_queue_item_sending tx: {e}"),
+                )
+            })?;
+
+        let sql = format!("SELECT {SELECT_QUEUE_ITEM_COLS} FROM delivery_queue WHERE message_id = ?1");
+        let Some(mut item) = tx
+            .query_row(&sql, params![message_id], decode_queue_item_row)
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("load queue item for claim {message_id}: {e}"),
+                )
+            })?
+        else {
+            return Ok(QueueClaimResult::NotQueued);
+        };
+
+        if item.state != QueueItemState::Queued {
+            return Ok(QueueClaimResult::NotQueued);
+        }
+
+        // 1. Verify target instance is still live (`ended_at IS NULL`).
+        let ended_at: Option<Option<i64>> = tx
+            .query_row(
+                "SELECT ended_at FROM instances WHERE instance_id = ?1",
+                params![item.target_instance_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("check target live in claim {message_id}: {e}"),
+                )
+            })?;
+        if !matches!(ended_at, Some(None)) {
+            let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
+            let ended_ask_ids = terminate_queued_items_for_ended_target_in_tx(
+                &tx,
+                self.schema_version,
+                &item.target_instance_id,
+                "target_gone",
+                answered_ms,
+                now_ms,
+            )?;
+            tx.commit().map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("commit ended target cleanup in claim: {e}"),
+                )
+            })?;
+            return Ok(QueueClaimResult::TargetEnded { ended_ask_ids });
+        }
+
+        // 2. Check per-target pause state (e.g. `delivery_unknown`).
+        if let Some(tqs) =
+            load_target_queue_state_in_conn(&tx, self.schema_version, &item.target_instance_id)?
+        {
+            if tqs.paused_reason.is_some() {
+                return Ok(QueueClaimResult::TargetPaused(tqs));
+            }
+        }
+
+        // 3. Enforce strict FIFO per target: `message_id` must be the head pending row (`MIN(seq)`).
+        let head_id: Option<String> = tx
+            .query_row(
+                "SELECT message_id FROM delivery_queue
+                 WHERE target_instance_id = ?1 AND state IN ('queued', 'sending')
+                 ORDER BY seq ASC
+                 LIMIT 1",
+                params![item.target_instance_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("check queue head for {}: {e}", item.target_instance_id),
+                )
+            })?;
+        if head_id.as_deref() != Some(message_id) {
+            return Ok(QueueClaimResult::NotHead);
+        }
+
+        // 4. For sub-agents, enforce single active managed turn & lazily open turn for queued
+        //    management tasks (`ask` / `send_message`) when no open turn exists.
+        let mut opened_turn: Option<turns::ManagedTurnRecord> = None;
+        let target_parent: Option<(String, Option<i64>)> = tx
+            .query_row(
+                "SELECT parent_instance_id, ended_at FROM spawn_relations WHERE child_instance_id = ?1",
+                params![item.target_instance_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("check subagent spawn_relation in claim: {e}"),
+                )
+            })?;
+        if let Some((parent_id, rel_ended)) = target_parent {
+            if rel_ended.is_some() {
+                let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
+                let ended_ask_ids = terminate_queued_items_for_ended_target_in_tx(
+                    &tx,
+                    self.schema_version,
+                    &item.target_instance_id,
+                    "stale_instance",
+                    answered_ms,
+                    now_ms,
+                )?;
+                tx.commit().map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("commit ended subagent cleanup in claim: {e}"),
+                    )
+                })?;
+                return Ok(QueueClaimResult::TargetEnded { ended_ask_ids });
+            }
+            let open_turn: Option<(String, i64, String, String, String)> = tx
+                .query_row(
+                    "SELECT mt.ask_id, mt.turn, mt.state, a.from_type, a.from_id
+                     FROM managed_turns mt
+                     JOIN asks a ON a.id = mt.ask_id
+                     WHERE mt.child_instance_id = ?1 AND mt.state != 'closed'
+                     LIMIT 1",
+                    params![item.target_instance_id],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("check subagent open turn in claim: {e}"),
+                    )
+                })?;
+            match open_turn {
+                Some((open_ask_id, turn_no, st_raw, from_type, from_id))
+                    if open_ask_id != item.message_id =>
+                {
+                    return Ok(QueueClaimResult::TurnBusy(SubagentBusyReason::OpenTurn {
+                        ask_id: open_ask_id,
+                        turn: turn_no,
+                        turn_state: ManagedTurnState::parse(&st_raw)
+                            .unwrap_or(ManagedTurnState::Active),
+                        initiator_type: from_type,
+                        initiator_id: from_id,
+                    }));
+                }
+                Some((open_ask_id, turn_no, st_raw, _, _)) => {
+                    opened_turn = Some(turns::ManagedTurnRecord {
+                        ask_id: open_ask_id,
+                        child_instance_id: item.target_instance_id.clone(),
+                        parent_instance_id: parent_id,
+                        turn: turn_no,
+                        state: ManagedTurnState::parse(&st_raw)
+                            .unwrap_or(ManagedTurnState::Active),
+                        terminal_outcome: None,
+                        started_at: now_ms,
+                        updated_at: now_ms,
+                        closed_at: None,
+                    });
+                }
+                None if matches!(
+                    item.message_kind,
+                    QueueMessageKind::Ask | QueueMessageKind::SendMessage
+                ) =>
+                {
+                    let next_turn: i64 = tx
+                        .query_row(
+                            "SELECT COALESCE(MAX(turn), 0) + 1 FROM managed_turns WHERE child_instance_id = ?1",
+                            params![item.target_instance_id],
+                            |row| row.get(0),
+                        )
+                        .map_err(|e| {
+                            store_err(
+                                ErrorCode::StoreFailure,
+                                format!("allocate turn on claim: {e}"),
+                            )
+                        })?;
+                    let pending = turns::PendingManagedTurn {
+                        child_instance_id: item.target_instance_id.clone(),
+                        parent_instance_id: parent_id.clone(),
+                        turn: next_turn,
+                    };
+                    turns::insert_managed_turn_in_tx(&tx, &item.message_id, &pending, now_ms)?;
+                    opened_turn = Some(turns::ManagedTurnRecord {
+                        ask_id: item.message_id.clone(),
+                        child_instance_id: item.target_instance_id.clone(),
+                        parent_instance_id: parent_id,
+                        turn: next_turn,
+                        state: ManagedTurnState::Active,
+                        terminal_outcome: None,
+                        started_at: now_ms,
+                        updated_at: now_ms,
+                        closed_at: None,
+                    });
+                }
+                None => {}
+            }
+        }
+
+        // 5. Claim send right atomically in `delivery_queue` and `deliveries`.
+        let changed = tx
+            .execute(
+                "UPDATE delivery_queue
+                 SET state = 'sending',
+                     claim_state = 'claimed',
+                     attempt_count = attempt_count + 1,
+                     defer_reason = NULL,
+                     claimed_at = ?1,
+                     last_attempt_at = ?1,
+                     updated_at = ?1
+                 WHERE message_id = ?2 AND state = 'queued'",
+                params![now_ms, message_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("claim delivery_queue {message_id}: {e}"),
+                )
+            })?;
+        if changed != 1 {
+            return Ok(QueueClaimResult::NotQueued);
+        }
+
+        tx.execute(
+            "UPDATE deliveries SET state = 'sending', started_at = ?1
+             WHERE message_id = ?2 AND state = 'queued'",
+            params![now_ms, message_id],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("claim deliveries row {message_id}: {e}"),
+            )
+        })?;
+
+        // 6. Claim any pending `first_prompt_prefix` for `ask` items atomically.
+        let claimed_first_prompt_prefix = if item.message_kind == QueueMessageKind::Ask {
+            let prefix_payload: Option<String> = tx
+                .query_row(
+                    "SELECT payload FROM after_start_states
+                     WHERE child_instance_id = ?1
+                       AND mode = ?2
+                       AND state = 'pending'",
+                    params![
+                        item.target_instance_id,
+                        AfterStartMode::FirstPromptPrefix.as_str()
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("load pending first_prompt_prefix in claim: {e}"),
+                    )
+                })?;
+            if let Some(payload) = prefix_payload {
+                let p_changed = tx
+                    .execute(
+                        "UPDATE after_start_states
+                         SET state = 'sending', updated_at = ?1
+                         WHERE child_instance_id = ?2
+                           AND mode = ?3
+                           AND state = 'pending'",
+                        params![
+                            now_ms,
+                            item.target_instance_id,
+                            AfterStartMode::FirstPromptPrefix.as_str()
+                        ],
+                    )
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("claim first_prompt_prefix in claim: {e}"),
+                        )
+                    })?;
+                if p_changed == 1 { Some(payload) } else { None }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("commit claim_queue_item_sending: {e}"),
+            )
+        })?;
+
+        item.state = QueueItemState::Sending;
+        item.claim_state = SendClaimState::Claimed;
+        item.attempt_count += 1;
+        item.defer_reason = None;
+        item.claimed_at = Some(now_ms);
+        item.last_attempt_at = Some(now_ms);
+        item.updated_at = now_ms;
+
+        Ok(QueueClaimResult::Claimed {
+            item: Box::new(item),
+            opened_turn,
+            claimed_first_prompt_prefix,
+        })
+    }
+
+    /// Record a deferral on a queued item (either pre-claim from `queued`, OR post-claim from
+    /// `sending` ONLY when host explicitly proved `receipt = false`!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn defer_queue_item(
+        &mut self,
+        message_id: &str,
+        from_sending: bool,
+        reason: DeliveryDeferReason,
+        error_code: Option<&str>,
+        error_message: Option<&str>,
+        reset_first_prompt_prefix: bool,
+        now_ms: i64,
+    ) -> Result<bool, PatmatError> {
+        if self.schema_version < 3 {
+            return Ok(false);
+        }
+        let clean_msg = error_message.map(sanitize_persisted_error_message);
+        let clean_code = error_code.map(sanitize_persisted_error_message);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("defer_queue_item tx: {e}")))?;
+
+        let target_info: Option<(String, String, String, String)> = tx
+            .query_row(
+                "SELECT target_instance_id, target_host, target_session_id, state
+                 FROM delivery_queue WHERE message_id = ?1",
+                params![message_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("load queue item for defer {message_id}: {e}"),
+                )
+            })?;
+        let Some((target_inst, target_host, target_sess, cur_state)) = target_info else {
+            return Ok(false);
+        };
+        let expected_state = if from_sending { "sending" } else { "queued" };
+        if cur_state != expected_state {
+            return Ok(false);
+        }
+
+        let new_claim_state = if from_sending {
+            SendClaimState::ConfirmedNotSent.as_str()
+        } else {
+            // Preserve `unclaimed` or `confirmed_not_sent` cleanly.
+            SendClaimState::ConfirmedNotSent.as_str()
+        };
+
+        let changed = tx
+            .execute(
+                "UPDATE delivery_queue
+                 SET state = 'queued',
+                     claim_state = CASE WHEN ?1 THEN ?2 ELSE claim_state END,
+                     defer_reason = ?3,
+                     last_error_code = ?4,
+                     last_error_message = ?5,
+                     last_attempt_at = ?6,
+                     updated_at = ?6
+                 WHERE message_id = ?7 AND state = ?8",
+                params![
+                    from_sending,
+                    new_claim_state,
+                    reason.as_str(),
+                    clean_code,
+                    clean_msg,
+                    now_ms,
+                    message_id,
+                    expected_state,
+                ],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("update deferred queue item {message_id}: {e}"),
+                )
+            })?;
+        if changed != 1 {
+            return Ok(false);
+        }
+
+        if from_sending {
+            tx.execute(
+                "UPDATE deliveries
+                 SET state = 'queued', host_code = ?1, started_at = NULL
+                 WHERE message_id = ?2 AND state = 'sending'",
+                params![clean_code, message_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("reset deferred delivery {message_id}: {e}"),
+                )
+            })?;
+            if reset_first_prompt_prefix {
+                tx.execute(
+                    "UPDATE after_start_states
+                     SET state = 'pending', error_code = ?1, updated_at = ?2
+                     WHERE child_instance_id = ?3
+                       AND mode = ?4
+                       AND state = 'sending'",
+                    params![
+                        clean_code,
+                        now_ms,
+                        target_inst,
+                        AfterStartMode::FirstPromptPrefix.as_str()
+                    ],
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("reset deferred first_prompt_prefix: {e}"),
+                    )
+                })?;
+            }
+        }
+
+        if reason == DeliveryDeferReason::TargetUnreachable {
+            let unreach = clean_code
+                .as_deref()
+                .unwrap_or("target_unreachable");
+            tx.execute(
+                "INSERT INTO target_queue_states (
+                    target_instance_id, target_host, target_session_id,
+                    paused_reason, paused_item_id, paused_at,
+                    unreachable_reason, last_attempt_at, last_error_code, updated_at
+                 ) VALUES (?1, ?2, ?3, NULL, NULL, NULL, ?4, ?5, ?6, ?5)
+                 ON CONFLICT(target_instance_id) DO UPDATE SET
+                    unreachable_reason = excluded.unreachable_reason,
+                    last_attempt_at = excluded.last_attempt_at,
+                    last_error_code = excluded.last_error_code,
+                    updated_at = excluded.updated_at",
+                params![
+                    target_inst,
+                    target_host,
+                    target_sess,
+                    unreach,
+                    now_ms,
+                    clean_code,
+                ],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("upsert unreachable target_queue_state {target_inst}: {e}"),
+                )
+            })?;
+        }
+
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("commit defer_queue_item: {e}"),
+            )
+        })?;
+        Ok(true)
+    }
+
+    /// Transaction C (Delivered): atomically finalize `delivery_queue`, `deliveries`, `asks` (if
+    /// ask), `operations`, optional `first_prompt_prefix`, and clear `unreachable_reason`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_queue_item_delivered(
+        &mut self,
+        item: &DeliveryQueueItem,
+        execution_state: ExecutionState,
+        host_code: Option<&str>,
+        evidence_json: &str,
+        outcome_json: Option<&str>,
+        claimed_first_prompt_prefix: bool,
+        now_ms: i64,
+    ) -> Result<(), PatmatError> {
+        validate_persisted_evidence_json(evidence_json)?;
+        if let Some(raw) = outcome_json {
+            validate_persisted_outcome_json(raw)?;
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("finish_queue_item_delivered tx: {e}"),
+                )
+            })?;
+
+        let clear_body = item.message_kind == QueueMessageKind::Tell;
+        tx.execute(
+            "UPDATE delivery_queue
+             SET state = 'delivered',
+                 claim_state = 'sent',
+                 defer_reason = NULL,
+                 last_error_code = NULL,
+                 last_error_message = NULL,
+                 rendered_envelope = CASE WHEN ?1 THEN '' ELSE rendered_envelope END,
+                 updated_at = ?2,
+                 finished_at = ?2
+             WHERE message_id = ?3",
+            params![clear_body, now_ms, item.message_id],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("finish queue delivered {}: {e}", item.message_id),
+            )
+        })?;
+
+        tx.execute(
+            "UPDATE deliveries
+             SET state = 'delivered', host_code = ?1, evidence_json = ?2, finished_at = ?3
+             WHERE message_id = ?4",
+            params![host_code, evidence_json, now_ms, item.message_id],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("update delivery delivered {}: {e}", item.message_id),
+            )
+        })?;
+
+        if matches!(
+            item.message_kind,
+            QueueMessageKind::Ask | QueueMessageKind::SendMessage
+        ) {
+            tx.execute(
+                "UPDATE asks SET execution = ?1, execution_evidence_json = ?2 WHERE id = ?3",
+                params![execution_state.as_str(), evidence_json, item.message_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("update ask execution delivered {}: {e}", item.message_id),
+                )
+            })?;
+            if execution_state == ExecutionState::TurnEnded {
+                turns::mark_turn_awaiting_reply_in_tx(
+                    &tx,
+                    self.schema_version,
+                    &item.message_id,
+                    now_ms,
+                )?;
+            }
+        }
+
+        if claimed_first_prompt_prefix {
+            tx.execute(
+                "UPDATE after_start_states
+                 SET state = ?1, error_code = NULL, updated_at = ?2
+                 WHERE child_instance_id = ?3 AND mode = ?4 AND state = 'sending'",
+                params![
+                    AfterStartState::Confirmed.as_str(),
+                    now_ms,
+                    item.target_instance_id,
+                    AfterStartMode::FirstPromptPrefix.as_str()
+                ],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("confirm first_prompt_prefix: {e}"),
+                )
+            })?;
+        }
+
+        tx.execute(
+            "UPDATE operations
+             SET state = 'completed', request_id = ?1, outcome_json = ?2, updated_at = ?3
+             WHERE operation_id = ?4",
+            params![item.message_id, outcome_json, now_ms, item.operation_id],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("complete op {}: {e}", item.operation_id),
+            )
+        })?;
+
+        tx.execute(
+            "UPDATE target_queue_states
+             SET unreachable_reason = NULL, last_attempt_at = ?1, last_error_code = NULL, updated_at = ?1
+             WHERE target_instance_id = ?2",
+            params![now_ms, item.target_instance_id],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("clear unreachable target state: {e}"),
+            )
+        })?;
+
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("commit finish_queue_item_delivered: {e}"),
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Transaction C (Permanent explicit failure with `receipt = false`): finalize item as
+    /// `failed` (or `ended_target_gone`), release undelivered managed turn, and reset prefix.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_queue_item_failed(
+        &mut self,
+        item: &DeliveryQueueItem,
+        terminal_queue_state: QueueItemState,
+        execution_state: ExecutionState,
+        host_code: Option<&str>,
+        error_message: &str,
+        evidence_json: &str,
+        outcome_json: Option<&str>,
+        claimed_first_prompt_prefix: bool,
+        now_ms: i64,
+    ) -> Result<(), PatmatError> {
+        validate_persisted_evidence_json(evidence_json)?;
+        if let Some(raw) = outcome_json {
+            validate_persisted_outcome_json(raw)?;
+        }
+        let clean_msg = sanitize_persisted_error_message(error_message);
+        let clean_code = host_code.map(sanitize_persisted_error_message);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("finish_queue_item_failed tx: {e}"),
+                )
+            })?;
+
+        let clear_body = item.message_kind == QueueMessageKind::Tell;
+        tx.execute(
+            "UPDATE delivery_queue
+             SET state = ?1,
+                 claim_state = 'confirmed_not_sent',
+                 defer_reason = NULL,
+                 last_error_code = ?2,
+                 last_error_message = ?3,
+                 rendered_envelope = CASE WHEN ?4 THEN '' ELSE rendered_envelope END,
+                 updated_at = ?5,
+                 finished_at = ?5
+             WHERE message_id = ?6",
+            params![
+                terminal_queue_state.as_str(),
+                clean_code,
+                clean_msg,
+                clear_body,
+                now_ms,
+                item.message_id,
+            ],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("finish queue failed {}: {e}", item.message_id),
+            )
+        })?;
+
+        tx.execute(
+            "UPDATE deliveries
+             SET state = 'failed', host_code = ?1, evidence_json = ?2, finished_at = ?3
+             WHERE message_id = ?4",
+            params![clean_code, evidence_json, now_ms, item.message_id],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("update delivery failed {}: {e}", item.message_id),
+            )
+        })?;
+
+        if matches!(
+            item.message_kind,
+            QueueMessageKind::Ask | QueueMessageKind::SendMessage
+        ) {
+            let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
+            let failed_expires_at = now_ms.saturating_add(answered_ms);
+            tx.execute(
+                "UPDATE asks SET execution = ?1, execution_evidence_json = ?2 WHERE id = ?3",
+                params![execution_state.as_str(), evidence_json, item.message_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("update ask execution failed {}: {e}", item.message_id),
+                )
+            })?;
+            tx.execute(
+                "UPDATE asks SET expires_at = ?1
+                 WHERE id = ?2 AND NOT EXISTS (SELECT 1 FROM replies WHERE ask_id = ?2)",
+                params![failed_expires_at, item.message_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("update failed ask expiry {}: {e}", item.message_id),
+                )
+            })?;
+            turns::release_failed_undelivered_turn_in_tx(
+                &tx,
+                self.schema_version,
+                &item.message_id,
+            )?;
+        }
+
+        if claimed_first_prompt_prefix {
+            tx.execute(
+                "UPDATE after_start_states
+                 SET state = 'pending', error_code = ?1, updated_at = ?2
+                 WHERE child_instance_id = ?3 AND mode = ?4 AND state = 'sending'",
+                params![
+                    clean_code,
+                    now_ms,
+                    item.target_instance_id,
+                    AfterStartMode::FirstPromptPrefix.as_str()
+                ],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("reset failed first_prompt_prefix: {e}"),
+                )
+            })?;
+        }
+
+        tx.execute(
+            "UPDATE operations
+             SET state = 'failed', request_id = ?1, outcome_json = ?2, updated_at = ?3
+             WHERE operation_id = ?4",
+            params![item.message_id, outcome_json, now_ms, item.operation_id],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("fail op {}: {e}", item.operation_id),
+            )
+        })?;
+
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("commit finish_queue_item_failed: {e}"),
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Transaction C (`delivery_unknown`): mark item uncertain (`claim_state = 'uncertain_sent'`),
+    /// preserve evidence for #42, AND pause ONLY this target's queue (`target_queue_states`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_queue_item_unknown_and_pause_target(
+        &mut self,
+        item: &DeliveryQueueItem,
+        execution_state: ExecutionState,
+        host_code: Option<&str>,
+        error_message: &str,
+        evidence_json: &str,
+        outcome_json: Option<&str>,
+        claimed_first_prompt_prefix: bool,
+        now_ms: i64,
+    ) -> Result<(), PatmatError> {
+        validate_persisted_evidence_json(evidence_json)?;
+        if let Some(raw) = outcome_json {
+            validate_persisted_outcome_json(raw)?;
+        }
+        let clean_msg = sanitize_persisted_error_message(error_message);
+        let clean_code = host_code.map(sanitize_persisted_error_message);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("finish_queue_item_unknown tx: {e}"),
+                )
+            })?;
+
+        tx.execute(
+            "UPDATE delivery_queue
+             SET state = 'delivery_unknown',
+                 claim_state = 'uncertain_sent',
+                 defer_reason = NULL,
+                 last_error_code = ?1,
+                 last_error_message = ?2,
+                 updated_at = ?3,
+                 finished_at = ?3
+             WHERE message_id = ?4",
+            params![clean_code, clean_msg, now_ms, item.message_id],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("finish queue unknown {}: {e}", item.message_id),
+            )
+        })?;
+
+        tx.execute(
+            "UPDATE deliveries
+             SET state = 'unknown', host_code = ?1, evidence_json = ?2, finished_at = ?3
+             WHERE message_id = ?4",
+            params![clean_code, evidence_json, now_ms, item.message_id],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("update delivery unknown {}: {e}", item.message_id),
+            )
+        })?;
+
+        if matches!(
+            item.message_kind,
+            QueueMessageKind::Ask | QueueMessageKind::SendMessage
+        ) {
+            tx.execute(
+                "UPDATE asks SET execution = ?1, execution_evidence_json = ?2 WHERE id = ?3",
+                params![execution_state.as_str(), evidence_json, item.message_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("update ask execution unknown {}: {e}", item.message_id),
+                )
+            })?;
+        }
+
+        if claimed_first_prompt_prefix {
+            tx.execute(
+                "UPDATE after_start_states
+                 SET state = ?1, error_code = ?2, updated_at = ?3
+                 WHERE child_instance_id = ?4 AND mode = ?5 AND state = 'sending'",
+                params![
+                    AfterStartState::Unknown.as_str(),
+                    clean_code,
+                    now_ms,
+                    item.target_instance_id,
+                    AfterStartMode::FirstPromptPrefix.as_str()
+                ],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("mark unknown first_prompt_prefix: {e}"),
+                )
+            })?;
+        }
+
+        tx.execute(
+            "UPDATE operations
+             SET state = 'unknown', request_id = ?1, outcome_json = ?2, updated_at = ?3
+             WHERE operation_id = ?4",
+            params![item.message_id, outcome_json, now_ms, item.operation_id],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("mark unknown op {}: {e}", item.operation_id),
+            )
+        })?;
+
+        upsert_target_paused_in_tx(
+            &tx,
+            &item.target_instance_id,
+            item.target_host.as_str(),
+            &item.target_session_id,
+            "delivery_unknown",
+            &item.message_id,
+            clean_code.as_deref(),
+            now_ms,
+        )?;
+
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("commit finish_queue_item_unknown: {e}"),
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Atomically end a confirmed-gone/replaced target instance, archive open managed turns,
+    /// release any spawn reservation, and terminate all remaining `queued` items for that target
+    /// as `ended_target_gone` (NEVER redirecting to any same-name replacement).
+    /// Returns all affected `ask_id`s so callers wake waiters.
+    pub fn end_target_and_terminate_queue(
+        &mut self,
+        target_instance_id: &str,
+        reason_code: &str,
+        now_ms: i64,
+    ) -> Result<Vec<String>, PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("end_target_and_terminate_queue tx: {e}"),
+                )
+            })?;
+
+        tx.execute(
+            "UPDATE instances SET ended_at = COALESCE(ended_at, ?1) WHERE instance_id = ?2",
+            params![now_ms, target_instance_id],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("end target instance: {e}")))?;
+
+        let mut affected = turns::close_open_turns_for_child_in_tx(
+            &tx,
+            self.schema_version,
+            target_instance_id,
+            now_ms,
+        )?;
+        let _ = crate::reservations::release_reservation_for_child_in_tx(
+            &tx,
+            self.schema_version,
+            target_instance_id,
+            now_ms,
+        )?;
+
+        let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
+        let mut ended_queued = terminate_queued_items_for_ended_target_in_tx(
+            &tx,
+            self.schema_version,
+            target_instance_id,
+            reason_code,
+            answered_ms,
+            now_ms,
+        )?;
+        for id in ended_queued.drain(..) {
+            if !affected.contains(&id) {
+                affected.push(id);
+            }
+        }
+
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("commit end_target_and_terminate_queue: {e}"),
+            )
+        })?;
+        Ok(affected)
+    }
+
+    /// Durable Transaction A for Phase 3 full-management messages targeting a live sub-agent
+    /// (Issue #39 AC3 / foundation for #43):
+    /// - Queues management messages one-by-one in `delivery_queue` (`origin_class = 'management'`,
+    ///   never merged, single active managed turn opened only at claim time when previous turn closes).
+    /// - Keeps legacy 3-tool `admit_management_ask` strictly rejecting sub-agents (#43 AC1).
+    /// - Immediately blocks parent `ask` from opening a new turn while any management task is queued
+    ///   or active on this sub-agent (returning verifiable `ChildWorking` exit 11).
+    pub fn admit_management_subagent_queue_item(
+        &mut self,
+        req: &NewAskParams<'_>,
+        meta: &QueueEnqueueMeta<'_>,
+        mut next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
+    ) -> Result<AskAdmission, PatmatError> {
+        if req.from_type != "management" || meta.origin_class != QueueOriginClass::Management {
+            return Err(PatmatError::new(
+                ErrorCode::NotAuthorized,
+                "admit_management_subagent_queue_item requires management origin",
+            )
+            .with_stage("auth"));
+        }
+        let digest = sha256_hex(req.canonical_args);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("admit_management_subagent_queue_item tx: {e}"),
+                )
+            })?;
+
+        let existing: Option<(String, String, String, String, Option<String>, Option<String>)> = tx
+            .query_row(
+                "SELECT principal_id, method, args_sha256, state, request_id, outcome_json
+                 FROM operations WHERE operation_id = ?1",
+                params![req.operation_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("select mgmt subagent op: {e}"),
+                )
+            })?;
+        if let Some((pid, method, sha, st, rid, out)) = existing {
+            if pid == req.principal_id && method == "ask" && sha == digest {
+                return Ok(AskAdmission::Replay {
+                    state: st,
+                    request_id: rid,
+                    outcome_json: out,
+                });
+            }
+            return Err(PatmatError::new(
+                ErrorCode::OperationConflict,
+                format!(
+                    "operation_id {} was already used for a different request",
+                    req.operation_id
+                ),
+            )
+            .with_stage("admission")
+            .with_operation_id(req.operation_id));
+        }
+
+        // Verify recipient instance is live and has an active spawn_relation (real sub-agent).
+        let to_live: Option<Option<i64>> = tx
+            .query_row(
+                "SELECT ended_at FROM instances WHERE instance_id = ?1",
+                params![req.to_instance_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("verify live subagent recipient: {e}"),
+                )
+            })?;
+        if !matches!(to_live, Some(None)) {
+            return Err(PatmatError::new(
+                ErrorCode::StaleInstance,
+                format!(
+                    "recipient sub-agent {} is no longer live; message was not queued.",
+                    req.to_instance_id
+                ),
+            )
+            .with_stage("admission")
+            .with_target(req.to_address));
+        }
+        let rel_ended: Option<Option<i64>> = tx
+            .query_row(
+                "SELECT ended_at FROM spawn_relations WHERE child_instance_id = ?1",
+                params![req.to_instance_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("verify subagent spawn_relation: {e}"),
+                )
+            })?;
+        if !matches!(rel_ended, Some(None)) {
+            return Err(PatmatError::new(
+                ErrorCode::StaleInstance,
+                format!(
+                    "recipient {} is not an active sub-agent; management queue admission refused.",
+                    req.to_address
+                ),
+            )
+            .with_stage("admission")
+            .with_target(req.to_address));
+        }
+
+        let mut allocated: Option<String> = None;
+        for _ in 0..3 {
+            let bytes = next_random().map_err(|e| {
+                PatmatError::new(ErrorCode::IdGenerationFailed, e.message).with_stage("admission")
+            })?;
+            let cand = format_message_id(req.id_prefix, bytes);
+            let taken: bool = tx
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM deliveries WHERE message_id = ?1
+                        UNION ALL SELECT 1 FROM asks WHERE id = ?1
+                        UNION ALL SELECT 1 FROM notices WHERE id = ?1
+                        UNION ALL SELECT 1 FROM expired_tombstones WHERE id = ?1
+                    )",
+                    params![cand],
+                    |row| row.get(0),
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("check mgmt subagent id uniqueness: {e}"),
+                    )
+                })?;
+            if !taken {
+                allocated = Some(cand);
+                break;
+            }
+        }
+        let Some(ask_id) = allocated else {
+            return Err(PatmatError::new(
+                ErrorCode::IdGenerationFailed,
+                "failed to allocate a unique message id after 3 attempts",
+            )
+            .with_stage("admission"));
+        };
+
+        let (input_marker, rendered_envelope) = render_envelope(&ask_id)?;
+
+        tx.execute(
+            "INSERT INTO operations (operation_id, principal_id, method, args_sha256, state, request_id, outcome_json, created_at, updated_at)
+             VALUES (?1, ?2, 'ask', ?3, 'pending', ?4, NULL, ?5, ?5)",
+            params![req.operation_id, req.principal_id, digest, ask_id, req.now_ms],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert mgmt subagent op: {e}")))?;
+
+        let subject_source_str = match req.subject_source {
+            SubjectSource::Explicit => "explicit",
+            SubjectSource::Summary => "summary",
+        };
+        let open_ms = retention_days_to_ms(self.retention.open_ask_days);
+        let expires_at = req.now_ms.saturating_add(open_ms);
+        tx.execute(
+            "INSERT INTO asks (
+                id, operation_id, from_type, from_id, from_connection_id, from_conversation_id,
+                from_address, from_session_id, from_pane_id, to_instance_id, to_session_id,
+                to_pane_id, to_address, subject, subject_source, body, created_at, expires_at,
+                execution, execution_evidence_json, acceptance
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 'unknown', NULL, 'unverified')",
+            params![
+                ask_id,
+                req.operation_id,
+                req.from_type,
+                req.from_id,
+                req.from_connection_id,
+                req.from_conversation_id,
+                req.from_address,
+                req.from_session_id,
+                req.from_pane_id,
+                req.to_instance_id,
+                req.to_session_id,
+                req.to_pane_id,
+                req.to_address,
+                req.subject,
+                subject_source_str,
+                req.body,
+                req.now_ms,
+                expires_at,
+            ],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert mgmt subagent ask: {e}")))?;
+
+        tx.execute(
+            "INSERT INTO deliveries (message_id, operation_id, message_kind, target_instance_id, state, host_code, evidence_json, started_at, finished_at)
+             VALUES (?1, ?2, 'ask', ?3, 'queued', NULL, NULL, NULL, NULL)",
+            params![ask_id, req.operation_id, req.to_instance_id],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("insert mgmt subagent delivery: {e}"),
+            )
+        })?;
+
+        insert_queue_item_in_tx(
+            &tx,
+            self.schema_version,
+            &ask_id,
+            req.operation_id,
+            meta,
+            &input_marker,
+            &rendered_envelope,
+            req.now_ms,
+        )?;
+
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("commit admit_management_subagent_queue_item: {e}"),
+            )
+        })?;
+
+        Ok(AskAdmission::Admitted { ask_id })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{InstanceRecord, NoticeAdmission, SCHEMA_VERSION, SessionRecord};
+    use patmat_core::config::RetentionConfig;
+    use patmat_core::evidence::ManagedTurnOutcome;
+    use patmat_core::identity::Incarnation;
+
+    struct QueueFixture {
+        dir: tempfile::TempDir,
+        store: Store,
+        sess: SessionRecord,
+        sender: InstanceRecord,
+        target_a: InstanceRecord,
+        target_b: InstanceRecord,
+        child: InstanceRecord,
+        t0: i64,
+    }
+
+    fn setup_queue_fixture() -> QueueFixture {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = 1_700_000_000_000i64;
+        let mut store = Store::open(dir.path(), t0).unwrap();
+        let sess = store
+            .upsert_workspace_session(
+                HostKind::Herdr,
+                "default",
+                "/tmp/herdr.sock",
+                "gen1",
+                t0,
+                || [1u8; 16],
+            )
+            .unwrap();
+        let sender = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p1",
+                "claude",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "s-sender".into(),
+                    source: "herdr:claude".into(),
+                },
+                Some("lead"),
+                t0,
+                || [2u8; 16],
+            )
+            .unwrap();
+        let target_a = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p2",
+                "codex",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "s-a".into(),
+                    source: "herdr:codex".into(),
+                },
+                Some("db"),
+                t0,
+                || [3u8; 16],
+            )
+            .unwrap();
+        let target_b = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p3",
+                "claude",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "s-b".into(),
+                    source: "herdr:claude".into(),
+                },
+                Some("api"),
+                t0,
+                || [4u8; 16],
+            )
+            .unwrap();
+        let sp_op = "op_0123456789abcdef0123456789abcd01";
+        store
+            .reserve_operation(sp_op, &sender.instance_id, "spawn", b"{}", t0)
+            .unwrap();
+        let (child, _rel) = store
+            .commit_spawn_child(
+                &sender.instance_id,
+                &sess.session_id,
+                "w1:p4",
+                "codex",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "s-child".into(),
+                    source: "herdr:codex".into(),
+                },
+                Some("worker"),
+                sp_op,
+                Some("tab-4"),
+                t0 + 1,
+                || [5u8; 16],
+                |_| r#"{"ok":true}"#.into(),
+            )
+            .unwrap();
+        QueueFixture {
+            dir,
+            store,
+            sess,
+            sender,
+            target_a,
+            target_b,
+            child,
+            t0,
+        }
+    }
+
+    fn enqueue_peer_ask(
+        fx: &mut QueueFixture,
+        op_id: &str,
+        target: &InstanceRecord,
+        body: &str,
+        rand_byte: u8,
+        now_ms: i64,
+    ) -> String {
+        let target_addr = format!(
+            "{}@{}",
+            target.current_name.as_deref().unwrap_or(&target.pane_id),
+            target.pane_id
+        );
+        let meta = QueueEnqueueMeta {
+            message_kind: QueueMessageKind::Ask,
+            origin_class: QueueOriginClass::Peer,
+            from_type: "agent",
+            from_id: &fx.sender.instance_id,
+            auth_scope: &format!("agent_instance:{}", fx.sender.instance_id),
+            auth_connection_id: None,
+            auth_conversation_id: None,
+            target_host: HostKind::Herdr,
+            target_session_id: &fx.sess.session_id,
+            target_instance_id: &target.instance_id,
+            target_pane_id: &target.pane_id,
+            target_address: &target_addr,
+            target_display: target.current_name.as_deref().unwrap_or(&target.pane_id),
+            subject: Some("task"),
+        };
+        let adm = fx
+            .store
+            .admit_ask_with_queue(
+                &NewAskParams {
+                    operation_id: op_id,
+                    principal_id: &fx.sender.instance_id,
+                    canonical_args: body.as_bytes(),
+                    from_type: "agent",
+                    from_id: &fx.sender.instance_id,
+                    from_connection_id: None,
+                    from_conversation_id: None,
+                    from_address: "lead@w1:p1",
+                    from_session_id: Some(&fx.sess.session_id),
+                    from_pane_id: Some("w1:p1"),
+                    to_instance_id: &target.instance_id,
+                    to_session_id: &fx.sess.session_id,
+                    to_pane_id: &target.pane_id,
+                    to_address: &target_addr,
+                    subject: "task",
+                    subject_source: SubjectSource::Explicit,
+                    body,
+                    id_prefix: "lead",
+                    now_ms,
+                },
+                &meta,
+                || Ok([rand_byte; 16]),
+                |id| Ok((format!("[pat&mat ask {id}]"), format!("[pat&mat ask {id}]\n{body}"))),
+            )
+            .unwrap();
+        match adm {
+            AskAdmission::Admitted { ask_id } => ask_id,
+            AskAdmission::Replay { .. } => panic!("unexpected replay"),
+        }
+    }
+
+    #[test]
+    fn crash_recovery_distinguishes_unclaimed_queued_vs_sending_and_pauses_only_affected_target() {
+        let mut fx = setup_queue_fixture();
+        let target_a = fx.target_a.clone();
+        let target_b = fx.target_b.clone();
+        let t0 = fx.t0;
+        let id_a_sending = enqueue_peer_ask(
+            &mut fx,
+            "op_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa01",
+            &target_a,
+            "first to A",
+            0x11,
+            t0 + 10,
+        );
+        let id_a_queued = enqueue_peer_ask(
+            &mut fx,
+            "op_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa02",
+            &target_a,
+            "second to A",
+            0x12,
+            t0 + 20,
+        );
+        let id_b_queued = enqueue_peer_ask(
+            &mut fx,
+            "op_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb01",
+            &target_b,
+            "first to B",
+            0x21,
+            t0 + 30,
+        );
+
+        // Claim send right ONLY for `id_a_sending` (simulating crash mid-host-send on target A).
+        assert!(matches!(
+            fx.store
+                .claim_queue_item_sending(&id_a_sending, fx.t0 + 40)
+                .unwrap(),
+            QueueClaimResult::Claimed { .. }
+        ));
+        // Second item on target A cannot overtake head while head is `sending`.
+        assert_eq!(
+            fx.store
+                .claim_queue_item_sending(&id_a_queued, fx.t0 + 45)
+                .unwrap(),
+            QueueClaimResult::NotHead
+        );
+
+        // Drop store and re-open to trigger startup crash recovery!
+        let dir_path = fx.dir.path().to_path_buf();
+        drop(fx.store);
+        let mut recovered = Store::open(&dir_path, fx.t0 + 100).unwrap();
+
+        let item_a1 = recovered.get_queue_item(&id_a_sending).unwrap().unwrap();
+        assert_eq!(item_a1.state, QueueItemState::DeliveryUnknown);
+        assert_eq!(item_a1.claim_state, SendClaimState::UncertainSent);
+        assert_eq!(
+            item_a1.last_error_code.as_deref(),
+            Some("interrupted_during_send")
+        );
+
+        // Target A MUST be paused; second queued item stays confirmed_not_sent and cannot claim!
+        let state_a = recovered
+            .get_target_queue_state(&target_a.instance_id)
+            .unwrap()
+            .expect("target A must have paused state");
+        assert_eq!(state_a.paused_reason.as_deref(), Some("delivery_unknown"));
+        assert_eq!(
+            state_a.paused_item_id.as_deref(),
+            Some(id_a_sending.as_str())
+        );
+        let item_a2 = recovered.get_queue_item(&id_a_queued).unwrap().unwrap();
+        assert_eq!(item_a2.state, QueueItemState::Queued);
+        assert_eq!(item_a2.claim_state, SendClaimState::ConfirmedNotSent);
+        assert!(matches!(
+            recovered
+                .claim_queue_item_sending(&id_a_queued, fx.t0 + 110)
+                .unwrap(),
+            QueueClaimResult::TargetPaused(_)
+        ));
+
+        // Target B was NEVER claimed -> confirmed_not_sent, NOT paused, and immediately claimable!
+        assert!(
+            recovered
+                .get_target_queue_state(&target_b.instance_id)
+                .unwrap()
+                .is_none()
+        );
+        let item_b = recovered.get_queue_item(&id_b_queued).unwrap().unwrap();
+        assert_eq!(item_b.state, QueueItemState::Queued);
+        assert_eq!(item_b.claim_state, SendClaimState::ConfirmedNotSent);
+        assert_eq!(
+            recovered.list_resumable_queued_targets().unwrap(),
+            vec![target_b.instance_id.clone()]
+        );
+        assert!(matches!(
+            recovered
+                .claim_queue_item_sending(&id_b_queued, fx.t0 + 120)
+                .unwrap(),
+            QueueClaimResult::Claimed { .. }
+        ));
+    }
+
+    #[test]
+    fn write_failure_rolls_back_enqueue_atomically_with_zero_rows() {
+        let mut fx = setup_queue_fixture();
+        let target_a = fx.target_a.clone();
+        // Inject a SQLite write failure specifically on `delivery_queue`.
+        fx.store
+            .connection()
+            .execute_batch(
+                "CREATE TRIGGER fail_queue_insert BEFORE INSERT ON delivery_queue
+                 BEGIN SELECT RAISE(ABORT, 'injected_disk_full'); END;",
+            )
+            .unwrap();
+
+        let meta = QueueEnqueueMeta {
+            message_kind: QueueMessageKind::Ask,
+            origin_class: QueueOriginClass::Peer,
+            from_type: "agent",
+            from_id: &fx.sender.instance_id,
+            auth_scope: "agent_instance:test",
+            auth_connection_id: None,
+            auth_conversation_id: None,
+            target_host: HostKind::Herdr,
+            target_session_id: &fx.sess.session_id,
+            target_instance_id: &target_a.instance_id,
+            target_pane_id: &target_a.pane_id,
+            target_address: "db@w1:p2",
+            target_display: "db",
+            subject: Some("fail"),
+        };
+        let err = fx
+            .store
+            .admit_ask_with_queue(
+                &NewAskParams {
+                    operation_id: "op_ffffffffffffffffffffffffffffff01",
+                    principal_id: &fx.sender.instance_id,
+                    canonical_args: b"fail-write",
+                    from_type: "agent",
+                    from_id: &fx.sender.instance_id,
+                    from_connection_id: None,
+                    from_conversation_id: None,
+                    from_address: "lead@w1:p1",
+                    from_session_id: Some(&fx.sess.session_id),
+                    from_pane_id: Some("w1:p1"),
+                    to_instance_id: &target_a.instance_id,
+                    to_session_id: &fx.sess.session_id,
+                    to_pane_id: &target_a.pane_id,
+                    to_address: "db@w1:p2",
+                    subject: "fail",
+                    subject_source: SubjectSource::Explicit,
+                    body: "fail-write",
+                    id_prefix: "lead",
+                    now_ms: fx.t0 + 10,
+                },
+                &meta,
+                || Ok([0x55; 16]),
+                |id| Ok((format!("[pat&mat ask {id}]"), format!("[pat&mat ask {id}]\nfail"))),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StoreFailure);
+        assert_eq!(err.exit_code, 10);
+
+        // Entire Transaction A rolled back: 0 ops, 0 asks, 0 deliveries, 0 delivery_queue rows.
+        for table in ["asks", "deliveries", "delivery_queue"] {
+            let cnt: i64 = fx
+                .store
+                .connection()
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(cnt, 0, "{table} must have 0 rows after rollback");
+        }
+        assert!(
+            fx.store
+                .get_operation("op_ffffffffffffffffffffffffffffff01")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn target_exit_and_same_name_reopen_never_redirects_queued_items() {
+        let mut fx = setup_queue_fixture();
+        let target_a = fx.target_a.clone();
+        let t0 = fx.t0;
+        let id1 = enqueue_peer_ask(
+            &mut fx,
+            "op_eeeeeeeeeeeeeeeeeeeeeeeeeeeeee01",
+            &target_a,
+            "pending before exit",
+            0x31,
+            t0 + 10,
+        );
+        // Also enqueue a notice to target_a.
+        let notice_meta = QueueEnqueueMeta {
+            message_kind: QueueMessageKind::Tell,
+            origin_class: QueueOriginClass::Peer,
+            from_type: "agent",
+            from_id: &fx.sender.instance_id,
+            auth_scope: "agent_instance:test",
+            auth_connection_id: None,
+            auth_conversation_id: None,
+            target_host: HostKind::Herdr,
+            target_session_id: &fx.sess.session_id,
+            target_instance_id: &target_a.instance_id,
+            target_pane_id: &target_a.pane_id,
+            target_address: "db@w1:p2",
+            target_display: "db",
+            subject: None,
+        };
+        let notice_id = match fx
+            .store
+            .admit_notice_with_queue(
+                "op_eeeeeeeeeeeeeeeeeeeeeeeeeeeeee02",
+                &fx.sender.instance_id,
+                b"notice before exit",
+                &fx.sender.instance_id,
+                &target_a.instance_id,
+                "lead",
+                fx.t0 + 20,
+                &notice_meta,
+                || Ok([0x32; 16]),
+                |id| Ok((format!("[pat&mat tell {id}]"), format!("[pat&mat tell {id}]\nhi"))),
+            )
+            .unwrap()
+        {
+            NoticeAdmission::Admitted { message_id } => message_id,
+            NoticeAdmission::Replay { .. } => panic!("unexpected replay"),
+        };
+
+        // Reconcile a brand-new same-name instance `db` on the same pane `w1:p2`!
+        let (reopened, _status, archived) = fx
+            .store
+            .reconcile_instance_full(
+                &fx.sess.session_id,
+                "w1:p2",
+                "codex",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "s-a-reopened".into(),
+                    source: "herdr:codex".into(),
+                },
+                Some("db"),
+                fx.t0 + 50,
+                || [0x99; 16],
+            )
+            .unwrap();
+        assert_ne!(reopened.instance_id, target_a.instance_id);
+        assert!(archived.contains(&id1));
+
+        // Old queued ask & notice MUST be terminated (`ended_target_gone`) with `deliveries.state='failed'`.
+        let q_ask = fx.store.get_queue_item(&id1).unwrap().unwrap();
+        assert_eq!(q_ask.state, QueueItemState::EndedTargetGone);
+        assert_eq!(q_ask.claim_state, SendClaimState::ConfirmedNotSent);
+        assert_eq!(
+            fx.store.get_ask_record(&id1).unwrap().unwrap().delivery,
+            "failed"
+        );
+        let q_tell = fx.store.get_queue_item(&notice_id).unwrap().unwrap();
+        assert_eq!(q_tell.state, QueueItemState::EndedTargetGone);
+        assert!(q_tell.rendered_envelope.is_empty(), "tell body cleared on termination");
+
+        // Reopened same-name instance has ZERO pending queued items!
+        assert!(
+            fx.store
+                .list_pending_queue_items_for_target(&reopened.instance_id)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn subagent_management_queue_serializes_turns_and_blocks_parent_with_verifiable_busy_reason() {
+        let mut fx = setup_queue_fixture();
+        let child = fx.child.clone();
+
+        // Enqueue TWO management messages to the sub-agent (queued one-by-one, never merged).
+        let enqueue_mgmt = |store: &mut Store, op: &str, body: &str, byte: u8, ts: i64| -> String {
+            let meta = QueueEnqueueMeta {
+                message_kind: QueueMessageKind::Ask,
+                origin_class: QueueOriginClass::Management,
+                from_type: "management",
+                from_id: "mgr:desktop",
+                auth_scope: "management_client:desktop",
+                auth_connection_id: Some("conn_1"),
+                auth_conversation_id: Some("v_1"),
+                target_host: HostKind::Herdr,
+                target_session_id: &fx.sess.session_id,
+                target_instance_id: &child.instance_id,
+                target_pane_id: &child.pane_id,
+                target_address: "worker@w1:p4",
+                target_display: "worker",
+                subject: Some("mgmt-task"),
+            };
+            match store
+                .admit_management_subagent_queue_item(
+                    &NewAskParams {
+                        operation_id: op,
+                        principal_id: "mgr:desktop",
+                        canonical_args: body.as_bytes(),
+                        from_type: "management",
+                        from_id: "mgr:desktop",
+                        from_connection_id: Some("conn_1"),
+                        from_conversation_id: Some("v_1"),
+                        from_address: "desktop",
+                        from_session_id: None,
+                        from_pane_id: None,
+                        to_instance_id: &child.instance_id,
+                        to_session_id: &fx.sess.session_id,
+                        to_pane_id: &child.pane_id,
+                        to_address: "worker@w1:p4",
+                        subject: "mgmt-task",
+                        subject_source: SubjectSource::Explicit,
+                        body,
+                        id_prefix: "mgr",
+                        now_ms: ts,
+                    },
+                    &meta,
+                    || Ok([byte; 16]),
+                    |id| Ok((format!("[pat&mat ask {id}]"), format!("[pat&mat ask {id}]\n{body}"))),
+                )
+                .unwrap()
+            {
+                AskAdmission::Admitted { ask_id } => ask_id,
+                AskAdmission::Replay { .. } => panic!("unexpected replay"),
+            }
+        };
+
+        let m1 = enqueue_mgmt(
+            &mut fx.store,
+            "op_11111111111111111111111111111101",
+            "first mgmt task",
+            0x41,
+            fx.t0 + 10,
+        );
+        let m2 = enqueue_mgmt(
+            &mut fx.store,
+            "op_11111111111111111111111111111102",
+            "second mgmt task",
+            0x42,
+            fx.t0 + 20,
+        );
+        let pending = fx
+            .store
+            .list_pending_queue_items_for_target(&child.instance_id)
+            .unwrap();
+        assert_eq!(pending.len(), 2, "management messages must stay separate, never merged");
+        assert_eq!(pending[0].message_id, m1);
+        assert_eq!(pending[1].message_id, m2);
+
+        // Even BEFORE m1 is claimed (no open managed turn yet!), parent CANNOT start a new turn!
+        let parent_err = fx
+            .store
+            .admit_ask(
+                &NewAskParams {
+                    operation_id: "op_22222222222222222222222222222201",
+                    principal_id: &fx.sender.instance_id,
+                    canonical_args: b"parent attempt",
+                    from_type: "agent",
+                    from_id: &fx.sender.instance_id,
+                    from_connection_id: None,
+                    from_conversation_id: None,
+                    from_address: "lead@w1:p1",
+                    from_session_id: Some(&fx.sess.session_id),
+                    from_pane_id: Some("w1:p1"),
+                    to_instance_id: &child.instance_id,
+                    to_session_id: &fx.sess.session_id,
+                    to_pane_id: &child.pane_id,
+                    to_address: "worker@w1:p4",
+                    subject: "parent",
+                    subject_source: SubjectSource::Explicit,
+                    body: "parent attempt",
+                    id_prefix: "lead",
+                    now_ms: fx.t0 + 25,
+                },
+                || Ok([0x43; 16]),
+            )
+            .unwrap_err();
+        assert_eq!(parent_err.code, ErrorCode::ChildWorking);
+        assert_eq!(parent_err.exit_code, 11);
+        assert!(parent_err.message.contains("2 pending management task(s)"));
+        assert!(parent_err.message.contains(&m1));
+        assert!(parent_err.message.contains("mgr:desktop"));
+
+        // Claiming m1 atomically opens Turn 1 and delivers it.
+        let claim1 = fx
+            .store
+            .claim_queue_item_sending(&m1, fx.t0 + 30)
+            .unwrap();
+        let (item1, turn1) = match claim1 {
+            QueueClaimResult::Claimed {
+                item, opened_turn, ..
+            } => (item, opened_turn.expect("must open turn 1")),
+            other => panic!("expected Claimed, got {other:?}"),
+        };
+        assert_eq!(turn1.turn, 1);
+        fx.store
+            .finish_queue_item_delivered(
+                &item1,
+                ExecutionState::Started,
+                None,
+                r#"{"receipt":true}"#,
+                None,
+                false,
+                fx.t0 + 35,
+            )
+            .unwrap();
+
+        // While Turn 1 is open, claiming m2 MUST return TurnBusy(OpenTurn) — single active turn!
+        assert!(matches!(
+            fx.store.claim_queue_item_sending(&m2, fx.t0 + 40).unwrap(),
+            QueueClaimResult::TurnBusy(SubagentBusyReason::OpenTurn { turn: 1, .. })
+        ));
+        // Parent is STILL blocked with verifiable OpenTurn reason showing initiator `management:mgr:desktop`.
+        let busy = fx
+            .store
+            .check_subagent_busy(&child.instance_id)
+            .unwrap()
+            .expect("must report busy");
+        assert!(matches!(
+            busy,
+            SubagentBusyReason::OpenTurn {
+                turn: 1,
+                ref initiator_type,
+                ref initiator_id,
+                ..
+            } if initiator_type == "management" && initiator_id == "mgr:desktop"
+        ));
+
+        // Closing Turn 1 lets m2 claim and open Turn 2!
+        fx.store
+            .close_managed_turn(&m1, ManagedTurnOutcome::Answered, fx.t0 + 50)
+            .unwrap();
+        let claim2 = fx
+            .store
+            .claim_queue_item_sending(&m2, fx.t0 + 55)
+            .unwrap();
+        match claim2 {
+            QueueClaimResult::Claimed { opened_turn, .. } => {
+                assert_eq!(opened_turn.expect("must open turn 2").turn, 2);
+            }
+            other => panic!("expected Turn 2 claim, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn v2_to_v3_upgrade_and_cleanup_keep_foreign_keys_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = 1_700_000_000_000i64;
+        // Open v2 store directly using v1+v2 migrations.
+        let v2_migrations: &[(i64, &str)] = &[
+            (1, include_str!("migrations/0001_initial.sql")),
+            (2, include_str!("migrations/0002_phase2.sql")),
+        ];
+        {
+            let mut v2 = Store::open_with_migrations(dir.path(), t0, 2, v2_migrations).unwrap();
+            assert_eq!(v2.schema_version(), 2);
+            let _ = v2
+                .upsert_workspace_session(HostKind::Hc, "app", "default", "g1", t0, || [7u8; 16])
+                .unwrap();
+        }
+        // Upgrade cleanly to v3 (`SCHEMA_VERSION = 3`) with backup.
+        let mut store = Store::open(dir.path(), t0 + 100).unwrap();
+        assert_eq!(store.schema_version(), SCHEMA_VERSION);
+        assert!(
+            dir.path()
+                .join("backups")
+                .join(format!("state-v2-{}.sqlite3", t0 + 100))
+                .exists()
+        );
+        // Run cleanup far in the future and confirm `PRAGMA foreign_key_check` == 0.
+        let _ = store
+            .run_cleanup_with_policy(t0 + 100 * 86_400_000, &RetentionConfig::default())
+            .unwrap();
+        let fk_violations: usize = store
+            .connection()
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .query_map([], |_| Ok(()))
+            .unwrap()
+            .count();
+        assert_eq!(fk_violations, 0);
+    }
+}
+

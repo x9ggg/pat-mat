@@ -220,13 +220,14 @@ test_ask_reply_tell_and_guards() {
   assert_not_contains "$out" "Delivered tell"
   assert_eq 1 "$(grep -c '^agent prompt ' "$MOCK_STATE/log")" "stalled_advance must never auto-retry"
 
-  # Blocked recipient fails clearly with Q20 exit 6 (blocked)
-  printf 'blocked\n' >"$MOCK_STATE/prompt_mode"
+  # Phase 3 #39 AC4: after delivery_unknown on db, db's queue is paused (subsequent tell defers)
   rc=0
   out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
     "$PATMAT" tell db <<<'ping' 2>&1) || rc=$?
-  assert_eq 6 "$rc" "blocked tell must exit 6"
-  assert_contains "$out" "stopped at a confirmation or question prompt"
+  assert_eq 0 "$rc" "tell to paused target after delivery_unknown must durably queue (exit 0)"
+  assert_contains "$out" "Queued tell"
+  assert_contains "$out" "target_paused"
+  assert_eq 1 "$(grep -c '^agent prompt ' "$MOCK_STATE/log")" "paused target must not invoke host prompt"
 }
 
 test_herdr_incarnation_and_rename_and_replacement() {

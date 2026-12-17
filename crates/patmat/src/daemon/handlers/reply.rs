@@ -444,6 +444,9 @@ pub fn handle_reply(
 
     // Wake any waiters blocked on this ask immediately now that the final reply is durably committed!
     state.waiters.notify_ask(&persisted.id);
+    // If this reply closed a sub-agent's managed turn, wake its delivery queue so any queued
+    // management task can immediately claim the next turn (#39 AC3 / #43).
+    state.queue.nudge_target(&caller_inst.instance_id);
 
     // 6. Best-effort post-commit notification (Q18 & board #61).
     //    The reply is ALREADY durably saved; notification failure MUST NEVER fail `reply`!
@@ -902,5 +905,9 @@ pub fn persisted_to_request_record(p: &PersistedAskRecord) -> RequestRecord {
         turn_state: p.turn_state,
         terminal_outcome: p.terminal_outcome,
         result_status: crate::daemon::handlers::isolation::derive_result_status(p),
+        queue_state: p.queue_state.clone(),
+        defer_reason: p.defer_reason.clone(),
+        last_attempt_at: p.last_attempt_at,
+        target_paused_reason: p.target_paused_reason.clone(),
     }
 }

@@ -452,10 +452,16 @@ case "${1:-}" in
         if [ "$mode" = "blocked" ]; then
           printf '{"error":{"code":"agent_blocked","message":"waiting on approval"}}\n' >&2
           exit 1
+        elif [ "$mode" = "rejected" ]; then
+          printf '{"error":{"code":"pane_closed","message":"pane closed"}}\n' >&2
+          exit 1
         else
           printf '{"error":{"code":"agent_prompt_stalled","message":"prompt stalled"}}\n' >&2
           exit 1
         fi
+        ;;
+      read)
+        printf '\033[1m›\033[0m \033[2mAsk to do anything\033[0m\n  ? for shortcuts\n'
         ;;
     esac
     ;;
@@ -541,11 +547,12 @@ esac
     let passive_stdout = String::from_utf8_lossy(&passive_txt.stdout);
     assert!(!passive_stdout.contains("active check may start the patmat daemon"));
 
-    // 3. MF-19a: `ask --json` hitting `agent_prompt_stalled` (exit 7) and `agent_blocked` (exit 6)
+    // 3. MF-19a: `ask --json` hitting `pane_closed` (exit 6) and `agent_prompt_stalled` (exit 7)
     //    MUST include the durable `RequestRecord` in `"data"` alongside `"ok": false` and `"error"`.
+    //    (Run `rejected` before `stalled` because Phase 3 #39 pauses `db` after `delivery_unknown`.)
     for (mode, exp_exit, exp_code, exp_deliv) in [
+        ("rejected", 6, "delivery_failed", "failed"),
         ("stalled", 7, "delivery_unknown", "unknown"),
-        ("blocked", 6, "blocked", "failed"),
     ] {
         fs::write(sb.mock_state.join("prompt_mode"), mode).unwrap();
         let mut child = sb
@@ -585,6 +592,35 @@ esac
         assert_eq!(j["data"]["delivery"], exp_deliv);
         assert_eq!(j["data"]["to"]["pane_id"], "w1:p2");
     }
+
+    // Subsequent ask to paused `db` after `delivery_unknown` queues with `target_paused` (#39 AC4).
+    fs::write(sb.mock_state.join("prompt_mode"), "blocked").unwrap();
+    let mut paused_child = sb
+        .cmd(&["ask", "db", "-s", "mf19-paused", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("HERDR_SOCKET_PATH", sb.mock_state.join("herdr.sock"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        paused_child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"after unknown")
+            .unwrap();
+    }
+    drop(paused_child.stdin.take());
+    let paused_out = paused_child.wait_with_output().unwrap();
+    assert_eq!(paused_out.status.code(), Some(0));
+    let pj: Value = serde_json::from_slice(&paused_out.stdout).unwrap();
+    assert_eq!(pj["data"]["delivery"], "queued");
+    assert_eq!(pj["data"]["defer_reason"], "target_paused");
+    assert_eq!(pj["data"]["target_paused_reason"], "delivery_unknown");
 
     // 4. MF-19a: Parse errors across ALL JSON-capable CLI commands emit one structured JSON error
     //    on stdout regardless of whether `--json` appears BEFORE or AFTER the bad flag!

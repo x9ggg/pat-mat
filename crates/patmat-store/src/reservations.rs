@@ -1216,8 +1216,22 @@ impl Store {
             params![now_ms, instance_id],
         )
         .map_err(|e| store_err(ErrorCode::StoreFailure, format!("end_instance: {e}")))?;
-        let archived =
+        let mut archived =
             turns::close_open_turns_for_child_in_tx(&tx, self.schema_version, instance_id, now_ms)?;
+        let answered_ms = crate::retention_days_to_ms(self.retention.answered_ask_days);
+        let mut ended_queued = crate::queue::terminate_queued_items_for_ended_target_in_tx(
+            &tx,
+            self.schema_version,
+            instance_id,
+            "target_gone",
+            answered_ms,
+            now_ms,
+        )?;
+        for id in ended_queued.drain(..) {
+            if !archived.contains(&id) {
+                archived.push(id);
+            }
+        }
         let _ = release_reservation_for_child_in_tx(&tx, self.schema_version, instance_id, now_ms)?;
         tx.commit().map_err(|e| {
             store_err(
@@ -1261,12 +1275,26 @@ impl Store {
         )
         .map_err(|e| store_err(ErrorCode::StoreFailure, format!("end child instance: {e}")))?;
 
-        let archived = turns::close_open_turns_for_child_in_tx(
+        let mut archived = turns::close_open_turns_for_child_in_tx(
             &tx,
             self.schema_version,
             child_instance_id,
             now_ms,
         )?;
+        let answered_ms = crate::retention_days_to_ms(self.retention.answered_ask_days);
+        let mut ended_queued = crate::queue::terminate_queued_items_for_ended_target_in_tx(
+            &tx,
+            self.schema_version,
+            child_instance_id,
+            "target_gone",
+            answered_ms,
+            now_ms,
+        )?;
+        for id in ended_queued.drain(..) {
+            if !archived.contains(&id) {
+                archived.push(id);
+            }
+        }
         let _ = release_reservation_for_child_in_tx(
             &tx,
             self.schema_version,

@@ -1457,8 +1457,15 @@ fn mf2_progress_projection_syncs_on_all_transitions_and_requires_human_waiting_o
     assert_eq!(host_tokens_for(&pane)["waiting_on"], "none");
 
     // 5. `peek(blocked approval)` -> `stop --abandon` immediately updates projection to `T2 · abandoned`, `wait:none`.
+    let _ = fs::remove_file(sb.mock_state.join(format!("screen_{pane}")));
+    sb.set_herdr_status(&pane, "idle", true);
     let ask2 = sb.run_with_stdin(&["ask", "mf2-child", "--json"], &lead, "Turn 2 work.\n");
     assert_eq!(ask2.status.code(), Some(0));
+    fs::write(
+        sb.mock_state.join(format!("screen_{pane}")),
+        &approval_screen,
+    )
+    .unwrap();
     sb.set_herdr_status(&pane, "blocked", true);
     let _ = sb.run_no_stdin(&["peek", "mf2-child", "--json"], &lead);
     assert_eq!(
@@ -1489,6 +1496,7 @@ fn mf2_progress_projection_syncs_on_all_transitions_and_requires_human_waiting_o
 
     // 6. `awaiting_reply` -> `steer` immediately updates projection to active/working (`wait:child`),
     //    and `reply` immediately updates projection to `T3 · answered` (`wait:none`) BEFORE any `who`!
+    let _ = fs::remove_file(sb.mock_state.join(format!("screen_{pane}")));
     sb.set_herdr_status(&pane, "idle", true);
     let ask3 = sb.run_with_stdin(&["ask", "mf2-child", "--json"], &lead, "Turn 3 work.\n");
     assert_eq!(ask3.status.code(), Some(0));

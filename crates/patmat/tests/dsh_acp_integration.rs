@@ -2858,22 +2858,43 @@ fn b1_queue_edge_cases_full_ttl_blocked_replacement_and_target_busy_fail_fast() 
     );
     let a_txt = busy_ask["result"]["assistant_text"].as_str().unwrap_or("");
     assert!(
-        a_txt.contains("in-flight") || a_txt.contains("busy") || a_txt.contains("failed"),
-        "expected deterministic busy failure in ask result: {a_txt}"
+        a_txt.contains("Queued ask") && a_txt.contains("target_working"),
+        "Phase 3 #39: ask against busy target must queue immediately with target_working: {a_txt}"
     );
-    // Wait for `dsh-r` to finish its SLOW turn.
-    let dl_r = Instant::now() + Duration::from_secs(5);
+    // Wait for `dsh-r` to finish its SLOW turn AND drain the queued ask + reply, so both peers
+    // return cleanly to idle before scenario 3.
+    let dl_r = Instant::now() + Duration::from_secs(8);
+    let mut saw_tok_busy_reply = false;
     while Instant::now() < dl_r {
         let ev_r = sb.rpc(
             "selftest",
             "selftest",
             json!({ "action": "dsh_events", "host": "herdr", "endpoint": sock, "pane_id": pane_r }),
         );
-        if ev_r["result"]["status"] == "idle" {
+        let ev_a = sb.rpc(
+            "selftest",
+            "selftest",
+            json!({ "action": "dsh_events", "host": "herdr", "endpoint": sock, "pane_id": pane_a }),
+        );
+        if ev_a["result"]["assistant_text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("TOK_TGT_BUSY")
+        {
+            saw_tok_busy_reply = true;
+        }
+        if saw_tok_busy_reply
+            && ev_r["result"]["status"] == "idle"
+            && ev_a["result"]["status"] == "idle"
+        {
             break;
         }
         thread::sleep(Duration::from_millis(60));
     }
+    assert!(
+        saw_tok_busy_reply,
+        "queued ask against busy dsh-r must auto-deliver and reply once dsh-r finishes SLOW turn"
+    );
 
     // 3. Instance replacement while notification is queued: hold `dsh-a` busy 2500ms after ask,
     //    confirm notification is `pending`, then replace `dsh-a` with a NEW `dsh_launch` on `pane_a`!

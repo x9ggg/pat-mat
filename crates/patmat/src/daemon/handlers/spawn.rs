@@ -2042,6 +2042,10 @@ fn deliver_initial_prompt_turn1(
             turn_state: turn_state_opt,
             terminal_outcome: None,
             result_status: None,
+            queue_state: None,
+            defer_reason: None,
+            last_attempt_at: None,
+            target_paused_reason: None,
         };
 
         let ask_outcome_json = match stage_err.as_ref() {

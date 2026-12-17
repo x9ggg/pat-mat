@@ -255,7 +255,14 @@ case "${1:-}" in
         esac
         ;;
       read)
-        cat "$state/screen" 2>/dev/null || true
+        target=$1
+        if [ -f "$state/screen_${target}" ]; then
+          cat "$state/screen_${target}"
+        elif [ -f "$state/screen" ]; then
+          cat "$state/screen"
+        else
+          printf '────────────────────────────────────────\n\033[1m›\033[0m \033[2mAsk to do anything\033[0m\n────────────────────────────────────────\n  ? for shortcuts\n'
+        fi
         ;;
       send-keys)
         target=$1
