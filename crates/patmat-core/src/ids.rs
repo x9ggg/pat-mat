@@ -39,6 +39,8 @@ pub enum IdKind {
     Reservation,
     /// `prm_` short-lived one-time blocking-prompt credential (Phase 2 #30; RAM-only).
     Prompt,
+    /// `rly_` ephemeral private file-relay request identifier (Phase 3 #48).
+    Relay,
 }
 
 impl IdKind {
@@ -52,6 +54,7 @@ impl IdKind {
             IdKind::Conversation => "v_",
             IdKind::Reservation => "res_",
             IdKind::Prompt => "prm_",
+            IdKind::Relay => "rly_",
         }
     }
 }

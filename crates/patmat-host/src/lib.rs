@@ -16,6 +16,7 @@ use patmat_core::readiness::{StartupIdentityStage, StartupReadinessKind};
 use patmat_core::screen::{
     InputState, ScreenAssessment, ScreenPromptKind, assess_screen, assess_screen_for_host,
 };
+use patmat_core::transport::HostRelayPolicy;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -423,6 +424,12 @@ pub trait HostAdapter: Send + Sync {
         peer_pid: Option<u32>,
         now_ms: i64,
     ) -> HostResult<CallerEvidence>;
+
+    /// Query the live host's explicit private file-relay policy for `claims`, if advertised
+    /// (Issue #48, Q8). Defaults to [`HostRelayPolicy::Unspecified`].
+    fn private_relay_policy(&self, _claims: &CallerClaims) -> HostRelayPolicy {
+        HostRelayPolicy::Unspecified
+    }
 
     fn update_card(&self, _target: &VerifiedInstance, _card: &CardPatch) -> HostResult<HostAgent> {
         Err(PatmatError::new(

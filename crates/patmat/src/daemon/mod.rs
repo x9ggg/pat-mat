@@ -3,8 +3,10 @@
 
 pub mod dsh;
 pub mod handlers;
+pub mod http;
 pub mod queue;
 pub mod reattach;
+pub mod relay;
 pub mod state;
 
 use std::fs;
@@ -444,31 +446,6 @@ pub fn run_foreground_with_options(opts: DaemonRunOptions) -> Result<(), PatmatE
     // SHA-256 hashing under CPU/disk contention.
     let (binary_path, binary_sha256) = current_binary_identity();
 
-    // 5. Bind listener socket with mode 0600 (rulings Q6, Q9 step 8).
-    let listener = UnixListener::bind(&paths.socket_path).map_err(|e| {
-        PatmatError::new(
-            ErrorCode::DaemonUnavailable,
-            format!("failed to bind {}: {e}", paths.socket_path.display()),
-        )
-        .with_stage("daemon")
-    })?;
-    fs::set_permissions(&paths.socket_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
-        let _ = fs::remove_file(&paths.socket_path);
-        PatmatError::new(
-            ErrorCode::DaemonUnavailable,
-            format!("failed to chmod 0600 {}: {e}", paths.socket_path.display()),
-        )
-        .with_stage("daemon")
-    })?;
-    listener.set_nonblocking(true).map_err(|e| {
-        let _ = fs::remove_file(&paths.socket_path);
-        PatmatError::new(
-            ErrorCode::DaemonUnavailable,
-            format!("failed to configure listener: {e}"),
-        )
-        .with_stage("daemon")
-    })?;
-
     let daemon_id = format_id(IdKind::Daemon, random_16());
     let queue_resume_paused = queue_resume_gate.is_some();
     let state = Arc::new(
@@ -493,6 +470,126 @@ pub fn run_foreground_with_options(opts: DaemonRunOptions) -> Result<(), PatmatE
         state.queue.resume_unpaused_targets(&state);
     }
 
+    // 4b. Initialize optional host-permitted private file-relay & loopback-only HTTP entry BEFORE
+    //     binding the primary IPC socket so `relay.json`, `loopback.token`, and `loopback.addr`
+    //     are guaranteed published the instant `patmat daemon start` succeeds.
+    let relay_handle = match relay::start_private_relay_server(
+        Arc::clone(&state),
+        startup_cfg.relay.clone(),
+        daemon_log.clone(),
+    ) {
+        Ok(h) => h,
+        Err(err) => {
+            state.record_last_error(LastDaemonError::redacted(
+                now_utc_ms(),
+                err.code.as_str(),
+                Some("relay".to_string()),
+                Some("relay_start".to_string()),
+                "private file-relay failed to start and remains disabled",
+                Some(
+                    "Check `[relay]` settings and runtime directory permissions (`0700`)."
+                        .to_string(),
+                ),
+            ));
+            append_redacted_log(
+                &daemon_log,
+                true,
+                &RedactedLogEntry {
+                    direction: "internal",
+                    method: "relay_start",
+                    request_id: None,
+                    operation_id: None,
+                    host: None,
+                    stage: Some("relay"),
+                    error_code: Some(err.code.as_str()),
+                    duration_ms: None,
+                    byte_count: None,
+                },
+            );
+            None
+        }
+    };
+
+    let http_handle = match http::start_loopback_http_server(
+        Arc::clone(&state),
+        startup_cfg.network.clone(),
+        daemon_log.clone(),
+    ) {
+        Ok(h) => h,
+        Err(err) => {
+            state.record_last_error(LastDaemonError::redacted(
+                now_utc_ms(),
+                err.code.as_str(),
+                Some("loopback_http".to_string()),
+                Some("loopback_http_start".to_string()),
+                "loopback HTTP entry failed to start and remains disabled",
+                Some(
+                    "Check `[network]` loopback bind address and runtime directory permissions."
+                        .to_string(),
+                ),
+            ));
+            append_redacted_log(
+                &daemon_log,
+                true,
+                &RedactedLogEntry {
+                    direction: "internal",
+                    method: "loopback_http_start",
+                    request_id: None,
+                    operation_id: None,
+                    host: None,
+                    stage: Some("loopback_http"),
+                    error_code: Some(err.code.as_str()),
+                    duration_ms: None,
+                    byte_count: None,
+                },
+            );
+            None
+        }
+    };
+
+    // 5. Bind listener socket with mode 0600 (rulings Q6, Q9 step 8).
+    let bind_res: Result<UnixListener, PatmatError> = (|| {
+        let listener = UnixListener::bind(&paths.socket_path).map_err(|e| {
+            PatmatError::new(
+                ErrorCode::DaemonUnavailable,
+                format!("failed to bind {}: {e}", paths.socket_path.display()),
+            )
+            .with_stage("daemon")
+        })?;
+        fs::set_permissions(&paths.socket_path, fs::Permissions::from_mode(0o600)).map_err(
+            |e| {
+                let _ = fs::remove_file(&paths.socket_path);
+                PatmatError::new(
+                    ErrorCode::DaemonUnavailable,
+                    format!("failed to chmod 0600 {}: {e}", paths.socket_path.display()),
+                )
+                .with_stage("daemon")
+            },
+        )?;
+        listener.set_nonblocking(true).map_err(|e| {
+            let _ = fs::remove_file(&paths.socket_path);
+            PatmatError::new(
+                ErrorCode::DaemonUnavailable,
+                format!("failed to configure listener: {e}"),
+            )
+            .with_stage("daemon")
+        })?;
+        Ok(listener)
+    })();
+    let listener = match bind_res {
+        Ok(l) => l,
+        Err(err) => {
+            state.request_stop_with_reason(DaemonStopReason::CrashOrUnclean);
+            if let Some(h) = relay_handle {
+                h.shutdown();
+            }
+            if let Some(h) = http_handle {
+                h.shutdown();
+            }
+            return Err(err);
+        }
+    };
+
     let running_record = ServiceLifecycleRecord {
         generation,
         state: ServiceRunState::Running,
@@ -508,7 +605,7 @@ pub fn run_foreground_with_options(opts: DaemonRunOptions) -> Result<(), PatmatE
         paused_by_manual_stop: false,
         login_session_id: login_session_id.clone(),
         preserved_exec_handles: state.preserved_exec_handle_count(),
-        last_error: initial_last_error,
+        last_error: state.last_error(),
         ..ServiceLifecycleRecord::default()
     };
     let _ = ServiceStateStore::save_atomic(&paths, &running_record);
@@ -628,6 +725,12 @@ pub fn run_foreground_with_options(opts: DaemonRunOptions) -> Result<(), PatmatE
         thread::sleep(Duration::from_millis(10));
     }
     drop(listener);
+    if let Some(h) = relay_handle {
+        h.shutdown();
+    }
+    if let Some(h) = http_handle {
+        h.shutdown();
+    }
     if paths.verify_socket_path_safe().is_ok() {
         let _ = fs::remove_file(&paths.socket_path);
     }

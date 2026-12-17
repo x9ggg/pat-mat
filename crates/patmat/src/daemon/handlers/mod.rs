@@ -28,10 +28,12 @@ use std::os::unix::io::RawFd;
 use std::sync::Arc;
 
 use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_core::transport::TransportChannel;
 use patmat_proto::{ClientKind, Method, RpcError, RpcRequest, RpcResponse, rpc_code};
+use serde_json::Value;
 
 use crate::daemon::state::DaemonState;
-use crate::sys::PeerCreds;
+use crate::sys::{PeerCreds, PeerDisconnectProbe};
 
 /// Strict Phase 1 + Phase 2 RPC allowlist for `ClientKind::ManageCli | ClientKind::ManageMcp`
 /// connections: ordinary collaboration and sub-agent lifecycle RPCs (`me`, `who`, `card`, `ask`,
@@ -55,7 +57,57 @@ fn is_allowed_for_management_client(method: Method) -> bool {
     )
 }
 
-/// Dispatch a post-`hello` RPC request to the owning handler module.
+/// Strict positive allowlist for restricted clients using private file-relay (Issue #48, ADR 0005):
+/// - ONLY ordinary `ClientKind::Cli` or `ClientKind::Mcp` (NEVER `ManageCli`, `ManageMcp`, `Selftest`).
+/// - ONLY ordinary collaboration & already-permitted parent/child operations.
+/// - NEVER management RPCs, NEVER `get_result` carrying management `auth`, NEVER `daemon_stop` or `selftest`.
+pub fn is_allowed_on_private_relay(method: Method, params: &Value, client_kind: ClientKind) -> bool {
+    if !matches!(client_kind, ClientKind::Cli | ClientKind::Mcp | ClientKind::Doctor) {
+        return false;
+    }
+    if params.get("auth").is_some() {
+        return false;
+    }
+    matches!(
+        method,
+        Method::Me
+            | Method::Who
+            | Method::Card
+            | Method::Ask
+            | Method::Reply
+            | Method::Tell
+            | Method::GetResult
+            | Method::Spawn
+            | Method::Steer
+            | Method::Stop
+            | Method::Dismiss
+            | Method::ReleaseReservation
+            | Method::Peek
+            | Method::Answer
+            | Method::Presets
+            | Method::Doctor
+    )
+}
+
+/// Strict positive allowlist for the optional loopback-only network entry (Issue #48, ADR 0005):
+/// - NEVER allows management clients, management operations, management sessions, `daemon_stop`,
+///   or `selftest` (global management strictly requires direct kernel-verifiable local IPC).
+/// - Shares the exact same daemon ordinary caller verification & authorization judgment as IPC/MCP.
+pub fn is_allowed_on_loopback_http(method: Method, params: &Value, client_kind: ClientKind) -> bool {
+    if matches!(
+        client_kind,
+        ClientKind::ManageCli | ClientKind::ManageMcp | ClientKind::Selftest
+    ) {
+        return false;
+    }
+    if params.get("auth").is_some() {
+        return false;
+    }
+    matches!(method, Method::Ping | Method::DaemonStatus)
+        || is_allowed_on_private_relay(method, params, client_kind)
+}
+
+/// Dispatch a post-`hello` RPC request arriving over direct local IPC.
 pub fn dispatch(
     state: &Arc<DaemonState>,
     client_kind: ClientKind,
@@ -64,7 +116,51 @@ pub fn dispatch(
     peer_fd: RawFd,
     req: RpcRequest,
 ) -> RpcResponse {
+    dispatch_on_transport(
+        state,
+        client_kind,
+        ipc_conn_id,
+        peer,
+        &PeerDisconnectProbe::SocketFd(peer_fd),
+        TransportChannel::DirectIpc,
+        req,
+    )
+}
+
+/// Unified transport-aware RPC dispatch enforcing shared authorization rules across Direct IPC,
+/// Private File-Relay, and Loopback HTTP (Issue #48; ADR 0005).
+pub fn dispatch_on_transport(
+    state: &Arc<DaemonState>,
+    client_kind: ClientKind,
+    ipc_conn_id: u64,
+    peer: PeerCreds,
+    disconnect: &PeerDisconnectProbe,
+    transport: TransportChannel,
+    req: RpcRequest,
+) -> RpcResponse {
     let Some(method) = Method::parse(&req.method) else {
+        // On non-direct transports, explicitly deny any management operation name (including
+        // Phase 3 management tools not yet wired as standalone RPCs) with `not_authorized`
+        // so probing management capabilities over relay/loopback always gets a crisp denial.
+        if !transport.allows_management()
+            && (patmat_proto::ManagementOperation::from_tool_name(&req.method).is_some()
+                || req.method.starts_with("manage_"))
+        {
+            return RpcResponse::err(
+                req.id,
+                RpcError::application(
+                    &PatmatError::new(
+                        ErrorCode::NotAuthorized,
+                        format!(
+                            "management capability '{}' is forbidden over {}; global management requires a direct verifiable local IPC connection.",
+                            req.method,
+                            transport.as_str()
+                        ),
+                    )
+                    .with_stage("auth"),
+                ),
+            );
+        }
         return RpcResponse::err(
             req.id,
             RpcError::new(
@@ -73,6 +169,44 @@ pub fn dispatch(
             ),
         );
     };
+
+    match transport {
+        TransportChannel::DirectIpc => {}
+        TransportChannel::PrivateFileRelay => {
+            if !is_allowed_on_private_relay(method, &req.params, client_kind) {
+                return RpcResponse::err(
+                    req.id,
+                    RpcError::application(
+                        &PatmatError::new(
+                            ErrorCode::NotAuthorized,
+                            format!(
+                                "method '{}' is not permitted over private file-relay; global management, management sessions, and daemon control strictly require direct verifiable IPC.",
+                                method.as_str()
+                            ),
+                        )
+                        .with_stage("auth"),
+                    ),
+                );
+            }
+        }
+        TransportChannel::LoopbackHttp => {
+            if !is_allowed_on_loopback_http(method, &req.params, client_kind) {
+                return RpcResponse::err(
+                    req.id,
+                    RpcError::application(
+                        &PatmatError::new(
+                            ErrorCode::NotAuthorized,
+                            format!(
+                                "method '{}' is not permitted over loopback network entry; global management, management sessions, and daemon control strictly require direct verifiable IPC.",
+                                method.as_str()
+                            ),
+                        )
+                        .with_stage("auth"),
+                    ),
+                );
+            }
+        }
+    }
 
     if matches!(client_kind, ClientKind::ManageCli | ClientKind::ManageMcp)
         && !is_allowed_for_management_client(method)
@@ -109,16 +243,29 @@ pub fn dispatch(
             if matches!(client_kind, ClientKind::ManageCli | ClientKind::ManageMcp)
                 || req.params.get("auth").is_some()
             {
+                let Some(raw_fd) = disconnect.raw_socket_fd() else {
+                    return RpcResponse::err(
+                        req.id,
+                        RpcError::application(
+                            &PatmatError::new(
+                                ErrorCode::AuthDenied,
+                                "management get_result requires a direct verifiable IPC connection",
+                            )
+                            .with_stage("auth"),
+                        ),
+                    );
+                };
                 manage::handle_manage_get_result(
                     state,
                     client_kind,
                     ipc_conn_id,
                     peer,
-                    peer_fd,
+                    raw_fd,
+                    transport,
                     req.params,
                 )
             } else {
-                get_result::handle_get_result(state, client_kind, peer, peer_fd, req.params)
+                get_result::handle_get_result(state, client_kind, peer, disconnect, req.params)
             }
         }
         Method::Tell => tell::handle_tell(state, client_kind, peer, req.params),
@@ -133,34 +280,83 @@ pub fn dispatch(
         Method::Answer => answer::handle_answer(state, client_kind, peer, req.params),
         Method::Presets => presets::handle_presets(state, client_kind, peer, req.params),
         Method::Doctor => doctor::handle_doctor(state, client_kind, peer, req.params),
-        Method::ManageAuthorize => {
-            manage::handle_manage_authorize(state, client_kind, ipc_conn_id, peer, req.params)
-        }
-        Method::ManagePair => {
-            manage::handle_manage_pair(state, client_kind, ipc_conn_id, peer, req.params)
-        }
-        Method::ManageUpgrade => {
-            manage::handle_manage_upgrade(state, client_kind, ipc_conn_id, peer, req.params)
-        }
-        Method::ManageConnections => {
-            manage::handle_manage_connections(state, client_kind, ipc_conn_id, peer, req.params)
-        }
-        Method::ManageRevoke => {
-            manage::handle_manage_revoke(state, client_kind, ipc_conn_id, peer, req.params)
-        }
-        Method::ListAgents => {
-            manage::handle_list_agents(state, client_kind, ipc_conn_id, peer, req.params)
-        }
-        Method::AskAgent => {
-            manage::handle_ask_agent(state, client_kind, ipc_conn_id, peer, req.params)
-        }
-        Method::Selftest => crate::daemon::dsh::handle_selftest_dsh_rpc(
+        Method::ManageAuthorize => manage::handle_manage_authorize(
             state,
             client_kind,
+            ipc_conn_id,
             peer,
-            peer_fd,
+            transport,
             req.params,
         ),
+        Method::ManagePair => manage::handle_manage_pair(
+            state,
+            client_kind,
+            ipc_conn_id,
+            peer,
+            transport,
+            req.params,
+        ),
+        Method::ManageUpgrade => manage::handle_manage_upgrade(
+            state,
+            client_kind,
+            ipc_conn_id,
+            peer,
+            transport,
+            req.params,
+        ),
+        Method::ManageConnections => manage::handle_manage_connections(
+            state,
+            client_kind,
+            ipc_conn_id,
+            peer,
+            transport,
+            req.params,
+        ),
+        Method::ManageRevoke => manage::handle_manage_revoke(
+            state,
+            client_kind,
+            ipc_conn_id,
+            peer,
+            transport,
+            req.params,
+        ),
+        Method::ListAgents => manage::handle_list_agents(
+            state,
+            client_kind,
+            ipc_conn_id,
+            peer,
+            transport,
+            req.params,
+        ),
+        Method::AskAgent => manage::handle_ask_agent(
+            state,
+            client_kind,
+            ipc_conn_id,
+            peer,
+            transport,
+            req.params,
+        ),
+        Method::Selftest => {
+            let Some(raw_fd) = disconnect.raw_socket_fd() else {
+                return RpcResponse::err(
+                    req.id,
+                    RpcError::application(
+                        &PatmatError::new(
+                            ErrorCode::AuthDenied,
+                            "selftest requires a direct verifiable IPC connection",
+                        )
+                        .with_stage("auth"),
+                    ),
+                );
+            };
+            crate::daemon::dsh::handle_selftest_dsh_rpc(
+                state,
+                client_kind,
+                peer,
+                raw_fd,
+                req.params,
+            )
+        }
     };
 
     match result {
