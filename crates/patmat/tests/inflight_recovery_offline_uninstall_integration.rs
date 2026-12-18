@@ -479,7 +479,12 @@ if (args[0] === "agent" && args[1] === "read") {
     process.stderr.write(`{"error":"forbidden_dsh_read_screen"}\n`);
     process.exit(99);
   }
-  process.stdout.write("\x1b[1m›\x1b[0m \x1b[2mAsk to do anything\x1b[0m\n  ? for shortcuts\n");
+  const screenPath = path.join(stateDir, `screen_${target.replace(/[:/]/g, "_")}.txt`);
+  if (fs.existsSync(screenPath)) {
+    process.stdout.write(fs.readFileSync(screenPath, "utf8"));
+  } else {
+    process.stdout.write("\x1b[1m›\x1b[0m \x1b[2mAsk to do anything\x1b[0m\n  ? for shortcuts\n");
+  }
   process.exit(0);
 }
 if (args[0] === "agent" && (args[1] === "prompt" || args[1] === "send-keys")) {
@@ -618,6 +623,17 @@ process.stdout.write("{}\n");
                 }
             }
         });
+    }
+
+    fn set_herdr_screen(&self, pane_id: &str, text: Option<&str>) {
+        let fname = format!("screen_{}.txt", pane_id.replace([':', '/'], "_"));
+        let p = self.mock_state.join(fname);
+        match text {
+            Some(content) => fs::write(p, content).unwrap(),
+            None => {
+                let _ = fs::remove_file(p);
+            }
+        }
     }
 
     fn remove_herdr_agent(&self, pane_id: &str) {
@@ -3973,4 +3989,284 @@ fn fix05_incomplete_wal_truncated_and_overflow_block_uninstall_and_arm_conservat
         over_gate.max_paused_queue_seq, None,
         "WAL snapshot overflow MUST arm conservative full-pause gate (cutoff=None), NEVER stale main DB cutoff 1"
     );
+}
+
+#[test]
+fn fix10_uninstall_reinstall_notification_cutoff_gate_and_empty_cutoff_pass_through() {
+    use patmat_store::Store;
+
+    // ------------------------------------------------------------------------
+    // Part A: Non-empty pending notification cutoff (`max_paused_notification_seq = Some(N)`)
+    // - Old pending notification (`seq <= N`) stays gated (0 host prompts) across
+    //   uninstall -> reinstall -> daemon restart EVEN after requester draft clears!
+    // - New notification (`seq > N`) created after restart delivers immediately WITHOUT confirm!
+    // - `resume-queue --dry-run` previews `resumed_notification_count == 1` with 0 host prompts!
+    // - `resume-queue --confirm` releases and delivers old notification EXACTLY ONCE!
+    // ------------------------------------------------------------------------
+    {
+        let sb = Recovery46Sandbox::new();
+        sb.add_herdr_agent("w1:p2", "req-a", "claude", "idle", "req-a-sess", "tab-2");
+        sb.add_herdr_agent("w1:p3", "rep-a", "codex", "idle", "rep-a-sess", "tab-3");
+        assert!(sb.run_cli(&["install", "--json"], None).status.success());
+        sb.start_daemon();
+
+        let old_ask = parse_json_stdout(&sb.run_herdr(
+            "w1:p2",
+            &["ask", "rep-a", "-s", "Old pending notif", "--json"],
+            Some("Old ask before uninstall"),
+        ));
+        assert_eq!(old_ask["ok"], true, "old ask failed: {old_ask}");
+        let old_ask_id = old_ask["data"]["id"].as_str().unwrap().to_string();
+
+        // Hold `req-a` (`w1:p2`) with an unsent draft so reply notification stays `pending`.
+        sb.set_herdr_screen(
+            "w1:p2",
+            Some("› draft holding old notification pending\n  ? for shortcuts\n"),
+        );
+        let old_rep = parse_json_stdout(&sb.run_herdr(
+            "w1:p3",
+            &["reply", &old_ask_id, "--json"],
+            Some("Old reply deferred before uninstall"),
+        ));
+        assert_eq!(old_rep["ok"], true, "old reply failed: {old_rep}");
+        assert_eq!(old_rep["data"]["notification"], "pending");
+        assert_eq!(sb.deliveries_for_pane("w1:p2").len(), 0);
+
+        let old_notif_seq: i64 = {
+            let ro = Store::open_readonly(&sb.state_dir).unwrap();
+            ro.connection()
+                .query_row(
+                    "SELECT seq FROM notification_jobs WHERE task_id = ?1 AND notification_kind = 'success' AND revision_seq = 1",
+                    [&old_ask_id],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert!(old_notif_seq >= 1);
+
+        // Uninstall with `--continue-with-active-work` -> captures `max_paused_notification_seq = Some(old_notif_seq)`.
+        let un_out = sb.run_cli(&["uninstall", "--continue-with-active-work", "--json"], None);
+        assert_eq!(
+            un_out.status.code(),
+            Some(0),
+            "uninstall --continue-with-active-work failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&un_out.stdout),
+            String::from_utf8_lossy(&un_out.stderr)
+        );
+        let gate_path = sb.state_dir.join("queue-resume-gate.json");
+        let gate: QueueResumeGateRecord =
+            serde_json::from_str(&fs::read_to_string(&gate_path).unwrap()).unwrap();
+        assert!(gate.paused);
+        assert_eq!(gate.max_paused_notification_seq, Some(old_notif_seq));
+        assert_eq!(gate.pending_notification_count, Some(1));
+
+        // Clear draft BEFORE reinstall & restart so `w1:p2` is completely `idle` + empty screen!
+        sb.set_herdr_screen("w1:p2", None);
+        assert!(sb.run_cli(&["install", "--json"], None).status.success());
+        sb.start_daemon_login_autostart("login-fix10-notif-gate-a");
+
+        // Old notification (`seq <= old_notif_seq`) MUST stay gated (0 host prompts)!
+        thread::sleep(Duration::from_millis(350));
+        assert_eq!(
+            sb.deliveries_for_pane("w1:p2")
+                .iter()
+                .filter(|d| d["text"].as_str().is_some_and(|t| t.contains(&old_ask_id)))
+                .count(),
+            0,
+            "gated old pending notification MUST NOT auto-deliver after reinstall"
+        );
+
+        // New ask + reply AFTER cutoff (`seq > old_notif_seq`) MUST deliver immediately WITHOUT confirm!
+        let new_ask = parse_json_stdout(&sb.run_herdr(
+            "w1:p2",
+            &["ask", "rep-a", "-s", "Post-reinstall new notif", "--json"],
+            Some("New ask after reinstall"),
+        ));
+        assert_eq!(new_ask["ok"], true, "new ask failed: {new_ask}");
+        let new_ask_id = new_ask["data"]["id"].as_str().unwrap().to_string();
+        let new_rep = parse_json_stdout(&sb.run_herdr(
+            "w1:p3",
+            &["reply", &new_ask_id, "--json"],
+            Some("New reply delivers without confirm"),
+        ));
+        assert_eq!(new_rep["ok"], true, "new reply failed: {new_rep}");
+        assert_eq!(
+            new_rep["data"]["notification"], "delivered",
+            "new notification above cutoff MUST deliver immediately without confirm: {new_rep}"
+        );
+        assert_eq!(
+            sb.deliveries_for_pane("w1:p2")
+                .iter()
+                .filter(|d| d["text"].as_str().is_some_and(|t| t.contains(&new_ask_id)))
+                .count(),
+            1
+        );
+        // Old notification STILL has 0 deliveries!
+        assert_eq!(
+            sb.deliveries_for_pane("w1:p2")
+                .iter()
+                .filter(|d| d["text"].as_str().is_some_and(|t| t.contains(&old_ask_id)))
+                .count(),
+            0
+        );
+
+        // Preview `resume-queue --dry-run` (CLI + raw daemon IPC) shows gate paused with 1 gated
+        // notification and sends 0 host prompts!
+        let preview = parse_json_stdout(&sb.run_cli(
+            &["daemon", "resume-queue", "--dry-run", "--json"],
+            None,
+        ));
+        assert_eq!(preview["ok"], true, "resume-queue --dry-run failed: {preview}");
+        assert_eq!(preview["data"]["confirmed"], false);
+        assert_eq!(preview["data"]["queue_resume_gate"]["paused"], true);
+        let ipc_preview: Value = {
+            use patmat_proto::{MAX_FRAME_BYTES, PROTO_VERSION, read_frame, write_frame};
+            use std::io::BufWriter;
+            use std::os::unix::net::UnixStream;
+            let stream = UnixStream::connect(&sb.socket_path).unwrap();
+            let mut r = BufReader::new(stream.try_clone().unwrap());
+            let mut w = BufWriter::new(stream);
+            let hello = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "hello",
+                "params": {"proto": PROTO_VERSION, "client_version": "0.1.0", "client_kind": "cli"}
+            });
+            write_frame(&mut w, &serde_json::to_vec(&hello).unwrap()).unwrap();
+            let _ = read_frame(&mut r, MAX_FRAME_BYTES).unwrap().unwrap();
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "daemon_resume_queue",
+                "params": {"confirm": false}
+            });
+            write_frame(&mut w, &serde_json::to_vec(&req).unwrap()).unwrap();
+            serde_json::from_slice(&read_frame(&mut r, MAX_FRAME_BYTES).unwrap().unwrap()).unwrap()
+        };
+        assert_eq!(
+            ipc_preview["result"]["resumed_notification_count"], 1,
+            "daemon_resume_queue preview must report 1 gated notification: {ipc_preview}"
+        );
+        assert_eq!(
+            ipc_preview["result"]["resumed_notification_seqs"],
+            json!([old_notif_seq])
+        );
+        thread::sleep(Duration::from_millis(220));
+        assert_eq!(
+            sb.deliveries_for_pane("w1:p2")
+                .iter()
+                .filter(|d| d["text"].as_str().is_some_and(|t| t.contains(&old_ask_id)))
+                .count(),
+            0,
+            "resume-queue preview MUST NOT release gated notifications"
+        );
+
+        // Confirm `resume-queue --confirm` -> old notification drains and delivers EXACTLY ONCE!
+        let confirm = parse_json_stdout(&sb.run_cli(
+            &["daemon", "resume-queue", "--confirm", "--json"],
+            None,
+        ));
+        assert_eq!(confirm["ok"], true, "resume-queue --confirm failed: {confirm}");
+        assert_eq!(confirm["data"]["confirmed"], true);
+        assert_eq!(confirm["data"]["queue_resume_gate"]["paused"], false);
+
+        wait_until(
+            Duration::from_secs(6),
+            "old gated notification delivered after resume-queue --confirm",
+            || {
+                sb.deliveries_for_pane("w1:p2")
+                    .iter()
+                    .filter(|d| d["text"].as_str().is_some_and(|t| t.contains(&old_ask_id)))
+                    .count()
+                    == 1
+            },
+        );
+        thread::sleep(Duration::from_millis(220));
+        assert_eq!(
+            sb.deliveries_for_pane("w1:p2")
+                .iter()
+                .filter(|d| d["text"].as_str().is_some_and(|t| t.contains(&old_ask_id)))
+                .count(),
+            1,
+            "resumed old notification must deliver EXACTLY ONCE"
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // Part B: Confirmed empty notification cutoff (`max_paused_notification_seq = Some(0)`)
+    // - Queue has 1 old queued task (`max_paused_queue_seq = Some(N)`), while notification_jobs is
+    //   confirmed empty (`max_paused_notification_seq = Some(0)`, `pending_notification_count = Some(0)`).
+    // - After uninstall -> reinstall -> restart: old queued task stays paused, while a brand-new
+    //   notification delivers immediately WITHOUT requiring `resume-queue --confirm`!
+    // ------------------------------------------------------------------------
+    {
+        let sb = Recovery46Sandbox::new();
+        sb.add_herdr_agent("w1:p2", "req-b", "claude", "idle", "req-b-sess", "tab-2");
+        sb.add_herdr_agent("w1:p3", "rep-b", "codex", "idle", "rep-b-sess", "tab-3");
+        sb.add_herdr_agent("w1:p4", "busy-b", "claude", "working", "busy-b-sess", "tab-4");
+        assert!(sb.run_cli(&["install", "--json"], None).status.success());
+        sb.start_daemon();
+
+        // Enqueue 1 old queued ask targeting busy `w1:p4` (0 notifications in DB!).
+        let q_old = parse_json_stdout(&sb.run_herdr(
+            "w1:p2",
+            &["ask", "busy-b", "-s", "Queued before uninstall", "--json"],
+            Some("Old queued task"),
+        ));
+        assert_eq!(q_old["ok"], true, "queued ask failed: {q_old}");
+        assert_eq!(q_old["data"]["delivery"], "queued");
+
+        let un_out = sb.run_cli(&["uninstall", "--continue-with-active-work", "--json"], None);
+        assert_eq!(un_out.status.code(), Some(0));
+        let gate: QueueResumeGateRecord = serde_json::from_str(
+            &fs::read_to_string(sb.state_dir.join("queue-resume-gate.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(gate.paused);
+        assert!(gate.max_paused_queue_seq.unwrap_or(0) >= 1);
+        assert_eq!(
+            gate.max_paused_notification_seq,
+            Some(0),
+            "empty notification_jobs must arm confirmed-empty cutoff Some(0): {gate:?}"
+        );
+        assert_eq!(gate.pending_notification_count, Some(0));
+
+        // Make `busy-b` idle, reinstall, and start daemon via login-autostart.
+        sb.set_herdr_agent_status("w1:p4", "idle");
+        assert!(sb.run_cli(&["install", "--json"], None).status.success());
+        sb.start_daemon_login_autostart("login-fix10-notif-gate-b");
+
+        // Old queued task to `busy-b` stays gated (0 deliveries)!
+        thread::sleep(Duration::from_millis(250));
+        assert_eq!(sb.deliveries_for_pane("w1:p4").len(), 0);
+
+        // New ask + reply between `req-b` and `rep-b` has `notification_jobs.seq = 1 > 0` ->
+        // delivers immediately WITHOUT needing `resume-queue --confirm`!
+        let fresh_ask = parse_json_stdout(&sb.run_herdr(
+            "w1:p2",
+            &["ask", "rep-b", "-s", "Fresh after empty notif cutoff", "--json"],
+            Some("Fresh ask"),
+        ));
+        assert_eq!(fresh_ask["ok"], true, "fresh ask failed: {fresh_ask}");
+        let fresh_ask_id = fresh_ask["data"]["id"].as_str().unwrap().to_string();
+        let fresh_rep = parse_json_stdout(&sb.run_herdr(
+            "w1:p3",
+            &["reply", &fresh_ask_id, "--json"],
+            Some("Fresh reply passes empty cutoff"),
+        ));
+        assert_eq!(fresh_rep["ok"], true, "fresh reply failed: {fresh_rep}");
+        assert_eq!(
+            fresh_rep["data"]["notification"], "delivered",
+            "new notification after confirmed empty cutoff Some(0) MUST deliver without confirm: {fresh_rep}"
+        );
+        assert_eq!(
+            sb.deliveries_for_pane("w1:p2")
+                .iter()
+                .filter(|d| d["text"].as_str().is_some_and(|t| t.contains(&fresh_ask_id)))
+                .count(),
+            1
+        );
+        // Meanwhile old queued task to `busy-b` STILL remained paused!
+        assert_eq!(sb.deliveries_for_pane("w1:p4").len(), 0);
+    }
 }

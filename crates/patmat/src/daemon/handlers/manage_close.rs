@@ -41,7 +41,6 @@ use patmat_core::envelope::{
     format_sender_desc, render_target_closed_notification_envelope, sanitize_single_line,
 };
 use patmat_core::error::{ErrorCode, ErrorRecovery, PatmatError};
-use patmat_core::evidence::DeliveryState;
 use patmat_core::identity::{HostKind, Incarnation};
 use patmat_core::ids::{IdKind, is_id};
 use patmat_core::reattach::ExecutionOwnerKind;
@@ -49,7 +48,7 @@ use patmat_core::screen::{InputState, ScreenAssessment, ScreenPromptKind};
 use patmat_core::transport::TransportChannel;
 use patmat_host::herdr::{HERDR_SPAWN_TERMINAL_KIND, herdr_codex_spawn_terminal_incarnation};
 use patmat_host::{
-    DismissSpec, Envelope, HostAdapter, HostAddress, HostAgent, VerifiedInstance, WorkspaceSession,
+    DismissSpec, HostAdapter, HostAddress, HostAgent, VerifiedInstance, WorkspaceSession,
 };
 use patmat_proto::{
     ClientKind, CloseAffectedTaskOutcome, CloseAgentItemOutcome, CloseAgentParams,
@@ -57,8 +56,8 @@ use patmat_proto::{
     ManagementOperation, RpcError, SessionSummary, rpc_code,
 };
 use patmat_store::{
-    ClosedInstanceTerminationSummary, InstanceRecord, OperationReservation, SessionRecord,
-    SpawnRelationRecord, sha256_hex,
+    ClosedInstanceTerminationSummary, InstanceRecord, NotificationJobCasKey, NotificationKind,
+    OperationReservation, SessionRecord, SpawnRelationRecord, sha256_hex,
 };
 use serde_json::{Value, json};
 
@@ -70,8 +69,8 @@ use crate::daemon::handlers::manage::{
     discover_all_workspace_agents,
 };
 use crate::daemon::handlers::me::live_agent_matches_instance;
-use crate::daemon::handlers::reply::{self, NotifyOutcome};
 use crate::daemon::handlers::who::collect_preserved_live_panes;
+use crate::daemon::notifications::{self, NotificationOutcome};
 use crate::daemon::state::{
     CloseSnapshotConsumeCheck, CloseSnapshotConsumeOutcome, DaemonState,
     effective_close_snapshot_ttl_ms,
@@ -1146,7 +1145,6 @@ struct PendingOriginatorNotify {
     previous_state: String,
     actual_outcome: AffectedTaskOutcomeKind,
     detail: String,
-    is_tell_notice: bool,
 }
 
 fn collect_pending_notifies_from_termination(
@@ -1163,7 +1161,6 @@ fn collect_pending_notifies_from_termination(
         if !seen_ask_ids.insert(u.message_id.clone()) {
             continue;
         }
-        let is_tell = u.message_kind == "tell";
         out.push(PendingOriginatorNotify {
             task_id: u.message_id.clone(),
             kind: "delivery_unknown".into(),
@@ -1181,7 +1178,6 @@ fn collect_pending_notifies_from_termination(
                 "Target {} closed/exited ({close_reason}) while delivery of {} was unknown; original unknown evidence is preserved.",
                 target_address, u.message_id
             ),
-            is_tell_notice: is_tell,
         });
     }
     for t in &term.archived_turns {
@@ -1205,7 +1201,6 @@ fn collect_pending_notifies_from_termination(
                 "Sub-agent {} turn {} ended (exited: {close_reason}) without a reply.",
                 target_address, t.turn
             ),
-            is_tell_notice: false,
         });
     }
     for a in &term.exited_open_asks {
@@ -1229,14 +1224,12 @@ fn collect_pending_notifies_from_termination(
                 "Target {} ended ({close_reason}) before replying to {}.",
                 target_address, a.ask_id
             ),
-            is_tell_notice: false,
         });
     }
     for q in &term.terminated_queue_items {
         if !seen_ask_ids.insert(q.message_id.clone()) {
             continue;
         }
-        let is_tell = q.message_kind == "tell";
         out.push(PendingOriginatorNotify {
             task_id: q.message_id.clone(),
             kind: format!("queued_{}", q.message_kind),
@@ -1254,129 +1247,14 @@ fn collect_pending_notifies_from_termination(
                 "Target {} closed/exited ({close_reason}) before delivery of {}; confirmed not delivered.",
                 target_address, q.message_id
             ),
-            is_tell_notice: is_tell,
         });
     }
 }
 
-/// Deliver one-way system outcome notice to a live verified agent originator for a queued `tell`
-/// (`notices` table; no `asks` row). Caller MUST NOT hold any instance locks!
-fn deliver_tell_closed_notice_to_originator(
-    state: &Arc<DaemonState>,
-    item: &PendingOriginatorNotify,
-) -> String {
-    let (orig_sess, orig_inst) = {
-        let store = state.store();
-        let Ok(Some(inst)) = store.get_instance(&item.origin_id) else {
-            return "skipped".into();
-        };
-        if inst.ended_at.is_some() {
-            return "skipped".into();
-        }
-        let Ok(Some(sess)) = store.get_session(&inst.session_id) else {
-            return "skipped".into();
-        };
-        (sess, inst)
-    };
-
-    let target_desc = format_sender_desc(
-        &item.target_kind,
-        None,
-        state.exec_env.home.as_deref(),
-        &item.target_pane_id,
-    )
-    .unwrap_or_else(|_| item.target_pane_id.clone());
-    let Ok(rendered) = render_target_closed_notification_envelope(
-        &item.task_id,
-        &item.target_address,
-        &target_desc,
-        &item.subject,
-        item.actual_outcome.as_str(),
-        &item.detail,
-    ) else {
-        return "skipped".into();
-    };
-
-    let orig_lock = state.instance_locks.lock_for(&orig_inst.instance_id);
-    let _orig_guard = orig_lock.lock().unwrap_or_else(|e| e.into_inner());
-
-    {
-        let store = state.store();
-        let still_live = store
-            .get_instance(&orig_inst.instance_id)
-            .ok()
-            .flatten()
-            .is_some_and(|i| i.ended_at.is_none());
-        if !still_live {
-            return "skipped".into();
-        }
-    }
-
-    let orig_ws = WorkspaceSession {
-        host: orig_sess.host,
-        session_name: orig_sess.session_name.clone(),
-        endpoint: orig_sess.endpoint.clone(),
-        host_generation: orig_sess.host_generation.clone(),
-    };
-    let orig_addr = HostAddress {
-        session: orig_ws.clone(),
-        pane_id: orig_inst.pane_id.clone(),
-    };
-    let req_adapter = state.adapter(orig_sess.host);
-    let fresh_orig = match match dsh::inspect_if_dsh(state, &orig_addr) {
-        Some(res) => res,
-        None => req_adapter.inspect(&orig_addr, now_utc_ms()),
-    } {
-        Ok(a) => a,
-        Err(_) => return "skipped".into(),
-    };
-    let expected_inc = Incarnation {
-        kind: orig_inst.incarnation_kind.clone(),
-        value: orig_inst.incarnation_value.clone(),
-        source: String::new(),
-    };
-    let same_inc = fresh_orig
-        .incarnation
-        .as_ref()
-        .is_some_and(|inc| inc.kind == expected_inc.kind && inc.value == expected_inc.value);
-    if !fresh_orig.delivery_eligible || fresh_orig.kind != orig_inst.kind || !same_inc {
-        return "skipped".into();
-    }
-    if fresh_orig.status == "blocked" {
-        return "failed".into();
-    }
-
-    let verified_orig = VerifiedInstance {
-        instance_id: orig_inst.instance_id.clone(),
-        session: orig_ws,
-        pane_id: fresh_orig.pane_id.clone(),
-        kind: fresh_orig.kind.clone(),
-        incarnation: fresh_orig.incarnation.clone().unwrap_or(expected_inc),
-    };
-    let env = Envelope {
-        marker: rendered.marker,
-        text: rendered.text,
-        seq_before: fresh_orig
-            .raw
-            .get("state_change_seq")
-            .and_then(Value::as_i64),
-        target_label: orig_inst
-            .current_name
-            .clone()
-            .unwrap_or_else(|| orig_inst.pane_id.clone()),
-    };
-    match dsh::deliver_or_host(state, req_adapter, &verified_orig, &env) {
-        Ok(ev) => match ev.classification.delivery {
-            DeliveryState::Delivered => "delivered".into(),
-            DeliveryState::Failed => "failed".into(),
-            _ => "unknown".into(),
-        },
-        Err(_) => "failed".into(),
-    }
-}
-
-/// Deliver actual per-item outcome notifications to every affected originator AFTER all closed
-/// instance locks have been dropped!
+/// Deliver actual per-item `target_closed` outcome notifications to every affected originator
+/// AFTER all closed instance locks have been dropped, routing BOTH `ask` AND `tell` through
+/// `D/notifications.rs` so input protection, generation CAS, target pause isolation, and
+/// pre-reinstall notification gates apply uniformly (FIX-10.5/10.6)!
 fn deliver_close_originator_notifications(
     state: &Arc<DaemonState>,
     pending: Vec<PendingOriginatorNotify>,
@@ -1387,53 +1265,53 @@ fn deliver_close_originator_notifications(
         let originator_notified = if item.origin_type == "management" {
             "reported_in_response".to_string()
         } else if item.origin_type == "agent" {
+            let cas_key = NotificationJobCasKey::new(&item.task_id, NotificationKind::TargetClosed, 0);
             if closed_instance_ids.contains(&item.origin_id) {
-                if !item.is_tell_notice {
-                    let mut store = state.store();
-                    let _ = store.skip_notification(&item.task_id, "originator_closed", now_utc_ms());
-                }
+                let mut store = state.store();
+                let _ = store.skip_pending_notification_job(
+                    &cas_key,
+                    "originator_closed",
+                    now_utc_ms(),
+                );
                 "skipped".to_string()
-            } else if item.is_tell_notice {
-                deliver_tell_closed_notice_to_originator(state, &item)
             } else {
-                let ask_opt = {
-                    let store = state.store();
-                    store.get_ask_record(&item.task_id).ok().flatten()
-                };
-                match ask_opt {
-                    Some(ask) => {
-                        let target_desc = format_sender_desc(
-                            &item.target_kind,
-                            None,
-                            state.exec_env.home.as_deref(),
-                            &item.target_pane_id,
-                        )
-                        .unwrap_or_else(|_| item.target_pane_id.clone());
-                        match render_target_closed_notification_envelope(
-                            &item.task_id,
-                            &item.target_address,
-                            &target_desc,
-                            &item.subject,
-                            item.actual_outcome.as_str(),
-                            &item.detail,
-                        ) {
-                            Ok(rendered) => {
-                                match reply::deliver_agent_notification_envelope(
-                                    state, &ask, rendered,
-                                ) {
-                                    NotifyOutcome::Delivered { .. } => "delivered".to_string(),
-                                    NotifyOutcome::Pending { .. } => "pending".to_string(),
-                                    NotifyOutcome::Suppressed => "suppressed".to_string(),
-                                    NotifyOutcome::AlreadyClaimed => "already_notified".to_string(),
-                                    NotifyOutcome::NotDelivered { state: ns, .. } => {
-                                        ns.as_str().to_string()
-                                    }
-                                }
-                            }
-                            Err(_) => "skipped".to_string(),
+                let target_desc = format_sender_desc(
+                    &item.target_kind,
+                    None,
+                    state.exec_env.home.as_deref(),
+                    &item.target_pane_id,
+                )
+                .unwrap_or_else(|_| item.target_pane_id.clone());
+                match render_target_closed_notification_envelope(
+                    &item.task_id,
+                    &item.target_address,
+                    &target_desc,
+                    &item.subject,
+                    item.actual_outcome.as_str(),
+                    &item.detail,
+                ) {
+                    Ok(rendered) => match notifications::attempt_deliver_notification_job(
+                        state,
+                        &cas_key,
+                        Some(rendered),
+                    ) {
+                        NotificationOutcome::Delivered { .. } => "delivered".to_string(),
+                        NotificationOutcome::Pending { .. } => "pending".to_string(),
+                        NotificationOutcome::Suppressed => "suppressed".to_string(),
+                        NotificationOutcome::AlreadyClaimed => "already_notified".to_string(),
+                        NotificationOutcome::NotDelivered { state: ns, .. } => {
+                            ns.as_str().to_string()
                         }
+                    },
+                    Err(e) => {
+                        let mut store = state.store();
+                        let _ = store.skip_pending_notification_job(
+                            &cas_key,
+                            e.code.as_str(),
+                            now_utc_ms(),
+                        );
+                        "skipped".to_string()
                     }
-                    None => "skipped".to_string(),
                 }
             }
         } else {

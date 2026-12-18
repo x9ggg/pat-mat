@@ -11,16 +11,13 @@ use std::time::Duration;
 
 use patmat_core::address::{RosterCandidate, parse_target};
 use patmat_core::envelope::{
-    RenderedEnvelope, format_sender_desc, normalize_body, render_reply_correction_envelope,
-    render_reply_envelope,
+    format_sender_desc, normalize_body, render_reply_correction_envelope, render_reply_envelope,
 };
 use patmat_core::error::{ErrorCode, PatmatError};
-use patmat_core::evidence::{AnswerState, DeliveryState, NotificationState, ReplyKind};
-use patmat_core::identity::Incarnation;
+use patmat_core::evidence::{AnswerState, NotificationState, ReplyKind};
 use patmat_core::ids::{IdKind, is_id, validate_opaque_id};
 use patmat_core::queue::AutoVerificationReport;
-use patmat_core::results::{AutoResultKind, SUPPRESSED_BY_INITIATOR_PULL};
-use patmat_host::{Envelope, HostAddress, VerifiedInstance, WorkspaceSession};
+use patmat_core::results::AutoResultKind;
 use patmat_proto::{
     AskFromInfo, AskToInfo, AutoResultInfo, ClientKind, DeliveryBatchInfo, DeliveryResolutionInfo,
     OrdinaryParams, ReplyArgs, ReplyInfo, ReplyResult, RequestRecord, ResultDiscrepancyInfo,
@@ -28,16 +25,16 @@ use patmat_proto::{
 };
 use patmat_store::{
     CommitReplyParams, DeliveryBatchRecord, DeliveryResolutionRecord, InstanceRecord,
-    PersistedAskRecord, ReplyCommitOutcome, ReplyReconcileMode,
+    NotificationJobCasKey, NotificationKind, PersistedAskRecord, ReplyCommitOutcome,
+    ReplyReconcileMode,
 };
 use serde_json::Value;
 
 use crate::daemon::dsh;
-use crate::daemon::handlers::ask::{
-    classify_deliver_err_certainty, project_codex_caller_identity_with_rule,
-};
+use crate::daemon::handlers::ask::project_codex_caller_identity_with_rule;
 use crate::daemon::handlers::card::load_patmat_config_or_warn;
 use crate::daemon::handlers::who::collect_preserved_live_panes;
+use crate::daemon::notifications::{self, NotificationOutcome};
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
 
@@ -512,27 +509,25 @@ pub fn handle_reply(
             );
 
             match notify_res {
-                NotifyOutcome::Delivered { brief } => {
+                NotificationOutcome::Delivered { brief } => {
                     persisted.notification_state =
                         Some(NotificationState::Delivered.as_str().into());
                     if is_correction {
-                        let mut store = state.store();
-                        let _ = store.mark_discrepancy_notified(&persisted.id, now_utc_ms());
+                        let store = state.store();
                         if let Ok(Some(latest)) = store.get_ask_record(&persisted.id) {
                             persisted = latest;
                         }
                     }
                     to_brief = Some(brief);
                 }
-                NotifyOutcome::Pending { brief } => {
+                NotificationOutcome::Pending { brief, .. } => {
+                    // FIX-10.3: NEVER prematurely call `mark_discrepancy_notified` while a
+                    // correction notification is still `pending`! `notifications.rs` records
+                    // `discrepancy_notified_at` strictly upon actual `Delivered` completion.
                     persisted.notification_state = Some(NotificationState::Pending.as_str().into());
-                    if is_correction {
-                        let mut store = state.store();
-                        let _ = store.mark_discrepancy_notified(&persisted.id, now_utc_ms());
-                    }
                     to_brief = Some(brief);
                 }
-                NotifyOutcome::Suppressed => {
+                NotificationOutcome::Suppressed => {
                     let store = state.store();
                     if let Ok(Some(latest)) = store.get_ask_record(&persisted.id) {
                         persisted = latest;
@@ -541,7 +536,7 @@ pub fn handle_reply(
                             Some(NotificationState::Skipped.as_str().into());
                     }
                 }
-                NotifyOutcome::NotDelivered {
+                NotificationOutcome::NotDelivered {
                     state: nstate,
                     detail,
                 } => {
@@ -551,7 +546,7 @@ pub fn handle_reply(
                         warnings.push(d);
                     }
                 }
-                NotifyOutcome::AlreadyClaimed => {
+                NotificationOutcome::AlreadyClaimed => {
                     let store = state.store();
                     if let Ok(Some(latest)) = store.get_ask_record(&persisted.id) {
                         persisted = latest;
@@ -582,21 +577,6 @@ pub fn handle_reply(
     serde_json::to_value(result).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
 }
 
-pub(crate) enum NotifyOutcome {
-    Delivered {
-        brief: String,
-    },
-    Pending {
-        brief: String,
-    },
-    Suppressed,
-    NotDelivered {
-        state: NotificationState,
-        detail: Option<String>,
-    },
-    AlreadyClaimed,
-}
-
 fn attempt_agent_notification(
     state: &Arc<DaemonState>,
     ask: &PersistedAskRecord,
@@ -605,13 +585,30 @@ fn attempt_agent_notification(
     reply_kind: ReplyKind,
     normalized_body: &str,
     is_correction: bool,
-) -> NotifyOutcome {
+) -> NotificationOutcome {
+    let revision_seq = ask
+        .result_revisions
+        .last()
+        .map(|r| r.revision_seq)
+        .unwrap_or(0);
+    let notif_kind = if is_correction {
+        NotificationKind::Correction
+    } else {
+        match reply_kind {
+            ReplyKind::Refusal => NotificationKind::Refusal,
+            ReplyKind::Answer if !normalized_body.trim().is_empty() => NotificationKind::Success,
+            ReplyKind::Answer => NotificationKind::Failure,
+        }
+    };
+    let cas_key = NotificationJobCasKey::new(&ask.id, notif_kind, revision_seq);
+
     let from_desc = match from_desc {
         Ok(d) => d,
         Err(e) => {
             let mut store = state.store();
-            let _ = store.skip_notification(&ask.id, "invalid_sender_desc", now_utc_ms());
-            return NotifyOutcome::NotDelivered {
+            let _ =
+                store.skip_pending_notification_job(&cas_key, "invalid_sender_desc", now_utc_ms());
+            return NotificationOutcome::NotDelivered {
                 state: NotificationState::Skipped,
                 detail: Some(e.message),
             };
@@ -641,340 +638,15 @@ fn attempt_agent_notification(
         Ok(r) => r,
         Err(e) => {
             let mut store = state.store();
-            let _ = store.skip_notification(&ask.id, e.code.as_str(), now_utc_ms());
-            return NotifyOutcome::NotDelivered {
+            let _ = store.skip_pending_notification_job(&cas_key, e.code.as_str(), now_utc_ms());
+            return NotificationOutcome::NotDelivered {
                 state: NotificationState::Skipped,
                 detail: Some(e.message),
             };
         }
     };
 
-    deliver_agent_notification_envelope(state, ask, rendered)
-}
-
-/// Shared best-effort, at-most-once notification delivery helper used by both explicit `reply`
-/// and automatic Codex result notifications (respects persisted initiator-pull suppression).
-pub(crate) fn deliver_agent_notification_envelope(
-    state: &Arc<DaemonState>,
-    ask: &PersistedAskRecord,
-    rendered: RenderedEnvelope,
-) -> NotifyOutcome {
-    // Fast-path suppression check BEFORE any host inspection or `dsh` enqueue (#43 AC4).
-    if is_notification_suppressed_in_store(state, &ask.id) {
-        return NotifyOutcome::Suppressed;
-    }
-
-    // Load original requester session & instance metadata from SQLite (never trust user-supplied `to`).
-    let (orig_session, orig_inst) = {
-        let store = state.store();
-        let Some(sess_id) = ask.from_session_id.as_deref() else {
-            drop(store);
-            let mut st = state.store();
-            let _ = st.skip_notification(&ask.id, "no_session", now_utc_ms());
-            return NotifyOutcome::NotDelivered {
-                state: NotificationState::Skipped,
-                detail: None,
-            };
-        };
-        let sess = store.get_session(sess_id).ok().flatten();
-        let inst = store.get_instance(&ask.from_id).ok().flatten();
-        match (sess, inst) {
-            (Some(s), Some(i)) => (s, i),
-            _ => {
-                drop(store);
-                let mut st = state.store();
-                let _ = st.skip_notification(&ask.id, "requester_record_missing", now_utc_ms());
-                return NotifyOutcome::NotDelivered {
-                    state: NotificationState::Skipped,
-                    detail: None,
-                };
-            }
-        }
-    };
-
-    // MF-11 (rulings Q11, Q18): reappearance after confirmed disappearance invalidates the old
-    // instance; skip notification immediately whenever `orig_inst.ended_at` is set.
-    if orig_inst.ended_at.is_some() {
-        let mut store = state.store();
-        let _ = store.skip_notification(&ask.id, "stale_instance", now_utc_ms());
-        return NotifyOutcome::NotDelivered {
-            state: NotificationState::Skipped,
-            detail: Some("Original requester instance already ended; notification skipped.".into()),
-        };
-    }
-
-    let Some(req_pane) = ask.from_pane_id.as_deref() else {
-        let mut store = state.store();
-        let _ = store.skip_notification(&ask.id, "no_pane", now_utc_ms());
-        return NotifyOutcome::NotDelivered {
-            state: NotificationState::Skipped,
-            detail: None,
-        };
-    };
-
-    let req_ws = WorkspaceSession {
-        host: orig_session.host,
-        session_name: orig_session.session_name.clone(),
-        endpoint: orig_session.endpoint.clone(),
-        host_generation: orig_session.host_generation.clone(),
-    };
-
-    // #205 B1: Bound `dsh` ACP sessions use a non-blocking per-session bounded FIFO async reply
-    // notification queue — holding ZERO cross-instance delivery locks or SQLite tx across ACP I/O.
-    let dsh_envelope = Envelope {
-        marker: rendered.marker.clone(),
-        text: rendered.text.clone(),
-        seq_before: None,
-        target_label: orig_inst
-            .current_name
-            .clone()
-            .unwrap_or_else(|| req_pane.to_string()),
-    };
-    if let Some(dsh_res) = dsh::notify_or_enqueue_reply_if_dsh(
-        state,
-        &ask.id,
-        &orig_session,
-        &orig_inst,
-        &req_ws,
-        req_pane,
-        dsh_envelope,
-    ) {
-        return match dsh_res {
-            dsh::DshReplyNotifyResult::Delivered { brief } => NotifyOutcome::Delivered { brief },
-            dsh::DshReplyNotifyResult::Pending { brief } => NotifyOutcome::Pending { brief },
-            dsh::DshReplyNotifyResult::NotDelivered { state, detail } => {
-                NotifyOutcome::NotDelivered { state, detail }
-            }
-            dsh::DshReplyNotifyResult::AlreadyClaimed => {
-                if is_notification_suppressed_in_store(state, &ask.id) {
-                    NotifyOutcome::Suppressed
-                } else {
-                    NotifyOutcome::AlreadyClaimed
-                }
-            }
-        };
-    }
-
-    // Serialize delivery to the original non-dsh requester instance (no SQLite tx held across host calls).
-    let target_lock = state.instance_locks.lock_for(&orig_inst.instance_id);
-    let _target_guard = target_lock.lock().unwrap_or_else(|e| e.into_inner());
-
-    // Re-check suppression under the target lock right before host inspection.
-    if is_notification_suppressed_in_store(state, &ask.id) {
-        return NotifyOutcome::Suppressed;
-    }
-
-    // F6: Re-verify in SQLite inside the instance lock that a concurrent `dismiss` did not end
-    //     the original requester instance while we waited on `_target_guard`.
-    {
-        let mut store = state.store();
-        let still_live = store
-            .get_instance(&orig_inst.instance_id)
-            .ok()
-            .flatten()
-            .is_some_and(|rec| rec.ended_at.is_none());
-        if !still_live {
-            let _ = store.skip_notification(&ask.id, "stale_instance", now_utc_ms());
-            return NotifyOutcome::NotDelivered {
-                state: NotificationState::Skipped,
-                detail: Some(
-                    "Original requester instance already ended; notification skipped.".into(),
-                ),
-            };
-        }
-    }
-
-    let req_adapter = state.adapter(orig_session.host);
-
-    // Revalidate the recorded original requester instance BEFORE claiming/delivering (Q18).
-    let asker_addr = HostAddress {
-        session: req_ws.clone(),
-        pane_id: req_pane.to_string(),
-    };
-    let fresh_asker = match match dsh::inspect_if_dsh(state, &asker_addr) {
-        Some(res) => res,
-        None => req_adapter.inspect(&asker_addr, now_utc_ms()),
-    } {
-        Ok(a) => a,
-        Err(e) => {
-            let reason = if e.code == ErrorCode::TargetNotFound {
-                "requester_gone"
-            } else {
-                e.code.as_str()
-            };
-            let mut store = state.store();
-            let _ = store.skip_notification(&ask.id, reason, now_utc_ms());
-            return NotifyOutcome::NotDelivered {
-                state: NotificationState::Skipped,
-                detail: Some(e.message),
-            };
-        }
-    };
-
-    let expected_inc = Incarnation {
-        kind: orig_inst.incarnation_kind.clone(),
-        value: orig_inst.incarnation_value.clone(),
-        source: String::new(),
-    };
-    let same_incarnation = fresh_asker
-        .incarnation
-        .as_ref()
-        .is_some_and(|inc| inc.kind == expected_inc.kind && inc.value == expected_inc.value);
-
-    if !fresh_asker.delivery_eligible || fresh_asker.kind != orig_inst.kind || !same_incarnation {
-        let mut store = state.store();
-        let _ = store.skip_notification(&ask.id, "stale_instance", now_utc_ms());
-        return NotifyOutcome::NotDelivered {
-            state: NotificationState::Skipped,
-            detail: Some(
-                "Original requester is no longer the same live agent instance; notification skipped."
-                    .into(),
-            ),
-        };
-    }
-
-    if fresh_asker.status == "blocked" {
-        let mut store = state.store();
-        let claimed = store
-            .claim_notification(&ask.id, now_utc_ms())
-            .unwrap_or(false);
-        if !claimed && is_notification_suppressed_in_store_conn(&store, &ask.id) {
-            return NotifyOutcome::Suppressed;
-        }
-        if claimed {
-            let _ = store.finish_notification(
-                &ask.id,
-                NotificationState::Failed,
-                Some("blocked"),
-                now_utc_ms(),
-            );
-        }
-        return NotifyOutcome::NotDelivered {
-            state: NotificationState::Failed,
-            detail: Some(format!(
-                "{} is stopped at a confirmation or question prompt (blocked); notification was not delivered.",
-                ask.from_address
-            )),
-        };
-    }
-
-    // Atomically claim the notification row BEFORE invoking the host (at-most-once, Q18).
-    let claimed = {
-        let mut store = state.store();
-        match store.claim_notification(&ask.id, now_utc_ms()) {
-            Ok(c) => c,
-            Err(e) => {
-                return NotifyOutcome::NotDelivered {
-                    state: NotificationState::Unknown,
-                    detail: Some(e.message),
-                };
-            }
-        }
-    };
-    if !claimed {
-        if is_notification_suppressed_in_store(state, &ask.id) {
-            return NotifyOutcome::Suppressed;
-        }
-        return NotifyOutcome::AlreadyClaimed;
-    }
-
-    let asker_display = fresh_asker
-        .name
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&fresh_asker.pane_id)
-        .to_string();
-    let seq_before = fresh_asker
-        .raw
-        .get("state_change_seq")
-        .and_then(Value::as_i64);
-    let verified_asker = VerifiedInstance {
-        instance_id: orig_inst.instance_id.clone(),
-        session: req_ws,
-        pane_id: fresh_asker.pane_id.clone(),
-        kind: fresh_asker.kind.clone(),
-        incarnation: fresh_asker.incarnation.clone().unwrap_or(expected_inc),
-    };
-    let envelope = Envelope {
-        marker: rendered.marker,
-        text: rendered.text,
-        seq_before,
-        target_label: asker_display.clone(),
-    };
-
-    // External host delivery ONCE (no SQLite lock held, never auto-retried).
-    let (notif_state, err_code, detail) =
-        match dsh::deliver_or_host(state, req_adapter, &verified_asker, &envelope) {
-            Ok(ev) => {
-                let class = ev.classification;
-                match class.delivery {
-                    DeliveryState::Delivered => (NotificationState::Delivered, None, None),
-                    DeliveryState::Failed => (
-                        NotificationState::Failed,
-                        class
-                            .error_code
-                            .map(|c| c.as_str().to_string())
-                            .or(class.host_code),
-                        Some(class.message),
-                    ),
-                    _ => (
-                        NotificationState::Unknown,
-                        class
-                            .error_code
-                            .map(|c| c.as_str().to_string())
-                            .or(class.host_code),
-                        Some(class.message),
-                    ),
-                }
-            }
-            Err(e) => {
-                // MF-09: preserve `NotificationState::Unknown` unless the error proves pre-dispatch refusal.
-                let nstate = if classify_deliver_err_certainty(&e) == DeliveryState::Failed {
-                    NotificationState::Failed
-                } else {
-                    NotificationState::Unknown
-                };
-                (nstate, Some(e.code.as_str().to_string()), Some(e.message))
-            }
-        };
-
-    {
-        let mut store = state.store();
-        let _ = store.finish_notification(&ask.id, notif_state, err_code.as_deref(), now_utc_ms());
-    }
-
-    if notif_state == NotificationState::Delivered {
-        let brief = format!(
-            "{asker_display} ({}, {})",
-            fresh_asker.kind, fresh_asker.status
-        );
-        NotifyOutcome::Delivered { brief }
-    } else {
-        NotifyOutcome::NotDelivered {
-            state: notif_state,
-            detail,
-        }
-    }
-}
-
-fn is_notification_suppressed_in_store(state: &DaemonState, ask_id: &str) -> bool {
-    let store = state.store();
-    is_notification_suppressed_in_store_conn(&store, ask_id)
-}
-
-fn is_notification_suppressed_in_store_conn(store: &patmat_store::Store, ask_id: &str) -> bool {
-    store
-        .connection()
-        .query_row(
-            "SELECT state, error_code FROM notifications WHERE ask_id = ?1",
-            [ask_id],
-            |row| {
-                let st: String = row.get(0)?;
-                let code: Option<String> = row.get(1)?;
-                Ok(st == "skipped" && code.as_deref() == Some(SUPPRESSED_BY_INITIATOR_PULL))
-            },
-        )
-        .unwrap_or(false)
+    notifications::attempt_deliver_notification_job(state, &cas_key, Some(rendered))
 }
 
 pub fn resolution_record_to_info(r: &DeliveryResolutionRecord) -> DeliveryResolutionInfo {
@@ -1095,10 +767,13 @@ pub fn persisted_to_request_record(p: &PersistedAskRecord) -> RequestRecord {
             .saturating_sub(p.created_at)
             .max(0),
     );
-    let notification_suppressed = p
-        .task_meta
-        .as_ref()
-        .and_then(|m| m.notification_suppressed_at.map(|_| true));
+    let notification_suppressed = if p.notification_state.as_deref() == Some("skipped") {
+        p.task_meta
+            .as_ref()
+            .and_then(|m| m.notification_suppressed_at.map(|_| true))
+    } else {
+        None
+    };
     RequestRecord {
         id: p.id.clone(),
         operation_id: p.operation_id.clone(),

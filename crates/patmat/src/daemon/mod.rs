@@ -5,6 +5,7 @@ pub mod auto_result;
 pub mod dsh;
 pub mod handlers;
 pub mod http;
+pub mod notifications;
 pub mod queue;
 pub mod reattach;
 pub mod relay;
@@ -695,6 +696,7 @@ pub fn run_foreground_with_options(opts: DaemonRunOptions) -> Result<(), PatmatE
         Ok(l) => l,
         Err(err) => {
             state.request_stop_with_reason(DaemonStopReason::CrashOrUnclean);
+            state.dsh.notify_reply_queues();
             let _ = state.wait_for_active_mutations_drain(effective_shutdown_drain_timeout(&paths));
             state.dsh.shutdown_all(&state);
             let _ = ExecutionReattachRegistry::detach_surviving_on_stop(
@@ -830,6 +832,7 @@ pub fn run_foreground_with_options(opts: DaemonRunOptions) -> Result<(), PatmatE
     //    2. Wake waiters, queue workers, and background loops immediately.
     let stop_reason = state.stop_reason().unwrap_or(DaemonStopReason::Signal);
     state.request_stop_with_reason(stop_reason);
+    state.dsh.notify_reply_queues();
 
     //    3. Wait for already-admitted short-lived `active_mutations` to drain (preserving the 60s
     //       `SHUTDOWN_DRAIN_TIMEOUT` cap) BEFORE detaching live `dsh` ACP sessions so in-flight

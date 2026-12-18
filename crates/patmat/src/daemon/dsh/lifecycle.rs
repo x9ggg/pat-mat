@@ -34,13 +34,14 @@ use patmat_core::evidence::{
 };
 use patmat_core::identity::{HostKind, Incarnation, is_shell_name};
 use patmat_core::ids::hex;
+use patmat_core::queue::DeliveryDeferReason;
 use patmat_core::readiness::StartupIdentityStage;
 use patmat_core::reattach::{
     ContinuityGapKind, DetachedTaskStatus, ExecutionOwnerKind, ExecutionReattachDescriptor,
     ExecutionSideInvariants, ExecutionTransportKind, REATTACH_DESCRIPTOR_SCHEMA_VERSION,
     ReattachDecision, ReattachObservation, verify_reattach_continuity,
 };
-use patmat_core::results::extract_transcript_session_id_from_stored;
+use patmat_core::results::{SUPPRESSED_BY_INITIATOR_PULL, extract_transcript_session_id_from_stored};
 use patmat_core::screen::InputState;
 use patmat_core::spawn::{candidate_spawn_names, is_hc_reserved_name};
 use patmat_host::process::{
@@ -51,7 +52,10 @@ use patmat_host::{
     CloseEvidence, DeliveryEvidence, Envelope, HostAgent, HostSpawnReadiness, SpawnEvidence,
     SpawnSpec, VerifiedInstance, WorkspaceSession,
 };
-use patmat_store::{InstanceRecord, SessionRecord};
+use patmat_store::{
+    InstanceRecord, NotificationJobCasKey, NotificationJobClaimResult, NotificationJobRecord,
+    NotificationJobState, NotificationKind, SessionRecord, is_notification_seq_gated,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -378,10 +382,15 @@ pub struct DshSessionSummary {
     pub agent_version: Option<String>,
 }
 
-/// One pending async reply notification queued for a busy bound `dsh` ACP session (#205 B1).
+/// One pending async notification queued for a busy bound `dsh` ACP session (FIX-10.5 / #205 B1).
+///
+/// Keyed by exact `NotificationJobCasKey` (`(task_id, notification_kind, revision_seq)`) so a
+/// stale FIFO item from generation A can NEVER claim or overwrite a newer generation B
+/// (`correction`, etc.).
 #[derive(Clone, Debug)]
 struct QueuedDshReplyNotification {
-    ask_id: String,
+    cas_key: NotificationJobCasKey,
+    job_seq: i64,
     expected_instance_id: String,
     expected_incarnation: Incarnation,
     expected_acp_session_id: String,
@@ -392,12 +401,15 @@ struct QueuedDshReplyNotification {
 #[derive(Debug)]
 struct ReplyQueueInner {
     queue: VecDeque<QueuedDshReplyNotification>,
-    in_progress: bool,
+    in_progress_key: Option<NotificationJobCasKey>,
     worker_running: bool,
     closed: bool,
 }
 
-/// Bounded per-session FIFO reply notification queue (#205 B1).
+/// Bounded per-session FIFO reply notification queue (FIX-10.5 / #205 B1).
+///
+/// Serves strictly as an in-memory dispatch cache; SQLite `notification_jobs` is the recovery
+/// source of truth across daemon restarts.
 pub struct DshReplyQueue {
     inner: Mutex<ReplyQueueInner>,
     cv: Condvar,
@@ -408,7 +420,7 @@ impl DshReplyQueue {
         DshReplyQueue {
             inner: Mutex::new(ReplyQueueInner {
                 queue: VecDeque::new(),
-                in_progress: false,
+                in_progress_key: None,
                 worker_running: false,
                 closed: false,
             }),
@@ -423,12 +435,18 @@ impl DshReplyQueue {
 
     pub fn pending_count(&self) -> usize {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.queue.len() + usize::from(g.in_progress)
+        g.queue.len() + usize::from(g.in_progress_key.is_some())
+    }
+
+    pub fn contains_key(&self, key: &NotificationJobCasKey) -> bool {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.in_progress_key.as_ref() == Some(key)
+            || g.queue.iter().any(|existing| existing.cas_key == *key)
     }
 
     fn is_empty_and_idle(&self) -> bool {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.queue.is_empty() && !g.in_progress
+        g.queue.is_empty() && g.in_progress_key.is_none()
     }
 
     fn close_and_drain(&self) -> Vec<QueuedDshReplyNotification> {
@@ -440,14 +458,21 @@ impl DshReplyQueue {
     }
 }
 
-/// Outcome of delivering or queueing a `dsh` reply notification (#205 B1).
+/// Outcome of delivering or queueing a `dsh` notification job (FIX-10.5 / #205 B1).
 pub enum DshReplyNotifyResult {
     Delivered {
         brief: String,
     },
     Pending {
         brief: String,
+        queued_in_reply_worker: bool,
+        newly_enqueued: bool,
     },
+    Deferred {
+        brief: String,
+        defer_reason: DeliveryDeferReason,
+    },
+    Suppressed,
     NotDelivered {
         state: NotificationState,
         detail: Option<String>,
@@ -639,7 +664,7 @@ impl ManagedDshSession {
             let now = now_utc_ms();
             let mut store = state.store();
             for item in drained {
-                let _ = store.skip_notification(&item.ask_id, reason, now);
+                let _ = store.skip_pending_notification_job(&item.cas_key, reason, now);
             }
         }
         if let Some(hid) = self
@@ -1093,6 +1118,36 @@ impl DshManager {
         map.values().cloned().collect()
     }
 
+    /// Wake all sleeping per-session `DshReplyQueue` workers (e.g. immediately on daemon stop so
+    /// surviving sessions exit their wait loops without detaching ACP prematurely).
+    pub fn notify_reply_queues(&self) {
+        for sess in self.list_all() {
+            sess.reply_queue.notify_all();
+        }
+    }
+
+    /// True iff a live bound `dsh` session for `instance_id` currently owns `key` inside its
+    /// bounded in-memory `DshReplyQueue` (queued or in progress).
+    pub fn is_notification_queued_for_instance(
+        &self,
+        instance_id: &str,
+        key: &NotificationJobCasKey,
+    ) -> bool {
+        self.get_by_instance_id(instance_id)
+            .is_some_and(|sess| sess.reply_queue.contains_key(key))
+    }
+
+    /// True iff `instance_id` has a surviving detached `dsh` bridge handle awaiting deferred
+    /// startup reattach after temporary host unreachability (prevents prematurely skipping
+    /// pending notifications before the host recovers).
+    pub fn has_deferred_reattach_for_instance(&self, instance_id: &str) -> bool {
+        let handle_id = format!("dsh_{instance_id}");
+        self.deferred_reattach_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&handle_id)
+    }
+
     /// Evict a dead/stale session from the live registry and mark its SQLite instance ended.
     pub fn evict_session(&self, state: &DaemonState, session: &Arc<ManagedDshSession>) {
         let b = session.snapshot_binding();
@@ -1310,6 +1365,7 @@ impl DshManager {
         };
 
         let mut resolved_ids: Vec<String> = Vec::new();
+        let mut reattached_instance_ids: Vec<String> = Vec::new();
         let mut should_sweep_auto_results = false;
         let now_ms = now_utc_ms();
 
@@ -1348,6 +1404,7 @@ impl DshManager {
                             expected_sid,
                         ) {
                             Ok(()) => {
+                                reattached_instance_ids.push(desc.instance_id.clone());
                                 if matches!(
                                     status_copy,
                                     DetachedTaskStatus::CompletedWhileDetached
@@ -1398,6 +1455,9 @@ impl DshManager {
         }
         if should_sweep_auto_results {
             crate::daemon::auto_result::observe_open_auto_results_sweep(&state);
+        }
+        for inst_id in reattached_instance_ids {
+            state.queue.nudge_target(&inst_id);
         }
     }
 
@@ -4237,32 +4297,51 @@ impl DshManager {
         Ok(DeliveryEvidence { classification })
     }
 
-    /// Deliver a reply notification to a bound `dsh` ACP requester if immediately idle and FIFO
+    /// Deliver a notification job to a bound `dsh` ACP requester if immediately idle and FIFO
     /// queue is empty, OR enqueue it into the session's bounded FIFO async notification queue so
-    /// nested MCP `reply` calls return immediately with `notification=pending` (#205 B1).
+    /// nested MCP `reply` calls return immediately with `notification=pending` (FIX-10.5 / #205 B1).
     ///
     /// Guarantees:
     /// - Holds ZERO SQLite transactions, store guards, or cross-instance delivery locks during
     ///   idle waits or ACP I/O.
-    /// - Re-verifies `instance_id`, incarnation, ACP `sessionId`, and live process identity before
-    ///   claiming and writing.
-    /// - Atomically reserves the ACP prompt slot + claims SQLite `notifications` row, writes ONCE,
-    ///   and records `delivered` + Event 1 only on confirmed ACP admission.
+    /// - Enforces `target_queue_states` (`delivery_unknown`) pauses and the FIX-05 × FIX-10
+    ///   pre-reinstall `paused_notification_cutoff` under `queue_gate_lock -> store`.
+    /// - Keyed by exact `NotificationJobCasKey` (`(task_id, notification_kind, revision_seq)`) so
+    ///   a stale generation A can NEVER claim or overwrite generation B (`correction`).
+    /// - Preserves SQLite `pending` rows across daemon stop for surviving formal `dsh` sessions so
+    ///   post-restart ACP reattach recovers unsent notifications without re-running original tasks.
     /// - Never auto-retries on `unknown`.
     #[allow(clippy::too_many_arguments)]
     pub fn notify_or_enqueue_reply(
         &self,
         state: &Arc<DaemonState>,
-        ask_id: &str,
+        job: &NotificationJobRecord,
         orig_session: &SessionRecord,
         orig_inst: &InstanceRecord,
         req_pane: &str,
         envelope: Envelope,
     ) -> DshReplyNotifyResult {
-        let Some(sess) = self.get_session(orig_session.host, &orig_session.endpoint, req_pane)
+        self.try_reattach_deferred_handles();
+        let cas_key = job.cas_key();
+        let fallback_name = orig_inst
+            .current_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(req_pane);
+        let fallback_brief = format!("{fallback_name} (dsh, pending)");
+
+        let Some(sess) = self
+            .get_session(orig_session.host, &orig_session.endpoint, req_pane)
+            .or_else(|| self.get_by_instance_id(&orig_inst.instance_id))
         else {
+            if self.has_deferred_reattach_for_instance(&orig_inst.instance_id) {
+                return DshReplyNotifyResult::Deferred {
+                    brief: fallback_brief,
+                    defer_reason: DeliveryDeferReason::TargetUnreachable,
+                };
+            }
             let mut store = state.store();
-            let _ = store.skip_notification(ask_id, "requester_gone", now_utc_ms());
+            let _ = store.skip_pending_notification_job(&cas_key, "requester_gone", now_utc_ms());
             return DshReplyNotifyResult::NotDelivered {
                 state: NotificationState::Skipped,
                 detail: Some(format!(
@@ -4280,7 +4359,7 @@ impl DshManager {
                     e.code.as_str()
                 };
                 let mut store = state.store();
-                let _ = store.skip_notification(ask_id, reason, now_utc_ms());
+                let _ = store.skip_pending_notification_job(&cas_key, reason, now_utc_ms());
                 return DshReplyNotifyResult::NotDelivered {
                     state: NotificationState::Skipped,
                     detail: Some(e.message),
@@ -4292,7 +4371,7 @@ impl DshManager {
             && binding.incarnation.value == orig_inst.incarnation_value;
         if binding.instance_id != orig_inst.instance_id || !same_inc {
             let mut store = state.store();
-            let _ = store.skip_notification(ask_id, "stale_instance", now_utc_ms());
+            let _ = store.skip_pending_notification_job(&cas_key, "stale_instance", now_utc_ms());
             return DshReplyNotifyResult::NotDelivered {
                 state: NotificationState::Skipped,
                 detail: Some(
@@ -4312,26 +4391,110 @@ impl DshManager {
             sess.acp.status().roster_status()
         );
 
+        // Enforce target pause (`delivery_unknown`) and FIX-05 × FIX-10 pre-reinstall notification
+        // cutoff BEFORE reserving ACP or enqueuing into the bounded RAM FIFO (keeping job `pending`
+        // in SQLite with 0 ACP prompts and no spurious TTL expiration while paused/gated!).
+        {
+            let store = state.store();
+            if let Ok(Some(tqs)) = store.get_target_queue_state(&orig_inst.instance_id) {
+                if tqs.paused_reason.is_some() {
+                    return DshReplyNotifyResult::Deferred {
+                        brief,
+                        defer_reason: DeliveryDeferReason::TargetPaused,
+                    };
+                }
+            }
+            let notif_cutoff =
+                crate::daemon::handlers::control::notification_cutoff_from_gate_state(
+                    &state.queue_resume_gate_state(),
+                );
+            if is_notification_seq_gated(job.seq, notif_cutoff) {
+                return DshReplyNotifyResult::Deferred {
+                    brief,
+                    defer_reason: DeliveryDeferReason::QueueResumeGatePaused,
+                };
+            }
+        }
+
         // Fast path: when FIFO queue is completely empty and idle, atomically reserve the ACP slot.
         if sess.reply_queue.is_empty_and_idle() {
             match sess.acp.try_reserve_prompt_slot(&binding.acp_session_id) {
                 Ok(slot) => {
-                    let claimed = {
+                    let claim_res = {
+                        let _gate_guard = state
+                            .queue_gate_lock
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let notif_cutoff =
+                            crate::daemon::handlers::control::notification_cutoff_from_gate_state(
+                                &state.queue_resume_gate_state(),
+                            );
                         let mut store = state.store();
-                        match store.claim_notification(ask_id, now_utc_ms()) {
-                            Ok(c) => c,
-                            Err(e) => {
-                                drop(slot);
-                                return DshReplyNotifyResult::NotDelivered {
-                                    state: NotificationState::Unknown,
-                                    detail: Some(e.message),
-                                };
-                            }
-                        }
+                        store.claim_notification_job_for_target(
+                            &cas_key,
+                            &orig_inst.instance_id,
+                            now_utc_ms(),
+                            notif_cutoff,
+                        )
                     };
-                    if !claimed {
-                        drop(slot);
-                        return DshReplyNotifyResult::AlreadyClaimed;
+                    match claim_res {
+                        Ok(NotificationJobClaimResult::Claimed(_)) => {}
+                        Ok(NotificationJobClaimResult::TargetEnded) => {
+                            drop(slot);
+                            return DshReplyNotifyResult::NotDelivered {
+                                state: NotificationState::Skipped,
+                                detail: Some(
+                                    "Original dsh requester already ended; notification skipped."
+                                        .into(),
+                                ),
+                            };
+                        }
+                        Ok(NotificationJobClaimResult::TargetPaused { .. }) => {
+                            drop(slot);
+                            return DshReplyNotifyResult::Deferred {
+                                brief,
+                                defer_reason: DeliveryDeferReason::TargetPaused,
+                            };
+                        }
+                        Ok(NotificationJobClaimResult::GatePaused { .. }) => {
+                            drop(slot);
+                            return DshReplyNotifyResult::Deferred {
+                                brief,
+                                defer_reason: DeliveryDeferReason::QueueResumeGatePaused,
+                            };
+                        }
+                        Ok(NotificationJobClaimResult::NotPending {
+                            current_state: NotificationJobState::Skipped,
+                            error_code,
+                        }) if error_code.as_deref() == Some(SUPPRESSED_BY_INITIATOR_PULL) => {
+                            drop(slot);
+                            return DshReplyNotifyResult::Suppressed;
+                        }
+                        Ok(
+                            NotificationJobClaimResult::NotPending { .. }
+                            | NotificationJobClaimResult::NotFound
+                            | NotificationJobClaimResult::TargetMismatch { .. },
+                        ) => {
+                            drop(slot);
+                            return DshReplyNotifyResult::AlreadyClaimed;
+                        }
+                        Err(e) => {
+                            drop(slot);
+                            return DshReplyNotifyResult::NotDelivered {
+                                state: NotificationState::Unknown,
+                                detail: Some(e.message),
+                            };
+                        }
+                    }
+
+                    #[cfg(feature = "test-support")]
+                    {
+                        crate::daemon::notifications::maybe_test_crash_after_notification_claim(
+                            state, &cas_key,
+                        );
+                        crate::daemon::notifications::maybe_test_pause_after_notification_claim_no_lock(
+                            state, &cas_key,
+                        );
                     }
 
                     let outcome = sess.acp.deliver_reserved_prompt(
@@ -4360,15 +4523,13 @@ impl DshManager {
                             dispatched,
                         );
                     let (nstate, err_code, detail) = classify_acp_notification_outcome(outcome);
-                    {
-                        let mut store = state.store();
-                        let _ = store.finish_notification(
-                            ask_id,
-                            nstate,
-                            err_code.as_deref(),
-                            now_utc_ms(),
-                        );
-                    }
+                    let _ = crate::daemon::notifications::finish_notification_job_with_hooks(
+                        state,
+                        &cas_key,
+                        NotificationJobState::from(nstate),
+                        err_code.as_deref(),
+                        now_utc_ms(),
+                    );
                     return if nstate == NotificationState::Delivered {
                         DshReplyNotifyResult::Delivered { brief }
                     } else {
@@ -4380,16 +4541,21 @@ impl DshManager {
                 }
                 Err(rej) if rej.code == ErrorCode::Blocked => {
                     let mut store = state.store();
-                    let claimed = store
-                        .claim_notification(ask_id, now_utc_ms())
+                    let failed = store
+                        .fail_pending_notification_job(&cas_key, "blocked", now_utc_ms())
                         .unwrap_or(false);
-                    if claimed {
-                        let _ = store.finish_notification(
-                            ask_id,
-                            NotificationState::Failed,
-                            Some("blocked"),
-                            now_utc_ms(),
-                        );
+                    if !failed
+                        && store
+                            .get_notification_job(&cas_key)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|j| {
+                                j.state == NotificationJobState::Skipped
+                                    && j.error_code.as_deref()
+                                        == Some(SUPPRESSED_BY_INITIATOR_PULL)
+                            })
+                    {
+                        return DshReplyNotifyResult::Suppressed;
                     }
                     return DshReplyNotifyResult::NotDelivered {
                         state: NotificationState::Failed,
@@ -4398,7 +4564,11 @@ impl DshManager {
                 }
                 Err(rej) if rej.code == ErrorCode::StaleInstance => {
                     let mut store = state.store();
-                    let _ = store.skip_notification(ask_id, &rej.host_code, now_utc_ms());
+                    let _ = store.skip_pending_notification_job(
+                        &cas_key,
+                        &rej.host_code,
+                        now_utc_ms(),
+                    );
                     return DshReplyNotifyResult::NotDelivered {
                         state: NotificationState::Skipped,
                         detail: Some(rej.message),
@@ -4418,7 +4588,8 @@ impl DshManager {
             source: binding.incarnation.source.clone(),
         };
         let item = QueuedDshReplyNotification {
-            ask_id: ask_id.to_string(),
+            cas_key: cas_key.clone(),
+            job_seq: job.seq,
             expected_instance_id: orig_inst.instance_id.clone(),
             expected_incarnation: expected_inc,
             expected_acp_session_id: binding.acp_session_id.clone(),
@@ -4433,29 +4604,53 @@ impl DshManager {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if q.closed || state.is_stopping() {
+                let preserves_for_restart = state.is_stopping()
+                    && sess.owner_kind.survives_daemon_stop()
+                    && sess.reattach_socket.is_some();
                 drop(q);
+                if preserves_for_restart {
+                    return DshReplyNotifyResult::Deferred {
+                        brief,
+                        defer_reason: DeliveryDeferReason::TargetWorking,
+                    };
+                }
                 let mut store = state.store();
-                let _ = store.skip_notification(ask_id, "acp_closed", now_utc_ms());
+                let _ = store.skip_pending_notification_job(&cas_key, "acp_closed", now_utc_ms());
                 return DshReplyNotifyResult::NotDelivered {
                     state: NotificationState::Skipped,
                     detail: Some("dsh ACP session is closing; notification skipped.".into()),
                 };
             }
-            if q.queue.iter().any(|existing| existing.ask_id == ask_id) {
-                return DshReplyNotifyResult::Pending { brief };
+            if q.in_progress_key.as_ref() == Some(&cas_key)
+                || q.queue.iter().any(|existing| existing.cas_key == cas_key)
+            {
+                return DshReplyNotifyResult::Pending {
+                    brief,
+                    queued_in_reply_worker: true,
+                    newly_enqueued: false,
+                };
+            }
+            // Drop any older superseded FIFO entries for the same task when a newer `Correction`
+            // generation enters the memory cache (SQLite already superseded them).
+            if cas_key.notification_kind == NotificationKind::Correction {
+                q.queue.retain(|existing| {
+                    !(existing.cas_key.task_id == cas_key.task_id
+                        && existing.cas_key.revision_seq < cas_key.revision_seq)
+                });
             }
             if q.queue.len() >= queue_cap {
                 drop(q);
                 let mut store = state.store();
-                let _ = store.fail_pending_notification(
-                    ask_id,
+                let _ = store.fail_pending_notification_job(
+                    &cas_key,
                     "notification_queue_full",
                     now_utc_ms(),
                 );
                 return DshReplyNotifyResult::NotDelivered {
                     state: NotificationState::Failed,
                     detail: Some(format!(
-                        "dsh ACP reply notification queue is full (cap={queue_cap}); requester can retrieve via patmat result {ask_id}."
+                        "dsh ACP reply notification queue is full (cap={queue_cap}); requester can retrieve via patmat result {}.",
+                        cas_key.task_id
                     )),
                 };
             }
@@ -4489,8 +4684,8 @@ impl DshManager {
                 };
                 let mut store = state.store();
                 for dropped in drained {
-                    let _ = store.fail_pending_notification(
-                        &dropped.ask_id,
+                    let _ = store.fail_pending_notification_job(
+                        &dropped.cas_key,
                         "notify_worker_spawn_failed",
                         now_utc_ms(),
                     );
@@ -4502,7 +4697,11 @@ impl DshManager {
             }
         }
 
-        DshReplyNotifyResult::Pending { brief }
+        DshReplyNotifyResult::Pending {
+            brief,
+            queued_in_reply_worker: true,
+            newly_enqueued: true,
+        }
     }
 
     /// Send an initial user prompt to a bound `dsh` session (selftest only).
@@ -4941,13 +5140,21 @@ fn classify_acp_notification_outcome(
     }
 }
 
-/// Per-session background drain worker for queued `dsh` ACP reply notifications (#205 B1).
-/// Holds ZERO SQLite locks or cross-instance delivery locks during idle waits or ACP I/O.
+/// Per-session background drain worker for queued `dsh` ACP notifications (FIX-10.5 / #205 B1).
+///
+/// Guarantees:
+/// - Holds ZERO SQLite locks, cross-instance delivery locks, or `MutationGuard`s during idle waits
+///   or condvar sleeps; acquires `state.try_enter_mutation()` strictly per delivery unit (FIX-15).
+/// - Uses exact `NotificationJobCasKey` on every claim, skip, fail, and finish so a stale FIFO
+///   generation A can NEVER claim or overwrite generation B (`correction`).
+/// - Preserves SQLite `pending` rows when `state.is_stopping()` on surviving formal `dsh` sessions
+///   so post-restart ACP reattach recovers confirmed-unsent notifications without re-running tasks.
 fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSession>) {
     let mut empty_since: Option<Instant> = None;
 
     loop {
-        // 1. Inspect queue head under short queue lock (NO SQLite lock, NO host subprocesses).
+        // 1. Inspect queue head under short queue lock (NO SQLite lock, NO host subprocesses,
+        //    NO MutationGuard held across condvar sleeps).
         let front = {
             let mut q = sess
                 .reply_queue
@@ -4959,7 +5166,10 @@ fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSe
                     let drained: Vec<QueuedDshReplyNotification> = q.queue.drain(..).collect();
                     q.worker_running = false;
                     drop(q);
-                    if !drained.is_empty() {
+                    let preserves_for_restart = state.is_stopping()
+                        && sess.owner_kind.survives_daemon_stop()
+                        && sess.reattach_socket.is_some();
+                    if !drained.is_empty() && !preserves_for_restart {
                         let reason = if state.is_stopping() {
                             "daemon_stopping"
                         } else {
@@ -4968,7 +5178,7 @@ fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSe
                         let now = now_utc_ms();
                         let mut store = state.store();
                         for item in drained {
-                            let _ = store.skip_notification(&item.ask_id, reason, now);
+                            let _ = store.skip_pending_notification_job(&item.cas_key, reason, now);
                         }
                     }
                     return;
@@ -4980,17 +5190,19 @@ fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSe
                     if now_inst >= head.expires_at {
                         let expired = q.queue.pop_front().expect("front checked");
                         drop(q);
-                        let mut store = state.store();
-                        let _ = store.fail_pending_notification(
-                            &expired.ask_id,
-                            "notification_timeout",
-                            now_utc_ms(),
-                        );
+                        if let Ok(_mut_guard) = state.try_enter_mutation() {
+                            let mut store = state.store();
+                            let _ = store.fail_pending_notification_job(
+                                &expired.cas_key,
+                                "notification_timeout",
+                                now_utc_ms(),
+                            );
+                        }
                         break None;
                     }
 
                     // If ACP is currently Working, sleep on the queue condvar (woken immediately
-                    // by ACP state listener on Idle/Blocked/Closed, or on TTL expiry).
+                    // by ACP state listener on Idle/Blocked/Closed, on daemon stop, or on TTL expiry).
                     if matches!(sess.acp.status(), AcpSessionState::Working) {
                         let wait_dur = head
                             .expires_at
@@ -5028,6 +5240,11 @@ fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSe
             continue;
         };
 
+        // Acquire per-unit FIX-15 mutation guard strictly for this single dispatch work unit.
+        let Ok(_mut_guard) = state.try_enter_mutation() else {
+            continue;
+        };
+
         // 2. Verify session has not been replaced in DshManager registry.
         let cur_binding = sess.snapshot_binding();
         let still_registered = state
@@ -5043,7 +5260,7 @@ fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSe
             let now = now_utc_ms();
             let mut store = state.store();
             for item in drained {
-                let _ = store.skip_notification(&item.ask_id, "instance_replaced", now);
+                let _ = store.skip_pending_notification_job(&item.cas_key, "instance_replaced", now);
             }
             continue;
         }
@@ -5057,7 +5274,7 @@ fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSe
                         .inner
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    if q.queue.front().is_some_and(|h| h.ask_id == front.ask_id) {
+                    if q.queue.front().is_some_and(|h| h.cas_key == front.cas_key) {
                         q.queue.pop_front()
                     } else {
                         None
@@ -5065,7 +5282,11 @@ fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSe
                 };
                 if let Some(item) = popped {
                     let mut store = state.store();
-                    let _ = store.fail_pending_notification(&item.ask_id, "blocked", now_utc_ms());
+                    let _ = store.fail_pending_notification_job(
+                        &item.cas_key,
+                        "blocked",
+                        now_utc_ms(),
+                    );
                 }
                 continue;
             }
@@ -5074,7 +5295,7 @@ fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSe
                 let now = now_utc_ms();
                 let mut store = state.store();
                 for item in drained {
-                    let _ = store.skip_notification(&item.ask_id, "acp_closed", now);
+                    let _ = store.skip_pending_notification_job(&item.cas_key, "acp_closed", now);
                 }
                 continue;
             }
@@ -5090,7 +5311,8 @@ fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSe
                 let now = now_utc_ms();
                 let mut store = state.store();
                 for item in drained {
-                    let _ = store.skip_notification(&item.ask_id, "requester_gone", now);
+                    let _ =
+                        store.skip_pending_notification_job(&item.cas_key, "requester_gone", now);
                 }
                 continue;
             }
@@ -5108,7 +5330,7 @@ fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSe
                     .inner
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if q.queue.front().is_some_and(|h| h.ask_id == front.ask_id) {
+                if q.queue.front().is_some_and(|h| h.cas_key == front.cas_key) {
                     q.queue.pop_front()
                 } else {
                     None
@@ -5116,7 +5338,39 @@ fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSe
             };
             if let Some(item) = popped {
                 let mut store = state.store();
-                let _ = store.skip_notification(&item.ask_id, "stale_instance", now_utc_ms());
+                let _ = store.skip_pending_notification_job(
+                    &item.cas_key,
+                    "stale_instance",
+                    now_utc_ms(),
+                );
+            }
+            continue;
+        }
+
+        // 4b. Respect `target_queue_states` pause (`delivery_unknown`) and FIX-05 × FIX-10
+        //     pre-reinstall notification cutoff: pop from RAM cache while keeping `pending` in
+        //     SQLite so unpause / `resume-queue --confirm` wakes `queue.rs` cleanly!
+        let paused_or_gated = {
+            let store = state.store();
+            let target_paused = store
+                .get_target_queue_state(&binding.instance_id)
+                .ok()
+                .flatten()
+                .is_some_and(|tqs| tqs.paused_reason.is_some());
+            let notif_cutoff =
+                crate::daemon::handlers::control::notification_cutoff_from_gate_state(
+                    &state.queue_resume_gate_state(),
+                );
+            target_paused || is_notification_seq_gated(front.job_seq, notif_cutoff)
+        };
+        if paused_or_gated {
+            let mut q = sess
+                .reply_queue
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if q.queue.front().is_some_and(|h| h.cas_key == front.cas_key) {
+                let _ = q.queue.pop_front();
             }
             continue;
         }
@@ -5135,7 +5389,7 @@ fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSe
                         .inner
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    if q.queue.front().is_some_and(|h| h.ask_id == front.ask_id) {
+                    if q.queue.front().is_some_and(|h| h.cas_key == front.cas_key) {
                         q.queue.pop_front()
                     } else {
                         None
@@ -5143,7 +5397,11 @@ fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSe
                 };
                 if let Some(item) = popped {
                     let mut store = state.store();
-                    let _ = store.fail_pending_notification(&item.ask_id, "blocked", now_utc_ms());
+                    let _ = store.fail_pending_notification_job(
+                        &item.cas_key,
+                        "blocked",
+                        now_utc_ms(),
+                    );
                 }
                 continue;
             }
@@ -5154,7 +5412,7 @@ fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSe
                         .inner
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    if q.queue.front().is_some_and(|h| h.ask_id == front.ask_id) {
+                    if q.queue.front().is_some_and(|h| h.cas_key == front.cas_key) {
                         q.queue.pop_front()
                     } else {
                         None
@@ -5162,13 +5420,17 @@ fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSe
                 };
                 if let Some(item) = popped {
                     let mut store = state.store();
-                    let _ = store.skip_notification(&item.ask_id, &rej.host_code, now_utc_ms());
+                    let _ = store.skip_pending_notification_job(
+                        &item.cas_key,
+                        &rej.host_code,
+                        now_utc_ms(),
+                    );
                 }
                 continue;
             }
         };
 
-        // Pop item and mark `in_progress = true` before claiming in SQLite.
+        // Pop item and mark `in_progress_key = Some(cas_key)` before claiming in SQLite.
         let popped = {
             let mut q = sess
                 .reply_queue
@@ -5177,9 +5439,9 @@ fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSe
                 .unwrap_or_else(|e| e.into_inner());
             if q.closed || state.is_stopping() {
                 None
-            } else if q.queue.front().is_some_and(|h| h.ask_id == front.ask_id) {
+            } else if q.queue.front().is_some_and(|h| h.cas_key == front.cas_key) {
                 let item = q.queue.pop_front();
-                q.in_progress = item.is_some();
+                q.in_progress_key = item.as_ref().map(|it| it.cas_key.clone());
                 item
             } else {
                 None
@@ -5190,23 +5452,47 @@ fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSe
             continue;
         };
 
-        // 6. Atomically claim the SQLite notification row (short tx; released BEFORE ACP write!).
-        let claimed = {
+        // 6. Atomically CAS-claim the EXACT generation in SQLite under `queue_gate_lock -> store`
+        //    (released immediately BEFORE ACP write!).
+        let claim_res = {
+            let _gate_guard = state
+                .queue_gate_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let notif_cutoff =
+                crate::daemon::handlers::control::notification_cutoff_from_gate_state(
+                    &state.queue_resume_gate_state(),
+                );
             let mut store = state.store();
-            store
-                .claim_notification(&item.ask_id, now_utc_ms())
-                .unwrap_or(false)
+            store.claim_notification_job_for_target(
+                &item.cas_key,
+                &binding.instance_id,
+                now_utc_ms(),
+                notif_cutoff,
+            )
         };
-        if !claimed {
+        if !matches!(claim_res, Ok(NotificationJobClaimResult::Claimed(_))) {
             drop(slot);
             let mut q = sess
                 .reply_queue
                 .inner
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            q.in_progress = false;
+            q.in_progress_key = None;
             sess.reply_queue.cv.notify_all();
             continue;
+        }
+
+        #[cfg(feature = "test-support")]
+        {
+            crate::daemon::notifications::maybe_test_crash_after_notification_claim(
+                &state,
+                &item.cas_key,
+            );
+            crate::daemon::notifications::maybe_test_pause_after_notification_claim_no_lock(
+                &state,
+                &item.cas_key,
+            );
         }
 
         // 7. Write ONCE to ACP with ZERO SQLite locks held; NEVER auto-retry on `unknown`!
@@ -5236,11 +5522,13 @@ fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSe
                 dispatched,
             );
         let (nstate, err_code, _detail) = classify_acp_notification_outcome(outcome);
-        {
-            let mut store = state.store();
-            let _ =
-                store.finish_notification(&item.ask_id, nstate, err_code.as_deref(), now_utc_ms());
-        }
+        let _ = crate::daemon::notifications::finish_notification_job_with_hooks(
+            &state,
+            &item.cas_key,
+            NotificationJobState::from(nstate),
+            err_code.as_deref(),
+            now_utc_ms(),
+        );
 
         {
             let mut q = sess
@@ -5248,7 +5536,7 @@ fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSe
                 .inner
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            q.in_progress = false;
+            q.in_progress_key = None;
             sess.reply_queue.cv.notify_all();
         }
     }

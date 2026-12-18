@@ -53,11 +53,12 @@ use patmat_core::results::{
 use patmat_host::WorkspaceSession;
 use patmat_host::process::HostExecEnv;
 use patmat_store::{
-    AutoResultCommitOutcome, PersistedAskRecord, read_agy_conversation_summaries_ro,
+    AutoResultCommitOutcome, NotificationJobCasKey, NotificationKind, PersistedAskRecord,
+    read_agy_conversation_summaries_ro,
 };
 use serde_json::Value;
 
-use crate::daemon::handlers::reply::{self, NotifyOutcome};
+use crate::daemon::notifications::{self, NotificationOutcome};
 use crate::daemon::state::DaemonState;
 use crate::sys::now_utc_ms;
 
@@ -660,16 +661,23 @@ fn observe_auto_result_for_ask_opts_guarded(
                     }
 
                     if notify_agent {
+                        let rev_seq = record
+                            .result_revisions
+                            .last()
+                            .map(|r| r.revision_seq)
+                            .unwrap_or(0);
                         // If the original agent initiator's own `get_result` call triggered this
                         // match for a positive `FinalAnswer`, suppress the unstarted success
                         // notification right here so it never stalls waiting on itself or sends a
-                        // duplicate push (#43/#44 AC2). Clarifications/failures/interruptions still notify!
+                        // duplicate push (#43/#44 AC2; FIX-10.6 generation-scoped suppression).
+                        // Clarifications/failures/interruptions still notify!
                         if caller_is_original_initiator && kind == AutoResultKind::FinalAnswer {
                             {
                                 let mut store = state.store();
-                                let _ = store.suppress_pending_success_notification(
+                                let _ = store.suppress_pending_success_notification_for_revision(
                                     ask_id,
                                     true,
+                                    rev_seq,
                                     commit_now,
                                 );
                             }
@@ -685,6 +693,14 @@ fn observe_auto_result_for_ask_opts_guarded(
                                 Duration::from_millis(INITIATOR_SUPPRESSION_WAIT_MS),
                             );
                         }
+                        let notif_kind = match kind {
+                            AutoResultKind::FinalAnswer => NotificationKind::Success,
+                            AutoResultKind::Clarification
+                            | AutoResultKind::Failed
+                            | AutoResultKind::Interrupted => NotificationKind::Failure,
+                            AutoResultKind::NoOutput => NotificationKind::Failure,
+                        };
+                        let cas_key = NotificationJobCasKey::new(&record.id, notif_kind, rev_seq);
                         let sender_addr = meta
                             .target_name
                             .as_deref()
@@ -711,21 +727,31 @@ fn observe_auto_result_for_ask_opts_guarded(
                             }
                             _ => "",
                         });
-                        if let Ok(desc) = from_desc {
-                            if let Ok(rendered) = render_auto_result_notification_envelope(
+                        match from_desc.and_then(|desc| {
+                            render_auto_result_notification_envelope(
                                 &record.id,
                                 sender_addr,
                                 &desc,
                                 &record.subject,
                                 outcome_label,
                                 notif_body,
-                            ) {
-                                let _outcome: NotifyOutcome =
-                                    reply::deliver_agent_notification_envelope(
+                            )
+                        }) {
+                            Ok(rendered) => {
+                                let _outcome: NotificationOutcome =
+                                    notifications::attempt_deliver_notification_job(
                                         state,
-                                        &record,
-                                        rendered,
+                                        &cas_key,
+                                        Some(rendered),
                                     );
+                            }
+                            Err(e) => {
+                                let mut store = state.store();
+                                let _ = store.skip_pending_notification_job(
+                                    &cas_key,
+                                    e.code.as_str(),
+                                    now_utc_ms(),
+                                );
                             }
                         }
                         let store = state.store();

@@ -32,7 +32,7 @@ use patmat_core::queue::{
     evaluate_auto_verification, evaluate_target_input_protection, is_confirmed_target_gone_code,
 };
 use patmat_core::screen::inspect_screen_for_input_marker;
-use patmat_host::{Envelope, HostAddress, HostAgent, VerifiedInstance, WorkspaceSession};
+use patmat_host::{Envelope, HostAdapter, HostAddress, HostAgent, VerifiedInstance, WorkspaceSession};
 use patmat_proto::{AskResult, SessionSummary, TellResult};
 use patmat_store::{DeliveryQueueItem, QueueBatchClaimResult, turns::ManagedTurnRecord};
 use serde_json::Value;
@@ -179,26 +179,65 @@ impl DeliveryQueueScheduler {
     ///   items strictly isolated.
     pub fn resume_unpaused_targets(&self, state: &Arc<DaemonState>) {
         let gate_cutoff = state.queue_resume_gate_cutoff();
-        if matches!(gate_cutoff, Some(None)) {
-            return;
-        }
-        let targets = {
-            let store = state.store();
-            store.list_resumable_queued_targets().unwrap_or_default()
-        };
-        for target_id in targets {
-            if let Some(Some(max_seq)) = gate_cutoff {
-                let head_allowed = {
-                    let store = state.store();
-                    match store.peek_head_queued_item(&target_id) {
-                        Ok(Some(head)) => head.seq > max_seq,
-                        Ok(None) | Err(_) => false,
+        let notif_cutoff = crate::daemon::handlers::control::notification_cutoff_from_gate_state(
+            &state.queue_resume_gate_state(),
+        );
+        let mut targets_to_nudge: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        if !matches!(gate_cutoff, Some(None)) {
+            let targets = {
+                let store = state.store();
+                store.list_resumable_queued_targets().unwrap_or_default()
+            };
+            for target_id in targets {
+                if let Some(Some(max_seq)) = gate_cutoff {
+                    let head_allowed = {
+                        let store = state.store();
+                        match store.peek_head_queued_item(&target_id) {
+                            Ok(Some(head)) => head.seq > max_seq,
+                            Ok(None) | Err(_) => false,
+                        }
+                    };
+                    if !head_allowed {
+                        continue;
                     }
-                };
-                if !head_allowed {
-                    continue;
+                }
+                if seen.insert(target_id.clone()) {
+                    targets_to_nudge.push(target_id);
                 }
             }
+        }
+
+        // FIX-10.8: Also wake unpaused targets with ungated v6 pending `notification_jobs`
+        // (respecting the independent FIX-05 × FIX-10 `paused_notification_cutoff` and NEVER
+        // bypassing `delivery_unknown` target pauses).
+        if !matches!(notif_cutoff, Some(None)) {
+            let notif_targets = {
+                let store = state.store();
+                store
+                    .list_pending_notification_target_ids(notif_cutoff)
+                    .unwrap_or_default()
+            };
+            for target_id in notif_targets {
+                let is_paused = {
+                    let store = state.store();
+                    store
+                        .get_target_queue_state(&target_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|tqs| tqs.paused_reason.is_some())
+                };
+                if is_paused {
+                    continue;
+                }
+                if seen.insert(target_id.clone()) {
+                    targets_to_nudge.push(target_id);
+                }
+            }
+        }
+
+        for target_id in targets_to_nudge {
             self.nudge_target(&target_id);
         }
         if gate_cutoff.is_none() {
@@ -278,9 +317,12 @@ fn worker_loop(
     signal.active.store(false, Ordering::SeqCst);
     state.queue.active_workers.fetch_sub(1, Ordering::SeqCst);
 
-    // If a concurrent nudge arrived right as we cleared `active`, re-nudge so no queued item strands.
-    if !state.is_stopping() && !matches!(state.queue_resume_gate_cutoff(), Some(None)) {
-        let has_work = {
+    // If a concurrent nudge arrived right as we cleared `active`, re-nudge so no queued item
+    // or pending notification job strands.
+    if !state.is_stopping() {
+        let has_queue_work = if matches!(state.queue_resume_gate_cutoff(), Some(None)) {
+            false
+        } else {
             let store = state.store();
             match store.get_target_queue_state(&target_instance_id) {
                 Ok(Some(s)) if s.paused_reason.is_some() => false,
@@ -293,13 +335,17 @@ fn worker_loop(
                 Err(_) => true,
             }
         };
-        if has_work {
+        let has_notif_work = crate::daemon::notifications::has_actionable_pending_notifications(
+            &state,
+            &target_instance_id,
+        );
+        if has_queue_work || has_notif_work {
             state.queue.nudge_target(&target_instance_id);
         }
     }
 }
 
-fn poll_target_once(state: &DaemonState, target_instance_id: &str) -> WorkerPollOutcome {
+fn poll_target_once(state: &Arc<DaemonState>, target_instance_id: &str) -> WorkerPollOutcome {
     if state.is_stopping() {
         return WorkerPollOutcome::StopWorker;
     }
@@ -307,6 +353,36 @@ fn poll_target_once(state: &DaemonState, target_instance_id: &str) -> WorkerPoll
         Ok(g) => g,
         Err(_) => return WorkerPollOutcome::StopWorker,
     };
+
+    // Fast target pause check before touching notifications or delivery_queue.
+    {
+        let store = state.store();
+        match store.get_target_queue_state(target_instance_id) {
+            Ok(Some(tqs)) if tqs.paused_reason.is_some() => {
+                return WorkerPollOutcome::StopWorker;
+            }
+            Ok(_) => {}
+            Err(_) => return WorkerPollOutcome::Backoff,
+        }
+    }
+
+    // Drain ONE ungated pending notification job for this target before ordinary queue items
+    // (FIX-10.2/10.8: reuses this per-target worker & backoff under `_mut_guard`!).
+    match crate::daemon::notifications::drain_one_pending_notification_for_target(
+        state,
+        target_instance_id,
+    ) {
+        crate::daemon::notifications::NotificationDrainStep::Progressed => {
+            return WorkerPollOutcome::ContinueImmediately;
+        }
+        crate::daemon::notifications::NotificationDrainStep::DeferredBackoff => {
+            return WorkerPollOutcome::Backoff;
+        }
+        crate::daemon::notifications::NotificationDrainStep::TargetPaused => {
+            return WorkerPollOutcome::StopWorker;
+        }
+        crate::daemon::notifications::NotificationDrainStep::NoWorkOrDshOwned => {}
+    }
 
     let target_lock = state.instance_locks.lock_for(target_instance_id);
     let target_guard = Some(target_lock.lock().unwrap_or_else(|e| e.into_inner()));
@@ -354,6 +430,68 @@ fn poll_target_once(state: &DaemonState, target_instance_id: &str) -> WorkerPoll
         | DispatchOutcome::Unknown(_) => WorkerPollOutcome::StopWorker,
         DispatchOutcome::Queued { .. } => WorkerPollOutcome::Backoff,
         DispatchOutcome::StoreFailure(_) => WorkerPollOutcome::Backoff,
+    }
+}
+
+/// Shared pre-send input-protection evaluation result reused by BOTH ordinary `delivery_queue`
+/// dispatch (`D/queue.rs`) and durable notification delivery (`D/notifications.rs`, FIX-10.2/10.5).
+pub(crate) enum PreSendProtectionCheck {
+    SafeToSend,
+    Defer(DeliveryDeferReason),
+    TargetGone(PatmatError),
+    ReadFailed(PatmatError),
+}
+
+/// Evaluate host-specific pre-send input protection without holding any SQLite lock:
+/// - First validates live host status (`working` / `blocked` / unknown -> `Defer`, 0 `read_screen`).
+/// - On `herdr` non-`dsh`, reads the terminal screen in memory (`HERDR_PROTECTION_READ_LINES`)
+///   and classifies via `snap.assess_for_host()` (strictly single-line empty input with no dialog
+///   and no active work; fails closed to `Defer` / `ReadFailed` on multiline, draft, dialog,
+///   unrecognizable screen, or `read_screen` error).
+/// - On `hc`, preserves native `hc get` status + `hc send` native protection (never fails closed
+///   on plain-text `hc read` placeholders and never sends raw keystrokes/Enter).
+pub(crate) fn assess_target_input_protection(
+    adapter: &dyn HostAdapter,
+    target_addr: &HostAddress,
+    host: HostKind,
+    is_dsh: bool,
+    raw_host_status: &str,
+) -> PreSendProtectionCheck {
+    let status_only_check =
+        evaluate_target_input_protection(HostKind::Hc, is_dsh, raw_host_status, None);
+    let decision = match status_only_check {
+        InputProtectionDecision::Defer(reason) => InputProtectionDecision::Defer(reason),
+        InputProtectionDecision::SafeToSend => {
+            if host == HostKind::Herdr && !is_dsh {
+                match adapter.read_screen(target_addr, HERDR_PROTECTION_READ_LINES) {
+                    Ok(snap) => {
+                        let assessment = snap.assess_for_host();
+                        if assessment.multiline_draft {
+                            InputProtectionDecision::Defer(DeliveryDeferReason::InputNotEmpty)
+                        } else {
+                            evaluate_target_input_protection(
+                                HostKind::Herdr,
+                                false,
+                                raw_host_status,
+                                Some(assessment),
+                            )
+                        }
+                    }
+                    Err(e)
+                        if matches!(e.code, ErrorCode::TargetNotFound | ErrorCode::TargetGone) =>
+                    {
+                        return PreSendProtectionCheck::TargetGone(e);
+                    }
+                    Err(e) => return PreSendProtectionCheck::ReadFailed(e),
+                }
+            } else {
+                evaluate_target_input_protection(host, is_dsh, raw_host_status, None)
+            }
+        }
+    };
+    match decision {
+        InputProtectionDecision::SafeToSend => PreSendProtectionCheck::SafeToSend,
+        InputProtectionDecision::Defer(reason) => PreSendProtectionCheck::Defer(reason),
     }
 }
 
@@ -905,112 +1043,83 @@ fn dispatch_batch_under_lock(
         );
     }
 
-    // Evaluate host-specific input protection (AC2):
+    // Evaluate host-specific input protection (AC2 / FIX-10.2 shared helper):
     // - Check host status first (avoids unnecessary `read_screen` subprocess when already working/blocked).
     // - On `herdr` non-`dsh`, when status is `idle`/`done`, ALSO read the real terminal screen in
-    //   memory and classify via `assess_screen_for_host(..., true)` (zero persistence!).
+    //   memory and classify via `assess_for_host()` (zero persistence!).
     // - On `hc`, rely on `hc` native status + `hc send` native protection (never failing closed on
     //   plain-text `hc read` placeholders).
-    let status_only_check = evaluate_target_input_protection(
-        HostKind::Hc,
+    match assess_target_input_protection(
+        adapter,
+        &target_addr,
+        head.target_host,
         is_dsh,
         &fresh_target.status,
-        None,
-    );
-    let protection_decision = match status_only_check {
-        InputProtectionDecision::Defer(reason) => InputProtectionDecision::Defer(reason),
-        InputProtectionDecision::SafeToSend => {
-            if head.target_host == HostKind::Herdr && !is_dsh {
-                match adapter.read_screen(&target_addr, HERDR_PROTECTION_READ_LINES) {
-                    Ok(snap) => {
-                        let assessment = snap.assess_for_host();
-                        evaluate_target_input_protection(
-                            HostKind::Herdr,
-                            false,
-                            &fresh_target.status,
-                            Some(assessment),
-                        )
-                    }
-                    Err(e)
-                        if matches!(e.code, ErrorCode::TargetNotFound | ErrorCode::TargetGone) =>
-                    {
-                        let affected = {
-                            let mut store = state.store();
-                            store
-                                .end_target_and_terminate_queue(
-                                    &head.target_instance_id,
-                                    "target_gone",
-                                    now,
-                                )
-                                .unwrap_or_default()
-                        };
-                        for id in affected {
-                            state.waiters.notify_ask(&id);
-                        }
-                        return DispatchOutcome::Failed(
-                            PatmatError::new(
-                                ErrorCode::TargetGone,
-                                format!(
-                                    "Target {} exited before delivery of {}; confirmed not delivered.",
-                                    head.target_address, head.message_id
-                                ),
-                            )
-                            .with_stage("delivery")
-                            .with_host(head.target_host.as_str())
-                            .with_target(&head.target_address)
-                            .with_request_id(&head.message_id)
-                            .with_operation_id(&head.operation_id)
-                            .with_delivery(DeliveryCertainty::Failed)
-                            .normalized(),
-                        );
-                    }
-                    Err(e) => {
-                        let mut store = state.store();
-                        let _ = store.defer_queue_item(
-                            &head.message_id,
-                            false,
-                            DeliveryDeferReason::TargetUnreachable,
-                            Some(e.code.as_str()),
-                            Some(&e.message),
-                            false,
-                            now,
-                        );
-                        return DispatchOutcome::Queued {
-                            defer_reason: Some(DeliveryDeferReason::TargetUnreachable),
-                            last_attempt_at: Some(now),
-                            target_paused_reason: None,
-                            to_brief,
-                        };
-                    }
-                }
-            } else {
-                evaluate_target_input_protection(
-                    head.target_host,
-                    is_dsh,
-                    &fresh_target.status,
-                    None,
-                )
-            }
+    ) {
+        PreSendProtectionCheck::SafeToSend => {}
+        PreSendProtectionCheck::Defer(reason) => {
+            let mut store = state.store();
+            let _ = store.defer_queue_item(
+                &head.message_id,
+                false,
+                reason,
+                Some(reason.as_str()),
+                Some(reason.human_summary()),
+                false,
+                now,
+            );
+            return DispatchOutcome::Queued {
+                defer_reason: Some(reason),
+                last_attempt_at: Some(now),
+                target_paused_reason: None,
+                to_brief,
+            };
         }
-    };
-
-    if let InputProtectionDecision::Defer(reason) = protection_decision {
-        let mut store = state.store();
-        let _ = store.defer_queue_item(
-            &head.message_id,
-            false,
-            reason,
-            Some(reason.as_str()),
-            Some(reason.human_summary()),
-            false,
-            now,
-        );
-        return DispatchOutcome::Queued {
-            defer_reason: Some(reason),
-            last_attempt_at: Some(now),
-            target_paused_reason: None,
-            to_brief,
-        };
+        PreSendProtectionCheck::TargetGone(_) => {
+            let affected = {
+                let mut store = state.store();
+                store
+                    .end_target_and_terminate_queue(&head.target_instance_id, "target_gone", now)
+                    .unwrap_or_default()
+            };
+            for id in affected {
+                state.waiters.notify_ask(&id);
+            }
+            return DispatchOutcome::Failed(
+                PatmatError::new(
+                    ErrorCode::TargetGone,
+                    format!(
+                        "Target {} exited before delivery of {}; confirmed not delivered.",
+                        head.target_address, head.message_id
+                    ),
+                )
+                .with_stage("delivery")
+                .with_host(head.target_host.as_str())
+                .with_target(&head.target_address)
+                .with_request_id(&head.message_id)
+                .with_operation_id(&head.operation_id)
+                .with_delivery(DeliveryCertainty::Failed)
+                .normalized(),
+            );
+        }
+        PreSendProtectionCheck::ReadFailed(e) => {
+            let mut store = state.store();
+            let _ = store.defer_queue_item(
+                &head.message_id,
+                false,
+                DeliveryDeferReason::TargetUnreachable,
+                Some(e.code.as_str()),
+                Some(&e.message),
+                false,
+                now,
+            );
+            return DispatchOutcome::Queued {
+                defer_reason: Some(DeliveryDeferReason::TargetUnreachable),
+                last_attempt_at: Some(now),
+                target_paused_reason: None,
+                to_brief,
+            };
+        }
     }
 
     // Deterministic test-only pre-claim pause gate (`<state_dir>/test_pause_before_claim.gate`) so

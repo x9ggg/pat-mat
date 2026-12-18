@@ -485,6 +485,11 @@ esac
         fs::write(self.mock_state.join(name), screen_text).unwrap();
     }
 
+    fn clear_pane_screen(&self, pane: &str) {
+        let name = format!("screen_{}.txt", pane.replace(':', "_"));
+        let _ = fs::remove_file(self.mock_state.join(name));
+    }
+
     fn deliveries(&self) -> Vec<Value> {
         let p = self.mock_state.join("deliveries.jsonl");
         let Ok(raw) = fs::read_to_string(p) else {
@@ -1851,28 +1856,30 @@ fn ac4_success_notification_suppression_peer_parent_bystander_and_restart() {
     assert!(pull3["data"]["notification_suppressed"].is_null());
 
     // 4. Bystander query (recipient `peer` & management `list_tasks` / `manage result`) NEVER
-    //    suppresses a `pending` notification!
+    //    suppresses a `pending` notification, whereas original initiator pull suppresses it!
+    //    (FIX-10.7 & FIX-10.9 #2: hold `w1:p1` with an unsent draft so the notification genuinely
+    //    stays `pending` in both v6 `notification_jobs` and legacy `notifications`.)
     let ask4 = sb.run_as("w1:p1", &["ask", "peer", "--json"], Some("Pending notif check"));
     let ask4_id = serde_json::from_slice::<Value>(&ask4.stdout).unwrap()["data"]["id"]
         .as_str()
         .unwrap()
         .to_string();
-    assert!(
-        sb.run_as("w1:p2", &["reply", &ask4_id, "--json"], Some("Answer for bystander test"))
-            .status
-            .success()
+    let delivs_before_ask4_reply = sb.deliveries_to("w1:p1").len();
+    sb.set_pane_screen(
+        "w1:p1",
+        "› unsent draft holding ask4 pending\n  ? for shortcuts\n",
     );
-    // Reset notification to `pending` in SQLite to simulate an unstarted notification in flight.
-    {
-        let store = Store::open(&sb.state_dir, 0).unwrap();
-        store
-            .connection()
-            .execute(
-                "UPDATE notifications SET state = 'pending', claimed_at = NULL, finished_at = NULL, error_code = NULL WHERE ask_id = ?1",
-                [&ask4_id],
-            )
-            .unwrap();
-    }
+    let rep4 = sb.run_as(
+        "w1:p2",
+        &["reply", &ask4_id, "--json"],
+        Some("Answer for bystander test"),
+    );
+    assert!(rep4.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&rep4.stdout).unwrap()["data"]["notification"],
+        "pending"
+    );
+    assert_eq!(sb.deliveries_to("w1:p1").len(), delivs_before_ask4_reply);
     // Bystander recipient pull + management `list_tasks` + management `result`:
     let bystander_peer = sb.run_as("w1:p2", &["result", &ask4_id, "--json"], None);
     assert!(bystander_peer.status.success());
@@ -1898,6 +1905,14 @@ fn ac4_success_notification_suppression_peer_parent_bystander_and_restart() {
     .unwrap();
     assert_eq!(orig_pull["data"]["notification"], "skipped");
     assert_eq!(orig_pull["data"]["notification_suppressed"], true);
+    // Clearing the draft afterwards MUST NOT resurrect the suppressed notification!
+    sb.clear_pane_screen("w1:p1");
+    thread::sleep(Duration::from_millis(250));
+    assert_eq!(
+        sb.deliveries_to("w1:p1").len(),
+        delivs_before_ask4_reply,
+        "suppressed pending success notification MUST NOT deliver after draft clears"
+    );
 
     // 5. Parent-child Codex auto-result active wait -> suppresses unstarted success auto-result
     //    notification while returning the matched auto-result cleanly to the waiting parent!
@@ -2287,4 +2302,350 @@ fn codex_transcript_truncation_and_corrupt_middle_line_fail_closed() {
         after_reply["data"]["reply"]["body"],
         "Explicit reply after corrupt middle line"
     );
+}
+
+// ---------------------------------------------------------------------------
+// FIX-10.9 #2, #3, #4, #5: Generation-aware suppression & exact-generation CAS
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fix10_correction_not_suppressed_by_old_success_pull_and_notified_at_accurate() {
+    // FIX-10.9 #3 + A/reply.rs fix:
+    // 1. Auto-result (rev 1, `success`) commits while parent `w1:p1` has an unsent draft.
+    //    Parent pulls `result` -> suppresses ONLY pending `success` (rev 1 -> `skipped`).
+    // 2. Explicit differing reply arrives (`correction`, rev 2) while `w1:p1` STILL has a draft ->
+    //    `notification == "pending"` and `discrepancy.notified_at` MUST stay `null` (never
+    //    prematurely marked delivered!).
+    // 3. Parent pulls `result` again -> `correction` MUST NOT be suppressed (stays `pending`)!
+    // 4. Draft clears -> `correction` (`corrected=true`) delivers EXACTLY ONCE and ONLY THEN
+    //    sets `discrepancy.notified_at`!
+    let sb = Phase3Sandbox::new();
+    let worker_rollout =
+        sb.init_codex_rollout("rollout-fix10-corr.jsonl", CODEX_WORKER_SID, &sb.project_alpha);
+
+    let sp = sb.run_as(
+        "w1:p1",
+        &[
+            "spawn",
+            "codex",
+            "--cwd",
+            sb.project_alpha.to_str().unwrap(),
+            "--full-name",
+            "corr-worker",
+            "--prompt",
+            "Correction non-suppression test",
+            "--json",
+        ],
+        None,
+    );
+    assert!(sp.status.success());
+    let sp_doc: Value = serde_json::from_slice(&sp.stdout).unwrap();
+    let child_pane = sp_doc["data"]["pane_id"].as_str().unwrap().to_string();
+    let ask_id = sp_doc["data"]["initial_ask_id"].as_str().unwrap().to_string();
+
+    // Hold `w1:p1` with an unsent draft so auto-result `success` stays `pending`.
+    sb.set_pane_screen(
+        "w1:p1",
+        "› parent typing draft while auto-result completes\n  ? for shortcuts\n",
+    );
+    sb.append_codex_turn_complete(
+        &worker_rollout,
+        "corr_t1",
+        &format!("[pat&mat ask {ask_id}]"),
+        None,
+        "Initial auto summary v1",
+    );
+    assert!(
+        poll_until(Duration::from_secs(4), || {
+            let Ok(store) = Store::open_readonly(&sb.state_dir) else {
+                return false;
+            };
+            store
+                .get_ask_record(&ask_id)
+                .ok()
+                .flatten()
+                .and_then(|r| r.task_meta)
+                .is_some_and(|m| m.auto_result_saved_at.is_some())
+        }),
+        "auto-result rev 1 must commit"
+    );
+    assert_eq!(sb.deliveries_to("w1:p1").len(), 0);
+
+    // Parent pulls old success rev 1 -> suppresses pending `success` (rev 1 -> `skipped`).
+    let pull1: Value = serde_json::from_slice(
+        &sb.run_as("w1:p1", &["result", &ask_id, "--json"], None).stdout,
+    )
+    .unwrap();
+    assert_eq!(pull1["data"]["notification"], "skipped");
+    assert_eq!(pull1["data"]["notification_suppressed"], true);
+
+    // Explicit differing reply commits rev 2 (`correction`) while draft is STILL active!
+    let rep = sb.run_as(
+        &child_pane,
+        &["reply", &ask_id, "--json"],
+        Some("Authoritative corrected answer v2"),
+    );
+    assert!(rep.status.success());
+    let rep_doc: Value = serde_json::from_slice(&rep.stdout).unwrap();
+    assert_eq!(rep_doc["data"]["result_source"], "explicit_reply_corrected");
+    assert_eq!(rep_doc["data"]["notification"], "pending");
+    assert_eq!(rep_doc["data"]["discrepancy"]["detected"], true);
+    assert!(
+        rep_doc["data"]["discrepancy"]["notified_at"].is_null(),
+        "pending correction MUST NOT prematurely set discrepancy.notified_at: {rep_doc}"
+    );
+    assert_eq!(sb.deliveries_to("w1:p1").len(), 0);
+
+    // Initiator pulls `result` while `correction` is pending -> MUST NOT suppress `correction`!
+    let pull2: Value = serde_json::from_slice(
+        &sb.run_as("w1:p1", &["result", &ask_id, "--json"], None).stdout,
+    )
+    .unwrap();
+    assert_eq!(
+        pull2["data"]["notification"], "pending",
+        "initiator pull MUST NOT suppress pending correction notification: {pull2}"
+    );
+    assert!(pull2["data"]["notification_suppressed"].is_null());
+    assert!(pull2["data"]["discrepancy"]["notified_at"].is_null());
+
+    // Clear draft -> correction delivers EXACTLY ONCE and sets `discrepancy.notified_at`!
+    sb.clear_pane_screen("w1:p1");
+    assert!(
+        poll_until(Duration::from_secs(5), || sb.deliveries_to("w1:p1").len() == 1),
+        "pending correction must deliver once draft clears"
+    );
+    thread::sleep(Duration::from_millis(220));
+    let p1_delivs = sb.deliveries_to("w1:p1");
+    assert_eq!(p1_delivs.len(), 1, "correction must deliver EXACTLY ONCE");
+    let txt = p1_delivs[0]["text"].as_str().unwrap();
+    assert!(txt.contains(&ask_id) && txt.contains("corrected=true"), "txt={txt}");
+
+    let after: Value = serde_json::from_slice(
+        &sb.run_as("w1:p1", &["result", &ask_id, "--json"], None).stdout,
+    )
+    .unwrap();
+    assert_eq!(after["data"]["notification"], "delivered");
+    assert!(
+        after["data"]["discrepancy"]["notified_at"].is_i64(),
+        "discrepancy.notified_at must be set once correction actually delivers: {after}"
+    );
+}
+
+#[test]
+fn fix10_generation_cas_prevents_old_auto_result_from_stealing_or_overwriting_correction() {
+    // FIX-10.9 #4 & #5:
+    // - #4: Auto-result A is paused strictly BEFORE CAS claim; explicit correction B arrives ->
+    //       unblocked A cannot steal/claim B (0 deliveries of A, B delivers cleanly once draft clears).
+    // - #5: Old auto-result A is already `claimed` (paused AFTER claim); explicit correction B arrives ->
+    //       unblocked stale A receipt finishes ONLY `(ask_id, success, 1)` and CANNOT overwrite
+    //       `(ask_id, correction, 2)` or `discrepancy.notified_at`; B still delivers once draft clears!
+    let sb = Phase3Sandbox::new();
+    let worker_rollout =
+        sb.init_codex_rollout("rollout-fix10-cas.jsonl", CODEX_WORKER_SID, &sb.project_alpha);
+
+    let sp = sb.run_as(
+        "w1:p1",
+        &[
+            "spawn",
+            "codex",
+            "--cwd",
+            sb.project_alpha.to_str().unwrap(),
+            "--full-name",
+            "cas-worker",
+            "--prompt",
+            "CAS turn 1 before-claim race",
+            "--json",
+        ],
+        None,
+    );
+    assert!(sp.status.success());
+    let sp_doc: Value = serde_json::from_slice(&sp.stdout).unwrap();
+    let child_pane = sp_doc["data"]["pane_id"].as_str().unwrap().to_string();
+    let ask_a = sp_doc["data"]["initial_ask_id"].as_str().unwrap().to_string();
+
+    // --- Scenario #4: Pause Auto-result A strictly BEFORE CAS claim ---
+    let pre_gate = sb.state_dir.join("test_notif_pause_before_claim.gate");
+    let pre_marker = sb.state_dir.join("test_notif_paused_before_claim.marker");
+    fs::write(&pre_gate, format!("{ask_a}:success:1\n")).unwrap();
+
+    sb.append_codex_turn_complete(
+        &worker_rollout,
+        "cas_t1",
+        &format!("[pat&mat ask {ask_a}]"),
+        None,
+        "Auto A before claim",
+    );
+    assert!(
+        poll_until(Duration::from_secs(5), || pre_marker.exists()),
+        "auto-result A must reach pre-claim pause gate"
+    );
+
+    // Put unsent draft on `w1:p1` and commit explicit correction B while A is paused before claim.
+    sb.set_pane_screen("w1:p1", "› draft holding correction B1\n  ? for shortcuts\n");
+    let rep_a = sb.run_as(
+        &child_pane,
+        &["reply", &ask_a, "--json"],
+        Some("Correction B1 overrides unstarted A"),
+    );
+    assert!(rep_a.status.success());
+    let rep_a_doc: Value = serde_json::from_slice(&rep_a.stdout).unwrap();
+    assert_eq!(rep_a_doc["data"]["notification"], "pending");
+    assert!(rep_a_doc["data"]["discrepancy"]["notified_at"].is_null());
+
+    // Release old A -> its exact-generation CAS `(ask_a, success, 1)` fails (superseded) and MUST NOT steal B1!
+    fs::remove_file(&pre_gate).unwrap();
+    thread::sleep(Duration::from_millis(320));
+    assert_eq!(
+        sb.deliveries_to("w1:p1")
+            .iter()
+            .filter(|d| d["text"].as_str().is_some_and(|t| t.contains(&ask_a)))
+            .count(),
+        0,
+        "old A resumed before claim MUST NOT steal/claim correction B1"
+    );
+    let check_a: Value = serde_json::from_slice(
+        &sb.run_as("w1:p1", &["result", &ask_a, "--json"], None).stdout,
+    )
+    .unwrap();
+    assert_eq!(check_a["data"]["notification"], "pending");
+    assert!(check_a["data"]["discrepancy"]["notified_at"].is_null());
+
+    // Clear draft -> correction B1 delivers EXACTLY ONCE!
+    sb.clear_pane_screen("w1:p1");
+    assert!(
+        poll_until(Duration::from_secs(5), || {
+            sb.deliveries_to("w1:p1")
+                .iter()
+                .filter(|d| d["text"].as_str().is_some_and(|t| t.contains(&ask_a)))
+                .count()
+                == 1
+        }),
+        "correction B1 must deliver once draft clears"
+    );
+    thread::sleep(Duration::from_millis(220));
+    let a_delivs: Vec<Value> = sb
+        .deliveries_to("w1:p1")
+        .into_iter()
+        .filter(|d| d["text"].as_str().is_some_and(|t| t.contains(&ask_a)))
+        .collect();
+    assert_eq!(a_delivs.len(), 1);
+    assert!(
+        a_delivs[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("corrected=true"),
+        "sole delivery for {ask_a} must be correction B1, got: {:?}",
+        a_delivs[0]
+    );
+
+    // --- Scenario #5: Pause Old Auto-result A strictly AFTER CAS claim ---
+    let ask_b_out = sb.run_as(
+        "w1:p1",
+        &["ask", "cas-worker", "--json"],
+        Some("CAS turn 2 after-claim race"),
+    );
+    assert!(ask_b_out.status.success());
+    let ask_b = serde_json::from_slice::<Value>(&ask_b_out.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let post_gate = sb.state_dir.join("test_notif_pause_after_claim.gate");
+    let post_marker = sb.state_dir.join("test_notif_paused_after_claim.marker");
+    fs::write(&post_gate, format!("{ask_b}:success:1\n")).unwrap();
+
+    sb.append_codex_turn_complete(
+        &worker_rollout,
+        "cas_t2",
+        &format!("[pat&mat ask {ask_b}]"),
+        None,
+        "Auto A already claimed",
+    );
+    assert!(
+        poll_until(Duration::from_secs(5), || post_marker.exists()),
+        "auto-result A2 must reach post-claim pause gate"
+    );
+
+    // Hold `w1:p1` with a draft and commit explicit correction B2 while A2 is `claimed` in flight!
+    sb.set_pane_screen("w1:p1", "› draft holding correction B2\n  ? for shortcuts\n");
+    let rep_b = sb.run_as(
+        &child_pane,
+        &["reply", &ask_b, "--json"],
+        Some("Correction B2 after A2 claimed"),
+    );
+    assert!(rep_b.status.success());
+    let rep_b_doc: Value = serde_json::from_slice(&rep_b.stdout).unwrap();
+    assert_eq!(rep_b_doc["data"]["notification"], "pending");
+    assert!(rep_b_doc["data"]["discrepancy"]["notified_at"].is_null());
+
+    // Release stale claimed A2 -> A2 finishes its own row (`success`, rev 1) and MUST NOT overwrite B2!
+    fs::remove_file(&post_gate).unwrap();
+    assert!(
+        poll_until(Duration::from_secs(5), || {
+            sb.deliveries_to("w1:p1")
+                .iter()
+                .any(|d| d["text"].as_str().is_some_and(|t| t.contains(&ask_b)))
+        }),
+        "stale claimed A2 must finish sending"
+    );
+    thread::sleep(Duration::from_millis(320));
+
+    // Verify stale A2 finished (`delivered`) while B2 (`correction`, rev 2) STILL stays `pending`!
+    {
+        let ro = Store::open_readonly(&sb.state_dir).unwrap();
+        let a2_state: String = ro
+            .connection()
+            .query_row(
+                "SELECT state FROM notification_jobs WHERE task_id = ?1 AND notification_kind = 'success' AND revision_seq = 1",
+                [&ask_b],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let b2_state: String = ro
+            .connection()
+            .query_row(
+                "SELECT state FROM notification_jobs WHERE task_id = ?1 AND notification_kind = 'correction' AND revision_seq = 2",
+                [&ask_b],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(a2_state, "delivered");
+        assert_eq!(
+            b2_state, "pending",
+            "stale A2 receipt MUST NEVER overwrite correction B2!"
+        );
+    }
+    let check_b: Value = serde_json::from_slice(
+        &sb.run_as("w1:p1", &["result", &ask_b, "--json"], None).stdout,
+    )
+    .unwrap();
+    assert_eq!(
+        check_b["data"]["notification"], "pending",
+        "legacy/result notification projection MUST still reflect pending B2: {check_b}"
+    );
+    assert!(
+        check_b["data"]["discrepancy"]["notified_at"].is_null(),
+        "stale A2 receipt MUST NOT set discrepancy.notified_at: {check_b}"
+    );
+
+    // Clear draft -> correction B2 delivers cleanly!
+    sb.clear_pane_screen("w1:p1");
+    assert!(
+        poll_until(Duration::from_secs(5), || {
+            sb.deliveries_to("w1:p1")
+                .iter()
+                .any(|d| {
+                    d["text"]
+                        .as_str()
+                        .is_some_and(|t| t.contains(&ask_b) && t.contains("corrected=true"))
+                })
+        }),
+        "correction B2 must deliver once draft clears"
+    );
+    let final_b: Value = serde_json::from_slice(
+        &sb.run_as("w1:p1", &["result", &ask_b, "--json"], None).stdout,
+    )
+    .unwrap();
+    assert_eq!(final_b["data"]["notification"], "delivered");
+    assert!(final_b["data"]["discrepancy"]["notified_at"].is_i64());
 }
