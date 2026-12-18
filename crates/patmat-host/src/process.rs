@@ -15,6 +15,21 @@ use patmat_core::spawn::cli_executable_candidates;
 /// Relative bin directory used by Kimi Code CLI's default installer (`~/.kimi-code/bin`).
 pub const KIMI_HOME_BIN_REL: &str = ".kimi-code/bin";
 
+/// Minimal Windows OS/runtime environment allowlist preserved after `env_clear()` for ordinary
+/// host CLI subprocesses (`herdr`, `hc`) so Win32 DLL loading, `.cmd`/`.bat` launchers, and
+/// user/temp directory discovery succeed without inheriting host/agent identity or credentials.
+pub const WINDOWS_HOST_ENV_ALLOWLIST: &[&str] = &[
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+];
+
 /// Maximum simultaneous host subprocesses (rulings Q1).
 pub const MAX_HOST_SUBPROCESSES: usize = 16;
 
@@ -118,7 +133,7 @@ impl HostExecEnv {
         augment_prod_dirs: bool,
     ) -> Self {
         let dirs = build_search_dirs(startup_path, home, augment_prod_dirs);
-        let full_path = dirs.join(":");
+        let full_path = join_path_list(&dirs);
         let herdr_bin = find_in_dirs(&dirs, "herdr");
         let hc_bin = find_in_dirs(&dirs, "hc");
         HostExecEnv {
@@ -133,12 +148,7 @@ impl HostExecEnv {
     /// Look up an executable binary by exact name along this sanitized PATH (respects `test_mode`
     /// isolation because `self.path` omits production directories in test mode).
     pub fn find_binary(&self, name: &str) -> Option<PathBuf> {
-        let dirs: Vec<String> = self
-            .path
-            .split(':')
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
+        let dirs = split_path_list(&self.path);
         find_in_dirs(&dirs, name)
     }
 
@@ -148,46 +158,79 @@ impl HostExecEnv {
     /// isolated tests and includes `~/.kimi-code/bin`, `~/.local/bin`, `/opt/homebrew/bin` only in
     /// production mode.
     pub fn find_cli_binary(&self, kind: &str) -> Option<PathBuf> {
-        let dirs: Vec<String> = self
-            .path
-            .split(':')
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
+        let dirs = split_path_list(&self.path);
         resolve_cli_binary_in_dirs(&dirs, kind)
     }
 }
 
-/// Build the ordered list of executable lookup directories: `startup_path` first, followed by
-/// standard production directories (`~/.kimi-code/bin`, `~/.local/bin`, `/opt/homebrew/bin`,
-/// `/usr/local/bin`, `/usr/bin`, `/bin`) ONLY when `augment_prod_dirs == true`.
+fn split_path_list(raw: &str) -> Vec<String> {
+    std::env::split_paths(raw)
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect()
+}
+
+fn join_path_list(dirs: &[String]) -> String {
+    std::env::join_paths(dirs.iter().map(Path::new))
+        .map(|joined| joined.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| {
+            #[cfg(windows)]
+            const SEP: &str = ";";
+            #[cfg(not(windows))]
+            const SEP: &str = ":";
+            dirs.join(SEP)
+        })
+}
+
+fn append_prod_search_dirs(dirs: &mut Vec<String>, home: Option<&str>, is_windows: bool) {
+    let mut extras: Vec<String> = Vec::new();
+    if let Some(h) = home
+        .map(|s| {
+            if is_windows {
+                s.trim_end_matches(['/', '\\'])
+            } else {
+                s.trim_end_matches('/')
+            }
+        })
+        .filter(|s| !s.is_empty())
+    {
+        if is_windows {
+            extras.push(format!(r"{h}\.kimi-code\bin"));
+            extras.push(format!(r"{h}\.local\bin"));
+        } else {
+            extras.push(format!("{h}/{KIMI_HOME_BIN_REL}"));
+            extras.push(format!("{h}/.local/bin"));
+        }
+    }
+    if !is_windows {
+        for d in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+            extras.push(d.to_string());
+        }
+    }
+    for e in extras {
+        let already_present = if is_windows {
+            dirs.iter().any(|d| d.eq_ignore_ascii_case(&e))
+        } else {
+            dirs.iter().any(|d| d == &e)
+        };
+        if !already_present {
+            dirs.push(e);
+        }
+    }
+}
+
+/// Build the ordered list of executable lookup directories: `startup_path` first (parsed via
+/// `std::env::split_paths`), followed by platform-appropriate production directories ONLY when
+/// `augment_prod_dirs == true` (never appending Unix system directories on Windows, and never
+/// augmenting in isolated tests).
 pub fn build_search_dirs(
     startup_path: &str,
     home: Option<&str>,
     augment_prod_dirs: bool,
 ) -> Vec<String> {
-    let mut dirs: Vec<String> = startup_path
-        .split(':')
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
+    let mut dirs = split_path_list(startup_path);
     if augment_prod_dirs {
-        let mut extras: Vec<String> = Vec::new();
-        if let Some(h) = home
-            .map(|s| s.trim_end_matches('/'))
-            .filter(|s| !s.is_empty())
-        {
-            extras.push(format!("{h}/{KIMI_HOME_BIN_REL}"));
-            extras.push(format!("{h}/.local/bin"));
-        }
-        for d in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
-            extras.push(d.to_string());
-        }
-        for e in extras {
-            if !dirs.iter().any(|d| d == &e) {
-                dirs.push(e);
-            }
-        }
+        append_prod_search_dirs(&mut dirs, home, cfg!(windows));
     }
     dirs
 }
@@ -309,6 +352,29 @@ pub fn run_host_command(
     .map_err(|e| e.err)
 }
 
+#[cfg(any(windows, test))]
+fn collect_windows_host_env(
+    exec_env: &HostExecEnv,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Vec<(&'static str, String)> {
+    let mut kept = Vec::new();
+    let mut has_userprofile = false;
+    for &key in WINDOWS_HOST_ENV_ALLOWLIST {
+        if let Some(val) = env_lookup(key).filter(|s| !s.is_empty()) {
+            if key == "USERPROFILE" {
+                has_userprofile = true;
+            }
+            kept.push((key, val));
+        }
+    }
+    if !has_userprofile {
+        if let Some(home) = exec_env.home.as_deref().filter(|s| !s.is_empty()) {
+            kept.push(("USERPROFILE", home.to_string()));
+        }
+    }
+    kept
+}
+
 /// Like [`run_host_command`], but preserves whether a child process was actually spawned so
 /// delivery callers can distinguish definitive pre-dispatch failures from post-dispatch
 /// `delivery_unknown` (rulings Q17, Q20).
@@ -332,6 +398,12 @@ pub fn run_host_command_checked(
     let mut cmd = Command::new(bin);
     cmd.args(args);
     cmd.env_clear();
+    #[cfg(windows)]
+    {
+        for (k, v) in collect_windows_host_env(exec_env, |k| std::env::var(k).ok()) {
+            cmd.env(k, v);
+        }
+    }
     cmd.env("PATH", &exec_env.path);
     if let Some(home) = &exec_env.home {
         cmd.env("HOME", home);
@@ -476,13 +548,73 @@ pub fn process_start_time_and_ppid(pid: i32) -> Option<(u64, i32)> {
     Some((start_us, ppid))
 }
 
+#[cfg(any(windows, test))]
+const WIN_WAIT_OBJECT_0: u32 = 0x0000_0000;
+#[cfg(any(windows, test))]
+const WIN_WAIT_TIMEOUT: u32 = 0x0000_0102;
+#[cfg(any(windows, test))]
+const WIN_WAIT_FAILED: u32 = 0xFFFF_FFFF;
+#[cfg(any(windows, test))]
+const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowsProcessWaitState {
+    Running,
+    Exited,
+    Failed,
+}
+
+#[cfg(any(windows, test))]
+fn classify_windows_process_wait(wait_rc: u32) -> WindowsProcessWaitState {
+    match wait_rc {
+        WIN_WAIT_TIMEOUT => WindowsProcessWaitState::Running,
+        WIN_WAIT_OBJECT_0 => WindowsProcessWaitState::Exited,
+        WIN_WAIT_FAILED => WindowsProcessWaitState::Failed,
+        _ => WindowsProcessWaitState::Failed,
+    }
+}
+
+/// Deterministic liveness + creation-time + parent-PID probe protocol for Windows process handles
+/// (FIX-17.3):
+/// 1. Non-blocking `WaitForSingleObject(handle, 0)` BEFORE reading creation time (must be
+///    `WAIT_TIMEOUT`; never inspects undefined `lpExitTime` from `GetProcessTimes`).
+/// 2. Read creation time on the SAME open process HANDLE.
+/// 3. Snapshot parent PID while the SAME process HANDLE remains open (preventing PID recycling).
+/// 4. Re-verify `WaitForSingleObject(handle, 0) == WAIT_TIMEOUT` AFTER snapshot completion.
+#[cfg(any(windows, test))]
+fn probe_windows_process_with<FWait, FTimes, FSnap>(
+    mut wait_once: FWait,
+    get_create_100ns: FTimes,
+    snapshot_ppid: FSnap,
+) -> Option<(u64, i32)>
+where
+    FWait: FnMut() -> u32,
+    FTimes: FnOnce() -> Option<u64>,
+    FSnap: FnOnce() -> Option<i32>,
+{
+    if classify_windows_process_wait(wait_once()) != WindowsProcessWaitState::Running {
+        return None;
+    }
+    let ft_100ns = get_create_100ns()?;
+    if ft_100ns == 0 {
+        return None;
+    }
+    let start_us = ft_100ns.saturating_sub(WINDOWS_TO_UNIX_EPOCH_100NS) / 10;
+    let ppid = snapshot_ppid()?;
+    if classify_windows_process_wait(wait_once()) != WindowsProcessWaitState::Running {
+        return None;
+    }
+    Some((start_us, ppid))
+}
+
 #[cfg(windows)]
 pub fn process_start_time_and_ppid(pid: i32) -> Option<(u64, i32)> {
     use std::ffi::c_void;
 
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
     const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
-    const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
     const INVALID_HANDLE: *mut c_void = (-1isize) as *mut c_void;
 
     #[repr(C)]
@@ -509,6 +641,7 @@ pub fn process_start_time_and_ppid(pid: i32) -> Option<(u64, i32)> {
     unsafe extern "system" {
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
         fn CloseHandle(h: *mut c_void) -> i32;
+        fn WaitForSingleObject(h: *mut c_void, dw_milliseconds: u32) -> u32;
         fn GetProcessTimes(
             h: *mut c_void,
             create: *mut FileTime,
@@ -521,58 +654,71 @@ pub fn process_start_time_and_ppid(pid: i32) -> Option<(u64, i32)> {
         fn Process32NextW(snap: *mut c_void, pe: *mut ProcessEntry32W) -> i32;
     }
 
+    struct OwnedWinHandle(*mut c_void);
+    impl OwnedWinHandle {
+        fn from_raw(h: *mut c_void) -> Option<Self> {
+            if h.is_null() || h == INVALID_HANDLE {
+                None
+            } else {
+                Some(Self(h))
+            }
+        }
+    }
+    impl Drop for OwnedWinHandle {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
     if pid <= 0 {
         return None;
     }
     let pid_u32 = pid as u32;
-    let proc_h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid_u32) };
-    if proc_h.is_null() || proc_h == INVALID_HANDLE {
-        return None;
-    }
-    let mut create_ft = FileTime { low: 0, high: 0 };
-    let mut exit_ft = create_ft;
-    let mut kernel_ft = create_ft;
-    let mut user_ft = create_ft;
-    let ok = unsafe {
-        GetProcessTimes(
-            proc_h,
-            &raw mut create_ft,
-            &raw mut exit_ft,
-            &raw mut kernel_ft,
-            &raw mut user_ft,
-        )
-    };
-    unsafe {
-        CloseHandle(proc_h);
-    }
-    if ok == 0 {
-        return None;
-    }
-    let ft_100ns = ((create_ft.high as u64) << 32) | (create_ft.low as u64);
-    let start_us = ft_100ns.saturating_sub(WINDOWS_TO_UNIX_EPOCH_100NS) / 10;
+    let proc_h = OwnedWinHandle::from_raw(unsafe {
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid_u32)
+    })?;
 
-    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if snap.is_null() || snap == INVALID_HANDLE {
-        return None;
-    }
-    let mut entry: ProcessEntry32W = unsafe { std::mem::zeroed() };
-    entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
-    let mut ppid_opt = None;
-    if unsafe { Process32FirstW(snap, &raw mut entry) } != 0 {
-        loop {
-            if entry.th32_process_id == pid_u32 {
-                ppid_opt = Some(entry.th32_parent_process_id as i32);
-                break;
+    probe_windows_process_with(
+        || unsafe { WaitForSingleObject(proc_h.0, 0) },
+        || {
+            let mut create_ft = FileTime { low: 0, high: 0 };
+            let mut unused_exit_ft = create_ft;
+            let mut unused_kernel_ft = create_ft;
+            let mut unused_user_ft = create_ft;
+            let ok = unsafe {
+                GetProcessTimes(
+                    proc_h.0,
+                    &raw mut create_ft,
+                    &raw mut unused_exit_ft,
+                    &raw mut unused_kernel_ft,
+                    &raw mut unused_user_ft,
+                )
+            };
+            if ok == 0 {
+                return None;
             }
-            if unsafe { Process32NextW(snap, &raw mut entry) } == 0 {
-                break;
+            Some(((create_ft.high as u64) << 32) | (create_ft.low as u64))
+        },
+        || {
+            let snap =
+                OwnedWinHandle::from_raw(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) })?;
+            let mut entry: ProcessEntry32W = unsafe { std::mem::zeroed() };
+            entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+            if unsafe { Process32FirstW(snap.0, &raw mut entry) } != 0 {
+                loop {
+                    if entry.th32_process_id == pid_u32 {
+                        return Some(entry.th32_parent_process_id as i32);
+                    }
+                    if unsafe { Process32NextW(snap.0, &raw mut entry) } == 0 {
+                        break;
+                    }
+                }
             }
-        }
-    }
-    unsafe {
-        CloseHandle(snap);
-    }
-    ppid_opt.map(|ppid| (start_us, ppid))
+            None
+        },
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -898,5 +1044,192 @@ mod tests {
         assert_eq!(spawn_err.kind, CommandFailureKind::Spawn);
         assert!(!spawn_err.is_timeout());
         assert!(spawn_err.err.message.contains("timed out"));
+    }
+
+    #[test]
+    fn path_split_join_and_windows_prod_dir_augmentation_rules() {
+        // 1. split_path_list + join_path_list drop empty segments and round-trip cleanly.
+        let joined = join_path_list(&["/first/bin".into(), "/second dir/bin".into()]);
+        assert_eq!(
+            split_path_list(&joined),
+            vec!["/first/bin".to_string(), "/second dir/bin".to_string()]
+        );
+        assert!(split_path_list("").is_empty());
+
+        // 2. Windows production augmentation appends ONLY Windows home bin dirs (with
+        //    case-insensitive deduplication) and NEVER appends Unix system paths.
+        let mut win_dirs = vec![
+            r"C:\Program Files\Tools".to_string(),
+            r"c:\users\alice\.local\bin".to_string(),
+        ];
+        append_prod_search_dirs(&mut win_dirs, Some(r"C:\Users\Alice\"), true);
+        assert_eq!(
+            win_dirs,
+            vec![
+                r"C:\Program Files\Tools".to_string(),
+                r"c:\users\alice\.local\bin".to_string(),
+                r"C:\Users\Alice\.kimi-code\bin".to_string(),
+            ]
+        );
+        assert!(
+            !win_dirs.iter().any(|d| d.starts_with('/')),
+            "Windows prod dirs must never contain Unix system paths: {win_dirs:?}"
+        );
+
+        // 3. Isolated test mode (`augment_prod_dirs = false`) adds zero production dirs.
+        let isolated = build_search_dirs(&joined, Some("/fake/home"), false);
+        assert_eq!(
+            isolated,
+            vec!["/first/bin".to_string(), "/second dir/bin".to_string()]
+        );
+    }
+
+    #[test]
+    fn windows_host_env_allowlist_keeps_minimal_runtime_vars_and_scrubs_secrets() {
+        use std::collections::HashMap;
+
+        let exec_env = HostExecEnv {
+            path: r"C:\Tools;C:\Windows\System32".into(),
+            home: Some(r"C:\Users\Alice".into()),
+            mock_state: None,
+            herdr_bin: None,
+            hc_bin: None,
+        };
+        let parent_env: HashMap<&str, &str> = HashMap::from([
+            ("SYSTEMROOT", r"C:\Windows"),
+            ("WINDIR", r"C:\Windows"),
+            ("COMSPEC", r"C:\Windows\System32\cmd.exe"),
+            ("PATHEXT", ".COM;.EXE;.BAT;.CMD"),
+            ("APPDATA", r"C:\Users\Alice\AppData\Roaming"),
+            ("LOCALAPPDATA", r"C:\Users\Alice\AppData\Local"),
+            ("TEMP", r"C:\Temp"),
+            ("TMP", r"C:\Temp"),
+            // Sensitive / host-identity vars that MUST NOT pass through:
+            ("HERDR_ENV", "1"),
+            ("HERDR_PANE_ID", "w1:p1"),
+            ("HC_TERMINAL_ID", "t1"),
+            ("PATMAT_MANAGE_TOKEN", "secret-token"),
+            ("AWS_SECRET_ACCESS_KEY", "secret-key"),
+        ]);
+
+        let kept: HashMap<&str, String> = collect_windows_host_env(&exec_env, |k| {
+            parent_env.get(k).map(|v| (*v).to_string())
+        })
+        .into_iter()
+        .collect();
+
+        assert_eq!(kept.get("SYSTEMROOT").map(String::as_str), Some(r"C:\Windows"));
+        assert_eq!(kept.get("WINDIR").map(String::as_str), Some(r"C:\Windows"));
+        assert_eq!(
+            kept.get("COMSPEC").map(String::as_str),
+            Some(r"C:\Windows\System32\cmd.exe")
+        );
+        assert_eq!(
+            kept.get("PATHEXT").map(String::as_str),
+            Some(".COM;.EXE;.BAT;.CMD")
+        );
+        // Falls back to exec_env.home when USERPROFILE is absent from parent env.
+        assert_eq!(
+            kept.get("USERPROFILE").map(String::as_str),
+            Some(r"C:\Users\Alice")
+        );
+        assert_eq!(kept.get("TEMP").map(String::as_str), Some(r"C:\Temp"));
+        assert_eq!(kept.get("TMP").map(String::as_str), Some(r"C:\Temp"));
+        assert!(!kept.contains_key("HERDR_ENV"));
+        assert!(!kept.contains_key("HERDR_PANE_ID"));
+        assert!(!kept.contains_key("HC_TERMINAL_ID"));
+        assert!(!kept.contains_key("PATMAT_MANAGE_TOKEN"));
+        assert!(!kept.contains_key("AWS_SECRET_ACCESS_KEY"));
+    }
+
+    #[test]
+    fn windows_process_liveness_uses_wait_for_single_object_pre_and_post_snapshot() {
+        assert_eq!(
+            classify_windows_process_wait(WIN_WAIT_TIMEOUT),
+            WindowsProcessWaitState::Running
+        );
+        assert_eq!(
+            classify_windows_process_wait(WIN_WAIT_OBJECT_0),
+            WindowsProcessWaitState::Exited
+        );
+        assert_eq!(
+            classify_windows_process_wait(WIN_WAIT_FAILED),
+            WindowsProcessWaitState::Failed
+        );
+        assert_eq!(
+            classify_windows_process_wait(0x0000_0080),
+            WindowsProcessWaitState::Failed
+        );
+
+        let create_ft_100ns = WINDOWS_TO_UNIX_EPOCH_100NS + 1_700_000_000_000_000 * 10;
+
+        // 1. Live process (`WAIT_TIMEOUT` both before and after snapshot) succeeds; undefined
+        //    non-zero `lpExitTime` is never inspected.
+        let mut checks = 0;
+        let live = probe_windows_process_with(
+            || {
+                checks += 1;
+                WIN_WAIT_TIMEOUT
+            },
+            || Some(create_ft_100ns),
+            || Some(4242),
+        );
+        assert_eq!(checks, 2, "must check WaitForSingleObject before AND after snapshot");
+        assert_eq!(live, Some((1_700_000_000_000_000, 4242)));
+
+        // 2. Exited BEFORE snapshot (`WAIT_OBJECT_0`) fails closed without calling snapshot.
+        let mut snap_called = false;
+        let exited_pre = probe_windows_process_with(
+            || WIN_WAIT_OBJECT_0,
+            || Some(create_ft_100ns),
+            || {
+                snap_called = true;
+                Some(4242)
+            },
+        );
+        assert_eq!(exited_pre, None);
+        assert!(!snap_called);
+
+        // 3. `WAIT_FAILED` before snapshot fails closed.
+        let failed_pre = probe_windows_process_with(
+            || WIN_WAIT_FAILED,
+            || Some(create_ft_100ns),
+            || Some(4242),
+        );
+        assert_eq!(failed_pre, None);
+
+        // 4. Process exits DURING snapshot (`WAIT_TIMEOUT` then `WAIT_OBJECT_0`) -> returns None!
+        let mut step = 0;
+        let exited_mid = probe_windows_process_with(
+            || {
+                step += 1;
+                if step == 1 {
+                    WIN_WAIT_TIMEOUT
+                } else {
+                    WIN_WAIT_OBJECT_0
+                }
+            },
+            || Some(create_ft_100ns),
+            || Some(4242),
+        );
+        assert_eq!(step, 2);
+        assert_eq!(exited_mid, None);
+
+        // 5. `WAIT_FAILED` AFTER snapshot -> returns None!
+        let mut step2 = 0;
+        let failed_post = probe_windows_process_with(
+            || {
+                step2 += 1;
+                if step2 == 1 {
+                    WIN_WAIT_TIMEOUT
+                } else {
+                    WIN_WAIT_FAILED
+                }
+            },
+            || Some(create_ft_100ns),
+            || Some(4242),
+        );
+        assert_eq!(step2, 2);
+        assert_eq!(failed_post, None);
     }
 }

@@ -256,6 +256,33 @@ impl HcAdapter {
         })
     }
 
+    fn query_hc_info_relay_policy(
+        &self,
+        bin: &std::path::Path,
+        socket: Option<&str>,
+    ) -> Option<HostRelayPolicy> {
+        let mut extra: Vec<(&str, &str)> = Vec::new();
+        if let Some(sock) = socket {
+            extra.push(("HC_TERMINAL_SOCKET", sock));
+            extra.push(("HC_SOCKET", sock));
+        }
+        let out = run_host_command(
+            bin,
+            &["info", "--json"],
+            &self.exec_env,
+            &extra,
+            None,
+            INSPECT_TIMEOUT,
+            &self.limiter,
+        )
+        .ok()?;
+        if out.status != Some(0) {
+            return None;
+        }
+        let val: Value = serde_json::from_str(out.stdout.trim()).ok()?;
+        Some(parse_hc_info_relay_policy(&val))
+    }
+
     fn parse_hc_read_output(
         pane_id: &str,
         out: CmdOutput,
@@ -310,6 +337,65 @@ impl HcAdapter {
                 None
             };
         (Err(err.with_target(pane_id)), fallback_reason)
+    }
+}
+
+fn parse_hc_relay_policy_object(obj: &Value) -> HostRelayPolicy {
+    let bool_pol = obj
+        .get("allow_private_relay")
+        .and_then(Value::as_bool)
+        .map(|b| {
+            if b {
+                HostRelayPolicy::ExplicitlyPermitted
+            } else {
+                HostRelayPolicy::ExplicitlyForbidden
+            }
+        });
+    let str_pol = obj
+        .get("private_relay")
+        .and_then(Value::as_str)
+        .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+            "allow" | "permit" | "permitted" | "enabled" => {
+                Some(HostRelayPolicy::ExplicitlyPermitted)
+            }
+            "deny" | "forbid" | "forbidden" | "disabled" => {
+                Some(HostRelayPolicy::ExplicitlyForbidden)
+            }
+            _ => None,
+        });
+    if bool_pol == Some(HostRelayPolicy::ExplicitlyForbidden)
+        || str_pol == Some(HostRelayPolicy::ExplicitlyForbidden)
+    {
+        return HostRelayPolicy::ExplicitlyForbidden;
+    }
+    bool_pol
+        .or(str_pol)
+        .unwrap_or(HostRelayPolicy::Unspecified)
+}
+
+/// Parse `hc info --json` private file-relay policy across root, `result`, `core`, and
+/// `result.core`; any explicit veto (`ExplicitlyForbidden`) wins over `ExplicitlyPermitted`.
+fn parse_hc_info_relay_policy(val: &Value) -> HostRelayPolicy {
+    let mut permitted = false;
+    for candidate in [
+        Some(val),
+        val.get("result"),
+        val.get("core"),
+        val.get("result").and_then(|r| r.get("core")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        match parse_hc_relay_policy_object(candidate) {
+            HostRelayPolicy::ExplicitlyForbidden => return HostRelayPolicy::ExplicitlyForbidden,
+            HostRelayPolicy::ExplicitlyPermitted => permitted = true,
+            HostRelayPolicy::Unspecified => {}
+        }
+    }
+    if permitted {
+        HostRelayPolicy::ExplicitlyPermitted
+    } else {
+        HostRelayPolicy::Unspecified
     }
 }
 
@@ -532,60 +618,26 @@ impl HostAdapter for HcAdapter {
         let Ok(bin) = self.bin() else {
             return HostRelayPolicy::Unspecified;
         };
-        let mut extra: Vec<(&str, &str)> = Vec::new();
-        if let Some(sock) = claims
+        let claimed_sock = claims
             .hc_terminal_socket
             .as_deref()
-            .filter(|s| !s.is_empty() && *s != "default")
-        {
-            extra.push(("HC_TERMINAL_SOCKET", sock));
-        }
-        let Ok(out) = run_host_command(
-            bin,
-            &["info", "--json"],
-            &self.exec_env,
-            &extra,
-            None,
-            INSPECT_TIMEOUT,
-            &self.limiter,
-        ) else {
-            return HostRelayPolicy::Unspecified;
-        };
-        if out.status != Some(0) {
-            return HostRelayPolicy::Unspecified;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(out.stdout.trim()) else {
-            return HostRelayPolicy::Unspecified;
-        };
-        for candidate in [
-            Some(&val),
-            val.get("result"),
-            val.get("core"),
-            val.get("result").and_then(|r| r.get("core")),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if let Some(b) = candidate.get("allow_private_relay").and_then(Value::as_bool) {
-                return if b {
-                    HostRelayPolicy::ExplicitlyPermitted
-                } else {
-                    HostRelayPolicy::ExplicitlyForbidden
-                };
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "default");
+        if let Some(sock) = claimed_sock {
+            if let Some(policy) = self.query_hc_info_relay_policy(bin, Some(sock)) {
+                return policy;
             }
-            if let Some(s) = candidate.get("private_relay").and_then(Value::as_str) {
-                match s.trim().to_ascii_lowercase().as_str() {
-                    "allow" | "permit" | "permitted" | "enabled" => {
-                        return HostRelayPolicy::ExplicitlyPermitted;
-                    }
-                    "deny" | "forbid" | "forbidden" | "disabled" => {
-                        return HostRelayPolicy::ExplicitlyForbidden;
-                    }
-                    _ => {}
-                }
+            // Never let a forged/unreachable `hc_terminal_socket` bypass an explicit default-host
+            // veto, and never upgrade a failed socket query to `ExplicitlyPermitted`.
+            if self.query_hc_info_relay_policy(bin, None)
+                == Some(HostRelayPolicy::ExplicitlyForbidden)
+            {
+                return HostRelayPolicy::ExplicitlyForbidden;
             }
+            return HostRelayPolicy::Unspecified;
         }
-        HostRelayPolicy::Unspecified
+        self.query_hc_info_relay_policy(bin, None)
+            .unwrap_or(HostRelayPolicy::Unspecified)
     }
 
     fn update_card(&self, target: &VerifiedInstance, card: &CardPatch) -> HostResult<HostAgent> {
@@ -4363,5 +4415,99 @@ esac
         assert_eq!(eperm.code, ErrorCode::HostUnavailable);
         assert!(eperm.message.contains("Operation not permitted"));
         assert!(!eperm.message.contains(canary));
+    }
+
+    #[test]
+    fn fix08_parse_hc_info_relay_policy_prefers_veto_across_nested_objects() {
+        assert_eq!(
+            parse_hc_info_relay_policy(&json!({"allow_private_relay": false})),
+            HostRelayPolicy::ExplicitlyForbidden
+        );
+        assert_eq!(
+            parse_hc_info_relay_policy(&json!({"result": {"core": {"private_relay": "forbid"}}})),
+            HostRelayPolicy::ExplicitlyForbidden
+        );
+        assert_eq!(
+            parse_hc_info_relay_policy(&json!({
+                "allow_private_relay": true,
+                "core": {"allow_private_relay": false}
+            })),
+            HostRelayPolicy::ExplicitlyForbidden
+        );
+        assert_eq!(
+            parse_hc_info_relay_policy(&json!({"result": {"allow_private_relay": true}})),
+            HostRelayPolicy::ExplicitlyPermitted
+        );
+        assert_eq!(
+            parse_hc_info_relay_policy(&json!({"core": {"id": "default"}})),
+            HostRelayPolicy::Unspecified
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fix08_hc_adapter_private_relay_policy_honors_veto_and_blocks_bogus_socket_bypass() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock_hc = dir.path().join("hc");
+        let script = r#"#!/bin/sh
+if [ "$1" = "info" ] && [ "$2" = "--json" ]; then
+  if [ -n "${HC_TERMINAL_SOCKET:-}" ]; then
+    if [ "$HC_TERMINAL_SOCKET" = "/tmp/hc-allow.sock" ]; then
+      printf '{"result":{"core":{"allow_private_relay":true}}}\n'
+      exit 0
+    fi
+    printf '{"error":{"kind":"unreachable","message":"bad socket"}}\n' >&2
+    exit 1
+  fi
+  printf '{"result":{"core":{"allow_private_relay":false}}}\n'
+  exit 0
+fi
+exit 1
+"#;
+        std::fs::write(&mock_hc, script).unwrap();
+        std::fs::set_permissions(&mock_hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HostExecEnv {
+            path: format!("{}:/usr/bin:/bin", dir.path().display()),
+            home: Some(dir.path().to_string_lossy().into_owned()),
+            mock_state: None,
+            herdr_bin: None,
+            hc_bin: Some(mock_hc),
+        };
+        let adapter = HcAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), false);
+
+        // Routing-only claims with no socket -> queries default hc -> ExplicitlyForbidden.
+        let default_claims = CallerClaims {
+            host: Some(HostKind::Hc),
+            ..CallerClaims::default()
+        };
+        assert_eq!(
+            adapter.private_relay_policy(&default_claims),
+            HostRelayPolicy::ExplicitlyForbidden
+        );
+
+        // Unreachable/bogus user-supplied socket MUST NOT bypass default hc veto.
+        let bogus_claims = CallerClaims {
+            host: Some(HostKind::Hc),
+            hc_terminal_socket: Some("/tmp/hc-bogus.sock".into()),
+            ..CallerClaims::default()
+        };
+        assert_eq!(
+            adapter.private_relay_policy(&bogus_claims),
+            HostRelayPolicy::ExplicitlyForbidden
+        );
+
+        // Valid reachable allowed hc socket -> ExplicitlyPermitted.
+        let allowed_claims = CallerClaims {
+            host: Some(HostKind::Hc),
+            hc_terminal_socket: Some("/tmp/hc-allow.sock".into()),
+            ..CallerClaims::default()
+        };
+        assert_eq!(
+            adapter.private_relay_policy(&allowed_claims),
+            HostRelayPolicy::ExplicitlyPermitted
+        );
     }
 }

@@ -36,8 +36,8 @@ use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::identity::{CallerClaims, HostKind};
 use patmat_core::ids::{IdKind, hex, is_id};
 use patmat_core::transport::{
-    HostRelayPolicy, MAX_RELAY_CLOCK_SKEW_MS, MAX_RELAY_WAIT_TTL_SECS, RELAY_PROTOCOL_VERSION,
-    RelayConfig, RelayDescriptor, RelayRequestEnvelope, RelayResponseEnvelope, TransportChannel,
+    MAX_RELAY_CLOCK_SKEW_MS, MAX_RELAY_WAIT_TTL_SECS, RELAY_PROTOCOL_VERSION, RelayConfig,
+    RelayDescriptor, RelayRequestEnvelope, RelayResponseEnvelope, TransportChannel,
     constant_time_eq_bytes, evaluate_relay_permission, is_valid_lowercase_hex,
     relay_request_signing_input, relay_response_signing_input,
     validate_relay_request_timing_and_ids,
@@ -480,9 +480,9 @@ fn process_claimed_relay_file(
         return;
     };
 
-    let method_allowed = Method::parse(&envelope.method)
-        .is_some_and(|m| handlers::is_allowed_on_private_relay(m, &envelope.params, client_kind));
-    if !method_allowed {
+    let Some(method) = Method::parse(&envelope.method)
+        .filter(|&m| handlers::is_allowed_on_private_relay(m, &envelope.params, client_kind))
+    else {
         let err = PatmatError::new(
             ErrorCode::NotAuthorized,
             format!(
@@ -507,7 +507,7 @@ fn process_claimed_relay_file(
             byte_count,
         );
         return;
-    }
+    };
 
     // 3. Daemon incarnation check + HMAC-SHA256 authenticity verification (rejects forged/tampered).
     if envelope.daemon_id != inner.state.daemon_id {
@@ -622,9 +622,12 @@ fn process_claimed_relay_file(
         return;
     }
 
-    // 6. Verify envelope-vs-caller consistency & live host relay permission.
-    let caller_claims = match verify_envelope_caller_consistency(&envelope) {
-        Ok(c) => c,
+    // 6. Verify envelope-vs-caller consistency & ALWAYS query live host relay policy.
+    //    Separates "allowed without business caller" (`Presets`/`Doctor`) from host policy
+    //    enforcement: constructs a policy-query-only routing context from verified consistent
+    //    host/endpoint info without ever fabricating agent identity or business permissions.
+    let verified = match verify_envelope_caller_consistency(&envelope) {
+        Ok(v) => v,
         Err(err) => {
             let _ = write_signed_error_response(
                 &inner,
@@ -644,14 +647,37 @@ fn process_claimed_relay_file(
             return;
         }
     };
-    let host_policy = match caller_claims.as_ref() {
-        Some(claims) => inner
-            .state
-            .adapter(envelope.host)
-            .private_relay_policy(claims),
-        None => HostRelayPolicy::Unspecified,
-    };
+    let host_policy = inner
+        .state
+        .adapter(envelope.host)
+        .private_relay_policy(&verified.policy_query);
     if let Err(err) = evaluate_relay_permission(&inner.config, envelope.host, host_policy) {
+        let _ = write_signed_error_response(
+            &inner,
+            &filename_relay_id,
+            &nonce_for_resp,
+            &err,
+            false,
+        );
+        log_relay_outcome(
+            &inner,
+            &method_for_log,
+            host_for_log.as_deref(),
+            Some(err.code.as_str()),
+            start,
+            byte_count,
+        );
+        return;
+    }
+    if !verified.has_business_caller && !method_allows_absent_caller_on_relay(method) {
+        let err = PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "method '{}' requires caller claims over private file-relay",
+                method.as_str()
+            ),
+        )
+        .with_stage("relay");
         let _ = write_signed_error_response(
             &inner,
             &filename_relay_id,
@@ -796,14 +822,81 @@ fn process_claimed_relay_file(
     );
 }
 
+/// Verified routing context extracted from a private file-relay envelope strictly for querying
+/// live host relay policy (FIX-08).
+///
+/// `policy_query` carries ONLY verified consistent `host` and optional `session_endpoint`; it
+/// NEVER fabricates `pane_id`, `thread_id`, `pid`, `cwd`, or any agent identity/permissions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VerifiedRelayCaller {
+    has_business_caller: bool,
+    policy_query: CallerClaims,
+}
+
+fn method_allows_absent_caller_on_relay(method: Method) -> bool {
+    matches!(method, Method::Presets | Method::Doctor)
+}
+
+fn policy_query_claims_for_endpoint(
+    host: HostKind,
+    session_endpoint: Option<&str>,
+) -> CallerClaims {
+    let endpoint = session_endpoint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut routing = CallerClaims {
+        host: Some(host),
+        ..CallerClaims::default()
+    };
+    match host {
+        HostKind::Herdr => routing.socket_path = endpoint,
+        HostKind::Hc => routing.hc_terminal_socket = endpoint,
+    }
+    routing
+}
+
 fn verify_envelope_caller_consistency(
     envelope: &RelayRequestEnvelope,
-) -> Result<Option<CallerClaims>, PatmatError> {
+) -> Result<VerifiedRelayCaller, PatmatError> {
+    if !envelope.params.is_object() {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            "private file-relay request params must be a JSON object",
+        )
+        .with_stage("relay"));
+    }
     let Some(caller_val) = envelope.params.get("caller") else {
-        return Ok(None);
+        if envelope.pane_id.is_some() {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                "private file-relay envelope pane_id does not match absent caller claims",
+            )
+            .with_stage("relay"));
+        }
+        return Ok(VerifiedRelayCaller {
+            has_business_caller: false,
+            policy_query: policy_query_claims_for_endpoint(
+                envelope.host,
+                envelope.session_endpoint.as_deref(),
+            ),
+        });
     };
     if caller_val.is_null() {
-        return Ok(None);
+        if envelope.pane_id.is_some() {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                "private file-relay envelope pane_id does not match null caller claims",
+            )
+            .with_stage("relay"));
+        }
+        return Ok(VerifiedRelayCaller {
+            has_business_caller: false,
+            policy_query: policy_query_claims_for_endpoint(
+                envelope.host,
+                envelope.session_endpoint.as_deref(),
+            ),
+        });
     }
     let claims: CallerClaims = serde_json::from_value(caller_val.clone()).map_err(|_| {
         PatmatError::new(
@@ -837,7 +930,10 @@ fn verify_envelope_caller_consistency(
         )
         .with_stage("relay"));
     }
-    Ok(Some(claims))
+    Ok(VerifiedRelayCaller {
+        has_business_caller: true,
+        policy_query: policy_query_claims_for_endpoint(envelope.host, claimed_endpoint),
+    })
 }
 
 fn check_and_record_relay_nonce(
@@ -1318,5 +1414,183 @@ fn from_hex_nibble(b: u8) -> Option<u8> {
         b'0'..=b'9' => Some(b - b'0'),
         b'a'..=b'f' => Some(b - b'a' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_envelope(
+        method: &str,
+        host: HostKind,
+        pane_id: Option<&str>,
+        session_endpoint: Option<&str>,
+        params: Value,
+    ) -> RelayRequestEnvelope {
+        RelayRequestEnvelope {
+            version: RELAY_PROTOCOL_VERSION,
+            relay_id: "rly_0123456789abcdef0123456789abcdef".into(),
+            nonce: "fedcba9876543210fedcba9876543210".into(),
+            daemon_id: "d_0123456789abcdef0123456789abcdef".into(),
+            client_kind: "cli".into(),
+            method: method.into(),
+            host,
+            pane_id: pane_id.map(str::to_string),
+            session_endpoint: session_endpoint.map(str::to_string),
+            created_at_ms: 100_000,
+            expires_at_ms: 130_000,
+            params,
+            auth_mac: "0".repeat(64),
+        }
+    }
+
+    #[test]
+    fn fix08_absent_and_null_caller_build_policy_query_context_without_fabricating_identity() {
+        // Absent caller on `presets` -> policy_query has host only, zero agent identity.
+        let env_absent = sample_envelope("presets", HostKind::Herdr, None, None, json!({}));
+        let res = verify_envelope_caller_consistency(&env_absent).unwrap();
+        assert!(!res.has_business_caller);
+        assert_eq!(res.policy_query.host, Some(HostKind::Herdr));
+        assert_eq!(res.policy_query.pane_id, None);
+        assert_eq!(res.policy_query.socket_path, None);
+        assert_eq!(res.policy_query.hc_terminal_socket, None);
+        assert_eq!(res.policy_query.pid, None);
+        assert_eq!(res.policy_query.thread_id, None);
+
+        // `caller: null` on `doctor` for `hc` with endpoint -> policy_query carries verified
+        // host + hc_terminal_socket only, zero agent identity.
+        let env_null = sample_envelope(
+            "doctor",
+            HostKind::Hc,
+            None,
+            Some("/tmp/hc-custom.sock"),
+            json!({"caller": null, "no_start": true}),
+        );
+        let res_null = verify_envelope_caller_consistency(&env_null).unwrap();
+        assert!(!res_null.has_business_caller);
+        assert_eq!(res_null.policy_query.host, Some(HostKind::Hc));
+        assert_eq!(
+            res_null.policy_query.hc_terminal_socket.as_deref(),
+            Some("/tmp/hc-custom.sock")
+        );
+        assert_eq!(res_null.policy_query.pane_id, None);
+        assert_eq!(res_null.policy_query.socket_path, None);
+
+        // Absent/null caller with non-null envelope.pane_id -> auth_denied mismatch.
+        let env_pane_mismatch =
+            sample_envelope("presets", HostKind::Herdr, Some("w1:p1"), None, json!({}));
+        assert_eq!(
+            verify_envelope_caller_consistency(&env_pane_mismatch)
+                .unwrap_err()
+                .code,
+            ErrorCode::AuthDenied
+        );
+        let env_null_pane_mismatch = sample_envelope(
+            "doctor",
+            HostKind::Hc,
+            Some("t1"),
+            None,
+            json!({"caller": null}),
+        );
+        assert_eq!(
+            verify_envelope_caller_consistency(&env_null_pane_mismatch)
+                .unwrap_err()
+                .code,
+            ErrorCode::AuthDenied
+        );
+    }
+
+    #[test]
+    fn fix08_caller_consistency_and_structure_error_codes() {
+        // Non-object params -> invalid_argument.
+        let non_obj = sample_envelope("presets", HostKind::Herdr, None, None, json!(["bad"]));
+        assert_eq!(
+            verify_envelope_caller_consistency(&non_obj).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+
+        // Malformed caller object -> invalid_argument.
+        let bad_caller = sample_envelope(
+            "who",
+            HostKind::Herdr,
+            Some("w1:p1"),
+            None,
+            json!({"caller": {"unknown_field": 123}}),
+        );
+        assert_eq!(
+            verify_envelope_caller_consistency(&bad_caller)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+
+        // Host mismatch -> auth_denied.
+        let host_mismatch = sample_envelope(
+            "who",
+            HostKind::Herdr,
+            Some("w1:p1"),
+            None,
+            json!({"caller": {"host": "hc", "pane_id": "w1:p1"}}),
+        );
+        assert_eq!(
+            verify_envelope_caller_consistency(&host_mismatch)
+                .unwrap_err()
+                .code,
+            ErrorCode::AuthDenied
+        );
+
+        // Endpoint mismatch -> auth_denied.
+        let ep_mismatch = sample_envelope(
+            "who",
+            HostKind::Herdr,
+            Some("w1:p1"),
+            Some("/tmp/a.sock"),
+            json!({"caller": {"host": "herdr", "pane_id": "w1:p1", "socket_path": "/tmp/b.sock"}}),
+        );
+        assert_eq!(
+            verify_envelope_caller_consistency(&ep_mismatch)
+                .unwrap_err()
+                .code,
+            ErrorCode::AuthDenied
+        );
+
+        // Matching caller -> has_business_caller = true, policy_query strips identity fields.
+        let valid = sample_envelope(
+            "who",
+            HostKind::Herdr,
+            Some("w1:p1"),
+            Some("/tmp/a.sock"),
+            json!({
+                "caller": {
+                    "host": "herdr",
+                    "pane_id": "w1:p1",
+                    "socket_path": "/tmp/a.sock",
+                    "pid": 1234,
+                    "thread_id": "th_1",
+                    "cwd": "/tmp"
+                }
+            }),
+        );
+        let verified = verify_envelope_caller_consistency(&valid).unwrap();
+        assert!(verified.has_business_caller);
+        assert_eq!(verified.policy_query.host, Some(HostKind::Herdr));
+        assert_eq!(
+            verified.policy_query.socket_path.as_deref(),
+            Some("/tmp/a.sock")
+        );
+        assert_eq!(verified.policy_query.pane_id, None);
+        assert_eq!(verified.policy_query.pid, None);
+        assert_eq!(verified.policy_query.thread_id, None);
+        assert_eq!(verified.policy_query.cwd, None);
+
+        // Only Presets & Doctor allow absent business caller on relay.
+        assert!(method_allows_absent_caller_on_relay(Method::Presets));
+        assert!(method_allows_absent_caller_on_relay(Method::Doctor));
+        assert!(!method_allows_absent_caller_on_relay(Method::Who));
+        assert!(!method_allows_absent_caller_on_relay(Method::Me));
+        assert!(!method_allows_absent_caller_on_relay(Method::Ask));
+        assert!(!method_allows_absent_caller_on_relay(Method::ListAgents));
     }
 }

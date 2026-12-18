@@ -319,25 +319,122 @@ impl HerdrAdapter {
 }
 
 fn parse_relay_policy_value(obj: &Value) -> HostRelayPolicy {
-    if let Some(b) = obj.get("allow_private_relay").and_then(Value::as_bool) {
-        return if b {
-            HostRelayPolicy::ExplicitlyPermitted
-        } else {
-            HostRelayPolicy::ExplicitlyForbidden
-        };
-    }
-    if let Some(s) = obj.get("private_relay").and_then(Value::as_str) {
-        match s.trim().to_ascii_lowercase().as_str() {
+    let bool_pol = obj
+        .get("allow_private_relay")
+        .and_then(Value::as_bool)
+        .map(|b| {
+            if b {
+                HostRelayPolicy::ExplicitlyPermitted
+            } else {
+                HostRelayPolicy::ExplicitlyForbidden
+            }
+        });
+    let str_pol = obj
+        .get("private_relay")
+        .and_then(Value::as_str)
+        .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
             "allow" | "permit" | "permitted" | "enabled" => {
-                return HostRelayPolicy::ExplicitlyPermitted;
+                Some(HostRelayPolicy::ExplicitlyPermitted)
             }
             "deny" | "forbid" | "forbidden" | "disabled" => {
-                return HostRelayPolicy::ExplicitlyForbidden;
+                Some(HostRelayPolicy::ExplicitlyForbidden)
             }
-            _ => {}
-        }
+            _ => None,
+        });
+    if bool_pol == Some(HostRelayPolicy::ExplicitlyForbidden)
+        || str_pol == Some(HostRelayPolicy::ExplicitlyForbidden)
+    {
+        return HostRelayPolicy::ExplicitlyForbidden;
     }
-    HostRelayPolicy::Unspecified
+    bool_pol
+        .or(str_pol)
+        .unwrap_or(HostRelayPolicy::Unspecified)
+}
+
+/// Evaluate effective herdr private file-relay policy from `herdr session list --json` output
+/// and optional routing socket path (FIX-08):
+/// - Top-level `ExplicitlyForbidden` always wins.
+/// - When a running session is uniquely matched (by normalized `claimed_socket`, or sole running
+///   session when no socket is supplied), use that session's effective policy (falling back to
+///   top-level when session policy is `Unspecified`).
+/// - When NOT uniquely matched (multiple running sessions without socket, unmatched user-supplied
+///   socket, or duplicate socket entries), if ANY running session explicitly forbids relay, return
+///   `ExplicitlyForbidden` so neither missing nor unmatched sockets can bypass a veto.
+fn evaluate_herdr_session_list_relay_policy(
+    val: &Value,
+    claimed_socket: Option<&str>,
+) -> HostRelayPolicy {
+    let top_root = parse_relay_policy_value(val);
+    let top_result = val
+        .get("result")
+        .map(parse_relay_policy_value)
+        .unwrap_or(HostRelayPolicy::Unspecified);
+    if top_root == HostRelayPolicy::ExplicitlyForbidden
+        || top_result == HostRelayPolicy::ExplicitlyForbidden
+    {
+        return HostRelayPolicy::ExplicitlyForbidden;
+    }
+    let top = if top_root != HostRelayPolicy::Unspecified {
+        top_root
+    } else {
+        top_result
+    };
+
+    let Some(sessions) = val
+        .get("sessions")
+        .or_else(|| val.get("result").and_then(|r| r.get("sessions")))
+        .and_then(Value::as_array)
+    else {
+        return top;
+    };
+    let running: Vec<&Value> = sessions
+        .iter()
+        .filter(|s| s.get("running").and_then(Value::as_bool) == Some(true))
+        .collect();
+    let claimed_sock = claimed_socket
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_path_str);
+
+    let uniquely_matched = if let Some(ref norm_sock) = claimed_sock {
+        let matches: Vec<&Value> = running
+            .iter()
+            .copied()
+            .filter(|s| {
+                s.get("socket_path")
+                    .and_then(Value::as_str)
+                    .map(normalize_path_str)
+                    .as_deref()
+                    == Some(norm_sock.as_str())
+            })
+            .collect();
+        if matches.len() == 1 {
+            Some(matches[0])
+        } else {
+            None
+        }
+    } else if running.len() == 1 {
+        Some(running[0])
+    } else {
+        None
+    };
+
+    if let Some(sess) = uniquely_matched {
+        let sess_pol = parse_relay_policy_value(sess);
+        return if sess_pol != HostRelayPolicy::Unspecified {
+            sess_pol
+        } else {
+            top
+        };
+    }
+
+    if running
+        .iter()
+        .any(|s| parse_relay_policy_value(s) == HostRelayPolicy::ExplicitlyForbidden)
+    {
+        return HostRelayPolicy::ExplicitlyForbidden;
+    }
+    top
 }
 
 impl HostAdapter for HerdrAdapter {
@@ -502,42 +599,7 @@ impl HostAdapter for HerdrAdapter {
         let Ok(val) = serde_json::from_str::<Value>(out.stdout.trim()) else {
             return HostRelayPolicy::Unspecified;
         };
-        let top = parse_relay_policy_value(&val);
-        if top == HostRelayPolicy::ExplicitlyForbidden {
-            return HostRelayPolicy::ExplicitlyForbidden;
-        }
-        let Some(sessions) = val.get("sessions").and_then(Value::as_array) else {
-            return top;
-        };
-        let claimed_sock = claims
-            .socket_path
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(normalize_path_str);
-        let running: Vec<&Value> = sessions
-            .iter()
-            .filter(|s| s.get("running").and_then(Value::as_bool) == Some(true))
-            .collect();
-        let matched = if let Some(ref norm_sock) = claimed_sock {
-            running.into_iter().find(|s| {
-                s.get("socket_path")
-                    .and_then(Value::as_str)
-                    .map(normalize_path_str)
-                    .as_deref()
-                    == Some(norm_sock.as_str())
-            })
-        } else if running.len() == 1 {
-            Some(running[0])
-        } else {
-            None
-        };
-        if let Some(sess) = matched {
-            let sess_pol = parse_relay_policy_value(sess);
-            if sess_pol != HostRelayPolicy::Unspecified {
-                return sess_pol;
-            }
-        }
-        top
+        evaluate_herdr_session_list_relay_policy(&val, claims.socket_path.as_deref())
     }
 
     fn update_card(&self, target: &VerifiedInstance, card: &CardPatch) -> HostResult<HostAgent> {
@@ -4235,5 +4297,158 @@ esac
         assert_eq!(eperm.code, ErrorCode::HostUnavailable);
         assert!(eperm.message.contains("Operation not permitted"));
         assert!(!eperm.message.contains(canary));
+    }
+
+    #[test]
+    fn fix08_herdr_relay_policy_enforces_top_level_multi_session_and_unmatched_socket_veto() {
+        let top_forbid = serde_json::json!({
+            "allow_private_relay": false,
+            "sessions": [
+                {"name": "s1", "running": true, "socket_path": "/tmp/herdr-s1.sock", "allow_private_relay": true}
+            ]
+        });
+        assert_eq!(
+            evaluate_herdr_session_list_relay_policy(&top_forbid, Some("/tmp/herdr-s1.sock")),
+            HostRelayPolicy::ExplicitlyForbidden
+        );
+        assert_eq!(
+            evaluate_herdr_session_list_relay_policy(&top_forbid, None),
+            HostRelayPolicy::ExplicitlyForbidden
+        );
+
+        let multi = serde_json::json!({
+            "sessions": [
+                {"name": "restricted", "running": true, "socket_path": "/tmp/herdr-forbid.sock", "allow_private_relay": false},
+                {"name": "open", "running": true, "socket_path": "/tmp/herdr-allow.sock", "allow_private_relay": true},
+                {"name": "neutral", "running": true, "socket_path": "/tmp/herdr-neutral.sock"},
+                {"name": "stopped", "running": false, "socket_path": "/tmp/herdr-stopped.sock", "allow_private_relay": false}
+            ]
+        });
+        // Multi-session without socket -> any running session veto denies.
+        assert_eq!(
+            evaluate_herdr_session_list_relay_policy(&multi, None),
+            HostRelayPolicy::ExplicitlyForbidden
+        );
+        // Unmatched user-supplied socket MUST NEVER bypass a running session's veto.
+        assert_eq!(
+            evaluate_herdr_session_list_relay_policy(&multi, Some("/tmp/herdr-bogus.sock")),
+            HostRelayPolicy::ExplicitlyForbidden
+        );
+        // Explicitly matching the forbidding session -> ExplicitlyForbidden.
+        assert_eq!(
+            evaluate_herdr_session_list_relay_policy(&multi, Some("/tmp/herdr-forbid.sock")),
+            HostRelayPolicy::ExplicitlyForbidden
+        );
+        // Explicitly matching the allowed session -> ExplicitlyPermitted.
+        assert_eq!(
+            evaluate_herdr_session_list_relay_policy(&multi, Some("/tmp/herdr-allow.sock")),
+            HostRelayPolicy::ExplicitlyPermitted
+        );
+        // Explicitly matching a session with no explicit override -> Unspecified (effective policy).
+        assert_eq!(
+            evaluate_herdr_session_list_relay_policy(&multi, Some("/tmp/herdr-neutral.sock")),
+            HostRelayPolicy::Unspecified
+        );
+
+        // Single running forbidding session + unmatched bogus socket -> still ExplicitlyForbidden.
+        let single_forbid = serde_json::json!({
+            "sessions": [
+                {"name": "only", "running": true, "socket_path": "/tmp/herdr-only.sock", "private_relay": "forbid"}
+            ]
+        });
+        assert_eq!(
+            evaluate_herdr_session_list_relay_policy(&single_forbid, None),
+            HostRelayPolicy::ExplicitlyForbidden
+        );
+        assert_eq!(
+            evaluate_herdr_session_list_relay_policy(&single_forbid, Some("/tmp/herdr-fake.sock")),
+            HostRelayPolicy::ExplicitlyForbidden
+        );
+
+        // Duplicate socket entries where one forbids -> not uniquely matched -> ExplicitlyForbidden.
+        let dup_sock = serde_json::json!({
+            "sessions": [
+                {"name": "dup1", "running": true, "socket_path": "/tmp/herdr-dup.sock", "allow_private_relay": true},
+                {"name": "dup2", "running": true, "socket_path": "/tmp/herdr-dup.sock", "allow_private_relay": false}
+            ]
+        });
+        assert_eq!(
+            evaluate_herdr_session_list_relay_policy(&dup_sock, Some("/tmp/herdr-dup.sock")),
+            HostRelayPolicy::ExplicitlyForbidden
+        );
+
+        // Multi-session where none forbid -> Unspecified when no socket is supplied.
+        let multi_ok = serde_json::json!({
+            "sessions": [
+                {"name": "a", "running": true, "socket_path": "/tmp/herdr-a.sock", "allow_private_relay": true},
+                {"name": "b", "running": true, "socket_path": "/tmp/herdr-b.sock"}
+            ]
+        });
+        assert_eq!(
+            evaluate_herdr_session_list_relay_policy(&multi_ok, None),
+            HostRelayPolicy::Unspecified
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fix08_herdr_adapter_private_relay_policy_queries_live_cli() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock_herdr = dir.path().join("herdr");
+        let sessions_file = dir.path().join("sessions.json");
+        std::fs::write(
+            &sessions_file,
+            r#"{"sessions":[{"name":"forbid","running":true,"socket_path":"/tmp/h-forbid.sock","allow_private_relay":false},{"name":"allow","running":true,"socket_path":"/tmp/h-allow.sock","allow_private_relay":true}]}"#,
+        )
+        .unwrap();
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"session\" ] && [ \"$2\" = \"list\" ]; then\n  cat '{}'\n  exit 0\nfi\nexit 1\n",
+            sessions_file.display()
+        );
+        std::fs::write(&mock_herdr, script).unwrap();
+        std::fs::set_permissions(&mock_herdr, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HostExecEnv {
+            path: format!("{}:/usr/bin:/bin", dir.path().display()),
+            home: Some(dir.path().to_string_lossy().into_owned()),
+            mock_state: None,
+            herdr_bin: Some(mock_herdr),
+            hc_bin: None,
+        };
+        let adapter = HerdrAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), false);
+
+        // Routing-only claims with no socket -> veto enforced.
+        let no_sock = CallerClaims {
+            host: Some(HostKind::Herdr),
+            ..CallerClaims::default()
+        };
+        assert_eq!(
+            adapter.private_relay_policy(&no_sock),
+            HostRelayPolicy::ExplicitlyForbidden
+        );
+
+        // Unmatched socket -> veto enforced.
+        let bogus_sock = CallerClaims {
+            host: Some(HostKind::Herdr),
+            socket_path: Some("/tmp/h-bogus.sock".into()),
+            ..CallerClaims::default()
+        };
+        assert_eq!(
+            adapter.private_relay_policy(&bogus_sock),
+            HostRelayPolicy::ExplicitlyForbidden
+        );
+
+        // Explicitly matched allowed session -> ExplicitlyPermitted.
+        let allow_sock = CallerClaims {
+            host: Some(HostKind::Herdr),
+            socket_path: Some("/tmp/h-allow.sock".into()),
+            ..CallerClaims::default()
+        };
+        assert_eq!(
+            adapter.private_relay_policy(&allow_sock),
+            HostRelayPolicy::ExplicitlyPermitted
+        );
     }
 }
