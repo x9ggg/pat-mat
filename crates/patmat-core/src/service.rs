@@ -1075,6 +1075,21 @@ impl UninstallWorkSummary {
     }
 }
 
+fn deserialize_non_negative_opt_i64<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<i64>::deserialize(deserializer)?;
+    if let Some(seq) = value {
+        if seq < 0 {
+            return Err(serde::de::Error::custom(format!(
+                "sequence cutoff must be non-negative (>= 0), got {seq}"
+            )));
+        }
+    }
+    Ok(value)
+}
+
 /// Persisted gate preventing automatic dispatch of old queued items after uninstall/reinstall
 /// even when login auto-start is enabled (ADR 0009, Q31; #46 binds live queue recovery).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1098,7 +1113,12 @@ pub struct QueueResumeGateRecord {
     ///   continue delivering normally.
     /// - `None`: legacy or conservative fail-closed gate without a verified cutoff; ALL `queued`
     ///   items stay paused until explicit user confirmation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// - Negative values (`< 0`) are semantically invalid and rejected fail-closed at load time.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_negative_opt_i64"
+    )]
     pub max_paused_queue_seq: Option<i64>,
     /// Monotonic `notification_jobs.seq` upper bound captured independently of
     /// `delivery_queue.seq` when this gate was armed (FIX-05 × FIX-10):
@@ -1111,7 +1131,12 @@ pub struct QueueResumeGateRecord {
     /// - `None`: legacy gate file (omitting this field) or conservative fail-closed gate without
     ///   a verified notification cutoff; ALL `pending` notification jobs stay paused until
     ///   explicit user confirmation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// - Negative values (`< 0`) are semantically invalid and rejected fail-closed at load time.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_negative_opt_i64"
+    )]
     pub max_paused_notification_seq: Option<i64>,
     /// Count of `pending` v6 `notification_jobs` captured when this gate was armed (`None` on
     /// legacy gate files or incomplete/unreadable snapshots).
@@ -1185,13 +1210,37 @@ impl QueueResumeGateRecord {
         }
     }
 
+    /// Validate semantic invariants of a loaded or constructed gate record (FIX-21).
+    ///
+    /// Rejects negative `max_paused_queue_seq` or `max_paused_notification_seq` cutoffs because
+    /// SQLite `AUTOINCREMENT` sequences start at `1` (`Some(0)` means confirmed-empty); a negative
+    /// cutoff would otherwise evaluate `seq <= max_seq` as false and fail open.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(seq) = self.max_paused_queue_seq {
+            if seq < 0 {
+                return Err(format!(
+                    "invalid queue-resume-gate cutoff: max_paused_queue_seq ({seq}) must be >= 0"
+                ));
+            }
+        }
+        if let Some(seq) = self.max_paused_notification_seq {
+            if seq < 0 {
+                return Err(format!(
+                    "invalid queue-resume-gate cutoff: max_paused_notification_seq ({seq}) must be >= 0"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Effective `delivery_queue.seq` pause cutoff for store/daemon checks:
     /// - `None`: gate is not paused (allow all).
     /// - `Some(Some(0))`: confirmed empty `delivery_queue` (allow all `seq > 0`).
     /// - `Some(Some(n))` (`n > 0`): pause `seq <= n`, allow `seq > n`.
-    /// - `Some(None)`: legacy/incomplete fail-closed gate (pause all queued rows).
+    /// - `Some(None)`: legacy/incomplete/invalid-negative fail-closed gate (pause all queued rows).
     pub fn paused_queue_cutoff(&self) -> Option<Option<i64>> {
-        self.paused.then_some(self.max_paused_queue_seq)
+        self.paused
+            .then(|| self.max_paused_queue_seq.filter(|&seq| seq >= 0))
     }
 
     /// Effective independent `notification_jobs.seq` pause cutoff for FIX-05 × FIX-10 checks
@@ -1201,19 +1250,20 @@ impl QueueResumeGateRecord {
     /// - `Some(Some(0))`: confirmed empty `notification_jobs` (or pre-v6 schema without the table)
     ///   at uninstall time; allow all `seq > 0`.
     /// - `Some(Some(n))` (`n > 0`): pause `seq <= n`, allow `seq > n`.
-    /// - `Some(None)`: legacy gate file omitting `max_paused_notification_seq` or incomplete
-    ///   fail-closed gate; pause ALL `pending` notification jobs.
+    /// - `Some(None)`: legacy gate file omitting `max_paused_notification_seq` or
+    ///   incomplete/invalid-negative fail-closed gate; pause ALL `pending` notification jobs.
     pub fn paused_notification_cutoff(&self) -> Option<Option<i64>> {
-        self.paused.then_some(self.max_paused_notification_seq)
+        self.paused
+            .then(|| self.max_paused_notification_seq.filter(|&seq| seq >= 0))
     }
 
     /// True if a `delivery_queue` row with `seq` is held back by this pause gate.
     pub fn is_queue_seq_gated(&self, seq: i64) -> bool {
         match self.paused_queue_cutoff() {
             None => false,
-            Some(Some(max_seq)) => seq <= max_seq,
-            // Legacy/manual gate without explicit seq cutoff -> fail closed on all queued items.
-            Some(None) => true,
+            Some(Some(max_seq)) if max_seq >= 0 => seq <= max_seq,
+            // Legacy/manual/invalid-negative gate without valid cutoff -> fail closed on all queued items.
+            Some(None) | Some(Some(_)) => true,
         }
     }
 
@@ -1221,9 +1271,9 @@ impl QueueResumeGateRecord {
     pub fn is_notification_seq_gated(&self, seq: i64) -> bool {
         match self.paused_notification_cutoff() {
             None => false,
-            Some(Some(max_seq)) => seq <= max_seq,
-            // Legacy/incomplete gate without explicit notification seq cutoff -> fail closed.
-            Some(None) => true,
+            Some(Some(max_seq)) if max_seq >= 0 => seq <= max_seq,
+            // Legacy/incomplete/invalid-negative gate -> fail closed on all notifications.
+            Some(None) | Some(Some(_)) => true,
         }
     }
 
@@ -1248,21 +1298,21 @@ impl QueueResumeGateRecord {
     }
 
     /// True when this gate is armed and can actually hold back old `delivery_queue` rows
-    /// (`max_paused_queue_seq == None` fail-closed OR `Some(n)` with `n > 0`).
+    /// (`max_paused_queue_seq == None` fail-closed, invalid `< 0`, OR `Some(n)` with `n > 0`).
     /// SQLite `AUTOINCREMENT` assigns `seq >= 1`, so `Some(0)` confirms zero old queued rows.
     pub fn has_gated_old_queue(&self) -> bool {
         if !self.paused {
             return false;
         }
         match self.max_paused_queue_seq {
-            Some(max_seq) => max_seq > 0,
-            None => true,
+            Some(max_seq) if max_seq >= 0 => max_seq > 0,
+            None | Some(_) => true,
         }
     }
 
     /// True when this gate is armed and can hold back old `notification_jobs` rows
-    /// (`max_paused_notification_seq == None` fail-closed, `Some(n)` with `n > 0`, or non-zero
-    /// captured `pending_notification_count`).
+    /// (`max_paused_notification_seq == None` fail-closed, invalid `< 0`, `Some(n)` with `n > 0`,
+    /// or non-zero captured `pending_notification_count`).
     /// SQLite `AUTOINCREMENT` assigns `seq >= 1`, so `Some(0)` with 0 pending confirms zero old
     /// notification jobs.
     pub fn has_gated_old_notifications(&self) -> bool {
@@ -1270,8 +1320,10 @@ impl QueueResumeGateRecord {
             return false;
         }
         match self.max_paused_notification_seq {
-            Some(max_seq) => max_seq > 0 || self.pending_notification_count.unwrap_or(0) > 0,
-            None => true,
+            Some(max_seq) if max_seq >= 0 => {
+                max_seq > 0 || self.pending_notification_count.unwrap_or(0) > 0
+            }
+            None | Some(_) => true,
         }
     }
 
@@ -1934,6 +1986,100 @@ mod tests {
         assert!(!fc_json.contains("max_paused_queue_seq"));
         assert!(!fc_json.contains("max_paused_notification_seq"));
         assert!(!fc_json.contains("pending_notification_count"));
+    }
+
+    #[test]
+    fn queue_resume_gate_rejects_negative_cutoffs_on_deserialize_validate_and_gating() {
+        for (field, val) in [
+            ("max_paused_queue_seq", "-1"),
+            ("max_paused_queue_seq", "-9223372036854775808"),
+            ("max_paused_notification_seq", "-1"),
+            ("max_paused_notification_seq", "-42"),
+        ] {
+            for paused in [true, false] {
+                let raw = format!(
+                    r#"{{
+                        "schema_version": 1,
+                        "paused": {paused},
+                        "reason": "uninstall_preserved_data",
+                        "paused_at_ms": 1700000030000,
+                        "requires_user_confirmation": true,
+                        "unknown_deliveries_remain_isolated": true,
+                        "pending_snapshot": {{
+                            "running_count": 0,
+                            "queued_count": 0,
+                            "delivery_unknown_count": 0,
+                            "source": "unit"
+                        }},
+                        "{field}": {val}
+                    }}"#
+                );
+                let err = serde_json::from_str::<QueueResumeGateRecord>(&raw)
+                    .expect_err("negative cutoff JSON must fail deserialization");
+                assert!(
+                    err.to_string().contains("non-negative"),
+                    "unexpected error for {field}={val} (paused={paused}): {err}"
+                );
+            }
+        }
+
+        // Explicit null and valid non-negative cutoffs continue to deserialize cleanly.
+        let null_json = r#"{
+            "schema_version": 1,
+            "paused": true,
+            "reason": "uninstall_preserved_data",
+            "paused_at_ms": 1700000030000,
+            "requires_user_confirmation": true,
+            "unknown_deliveries_remain_isolated": true,
+            "pending_snapshot": {
+                "running_count": 0,
+                "queued_count": 0,
+                "delivery_unknown_count": 0,
+                "source": "unit"
+            },
+            "max_paused_queue_seq": null,
+            "max_paused_notification_seq": 0
+        }"#;
+        let parsed_null: QueueResumeGateRecord = serde_json::from_str(null_json).unwrap();
+        parsed_null.validate().unwrap();
+        assert_eq!(parsed_null.max_paused_queue_seq, None);
+        assert_eq!(parsed_null.max_paused_notification_seq, Some(0));
+
+        // Defense-in-depth: even if constructed directly in memory with a negative cutoff,
+        // `validate()` rejects it AND gating helpers fail closed (conservative pause).
+        let neg_queue = QueueResumeGateRecord::armed_with_cutoffs(
+            QueuePauseReason::UninstallPreservedData,
+            1_700_000_030_000,
+            None,
+            UninstallWorkSummary::default(),
+            Some(-1),
+            Some(0),
+            Some(0),
+        );
+        assert!(neg_queue.validate().is_err());
+        assert_eq!(neg_queue.paused_queue_cutoff(), Some(None));
+        assert!(neg_queue.is_queue_seq_gated(1));
+        assert!(neg_queue.is_queue_seq_gated(999_999));
+        assert!(neg_queue.has_gated_old_queue());
+        assert!(neg_queue.has_pending_old_work_to_confirm());
+        assert!(!neg_queue.is_confirmed_empty_queue());
+
+        let neg_notif = QueueResumeGateRecord::armed_with_cutoffs(
+            QueuePauseReason::UninstallPreservedData,
+            1_700_000_030_000,
+            None,
+            UninstallWorkSummary::default(),
+            Some(0),
+            Some(-7),
+            Some(0),
+        );
+        assert!(neg_notif.validate().is_err());
+        assert_eq!(neg_notif.paused_notification_cutoff(), Some(None));
+        assert!(neg_notif.is_notification_seq_gated(1));
+        assert!(neg_notif.is_notification_seq_gated(999_999));
+        assert!(neg_notif.has_gated_old_notifications());
+        assert!(neg_notif.has_pending_old_work_to_confirm());
+        assert!(!neg_notif.is_confirmed_empty_notifications());
     }
 
     #[test]

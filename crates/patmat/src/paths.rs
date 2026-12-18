@@ -879,81 +879,18 @@ pub fn ensure_private_dir(path: &Path, uid: u32) -> Result<(), PatmatError> {
 #[cfg(windows)]
 pub(crate) fn ensure_private_dir_classified(
     path: &Path,
-    uid: u32,
+    _uid: u32,
 ) -> Result<(), PrivatePathCheckError> {
-    if verify_existing_private_dir_classified(path, uid)? {
-        return Ok(());
-    }
-    if let Some(parent) = path.parent() {
-        if !parent.exists() {
-            fs::create_dir_all(parent).map_err(|io| PrivatePathCheckError::OsIo {
-                error: PatmatError::new(
-                    ErrorCode::DaemonUnavailable,
-                    format!("failed to create parent {}: {io}", parent.display()),
-                )
-                .with_stage("daemon"),
-                io,
-            })?;
-        }
-    }
-    match patmat::sys_windows::create_private_dir_new_windows(path) {
-        Ok(()) => {
-            let created =
-                patmat_core::windows_file_identity::inspect_dir_identity(path).map_err(|err| {
-                    PrivatePathCheckError::Integrity(
-                        PatmatError::new(
-                            ErrorCode::DaemonUnavailable,
-                            format!(
-                                "cannot verify newly created directory {}: {err}",
-                                path.display()
-                            ),
-                        )
-                        .with_stage("daemon"),
-                    )
-                })?;
-            let protect_res = patmat::sys_windows::apply_owner_only_dacl(path)
-                .and_then(|()| patmat::sys_windows::verify_owner_only_path(path, "daemon"))
-                .and_then(|()| {
-                    patmat_core::windows_file_identity::verify_dir_identity(path, created.identity)
-                        .map_err(|err| {
-                            PatmatError::new(
-                                ErrorCode::AuthDenied,
-                                format!(
-                                    "newly created directory {} changed identity during DACL protection: {err}",
-                                    path.display()
-                                ),
-                            )
-                            .with_stage("daemon")
-                        })
-                });
-            if let Err(err) = protect_res {
-                let _ = patmat_core::windows_file_identity::remove_empty_dir_if_identity_matches(
-                    path,
-                    created.identity,
-                );
-                return Err(PrivatePathCheckError::Integrity(err));
+    patmat::sys_windows::ensure_private_dir_classified_windows(path, "daemon")
+        .map(|_| ())
+        .map_err(|err| match err {
+            patmat::sys_windows::WindowsPrivateDirError::OsIo { io, error } => {
+                PrivatePathCheckError::OsIo { io, error }
             }
-            Ok(())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            ensure_private_dir_classified(path, uid)
-        }
-        Err(io) => {
-            let error = PatmatError::new(
-                ErrorCode::DaemonUnavailable,
-                format!("failed to create directory {}: {io}", path.display()),
-            )
-            .with_stage("daemon");
-            // `create_private_dir_new_windows` synthesizes `io::Error::new(PermissionDenied, ...)`
-            // without a raw Win32 OS error when `allocate_owner_only_sd()` fails; only genuine OS
-            // `CreateDirectoryW` failures carry a raw Win32 error code and qualify as `OsIo`.
-            if io.raw_os_error().is_some() {
-                Err(PrivatePathCheckError::OsIo { error, io })
-            } else {
-                Err(PrivatePathCheckError::Integrity(error))
+            patmat::sys_windows::WindowsPrivateDirError::Integrity(error) => {
+                PrivatePathCheckError::Integrity(error)
             }
-        }
-    }
+        })
 }
 
 #[cfg(unix)]

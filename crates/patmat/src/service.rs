@@ -5,7 +5,13 @@
 //! Platform-specific OS registration (`launchctl`, `systemctl --user`, Windows Run/Startup) is
 //! implemented by #49, #50, and #51 against [`ServiceManagerBackend`].
 
+#[cfg(windows)]
+use std::fs;
+#[cfg(not(windows))]
 use std::fs::{self, OpenOptions};
+#[cfg(windows)]
+use std::io::{Read, Seek, SeekFrom};
+#[cfg(not(windows))]
 use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -31,77 +37,96 @@ const QUEUE_GATE_MAX_ARM_BYTES: u64 = MAX_STATE_JSON_BYTES - QUEUE_GATE_CONFIRM_
 const MAX_DAEMON_LOG_TAIL_BYTES: u64 = 16 * 1024;
 
 /// Strictly read-only, zero-write loader for private 0600 JSON files inside `state_dir`.
-/// Refuses symlinks, non-regular files, wrong UID, and oversized files.
+/// Refuses symlinks/reparse points, non-regular files, wrong owner/broad DACL, and oversized files.
+/// On Windows, opens and reads strictly bound to the opened handle's kernel identity and
+/// handle-bound `GetSecurityInfo` owner-only DACL audit (FIX-21).
 pub fn read_private_json_readonly<T: DeserializeOwned>(
     path: &Path,
     expected_uid: u32,
 ) -> Result<Option<T>, String> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("cannot stat {}: {e}", path.display())),
-    };
-    if meta.file_type().is_symlink() {
-        return Err(format!("refusing symlinked state file {}", path.display()));
-    }
-    if !meta.file_type().is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
-    }
-    #[cfg(unix)]
-    if meta.uid() != expected_uid {
-        return Err(format!(
-            "{} is owned by uid {}, expected {expected_uid}",
-            path.display(),
-            meta.uid()
-        ));
-    }
     #[cfg(windows)]
     {
         let _ = expected_uid;
-        patmat::sys_windows::verify_owner_only_path(path, "daemon").map_err(|e| e.message)?;
+        let Some((buf, _inspected)) =
+            patmat::sys_windows::read_existing_private_file_bounded_windows(
+                path,
+                MAX_STATE_JSON_BYTES,
+                "daemon",
+            )
+            .map_err(|e| e.message)?
+        else {
+            return Ok(None);
+        };
+        let raw = String::from_utf8(buf)
+            .map_err(|e| format!("invalid UTF-8 in {}: {e}", path.display()))?;
+        let parsed = serde_json::from_str(&raw)
+            .map_err(|e| format!("invalid JSON in {}: {e}", path.display()))?;
+        Ok(Some(parsed))
     }
-    if meta.len() > MAX_STATE_JSON_BYTES {
-        return Err(format!(
-            "{} exceeds max size ({MAX_STATE_JSON_BYTES} bytes)",
-            path.display()
-        ));
+    #[cfg(not(windows))]
+    {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("cannot stat {}: {e}", path.display())),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing symlinked state file {}", path.display()));
+        }
+        if !meta.file_type().is_file() {
+            return Err(format!("{} is not a regular file", path.display()));
+        }
+        #[cfg(unix)]
+        if meta.uid() != expected_uid {
+            return Err(format!(
+                "{} is owned by uid {}, expected {expected_uid}",
+                path.display(),
+                meta.uid()
+            ));
+        }
+        if meta.len() > MAX_STATE_JSON_BYTES {
+            return Err(format!(
+                "{} exceeds max size ({MAX_STATE_JSON_BYTES} bytes)",
+                path.display()
+            ));
+        }
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        opts.custom_flags(libc::O_NOFOLLOW);
+        let file = opts
+            .open(path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let fmeta = file
+            .metadata()
+            .map_err(|e| format!("cannot fstat {}: {e}", path.display()))?;
+        if !fmeta.file_type().is_file() {
+            return Err(format!("{} is not a regular file", path.display()));
+        }
+        #[cfg(unix)]
+        if fmeta.uid() != expected_uid {
+            return Err(format!(
+                "{} is owned by uid {}, expected {expected_uid}",
+                path.display(),
+                fmeta.uid()
+            ));
+        }
+        let mut buf = Vec::with_capacity(fmeta.len().min(MAX_STATE_JSON_BYTES) as usize);
+        file.take(MAX_STATE_JSON_BYTES.saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        if (buf.len() as u64) > MAX_STATE_JSON_BYTES {
+            return Err(format!(
+                "{} exceeds max size ({MAX_STATE_JSON_BYTES} bytes)",
+                path.display()
+            ));
+        }
+        let raw = String::from_utf8(buf)
+            .map_err(|e| format!("invalid UTF-8 in {}: {e}", path.display()))?;
+        let parsed = serde_json::from_str(&raw)
+            .map_err(|e| format!("invalid JSON in {}: {e}", path.display()))?;
+        Ok(Some(parsed))
     }
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    opts.custom_flags(libc::O_NOFOLLOW);
-    let file = opts
-        .open(path)
-        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    let fmeta = file
-        .metadata()
-        .map_err(|e| format!("cannot fstat {}: {e}", path.display()))?;
-    if !fmeta.file_type().is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
-    }
-    #[cfg(unix)]
-    if fmeta.uid() != expected_uid {
-        return Err(format!(
-            "{} is owned by uid {}, expected {expected_uid}",
-            path.display(),
-            fmeta.uid()
-        ));
-    }
-    let mut buf = Vec::with_capacity(fmeta.len().min(MAX_STATE_JSON_BYTES) as usize);
-    file.take(MAX_STATE_JSON_BYTES.saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    if (buf.len() as u64) > MAX_STATE_JSON_BYTES {
-        return Err(format!(
-            "{} exceeds max size ({MAX_STATE_JSON_BYTES} bytes)",
-            path.display()
-        ));
-    }
-    let raw =
-        String::from_utf8(buf).map_err(|e| format!("invalid UTF-8 in {}: {e}", path.display()))?;
-    let parsed = serde_json::from_str(&raw)
-        .map_err(|e| format!("invalid JSON in {}: {e}", path.display()))?;
-    Ok(Some(parsed))
 }
 
 #[cfg(windows)]
@@ -146,6 +171,13 @@ where
     })?;
     ensure_private_dir(parent, expected_uid)?;
 
+    #[cfg(windows)]
+    {
+        // Verify any existing target is a non-reparse regular file with strict owner-only DACL
+        // bound to its opened handle (returns Ok(None) when absent).
+        let _ = patmat::sys_windows::open_existing_private_file_windows(path, "daemon")?;
+    }
+    #[cfg(not(windows))]
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err(PatmatError::new(
@@ -162,8 +194,6 @@ where
             )
             .with_stage("daemon"));
         }
-        #[cfg(windows)]
-        patmat::sys_windows::verify_owner_only_path(path, "daemon")?;
     }
 
     let mut bytes = serde_json::to_vec_pretty(value).map_err(|e| {
@@ -195,22 +225,13 @@ where
     );
     let tmp_path = parent.join(tmp_name);
     #[cfg(unix)]
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&tmp_path)
-        .map_err(|e| {
-            PatmatError::new(
-                ErrorCode::DaemonUnavailable,
-                format!("failed to create temp file {}: {e}", tmp_path.display()),
-            )
-            .with_stage("daemon")
-        })?;
-    #[cfg(windows)]
-    let mut f =
-        patmat::sys_windows::open_private_file_windows(&tmp_path, false, true, false, true, false)
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp_path)
             .map_err(|e| {
                 PatmatError::new(
                     ErrorCode::DaemonUnavailable,
@@ -218,19 +239,30 @@ where
                 )
                 .with_stage("daemon")
             })?;
-    if let Err(e) = f.write_all(&bytes).and_then(|()| f.sync_all()) {
+        if let Err(e) = f.write_all(&bytes).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(PatmatError::new(
+                ErrorCode::DaemonUnavailable,
+                format!("failed to write {}: {e}", tmp_path.display()),
+            )
+            .with_stage("daemon"));
+        }
         drop(f);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(PatmatError::new(
-            ErrorCode::DaemonUnavailable,
-            format!("failed to write {}: {e}", tmp_path.display()),
-        )
-        .with_stage("daemon"));
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
     }
-    drop(f);
-    #[cfg(unix)]
-    let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    #[cfg(windows)]
+    let tmp_identity = patmat::sys_windows::write_private_file_exclusive_windows(
+        &tmp_path, &bytes, true, "daemon",
+    )?
+    .identity;
     if let Err(e) = replace_fn(&tmp_path, path) {
+        #[cfg(windows)]
+        let _ = patmat_core::windows_file_identity::remove_regular_file_if_identity_matches(
+            &tmp_path,
+            Some(tmp_identity),
+        );
+        #[cfg(not(windows))]
         let _ = fs::remove_file(&tmp_path);
         return Err(PatmatError::new(
             ErrorCode::DaemonUnavailable,
@@ -342,7 +374,15 @@ impl QueueResumeGateStore {
         state_dir: &Path,
         expected_uid: u32,
     ) -> Result<Option<QueueResumeGateRecord>, String> {
-        read_private_json_readonly(&Self::path_in(state_dir), expected_uid)
+        let Some(record) = read_private_json_readonly::<QueueResumeGateRecord>(
+            &Self::path_in(state_dir),
+            expected_uid,
+        )?
+        else {
+            return Ok(None);
+        };
+        record.validate()?;
+        Ok(Some(record))
     }
 
     /// Arm the pre-reinstall queue pause gate inside `state_dir` without following symlinks.
@@ -420,6 +460,9 @@ impl QueueResumeGateStore {
             max_paused_notification_seq,
             pending_notification_count,
         );
+        rec.validate().map_err(|msg| {
+            PatmatError::new(ErrorCode::InvalidArgument, msg).with_stage("daemon")
+        })?;
         bound_queue_resume_gate_for_storage(&mut rec, QUEUE_GATE_MAX_ARM_BYTES);
         write_private_json_atomic(&Self::path_in(state_dir), expected_uid, &rec)?;
         Ok(rec)
@@ -452,6 +495,9 @@ impl QueueResumeGateStore {
         record: &QueueResumeGateRecord,
     ) -> Result<QueueResumeGateRecord, PatmatError> {
         let mut rec = record.clone();
+        rec.validate().map_err(|msg| {
+            PatmatError::new(ErrorCode::InvalidArgument, msg).with_stage("daemon")
+        })?;
         bound_queue_resume_gate_for_storage(&mut rec, MAX_STATE_JSON_BYTES);
         write_private_json_atomic(&Self::path_in(state_dir), expected_uid, &rec)?;
         Ok(rec)
@@ -814,20 +860,25 @@ pub fn read_last_daemon_error_readonly(
     }
 
     let log_path = paths.log_dir.join("daemon.log");
-    let meta = fs::symlink_metadata(&log_path).ok()?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return None;
-    }
-    #[cfg(unix)]
-    if meta.uid() != paths.uid {
-        return None;
-    }
     #[cfg(windows)]
-    if patmat::sys_windows::verify_owner_only_path(&log_path, "daemon").is_err() {
-        return None;
-    }
-    let mut file = fs::File::open(&log_path).ok()?;
-    let len = meta.len();
+    let (mut file, len) = {
+        let verified = patmat::sys_windows::open_existing_private_file_windows(&log_path, "daemon")
+            .ok()
+            .flatten()?;
+        (verified.file, verified.inspected.file_size)
+    };
+    #[cfg(not(windows))]
+    let (mut file, len) = {
+        let meta = fs::symlink_metadata(&log_path).ok()?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        if meta.uid() != paths.uid {
+            return None;
+        }
+        (fs::File::open(&log_path).ok()?, meta.len())
+    };
     if len > MAX_DAEMON_LOG_TAIL_BYTES {
         let _ = file.seek(SeekFrom::Start(len - MAX_DAEMON_LOG_TAIL_BYTES));
     }
@@ -1529,5 +1580,213 @@ mod atomic_replace_tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
             .collect();
         assert!(stray_after.is_empty());
+    }
+
+    fn write_raw_private_gate_file(gate_path: &Path, raw: &str) {
+        #[cfg(unix)]
+        {
+            fs::write(gate_path, raw).unwrap();
+            fs::set_permissions(gate_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let _ = fs::remove_file(gate_path);
+            patmat::sys_windows::write_private_file_exclusive_windows(
+                gate_path,
+                raw.as_bytes(),
+                true,
+                "daemon",
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn negative_queue_or_notification_cutoff_routes_to_load_failed_conservative_pause() {
+        use crate::daemon::handlers::control::notification_cutoff_from_gate_state;
+        use crate::daemon::state::{DaemonState, QueueResumeGateState};
+        use patmat_core::service::DaemonStartMode;
+
+        let dir = TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let rt_dir = dir.path().join("rt");
+        let uid = crate::paths::effective_uid();
+        ensure_private_dir(&state_dir, uid).unwrap();
+        ensure_private_dir(&rt_dir, uid).unwrap();
+
+        let paths = RuntimePaths {
+            daemon_lock: state_dir.join("daemon.lock"),
+            spawn_lock: state_dir.join("spawn.lock"),
+            log_dir: state_dir.join("logs"),
+            backups_dir: state_dir.join("backups"),
+            credentials_dir: state_dir.join("credentials"),
+            config_dir: state_dir.join("config"),
+            socket_path: rt_dir.join("d.sock"),
+            state_dir: state_dir.clone(),
+            runtime_dir: rt_dir,
+            test_mode: true,
+            uid,
+        };
+        let gate_path = QueueResumeGateStore::path_in(&state_dir);
+
+        // 1. Both negative `max_paused_queue_seq` and negative `max_paused_notification_seq`
+        //    (whether `paused` is true or false) MUST fail `load_readonly` and enter `LoadFailed`
+        //    conservative pause (`Some(None)` on both queue & notification cutoffs).
+        for (field, bad_val, paused) in [
+            ("max_paused_queue_seq", "-1", true),
+            ("max_paused_queue_seq", "-9223372036854775808", true),
+            ("max_paused_queue_seq", "-1", false),
+            ("max_paused_notification_seq", "-1", true),
+            ("max_paused_notification_seq", "-42", false),
+        ] {
+            let raw = format!(
+                r#"{{
+                    "schema_version": 1,
+                    "paused": {paused},
+                    "reason": "uninstall_preserved_data",
+                    "paused_at_ms": 1700000000000,
+                    "requires_user_confirmation": true,
+                    "unknown_deliveries_remain_isolated": true,
+                    "pending_snapshot": {{
+                        "running_count": 0,
+                        "queued_count": 0,
+                        "delivery_unknown_count": 0,
+                        "source": "tampered"
+                    }},
+                    "{field}": {bad_val}
+                }}"#
+            );
+            write_raw_private_gate_file(&gate_path, &raw);
+
+            let load_err = QueueResumeGateStore::load_readonly(&state_dir, uid)
+                .expect_err("negative cutoff must fail QueueResumeGateStore::load_readonly");
+            assert!(
+                load_err.contains("non-negative") || load_err.contains("must be >= 0"),
+                "unexpected error for {field}={bad_val}: {load_err}"
+            );
+
+            // Mirror daemon startup routing (`daemon/mod.rs:454-489`): Err -> LoadFailed!
+            let gate_state = QueueResumeGateState::LoadFailed { reason: load_err };
+            assert_eq!(
+                notification_cutoff_from_gate_state(&gate_state),
+                Some(None),
+                "LoadFailed must conservatively pause all notifications"
+            );
+
+            let store = patmat_store::Store::open(&state_dir, 1_700_000_000_000).unwrap();
+            let exec_env = HostExecEnv::resolve("", None, None, false);
+            let daemon_state = DaemonState::new(
+                "d_neg_cutoff".to_string(),
+                1_700_000_000_000,
+                paths.clone(),
+                store,
+                exec_env,
+            )
+            .with_lifecycle_context(
+                1,
+                DaemonStartMode::ExplicitStart,
+                None,
+                None,
+                gate_state,
+                Vec::new(),
+            );
+            assert!(
+                daemon_state.is_queue_paused_pending_confirm(),
+                "LoadFailed must keep daemon paused pending confirmation"
+            );
+            assert_eq!(
+                daemon_state.queue_resume_gate_cutoff(),
+                Some(None),
+                "LoadFailed must conservatively pause all queued items"
+            );
+            assert!(daemon_state.queue_resume_gate().is_none());
+
+            // confirm_resume MUST also refuse while the negative-cutoff gate file is on disk.
+            assert!(
+                QueueResumeGateStore::confirm_resume(&state_dir, uid, 1_700_000_010_000, "user")
+                    .is_err()
+            );
+        }
+
+        // 2. Programmatic persistence entrypoints ALSO reject negative cutoffs before writing.
+        let arm_err = QueueResumeGateStore::arm_with_cutoffs(
+            &state_dir,
+            uid,
+            QueuePauseReason::UninstallPreservedData,
+            1_700_000_000_000,
+            None,
+            UninstallWorkSummary::default(),
+            Some(-1),
+            Some(0),
+            Some(0),
+        )
+        .expect_err("arm_with_cutoffs must reject negative queue cutoff");
+        assert_eq!(arm_err.code, ErrorCode::InvalidArgument);
+
+        let arm_notif_err = QueueResumeGateStore::arm_with_cutoffs(
+            &state_dir,
+            uid,
+            QueuePauseReason::UninstallPreservedData,
+            1_700_000_000_000,
+            None,
+            UninstallWorkSummary::default(),
+            Some(0),
+            Some(-5),
+            Some(0),
+        )
+        .expect_err("arm_with_cutoffs must reject negative notification cutoff");
+        assert_eq!(arm_notif_err.code, ErrorCode::InvalidArgument);
+
+        let mut bad_confirmed = QueueResumeGateRecord::armed_with_cutoffs(
+            QueuePauseReason::UninstallPreservedData,
+            1_700_000_000_000,
+            None,
+            UninstallWorkSummary::default(),
+            Some(-3),
+            Some(0),
+            Some(0),
+        );
+        bad_confirmed.confirm_resume(1_700_000_010_000, "user");
+        assert_eq!(
+            QueueResumeGateStore::save_confirmed(&state_dir, uid, &bad_confirmed)
+                .expect_err("save_confirmed must reject negative cutoff")
+                .code,
+            ErrorCode::InvalidArgument
+        );
+
+        // 3. Valid existing private gate file remains readable across platforms.
+        let valid = QueueResumeGateStore::arm_with_cutoffs(
+            &state_dir,
+            uid,
+            QueuePauseReason::UninstallPreservedData,
+            1_700_000_020_000,
+            Some("0.1.0".to_string()),
+            UninstallWorkSummary::default(),
+            Some(12),
+            Some(7),
+            Some(1),
+        )
+        .unwrap();
+        let loaded = QueueResumeGateStore::load_readonly(&state_dir, uid)
+            .unwrap()
+            .expect("valid private gate file must load cleanly");
+        assert_eq!(loaded, valid);
+
+        // 4. Native Windows: broad ACL or NTFS junction on queue-resume-gate.json fails closed
+        //    during handle-bound read (routing uniformly into LoadFailed).
+        #[cfg(windows)]
+        {
+            use std::process::Command;
+
+            let icacls = Command::new("icacls")
+                .args([gate_path.to_str().unwrap(), "/grant", "*S-1-1-0:R"])
+                .output();
+            if icacls.is_ok_and(|out| out.status.success()) {
+                assert!(
+                    QueueResumeGateStore::load_readonly(&state_dir, uid).is_err(),
+                    "broad-ACL queue-resume-gate.json must fail closed"
+                );
+            }
+        }
     }
 }

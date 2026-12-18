@@ -11,7 +11,15 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(any(windows, test))]
+use patmat_core::error::ErrorCode;
+use patmat_core::error::PatmatError;
 use patmat_core::ids::hex;
+use patmat_core::windows_file_identity::WindowsInspectedObject;
+#[cfg(any(windows, test))]
+use patmat_core::windows_file_identity::{
+    WindowsFileIdentity, WindowsIdentityError, WindowsObjectKind, verify_identity_matches,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -308,6 +316,810 @@ pub const fn filetime_100ns_to_unix_us(filetime_100ns: u64) -> u64 {
 }
 
 // =============================================================================
+// Structured Windows Private-Object Types & Cross-Platform Verified Orchestration
+// (FIX-21; reused by service.rs, paths.rs, and downstream daemon/dsh/lifecycle.rs)
+// =============================================================================
+
+/// Structured error returned by Windows private directory creation/verification so callers like
+/// `paths.rs` can distinguish genuine OS I/O errors from security/integrity rejections (symlinks,
+/// reparse points, broad DACLs, wrong owner, wrong object kind, or identity swaps).
+#[derive(Debug)]
+pub enum WindowsPrivateDirError {
+    OsIo {
+        io: std::io::Error,
+        error: PatmatError,
+    },
+    Integrity(PatmatError),
+}
+
+impl WindowsPrivateDirError {
+    pub fn into_patmat_error(self) -> PatmatError {
+        match self {
+            Self::OsIo { error, .. } | Self::Integrity(error) => error,
+        }
+    }
+}
+
+/// An open Windows regular disk file whose handle has passed non-reparse, regular-file,
+/// stable kernel-identity, and strict owner-only DACL verification.
+#[derive(Debug)]
+pub struct WindowsVerifiedFile {
+    pub file: std::fs::File,
+    pub inspected: WindowsInspectedObject,
+}
+
+#[cfg(any(windows, test))]
+fn is_filesystem_root_or_empty(path: &Path) -> bool {
+    path.as_os_str().is_empty() || path.parent().is_none()
+}
+
+#[cfg(any(windows, test))]
+fn normalize_private_object_path(path: &Path, stage: &'static str) -> Result<PathBuf, PatmatError> {
+    if path.as_os_str().is_empty() {
+        return Err(
+            PatmatError::new(ErrorCode::InvalidArgument, "private path must not be empty")
+                .with_stage(stage),
+        );
+    }
+    if path.to_string_lossy().contains('\0') {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            "private path must not contain NUL bytes",
+        )
+        .with_stage(stage));
+    }
+    let mut cleaned = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                return Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "refusing private path containing '..' traversal: {}",
+                        path.display()
+                    ),
+                )
+                .with_stage(stage));
+            }
+            std::path::Component::CurDir => continue,
+            other => cleaned.push(other.as_os_str()),
+        }
+    }
+    if cleaned.as_os_str().is_empty() {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("private path resolves to empty path: {}", path.display()),
+        )
+        .with_stage(stage));
+    }
+    Ok(cleaned)
+}
+
+#[cfg(any(windows, test))]
+trait PrivateObjectOps {
+    type FileHandle;
+
+    fn inspect_dir(&mut self, path: &Path) -> Result<WindowsInspectedObject, WindowsIdentityError>;
+
+    fn verify_dir_owner_only_bound(
+        &mut self,
+        path: &Path,
+        expected_identity: WindowsFileIdentity,
+        stage: &'static str,
+    ) -> Result<(), PatmatError>;
+
+    fn create_dir_new(&mut self, path: &Path) -> std::io::Result<()>;
+
+    fn protect_and_verify_new_dir(
+        &mut self,
+        path: &Path,
+        expected_identity: WindowsFileIdentity,
+        stage: &'static str,
+    ) -> Result<(), PatmatError>;
+
+    fn remove_empty_dir_if_identity_matches(
+        &mut self,
+        path: &Path,
+        expected: WindowsFileIdentity,
+    ) -> Result<bool, WindowsIdentityError>;
+
+    fn create_file_new_exclusive(
+        &mut self,
+        path: &Path,
+        stage: &'static str,
+    ) -> Result<(Self::FileHandle, WindowsInspectedObject), PatmatError>;
+
+    fn protect_and_verify_new_file(
+        &mut self,
+        file: &Self::FileHandle,
+        path: &Path,
+        expected_identity: WindowsFileIdentity,
+        stage: &'static str,
+    ) -> Result<(), PatmatError>;
+
+    fn write_all_to_file(
+        &mut self,
+        file: &mut Self::FileHandle,
+        bytes: &[u8],
+        sync: bool,
+    ) -> std::io::Result<()>;
+
+    fn close_file(&mut self, file: Self::FileHandle) {
+        drop(file);
+    }
+
+    fn remove_regular_file_if_identity_matches(
+        &mut self,
+        path: &Path,
+        expected: WindowsFileIdentity,
+    ) -> Result<bool, WindowsIdentityError>;
+
+    fn open_existing_file_no_reparse(
+        &mut self,
+        path: &Path,
+    ) -> Result<(Self::FileHandle, WindowsInspectedObject), WindowsIdentityError>;
+
+    fn verify_open_file_owner_only_bound(
+        &mut self,
+        file: &Self::FileHandle,
+        path: &Path,
+        expected_identity: WindowsFileIdentity,
+        stage: &'static str,
+    ) -> Result<(), PatmatError>;
+
+    fn read_file_bounded(
+        &mut self,
+        file: &mut Self::FileHandle,
+        max_bytes: u64,
+    ) -> std::io::Result<Vec<u8>>;
+}
+
+#[cfg(any(windows, test))]
+fn rollback_created_dirs<O: PrivateObjectOps>(
+    ops: &mut O,
+    created_stack: Vec<(PathBuf, WindowsFileIdentity)>,
+) {
+    for (created_path, created_id) in created_stack.into_iter().rev() {
+        let _ = ops.remove_empty_dir_if_identity_matches(&created_path, created_id);
+    }
+}
+
+#[cfg(any(windows, test))]
+fn verify_existing_ancestors_for_dir<O: PrivateObjectOps>(
+    ops: &mut O,
+    start_above: &Path,
+    requested: &Path,
+    stage: &'static str,
+) -> Result<(), WindowsPrivateDirError> {
+    let mut anc = start_above.parent();
+    while let Some(a) = anc {
+        if is_filesystem_root_or_empty(a) {
+            break;
+        }
+        match ops.inspect_dir(a) {
+            Ok(_) => anc = a.parent(),
+            Err(WindowsIdentityError::ReparsePoint) => {
+                return Err(WindowsPrivateDirError::Integrity(
+                    PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        format!(
+                            "refusing symlink/reparse ancestor directory {}",
+                            a.display()
+                        ),
+                    )
+                    .with_stage(stage),
+                ));
+            }
+            Err(WindowsIdentityError::WrongObjectKind { .. }) => {
+                return Err(WindowsPrivateDirError::OsIo {
+                    io: std::io::Error::new(
+                        std::io::ErrorKind::NotADirectory,
+                        format!("ancestor {} is not a directory", a.display()),
+                    ),
+                    error: PatmatError::new(
+                        ErrorCode::DaemonUnavailable,
+                        format!(
+                            "failed to create directory {}: ancestor {} is not a directory",
+                            requested.display(),
+                            a.display()
+                        ),
+                    )
+                    .with_stage(stage),
+                });
+            }
+            Err(
+                WindowsIdentityError::UnstableIdentity
+                | WindowsIdentityError::IdentityMismatch { .. },
+            ) => {
+                return Err(WindowsPrivateDirError::Integrity(
+                    PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        format!(
+                            "ancestor directory {} failed identity verification",
+                            a.display()
+                        ),
+                    )
+                    .with_stage(stage),
+                ));
+            }
+            Err(WindowsIdentityError::NotFound) => {
+                return Err(WindowsPrivateDirError::OsIo {
+                    io: std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("ancestor {} disappeared during verification", a.display()),
+                    ),
+                    error: PatmatError::new(
+                        ErrorCode::DaemonUnavailable,
+                        format!("ancestor {} disappeared during verification", a.display()),
+                    )
+                    .with_stage(stage),
+                });
+            }
+            Err(WindowsIdentityError::Io(io)) => {
+                return Err(WindowsPrivateDirError::OsIo {
+                    error: PatmatError::new(
+                        ErrorCode::DaemonUnavailable,
+                        format!("cannot inspect ancestor {}: {io}", a.display()),
+                    )
+                    .with_stage(stage),
+                    io,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Core private directory creation state machine:
+/// - Rejects `..`, NUL, and filesystem roots.
+/// - Inspects existing ancestors and leaf without following reparse points.
+/// - Never calls plain `create_dir_all` for missing sensitive parent directories: creates every
+///   missing component top-down with owner-only `SECURITY_ATTRIBUTES`, verifies handle-bound
+///   type/DACL/identity, and re-verifies full type/DACL/identity on `AlreadyExists`.
+/// - On any failure, rolls back ONLY newly-created directories in reverse order strictly when
+///   their kernel identity still matches (never deleting pre-existing or swapped objects).
+#[cfg(any(windows, test))]
+fn ensure_private_dir_with_ops<O: PrivateObjectOps>(
+    ops: &mut O,
+    path: &Path,
+    stage: &'static str,
+) -> Result<WindowsInspectedObject, WindowsPrivateDirError> {
+    let cleaned =
+        normalize_private_object_path(path, stage).map_err(WindowsPrivateDirError::Integrity)?;
+    if is_filesystem_root_or_empty(&cleaned) {
+        return Err(WindowsPrivateDirError::Integrity(
+            PatmatError::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "cannot use filesystem root as private directory: {}",
+                    cleaned.display()
+                ),
+            )
+            .with_stage(stage),
+        ));
+    }
+
+    let mut to_create: Vec<PathBuf> = Vec::new();
+    let mut cur: &Path = &cleaned;
+    let mut leaf_existing: Option<WindowsInspectedObject> = None;
+    let mut deepest_existing_dir: Option<(PathBuf, WindowsFileIdentity)> = None;
+
+    loop {
+        if is_filesystem_root_or_empty(cur) {
+            break;
+        }
+        match ops.inspect_dir(cur) {
+            Ok(inspected) => {
+                verify_existing_ancestors_for_dir(ops, cur, &cleaned, stage)?;
+                if cur == cleaned {
+                    leaf_existing = Some(inspected);
+                } else {
+                    deepest_existing_dir = Some((cur.to_path_buf(), inspected.identity));
+                }
+                break;
+            }
+            Err(WindowsIdentityError::NotFound) => {
+                to_create.push(cur.to_path_buf());
+                match cur.parent() {
+                    Some(parent) => cur = parent,
+                    None => break,
+                }
+            }
+            Err(WindowsIdentityError::ReparsePoint) => {
+                return Err(WindowsPrivateDirError::Integrity(
+                    PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        format!("refusing symlink/reparse directory {}", cur.display()),
+                    )
+                    .with_stage(stage),
+                ));
+            }
+            Err(WindowsIdentityError::WrongObjectKind { .. }) => {
+                if cur == cleaned {
+                    return Err(WindowsPrivateDirError::Integrity(
+                        PatmatError::new(
+                            ErrorCode::DaemonUnavailable,
+                            format!("path {} exists and is not a directory", cur.display()),
+                        )
+                        .with_stage(stage),
+                    ));
+                }
+                return Err(WindowsPrivateDirError::OsIo {
+                    io: std::io::Error::new(
+                        std::io::ErrorKind::NotADirectory,
+                        format!("parent path {} is not a directory", cur.display()),
+                    ),
+                    error: PatmatError::new(
+                        ErrorCode::DaemonUnavailable,
+                        format!(
+                            "failed to create directory {}: parent {} is not a directory",
+                            cleaned.display(),
+                            cur.display()
+                        ),
+                    )
+                    .with_stage(stage),
+                });
+            }
+            Err(
+                WindowsIdentityError::UnstableIdentity
+                | WindowsIdentityError::IdentityMismatch { .. },
+            ) => {
+                return Err(WindowsPrivateDirError::Integrity(
+                    PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        format!("directory {} failed identity verification", cur.display()),
+                    )
+                    .with_stage(stage),
+                ));
+            }
+            Err(WindowsIdentityError::Io(io)) => {
+                return Err(WindowsPrivateDirError::OsIo {
+                    error: PatmatError::new(
+                        ErrorCode::DaemonUnavailable,
+                        format!("cannot inspect {}: {io}", cur.display()),
+                    )
+                    .with_stage(stage),
+                    io,
+                });
+            }
+        }
+    }
+
+    if let Some(inspected) = leaf_existing {
+        ops.verify_dir_owner_only_bound(&cleaned, inspected.identity, stage)
+            .map_err(WindowsPrivateDirError::Integrity)?;
+        return Ok(inspected);
+    }
+
+    to_create.reverse();
+    let mut created_stack: Vec<(PathBuf, WindowsFileIdentity)> = Vec::new();
+    let mut last_inspected: Option<WindowsInspectedObject> = None;
+
+    for dir in to_create {
+        match ops.create_dir_new(&dir) {
+            Ok(()) => {
+                let created = match ops.inspect_dir(&dir) {
+                    Ok(info) => info,
+                    Err(err) => {
+                        rollback_created_dirs(ops, created_stack);
+                        return Err(WindowsPrivateDirError::Integrity(
+                            PatmatError::new(
+                                ErrorCode::AuthDenied,
+                                format!(
+                                    "cannot verify newly created directory {}: {err}",
+                                    dir.display()
+                                ),
+                            )
+                            .with_stage(stage),
+                        ));
+                    }
+                };
+                created_stack.push((dir.clone(), created.identity));
+                if let Err(err) = ops.protect_and_verify_new_dir(&dir, created.identity, stage) {
+                    rollback_created_dirs(ops, created_stack);
+                    return Err(WindowsPrivateDirError::Integrity(err));
+                }
+                last_inspected = Some(created);
+            }
+            Err(io) if io.kind() == std::io::ErrorKind::AlreadyExists => {
+                let existing = match ops.inspect_dir(&dir) {
+                    Ok(info) => info,
+                    Err(err) => {
+                        rollback_created_dirs(ops, created_stack);
+                        return Err(WindowsPrivateDirError::Integrity(
+                            PatmatError::new(
+                                ErrorCode::AuthDenied,
+                                format!(
+                                    "concurrently created directory {} failed type/reparse verification: {err}",
+                                    dir.display()
+                                ),
+                            )
+                            .with_stage(stage),
+                        ));
+                    }
+                };
+                if let Err(err) = ops.verify_dir_owner_only_bound(&dir, existing.identity, stage) {
+                    rollback_created_dirs(ops, created_stack);
+                    return Err(WindowsPrivateDirError::Integrity(err));
+                }
+                last_inspected = Some(existing);
+            }
+            Err(io) => {
+                rollback_created_dirs(ops, created_stack);
+                let error = PatmatError::new(
+                    ErrorCode::DaemonUnavailable,
+                    format!("failed to create directory {}: {io}", dir.display()),
+                )
+                .with_stage(stage);
+                if io.raw_os_error().is_some() {
+                    return Err(WindowsPrivateDirError::OsIo { io, error });
+                }
+                return Err(WindowsPrivateDirError::Integrity(error));
+            }
+        }
+    }
+
+    if let Some((base_path, base_id)) = deepest_existing_dir {
+        let base_ok = ops
+            .inspect_dir(&base_path)
+            .and_then(|now| verify_identity_matches(base_id, now.identity));
+        if let Err(err) = base_ok {
+            rollback_created_dirs(ops, created_stack);
+            return Err(WindowsPrivateDirError::Integrity(
+                PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "ancestor directory {} changed identity during private directory creation: {err}",
+                        base_path.display()
+                    ),
+                )
+                .with_stage(stage),
+            ));
+        }
+    }
+
+    last_inspected.ok_or_else(|| {
+        WindowsPrivateDirError::Integrity(
+            PatmatError::new(
+                ErrorCode::InternalError,
+                format!("no directory verified for {}", cleaned.display()),
+            )
+            .with_stage(stage),
+        )
+    })
+}
+
+/// Core exclusive new private file creation state machine:
+/// - Verifies ancestors contain no reparse points and parent is an existing disk directory.
+/// - Creates brand-new empty file exclusively (`CREATE_NEW`) with owner-only `SECURITY_ATTRIBUTES`.
+/// - Applies and verifies handle-bound owner-only DACL, non-reparse regular-file identity, and
+///   path/parent identity BEFORE returning the handle (so zero bytes are ever written before
+///   full protection is verified).
+/// - On any protection or identity failure, closes the handle and removes ONLY if on-disk
+///   identity matches the created object (never deleting a swapped target).
+#[cfg(any(windows, test))]
+fn create_private_file_exclusive_with_ops<O: PrivateObjectOps>(
+    ops: &mut O,
+    path: &Path,
+    stage: &'static str,
+) -> Result<(O::FileHandle, WindowsInspectedObject), PatmatError> {
+    let cleaned = normalize_private_object_path(path, stage)?;
+    if is_filesystem_root_or_empty(&cleaned) {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("invalid private file path: {}", cleaned.display()),
+        )
+        .with_stage(stage));
+    }
+    let parent = cleaned.parent().ok_or_else(|| {
+        PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("private file path {} has no parent", cleaned.display()),
+        )
+        .with_stage(stage)
+    })?;
+
+    let mut parent_identity: Option<WindowsFileIdentity> = None;
+    let mut anc: Option<&Path> = Some(parent);
+    while let Some(a) = anc {
+        if is_filesystem_root_or_empty(a) {
+            break;
+        }
+        match ops.inspect_dir(a) {
+            Ok(info) => {
+                if a == parent {
+                    parent_identity = Some(info.identity);
+                }
+                anc = a.parent();
+            }
+            Err(WindowsIdentityError::ReparsePoint) => {
+                return Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "refusing symlink/reparse ancestor directory {}",
+                        a.display()
+                    ),
+                )
+                .with_stage(stage));
+            }
+            Err(WindowsIdentityError::WrongObjectKind { .. }) => {
+                return Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!("ancestor {} is not a directory", a.display()),
+                )
+                .with_stage(stage));
+            }
+            Err(WindowsIdentityError::NotFound) => {
+                return Err(PatmatError::new(
+                    ErrorCode::DaemonUnavailable,
+                    format!("parent directory {} does not exist", a.display()),
+                )
+                .with_stage(stage));
+            }
+            Err(
+                WindowsIdentityError::UnstableIdentity
+                | WindowsIdentityError::IdentityMismatch { .. },
+            ) => {
+                return Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "ancestor directory {} failed identity verification",
+                        a.display()
+                    ),
+                )
+                .with_stage(stage));
+            }
+            Err(WindowsIdentityError::Io(io)) => {
+                return Err(PatmatError::new(
+                    ErrorCode::DaemonUnavailable,
+                    format!("cannot inspect ancestor {}: {io}", a.display()),
+                )
+                .with_stage(stage));
+            }
+        }
+    }
+
+    let (file, inspected) = ops.create_file_new_exclusive(&cleaned, stage)?;
+    let protect_res = ops
+        .protect_and_verify_new_file(&file, &cleaned, inspected.identity, stage)
+        .and_then(|()| {
+            if let Some(expected_parent_id) = parent_identity {
+                ops.inspect_dir(parent)
+                    .and_then(|now| verify_identity_matches(expected_parent_id, now.identity))
+                    .map_err(|err| {
+                        PatmatError::new(
+                            ErrorCode::AuthDenied,
+                            format!(
+                                "parent directory {} changed identity during private file creation: {err}",
+                                parent.display()
+                            ),
+                        )
+                        .with_stage(stage)
+                    })?;
+            }
+            Ok(())
+        });
+
+    if let Err(err) = protect_res {
+        ops.close_file(file);
+        let _ = ops.remove_regular_file_if_identity_matches(&cleaned, inspected.identity);
+        return Err(err);
+    }
+
+    Ok((file, inspected))
+}
+
+/// Core exclusive private file create + write + optional sync state machine.
+/// Guarantees zero bytes written on protection failure and identity-matched rollback on any error.
+#[cfg(any(windows, test))]
+fn write_private_file_exclusive_with_ops<O: PrivateObjectOps>(
+    ops: &mut O,
+    path: &Path,
+    bytes: &[u8],
+    sync: bool,
+    stage: &'static str,
+) -> Result<WindowsInspectedObject, PatmatError> {
+    let cleaned = normalize_private_object_path(path, stage)?;
+    let (mut file, inspected) = create_private_file_exclusive_with_ops(ops, &cleaned, stage)?;
+    if let Err(io) = ops.write_all_to_file(&mut file, bytes, sync) {
+        ops.close_file(file);
+        let _ = ops.remove_regular_file_if_identity_matches(&cleaned, inspected.identity);
+        return Err(PatmatError::new(
+            ErrorCode::DaemonUnavailable,
+            format!("failed to write {}: {io}", cleaned.display()),
+        )
+        .with_stage(stage));
+    }
+    ops.close_file(file);
+    Ok(inspected)
+}
+
+/// Core handle-bound safe open of an existing private regular file:
+/// - Verifies existing ancestors contain no reparse points (returning `Ok(None)` if an uncreated
+///   parent is absent under clean non-reparse ancestors).
+/// - Opens the leaf without following reparse points and inspects handle type/identity.
+/// - Audits owner SID + protected owner-only DACL bound directly to the open handle and verifies
+///   handle/path/parent identity match.
+#[cfg(any(windows, test))]
+fn open_existing_private_file_with_ops<O: PrivateObjectOps>(
+    ops: &mut O,
+    path: &Path,
+    stage: &'static str,
+) -> Result<Option<(O::FileHandle, WindowsInspectedObject)>, PatmatError> {
+    let cleaned = normalize_private_object_path(path, stage)?;
+    if is_filesystem_root_or_empty(&cleaned) {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("invalid private file path: {}", cleaned.display()),
+        )
+        .with_stage(stage));
+    }
+
+    let mut parent_identity: Option<(&Path, WindowsFileIdentity)> = None;
+    let mut missing_ancestor = false;
+    let parent_opt = cleaned.parent();
+    let mut anc = parent_opt;
+    while let Some(a) = anc {
+        if is_filesystem_root_or_empty(a) {
+            break;
+        }
+        match ops.inspect_dir(a) {
+            Ok(info) => {
+                if !missing_ancestor && parent_opt == Some(a) {
+                    parent_identity = Some((a, info.identity));
+                }
+                anc = a.parent();
+            }
+            Err(WindowsIdentityError::NotFound) => {
+                missing_ancestor = true;
+                anc = a.parent();
+            }
+            Err(WindowsIdentityError::ReparsePoint) => {
+                return Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "refusing symlink/reparse ancestor directory {}",
+                        a.display()
+                    ),
+                )
+                .with_stage(stage));
+            }
+            Err(WindowsIdentityError::WrongObjectKind { .. }) => {
+                return Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!("ancestor {} is not a directory", a.display()),
+                )
+                .with_stage(stage));
+            }
+            Err(
+                WindowsIdentityError::UnstableIdentity
+                | WindowsIdentityError::IdentityMismatch { .. },
+            ) => {
+                return Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "ancestor directory {} failed identity verification",
+                        a.display()
+                    ),
+                )
+                .with_stage(stage));
+            }
+            Err(WindowsIdentityError::Io(io)) => {
+                return Err(PatmatError::new(
+                    ErrorCode::DaemonUnavailable,
+                    format!("cannot inspect ancestor {}: {io}", a.display()),
+                )
+                .with_stage(stage));
+            }
+        }
+    }
+
+    if missing_ancestor {
+        return Ok(None);
+    }
+
+    let (file, inspected) = match ops.open_existing_file_no_reparse(&cleaned) {
+        Ok(pair) => pair,
+        Err(WindowsIdentityError::NotFound) => return Ok(None),
+        Err(WindowsIdentityError::ReparsePoint) => {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!("refusing symlink/reparse point {}", cleaned.display()),
+            )
+            .with_stage(stage));
+        }
+        Err(WindowsIdentityError::WrongObjectKind { .. }) => {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!("{} is not a regular file", cleaned.display()),
+            )
+            .with_stage(stage));
+        }
+        Err(
+            WindowsIdentityError::UnstableIdentity | WindowsIdentityError::IdentityMismatch { .. },
+        ) => {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!("{} failed file identity verification", cleaned.display()),
+            )
+            .with_stage(stage));
+        }
+        Err(WindowsIdentityError::Io(io)) => {
+            return Err(PatmatError::new(
+                ErrorCode::DaemonUnavailable,
+                format!("failed to open {}: {io}", cleaned.display()),
+            )
+            .with_stage(stage));
+        }
+    };
+
+    if let Err(err) =
+        ops.verify_open_file_owner_only_bound(&file, &cleaned, inspected.identity, stage)
+    {
+        ops.close_file(file);
+        return Err(err);
+    }
+
+    if let Some((parent_path, expected_parent_id)) = parent_identity {
+        let parent_ok = ops
+            .inspect_dir(parent_path)
+            .and_then(|now| verify_identity_matches(expected_parent_id, now.identity));
+        if let Err(err) = parent_ok {
+            ops.close_file(file);
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!(
+                    "parent directory {} changed identity while opening {}: {err}",
+                    parent_path.display(),
+                    cleaned.display()
+                ),
+            )
+            .with_stage(stage));
+        }
+    }
+
+    Ok(Some((file, inspected)))
+}
+
+/// Core handle-bound safe bounded read of an existing private regular file.
+#[cfg(any(windows, test))]
+fn read_existing_private_file_bounded_with_ops<O: PrivateObjectOps>(
+    ops: &mut O,
+    path: &Path,
+    max_bytes: u64,
+    stage: &'static str,
+) -> Result<Option<(Vec<u8>, WindowsInspectedObject)>, PatmatError> {
+    let Some((mut file, inspected)) = open_existing_private_file_with_ops(ops, path, stage)? else {
+        return Ok(None);
+    };
+    if inspected.file_size > max_bytes {
+        ops.close_file(file);
+        return Err(PatmatError::new(
+            ErrorCode::MessageTooLarge,
+            format!("{} exceeds max size ({max_bytes} bytes)", path.display()),
+        )
+        .with_stage(stage));
+    }
+    let read_res = ops.read_file_bounded(&mut file, max_bytes);
+    ops.close_file(file);
+    let bytes = read_res.map_err(|io| {
+        PatmatError::new(
+            ErrorCode::DaemonUnavailable,
+            format!("failed to read {}: {io}", path.display()),
+        )
+        .with_stage(stage)
+    })?;
+    if (bytes.len() as u64) > max_bytes {
+        return Err(PatmatError::new(
+            ErrorCode::MessageTooLarge,
+            format!("{} exceeds max size ({max_bytes} bytes)", path.display()),
+        )
+        .with_stage(stage));
+    }
+    Ok(Some((bytes, inspected)))
+}
+
+// =============================================================================
 // Native Win32 FFI implementations (compiled strictly on `#[cfg(windows)]`)
 // =============================================================================
 
@@ -316,7 +1128,7 @@ mod native {
     use super::*;
     use std::ffi::c_void;
     use std::fs::{self, File, OpenOptions};
-    use std::io;
+    use std::io::{self, Read, Write};
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
@@ -324,10 +1136,12 @@ mod native {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use patmat_core::error::{ErrorCode, PatmatError};
     use patmat_core::windows_file_identity::{
-        inspect_dir_identity, inspect_file_handle_identity, remove_empty_dir_if_identity_matches,
-        remove_regular_file_if_identity_matches, verify_dir_identity, verify_regular_file_identity,
+        WIN32_FILE_TYPE_DISK, WIN32_FULL_SHARE_MODE, WIN32_INSPECT_OPEN_FLAGS,
+        inspect_dir_identity, inspect_file_handle_identity, is_file_id_info_fallback_error,
+        open_regular_file_no_reparse, remove_empty_dir_if_identity_matches,
+        remove_regular_file_if_identity_matches, validate_windows_handle_attributes,
+        verify_dir_identity, verify_regular_file_identity,
     };
 
     pub(crate) const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
@@ -336,13 +1150,19 @@ mod native {
     const GENERIC_READ: u32 = 0x8000_0000;
     const GENERIC_WRITE: u32 = 0x4000_0000;
     const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const WRITE_DAC: u32 = 0x0004_0000;
     const FILE_GENERIC_WRITE_NO_OVERWRITE: u32 = 0x0012_0114;
     const FILE_SHARE_READ: u32 = 0x0000_0001;
     const FILE_SHARE_WRITE: u32 = 0x0000_0002;
     const FILE_SHARE_DELETE: u32 = 0x0000_0004;
     const CREATE_NEW: u32 = 1;
+    const OPEN_EXISTING: u32 = 3;
     const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ID_INFO_CLASS: u32 = 18;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const ERROR_PATH_NOT_FOUND: i32 = 3;
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
     const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
 
@@ -475,6 +1295,29 @@ mod native {
     }
 
     #[repr(C)]
+    struct ByHandleFileInformation {
+        dw_file_attributes: u32,
+        _ft_creation_time: FileTime,
+        _ft_last_access_time: FileTime,
+        _ft_last_write_time: FileTime,
+        dw_volume_serial_number: u32,
+        n_file_size_high: u32,
+        n_file_size_low: u32,
+        _n_number_of_links: u32,
+        n_file_index_high: u32,
+        n_file_index_low: u32,
+    }
+
+    #[repr(C)]
+    struct FileIdInfo {
+        volume_serial_number: u64,
+        file_id: [u8; 16],
+    }
+
+    const _: () = assert!(std::mem::size_of::<ByHandleFileInformation>() == 52);
+    const _: () = assert!(std::mem::size_of::<FileIdInfo>() == 24);
+
+    #[repr(C)]
     struct ProcessEntry32W {
         dw_size: u32,
         cnt_usage: u32,
@@ -558,6 +1401,16 @@ mod native {
         fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
         fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
         fn GetFileType(h_file: *mut c_void) -> u32;
+        fn GetFileInformationByHandle(
+            h_file: *mut c_void,
+            lp_file_information: *mut ByHandleFileInformation,
+        ) -> i32;
+        fn GetFileInformationByHandleEx(
+            h_file: *mut c_void,
+            file_information_class: u32,
+            lp_file_information: *mut c_void,
+            dw_buffer_size: u32,
+        ) -> i32;
         fn GetConsoleMode(h_console_handle: *mut c_void, lp_mode: *mut u32) -> i32;
         fn SetConsoleCtrlHandler(
             handler_routine: Option<unsafe extern "system" fn(u32) -> i32>,
@@ -606,8 +1459,27 @@ mod native {
             p_dacl: *mut c_void,
             p_sacl: *mut c_void,
         ) -> u32;
+        fn SetSecurityInfo(
+            handle: *mut c_void,
+            object_type: u32,
+            security_info: u32,
+            psid_owner: *mut c_void,
+            psid_group: *mut c_void,
+            p_dacl: *mut c_void,
+            p_sacl: *mut c_void,
+        ) -> u32;
         fn GetNamedSecurityInfoW(
             p_object_name: *const u16,
+            object_type: u32,
+            security_info: u32,
+            ppsid_owner: *mut *mut c_void,
+            ppsid_group: *mut *mut c_void,
+            pp_dacl: *mut *mut c_void,
+            pp_sacl: *mut *mut c_void,
+            pp_security_descriptor: *mut *mut c_void,
+        ) -> u32;
+        fn GetSecurityInfo(
+            handle: *mut c_void,
             object_type: u32,
             security_info: u32,
             ppsid_owner: *mut *mut c_void,
@@ -671,6 +1543,102 @@ mod native {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect()
+    }
+
+    fn path_to_wide_null_checked(path: &Path) -> io::Result<Vec<u16>> {
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Windows path contains interior NUL",
+            ));
+        }
+        wide.push(0);
+        Ok(wide)
+    }
+
+    fn open_dir_handle_no_reparse(
+        path: &Path,
+        desired_access: u32,
+    ) -> Result<OwnedHandle, WindowsIdentityError> {
+        let wide = path_to_wide_null_checked(path).map_err(WindowsIdentityError::Io)?;
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                desired_access,
+                WIN32_FULL_SHARE_MODE,
+                ptr::null(),
+                OPEN_EXISTING,
+                WIN32_INSPECT_OPEN_FLAGS,
+                ptr::null_mut(),
+            )
+        };
+        if let Some(handle) = OwnedHandle::from_raw(raw) {
+            return Ok(handle);
+        }
+        let err = io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(ERROR_FILE_NOT_FOUND) | Some(ERROR_PATH_NOT_FOUND)
+        ) {
+            Err(WindowsIdentityError::NotFound)
+        } else {
+            Err(WindowsIdentityError::Io(err))
+        }
+    }
+
+    fn inspect_dir_handle_raw(
+        handle: *mut c_void,
+    ) -> Result<WindowsInspectedObject, WindowsIdentityError> {
+        let file_type = unsafe { GetFileType(handle) };
+        let mut info: ByHandleFileInformation = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(handle, &raw mut info) } == 0 {
+            let err = io::Error::last_os_error();
+            if file_type != WIN32_FILE_TYPE_DISK {
+                return Err(WindowsIdentityError::WrongObjectKind {
+                    expected: WindowsObjectKind::Directory,
+                    actual_attributes: 0,
+                    actual_file_type: file_type,
+                });
+            }
+            return Err(WindowsIdentityError::Io(err));
+        }
+        validate_windows_handle_attributes(
+            WindowsObjectKind::Directory,
+            info.dw_file_attributes,
+            file_type,
+        )?;
+        let mut id_info: FileIdInfo = unsafe { std::mem::zeroed() };
+        let ex_ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FILE_ID_INFO_CLASS,
+                (&raw mut id_info).cast::<c_void>(),
+                std::mem::size_of::<FileIdInfo>() as u32,
+            )
+        };
+        let identity = if ex_ok != 0 {
+            WindowsFileIdentity::from_file_id_128(id_info.volume_serial_number, id_info.file_id)
+                .ok_or(WindowsIdentityError::UnstableIdentity)?
+        } else {
+            let err = io::Error::last_os_error();
+            let raw_code = err.raw_os_error().unwrap_or(0);
+            if !is_file_id_info_fallback_error(raw_code) {
+                return Err(WindowsIdentityError::Io(err));
+            }
+            WindowsFileIdentity::from_file_index_64(
+                info.dw_volume_serial_number,
+                info.n_file_index_high,
+                info.n_file_index_low,
+            )
+            .ok_or(WindowsIdentityError::UnstableIdentity)?
+        };
+        let file_size = (u64::from(info.n_file_size_high) << 32) | u64::from(info.n_file_size_low);
+        Ok(WindowsInspectedObject {
+            kind: WindowsObjectKind::Directory,
+            identity,
+            file_size,
+        })
     }
 
     unsafe fn sid_ptr_to_string(sid: *const c_void) -> Option<String> {
@@ -887,6 +1855,56 @@ mod native {
         Ok(())
     }
 
+    fn apply_owner_only_dacl_to_handle(
+        handle: *mut c_void,
+        path: &Path,
+        stage: &'static str,
+    ) -> Result<(), PatmatError> {
+        let sd = allocate_owner_only_sd().map_err(|e| e.with_stage(stage))?;
+        let mut dacl_present: i32 = 0;
+        let mut dacl: *mut c_void = ptr::null_mut();
+        let mut dacl_defaulted: i32 = 0;
+        if unsafe {
+            GetSecurityDescriptorDacl(
+                sd.0,
+                &raw mut dacl_present,
+                &raw mut dacl,
+                &raw mut dacl_defaulted,
+            )
+        } == 0
+            || dacl_present == 0
+            || dacl.is_null()
+        {
+            return Err(PatmatError::new(
+                ErrorCode::DaemonUnavailable,
+                format!("failed to extract owner-only DACL for {}", path.display()),
+            )
+            .with_stage(stage));
+        }
+        let rc = unsafe {
+            SetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                dacl,
+                ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return Err(PatmatError::new(
+                ErrorCode::DaemonUnavailable,
+                format!(
+                    "SetSecurityInfo failed on {} (win32 error {rc})",
+                    path.display()
+                ),
+            )
+            .with_stage(stage));
+        }
+        Ok(())
+    }
+
     /// Return `true` if `path` is a Windows symlink, junction, or mount point reparse point.
     pub fn is_reparse_point(path: &Path) -> io::Result<bool> {
         let meta = fs::symlink_metadata(path)?;
@@ -894,59 +1912,14 @@ mod native {
             || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
     }
 
-    /// Verify a Windows file or directory is NOT a reparse point and passes strict owner-only DACL
-    /// audit against the current user SID.
-    pub fn verify_owner_only_path(path: &Path, stage: &'static str) -> Result<(), PatmatError> {
-        let meta = fs::symlink_metadata(path).map_err(|e| {
-            PatmatError::new(
-                if e.kind() == io::ErrorKind::NotFound {
-                    ErrorCode::DaemonUnavailable
-                } else {
-                    ErrorCode::AuthDenied
-                },
-                format!("cannot inspect {}: {e}", path.display()),
-            )
-            .with_stage(stage)
-        })?;
-        if meta.file_type().is_symlink()
-            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-        {
-            return Err(PatmatError::new(
-                ErrorCode::AuthDenied,
-                format!("refusing symlink/reparse point {}", path.display()),
-            )
-            .with_stage(stage));
-        }
-
+    unsafe fn audit_security_descriptor_ptrs(
+        owner_sid_ptr: *mut c_void,
+        dacl_ptr: *mut c_void,
+        sd_ptr: *mut c_void,
+        path: &Path,
+        stage: &'static str,
+    ) -> Result<(), PatmatError> {
         let expected_sid = current_user_sid()?;
-        let wide_path = path_to_wide_null(path);
-        let mut owner_sid_ptr: *mut c_void = ptr::null_mut();
-        let mut dacl_ptr: *mut c_void = ptr::null_mut();
-        let mut sd_ptr: *mut c_void = ptr::null_mut();
-        let rc = unsafe {
-            GetNamedSecurityInfoW(
-                wide_path.as_ptr(),
-                SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                &raw mut owner_sid_ptr,
-                ptr::null_mut(),
-                &raw mut dacl_ptr,
-                ptr::null_mut(),
-                &raw mut sd_ptr,
-            )
-        };
-        if rc != 0 || sd_ptr.is_null() {
-            return Err(PatmatError::new(
-                ErrorCode::AuthDenied,
-                format!(
-                    "GetNamedSecurityInfoW failed on {} (win32 error {rc})",
-                    path.display()
-                ),
-            )
-            .with_stage(stage));
-        }
-        let _sd_guard = LocalAllocBuf(sd_ptr);
-
         let owner_sid = unsafe { sid_ptr_to_string(owner_sid_ptr) }.ok_or_else(|| {
             PatmatError::new(
                 ErrorCode::AuthDenied,
@@ -1049,6 +2022,94 @@ mod native {
         Ok(())
     }
 
+    fn verify_owner_only_handle(
+        handle: *mut c_void,
+        path: &Path,
+        stage: &'static str,
+    ) -> Result<(), PatmatError> {
+        let mut owner_sid_ptr: *mut c_void = ptr::null_mut();
+        let mut dacl_ptr: *mut c_void = ptr::null_mut();
+        let mut sd_ptr: *mut c_void = ptr::null_mut();
+        let rc = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &raw mut owner_sid_ptr,
+                ptr::null_mut(),
+                &raw mut dacl_ptr,
+                ptr::null_mut(),
+                &raw mut sd_ptr,
+            )
+        };
+        if rc != 0 || sd_ptr.is_null() {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!(
+                    "GetSecurityInfo failed on {} (win32 error {rc})",
+                    path.display()
+                ),
+            )
+            .with_stage(stage));
+        }
+        let _sd_guard = LocalAllocBuf(sd_ptr);
+        unsafe { audit_security_descriptor_ptrs(owner_sid_ptr, dacl_ptr, sd_ptr, path, stage) }
+    }
+
+    /// Verify a Windows file or directory is NOT a reparse point and passes strict owner-only DACL
+    /// audit against the current user SID.
+    pub fn verify_owner_only_path(path: &Path, stage: &'static str) -> Result<(), PatmatError> {
+        let meta = fs::symlink_metadata(path).map_err(|e| {
+            PatmatError::new(
+                if e.kind() == io::ErrorKind::NotFound {
+                    ErrorCode::DaemonUnavailable
+                } else {
+                    ErrorCode::AuthDenied
+                },
+                format!("cannot inspect {}: {e}", path.display()),
+            )
+            .with_stage(stage)
+        })?;
+        if meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!("refusing symlink/reparse point {}", path.display()),
+            )
+            .with_stage(stage));
+        }
+
+        let wide_path = path_to_wide_null(path);
+        let mut owner_sid_ptr: *mut c_void = ptr::null_mut();
+        let mut dacl_ptr: *mut c_void = ptr::null_mut();
+        let mut sd_ptr: *mut c_void = ptr::null_mut();
+        let rc = unsafe {
+            GetNamedSecurityInfoW(
+                wide_path.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &raw mut owner_sid_ptr,
+                ptr::null_mut(),
+                &raw mut dacl_ptr,
+                ptr::null_mut(),
+                &raw mut sd_ptr,
+            )
+        };
+        if rc != 0 || sd_ptr.is_null() {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!(
+                    "GetNamedSecurityInfoW failed on {} (win32 error {rc})",
+                    path.display()
+                ),
+            )
+            .with_stage(stage));
+        }
+        let _sd_guard = LocalAllocBuf(sd_ptr);
+        unsafe { audit_security_descriptor_ptrs(owner_sid_ptr, dacl_ptr, sd_ptr, path, stage) }
+    }
+
     /// Atomically create a new private directory (`CreateDirectoryW`) with a protected owner-only
     /// `SECURITY_ATTRIBUTES` descriptor (`D:P(A;;GA;;;{user_sid})(A;;GA;;;SY)`).
     /// Returns `io::ErrorKind::AlreadyExists` if the path already exists.
@@ -1060,7 +2121,7 @@ mod native {
             lp_security_descriptor: sd.0,
             b_inherit_handle: 0,
         };
-        let wide = path_to_wide_null(path);
+        let wide = path_to_wide_null_checked(path)?;
         if unsafe { CreateDirectoryW(wide.as_ptr(), &raw const sa) } == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -1078,11 +2139,11 @@ mod native {
             lp_security_descriptor: sd.0,
             b_inherit_handle: 0,
         };
-        let wide = path_to_wide_null(path);
+        let wide = path_to_wide_null_checked(path)?;
         let raw = unsafe {
             CreateFileW(
                 wide.as_ptr(),
-                GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+                GENERIC_WRITE | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 &raw const sa,
                 CREATE_NEW,
@@ -1097,89 +2158,403 @@ mod native {
         Ok(unsafe { File::from_raw_handle(raw) })
     }
 
+    struct WindowsNativeOps;
+
+    impl PrivateObjectOps for WindowsNativeOps {
+        type FileHandle = File;
+
+        fn inspect_dir(
+            &mut self,
+            path: &Path,
+        ) -> Result<WindowsInspectedObject, WindowsIdentityError> {
+            inspect_dir_identity(path)
+        }
+
+        fn verify_dir_owner_only_bound(
+            &mut self,
+            path: &Path,
+            expected_identity: WindowsFileIdentity,
+            stage: &'static str,
+        ) -> Result<(), PatmatError> {
+            let handle = open_dir_handle_no_reparse(path, FILE_READ_ATTRIBUTES | READ_CONTROL)
+                .map_err(|err| {
+                    PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        format!(
+                            "cannot open directory {} for ACL verification: {err}",
+                            path.display()
+                        ),
+                    )
+                    .with_stage(stage)
+                })?;
+            let inspected = inspect_dir_handle_raw(handle.0).map_err(|err| {
+                PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "directory {} failed handle inspection: {err}",
+                        path.display()
+                    ),
+                )
+                .with_stage(stage)
+            })?;
+            verify_identity_matches(expected_identity, inspected.identity).map_err(|err| {
+                PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "directory {} changed identity during ACL verification: {err}",
+                        path.display()
+                    ),
+                )
+                .with_stage(stage)
+            })?;
+            verify_owner_only_handle(handle.0, path, stage)?;
+            drop(handle);
+            verify_dir_identity(path, expected_identity).map_err(|err| {
+                PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "directory {} changed identity after ACL verification: {err}",
+                        path.display()
+                    ),
+                )
+                .with_stage(stage)
+            })
+        }
+
+        fn create_dir_new(&mut self, path: &Path) -> io::Result<()> {
+            create_private_dir_new_windows(path)
+        }
+
+        fn protect_and_verify_new_dir(
+            &mut self,
+            path: &Path,
+            expected_identity: WindowsFileIdentity,
+            stage: &'static str,
+        ) -> Result<(), PatmatError> {
+            let handle =
+                open_dir_handle_no_reparse(path, FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC)
+                    .map_err(|err| {
+                    PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        format!(
+                            "cannot open newly created directory {} for DACL protection: {err}",
+                            path.display()
+                        ),
+                    )
+                    .with_stage(stage)
+                })?;
+            let inspected = inspect_dir_handle_raw(handle.0).map_err(|err| {
+                PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "newly created directory {} failed handle inspection: {err}",
+                        path.display()
+                    ),
+                )
+                .with_stage(stage)
+            })?;
+            verify_identity_matches(expected_identity, inspected.identity).map_err(|err| {
+                PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "newly created directory {} changed identity before DACL protection: {err}",
+                        path.display()
+                    ),
+                )
+                .with_stage(stage)
+            })?;
+            apply_owner_only_dacl_to_handle(handle.0, path, stage)?;
+            verify_owner_only_handle(handle.0, path, stage)?;
+            drop(handle);
+            verify_dir_identity(path, expected_identity).map_err(|err| {
+                PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "newly created directory {} changed identity during DACL protection: {err}",
+                        path.display()
+                    ),
+                )
+                .with_stage(stage)
+            })
+        }
+
+        fn remove_empty_dir_if_identity_matches(
+            &mut self,
+            path: &Path,
+            expected: WindowsFileIdentity,
+        ) -> Result<bool, WindowsIdentityError> {
+            remove_empty_dir_if_identity_matches(path, expected)
+        }
+
+        fn create_file_new_exclusive(
+            &mut self,
+            path: &Path,
+            stage: &'static str,
+        ) -> Result<(File, WindowsInspectedObject), PatmatError> {
+            let file = create_private_file_new_windows(path).map_err(|io| {
+                let code = if io.raw_os_error().is_none() {
+                    ErrorCode::AuthDenied
+                } else {
+                    ErrorCode::DaemonUnavailable
+                };
+                PatmatError::new(
+                    code,
+                    format!("failed to create private file {}: {io}", path.display()),
+                )
+                .with_stage(stage)
+            })?;
+            let inspected = inspect_file_handle_identity(&file).map_err(|err| {
+                PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "cannot inspect newly created private file {}: {err}",
+                        path.display()
+                    ),
+                )
+                .with_stage(stage)
+            })?;
+            Ok((file, inspected))
+        }
+
+        fn protect_and_verify_new_file(
+            &mut self,
+            file: &File,
+            path: &Path,
+            expected_identity: WindowsFileIdentity,
+            stage: &'static str,
+        ) -> Result<(), PatmatError> {
+            let inspected = inspect_file_handle_identity(file).map_err(|err| {
+                PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "newly created private file {} failed handle inspection: {err}",
+                        path.display()
+                    ),
+                )
+                .with_stage(stage)
+            })?;
+            verify_identity_matches(expected_identity, inspected.identity).map_err(|err| {
+                PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "newly created private file {} handle identity mismatch: {err}",
+                        path.display()
+                    ),
+                )
+                .with_stage(stage)
+            })?;
+            let raw = file.as_raw_handle().cast::<c_void>();
+            apply_owner_only_dacl_to_handle(raw, path, stage)?;
+            verify_owner_only_handle(raw, path, stage)?;
+            verify_regular_file_identity(path, expected_identity).map_err(|err| {
+                PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "newly created private file {} changed identity during DACL protection: {err}",
+                        path.display()
+                    ),
+                )
+                .with_stage(stage)
+            })
+        }
+
+        fn write_all_to_file(
+            &mut self,
+            file: &mut File,
+            bytes: &[u8],
+            sync: bool,
+        ) -> io::Result<()> {
+            file.write_all(bytes)?;
+            if sync {
+                file.sync_all()?;
+            }
+            Ok(())
+        }
+
+        fn remove_regular_file_if_identity_matches(
+            &mut self,
+            path: &Path,
+            expected: WindowsFileIdentity,
+        ) -> Result<bool, WindowsIdentityError> {
+            remove_regular_file_if_identity_matches(path, Some(expected))
+        }
+
+        fn open_existing_file_no_reparse(
+            &mut self,
+            path: &Path,
+        ) -> Result<(File, WindowsInspectedObject), WindowsIdentityError> {
+            open_regular_file_no_reparse(path)
+        }
+
+        fn verify_open_file_owner_only_bound(
+            &mut self,
+            file: &File,
+            path: &Path,
+            expected_identity: WindowsFileIdentity,
+            stage: &'static str,
+        ) -> Result<(), PatmatError> {
+            let inspected = inspect_file_handle_identity(file).map_err(|err| {
+                PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "private file {} failed handle inspection: {err}",
+                        path.display()
+                    ),
+                )
+                .with_stage(stage)
+            })?;
+            verify_identity_matches(expected_identity, inspected.identity).map_err(|err| {
+                PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "private file {} handle identity mismatch: {err}",
+                        path.display()
+                    ),
+                )
+                .with_stage(stage)
+            })?;
+            verify_owner_only_handle(file.as_raw_handle().cast::<c_void>(), path, stage)?;
+            verify_regular_file_identity(path, expected_identity).map_err(|err| {
+                PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "private file {} changed identity during handle verification: {err}",
+                        path.display()
+                    ),
+                )
+                .with_stage(stage)
+            })
+        }
+
+        fn read_file_bounded(&mut self, file: &mut File, max_bytes: u64) -> io::Result<Vec<u8>> {
+            let mut buf = Vec::new();
+            file.by_ref()
+                .take(max_bytes.saturating_add(1))
+                .read_to_end(&mut buf)?;
+            Ok(buf)
+        }
+    }
+
+    /// Ensure a private Windows directory tree exists with classified `OsIo` vs `Integrity`
+    /// errors (FIX-21):
+    /// - Verifies existing ancestors and leaf have no reparse points (`..` and roots rejected).
+    /// - Creates every missing parent and leaf component top-down with protected owner-only DACL
+    ///   (never plain `create_dir_all`), verifying handle-bound type/DACL/identity on each step.
+    /// - Re-verifies full type/DACL/identity on `AlreadyExists`.
+    /// - On any failure, rolls back ONLY newly-created directories in reverse order strictly when
+    ///   their kernel identity still matches.
+    pub fn ensure_private_dir_classified_windows(
+        path: &Path,
+        stage: &'static str,
+    ) -> Result<WindowsInspectedObject, WindowsPrivateDirError> {
+        let mut ops = WindowsNativeOps;
+        ensure_private_dir_with_ops(&mut ops, path, stage)
+    }
+
+    /// Ensure a private Windows directory tree exists with strict ancestor/leaf verification,
+    /// per-component owner-only DACL creation (never plain `create_dir_all`), and identity-matched
+    /// rollback on failure (FIX-21).
+    pub fn ensure_private_dir_tree_windows(
+        path: &Path,
+        stage: &'static str,
+    ) -> Result<WindowsInspectedObject, PatmatError> {
+        ensure_private_dir_classified_windows(path, stage)
+            .map_err(WindowsPrivateDirError::into_patmat_error)
+    }
+
+    /// Atomically create a brand-new empty private Windows regular file (`CREATE_NEW`,
+    /// `FILE_FLAG_OPEN_REPARSE_POINT`, owner-only `SECURITY_ATTRIBUTES`), verifying ancestors,
+    /// handle identity, handle-bound owner-only DACL (`SetSecurityInfo`/`GetSecurityInfo`), and
+    /// path identity BEFORE returning so zero bytes can be written prior to verified protection.
+    /// On any failure, closes the handle and rolls back ONLY if on-disk identity matches (FIX-21).
+    pub fn create_private_file_exclusive_windows(
+        path: &Path,
+        stage: &'static str,
+    ) -> Result<WindowsVerifiedFile, PatmatError> {
+        let mut ops = WindowsNativeOps;
+        let (file, inspected) = create_private_file_exclusive_with_ops(&mut ops, path, stage)?;
+        Ok(WindowsVerifiedFile { file, inspected })
+    }
+
+    /// Exclusively create, protect/verify (zero bytes before verified owner-only DACL + identity),
+    /// write `bytes`, and optionally `sync_all()` a private Windows regular file, rolling back
+    /// ONLY if the newly-created file's kernel identity still matches on any error (FIX-21).
+    pub fn write_private_file_exclusive_windows(
+        path: &Path,
+        bytes: &[u8],
+        sync: bool,
+        stage: &'static str,
+    ) -> Result<WindowsInspectedObject, PatmatError> {
+        let mut ops = WindowsNativeOps;
+        write_private_file_exclusive_with_ops(&mut ops, path, bytes, sync, stage)
+    }
+
+    /// Strictly read-only handle-bound open of an existing private Windows regular file (FIX-21).
+    ///
+    /// - Returns `Ok(None)` when the file (or an uncreated parent under clean non-reparse
+    ///   ancestors) does not exist.
+    /// - Rejects `..`, reparse ancestors/leaf, non-regular/non-disk objects, broad/unprotected
+    ///   DACLs, foreign owners (verified directly on the opened handle via `GetSecurityInfo`),
+    ///   and identity swaps.
+    pub fn open_existing_private_file_windows(
+        path: &Path,
+        stage: &'static str,
+    ) -> Result<Option<WindowsVerifiedFile>, PatmatError> {
+        let mut ops = WindowsNativeOps;
+        let Some((file, inspected)) = open_existing_private_file_with_ops(&mut ops, path, stage)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(WindowsVerifiedFile { file, inspected }))
+    }
+
+    /// Strictly read-only handle-bound open and bounded read (`<= max_bytes`) of an existing
+    /// private Windows regular file (FIX-21).
+    pub fn read_existing_private_file_bounded_windows(
+        path: &Path,
+        max_bytes: u64,
+        stage: &'static str,
+    ) -> Result<Option<(Vec<u8>, WindowsInspectedObject)>, PatmatError> {
+        let mut ops = WindowsNativeOps;
+        read_existing_private_file_bounded_with_ops(&mut ops, path, max_bytes, stage)
+    }
+
+    /// Verify an already-open Windows regular `File` handle is non-reparse, regular disk file,
+    /// matches `path` identity, and passes strict owner-only DACL audit directly on the handle
+    /// via `GetSecurityInfo` (FIX-21).
+    pub fn verify_owner_only_file_handle_windows(
+        file: &File,
+        path: &Path,
+        stage: &'static str,
+    ) -> Result<WindowsInspectedObject, PatmatError> {
+        let inspected = inspect_file_handle_identity(file).map_err(|err| {
+            PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!(
+                    "private file {} failed handle inspection: {err}",
+                    path.display()
+                ),
+            )
+            .with_stage(stage)
+        })?;
+        verify_owner_only_handle(file.as_raw_handle().cast::<c_void>(), path, stage)?;
+        verify_regular_file_identity(path, inspected.identity).map_err(|err| {
+            PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!(
+                    "private file {} changed identity during handle verification: {err}",
+                    path.display()
+                ),
+            )
+            .with_stage(stage)
+        })?;
+        Ok(inspected)
+    }
+
     /// Ensure a private Windows directory exists, is not a reparse point, and has a protected
     /// owner-only DACL.
     pub fn ensure_private_dir_windows(path: &Path) -> Result<(), PatmatError> {
-        match fs::symlink_metadata(path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink()
-                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-                {
-                    return Err(PatmatError::new(
-                        ErrorCode::DaemonUnavailable,
-                        format!("refusing symlink/reparse directory {}", path.display()),
-                    )
-                    .with_stage("daemon"));
-                }
-                if !meta.file_type().is_dir() {
-                    return Err(PatmatError::new(
-                        ErrorCode::DaemonUnavailable,
-                        format!("path {} exists and is not a directory", path.display()),
-                    )
-                    .with_stage("daemon"));
-                }
-                verify_owner_only_path(path, "daemon")
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if let Some(parent) = path.parent() {
-                    if !parent.exists() {
-                        fs::create_dir_all(parent).map_err(|err| {
-                            PatmatError::new(
-                                ErrorCode::DaemonUnavailable,
-                                format!("failed to create parent {}: {err}", parent.display()),
-                            )
-                            .with_stage("daemon")
-                        })?;
-                    }
-                }
-                match create_private_dir_new_windows(path) {
-                    Ok(()) => {
-                        let created = inspect_dir_identity(path).map_err(|err| {
-                            PatmatError::new(
-                                ErrorCode::DaemonUnavailable,
-                                format!(
-                                    "cannot verify newly created directory {}: {err}",
-                                    path.display()
-                                ),
-                            )
-                            .with_stage("daemon")
-                        })?;
-                        let protect_res = apply_owner_only_dacl(path)
-                            .and_then(|()| verify_owner_only_path(path, "daemon"))
-                            .and_then(|()| {
-                                verify_dir_identity(path, created.identity).map_err(|err| {
-                                    PatmatError::new(
-                                        ErrorCode::AuthDenied,
-                                        format!(
-                                            "newly created directory {} changed identity during DACL protection: {err}",
-                                            path.display()
-                                        ),
-                                    )
-                                    .with_stage("daemon")
-                                })
-                            });
-                        if let Err(err) = protect_res {
-                            let _ = remove_empty_dir_if_identity_matches(path, created.identity);
-                            return Err(err);
-                        }
-                        Ok(())
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                        verify_owner_only_path(path, "daemon")
-                    }
-                    Err(e) => Err(PatmatError::new(
-                        ErrorCode::DaemonUnavailable,
-                        format!("failed to create directory {}: {e}", path.display()),
-                    )
-                    .with_stage("daemon")),
-                }
-            }
-            Err(e) => Err(PatmatError::new(
-                ErrorCode::DaemonUnavailable,
-                format!("cannot inspect {}: {e}", path.display()),
-            )
-            .with_stage("daemon")),
-        }
+        ensure_private_dir_tree_windows(path, "daemon").map(|_| ())
     }
 
     /// Strictly read-only verification of an existing private Windows directory.
@@ -1660,13 +3035,16 @@ mod native {
 #[cfg(windows)]
 pub use native::{
     WindowsFileLockGuard, WindowsNamedMutexGuard, apply_owner_only_dacl,
-    create_private_dir_new_windows, create_private_file_new_windows, current_logon_session_id,
-    current_user_sid, effective_uid, ensure_private_dir_windows, install_ctrl_c_handler,
-    is_pid_alive_windows, is_reparse_point, open_private_file_windows, query_process_command_line,
+    create_private_dir_new_windows, create_private_file_exclusive_windows,
+    create_private_file_new_windows, current_logon_session_id, current_user_sid, effective_uid,
+    ensure_private_dir_classified_windows, ensure_private_dir_tree_windows,
+    ensure_private_dir_windows, install_ctrl_c_handler, is_pid_alive_windows, is_reparse_point,
+    open_existing_private_file_windows, open_private_file_windows, query_process_command_line,
     query_process_creation_and_ppid, query_process_executable_path, query_process_session_id,
-    query_process_user_sid, replace_file_atomic_windows, stdin_is_console_tty,
-    verify_existing_private_dir_windows, verify_owner_only_path,
-    verify_private_regular_file_windows,
+    query_process_user_sid, read_existing_private_file_bounded_windows,
+    replace_file_atomic_windows, stdin_is_console_tty, verify_existing_private_dir_windows,
+    verify_owner_only_file_handle_windows, verify_owner_only_path,
+    verify_private_regular_file_windows, write_private_file_exclusive_windows,
 };
 
 #[cfg(windows)]
@@ -1791,5 +3169,1059 @@ mod tests {
                 .join("patmat")
                 .join("state")
         );
+    }
+
+    mod private_object_ops_tests {
+        use super::*;
+        use std::collections::BTreeMap;
+
+        const TEST_OWNER_SID: &str = "S-1-5-21-3623811015-3361044348-30300820-1001";
+        const FOREIGN_SID: &str = "S-1-5-21-3623811015-3361044348-30300820-1002";
+
+        #[derive(Clone, Debug)]
+        struct MockAcl {
+            owner_sid: String,
+            protected_dacl: bool,
+            aces: Vec<WindowsDaclAce>,
+        }
+
+        impl MockAcl {
+            fn owner_only() -> Self {
+                Self {
+                    owner_sid: TEST_OWNER_SID.to_string(),
+                    protected_dacl: true,
+                    aces: vec![
+                        WindowsDaclAce {
+                            ace_type: WindowsAceType::Allow,
+                            trustee_sid: TEST_OWNER_SID.to_string(),
+                            access_mask: 0x1000_0000,
+                        },
+                        WindowsDaclAce {
+                            ace_type: WindowsAceType::Allow,
+                            trustee_sid: WINDOWS_SYSTEM_SID.to_string(),
+                            access_mask: 0x1000_0000,
+                        },
+                    ],
+                }
+            }
+
+            fn broad_everyone() -> Self {
+                let mut acl = Self::owner_only();
+                acl.aces.push(WindowsDaclAce {
+                    ace_type: WindowsAceType::Allow,
+                    trustee_sid: "S-1-1-0".to_string(),
+                    access_mask: 0x8000_0000,
+                });
+                acl
+            }
+
+            fn unprotected() -> Self {
+                let mut acl = Self::owner_only();
+                acl.protected_dacl = false;
+                acl
+            }
+
+            fn foreign_owner() -> Self {
+                let mut acl = Self::owner_only();
+                acl.owner_sid = FOREIGN_SID.to_string();
+                acl
+            }
+        }
+
+        #[derive(Clone, Debug)]
+        enum MockEntryKind {
+            Dir,
+            File,
+            Reparse,
+        }
+
+        #[derive(Clone, Debug)]
+        struct MockEntry {
+            kind: MockEntryKind,
+            identity: WindowsFileIdentity,
+            acl: MockAcl,
+            bytes: Vec<u8>,
+            reported_size_override: Option<u64>,
+        }
+
+        #[derive(Clone, Debug)]
+        struct MockFileHandle {
+            identity: WindowsFileIdentity,
+            acl: MockAcl,
+            bytes: Vec<u8>,
+            path: PathBuf,
+        }
+
+        struct MockPrivateObjectFs {
+            entries: BTreeMap<PathBuf, MockEntry>,
+            next_id: u64,
+            created_dirs_log: Vec<PathBuf>,
+            write_calls: usize,
+            read_calls: usize,
+            rollback_dir_attempts: Vec<(PathBuf, WindowsFileIdentity, bool)>,
+            rollback_file_attempts: Vec<(PathBuf, WindowsFileIdentity, bool)>,
+            fail_protect_dir_at: Option<PathBuf>,
+            swap_dir_on_protect_at: Option<PathBuf>,
+            race_already_exists_dir: Option<(PathBuf, MockEntry)>,
+            fail_protect_file_at: Option<PathBuf>,
+            swap_file_on_protect_at: Option<(PathBuf, Vec<u8>)>,
+            swap_file_on_write_at: Option<(PathBuf, Vec<u8>)>,
+            swap_file_on_open_verify_at: Option<(PathBuf, Vec<u8>)>,
+            swap_parent_on_open_verify_at: Option<PathBuf>,
+            fail_write_at: Option<PathBuf>,
+        }
+
+        impl MockPrivateObjectFs {
+            fn new() -> Self {
+                Self {
+                    entries: BTreeMap::new(),
+                    next_id: 100,
+                    created_dirs_log: Vec::new(),
+                    write_calls: 0,
+                    read_calls: 0,
+                    rollback_dir_attempts: Vec::new(),
+                    rollback_file_attempts: Vec::new(),
+                    fail_protect_dir_at: None,
+                    swap_dir_on_protect_at: None,
+                    race_already_exists_dir: None,
+                    fail_protect_file_at: None,
+                    swap_file_on_protect_at: None,
+                    swap_file_on_write_at: None,
+                    swap_file_on_open_verify_at: None,
+                    swap_parent_on_open_verify_at: None,
+                    fail_write_at: None,
+                }
+            }
+
+            fn alloc_id(&mut self) -> WindowsFileIdentity {
+                self.next_id += 1;
+                WindowsFileIdentity::from_file_index_64(0xCAFE_BABE, 0, self.next_id as u32)
+                    .expect("non-zero mock identity")
+            }
+
+            fn insert_dir(&mut self, path: impl AsRef<Path>, acl: MockAcl) -> WindowsFileIdentity {
+                let id = self.alloc_id();
+                self.entries.insert(
+                    path.as_ref().to_path_buf(),
+                    MockEntry {
+                        kind: MockEntryKind::Dir,
+                        identity: id,
+                        acl,
+                        bytes: Vec::new(),
+                        reported_size_override: None,
+                    },
+                );
+                id
+            }
+
+            fn insert_reparse(&mut self, path: impl AsRef<Path>) -> WindowsFileIdentity {
+                let id = self.alloc_id();
+                self.entries.insert(
+                    path.as_ref().to_path_buf(),
+                    MockEntry {
+                        kind: MockEntryKind::Reparse,
+                        identity: id,
+                        acl: MockAcl::owner_only(),
+                        bytes: Vec::new(),
+                        reported_size_override: None,
+                    },
+                );
+                id
+            }
+
+            fn insert_file(
+                &mut self,
+                path: impl AsRef<Path>,
+                acl: MockAcl,
+                bytes: &[u8],
+            ) -> WindowsFileIdentity {
+                let id = self.alloc_id();
+                self.entries.insert(
+                    path.as_ref().to_path_buf(),
+                    MockEntry {
+                        kind: MockEntryKind::File,
+                        identity: id,
+                        acl,
+                        bytes: bytes.to_vec(),
+                        reported_size_override: None,
+                    },
+                );
+                id
+            }
+
+            fn audit_acl(
+                acl: &MockAcl,
+                path: &Path,
+                stage: &'static str,
+            ) -> Result<(), PatmatError> {
+                let audit = audit_owner_only_dacl(
+                    &acl.owner_sid,
+                    TEST_OWNER_SID,
+                    acl.protected_dacl,
+                    &acl.aces,
+                );
+                if !audit.ok {
+                    return Err(PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        format!(
+                            "unsafe Windows ACL on {}: {}",
+                            path.display(),
+                            audit.reason.unwrap_or_default()
+                        ),
+                    )
+                    .with_stage(stage));
+                }
+                Ok(())
+            }
+        }
+
+        impl PrivateObjectOps for MockPrivateObjectFs {
+            type FileHandle = MockFileHandle;
+
+            fn inspect_dir(
+                &mut self,
+                path: &Path,
+            ) -> Result<WindowsInspectedObject, WindowsIdentityError> {
+                match self.entries.get(path) {
+                    None => Err(WindowsIdentityError::NotFound),
+                    Some(entry) => match entry.kind {
+                        MockEntryKind::Dir => Ok(WindowsInspectedObject {
+                            kind: WindowsObjectKind::Directory,
+                            identity: entry.identity,
+                            file_size: 0,
+                        }),
+                        MockEntryKind::Reparse => Err(WindowsIdentityError::ReparsePoint),
+                        MockEntryKind::File => Err(WindowsIdentityError::WrongObjectKind {
+                            expected: WindowsObjectKind::Directory,
+                            actual_attributes: 0x80,
+                            actual_file_type: 1,
+                        }),
+                    },
+                }
+            }
+
+            fn verify_dir_owner_only_bound(
+                &mut self,
+                path: &Path,
+                expected_identity: WindowsFileIdentity,
+                stage: &'static str,
+            ) -> Result<(), PatmatError> {
+                let Some(entry) = self.entries.get(path) else {
+                    return Err(PatmatError::new(ErrorCode::AuthDenied, "dir disappeared")
+                        .with_stage(stage));
+                };
+                if !matches!(entry.kind, MockEntryKind::Dir) {
+                    return Err(PatmatError::new(ErrorCode::AuthDenied, "not a directory")
+                        .with_stage(stage));
+                }
+                verify_identity_matches(expected_identity, entry.identity).map_err(|e| {
+                    PatmatError::new(ErrorCode::AuthDenied, e.to_string()).with_stage(stage)
+                })?;
+                Self::audit_acl(&entry.acl, path, stage)
+            }
+
+            fn create_dir_new(&mut self, path: &Path) -> std::io::Result<()> {
+                if let Some((race_path, race_entry)) = self.race_already_exists_dir.take() {
+                    if race_path == path {
+                        self.entries.insert(race_path, race_entry);
+                        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+                    }
+                    self.race_already_exists_dir = Some((race_path, race_entry));
+                }
+                if self.entries.contains_key(path) {
+                    return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+                }
+                let id = self.alloc_id();
+                self.entries.insert(
+                    path.to_path_buf(),
+                    MockEntry {
+                        kind: MockEntryKind::Dir,
+                        identity: id,
+                        acl: MockAcl::owner_only(),
+                        bytes: Vec::new(),
+                        reported_size_override: None,
+                    },
+                );
+                self.created_dirs_log.push(path.to_path_buf());
+                Ok(())
+            }
+
+            fn protect_and_verify_new_dir(
+                &mut self,
+                path: &Path,
+                expected_identity: WindowsFileIdentity,
+                stage: &'static str,
+            ) -> Result<(), PatmatError> {
+                if self.swap_dir_on_protect_at.as_deref() == Some(path) {
+                    // Simulate attacker replacing the newly created dir with a different dir.
+                    let swapped_id = self.alloc_id();
+                    self.entries.insert(
+                        path.to_path_buf(),
+                        MockEntry {
+                            kind: MockEntryKind::Dir,
+                            identity: swapped_id,
+                            acl: MockAcl::owner_only(),
+                            bytes: b"SWAPPED_DIR_MARKER".to_vec(),
+                            reported_size_override: None,
+                        },
+                    );
+                }
+                if self.fail_protect_dir_at.as_deref() == Some(path) {
+                    return Err(PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        "injected directory DACL protection failure",
+                    )
+                    .with_stage(stage));
+                }
+                self.verify_dir_owner_only_bound(path, expected_identity, stage)
+            }
+
+            fn remove_empty_dir_if_identity_matches(
+                &mut self,
+                path: &Path,
+                expected: WindowsFileIdentity,
+            ) -> Result<bool, WindowsIdentityError> {
+                match self.entries.get(path) {
+                    None => {
+                        self.rollback_dir_attempts
+                            .push((path.to_path_buf(), expected, false));
+                        Ok(false)
+                    }
+                    Some(entry) => {
+                        if matches!(entry.kind, MockEntryKind::Reparse) {
+                            self.rollback_dir_attempts
+                                .push((path.to_path_buf(), expected, false));
+                            return Err(WindowsIdentityError::ReparsePoint);
+                        }
+                        if !matches!(entry.kind, MockEntryKind::Dir) {
+                            self.rollback_dir_attempts
+                                .push((path.to_path_buf(), expected, false));
+                            return Err(WindowsIdentityError::WrongObjectKind {
+                                expected: WindowsObjectKind::Directory,
+                                actual_attributes: 0x80,
+                                actual_file_type: 1,
+                            });
+                        }
+                        if entry.identity != expected {
+                            let actual = entry.identity;
+                            self.rollback_dir_attempts
+                                .push((path.to_path_buf(), expected, false));
+                            return Err(WindowsIdentityError::IdentityMismatch {
+                                expected,
+                                actual,
+                            });
+                        }
+                        self.entries.remove(path);
+                        self.rollback_dir_attempts
+                            .push((path.to_path_buf(), expected, true));
+                        Ok(true)
+                    }
+                }
+            }
+
+            fn create_file_new_exclusive(
+                &mut self,
+                path: &Path,
+                stage: &'static str,
+            ) -> Result<(Self::FileHandle, WindowsInspectedObject), PatmatError> {
+                if self.entries.contains_key(path) {
+                    return Err(PatmatError::new(
+                        ErrorCode::DaemonUnavailable,
+                        format!("file already exists: {}", path.display()),
+                    )
+                    .with_stage(stage));
+                }
+                let id = self.alloc_id();
+                let acl = MockAcl::owner_only();
+                self.entries.insert(
+                    path.to_path_buf(),
+                    MockEntry {
+                        kind: MockEntryKind::File,
+                        identity: id,
+                        acl: acl.clone(),
+                        bytes: Vec::new(),
+                        reported_size_override: None,
+                    },
+                );
+                let inspected = WindowsInspectedObject {
+                    kind: WindowsObjectKind::RegularFile,
+                    identity: id,
+                    file_size: 0,
+                };
+                let handle = MockFileHandle {
+                    identity: id,
+                    acl,
+                    bytes: Vec::new(),
+                    path: path.to_path_buf(),
+                };
+                Ok((handle, inspected))
+            }
+
+            fn protect_and_verify_new_file(
+                &mut self,
+                file: &Self::FileHandle,
+                path: &Path,
+                expected_identity: WindowsFileIdentity,
+                stage: &'static str,
+            ) -> Result<(), PatmatError> {
+                if let Some((swap_path, victim_bytes)) = self.swap_file_on_protect_at.take() {
+                    if swap_path == path {
+                        let swapped_id = self.alloc_id();
+                        self.entries.insert(
+                            swap_path,
+                            MockEntry {
+                                kind: MockEntryKind::File,
+                                identity: swapped_id,
+                                acl: MockAcl::owner_only(),
+                                bytes: victim_bytes,
+                                reported_size_override: None,
+                            },
+                        );
+                    } else {
+                        self.swap_file_on_protect_at = Some((swap_path, victim_bytes));
+                    }
+                }
+                if self.fail_protect_file_at.as_deref() == Some(path) {
+                    return Err(PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        "injected file DACL protection failure",
+                    )
+                    .with_stage(stage));
+                }
+                verify_identity_matches(expected_identity, file.identity).map_err(|e| {
+                    PatmatError::new(ErrorCode::AuthDenied, e.to_string()).with_stage(stage)
+                })?;
+                Self::audit_acl(&file.acl, path, stage)?;
+                let Some(entry) = self.entries.get(path) else {
+                    return Err(PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        "newly created file disappeared during protection",
+                    )
+                    .with_stage(stage));
+                };
+                verify_identity_matches(expected_identity, entry.identity).map_err(|e| {
+                    PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        format!("newly created file changed identity during protection: {e}"),
+                    )
+                    .with_stage(stage)
+                })
+            }
+
+            fn write_all_to_file(
+                &mut self,
+                file: &mut Self::FileHandle,
+                bytes: &[u8],
+                _sync: bool,
+            ) -> std::io::Result<()> {
+                self.write_calls += 1;
+                if let Some((swap_path, victim_bytes)) = self.swap_file_on_write_at.take() {
+                    if swap_path == file.path {
+                        let swapped_id = self.alloc_id();
+                        self.entries.insert(
+                            swap_path,
+                            MockEntry {
+                                kind: MockEntryKind::File,
+                                identity: swapped_id,
+                                acl: MockAcl::owner_only(),
+                                bytes: victim_bytes,
+                                reported_size_override: None,
+                            },
+                        );
+                    } else {
+                        self.swap_file_on_write_at = Some((swap_path, victim_bytes));
+                    }
+                }
+                if self.fail_write_at.as_deref() == Some(file.path.as_path()) {
+                    return Err(std::io::Error::other("injected disk write failure"));
+                }
+                file.bytes.extend_from_slice(bytes);
+                if let Some(entry) = self.entries.get_mut(&file.path) {
+                    if entry.identity == file.identity {
+                        entry.bytes = file.bytes.clone();
+                    }
+                }
+                Ok(())
+            }
+
+            fn remove_regular_file_if_identity_matches(
+                &mut self,
+                path: &Path,
+                expected: WindowsFileIdentity,
+            ) -> Result<bool, WindowsIdentityError> {
+                match self.entries.get(path) {
+                    None => {
+                        self.rollback_file_attempts
+                            .push((path.to_path_buf(), expected, false));
+                        Ok(false)
+                    }
+                    Some(entry) => {
+                        if matches!(entry.kind, MockEntryKind::Reparse) {
+                            self.rollback_file_attempts
+                                .push((path.to_path_buf(), expected, false));
+                            return Err(WindowsIdentityError::ReparsePoint);
+                        }
+                        if !matches!(entry.kind, MockEntryKind::File) {
+                            self.rollback_file_attempts
+                                .push((path.to_path_buf(), expected, false));
+                            return Err(WindowsIdentityError::WrongObjectKind {
+                                expected: WindowsObjectKind::RegularFile,
+                                actual_attributes: 0x10,
+                                actual_file_type: 1,
+                            });
+                        }
+                        if entry.identity != expected {
+                            let actual = entry.identity;
+                            self.rollback_file_attempts
+                                .push((path.to_path_buf(), expected, false));
+                            return Err(WindowsIdentityError::IdentityMismatch {
+                                expected,
+                                actual,
+                            });
+                        }
+                        self.entries.remove(path);
+                        self.rollback_file_attempts
+                            .push((path.to_path_buf(), expected, true));
+                        Ok(true)
+                    }
+                }
+            }
+
+            fn open_existing_file_no_reparse(
+                &mut self,
+                path: &Path,
+            ) -> Result<(Self::FileHandle, WindowsInspectedObject), WindowsIdentityError>
+            {
+                match self.entries.get(path) {
+                    None => Err(WindowsIdentityError::NotFound),
+                    Some(entry) => match entry.kind {
+                        MockEntryKind::Reparse => Err(WindowsIdentityError::ReparsePoint),
+                        MockEntryKind::Dir => Err(WindowsIdentityError::WrongObjectKind {
+                            expected: WindowsObjectKind::RegularFile,
+                            actual_attributes: 0x10,
+                            actual_file_type: 1,
+                        }),
+                        MockEntryKind::File => {
+                            let file_size = entry
+                                .reported_size_override
+                                .unwrap_or(entry.bytes.len() as u64);
+                            let handle = MockFileHandle {
+                                identity: entry.identity,
+                                acl: entry.acl.clone(),
+                                bytes: entry.bytes.clone(),
+                                path: path.to_path_buf(),
+                            };
+                            let inspected = WindowsInspectedObject {
+                                kind: WindowsObjectKind::RegularFile,
+                                identity: entry.identity,
+                                file_size,
+                            };
+                            Ok((handle, inspected))
+                        }
+                    },
+                }
+            }
+
+            fn verify_open_file_owner_only_bound(
+                &mut self,
+                file: &Self::FileHandle,
+                path: &Path,
+                expected_identity: WindowsFileIdentity,
+                stage: &'static str,
+            ) -> Result<(), PatmatError> {
+                if let Some((swap_path, swapped_bytes)) = self.swap_file_on_open_verify_at.take() {
+                    if swap_path == path {
+                        let swapped_id = self.alloc_id();
+                        self.entries.insert(
+                            swap_path,
+                            MockEntry {
+                                kind: MockEntryKind::File,
+                                identity: swapped_id,
+                                acl: MockAcl::owner_only(),
+                                bytes: swapped_bytes,
+                                reported_size_override: None,
+                            },
+                        );
+                    } else {
+                        self.swap_file_on_open_verify_at = Some((swap_path, swapped_bytes));
+                    }
+                }
+                if let Some(parent_path) = self.swap_parent_on_open_verify_at.take() {
+                    let swapped_id = self.alloc_id();
+                    self.entries.insert(
+                        parent_path,
+                        MockEntry {
+                            kind: MockEntryKind::Dir,
+                            identity: swapped_id,
+                            acl: MockAcl::owner_only(),
+                            bytes: Vec::new(),
+                            reported_size_override: None,
+                        },
+                    );
+                }
+                verify_identity_matches(expected_identity, file.identity).map_err(|e| {
+                    PatmatError::new(ErrorCode::AuthDenied, e.to_string()).with_stage(stage)
+                })?;
+                // Audit DACL strictly on the opened handle (not the path!).
+                Self::audit_acl(&file.acl, path, stage)?;
+                let Some(entry) = self.entries.get(path) else {
+                    return Err(PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        "file disappeared during handle verification",
+                    )
+                    .with_stage(stage));
+                };
+                verify_identity_matches(expected_identity, entry.identity).map_err(|e| {
+                    PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        format!("file changed identity during handle verification: {e}"),
+                    )
+                    .with_stage(stage)
+                })
+            }
+
+            fn read_file_bounded(
+                &mut self,
+                file: &mut Self::FileHandle,
+                max_bytes: u64,
+            ) -> std::io::Result<Vec<u8>> {
+                self.read_calls += 1;
+                let cap = max_bytes.saturating_add(1) as usize;
+                Ok(file.bytes.iter().copied().take(cap).collect())
+            }
+        }
+
+        fn seed_clean_base(fs: &mut MockPrivateObjectFs) -> PathBuf {
+            // Simulate existing OS ancestors (like /users/alice/local) that have default OS ACLs.
+            fs.insert_dir("/users", MockAcl::broad_everyone());
+            fs.insert_dir("/users/alice", MockAcl::broad_everyone());
+            fs.insert_dir("/users/alice/local", MockAcl::broad_everyone());
+            PathBuf::from("/users/alice/local")
+        }
+
+        #[test]
+        fn protection_failure_performs_zero_write_and_rolls_back_empty_file() {
+            let mut fs = MockPrivateObjectFs::new();
+            let base = seed_clean_base(&mut fs);
+            let state_dir = base.join("patmat").join("state");
+            ensure_private_dir_with_ops(&mut fs, &state_dir, "daemon").unwrap();
+
+            let secret_file = state_dir.join("attach.tok");
+            fs.fail_protect_file_at = Some(secret_file.clone());
+
+            let err = write_private_file_exclusive_with_ops(
+                &mut fs,
+                &secret_file,
+                b"TOP_SECRET_ATTACH_TOKEN",
+                true,
+                "dsh",
+            )
+            .expect_err("DACL protection failure must fail closed");
+            assert_eq!(err.code, ErrorCode::AuthDenied);
+            assert_eq!(
+                fs.write_calls, 0,
+                "protection failure MUST NOT write a single byte"
+            );
+            assert!(
+                !fs.entries.contains_key(&secret_file),
+                "empty identity-matched file must be rolled back"
+            );
+            assert_eq!(fs.rollback_file_attempts.len(), 1);
+            assert!(fs.rollback_file_attempts[0].2);
+        }
+
+        #[test]
+        fn object_swap_rollback_never_deletes_swapped_file_or_directory() {
+            // 1. File swapped during protection -> zero write AND swapped victim survives rollback!
+            let mut fs = MockPrivateObjectFs::new();
+            let base = seed_clean_base(&mut fs);
+            let state_dir = base.join("patmat").join("state");
+            ensure_private_dir_with_ops(&mut fs, &state_dir, "daemon").unwrap();
+
+            let tok_path = state_dir.join("dt.tok");
+            fs.swap_file_on_protect_at = Some((tok_path.clone(), b"VICTIM_FILE_DATA".to_vec()));
+
+            let err = write_private_file_exclusive_with_ops(
+                &mut fs,
+                &tok_path,
+                b"SECRET_PAYLOAD",
+                true,
+                "dsh",
+            )
+            .expect_err("swapped file must fail identity verification");
+            assert_eq!(err.code, ErrorCode::AuthDenied);
+            assert_eq!(fs.write_calls, 0, "swapped file must receive zero writes");
+            let surviving = fs
+                .entries
+                .get(&tok_path)
+                .expect("rollback MUST NOT delete swapped victim file");
+            assert_eq!(surviving.bytes, b"VICTIM_FILE_DATA");
+            assert_eq!(fs.rollback_file_attempts.len(), 1);
+            assert!(
+                !fs.rollback_file_attempts[0].2,
+                "identity mismatch must refuse rollback deletion"
+            );
+
+            // 2. File swapped during write failure -> swapped victim survives rollback!
+            let tok_path2 = state_dir.join("dt2.tok");
+            fs.swap_file_on_write_at = Some((tok_path2.clone(), b"VICTIM_2".to_vec()));
+            fs.fail_write_at = Some(tok_path2.clone());
+            let err2 = write_private_file_exclusive_with_ops(
+                &mut fs,
+                &tok_path2,
+                b"PAYLOAD_2",
+                true,
+                "dsh",
+            )
+            .expect_err("write failure must fail closed");
+            assert_eq!(err2.code, ErrorCode::DaemonUnavailable);
+            assert_eq!(
+                fs.entries
+                    .get(&tok_path2)
+                    .expect("rollback after write error MUST NOT delete swapped victim")
+                    .bytes,
+                b"VICTIM_2"
+            );
+
+            // 3. Multi-level directory creation: leaf swapped during protection -> swapped leaf
+            //    SURVIVES while unswapped newly-created parent IS rolled back, and pre-existing
+            //    base stays untouched!
+            let mut fs_dir = MockPrivateObjectFs::new();
+            let base_dir = seed_clean_base(&mut fs_dir);
+            let profiles_dir = base_dir.join("dsh-home").join("profiles");
+            let acp_dir = profiles_dir.join("acp");
+            fs_dir.swap_dir_on_protect_at = Some(acp_dir.clone());
+
+            let dir_err = ensure_private_dir_with_ops(&mut fs_dir, &acp_dir, "dsh")
+                .expect_err("swapped newly-created dir must fail closed");
+            assert!(matches!(dir_err, WindowsPrivateDirError::Integrity(_)));
+            // Swapped leaf dir MUST survive rollback!
+            let surviving_leaf = fs_dir
+                .entries
+                .get(&acp_dir)
+                .expect("rollback MUST NOT delete swapped directory");
+            assert_eq!(surviving_leaf.bytes, b"SWAPPED_DIR_MARKER");
+            // Unswapped newly-created parent dirs (`profiles` and `dsh-home`) were rolled back
+            // (by identity match), while pre-existing `base_dir` was NEVER touched!
+            assert!(!fs_dir.entries.contains_key(&profiles_dir));
+            assert!(!fs_dir.entries.contains_key(&base_dir.join("dsh-home")));
+            assert!(fs_dir.entries.contains_key(&base_dir));
+        }
+
+        #[test]
+        fn private_dir_creates_sensitive_parents_top_down_rechecks_already_exists_and_rejects_broad_or_reparse()
+         {
+            let mut fs = MockPrivateObjectFs::new();
+            let base = seed_clean_base(&mut fs);
+            let acp = base.join("dsh").join("profiles").join("acp");
+
+            // 1. Multi-level creation creates each missing dir individually top-down (no create_dir_all).
+            let inspected = ensure_private_dir_with_ops(&mut fs, &acp, "dsh").unwrap();
+            assert_eq!(inspected.kind, WindowsObjectKind::Directory);
+            assert_eq!(
+                fs.created_dirs_log,
+                vec![
+                    base.join("dsh"),
+                    base.join("dsh").join("profiles"),
+                    acp.clone()
+                ]
+            );
+
+            // 2. Existing broad-ACL leaf directory is rejected as Integrity(AuthDenied).
+            let broad_dir = base.join("broad-state");
+            fs.insert_dir(&broad_dir, MockAcl::broad_everyone());
+            match ensure_private_dir_with_ops(&mut fs, &broad_dir, "daemon") {
+                Err(WindowsPrivateDirError::Integrity(e)) => {
+                    assert_eq!(e.code, ErrorCode::AuthDenied)
+                }
+                other => panic!("expected Integrity(AuthDenied), got {other:?}"),
+            }
+
+            // 3. `AlreadyExists` race with broad ACL is rejected and does NOT delete the raced dir.
+            let raced_parent = base.join("race-root");
+            let raced_leaf = raced_parent.join("leaf");
+            let raced_id = fs.alloc_id();
+            fs.race_already_exists_dir = Some((
+                raced_leaf.clone(),
+                MockEntry {
+                    kind: MockEntryKind::Dir,
+                    identity: raced_id,
+                    acl: MockAcl::broad_everyone(),
+                    bytes: Vec::new(),
+                    reported_size_override: None,
+                },
+            ));
+            match ensure_private_dir_with_ops(&mut fs, &raced_leaf, "dsh") {
+                Err(WindowsPrivateDirError::Integrity(e)) => {
+                    assert_eq!(e.code, ErrorCode::AuthDenied)
+                }
+                other => panic!(
+                    "expected Integrity(AuthDenied) on broad AlreadyExists race, got {other:?}"
+                ),
+            }
+            // Newly-created `raced_parent` rolled back, raced_leaf NOT deleted!
+            assert!(!fs.entries.contains_key(&raced_parent));
+            assert!(fs.entries.contains_key(&raced_leaf));
+
+            // 4. `AlreadyExists` race with valid owner-only directory succeeds cleanly.
+            let ok_raced = base.join("race-ok");
+            let ok_raced_id = fs.alloc_id();
+            fs.race_already_exists_dir = Some((
+                ok_raced.clone(),
+                MockEntry {
+                    kind: MockEntryKind::Dir,
+                    identity: ok_raced_id,
+                    acl: MockAcl::owner_only(),
+                    bytes: Vec::new(),
+                    reported_size_override: None,
+                },
+            ));
+            let raced_info = ensure_private_dir_with_ops(&mut fs, &ok_raced, "dsh").unwrap();
+            assert_eq!(raced_info.identity, ok_raced_id);
+
+            // 5. Reparse-point ancestor and `..` traversal are rejected as Integrity(AuthDenied).
+            let junction = base.join("junction-dir");
+            fs.insert_reparse(&junction);
+            assert!(matches!(
+                ensure_private_dir_with_ops(&mut fs, &junction.join("child"), "dsh"),
+                Err(WindowsPrivateDirError::Integrity(e)) if e.code == ErrorCode::AuthDenied
+            ));
+            assert!(matches!(
+                ensure_private_dir_with_ops(&mut fs, &base.join("..").join("escape"), "dsh"),
+                Err(WindowsPrivateDirError::Integrity(e)) if e.code == ErrorCode::AuthDenied
+            ));
+
+            // 6. Regular-file strict ancestor classifies as OsIo (matching `paths.rs`), whereas
+            //    regular-file leaf classifies as Integrity.
+            let blocker = base.join("regular-file");
+            fs.insert_file(&blocker, MockAcl::owner_only(), b"x");
+            assert!(matches!(
+                ensure_private_dir_with_ops(&mut fs, &blocker.join("child"), "daemon"),
+                Err(WindowsPrivateDirError::OsIo { .. })
+            ));
+            assert!(matches!(
+                ensure_private_dir_with_ops(&mut fs, &blocker, "daemon"),
+                Err(WindowsPrivateDirError::Integrity(_))
+            ));
+        }
+
+        #[test]
+        fn existing_private_file_open_read_accepts_valid_and_rejects_broad_reparse_swap_and_oversized()
+         {
+            let mut fs = MockPrivateObjectFs::new();
+            let base = seed_clean_base(&mut fs);
+            let state_dir = base.join("patmat").join("state");
+            ensure_private_dir_with_ops(&mut fs, &state_dir, "daemon").unwrap();
+
+            // 1. Valid existing private file is readable and returns exact bytes + identity.
+            let gate_path = state_dir.join("queue-resume-gate.json");
+            let payload = br#"{"paused":true,"max_paused_queue_seq":42}"#;
+            let written =
+                write_private_file_exclusive_with_ops(&mut fs, &gate_path, payload, true, "daemon")
+                    .unwrap();
+            let (read_bytes, read_info) =
+                read_existing_private_file_bounded_with_ops(&mut fs, &gate_path, 4096, "daemon")
+                    .unwrap()
+                    .expect("valid private file must be readable");
+            assert_eq!(read_bytes, payload);
+            assert_eq!(read_info.identity, written.identity);
+            assert_eq!(fs.read_calls, 1);
+
+            // 2. Missing file under clean ancestors returns Ok(None).
+            let absent = state_dir.join("missing.json");
+            assert!(
+                read_existing_private_file_bounded_with_ops(&mut fs, &absent, 4096, "daemon")
+                    .unwrap()
+                    .is_none()
+            );
+            let absent_deep = base.join("not-yet-created").join("gate.json");
+            assert!(
+                read_existing_private_file_bounded_with_ops(&mut fs, &absent_deep, 4096, "daemon")
+                    .unwrap()
+                    .is_none()
+            );
+
+            // 3. Broad permissions, unprotected DACL, and foreign owner are ALL rejected with ZERO reads.
+            for (name, bad_acl) in [
+                ("broad.json", MockAcl::broad_everyone()),
+                ("unprotected.json", MockAcl::unprotected()),
+                ("foreign.json", MockAcl::foreign_owner()),
+            ] {
+                let p = state_dir.join(name);
+                fs.insert_file(&p, bad_acl, b"{}");
+                let reads_before = fs.read_calls;
+                let err = read_existing_private_file_bounded_with_ops(&mut fs, &p, 4096, "daemon")
+                    .expect_err("broad/unprotected/foreign private file must be rejected");
+                assert_eq!(err.code, ErrorCode::AuthDenied);
+                assert_eq!(
+                    fs.read_calls, reads_before,
+                    "rejected ACL file {name} must not be read"
+                );
+            }
+
+            // 4. Reparse leaf AND reparse ancestor (even when leaf is missing!) are rejected fail-closed.
+            let link_file = state_dir.join("link.json");
+            fs.insert_reparse(&link_file);
+            assert_eq!(
+                read_existing_private_file_bounded_with_ops(&mut fs, &link_file, 4096, "daemon")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::AuthDenied
+            );
+            let link_dir = base.join("link-state");
+            fs.insert_reparse(&link_dir);
+            assert_eq!(
+                read_existing_private_file_bounded_with_ops(
+                    &mut fs,
+                    &link_dir.join("queue-resume-gate.json"),
+                    4096,
+                    "daemon"
+                )
+                .unwrap_err()
+                .code,
+                ErrorCode::AuthDenied
+            );
+
+            // 5. File swapped between open and handle verification -> rejected with ZERO reads.
+            let reads_before_swap = fs.read_calls;
+            fs.swap_file_on_open_verify_at =
+                Some((gate_path.clone(), b"{\"paused\":false}".to_vec()));
+            let swap_err =
+                read_existing_private_file_bounded_with_ops(&mut fs, &gate_path, 4096, "daemon")
+                    .expect_err("file identity swap during handle verify must fail closed");
+            assert_eq!(swap_err.code, ErrorCode::AuthDenied);
+            assert_eq!(fs.read_calls, reads_before_swap);
+
+            // 6. Parent swapped during open -> rejected with ZERO reads.
+            let gate_path2 = state_dir.join("gate2.json");
+            fs.insert_file(&gate_path2, MockAcl::owner_only(), payload);
+            fs.swap_parent_on_open_verify_at = Some(state_dir.clone());
+            let parent_swap_err =
+                read_existing_private_file_bounded_with_ops(&mut fs, &gate_path2, 4096, "daemon")
+                    .expect_err("parent directory swap during open must fail closed");
+            assert_eq!(parent_swap_err.code, ErrorCode::AuthDenied);
+            assert_eq!(fs.read_calls, reads_before_swap);
+
+            // 7. Oversized file (either by initial size or concurrent growth past max_bytes) rejected.
+            let big = state_dir.join("big.json");
+            fs.insert_file(&big, MockAcl::owner_only(), b"0123456789");
+            let big_err = read_existing_private_file_bounded_with_ops(&mut fs, &big, 5, "daemon")
+                .expect_err("oversized file must be rejected");
+            assert_eq!(big_err.code, ErrorCode::MessageTooLarge);
+            assert!(big_err.message.contains("exceeds max size"));
+
+            let growing = state_dir.join("growing.json");
+            fs.insert_file(&growing, MockAcl::owner_only(), b"0123456789");
+            fs.entries.get_mut(&growing).unwrap().reported_size_override = Some(4);
+            let grow_err =
+                read_existing_private_file_bounded_with_ops(&mut fs, &growing, 5, "daemon")
+                    .expect_err("file growing past max_bytes must be rejected");
+            assert_eq!(grow_err.code, ErrorCode::MessageTooLarge);
+            assert!(grow_err.message.contains("exceeds max size"));
+        }
+    }
+
+    #[cfg(windows)]
+    mod windows_native_private_object_tests {
+        use super::*;
+        use std::fs;
+        use std::process::Command;
+        use tempfile::TempDir;
+
+        #[test]
+        fn native_windows_private_dir_exclusive_file_and_handle_bound_read() {
+            let tmp = TempDir::new().unwrap();
+
+            // 1. Multi-level sensitive directory tree created without plain create_dir_all:
+            //    both intermediate `profiles` and leaf `acp` have verified owner-only DACLs.
+            let profiles = tmp.path().join("dsh-home").join("profiles");
+            let acp = profiles.join("acp");
+            let acp_info = ensure_private_dir_tree_windows(&acp, "dsh").unwrap();
+            assert_eq!(acp_info.kind, WindowsObjectKind::Directory);
+            verify_owner_only_path(&tmp.path().join("dsh-home"), "dsh").unwrap();
+            verify_owner_only_path(&profiles, "dsh").unwrap();
+            verify_owner_only_path(&acp, "dsh").unwrap();
+            // Idempotent re-verification on existing private dir succeeds.
+            let recheck = ensure_private_dir_tree_windows(&acp, "dsh").unwrap();
+            assert_eq!(recheck.identity, acp_info.identity);
+
+            // 2. Exclusive file write + handle-bound open/read round-trip.
+            let secret_path = acp.join("plugin.mjs");
+            let payload = b"export default {};\n";
+            let written =
+                write_private_file_exclusive_windows(&secret_path, payload, true, "dsh").unwrap();
+            let dup = write_private_file_exclusive_windows(&secret_path, b"overwrite", true, "dsh")
+                .expect_err("exclusive create must refuse existing file");
+            assert_eq!(dup.code, ErrorCode::DaemonUnavailable);
+
+            let (read_bytes, read_info) =
+                read_existing_private_file_bounded_windows(&secret_path, 4096, "dsh")
+                    .unwrap()
+                    .expect("valid existing private file must be readable");
+            assert_eq!(read_bytes, payload);
+            assert_eq!(read_info.identity, written.identity);
+
+            let verified = open_existing_private_file_windows(&secret_path, "dsh")
+                .unwrap()
+                .expect("open_existing_private_file_windows must open valid file");
+            let handle_info =
+                verify_owner_only_file_handle_windows(&verified.file, &secret_path, "dsh").unwrap();
+            assert_eq!(handle_info.identity, written.identity);
+            drop(verified);
+
+            // 3. Broad permissions on existing file & directory are rejected fail-closed.
+            let icacls_file = Command::new("icacls")
+                .args([secret_path.to_str().unwrap(), "/grant", "*S-1-1-0:R"])
+                .output();
+            if icacls_file.is_ok_and(|out| out.status.success()) {
+                let err = read_existing_private_file_bounded_windows(&secret_path, 4096, "dsh")
+                    .expect_err("Everyone-readable file must fail handle-bound read");
+                assert_eq!(err.code, ErrorCode::AuthDenied);
+            }
+
+            let open_dir = tmp.path().join("broad-dir");
+            fs::create_dir(&open_dir).unwrap();
+            let icacls_dir = Command::new("icacls")
+                .args([open_dir.to_str().unwrap(), "/grant", "*S-1-1-0:R"])
+                .output();
+            if icacls_dir.is_ok_and(|out| out.status.success()) {
+                let err = ensure_private_dir_tree_windows(&open_dir, "dsh")
+                    .expect_err("Everyone-readable directory must be rejected");
+                assert_eq!(err.code, ErrorCode::AuthDenied);
+            }
+
+            // 4. NTFS junction rejected both as file target and as ancestor.
+            let target_dir = tmp.path().join("junction-target");
+            fs::create_dir(&target_dir).unwrap();
+            let junction = tmp.path().join("junction-ancestor");
+            let mklink = Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    junction.to_str().unwrap(),
+                    target_dir.to_str().unwrap(),
+                ])
+                .output()
+                .expect("spawn cmd mklink /J");
+            assert!(mklink.status.success(), "mklink /J failed");
+            assert_eq!(
+                ensure_private_dir_tree_windows(&junction.join("sub"), "dsh")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::AuthDenied
+            );
+            assert_eq!(
+                read_existing_private_file_bounded_windows(
+                    &junction.join("gate.json"),
+                    4096,
+                    "dsh"
+                )
+                .unwrap_err()
+                .code,
+                ErrorCode::AuthDenied
+            );
+            let _ = fs::remove_dir(&junction);
+        }
     }
 }
