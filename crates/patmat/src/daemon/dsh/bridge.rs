@@ -1143,14 +1143,19 @@ pub fn verify_bridge_socket_safe(path: &Path, expected_uid: u32) -> bool {
     #[cfg(windows)]
     {
         let _ = expected_uid;
-        path.parent()
-            .map(|p| patmat::sys_windows::verify_owner_only_path(p, "reattach").is_ok())
-            .unwrap_or(true)
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        if parent.as_os_str().is_empty() {
+            return false;
+        }
+        patmat::sys_windows::verify_owner_only_path(parent, "reattach").is_ok()
+            && patmat::sys_windows::verify_owner_only_path(path, "reattach").is_ok()
     }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = (path, expected_uid);
-        true
+        false
     }
 }
 

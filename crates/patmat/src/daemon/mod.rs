@@ -214,10 +214,21 @@ impl Default for DaemonRunOptions {
     }
 }
 
-/// Scrub inherited starter terminal / agent identity environment variables while single-threaded
-/// at daemon entry so `patmat daemon run` (foreground debug or service-manager launch) isolates
-/// starter terminal identity identically to `spawn_detached_daemon` (Issue #35 item 85, Issue #47 AC1, rulings Q4).
-fn scrub_starter_identity_env(#[allow(unused_variables)] test_mode: bool) {
+fn env_key_matches_allowlist(key: &str, allowlist: &[&str], case_insensitive: bool) -> bool {
+    if case_insensitive {
+        allowlist
+            .iter()
+            .any(|allowed| key.eq_ignore_ascii_case(allowed))
+    } else {
+        allowlist.contains(&key)
+    }
+}
+
+fn should_keep_daemon_env_key(
+    key: &str,
+    #[allow(unused_variables)] test_mode: bool,
+    case_insensitive: bool,
+) -> bool {
     const EXTRA_XDG_ALLOWLIST: &[&str] = &["XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR"];
     #[cfg(feature = "test-support")]
     const TEST_MODE_ALLOWLIST: &[&str] = &[
@@ -231,23 +242,36 @@ fn scrub_starter_identity_env(#[allow(unused_variables)] test_mode: bool) {
     ];
 
     #[cfg(target_os = "linux")]
-    let keep_linux = |k: &str| crate::client::LINUX_DAEMON_SESSION_ENV_ALLOWLIST.contains(&k);
+    let keep_linux = env_key_matches_allowlist(
+        key,
+        crate::client::LINUX_DAEMON_SESSION_ENV_ALLOWLIST,
+        case_insensitive,
+    );
     #[cfg(not(target_os = "linux"))]
-    let keep_linux = |_k: &str| false;
+    let keep_linux = false;
 
+    let keep_base = env_key_matches_allowlist(key, DAEMON_ENV_ALLOWLIST, case_insensitive)
+        || env_key_matches_allowlist(key, EXTRA_XDG_ALLOWLIST, case_insensitive)
+        || keep_linux;
+    #[cfg(feature = "test-support")]
+    let keep_test =
+        test_mode && env_key_matches_allowlist(key, TEST_MODE_ALLOWLIST, case_insensitive);
+    #[cfg(not(feature = "test-support"))]
+    let keep_test = false;
+
+    keep_base || keep_test
+}
+
+/// Scrub inherited starter terminal / agent identity environment variables while single-threaded
+/// at daemon entry so `patmat daemon run` (foreground debug or service-manager launch) isolates
+/// starter terminal identity identically to `spawn_detached_daemon` (Issue #35 item 85, Issue #47 AC1, rulings Q4).
+fn scrub_starter_identity_env(test_mode: bool) {
+    let case_insensitive = cfg!(windows);
     let keys: Vec<String> = std::env::vars_os()
         .filter_map(|(k, _)| k.into_string().ok())
         .collect();
     for key in keys {
-        let keep_base = DAEMON_ENV_ALLOWLIST.contains(&key.as_str())
-            || EXTRA_XDG_ALLOWLIST.contains(&key.as_str())
-            || keep_linux(key.as_str());
-        #[cfg(feature = "test-support")]
-        let keep_test = test_mode && TEST_MODE_ALLOWLIST.contains(&key.as_str());
-        #[cfg(not(feature = "test-support"))]
-        let keep_test = false;
-
-        if !keep_base && !keep_test {
+        if !should_keep_daemon_env_key(key.as_str(), test_mode, case_insensitive) {
             // SAFETY: invoked at daemon startup BEFORE any worker threads are spawned.
             unsafe {
                 std::env::remove_var(&key);
@@ -1123,5 +1147,51 @@ mod tests {
         let expected = sha256_file_hex(std::path::Path::new(&exe_path));
         assert_eq!(sha, expected);
         assert_eq!(sha.as_deref().map(str::len), Some(64));
+    }
+
+    #[test]
+    fn daemon_env_allowlist_matches_windows_mixed_case_keys_and_scrubs_identity_vars() {
+        for win_key in [
+            "Path",
+            "SystemRoot",
+            "WinDir",
+            "ComSpec",
+            "UserProfile",
+            "AppData",
+            "LocalAppData",
+            "Temp",
+            "Tmp",
+            "PATH",
+        ] {
+            assert!(
+                should_keep_daemon_env_key(win_key, false, true),
+                "Windows case-insensitive allowlist must preserve {win_key}"
+            );
+        }
+        // Unix matching stays strictly case-sensitive.
+        assert!(should_keep_daemon_env_key("PATH", false, false));
+        assert!(!should_keep_daemon_env_key("Path", false, false));
+        assert!(!should_keep_daemon_env_key("SystemRoot", false, false));
+
+        // Starter terminal / agent identity variables are always scrubbed on every OS.
+        for scrubbed in [
+            "HERDR_ENV",
+            "herdr_env",
+            "HC_TERMINAL_ID",
+            "hc_terminal_id",
+            "TMUX",
+            "CODEX_THREAD_ID",
+            "PATMAT_MANAGE_SESSION",
+            "Path_Extra",
+        ] {
+            assert!(
+                !should_keep_daemon_env_key(scrubbed, false, true),
+                "Windows allowlist must scrub {scrubbed}"
+            );
+            assert!(
+                !should_keep_daemon_env_key(scrubbed, false, false),
+                "Unix allowlist must scrub {scrubbed}"
+            );
+        }
     }
 }

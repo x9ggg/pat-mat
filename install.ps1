@@ -497,8 +497,17 @@ if ($EffectiveMethod -eq "release") {
         }
     }
 
-    $StageRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("patmat-win-stage-" + [Guid]::NewGuid().ToString("N"))
+    $ParentDir = Split-Path -Parent $Dir
+    if ([string]::IsNullOrWhiteSpace($ParentDir)) {
+        $ParentDir = (Get-Location).Path
+    }
+    New-Item -ItemType Directory -Path $ParentDir -Force | Out-Null
+
+    # Stage inside PATMAT_HOME's parent directory (same filesystem/drive) so atomic swap and
+    # rollback never cross volume boundaries.
+    $StageRoot = Join-Path $ParentDir (".patmat-win-stage-" + [Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $StageRoot -Force | Out-Null
+    $UpgradeDaemonWasRunning = $false
     try {
         $ArchivePath = Join-Path $StageRoot $ArchiveName
         $SumsPath = Join-Path $StageRoot "SHA256SUMS"
@@ -541,20 +550,28 @@ if ($EffectiveMethod -eq "release") {
             throw "prebuilt Windows x64 release bundle failed 6-point verification (existing installation untouched)"
         }
 
-        # Graceful daemon stop before atomic binary swap on upgrade (preserves user config/cards/presets/history & independent agents).
+        # Passively check whether daemon was running before upgrade; stop ONLY if running
+        # (never wake a stopped daemon; preserves user config/cards/presets/history & independent agents).
         $ExistingBin = Join-Path $Dir "bin\patmat-rs.exe"
         if (Test-Path -LiteralPath $ExistingBin -PathType Leaf) {
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
             try {
-                & $ExistingBin daemon stop --reason restart-handoff 2>$null | Out-Null
+                & $ExistingBin daemon status 2>$null | Out-Null
+                if ($LASTEXITCODE -eq 0) {
+                    $UpgradeDaemonWasRunning = $true
+                    & $ExistingBin daemon stop --reason restart-handoff 2>$null | Out-Null
+                    if ($LASTEXITCODE -ne 0) {
+                        & $ExistingBin daemon stop 2>$null | Out-Null
+                    }
+                }
             } catch {
-                # Non-fatal if daemon was already stopped.
+                # Non-fatal if existing binary cannot be queried.
+            } finally {
+                $ErrorActionPreference = $prevEap
             }
         }
 
-        $ParentDir = Split-Path -Parent $Dir
-        if (-not [string]::IsNullOrWhiteSpace($ParentDir)) {
-            New-Item -ItemType Directory -Path $ParentDir -Force | Out-Null
-        }
         $BackupDir = ""
         if (Test-Path -LiteralPath $Dir) {
             $BackupDir = Join-Path $ParentDir (".patmat-prev-" + [Guid]::NewGuid().ToString("N"))
@@ -564,6 +581,9 @@ if ($EffectiveMethod -eq "release") {
             Move-Item -LiteralPath $StageDir -Destination $Dir
         } catch {
             if (-not [string]::IsNullOrWhiteSpace($BackupDir) -and (Test-Path -LiteralPath $BackupDir)) {
+                if (Test-Path -LiteralPath $Dir) {
+                    Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue
+                }
                 Move-Item -LiteralPath $BackupDir -Destination $Dir -Force
             }
             throw "failed to swap verified bundle into $Dir (previous installation restored): $($_.Exception.Message)"
@@ -583,7 +603,22 @@ if ($EffectiveMethod -eq "release") {
     Ensure-UserPathContains -BinDir (Join-Path $Dir "bin")
     $InstalledBin = Join-Path $Dir "bin\patmat-rs.exe"
     & $InstalledBin @ForwardArgs
-    exit $LASTEXITCODE
+    $InstallRc = $LASTEXITCODE
+    if ($InstallRc -eq 0 -and $UpgradeDaemonWasRunning -and -not $PauseOldQueue -and (Test-Path -LiteralPath $InstalledBin -PathType Leaf)) {
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            & $InstalledBin daemon status 2>$null | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                & $InstalledBin daemon start 2>$null | Out-Null
+            }
+        } catch {
+            # Non-fatal restart attempt; daemon remains auto-wakeable on demand.
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+    }
+    exit $InstallRc
 }
 
 # =============================================================================
@@ -635,22 +670,45 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     exit 1
 }
 
+function Switch-GitRefDetached {
+    param([string]$RepoDir, [string]$TargetRef)
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & git -C $RepoDir checkout --detach $TargetRef 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) { return $true }
+        & git -C $RepoDir checkout --detach "origin/$TargetRef" 2>$null | Out-Null
+        return ($LASTEXITCODE -eq 0)
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
 if (Test-Path -LiteralPath (Join-Path $Dir ".git") -PathType Container) {
-    & git -C $Dir fetch --tags origin
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    if (-not [string]::IsNullOrWhiteSpace($PinnedRef)) {
+        & git -C $Dir fetch --tags origin
+        if ($LASTEXITCODE -ne 0 -or -not (Switch-GitRefDetached -RepoDir $Dir -TargetRef $PinnedRef)) {
+            Write-InstallError -Message "could not switch $Dir to PATMAT_REF='$PinnedRef' (local edits or unknown ref)." -NextStep "Resolve git state in $Dir or run '$Dir\bin\patmat.cmd install' directly."
+            exit 1
+        }
+    } else {
+        & git -C $Dir pull --ff-only
+        if ($LASTEXITCODE -ne 0) {
+            Write-InstallError -Message "could not fast-forward $Dir (local edits or detached HEAD)." -NextStep "Resolve git state in $Dir, pass -Ref <tag>, or run '$Dir\bin\patmat.cmd install' directly."
+            exit 1
+        }
+    }
 } elseif (Test-Path -LiteralPath $Dir) {
     Write-InstallError -Message "$Dir exists and is not a git checkout. Set PATMAT_HOME or -InstallDir to another location."
     exit 1
 } else {
     & git clone $RepoUrl $Dir
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-}
-
-if (-not [string]::IsNullOrWhiteSpace($PinnedRef)) {
-    & git -C $Dir checkout --force $PinnedRef
-    if ($LASTEXITCODE -ne 0) {
-        Write-InstallError -Message "failed to checkout PATMAT_REF='$PinnedRef' in $Dir"
-        exit 1
+    if (-not [string]::IsNullOrWhiteSpace($PinnedRef)) {
+        if (-not (Switch-GitRefDetached -RepoDir $Dir -TargetRef $PinnedRef)) {
+            Write-InstallError -Message "failed to checkout PATMAT_REF='$PinnedRef' in $Dir"
+            exit 1
+        }
     }
 }
 

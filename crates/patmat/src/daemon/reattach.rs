@@ -173,7 +173,15 @@ impl ExecutionReattachRegistry {
         let Ok(meta) = fs::symlink_metadata(&dir) else {
             return Vec::new();
         };
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() || meta.uid() != paths.uid {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Vec::new();
+        }
+        #[cfg(unix)]
+        if meta.uid() != paths.uid {
+            return Vec::new();
+        }
+        #[cfg(windows)]
+        if patmat::sys_windows::verify_owner_only_path(&dir, "reattach").is_err() {
             return Vec::new();
         }
         let Ok(entries) = fs::read_dir(&dir) else {
