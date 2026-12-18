@@ -42,6 +42,14 @@ cleanup_sandbox() {
 }
 trap cleanup_sandbox EXIT
 
+short_tmp_base() {
+  if [ -d /private/tmp ]; then
+    printf '/private/tmp\n'
+  else
+    printf '/tmp\n'
+  fi
+}
+
 new_sandbox() {
   cleanup_sandbox
   # Scrub inherited host/thread/MCP/install env so no test leaks the host shell's identity or paths (rulings Q28).
@@ -56,7 +64,9 @@ new_sandbox() {
   MOCK_STATE="$TEST_SANDBOX/state"
   PATMAT_STATE_DIR="$TEST_SANDBOX/daemon-state"
   PATMAT_CONFIG_DIR="$TEST_SANDBOX/config"
-  TEST_SOCK_DIR=$(mktemp -d /private/tmp/pmtest-XXXXXX)
+  local short_tmp
+  short_tmp=$(short_tmp_base)
+  TEST_SOCK_DIR=$(mktemp -d "${short_tmp}/pmtest-XXXXXX")
   chmod 700 "$TEST_SOCK_DIR"
   PATMAT_SOCKET="$TEST_SOCK_DIR/d.sock"
   PATMAT_TEST_MODE=1

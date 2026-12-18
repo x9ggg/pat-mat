@@ -6,12 +6,15 @@ mod client;
 mod daemon;
 mod doctor;
 mod install;
+mod linux_auth;
 mod manage;
 mod mcp;
 mod paths;
 mod selftest;
 mod service;
+mod service_linux;
 mod sys;
+mod sys_linux;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

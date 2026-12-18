@@ -27,7 +27,6 @@ use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::service::{QueuePauseReason, TargetPlatform, UninstallWorkSummary};
 use serde_json::json;
 
-use patmat::desktop::profile_for_client;
 use crate::client::DaemonClient;
 use crate::install::bundle::verify_staged_bundle;
 use crate::install::config::{inspect_agy_allows_patmat, parse_toml};
@@ -39,6 +38,8 @@ use crate::install::manifest::{
     AppliedStep, EntryKind, EntryOwnership, InstallManifest, ManifestEntry, RecoveryManifest,
     logical_paths_match,
 };
+#[cfg(test)]
+use crate::install::plan::plan_install;
 use crate::install::plan::{
     ConflictItem, DefaultUninstallWorkImpactProvider, ExecutionPlan, InstallEnv,
     InstallPlanOptions, LeftInPlaceEntry, PlannedOp, UninstallPlanOptions,
@@ -46,11 +47,10 @@ use crate::install::plan::{
     inspect_personal_data_for_uninstall, plan_install_with_options, plan_uninstall_with_provider,
     render_left_in_place_lines, resolve_matching_live_daemon_paths,
 };
-#[cfg(test)]
-use crate::install::plan::plan_install;
 use crate::paths::effective_uid;
 use crate::service::QueueResumeGateStore;
 use crate::sys::now_utc_ms;
+use patmat::desktop::profile_for_client;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct InstallCliArgs {
@@ -253,7 +253,9 @@ fn parse_install_cli_args(cmd: &str, args: &[String]) -> Result<InstallCliArgs, 
                     if secs == 0 || secs > 600 {
                         return Err(PatmatError::new(
                             ErrorCode::Usage,
-                            format!("uninstall: --wait-timeout {secs} out of range (expected 1..=600)"),
+                            format!(
+                                "uninstall: --wait-timeout {secs} out of range (expected 1..=600)"
+                            ),
                         ));
                     }
                     parsed.wait_for_active_work = true;
@@ -1900,6 +1902,191 @@ pub fn apply_execution_plan(
                     }
                 }
             }
+            #[cfg(target_os = "linux")]
+            PlannedOp::InstallLinuxSystemdUnit {
+                unit_path,
+                executable_path,
+                enable_login_autostart,
+                preserve_user_modified,
+            } => {
+                ensure_header(
+                    &Some("systemd user service".to_string()),
+                    &mut current_header,
+                    &mut printed_patmat_command_header,
+                    &mut output_lines,
+                );
+                if *preserve_user_modified {
+                    output_lines.push(format!(
+                        "  skipped    {} was modified by user; left unchanged",
+                        unit_path.display()
+                    ));
+                } else {
+                    struct TestIsolatedSystemdRunner;
+                    impl crate::service_linux::SystemdCtlRunner for TestIsolatedSystemdRunner {
+                        fn run_user_systemctl(
+                            &self,
+                            _args: &[&str],
+                        ) -> crate::service_linux::SystemdCmdResult {
+                            crate::service_linux::SystemdCmdResult {
+                                ok: false,
+                                status_code: None,
+                                stdout: String::new(),
+                                stderr: "isolated PATMAT_TEST_MODE=1 skipped live systemctl --user"
+                                    .to_string(),
+                                bus_unavailable: true,
+                            }
+                        }
+                    }
+
+                    let test_isolated = cfg!(feature = "test-support")
+                        && std::env::var("PATMAT_TEST_MODE").as_deref() == Ok("1");
+                    let os_runner = crate::service_linux::OsSystemdCtlRunner;
+                    let test_runner = TestIsolatedSystemdRunner;
+                    let runner: &dyn crate::service_linux::SystemdCtlRunner = if test_isolated {
+                        &test_runner
+                    } else {
+                        &os_runner
+                    };
+                    let mgr = crate::service_linux::SystemdUserServiceManager::current();
+                    match mgr.install_or_update_unit(
+                        unit_path,
+                        executable_path,
+                        *enable_login_autostart,
+                        runner,
+                    ) {
+                        Ok(out) => {
+                            output_lines.push(format!(
+                                "  installed  {} (login_autostart={}, systemctl_applied={})",
+                                out.unit_path.display(),
+                                out.login_autostart_enabled,
+                                out.systemctl_applied
+                            ));
+                            for w in &out.warnings {
+                                output_lines.push(format!("  note       {w}"));
+                            }
+                            applied_steps.push(AppliedStep {
+                                step: "service:systemd_user".to_string(),
+                                action: "install_systemd_user_unit".to_string(),
+                                path: out.unit_path.to_string_lossy().into_owned(),
+                                real_target: Some(executable_path.clone()),
+                                backup_path: None,
+                                restore_hint: format!("rm -f \"{}\"", out.unit_path.display()),
+                            });
+                            manifest.upsert_entry(ManifestEntry {
+                                id: "service:systemd_user".to_string(),
+                                kind: EntryKind::CopiedFile,
+                                component: "service".to_string(),
+                                path: out.unit_path.to_string_lossy().into_owned(),
+                                target: Some(executable_path.clone()),
+                                ownership: EntryOwnership::Created,
+                                managed_section: None,
+                                content_sha256: Some(out.unit_sha256),
+                                section_sha256: None,
+                                preexisting: false,
+                                backup_path: None,
+                                updated_at: now_rfc,
+                            });
+                        }
+                        Err(err) => {
+                            return Err(build_failure(
+                                env,
+                                &mode,
+                                "service:systemd_user",
+                                Some(unit_path),
+                                err.message,
+                                &backups,
+                                &applied_steps,
+                                pending_after(),
+                                &mut manifest,
+                                is_install,
+                                output_lines,
+                            ));
+                        }
+                    }
+                }
+            }
+            #[cfg(target_os = "linux")]
+            PlannedOp::RemoveLinuxSystemdUnit {
+                unit_path,
+                owned_and_unmodified,
+            } => {
+                ensure_header(
+                    &Some("systemd user service".to_string()),
+                    &mut current_header,
+                    &mut printed_patmat_command_header,
+                    &mut output_lines,
+                );
+                struct TestIsolatedSystemdRunner;
+                impl crate::service_linux::SystemdCtlRunner for TestIsolatedSystemdRunner {
+                    fn run_user_systemctl(
+                        &self,
+                        _args: &[&str],
+                    ) -> crate::service_linux::SystemdCmdResult {
+                        crate::service_linux::SystemdCmdResult {
+                            ok: false,
+                            status_code: None,
+                            stdout: String::new(),
+                            stderr: "isolated PATMAT_TEST_MODE=1 skipped live systemctl --user"
+                                .to_string(),
+                            bus_unavailable: true,
+                        }
+                    }
+                }
+                let test_isolated = cfg!(feature = "test-support")
+                    && std::env::var("PATMAT_TEST_MODE").as_deref() == Ok("1");
+                let os_runner = crate::service_linux::OsSystemdCtlRunner;
+                let test_runner = TestIsolatedSystemdRunner;
+                let runner: &dyn crate::service_linux::SystemdCtlRunner = if test_isolated {
+                    &test_runner
+                } else {
+                    &os_runner
+                };
+                let mgr = crate::service_linux::SystemdUserServiceManager::current();
+                match mgr.uninstall_unit(unit_path, *owned_and_unmodified, runner) {
+                    Ok(out) => {
+                        if out.removed_unit {
+                            output_lines.push(format!(
+                                "  removed    {} (wants_symlink_removed={}, systemctl_applied={})",
+                                out.unit_path.display(),
+                                out.removed_wants_symlink,
+                                out.systemctl_applied
+                            ));
+                            applied_steps.push(AppliedStep {
+                                step: "service:systemd_user".to_string(),
+                                action: "remove_systemd_user_unit".to_string(),
+                                path: out.unit_path.to_string_lossy().into_owned(),
+                                real_target: None,
+                                backup_path: None,
+                                restore_hint: "patmat install".to_string(),
+                            });
+                            manifest.remove_entry("service:systemd_user");
+                        } else if out.preserved_user_modified {
+                            output_lines.push(format!(
+                                "  skipped    {} was modified by user; left unchanged",
+                                out.unit_path.display()
+                            ));
+                        }
+                        for w in &out.warnings {
+                            output_lines.push(format!("  note       {w}"));
+                        }
+                    }
+                    Err(err) => {
+                        return Err(build_failure(
+                            env,
+                            &mode,
+                            "service:systemd_user",
+                            Some(unit_path),
+                            err.message,
+                            &backups,
+                            &applied_steps,
+                            pending_after(),
+                            &mut manifest,
+                            is_install,
+                            output_lines,
+                        ));
+                    }
+                }
+            }
             PlannedOp::PurgePersonalData {
                 config_dir,
                 state_dir,
@@ -2406,6 +2593,14 @@ fn describe_op(op: &PlannedOp) -> String {
         }
         PlannedOp::RecordNoop { id, path, .. } => format!("{id} (noop {})", path.display()),
         PlannedOp::PrintNote { message, .. } => format!("note ({})", message.trim()),
+        #[cfg(target_os = "linux")]
+        PlannedOp::InstallLinuxSystemdUnit { unit_path, .. } => {
+            format!("service:systemd_user (install {})", unit_path.display())
+        }
+        #[cfg(target_os = "linux")]
+        PlannedOp::RemoveLinuxSystemdUnit { unit_path, .. } => {
+            format!("service:systemd_user (remove {})", unit_path.display())
+        }
         PlannedOp::PurgePersonalData {
             config_dir,
             state_dir,

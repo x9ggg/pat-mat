@@ -27,7 +27,6 @@ use serde_json::{Value, json};
 
 use crate::client::DaemonClient;
 use crate::daemon::handlers::control::merge_surviving_exec_handles_into_summary;
-use patmat::desktop::{ConfigIsolation, all_profiles};
 use crate::install::config::{
     AGY_ALLOW_RULE, AgyInstallPatch, AgyUninstallPatch, CodexMcpInstallPatch, InstallOwnership,
     KNOWN_CLIS, PointerInstallPatch, PointerUninstallPatch, SidebarInstallPatch,
@@ -43,6 +42,7 @@ use crate::install::manifest::{
 };
 use crate::paths::{RuntimePaths, effective_uid};
 use crate::service::{GenericServiceManager, QueueResumeGateStore, ServiceManagerBackend};
+use patmat::desktop::{ConfigIsolation, all_profiles};
 
 /// Resolved install/personal-data directories shared by `InstallEnv::from_process` and `doctor`
 /// (SPEC-SC1).
@@ -778,6 +778,18 @@ pub enum PlannedOp {
         state_dir: PathBuf,
         install_state_dir: PathBuf,
     },
+    #[cfg(target_os = "linux")]
+    InstallLinuxSystemdUnit {
+        unit_path: PathBuf,
+        executable_path: String,
+        enable_login_autostart: bool,
+        preserve_user_modified: bool,
+    },
+    #[cfg(target_os = "linux")]
+    RemoveLinuxSystemdUnit {
+        unit_path: PathBuf,
+        owned_and_unmodified: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1016,20 +1028,36 @@ fn isolated_service_dir_override(env: &InstallEnv) -> Option<PathBuf> {
     None
 }
 
-fn build_service_install_plan(env: &InstallEnv, include_login_autostart: bool) -> ServiceInstallPlan {
+fn build_service_install_plan(
+    env: &InstallEnv,
+    include_login_autostart: bool,
+) -> ServiceInstallPlan {
     let exe = env
         .binary_path
         .as_ref()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| env.shim_path.to_string_lossy().into_owned());
-    let mgr = GenericServiceManager::current();
     let dir_override = isolated_service_dir_override(env);
-    mgr.plan_install(
-        &exe,
-        &env.home,
-        dir_override.as_deref(),
-        include_login_autostart,
-    )
+    #[cfg(target_os = "linux")]
+    {
+        let mgr = crate::service_linux::SystemdUserServiceManager::current();
+        mgr.plan_install(
+            &exe,
+            &env.home,
+            dir_override.as_deref(),
+            include_login_autostart,
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mgr = GenericServiceManager::current();
+        mgr.plan_install(
+            &exe,
+            &env.home,
+            dir_override.as_deref(),
+            include_login_autostart,
+        )
+    }
 }
 
 fn desktop_app_bundle_candidates(client_id: &str) -> &'static [&'static str] {
@@ -1095,34 +1123,52 @@ fn build_desktop_client_plans(
         let detected = detected_app_path.is_some();
         let selected = selected_clients.iter().any(|s| s == client_id);
 
-        let (config_strategy, config_path, shared_cli_isolation_proven, config_step) =
-            match &reg.isolation {
-                ConfigIsolation::DesktopDedicated { default_config_path } => (
+        let (config_strategy, config_path, shared_cli_isolation_proven, config_step) = match &reg
+            .isolation
+        {
+            ConfigIsolation::DesktopDedicated {
+                default_config_path,
+            } => {
+                let effective_path = if cfg!(target_os = "linux") && client_id == "claude-desktop" {
+                    "~/.config/Claude/claude_desktop_config.json".to_string()
+                } else {
+                    default_config_path.clone()
+                };
+                (
                     DesktopConfigStrategy::BackupAndMergeIndependent,
-                    Some(default_config_path.clone()),
+                    Some(effective_path.clone()),
                     None,
                     DesktopSetupStep {
                         step: "register_mcp_config".to_string(),
                         status: "pending_registration".to_string(),
                         summary: format!(
-                            "Backup {default_config_path} and merge `patmat-manage` (connection details only, zero credentials; per-client writer via #35)"
+                            "Backup {effective_path} and merge `patmat-manage` (connection details only, zero credentials; per-client writer via #35)"
                         ),
                         command_hint: Some(format!(
                             "patmat manage pair --client {client_id} (prints registration snippet & pairs)"
                         )),
                     },
-                ),
-                ConfigIsolation::SharedWithCli {
-                    shared_config_path,
-                    shared_cli_name,
-                    safe_to_suggest_shared_write,
-                } => (
+                )
+            }
+            ConfigIsolation::SharedWithCli {
+                shared_config_path,
+                shared_cli_name,
+                safe_to_suggest_shared_write,
+            } => {
+                // On Linux, native desktop launch-chain provenance is not yet proven; keep
+                // shared-CLI auto-merge blocked fail-closed until isolation is proven (#50 AC3).
+                let isolation_proven = if cfg!(target_os = "linux") {
+                    false
+                } else {
+                    *safe_to_suggest_shared_write
+                };
+                (
                     DesktopConfigStrategy::RequireCliIsolationProofBeforeMerge,
                     Some(shared_config_path.clone()),
-                    Some(*safe_to_suggest_shared_write),
+                    Some(isolation_proven),
                     DesktopSetupStep {
                         step: "verify_cli_isolation_before_merge".to_string(),
-                        status: if *safe_to_suggest_shared_write {
+                        status: if isolation_proven {
                             "pending_registration".to_string()
                         } else {
                             "blocked_needs_isolation_proof".to_string()
@@ -1134,21 +1180,22 @@ fn build_desktop_client_plans(
                             "patmat manage pair --client {client_id} (enforces runtime provenance & CLI isolation)"
                         )),
                     },
-                ),
-                ConfigIsolation::InAppSettingsOnly { manager_hint } => (
-                    DesktopConfigStrategy::InAppSettingsGuidanceOnly,
-                    None,
-                    None,
-                    DesktopSetupStep {
-                        step: "in_app_settings_guidance".to_string(),
-                        status: "guided_in_app".to_string(),
-                        summary: format!(
-                            "Configure `patmat-manage` inside app settings ({manager_hint}); installer never edits internal app storage"
-                        ),
-                        command_hint: None,
-                    },
-                ),
-            };
+                )
+            }
+            ConfigIsolation::InAppSettingsOnly { manager_hint } => (
+                DesktopConfigStrategy::InAppSettingsGuidanceOnly,
+                None,
+                None,
+                DesktopSetupStep {
+                    step: "in_app_settings_guidance".to_string(),
+                    status: "guided_in_app".to_string(),
+                    summary: format!(
+                        "Configure `patmat-manage` inside app settings ({manager_hint}); installer never edits internal app storage"
+                    ),
+                    command_hint: None,
+                },
+            ),
+        };
 
         let pairing_state = if paired_ids.contains(client_id) {
             DesktopPairingState::Paired
@@ -2625,6 +2672,40 @@ pub fn plan_install_with_options(
         });
     }
 
+    // 7b. Linux `systemd --user` service unit (`patmatd.service`) install/update op (Issue #50).
+    #[cfg(target_os = "linux")]
+    {
+        let unit_path = PathBuf::from(&service_plan.unit_path);
+        let exe = env
+            .binary_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| env.shim_path.to_string_lossy().into_owned());
+        let preserve_user_modified = match fs::symlink_metadata(&unit_path) {
+            Ok(meta) if meta.file_type().is_file() => {
+                let ev = loaded_manifest.classify(
+                    &["service:systemd_user"],
+                    EntryKind::CopiedFile,
+                    &unit_path,
+                );
+                match ev {
+                    OwnershipEvidence::Managed(entry) => {
+                        let cur_sha = fs::read(&unit_path).ok().map(|b| sha256_hex(&b));
+                        cur_sha.is_some() && entry.content_sha256 != cur_sha
+                    }
+                    _ => true,
+                }
+            }
+            _ => false,
+        };
+        ops.push(PlannedOp::InstallLinuxSystemdUnit {
+            unit_path,
+            executable_path: exe,
+            enable_login_autostart: opts.include_login_autostart,
+            preserve_user_modified,
+        });
+    }
+
     // 8. Incomplete checks in --dry-run (never wake herdr or daemon!)
     if dry_run {
         if env.has_herdr {
@@ -3951,6 +4032,51 @@ pub fn plan_uninstall_with_provider(
         );
     } else {
         plan.left_in_place = inventory.entries;
+    }
+
+    // 5b. Linux `systemd --user` service unit (`patmatd.service`) selective uninstall (Issue #50).
+    #[cfg(target_os = "linux")]
+    {
+        let unit_path = PathBuf::from(&unit_path);
+        if fs::symlink_metadata(&unit_path).is_ok() {
+            let ev = loaded_manifest.classify(
+                &["service:systemd_user"],
+                EntryKind::CopiedFile,
+                &unit_path,
+            );
+            let owned_and_unmodified = match ev {
+                OwnershipEvidence::Managed(entry) => {
+                    let cur_sha = fs::read(&unit_path).ok().map(|b| sha256_hex(&b));
+                    cur_sha.is_some() && entry.content_sha256 == cur_sha
+                }
+                _ => false,
+            };
+            plan.items.push(PlanItem {
+                id: "service:systemd_user".to_string(),
+                kind: "service".to_string(),
+                component: "service".to_string(),
+                action: if owned_and_unmodified {
+                    "remove_systemd_user_unit".to_string()
+                } else {
+                    "preserve_user_modified".to_string()
+                },
+                path: unit_path.to_string_lossy().into_owned(),
+                target: None,
+                preserves_symlink: false,
+                permissions: None,
+                backup_planned: false,
+                summary: if owned_and_unmodified {
+                    "disable and remove installer-owned patmatd.service under systemd --user"
+                        .to_string()
+                } else {
+                    "systemd unit was customized by user; leave untouched".to_string()
+                },
+            });
+            ops.push(PlannedOp::RemoveLinuxSystemdUnit {
+                unit_path,
+                owned_and_unmodified,
+            });
+        }
     }
 
     // 6. Restart impacts

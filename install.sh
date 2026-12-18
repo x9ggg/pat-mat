@@ -232,6 +232,30 @@ verify_archive_sha256sums() {
   return 0
 }
 
+# Pre-exec ELF64 architecture check for Linux targets so a wrong-arch or non-ELF staged binary
+# is rejected BEFORE attempting to execute it (Issue #50).
+verify_linux_elf_arch() {
+  local bin_path=$1 expected_target=$2
+  local expected_em=""
+  case "$expected_target" in
+    linux-x64) expected_em="3e 00" ;;
+    linux-arm64) expected_em="b7 00" ;;
+    *) return 0 ;;
+  esac
+  command -v od >/dev/null 2>&1 || return 0
+  local hdr_bytes magic class_endian em_pair
+  hdr_bytes=$(od -An -tx1 -N 20 "$bin_path" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//' | tr '[:upper:]' '[:lower:]')
+  magic=$(printf '%s\n' "$hdr_bytes" | awk '{print $1" "$2" "$3" "$4}')
+  class_endian=$(printf '%s\n' "$hdr_bytes" | awk '{print $5" "$6}')
+  em_pair=$(printf '%s\n' "$hdr_bytes" | awk '{print $19" "$20}')
+  if [ "$magic" != "7f 45 4c 46" ] || [ "$class_endian" != "02 01" ] || [ "$em_pair" != "$expected_em" ]; then
+    printf 'pat&mat: install_failed: staged binary %s failed ELF64 architecture check for %s (magic=%s class/data=%s e_machine=%s, expected %s; existing installation untouched)\n' \
+      "$bin_path" "$expected_target" "$magic" "$class_endian" "$em_pair" "$expected_em" >&2
+    return 1
+  fi
+  return 0
+}
+
 # =============================================================================
 # Prebuilt Release Bundle Path (default one-command install)
 # =============================================================================
@@ -270,6 +294,18 @@ if [ "$effective_method" = "release" ]; then
     [ "$login_autostart" = "0" ] && autostart_bool="false"
     pause_bool="false"
     [ "$pause_old_queue" = "1" ] && pause_bool="true"
+    svc_mgr="launchd"
+    svc_unit="$HOME/Library/LaunchAgents/com.patmat.daemon.plist"
+    case "$target" in
+      linux-x64 | linux-arm64)
+        svc_mgr="systemd_user"
+        svc_unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/patmatd.service"
+        ;;
+      windows-x64)
+        svc_mgr="windows_login_item"
+        svc_unit="$HOME/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/patmat-daemon.cmd"
+        ;;
+    esac
     if [ "$want_json" = "1" ] && command -v jq >/dev/null 2>&1; then
       jq -cn \
         --arg dir "$dir" \
@@ -279,6 +315,8 @@ if [ "$effective_method" = "release" ]; then
         --arg checksums_url "$checksums_url" \
         --arg bin_link "$HOME/.local/bin/patmat" \
         --arg manifest "$HOME/.local/state/patmat/install-manifest.json" \
+        --arg svc_mgr "$svc_mgr" \
+        --arg svc_unit "$svc_unit" \
         --argjson autostart "$autostart_bool" \
         --argjson pause_old_queue "$pause_bool" \
         '{
@@ -296,6 +334,8 @@ if [ "$effective_method" = "release" ]; then
             verification_checks: ["version", "architecture", "launcher", "manifest", "permissions", "integrity"],
             service_plan: {
               include_service: true,
+              service_manager: $svc_mgr,
+              unit_path: $svc_unit,
               login_autostart_enabled: $autostart,
               manual_stop_exit_code: 0,
               restart_on_failure_only: true
@@ -306,7 +346,7 @@ if [ "$effective_method" = "release" ]; then
             items: [
               {id:"release:download", kind:"release_bundle", component:"release", action:"download_and_verify", path:$dir, target:$archive_url, summary:("would download " + $archive_url + " + SHA256SUMS into temp staging and verify version, architecture, launcher, manifest, permissions, and integrity before replacing " + $dir)},
               {id:"bin:patmat", kind:"symlink", component:"path", action:"ensure", path:$bin_link, target:($dir + "/scripts/patmat"), summary:"link patmat shim"},
-              {id:"service:login_autostart", kind:"service", component:"service", action:(if $autostart then "plan_login_autostart" else "service_on_demand_only" end), path:$dir, summary:"include per-user service and login auto-start plan"},
+              {id:"service:login_autostart", kind:"service", component:"service", action:(if $autostart then "plan_login_autostart" else "service_on_demand_only" end), path:$svc_unit, summary:("include per-user " + $svc_mgr + " service and login auto-start plan")},
               {id:"manifest:install", kind:"manifest", component:"manifest", action:"ensure", path:$manifest, permissions:"0600", summary:"record ownership manifest"}
             ],
             incomplete_checks: [
@@ -326,7 +366,7 @@ if [ "$effective_method" = "release" ]; then
     printf '  release_url   : %s\n' "$archive_url"
     printf '  checksums_url : %s\n' "$checksums_url"
     printf '  pre-swap checks (6): version, architecture, launcher, manifest, permissions, integrity\n'
-    printf '  service plan  : per-user service included; login auto-start=%s (manual stop pauses without relaunch)\n' "$autostart_bool"
+    printf '  service plan  : %s (%s); login auto-start=%s (manual stop pauses without relaunch)\n' "$svc_mgr" "$svc_unit" "$autostart_bool"
     printf '  desktop plan  : antigravity-desktop, codex-desktop, deepseek-desktop, claude-desktop (credentials never written to config)\n'
     printf '  source option : rerun with --from-source (and optional PATMAT_REF=<tag|branch|sha>)\n'
     exit 0
@@ -376,7 +416,12 @@ if [ "$effective_method" = "release" ]; then
       exit 1
     }
     # Reject tar archives containing absolute paths, `..` traversal, or symlinks before unpacking.
-    if tar -tzf "$archive_path" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
+    tar_entries=""
+    if ! tar_entries=$(tar -tzf "$archive_path"); then
+      printf 'pat&mat: install_failed: failed to list %s (existing installation untouched)\n' "$archive_name" >&2
+      exit 1
+    fi
+    if grep -Eq '(^/|(^|/)\.\.(/|$))' <<<"$tar_entries"; then
       printf 'pat&mat: install_failed: archive %s contains unsafe path traversal (existing installation untouched)\n' "$archive_name" >&2
       exit 1
     fi
@@ -419,6 +464,9 @@ if [ "$effective_method" = "release" ]; then
     if [ ! -f "$stage_dir/bin/patmat-rs" ] || [ ! -x "$stage_dir/bin/patmat-rs" ]; then
       printf 'pat&mat: install_failed: staged bundle missing executable bin/patmat-rs (permissions/manifest check failed; existing installation untouched)\n' >&2
       exit 1
+    fi
+    if [ "$target" = "linux-x64" ] || [ "$target" = "linux-arm64" ]; then
+      verify_linux_elf_arch "$stage_dir/bin/patmat-rs" "$target"
     fi
   fi
 
@@ -700,6 +748,17 @@ check_build_prereqs() {
     fi
     if [ ! -x "$ar_bin" ]; then
       echo "pat&mat: macOS source build requires $ar_bin (Xcode Command Line Tools; run 'xcode-select --install') to archive macos_auth.m. Aborting before modifying $dir." >&2
+      exit 1
+    fi
+  elif [ "$(uname -s)" = "Linux" ]; then
+    local cc_bin=${PATMAT_CC_BIN:-${CC:-}}
+    if [ -n "$cc_bin" ]; then
+      if ! command -v "$cc_bin" >/dev/null 2>&1; then
+        echo "pat&mat: Linux source build requires a working C compiler ($cc_bin not found; install build-essential/gcc/clang). Aborting before modifying $dir." >&2
+        exit 1
+      fi
+    elif ! command -v cc >/dev/null 2>&1 && ! command -v gcc >/dev/null 2>&1 && ! command -v clang >/dev/null 2>&1; then
+      echo "pat&mat: Linux source build requires a C compiler/linker (cc, gcc, or clang; e.g. install build-essential). Aborting before modifying $dir." >&2
       exit 1
     fi
   fi
