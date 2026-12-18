@@ -1430,9 +1430,9 @@ impl DaemonState {
     }
 
     /// Returns `None` when no pause gate is active, `Some(None)` when paused fail-closed for all
-    /// queued items (legacy `cutoff=None` OR corrupt/unreadable gate file), `Some(Some(0))` when
-    /// armed on a confirmed-empty queue (allowing all new `seq > 0`), or `Some(Some(max_seq))`
-    /// when paused for all items with `seq <= max_seq`.
+    /// queued items (legacy `cutoff=None`, invalid negative cutoff, OR corrupt/unreadable gate
+    /// file), `Some(Some(0))` when armed on a confirmed-empty queue (allowing all new `seq > 0`),
+    /// or `Some(Some(max_seq))` (`max_seq > 0`) when paused for all items with `seq <= max_seq`.
     pub fn queue_resume_gate_cutoff(&self) -> Option<Option<i64>> {
         match &*self
             .queue_resume_gate
@@ -1440,8 +1440,7 @@ impl DaemonState {
             .unwrap_or_else(|e| e.into_inner())
         {
             QueueResumeGateState::None => None,
-            QueueResumeGateState::Loaded(g) if g.paused => Some(g.max_paused_queue_seq),
-            QueueResumeGateState::Loaded(_) => None,
+            QueueResumeGateState::Loaded(g) => g.paused_queue_cutoff(),
             QueueResumeGateState::LoadFailed { .. } => Some(None),
         }
     }
@@ -2404,5 +2403,62 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(err_exp.code, ErrorCode::RequestExpired);
+    }
+
+    #[test]
+    fn queue_resume_gate_cutoff_delegates_to_domain_semantics_and_fails_closed_on_negative() {
+        use patmat_core::service::{QueuePauseReason, UninstallWorkSummary};
+
+        let (_dir, state) = make_mf16_test_state();
+
+        // 1. No gate armed -> `None`.
+        assert_eq!(state.queue_resume_gate_cutoff(), None);
+
+        // 2. Load failure -> fail-closed `Some(None)`.
+        *state
+            .queue_resume_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = QueueResumeGateState::LoadFailed {
+            reason: "corrupt gate file".into(),
+        };
+        assert_eq!(state.queue_resume_gate_cutoff(), Some(None));
+
+        // 3. Armed legacy (`None`), confirmed-empty (`Some(0)`), and bounded (`Some(5)`).
+        let mk_gate = |max_paused_queue_seq: Option<i64>| {
+            QueueResumeGateRecord::armed_with_cutoff(
+                QueuePauseReason::UninstallPreservedData,
+                1_700_000_000_000,
+                Some("0.1.0".into()),
+                UninstallWorkSummary::default(),
+                max_paused_queue_seq,
+            )
+        };
+
+        state.set_queue_resume_gate(Some(mk_gate(None)));
+        assert_eq!(state.queue_resume_gate_cutoff(), Some(None));
+
+        state.set_queue_resume_gate(Some(mk_gate(Some(0))));
+        assert_eq!(state.queue_resume_gate_cutoff(), Some(Some(0)));
+
+        state.set_queue_resume_gate(Some(mk_gate(Some(5))));
+        assert_eq!(state.queue_resume_gate_cutoff(), Some(Some(5)));
+
+        // 4. Directly inject un-deserialized invalid negative cutoffs via `set_queue_resume_gate`:
+        //    must fail closed as `Some(None)` (never leaking `Some(Some(-1))` / `Some(Some(MIN))`).
+        state.set_queue_resume_gate(Some(mk_gate(Some(-1))));
+        assert_eq!(state.queue_resume_gate_cutoff(), Some(None));
+
+        state.set_queue_resume_gate(Some(mk_gate(Some(i64::MIN))));
+        assert_eq!(state.queue_resume_gate_cutoff(), Some(None));
+
+        // 5. Unpaused record (even with a negative raw field) -> `None`.
+        let mut confirmed = mk_gate(Some(-1));
+        confirmed.paused = false;
+        state.set_queue_resume_gate(Some(confirmed));
+        assert_eq!(state.queue_resume_gate_cutoff(), None);
+
+        // 6. Clearing gate returns to `None`.
+        state.set_queue_resume_gate(None);
+        assert_eq!(state.queue_resume_gate_cutoff(), None);
     }
 }

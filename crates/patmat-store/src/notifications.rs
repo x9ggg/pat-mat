@@ -422,8 +422,9 @@ pub struct NotificationCrashRecoveryReport {
 /// Evaluate the FIX-05 × FIX-10 three-state notification pause gate cutoff for a given `seq`:
 /// - `None`: no pause gate active -> allowed (`false`).
 /// - `Some(None)`: legacy / incomplete fail-closed gate -> gated (`true`).
-/// - `Some(Some(max_seq))`: gated iff `seq <= max_seq` (`Some(0)` means confirmed empty so every
-///   newly inserted `AUTOINCREMENT` row `seq >= 1` is allowed).
+/// - `Some(Some(max_seq))`: fail-closed (`true`) if `max_seq < 0`; otherwise gated iff
+///   `seq <= max_seq` (`Some(0)` means confirmed empty so every newly inserted `AUTOINCREMENT`
+///   row `seq >= 1` is allowed).
 pub const fn is_notification_seq_gated(
     seq: i64,
     paused_notification_cutoff: Option<Option<i64>>,
@@ -431,7 +432,7 @@ pub const fn is_notification_seq_gated(
     match paused_notification_cutoff {
         None => false,
         Some(None) => true,
-        Some(Some(max_seq)) => seq <= max_seq,
+        Some(Some(max_seq)) => max_seq < 0 || seq <= max_seq,
     }
 }
 
@@ -2924,6 +2925,45 @@ mod tests {
     }
 
     #[test]
+    fn is_notification_seq_gated_three_state_and_negative_cutoff_semantics() {
+        // Compile-time check that `is_notification_seq_gated` remains `const fn`.
+        const _: () = {
+            assert!(!is_notification_seq_gated(1, None));
+            assert!(is_notification_seq_gated(1, Some(None)));
+            assert!(!is_notification_seq_gated(1, Some(Some(0))));
+            assert!(is_notification_seq_gated(5, Some(Some(5))));
+            assert!(!is_notification_seq_gated(6, Some(Some(5))));
+            assert!(is_notification_seq_gated(1, Some(Some(-1))));
+            assert!(is_notification_seq_gated(i64::MAX, Some(Some(i64::MIN))));
+        };
+
+        // `None`: no pause gate active -> allowed.
+        assert!(!is_notification_seq_gated(1, None));
+        assert!(!is_notification_seq_gated(5, None));
+
+        // `Some(None)`: legacy / incomplete fail-closed gate -> always gated.
+        assert!(is_notification_seq_gated(1, Some(None)));
+        assert!(is_notification_seq_gated(6, Some(None)));
+
+        // `Some(Some(0))`: confirmed-empty cutoff -> positive `seq` allowed.
+        assert!(!is_notification_seq_gated(1, Some(Some(0))));
+        assert!(!is_notification_seq_gated(5, Some(Some(0))));
+
+        // `Some(Some(5))`: `seq <= 5` gated, `seq > 5` allowed.
+        assert!(is_notification_seq_gated(1, Some(Some(5))));
+        assert!(is_notification_seq_gated(5, Some(Some(5))));
+        assert!(!is_notification_seq_gated(6, Some(Some(5))));
+
+        // Negative cutoffs (`Some(Some(-1))`, `Some(Some(i64::MIN))`): fail-closed without overflow.
+        assert!(is_notification_seq_gated(1, Some(Some(-1))));
+        assert!(is_notification_seq_gated(6, Some(Some(-1))));
+        assert!(is_notification_seq_gated(i64::MAX, Some(Some(-1))));
+        assert!(is_notification_seq_gated(1, Some(Some(i64::MIN))));
+        assert!(is_notification_seq_gated(6, Some(Some(i64::MIN))));
+        assert!(is_notification_seq_gated(i64::MAX, Some(Some(i64::MIN))));
+    }
+
+    #[test]
     fn cutoff_target_pause_target_mismatch_and_ended_target_safety() {
         let mut fx = open_v6_fixture();
         let ask1 = admit_sample_ask(&mut fx, "op-ask-c1", 0x71);
@@ -2997,6 +3037,39 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+
+        // 2b. Invalid negative cutoffs (`Some(Some(-1))`, `Some(Some(i64::MIN))`) MUST fail closed
+        //     at claim time and never release pending jobs.
+        for neg_cutoff in [-1_i64, i64::MIN] {
+            assert_eq!(
+                fx.store
+                    .claim_notification_job(&j1.cas_key(), fx.t0 + 30, Some(Some(neg_cutoff)))
+                    .unwrap(),
+                NotificationJobClaimResult::GatePaused { seq: j1.seq }
+            );
+            assert_eq!(
+                fx.store
+                    .claim_notification_job(&j2.cas_key(), fx.t0 + 30, Some(Some(neg_cutoff)))
+                    .unwrap(),
+                NotificationJobClaimResult::GatePaused { seq: j2.seq }
+            );
+            assert_eq!(
+                fx.store
+                    .get_notification_job(&j1.cas_key())
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                NotificationJobState::Pending
+            );
+            assert_eq!(
+                fx.store
+                    .get_notification_job(&j2.cas_key())
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                NotificationJobState::Pending
+            );
+        }
 
         // 3. Exact cutoff `Some(Some(cutoff))` gates j1 and allows j2!
         assert_eq!(

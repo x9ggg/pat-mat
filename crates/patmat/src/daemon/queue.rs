@@ -293,7 +293,8 @@ impl DeliveryQueueScheduler {
 /// [`DaemonState::queue_resume_gate_cutoff`] value:
 /// - `None`: no pause gate active (`false`).
 /// - `Some(None)`: fail-closed legacy/corrupt gate (`true`).
-/// - `Some(Some(max_seq))`: gated iff `item.seq <= max_seq`.
+/// - `Some(Some(max_seq))`: fail-closed (`true`) if `max_seq < 0`; otherwise gated iff
+///   `item.seq <= max_seq`.
 ///
 /// Callers MUST snapshot `gate_cutoff = state.queue_resume_gate_cutoff()` BEFORE locking
 /// `state.store()` so lock acquisition strictly follows
@@ -305,7 +306,7 @@ pub(crate) const fn is_queue_item_gated_by_resume_gate(
     match gate_cutoff {
         None => false,
         Some(None) => true,
-        Some(Some(max_seq)) => item.seq <= max_seq,
+        Some(Some(max_seq)) => max_seq < 0 || item.seq <= max_seq,
     }
 }
 
@@ -2563,6 +2564,7 @@ mod tests {
         let item_1 = sample_queue_item(1);
         let item_5 = sample_queue_item(5);
         let item_6 = sample_queue_item(6);
+        let item_max = sample_queue_item(i64::MAX);
 
         // `None`: no active pause gate -> never gated.
         assert!(!is_queue_item_gated_by_resume_gate(&item_1, None));
@@ -2579,6 +2581,26 @@ mod tests {
         assert!(is_queue_item_gated_by_resume_gate(&item_1, Some(Some(5))));
         assert!(is_queue_item_gated_by_resume_gate(&item_5, Some(Some(5))));
         assert!(!is_queue_item_gated_by_resume_gate(&item_6, Some(Some(5))));
+
+        // Negative cutoffs (`Some(Some(-1))`, `Some(Some(i64::MIN))`): fail-closed without overflow.
+        assert!(is_queue_item_gated_by_resume_gate(&item_1, Some(Some(-1))));
+        assert!(is_queue_item_gated_by_resume_gate(&item_6, Some(Some(-1))));
+        assert!(is_queue_item_gated_by_resume_gate(
+            &item_max,
+            Some(Some(-1))
+        ));
+        assert!(is_queue_item_gated_by_resume_gate(
+            &item_1,
+            Some(Some(i64::MIN))
+        ));
+        assert!(is_queue_item_gated_by_resume_gate(
+            &item_6,
+            Some(Some(i64::MIN))
+        ));
+        assert!(is_queue_item_gated_by_resume_gate(
+            &item_max,
+            Some(Some(i64::MIN))
+        ));
     }
 }
 
