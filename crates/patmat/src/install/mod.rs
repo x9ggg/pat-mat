@@ -45,9 +45,9 @@ use crate::install::plan::plan_install;
 use crate::install::plan::{
     ConflictItem, DefaultUninstallWorkImpactProvider, ExecutionPlan, IncompleteCheck, InstallEnv,
     InstallPlanOptions, LeftInPlaceEntry, PlannedOp, QueueInventory, UninstallPlanOptions,
-    ValidationKind, WindowsLoginItemInstallOp, inspect_personal_data_for_uninstall,
-    inspect_queue_inventory, plan_install_with_options, plan_uninstall_with_provider,
-    render_left_in_place_lines, resolve_matching_live_daemon_paths,
+    ValidationKind, WindowsLoginItemInstallOp, blocked_unsafe_state_dir_uninstall_plan,
+    inspect_personal_data_for_uninstall, inspect_queue_inventory, plan_install_with_options,
+    plan_uninstall_with_provider, render_left_in_place_lines, resolve_matching_live_daemon_paths,
     windows_login_item_left_in_place,
 };
 use crate::paths::effective_uid;
@@ -556,8 +556,8 @@ fn run_install_or_uninstall(mode: &str, args: &[String]) -> i32 {
         }
     };
 
+    let mut preflight_unsafe_state_dir: Option<PurgePreconditionError> = None;
     if mode == "uninstall" && parsed.wait_for_active_work {
-        let deadline = Instant::now() + Duration::from_secs(parsed.wait_timeout_secs);
         let poll_interval = Duration::from_millis(
             if cfg!(feature = "test-support")
                 && std::env::var("PATMAT_TEST_MODE").as_deref() == Ok("1")
@@ -567,17 +567,16 @@ fn run_install_or_uninstall(mode: &str, args: &[String]) -> i32 {
                 250
             },
         );
-        loop {
-            match inspect_queue_inventory(&env) {
-                QueueInventory::Incomplete { .. } => break,
-                QueueInventory::Complete { work, .. } | QueueInventory::Absent { work } => {
-                    if !work.has_blocking_work() || Instant::now() >= deadline {
-                        break;
-                    }
-                }
-            }
-            let rem = deadline.saturating_duration_since(Instant::now());
-            thread::sleep(rem.min(poll_interval));
+        if let Err(err) = wait_for_uninstall_active_work_with(
+            &env,
+            parsed.purge_data,
+            parsed.wait_timeout_secs,
+            poll_interval,
+            verify_windows_purge_state_dir_for_platform,
+            inspect_queue_inventory,
+            thread::sleep,
+        ) {
+            preflight_unsafe_state_dir = Some(err);
         }
     }
 
@@ -593,6 +592,8 @@ fn run_install_or_uninstall(mode: &str, args: &[String]) -> i32 {
                 pause_old_queue: parsed.pause_old_queue,
             },
         )
+    } else if let Some(err) = preflight_unsafe_state_dir {
+        blocked_unsafe_state_dir_uninstall_plan(&env, parsed.dry_run, err)
     } else {
         let _ = parsed.check_active_work;
         plan_uninstall_with_provider(
@@ -3867,7 +3868,40 @@ pub fn apply_execution_plan(
     })
 }
 
-type PurgePreconditionError = (&'static str, Option<PathBuf>, String);
+pub(crate) type PurgePreconditionError = (&'static str, Option<PathBuf>, String);
+
+fn wait_for_uninstall_active_work_with<CheckStateDir, InspectInventory, SleepFn>(
+    env: &InstallEnv,
+    purge_data: bool,
+    wait_timeout_secs: u64,
+    poll_interval: Duration,
+    check_windows_purge_state_dir: CheckStateDir,
+    mut inspect_inventory: InspectInventory,
+    mut sleep_fn: SleepFn,
+) -> Result<(), PurgePreconditionError>
+where
+    CheckStateDir: FnOnce(&Path) -> Result<(), PurgePreconditionError>,
+    InspectInventory: FnMut(&InstallEnv) -> QueueInventory,
+    SleepFn: FnMut(Duration),
+{
+    if purge_data {
+        check_windows_purge_state_dir(&env.patmat_state_dir)?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(wait_timeout_secs);
+    loop {
+        match inspect_inventory(env) {
+            QueueInventory::Incomplete { .. } => break,
+            QueueInventory::Complete { work, .. } | QueueInventory::Absent { work } => {
+                if !work.has_blocking_work() || Instant::now() >= deadline {
+                    break;
+                }
+            }
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        sleep_fn(rem.min(poll_interval));
+    }
+    Ok(())
+}
 
 #[derive(Debug)]
 enum DaemonLockProbeError {
@@ -4235,6 +4269,35 @@ impl DaemonLockFsOps for RealDaemonLockFsOps {
                 ));
             }
         }
+        Ok(())
+    }
+}
+
+/// Strictly read-only, zero-write Windows `state_dir` safety probe for `--purge-data` planning
+/// and `--wait` pre-flight checks.
+///
+/// Reuses `RealDaemonLockFsOps::verify_state_dir` so planning and execution enforce identical
+/// component-by-component directory chain validation: rejects `state_dir` or any ancestor that is
+/// a symlink (including dangling symlinks), NTFS junction, mount point, other reparse point, or
+/// non-directory, while allowing a non-existent `state_dir`. Never opens, creates, or locks
+/// `daemon.lock` and never deletes files.
+#[cfg(windows)]
+pub(crate) fn verify_windows_purge_state_dir_readonly(
+    state_dir: &Path,
+) -> Result<(), PurgePreconditionError> {
+    RealDaemonLockFsOps.verify_state_dir(state_dir).map(|_| ())
+}
+
+pub(crate) fn verify_windows_purge_state_dir_for_platform(
+    state_dir: &Path,
+) -> Result<(), PurgePreconditionError> {
+    #[cfg(windows)]
+    {
+        verify_windows_purge_state_dir_readonly(state_dir)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = state_dir;
         Ok(())
     }
 }
@@ -6182,5 +6245,206 @@ mod tests {
             "keep = true\n"
         );
         let _ = fs::remove_dir(&lock_junction);
+    }
+
+    #[test]
+    fn fix25_wait_for_uninstall_skips_inventory_polling_when_windows_purge_state_dir_unsafe() {
+        let dir = TempDir::new().unwrap();
+        let (env, _home) = make_test_env(dir.path());
+        let expected_path = env.patmat_state_dir.clone();
+
+        // 1. Unsafe state_dir with purge_data=true MUST fail before calling inspect_inventory or sleep.
+        let err = wait_for_uninstall_active_work_with(
+            &env,
+            true,
+            5,
+            Duration::from_millis(10),
+            |state_dir| {
+                assert_eq!(state_dir, expected_path.as_path());
+                Err((
+                    "personal:daemon_lock",
+                    Some(state_dir.to_path_buf()),
+                    "patmat state directory or ancestor is a symlink, junction, or reparse point; refusing `patmat uninstall --purge-data` fail-closed"
+                        .to_string(),
+                ))
+            },
+            |_| panic!("inspect_queue_inventory must NOT be called when state_dir is unsafe"),
+            |_| panic!("sleep must NOT be called when state_dir is unsafe"),
+        )
+        .expect_err("unsafe state_dir must short-circuit --wait polling");
+        assert_eq!(err.0, "personal:daemon_lock");
+        assert_eq!(err.1.as_deref(), Some(expected_path.as_path()));
+
+        // Passing that error into the blocked plan builder produces the exact blocked empty plan.
+        let blocked = blocked_unsafe_state_dir_uninstall_plan(&env, false, err);
+        assert!(blocked.plan.has_blocking_errors());
+        assert_eq!(blocked.plan.mode, "uninstall");
+        assert!(blocked.plan.purge_data);
+        assert!(blocked.plan.items.is_empty());
+        assert!(blocked.ops.is_empty());
+        assert!(blocked.existing_manifest.is_none());
+        assert!(blocked.plan.queue_resume_gate.is_none());
+        assert!(blocked.plan.uninstall_impact.is_none());
+        assert!(blocked.plan.left_in_place.is_empty());
+        assert_eq!(blocked.plan.conflicts.len(), 1);
+        assert_eq!(blocked.plan.conflicts[0].severity, "error");
+        assert_eq!(blocked.plan.conflicts[0].component, "personal:daemon_lock");
+        assert_eq!(blocked.plan.conflicts[0].kind, "unsafe_state_directory");
+
+        // 2. Non-purge uninstall (--wait without --purge-data) MUST NOT invoke the purge state_dir check.
+        let mut polled_non_purge = 0usize;
+        wait_for_uninstall_active_work_with(
+            &env,
+            false,
+            1,
+            Duration::from_millis(10),
+            |_| panic!("purge state_dir check must not run when purge_data is false"),
+            |_| {
+                polled_non_purge += 1;
+                QueueInventory::Absent {
+                    work: UninstallWorkSummary::default(),
+                }
+            },
+            |_| panic!("sleep should not run when work has no blocking items"),
+        )
+        .unwrap();
+        assert_eq!(polled_non_purge, 1);
+
+        // 3. Safe state_dir with purge_data=true proceeds normally to inspect_inventory.
+        let mut polled_safe = 0usize;
+        wait_for_uninstall_active_work_with(
+            &env,
+            true,
+            1,
+            Duration::from_millis(10),
+            |_| Ok(()),
+            |_| {
+                polled_safe += 1;
+                QueueInventory::Absent {
+                    work: UninstallWorkSummary::default(),
+                }
+            },
+            |_| panic!("sleep should not run when work has no blocking items"),
+        )
+        .unwrap();
+        assert_eq!(polled_safe, 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fix25_windows_native_verify_purge_state_dir_readonly_matrix() {
+        let dir = TempDir::new().unwrap();
+
+        // 1. Non-existent state_dir is allowed and never creates directories or daemon.lock.
+        let missing_state = dir.path().join("absent").join("patmat").join("state");
+        verify_windows_purge_state_dir_readonly(&missing_state).unwrap();
+        assert!(!missing_state.exists());
+        assert!(!missing_state.join("daemon.lock").exists());
+
+        // 2. Normal state_dir (even with daemon.lock as an NTFS junction) passes the read-only
+        //    state_dir check without opening/creating/locking daemon.lock, while execution-side
+        //    `verify_purge_preconditions` still catches the unsafe daemon.lock.
+        let normal_state = dir.path().join("normal-state");
+        fs::create_dir_all(&normal_state).unwrap();
+        verify_windows_purge_state_dir_readonly(&normal_state).unwrap();
+        assert!(!normal_state.join("daemon.lock").exists());
+
+        let lock_victim = dir.path().join("lock-victim");
+        fs::create_dir_all(&lock_victim).unwrap();
+        let lock_sentinel = lock_victim.join("KEEP.txt");
+        fs::write(&lock_sentinel, "lock-victim-keep").unwrap();
+        let lock_junc = normal_state.join("daemon.lock");
+        let mk_lock = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                lock_junc.to_str().unwrap(),
+                lock_victim.to_str().unwrap(),
+            ])
+            .status()
+            .expect("invoke mklink /J for daemon.lock");
+        assert!(mk_lock.success(), "mklink /J for daemon.lock failed");
+        verify_windows_purge_state_dir_readonly(&normal_state).unwrap();
+        assert_eq!(
+            fs::read_to_string(&lock_sentinel).unwrap(),
+            "lock-victim-keep"
+        );
+        let _ = fs::remove_dir(&lock_junc);
+
+        // 3. NTFS junction as state_dir -> rejected fail-closed.
+        let junc_target = dir.path().join("junc-target");
+        fs::create_dir_all(&junc_target).unwrap();
+        let junc_state = dir.path().join("junc-state");
+        let mk_junc = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                junc_state.to_str().unwrap(),
+                junc_target.to_str().unwrap(),
+            ])
+            .status()
+            .expect("invoke mklink /J for state_dir");
+        assert!(mk_junc.success(), "mklink /J for state_dir failed");
+        let err_junc = verify_windows_purge_state_dir_readonly(&junc_state).unwrap_err();
+        assert_eq!(err_junc.0, "personal:daemon_lock");
+        assert!(err_junc.2.contains("reparse point"));
+
+        // 4. Dangling NTFS junction (target removed) -> still rejected fail-closed.
+        fs::remove_dir(&junc_target).unwrap();
+        let err_dangling_junc = verify_windows_purge_state_dir_readonly(&junc_state).unwrap_err();
+        assert_eq!(err_dangling_junc.0, "personal:daemon_lock");
+        assert!(err_dangling_junc.2.contains("reparse point"));
+        let _ = fs::remove_dir(&junc_state);
+
+        // 5. Ancestor NTFS junction -> rejected fail-closed before reaching child state_dir.
+        let anc_target = dir.path().join("anc-target");
+        fs::create_dir_all(anc_target.join("state")).unwrap();
+        let anc_junc = dir.path().join("anc-patmat");
+        let mk_anc = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                anc_junc.to_str().unwrap(),
+                anc_target.to_str().unwrap(),
+            ])
+            .status()
+            .expect("invoke mklink /J for ancestor");
+        assert!(mk_anc.success(), "mklink /J for ancestor failed");
+        let err_anc = verify_windows_purge_state_dir_readonly(&anc_junc.join("state")).unwrap_err();
+        assert_eq!(err_anc.0, "personal:daemon_lock");
+        assert_eq!(err_anc.1.as_deref(), Some(anc_junc.as_path()));
+        let _ = fs::remove_dir(&anc_junc);
+
+        // 6. Directory symlink (mklink /D) & dangling directory symlink (skip ONLY when lacking privilege).
+        let sym_target = dir.path().join("sym-target");
+        fs::create_dir_all(&sym_target).unwrap();
+        let sym_state = dir.path().join("sym-state");
+        match std::os::windows::fs::symlink_dir(&sym_target, &sym_state) {
+            Ok(()) => {
+                let err_sym = verify_windows_purge_state_dir_readonly(&sym_state).unwrap_err();
+                assert_eq!(err_sym.0, "personal:daemon_lock");
+                assert!(err_sym.2.contains("reparse point"));
+
+                // Dangling directory symlink.
+                fs::remove_dir(&sym_target).unwrap();
+                let err_dangling_sym =
+                    verify_windows_purge_state_dir_readonly(&sym_state).unwrap_err();
+                assert_eq!(err_dangling_sym.0, "personal:daemon_lock");
+                assert!(err_dangling_sym.2.contains("reparse point"));
+                let _ = fs::remove_dir(&sym_state);
+            }
+            Err(e)
+                if e.raw_os_error() == Some(1314)
+                    || e.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                eprintln!(
+                    "skipping Windows directory symlink assertions in verify_windows_purge_state_dir_readonly_matrix: lacking symlink privilege ({e})"
+                );
+            }
+            Err(e) => panic!("unexpected error creating directory symlink: {e}"),
+        }
     }
 }

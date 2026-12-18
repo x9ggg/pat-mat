@@ -3260,6 +3260,101 @@ pub fn plan_uninstall_with_options(
     )
 }
 
+fn new_uninstall_operation_plan(
+    env: &InstallEnv,
+    dry_run: bool,
+    purge_data: bool,
+    git: &GitState,
+    manifest_path: &Path,
+    backup_root: &Path,
+) -> OperationPlan {
+    OperationPlan {
+        mode: "uninstall".to_string(),
+        dry_run,
+        purge_data,
+        preview_level: "full".to_string(),
+        patmat_version: VERSION.to_string(),
+        repo_root: env.repo_root.to_string_lossy().into_owned(),
+        shim_path: env.shim_path.to_string_lossy().into_owned(),
+        git_commit: git.commit.clone(),
+        git_ref: git.branch_or_ref.clone(),
+        pinned_ref: env.pinned_ref.clone(),
+        manifest_path: manifest_path.to_string_lossy().into_owned(),
+        backup_root: backup_root.to_string_lossy().into_owned(),
+        items: Vec::new(),
+        restarts: Vec::new(),
+        conflicts: Vec::new(),
+        parse_errors: Vec::new(),
+        incomplete_checks: Vec::new(),
+        left_in_place: Vec::new(),
+        service_plan: None,
+        desktop_clients: Vec::new(),
+        uninstall_impact: None,
+        queue_resume_gate: None,
+    }
+}
+
+fn blocked_unsafe_state_dir_uninstall_plan_with_meta(
+    env: &InstallEnv,
+    dry_run: bool,
+    git: &GitState,
+    manifest_path: &Path,
+    backup_root: &Path,
+    err: super::PurgePreconditionError,
+) -> ExecutionPlan {
+    let (_step, failed_path, reason) = err;
+    let mut plan =
+        new_uninstall_operation_plan(env, dry_run, true, git, manifest_path, backup_root);
+    plan.conflicts.push(ConflictItem {
+        component: "personal:daemon_lock".to_string(),
+        kind: "unsafe_state_directory".to_string(),
+        severity: "error".to_string(),
+        path: Some(
+            failed_path
+                .unwrap_or_else(|| env.patmat_state_dir.clone())
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        actual_source: None,
+        actual_version: None,
+        expected_source: None,
+        expected_version: None,
+        message: reason,
+        next_step: Some(
+            "Restore the patmat state directory and its ancestors to regular trusted directories (without symlinks, junctions, mount points, or other reparse points) and stop the daemon before rerunning `patmat uninstall --purge-data`."
+                .to_string(),
+        ),
+    });
+    ExecutionPlan {
+        plan,
+        existing_manifest: None,
+        ops: Vec::new(),
+        found_any_cli: false,
+        sidebar_changed: false,
+    }
+}
+
+/// Build a blocked, empty `--purge-data` uninstall plan when Windows `state_dir` (or any ancestor)
+/// fails read-only safety validation. Never fabricates zero active work/pairings and never enters
+/// `build_purged_left_in_place`.
+pub(crate) fn blocked_unsafe_state_dir_uninstall_plan(
+    env: &InstallEnv,
+    dry_run: bool,
+    err: super::PurgePreconditionError,
+) -> ExecutionPlan {
+    let git = read_git_state_readonly(&env.repo_root);
+    let manifest_path = InstallManifest::manifest_path(&env.install_state_dir);
+    let backup_root = env.install_state_dir.join("backups/install");
+    blocked_unsafe_state_dir_uninstall_plan_with_meta(
+        env,
+        dry_run,
+        &git,
+        &manifest_path,
+        &backup_root,
+        err,
+    )
+}
+
 /// Build a strictly zero-write uninstall plan with a pluggable [`UninstallWorkImpactProvider`]
 /// (seam for #46 live task & queue status) and active-work pause guard.
 pub fn plan_uninstall_with_provider(
@@ -3268,10 +3363,41 @@ pub fn plan_uninstall_with_provider(
     opts: &UninstallPlanOptions,
     work_provider: &dyn UninstallWorkImpactProvider,
 ) -> ExecutionPlan {
+    plan_uninstall_with_provider_and_purge_state_dir_check(
+        env,
+        dry_run,
+        opts,
+        work_provider,
+        super::verify_windows_purge_state_dir_for_platform,
+    )
+}
+
+fn plan_uninstall_with_provider_and_purge_state_dir_check<CheckStateDir>(
+    env: &InstallEnv,
+    dry_run: bool,
+    opts: &UninstallPlanOptions,
+    work_provider: &dyn UninstallWorkImpactProvider,
+    check_windows_purge_state_dir: CheckStateDir,
+) -> ExecutionPlan
+where
+    CheckStateDir: FnOnce(&Path) -> Result<(), super::PurgePreconditionError>,
+{
     let purge_data = opts.purge_data;
     let git = read_git_state_readonly(&env.repo_root);
     let manifest_path = InstallManifest::manifest_path(&env.install_state_dir);
     let backup_root = env.install_state_dir.join("backups/install");
+    if purge_data {
+        if let Err(err) = check_windows_purge_state_dir(&env.patmat_state_dir) {
+            return blocked_unsafe_state_dir_uninstall_plan_with_meta(
+                env,
+                dry_run,
+                &git,
+                &manifest_path,
+                &backup_root,
+                err,
+            );
+        }
+    }
     let (existing_queue_gate, existing_gate_warning) =
         match QueueResumeGateStore::load_readonly(&env.patmat_state_dir, effective_uid()) {
             Ok(gate) => (gate, None),
@@ -3313,30 +3439,10 @@ pub fn plan_uninstall_with_provider(
         ],
     };
 
-    let mut plan = OperationPlan {
-        mode: "uninstall".to_string(),
-        dry_run,
-        purge_data,
-        preview_level: "full".to_string(),
-        patmat_version: VERSION.to_string(),
-        repo_root: env.repo_root.to_string_lossy().into_owned(),
-        shim_path: env.shim_path.to_string_lossy().into_owned(),
-        git_commit: git.commit.clone(),
-        git_ref: git.branch_or_ref.clone(),
-        pinned_ref: env.pinned_ref.clone(),
-        manifest_path: manifest_path.to_string_lossy().into_owned(),
-        backup_root: backup_root.to_string_lossy().into_owned(),
-        items: Vec::new(),
-        restarts: Vec::new(),
-        conflicts: Vec::new(),
-        parse_errors: Vec::new(),
-        incomplete_checks: Vec::new(),
-        left_in_place: Vec::new(),
-        service_plan: None,
-        desktop_clients: Vec::new(),
-        uninstall_impact: Some(uninstall_impact),
-        queue_resume_gate: existing_queue_gate,
-    };
+    let mut plan =
+        new_uninstall_operation_plan(env, dry_run, purge_data, &git, &manifest_path, &backup_root);
+    plan.uninstall_impact = Some(uninstall_impact);
+    plan.queue_resume_gate = existing_queue_gate;
     if let Some(reason) = existing_gate_warning {
         plan.incomplete_checks.push(IncompleteCheck {
             check: "queue_resume_gate".to_string(),
@@ -4618,9 +4724,10 @@ pub fn plan_uninstall_with_provider(
         }
 
         let state_meta = fs::symlink_metadata(&env.patmat_state_dir).ok();
-        let state_is_symlink = state_meta
-            .as_ref()
-            .is_some_and(|m| m.file_type().is_symlink());
+        let state_is_symlink = !cfg!(windows)
+            && state_meta
+                .as_ref()
+                .is_some_and(|m| m.file_type().is_symlink());
         let cred_is_symlink = !state_is_symlink
             && fs::symlink_metadata(env.patmat_state_dir.join("credentials"))
                 .is_ok_and(|m| m.file_type().is_symlink());
@@ -5036,9 +5143,45 @@ where
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StateDirPurgePolicy {
+    Normal,
+    #[cfg_attr(windows, allow(dead_code))]
+    UnixSymlinkUnlink,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    WindowsRefuseUnsafe,
+}
+
+fn classify_state_dir_purge_policy(state_dir: &Path) -> StateDirPurgePolicy {
+    #[cfg(windows)]
+    {
+        if super::verify_windows_purge_state_dir_readonly(state_dir).is_err() {
+            StateDirPurgePolicy::WindowsRefuseUnsafe
+        } else {
+            StateDirPurgePolicy::Normal
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if fs::symlink_metadata(state_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+            StateDirPurgePolicy::UnixSymlinkUnlink
+        } else {
+            StateDirPurgePolicy::Normal
+        }
+    }
+}
+
 /// Inspect `~/.config/patmat`, `long_term_cards`, `~/.local/state/patmat`, and active management
 /// pairings strictly read-only without creating files, `-wal`/`-shm`, or contacting the daemon.
 pub(crate) fn inspect_personal_data_for_uninstall(env: &InstallEnv) -> PersonalDataInventory {
+    let state_policy = classify_state_dir_purge_policy(&env.patmat_state_dir);
+    inspect_personal_data_for_uninstall_with_policy(env, state_policy)
+}
+
+fn inspect_personal_data_for_uninstall_with_policy(
+    env: &InstallEnv,
+    state_policy: StateDirPurgePolicy,
+) -> PersonalDataInventory {
     // 1. Config & presets (`~/.config/patmat/`)
     let cfg_dir = &env.patmat_config_dir;
     let cfg_file = cfg_dir.join(CONFIG_FILE_NAME);
@@ -5361,16 +5504,21 @@ pub(crate) fn inspect_personal_data_for_uninstall(env: &InstallEnv) -> PersonalD
         }
     }
 
-    let state_is_symlink =
-        fs::symlink_metadata(&env.patmat_state_dir).is_ok_and(|m| m.file_type().is_symlink());
-    let cred_is_symlink = !state_is_symlink
+    let cred_is_symlink = state_policy == StateDirPurgePolicy::Normal
         && fs::symlink_metadata(&cred_dir).is_ok_and(|m| m.file_type().is_symlink());
-    let purge_clause = if state_is_symlink {
-        "(note: `patmat uninstall --purge-data` only unlinks the state directory symlink and leaves any external target directory intact)"
-    } else if cred_is_symlink {
-        "(note: `patmat uninstall --purge-data` removes local state and unlinks the `credentials` symlink, preserving any external target outside the state directory)"
-    } else {
-        "(or `patmat uninstall --purge-data` after stopping the daemon)"
+    let purge_clause = match state_policy {
+        StateDirPurgePolicy::UnixSymlinkUnlink => {
+            "(note: `patmat uninstall --purge-data` only unlinks the state directory symlink and leaves any external target directory intact)"
+        }
+        StateDirPurgePolicy::WindowsRefuseUnsafe => {
+            "(note: on Windows, `patmat uninstall --purge-data` refuses an unsafe state directory or reparse-point ancestor fail-closed and preserves both the link and external target; restore the state directory to a regular trusted directory and stop the daemon before retrying)"
+        }
+        StateDirPurgePolicy::Normal if cred_is_symlink => {
+            "(note: `patmat uninstall --purge-data` removes local state and unlinks the `credentials` symlink, preserving any external target outside the state directory)"
+        }
+        StateDirPurgePolicy::Normal => {
+            "(or `patmat uninstall --purge-data` after stopping the daemon)"
+        }
     };
 
     let pairings_present = !pairing_items.is_empty();
@@ -5480,32 +5628,48 @@ pub(crate) fn inspect_personal_data_for_uninstall(env: &InstallEnv) -> PersonalD
                     )
                 } else if !reasons.is_empty() {
                     let reason = reasons.join("; ");
-                    let next = if state_is_symlink {
-                        if db_incomplete {
-                            format!(
-                                "Inspect the external state target directory (state.sqlite3 and credentials/) manually {purge_clause}."
-                            )
-                        } else {
-                            format!(
-                                "Inspect the external state target directory (credentials/) manually {purge_clause}."
-                            )
+                    let next = match state_policy {
+                        StateDirPurgePolicy::UnixSymlinkUnlink => {
+                            if db_incomplete {
+                                format!(
+                                    "Inspect the external state target directory (state.sqlite3 and credentials/) manually {purge_clause}."
+                                )
+                            } else {
+                                format!(
+                                    "Inspect the external state target directory (credentials/) manually {purge_clause}."
+                                )
+                            }
                         }
-                    } else if cred_is_symlink {
-                        if db_incomplete {
-                            format!(
-                                "Inspect state.sqlite3 and any external credentials target directory manually {purge_clause}."
-                            )
-                        } else {
-                            format!(
-                                "Inspect any external credentials target directory manually {purge_clause}."
-                            )
+                        StateDirPurgePolicy::WindowsRefuseUnsafe => {
+                            if db_incomplete {
+                                format!(
+                                    "Inspect the state directory (state.sqlite3 and credentials/) manually {purge_clause}."
+                                )
+                            } else {
+                                format!(
+                                    "Inspect the state directory (credentials/) manually {purge_clause}."
+                                )
+                            }
                         }
-                    } else if db_incomplete {
-                        "Inspect state.sqlite3 and credentials/ manually, or run `patmat uninstall --purge-data` after stopping the daemon."
-                            .to_string()
-                    } else {
-                        "Inspect credentials/ manually, or run `patmat uninstall --purge-data` after stopping the daemon."
-                            .to_string()
+                        StateDirPurgePolicy::Normal if cred_is_symlink => {
+                            if db_incomplete {
+                                format!(
+                                    "Inspect state.sqlite3 and any external credentials target directory manually {purge_clause}."
+                                )
+                            } else {
+                                format!(
+                                    "Inspect any external credentials target directory manually {purge_clause}."
+                                )
+                            }
+                        }
+                        StateDirPurgePolicy::Normal if db_incomplete => {
+                            "Inspect state.sqlite3 and credentials/ manually, or run `patmat uninstall --purge-data` after stopping the daemon."
+                                .to_string()
+                        }
+                        StateDirPurgePolicy::Normal => {
+                            "Inspect credentials/ manually, or run `patmat uninstall --purge-data` after stopping the daemon."
+                                .to_string()
+                        }
                     };
                     (
                         None,
@@ -5572,49 +5736,82 @@ pub(crate) fn build_purged_left_in_place(
     active_pairings: &[String],
     pairings_completeness: SnapshotCompleteness,
 ) -> Vec<LeftInPlaceEntry> {
+    let state_policy = classify_state_dir_purge_policy(&env.patmat_state_dir);
+    build_purged_left_in_place_with_policy(
+        env,
+        active_pairings,
+        pairings_completeness,
+        state_policy,
+    )
+}
+
+fn build_purged_left_in_place_with_policy(
+    env: &InstallEnv,
+    active_pairings: &[String],
+    pairings_completeness: SnapshotCompleteness,
+    state_policy: StateDirPurgePolicy,
+) -> Vec<LeftInPlaceEntry> {
     let mut entries = Vec::new();
     let pairings_verified = pairings_completeness == SnapshotCompleteness::Complete;
     if !active_pairings.is_empty() || !pairings_verified {
-        let state_is_symlink =
-            fs::symlink_metadata(&env.patmat_state_dir).is_ok_and(|m| m.file_type().is_symlink());
-        let cred_is_symlink = !state_is_symlink
+        let cred_is_symlink = state_policy == StateDirPurgePolicy::Normal
             && fs::symlink_metadata(env.patmat_state_dir.join("credentials"))
                 .is_ok_and(|m| m.file_type().is_symlink());
-        let summary = match (state_is_symlink, cred_is_symlink, pairings_completeness) {
-            (true, _, SnapshotCompleteness::Complete) => {
+        let summary = match (state_policy, cred_is_symlink, pairings_completeness) {
+            (StateDirPurgePolicy::UnixSymlinkUnlink, _, SnapshotCompleteness::Complete) => {
                 "only the state directory symlink is unlinked (external target directory and its pairing credentials are preserved), and external Desktop app MCP entries are not edited by patmat"
             }
-            (true, _, SnapshotCompleteness::MainDatabaseOnly) => {
+            (StateDirPurgePolicy::UnixSymlinkUnlink, _, SnapshotCompleteness::MainDatabaseOnly) => {
                 "only the state directory symlink is unlinked (external target directory and its pairing credentials are preserved; authorization state could not be fully verified offline because uncheckpointed WAL exists), and external Desktop app MCP entries are not edited by patmat"
             }
-            (true, _, SnapshotCompleteness::Unavailable) => {
+            (StateDirPurgePolicy::UnixSymlinkUnlink, _, SnapshotCompleteness::Unavailable) => {
                 "only the state directory symlink is unlinked (external target directory and its pairing credentials are preserved; authorization state could not be fully verified offline), and external Desktop app MCP entries are not edited by patmat"
             }
-            (false, true, SnapshotCompleteness::Complete) => {
+            (StateDirPurgePolicy::WindowsRefuseUnsafe, _, SnapshotCompleteness::Complete) => {
+                "state directory purge is refused fail-closed on Windows for symlinks, junctions, or reparse points (both the link and external target are preserved), and external Desktop app MCP entries are not edited by patmat"
+            }
+            (
+                StateDirPurgePolicy::WindowsRefuseUnsafe,
+                _,
+                SnapshotCompleteness::MainDatabaseOnly,
+            ) => {
+                "state directory purge is refused fail-closed on Windows for symlinks, junctions, or reparse points (both the link and external target are preserved; authorization state could not be fully verified offline because uncheckpointed WAL exists), and external Desktop app MCP entries are not edited by patmat"
+            }
+            (StateDirPurgePolicy::WindowsRefuseUnsafe, _, SnapshotCompleteness::Unavailable) => {
+                "state directory purge is refused fail-closed on Windows for symlinks, junctions, or reparse points (both the link and external target are preserved; authorization state could not be fully verified offline), and external Desktop app MCP entries are not edited by patmat"
+            }
+            (StateDirPurgePolicy::Normal, true, SnapshotCompleteness::Complete) => {
                 "local state directory will be purged while the credentials symlink is unlinked only (any external target outside the state directory is preserved), and external Desktop app MCP entries are not edited by patmat"
             }
-            (false, true, SnapshotCompleteness::MainDatabaseOnly) => {
+            (StateDirPurgePolicy::Normal, true, SnapshotCompleteness::MainDatabaseOnly) => {
                 "local state directory will be purged while the credentials symlink is unlinked only (any external target outside the state directory is preserved; authorization state could not be fully verified offline because uncheckpointed WAL exists), and external Desktop app MCP entries are not edited by patmat"
             }
-            (false, true, SnapshotCompleteness::Unavailable) => {
+            (StateDirPurgePolicy::Normal, true, SnapshotCompleteness::Unavailable) => {
                 "local state directory will be purged while the credentials symlink is unlinked only (any external target outside the state directory is preserved; authorization state could not be fully verified offline), and external Desktop app MCP entries are not edited by patmat"
             }
-            (false, false, SnapshotCompleteness::Complete) => {
+            (StateDirPurgePolicy::Normal, false, SnapshotCompleteness::Complete) => {
                 "pairing credentials will be purged, but external Desktop app MCP entries are not edited by patmat"
             }
-            (false, false, SnapshotCompleteness::MainDatabaseOnly) => {
+            (StateDirPurgePolicy::Normal, false, SnapshotCompleteness::MainDatabaseOnly) => {
                 "pairing credentials will be purged (authorization state could not be fully verified offline; excludes uncheckpointed WAL), and external Desktop app MCP entries are not edited by patmat"
             }
-            (false, false, SnapshotCompleteness::Unavailable) => {
+            (StateDirPurgePolicy::Normal, false, SnapshotCompleteness::Unavailable) => {
                 "pairing credentials will be purged (authorization state could not be fully verified offline), and external Desktop app MCP entries are not edited by patmat"
             }
         };
-        let next_step = if state_is_symlink {
-            "Inspect or remove preserved credentials in the external state target directory and remove any manual `patmat-manage` entries from your Desktop app MCP settings if desired."
-        } else if cred_is_symlink {
-            "Inspect or remove any preserved credentials in an external credentials target directory (if outside the state directory) and remove any manual `patmat-manage` entries from your Desktop app MCP settings if desired."
-        } else {
-            "Remove any manual `patmat-manage` entries from your Desktop app MCP settings if desired."
+        let next_step = match state_policy {
+            StateDirPurgePolicy::UnixSymlinkUnlink => {
+                "Inspect or remove preserved credentials in the external state target directory and remove any manual `patmat-manage` entries from your Desktop app MCP settings if desired."
+            }
+            StateDirPurgePolicy::WindowsRefuseUnsafe => {
+                "Restore the patmat state directory and its ancestors to regular trusted directories, stop the daemon before retrying `patmat uninstall --purge-data`, and remove any manual `patmat-manage` entries from your Desktop app MCP settings if desired."
+            }
+            StateDirPurgePolicy::Normal if cred_is_symlink => {
+                "Inspect or remove any preserved credentials in an external credentials target directory (if outside the state directory) and remove any manual `patmat-manage` entries from your Desktop app MCP settings if desired."
+            }
+            StateDirPurgePolicy::Normal => {
+                "Remove any manual `patmat-manage` entries from your Desktop app MCP settings if desired."
+            }
         };
         entries.push(LeftInPlaceEntry {
             category: "desktop_app_configs".to_string(),
@@ -7905,6 +8102,497 @@ mod tests {
                 QueueInventory::Incomplete { .. }
             ),
             "truncated WAL MUST produce QueueInventory::Incomplete so both cutoffs fail closed"
+        );
+    }
+
+    #[test]
+    fn fix25_unix_symlink_state_dir_purge_plan_preserves_unlink_contract() {
+        use crate::install::apply_execution_plan;
+
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let (repo, shim) = make_fake_repo(dir.path());
+        let ext_target = dir.path().join("dotfiles-state");
+        fs::create_dir_all(&ext_target).unwrap();
+        let sentinel = ext_target.join("KEEP_ME.txt");
+        fs::write(&sentinel, "unix-dotfiles-intact").unwrap();
+
+        let state_link = home.join(".local/state/patmat");
+        fs::create_dir_all(state_link.parent().unwrap()).unwrap();
+        symlink(&ext_target, &state_link).unwrap();
+
+        let env = InstallEnv {
+            home: home.clone(),
+            path_env: "/usr/bin:/bin".to_string(),
+            shim_path: shim,
+            repo_root: repo,
+            binary_path: None,
+            binary_override: None,
+            herdr_config_path: home.join(".config/herdr/config.toml"),
+            herdr_app_home: home.join(".config/herdr-app"),
+            install_state_dir: state_link.clone(),
+            patmat_config_dir: home.join(".config/patmat"),
+            patmat_state_dir: state_link.clone(),
+            ignored_install_state_dir_env: None,
+            pinned_ref: None,
+            has_herdr: false,
+            has_hc: false,
+            herdr_app_cli: false,
+        };
+
+        let dry = plan_uninstall_with_options(&env, true, true);
+        assert!(
+            !dry.plan.has_blocking_errors(),
+            "Unix symlinked state_dir must remain allowed for --purge-data --dry-run: {:?}",
+            dry.plan.conflicts
+        );
+        let state_item = dry
+            .plan
+            .items
+            .iter()
+            .find(|i| i.id == "personal:state")
+            .expect("expected personal:state plan item");
+        assert!(state_item.preserves_symlink);
+        assert!(
+            state_item
+                .summary
+                .contains("unlink symlinked patmat state directory (symlink target preserved)")
+        );
+
+        let real_plan = plan_uninstall_with_options(&env, false, true);
+        assert!(!real_plan.plan.has_blocking_errors());
+        let applied = apply_execution_plan(&env, real_plan, None)
+            .expect("Unix symlinked state_dir purge should unlink only symlink");
+        assert!(
+            applied
+                .applied_steps
+                .iter()
+                .any(|s| s.step == "personal:state" && s.action == "unlink_personal_symlink")
+        );
+        assert!(
+            fs::symlink_metadata(&state_link).is_err(),
+            "symlink itself should be removed"
+        );
+        assert_eq!(
+            fs::read_to_string(&sentinel).unwrap(),
+            "unix-dotfiles-intact",
+            "external dotfiles target must remain untouched"
+        );
+    }
+}
+
+#[cfg(test)]
+mod fix25_windows_purge_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    struct PanicOnCallWorkProvider;
+
+    impl UninstallWorkImpactProvider for PanicOnCallWorkProvider {
+        fn inspect_active_work(&self, _env: &InstallEnv) -> UninstallWorkSummary {
+            panic!(
+                "UninstallWorkImpactProvider::inspect_active_work must NOT be called when state_dir is unsafe"
+            );
+        }
+
+        fn inspect_active_work_with_completeness(
+            &self,
+            _env: &InstallEnv,
+        ) -> (UninstallWorkSummary, Option<String>) {
+            panic!(
+                "UninstallWorkImpactProvider::inspect_active_work_with_completeness must NOT be called when state_dir is unsafe"
+            );
+        }
+    }
+
+    fn make_isolated_plan_env(dir: &Path, state_dir: PathBuf) -> InstallEnv {
+        let home = dir.join("home");
+        let repo = dir.join("repo");
+        fs::create_dir_all(repo.join("scripts")).unwrap();
+        InstallEnv {
+            home: home.clone(),
+            path_env: String::new(),
+            shim_path: repo.join("scripts/patmat"),
+            repo_root: repo,
+            binary_path: None,
+            binary_override: None,
+            herdr_config_path: home.join(".config/herdr/config.toml"),
+            herdr_app_home: home.join(".config/herdr-app"),
+            install_state_dir: state_dir.clone(),
+            patmat_config_dir: home.join(".config/patmat"),
+            patmat_state_dir: state_dir,
+            ignored_install_state_dir_env: None,
+            pinned_ref: None,
+            has_herdr: false,
+            has_hc: false,
+            herdr_app_cli: false,
+        }
+    }
+
+    #[test]
+    fn fix25_purge_plan_short_circuits_unsafe_state_dir_before_manifest_and_work_provider() {
+        let dir = TempDir::new().unwrap();
+        let state_dir = dir.path().join("external-state");
+        fs::create_dir_all(&state_dir).unwrap();
+        // Place deliberately corrupted files in state_dir to prove NONE of them are read.
+        fs::write(
+            InstallManifest::manifest_path(&state_dir),
+            "{not-valid-manifest-json",
+        )
+        .unwrap();
+        fs::write(
+            QueueResumeGateStore::path_in(&state_dir),
+            "{not-valid-gate-json",
+        )
+        .unwrap();
+        fs::write(state_dir.join("state.sqlite3"), b"corrupt-sqlite-bytes").unwrap();
+
+        let env = make_isolated_plan_env(dir.path(), state_dir.clone());
+        let opts = UninstallPlanOptions {
+            purge_data: true,
+            continue_with_active_work: false,
+            enforce_active_work_pause: true,
+        };
+
+        for dry_run in [true, false] {
+            let exec_plan = plan_uninstall_with_provider_and_purge_state_dir_check(
+                &env,
+                dry_run,
+                &opts,
+                &PanicOnCallWorkProvider,
+                |p| {
+                    assert_eq!(p, state_dir.as_path());
+                    Err((
+                        "personal:daemon_lock",
+                        Some(p.to_path_buf()),
+                        "patmat state directory or ancestor is a symlink, junction, or reparse point; refusing `patmat uninstall --purge-data` fail-closed"
+                            .to_string(),
+                    ))
+                },
+            );
+
+            assert_eq!(exec_plan.plan.mode, "uninstall");
+            assert_eq!(exec_plan.plan.dry_run, dry_run);
+            assert!(exec_plan.plan.purge_data);
+            assert!(exec_plan.plan.has_blocking_errors());
+            assert_eq!(exec_plan.plan.exit_code(), 1);
+            assert!(exec_plan.plan.items.is_empty());
+            assert!(exec_plan.ops.is_empty());
+            assert!(exec_plan.existing_manifest.is_none());
+            assert!(exec_plan.plan.queue_resume_gate.is_none());
+            assert!(exec_plan.plan.uninstall_impact.is_none());
+            assert!(exec_plan.plan.left_in_place.is_empty());
+            assert!(
+                exec_plan.plan.parse_errors.is_empty(),
+                "corrupt install-manifest.json must NEVER be read when state_dir is unsafe: {:?}",
+                exec_plan.plan.parse_errors
+            );
+            assert!(
+                exec_plan.plan.incomplete_checks.is_empty(),
+                "corrupt queue-resume-gate.json / DB must NEVER be read when state_dir is unsafe: {:?}",
+                exec_plan.plan.incomplete_checks
+            );
+
+            assert_eq!(exec_plan.plan.conflicts.len(), 1);
+            let conflict = &exec_plan.plan.conflicts[0];
+            assert_eq!(conflict.severity, "error");
+            assert_eq!(conflict.component, "personal:daemon_lock");
+            assert_eq!(conflict.kind, "unsafe_state_directory");
+            assert_eq!(
+                conflict.path.as_deref(),
+                Some(state_dir.to_string_lossy().as_ref())
+            );
+            assert!(conflict.next_step.is_some());
+
+            let envelope = exec_plan.plan.to_json_envelope();
+            assert_eq!(envelope["ok"], false);
+            assert_eq!(envelope["error"]["code"], "install_failed");
+            assert_eq!(envelope["data"]["mode"], "uninstall");
+            assert_eq!(envelope["data"]["purge_data"], true);
+            assert_eq!(envelope["data"]["items"], json!([]));
+            assert_eq!(envelope["data"]["parse_errors"], json!([]));
+            assert_eq!(
+                envelope["data"]["conflicts"][0]["component"],
+                "personal:daemon_lock"
+            );
+            assert_eq!(
+                envelope["data"]["conflicts"][0]["kind"],
+                "unsafe_state_directory"
+            );
+            assert!(envelope["data"].get("uninstall_impact").is_none());
+            assert!(envelope["data"].get("queue_resume_gate").is_none());
+            assert!(envelope["data"].get("left_in_place").is_none());
+
+            let preview = exec_plan.plan.render_preview_text();
+            assert!(preview.contains("personal:daemon_lock/unsafe_state_directory"));
+            assert!(!preview.contains("Left in place:"));
+            assert!(!preview.contains("unlink"));
+        }
+
+        // Non-purge uninstall (`purge_data = false`) MUST NOT invoke the Windows purge state_dir check.
+        let non_purge_opts = UninstallPlanOptions {
+            purge_data: false,
+            continue_with_active_work: true,
+            enforce_active_work_pause: false,
+        };
+        let non_purge = plan_uninstall_with_provider_and_purge_state_dir_check(
+            &env,
+            true,
+            &non_purge_opts,
+            &DefaultUninstallWorkImpactProvider,
+            |_| panic!("Windows purge state_dir check must NOT run when purge_data=false"),
+        );
+        assert!(
+            !non_purge
+                .plan
+                .conflicts
+                .iter()
+                .any(|c| c.kind == "unsafe_state_directory")
+        );
+    }
+
+    #[test]
+    fn fix25_windows_unsafe_state_dir_guidance_never_promises_symlink_unlink() {
+        let dir = TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        fs::create_dir_all(state_dir.join("credentials")).unwrap();
+        fs::write(
+            state_dir.join("credentials").join("claude-desktop.token"),
+            "stub",
+        )
+        .unwrap();
+        let env = make_isolated_plan_env(dir.path(), state_dir.clone());
+
+        // 1. Non-purge guidance with pairing candidates under WindowsRefuseUnsafe.
+        let inv_candidates = inspect_personal_data_for_uninstall_with_policy(
+            &env,
+            StateDirPurgePolicy::WindowsRefuseUnsafe,
+        );
+        let p_cand = inv_candidates
+            .entries
+            .iter()
+            .find(|e| e.category == "active_management_pairings")
+            .unwrap();
+        let next_cand = p_cand.next_step.as_deref().unwrap_or_default();
+        assert!(
+            !next_cand.contains("only unlinks")
+                && !next_cand.contains("unlinks the state directory symlink"),
+            "Windows unsafe state_dir guidance must NOT promise symlink-only unlink: {next_cand}"
+        );
+        assert!(
+            next_cand.contains("refuses") && next_cand.contains("fail-closed"),
+            "Windows unsafe state_dir guidance should explain fail-closed refusal: {next_cand}"
+        );
+
+        // 2. Non-purge guidance when DB is unavailable and no pairing candidates found.
+        let state_db_err = dir.path().join("state-db-err");
+        fs::create_dir_all(&state_db_err).unwrap();
+        fs::write(state_db_err.join("state.sqlite3"), b"not-a-sqlite-db").unwrap();
+        let env_db_err = make_isolated_plan_env(dir.path(), state_db_err);
+        let inv_unavail = inspect_personal_data_for_uninstall_with_policy(
+            &env_db_err,
+            StateDirPurgePolicy::WindowsRefuseUnsafe,
+        );
+        let p_unavail = inv_unavail
+            .entries
+            .iter()
+            .find(|e| e.category == "active_management_pairings")
+            .unwrap();
+        let next_unavail = p_unavail.next_step.as_deref().unwrap_or_default();
+        assert!(
+            !next_unavail.contains("only unlinks")
+                && !next_unavail.contains("unlinks the state directory symlink")
+                && !next_unavail.contains("or run `patmat uninstall --purge-data`"),
+            "Windows unsafe state_dir unavailable guidance must NOT promise unlink or direct purge: {next_unavail}"
+        );
+        assert!(
+            next_unavail.contains("refuses") && next_unavail.contains("regular trusted directory"),
+            "Windows unsafe state_dir unavailable guidance must instruct restoring regular dir: {next_unavail}"
+        );
+
+        // 3. `build_purged_left_in_place_with_policy` under WindowsRefuseUnsafe across all completeness modes.
+        for (pairings, comp) in [
+            (
+                vec!["claude-desktop".to_string()],
+                SnapshotCompleteness::Complete,
+            ),
+            (
+                vec!["wal-app".to_string()],
+                SnapshotCompleteness::MainDatabaseOnly,
+            ),
+            (vec![], SnapshotCompleteness::Unavailable),
+        ] {
+            let entries = build_purged_left_in_place_with_policy(
+                &env,
+                &pairings,
+                comp,
+                StateDirPurgePolicy::WindowsRefuseUnsafe,
+            );
+            let d = entries
+                .iter()
+                .find(|e| e.category == "desktop_app_configs")
+                .expect("expected desktop_app_configs entry");
+            assert!(
+                !d.summary
+                    .contains("only the state directory symlink is unlinked")
+                    && !d.summary.contains("will be purged"),
+                "WindowsRefuseUnsafe left_in_place must NOT promise unlink or purge: {}",
+                d.summary
+            );
+            assert!(
+                d.summary.contains("refused fail-closed on Windows")
+                    && d.summary
+                        .contains("both the link and external target are preserved"),
+                "WindowsRefuseUnsafe left_in_place must state fail-closed preservation: {}",
+                d.summary
+            );
+            let next = d.next_step.as_deref().unwrap_or_default();
+            assert!(
+                next.contains("regular trusted directories") && next.contains("patmat-manage"),
+                "WindowsRefuseUnsafe next_step must guide recovery + desktop MCP cleanup: {next}"
+            );
+        }
+
+        // 4. UnixSymlinkUnlink keeps the Unix dotfiles symlink-unlink wording intact.
+        let unix_entries = build_purged_left_in_place_with_policy(
+            &env,
+            &["claude-desktop".to_string()],
+            SnapshotCompleteness::Complete,
+            StateDirPurgePolicy::UnixSymlinkUnlink,
+        );
+        let d_unix = unix_entries
+            .iter()
+            .find(|e| e.category == "desktop_app_configs")
+            .unwrap();
+        assert!(
+            d_unix
+                .summary
+                .contains("only the state directory symlink is unlinked")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fix25_windows_native_plan_rejects_unsafe_state_dir_and_allows_absent_or_normal() {
+        let dir = TempDir::new().unwrap();
+        let purge_opts = UninstallPlanOptions {
+            purge_data: true,
+            continue_with_active_work: false,
+            enforce_active_work_pause: true,
+        };
+
+        // 1. Real NTFS junction state_dir pointing to external target with corrupted install-manifest.json
+        //    MUST return blocked empty plan BEFORE reading manifest or invoking work_provider.
+        let ext_junc_target = dir.path().join("ext-junc-target");
+        fs::create_dir_all(&ext_junc_target).unwrap();
+        fs::write(
+            InstallManifest::manifest_path(&ext_junc_target),
+            "{corrupt-external-manifest",
+        )
+        .unwrap();
+        fs::write(ext_junc_target.join("SENTINEL.txt"), "keep-junc").unwrap();
+        let state_junc = dir.path().join("state-junc");
+        let mk_junc = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                state_junc.to_str().unwrap(),
+                ext_junc_target.to_str().unwrap(),
+            ])
+            .status()
+            .expect("invoke mklink /J");
+        assert!(mk_junc.success(), "mklink /J failed");
+
+        let env_junc = make_isolated_plan_env(dir.path(), state_junc.clone());
+        let plan_junc =
+            plan_uninstall_with_provider(&env_junc, true, &purge_opts, &PanicOnCallWorkProvider);
+        assert!(plan_junc.plan.has_blocking_errors());
+        assert!(plan_junc.plan.parse_errors.is_empty());
+        assert!(plan_junc.plan.items.is_empty());
+        assert!(plan_junc.ops.is_empty());
+        assert!(plan_junc.plan.uninstall_impact.is_none());
+        assert!(plan_junc.plan.queue_resume_gate.is_none());
+        assert!(plan_junc.plan.left_in_place.is_empty());
+        assert_eq!(
+            plan_junc.plan.conflicts[0].component,
+            "personal:daemon_lock"
+        );
+        assert_eq!(plan_junc.plan.conflicts[0].kind, "unsafe_state_directory");
+        assert_eq!(
+            fs::read_to_string(ext_junc_target.join("SENTINEL.txt")).unwrap(),
+            "keep-junc"
+        );
+
+        // 2. Dangling NTFS junction (target deleted) -> still rejected fail-closed.
+        fs::remove_dir_all(&ext_junc_target).unwrap();
+        let plan_dangling =
+            plan_uninstall_with_provider(&env_junc, true, &purge_opts, &PanicOnCallWorkProvider);
+        assert!(plan_dangling.plan.has_blocking_errors());
+        assert_eq!(
+            plan_dangling.plan.conflicts[0].kind,
+            "unsafe_state_directory"
+        );
+        let _ = fs::remove_dir(&state_junc);
+
+        // 3. Ancestor NTFS junction -> rejected fail-closed before reading nested manifest or work provider.
+        let ext_anc = dir.path().join("ext-anc");
+        fs::create_dir_all(ext_anc.join("state")).unwrap();
+        fs::write(
+            InstallManifest::manifest_path(&ext_anc.join("state")),
+            "{corrupt-ancestor-manifest",
+        )
+        .unwrap();
+        let anc_junc = dir.path().join("anc-junc");
+        let mk_anc = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                anc_junc.to_str().unwrap(),
+                ext_anc.to_str().unwrap(),
+            ])
+            .status()
+            .expect("invoke mklink /J for ancestor");
+        assert!(mk_anc.success(), "mklink /J for ancestor failed");
+        let env_anc = make_isolated_plan_env(dir.path(), anc_junc.join("state"));
+        let plan_anc =
+            plan_uninstall_with_provider(&env_anc, true, &purge_opts, &PanicOnCallWorkProvider);
+        assert!(plan_anc.plan.has_blocking_errors());
+        assert!(plan_anc.plan.parse_errors.is_empty());
+        assert_eq!(plan_anc.plan.conflicts[0].kind, "unsafe_state_directory");
+        let _ = fs::remove_dir(&anc_junc);
+
+        // 4. Non-existent state_dir -> allowed, zero files/locks created.
+        let missing_state = dir.path().join("missing").join("state");
+        let env_missing = make_isolated_plan_env(dir.path(), missing_state.clone());
+        let plan_missing = plan_uninstall_with_provider(
+            &env_missing,
+            true,
+            &purge_opts,
+            &DefaultUninstallWorkImpactProvider,
+        );
+        assert!(!plan_missing.plan.has_blocking_errors());
+        assert!(!missing_state.exists());
+        assert!(!missing_state.join("daemon.lock").exists());
+
+        // 5. Normal state_dir -> allowed and plans personal:state purge cleanly.
+        let normal_state = dir.path().join("normal-state");
+        fs::create_dir_all(&normal_state).unwrap();
+        let env_normal = make_isolated_plan_env(dir.path(), normal_state);
+        let plan_normal = plan_uninstall_with_provider(
+            &env_normal,
+            true,
+            &purge_opts,
+            &DefaultUninstallWorkImpactProvider,
+        );
+        assert!(!plan_normal.plan.has_blocking_errors());
+        assert!(
+            plan_normal
+                .plan
+                .items
+                .iter()
+                .any(|i| i.id == "personal:state" && i.action == "purge")
         );
     }
 }

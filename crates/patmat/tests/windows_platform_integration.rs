@@ -3321,14 +3321,18 @@ fn windows_native_fix25_bundle_and_uninstall_no_reparse_fail_closed() {
     assert_eq!(fs::read(&victim_file).unwrap(), b"BUNDLE_VICTIM_INTACT");
     let _ = fs::remove_dir(&inner_junc);
 
-    // 4. `patmat-rs uninstall --purge-data --json` refuses NTFS junction as state dir AND as
-    //    `daemon.lock` fail-closed, never touching external victim directories or sentinels.
-    let run_isolated_purge = |home: &Path,
-                              appdata: &Path,
-                              localappdata: &Path,
-                              patmat_home: &Path| {
+    // 4. `patmat-rs uninstall` fail-closed Windows state_dir matrix across `--purge-data`,
+    //    `--purge-data --dry-run`, `--purge-data --wait`, and non-purge guidance.
+    let run_isolated_uninstall = |home: &Path,
+                                  appdata: &Path,
+                                  localappdata: &Path,
+                                  patmat_home: &Path,
+                                  extra_args: &[&str]| {
+        let mut args = vec!["uninstall"];
+        args.extend_from_slice(extra_args);
+        args.push("--json");
         let out = Command::new(patmat_bin())
-            .args(["uninstall", "--purge-data", "--json"])
+            .args(&args)
             .env("HOME", home)
             .env("USERPROFILE", home)
             .env("APPDATA", appdata)
@@ -3339,11 +3343,12 @@ fn windows_native_fix25_bundle_and_uninstall_no_reparse_fail_closed() {
             .env_remove("PATMAT_CONFIG_DIR")
             .env_remove("PATMAT_INSTALL_STATE_DIR")
             .output()
-            .expect("spawn patmat-rs uninstall --purge-data --json");
+            .expect("spawn patmat-rs uninstall");
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         let parsed: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
             panic!(
-                "expected JSON from uninstall --purge-data (exit={:?}): {e}\nstdout={stdout}\nstderr={}",
+                "expected JSON from uninstall {:?} (exit={:?}): {e}\nstdout={stdout}\nstderr={}",
+                args,
                 out.status.code(),
                 String::from_utf8_lossy(&out.stderr)
             )
@@ -3351,19 +3356,85 @@ fn windows_native_fix25_bundle_and_uninstall_no_reparse_fail_closed() {
         (out.status.success(), parsed)
     };
 
-    // 4a. State dir itself is an NTFS junction.
-    let iso1 = tmp.path().join("iso-purge-state-junc");
-    let iso1_home = iso1.join("user");
-    let iso1_appdata = iso1_home.join("AppData").join("Roaming");
-    let iso1_local = iso1_home.join("AppData").join("Local");
-    let iso1_patmat_home = iso1_home.join("pat-mat");
-    fs::create_dir_all(&iso1_appdata).unwrap();
+    let assert_unsafe_state_dir_blocked = |ok: bool, doc: &Value, label: &str| {
+        assert!(
+            !ok && doc["ok"] == false,
+            "{label}: expected fail-closed refusal: {doc}"
+        );
+        assert_eq!(
+            doc["error"]["code"], "install_failed",
+            "{label}: expected install_failed error code: {doc}"
+        );
+        assert_eq!(doc["data"]["mode"], "uninstall", "{label}: {doc}");
+        assert_eq!(doc["data"]["purge_data"], true, "{label}: {doc}");
+        assert_eq!(
+            doc["data"]["items"],
+            serde_json::json!([]),
+            "{label}: blocked purge plan must have empty items: {doc}"
+        );
+        assert_eq!(
+            doc["data"]["parse_errors"],
+            serde_json::json!([]),
+            "{label}: external corrupted manifest must NEVER be read: {doc}"
+        );
+        assert!(
+            doc["data"].get("uninstall_impact").is_none(),
+            "{label}: blocked purge plan must NOT fabricate uninstall_impact: {doc}"
+        );
+        assert!(
+            doc["data"].get("queue_resume_gate").is_none(),
+            "{label}: blocked purge plan must NOT load queue_resume_gate: {doc}"
+        );
+        assert!(
+            doc["data"].get("left_in_place").is_none(),
+            "{label}: blocked purge plan must NOT enter build_purged_left_in_place: {doc}"
+        );
+        let conflicts = doc["data"]["conflicts"]
+            .as_array()
+            .expect("expected conflicts array in blocked purge plan");
+        assert!(
+            conflicts.iter().any(|c| {
+                c["severity"] == "error"
+                    && c["component"] == "personal:daemon_lock"
+                    && c["kind"] == "unsafe_state_directory"
+            }),
+            "{label}: expected personal:daemon_lock/unsafe_state_directory conflict: {doc}"
+        );
+    };
+
+    let make_iso_dirs = |name: &str| {
+        let base = tmp.path().join(name);
+        let home = base.join("user");
+        let appdata = home.join("AppData").join("Roaming");
+        let local = home.join("AppData").join("Local");
+        let patmat_home = home.join("pat-mat");
+        fs::create_dir_all(&appdata).unwrap();
+        fs::create_dir_all(&local).unwrap();
+        fs::create_dir_all(&patmat_home).unwrap();
+        (home, appdata, local, patmat_home)
+    };
+
+    // 4a. State dir itself is an NTFS junction (`mklink /J`) pointing to an external target
+    //     containing a corrupted `install-manifest.json`, credential candidate, and sentinel.
+    let (iso1_home, iso1_appdata, iso1_local, iso1_patmat_home) =
+        make_iso_dirs("iso-purge-state-junc");
     fs::create_dir_all(iso1_local.join("patmat")).unwrap();
-    fs::create_dir_all(&iso1_patmat_home).unwrap();
     let purge_victim_1 = tmp.path().join("purge-victim-1");
-    fs::create_dir(&purge_victim_1).unwrap();
+    fs::create_dir_all(purge_victim_1.join("credentials")).unwrap();
     let purge_sentinel_1 = purge_victim_1.join("SENTINEL.txt");
     fs::write(&purge_sentinel_1, b"PURGE_VICTIM_1_KEEP").unwrap();
+    fs::write(
+        purge_victim_1.join("install-manifest.json"),
+        b"{corrupt-external-manifest",
+    )
+    .unwrap();
+    fs::write(
+        purge_victim_1
+            .join("credentials")
+            .join("claude-desktop.token"),
+        b"external-cred-stub",
+    )
+    .unwrap();
     let state_junc = iso1_local.join("patmat").join("state");
     let mk_state = Command::new("cmd")
         .args([
@@ -3377,25 +3448,222 @@ fn windows_native_fix25_bundle_and_uninstall_no_reparse_fail_closed() {
         .expect("spawn cmd mklink /J for state dir");
     assert!(mk_state.status.success(), "mklink /J for state dir failed");
 
-    let (ok_p1, doc_p1) =
-        run_isolated_purge(&iso1_home, &iso1_appdata, &iso1_local, &iso1_patmat_home);
+    let (ok_p1_dry, doc_p1_dry) = run_isolated_uninstall(
+        &iso1_home,
+        &iso1_appdata,
+        &iso1_local,
+        &iso1_patmat_home,
+        &["--purge-data", "--dry-run"],
+    );
+    assert_unsafe_state_dir_blocked(ok_p1_dry, &doc_p1_dry, "mklink /J state_dir --dry-run");
+
+    let (ok_p1, doc_p1) = run_isolated_uninstall(
+        &iso1_home,
+        &iso1_appdata,
+        &iso1_local,
+        &iso1_patmat_home,
+        &["--purge-data"],
+    );
+    assert_unsafe_state_dir_blocked(ok_p1, &doc_p1, "mklink /J state_dir real purge");
+
+    let (ok_p1_wait, doc_p1_wait) = run_isolated_uninstall(
+        &iso1_home,
+        &iso1_appdata,
+        &iso1_local,
+        &iso1_patmat_home,
+        &["--purge-data", "--wait", "--wait-timeout", "2"],
+    );
+    assert_unsafe_state_dir_blocked(ok_p1_wait, &doc_p1_wait, "mklink /J state_dir --wait");
+
+    // Non-purge preview must NEVER promise symlink-only unlink for an unsafe Windows state_dir.
+    let (_ok_p1_nonpurge, doc_p1_nonpurge) = run_isolated_uninstall(
+        &iso1_home,
+        &iso1_appdata,
+        &iso1_local,
+        &iso1_patmat_home,
+        &["--dry-run"],
+    );
+    let nonpurge_json = doc_p1_nonpurge.to_string();
     assert!(
-        !ok_p1 && doc_p1["ok"] == false,
-        "uninstall --purge-data must refuse junction state dir fail-closed: {doc_p1}"
+        !nonpurge_json.contains("only unlinks the state directory symlink"),
+        "non-purge Windows preview must not promise symlink-only unlink: {doc_p1_nonpurge}"
+    );
+    assert!(
+        fs::symlink_metadata(&state_junc).is_ok(),
+        "junction link itself must remain preserved"
     );
     assert_eq!(fs::read(&purge_sentinel_1).unwrap(), b"PURGE_VICTIM_1_KEEP");
+
+    // 4b. Dangling NTFS junction (target deleted) -> STILL rejected fail-closed.
+    fs::remove_dir_all(&purge_victim_1).unwrap();
+    let (ok_dangling_j_dry, doc_dangling_j_dry) = run_isolated_uninstall(
+        &iso1_home,
+        &iso1_appdata,
+        &iso1_local,
+        &iso1_patmat_home,
+        &["--purge-data", "--dry-run"],
+    );
+    assert_unsafe_state_dir_blocked(
+        ok_dangling_j_dry,
+        &doc_dangling_j_dry,
+        "dangling junction --dry-run",
+    );
+    let (ok_dangling_j, doc_dangling_j) = run_isolated_uninstall(
+        &iso1_home,
+        &iso1_appdata,
+        &iso1_local,
+        &iso1_patmat_home,
+        &["--purge-data"],
+    );
+    assert_unsafe_state_dir_blocked(ok_dangling_j, &doc_dangling_j, "dangling junction purge");
+    assert!(
+        fs::symlink_metadata(&state_junc).is_ok(),
+        "dangling junction must remain preserved"
+    );
     let _ = fs::remove_dir(&state_junc);
 
-    // 4b. State dir is a normal dir, but `daemon.lock` inside it is an NTFS junction.
-    let iso2 = tmp.path().join("iso-purge-lock-junc");
-    let iso2_home = iso2.join("user");
-    let iso2_appdata = iso2_home.join("AppData").join("Roaming");
-    let iso2_local = iso2_home.join("AppData").join("Local");
-    let iso2_patmat_home = iso2_home.join("pat-mat");
+    // 4c. Directory symlink (`mklink /D`) & dangling directory symlink as state dir.
+    //     May skip ONLY symlink creation when lacking Windows SeCreateSymbolicLinkPrivilege.
+    let (iso_sym_home, iso_sym_appdata, iso_sym_local, iso_sym_patmat_home) =
+        make_iso_dirs("iso-purge-state-sym");
+    fs::create_dir_all(iso_sym_local.join("patmat")).unwrap();
+    let sym_victim = tmp.path().join("purge-victim-sym");
+    fs::create_dir_all(&sym_victim).unwrap();
+    let sym_sentinel = sym_victim.join("SENTINEL.txt");
+    fs::write(&sym_sentinel, b"PURGE_VICTIM_SYM_KEEP").unwrap();
+    fs::write(
+        sym_victim.join("install-manifest.json"),
+        b"{corrupt-sym-manifest",
+    )
+    .unwrap();
+    let state_sym = iso_sym_local.join("patmat").join("state");
+    match std::os::windows::fs::symlink_dir(&sym_victim, &state_sym) {
+        Ok(()) => {
+            let (ok_sym_dry, doc_sym_dry) = run_isolated_uninstall(
+                &iso_sym_home,
+                &iso_sym_appdata,
+                &iso_sym_local,
+                &iso_sym_patmat_home,
+                &["--purge-data", "--dry-run"],
+            );
+            assert_unsafe_state_dir_blocked(ok_sym_dry, &doc_sym_dry, "mklink /D --dry-run");
+
+            let (ok_sym, doc_sym) = run_isolated_uninstall(
+                &iso_sym_home,
+                &iso_sym_appdata,
+                &iso_sym_local,
+                &iso_sym_patmat_home,
+                &["--purge-data"],
+            );
+            assert_unsafe_state_dir_blocked(ok_sym, &doc_sym, "mklink /D real purge");
+            assert!(
+                fs::symlink_metadata(&state_sym).is_ok(),
+                "directory symlink must remain preserved"
+            );
+            assert_eq!(fs::read(&sym_sentinel).unwrap(), b"PURGE_VICTIM_SYM_KEEP");
+
+            // Dangling directory symlink (target removed).
+            fs::remove_dir_all(&sym_victim).unwrap();
+            let (ok_dsym_dry, doc_dsym_dry) = run_isolated_uninstall(
+                &iso_sym_home,
+                &iso_sym_appdata,
+                &iso_sym_local,
+                &iso_sym_patmat_home,
+                &["--purge-data", "--dry-run"],
+            );
+            assert_unsafe_state_dir_blocked(
+                ok_dsym_dry,
+                &doc_dsym_dry,
+                "dangling mklink /D --dry-run",
+            );
+            let (ok_dsym, doc_dsym) = run_isolated_uninstall(
+                &iso_sym_home,
+                &iso_sym_appdata,
+                &iso_sym_local,
+                &iso_sym_patmat_home,
+                &["--purge-data"],
+            );
+            assert_unsafe_state_dir_blocked(ok_dsym, &doc_dsym, "dangling mklink /D purge");
+            assert!(
+                fs::symlink_metadata(&state_sym).is_ok(),
+                "dangling directory symlink must remain preserved"
+            );
+            let _ = fs::remove_dir(&state_sym);
+        }
+        Err(e)
+            if e.raw_os_error() == Some(1314)
+                || e.kind() == std::io::ErrorKind::PermissionDenied =>
+        {
+            eprintln!(
+                "skipping mklink /D state_dir assertions: lacking Windows symlink privilege ({e})"
+            );
+        }
+        Err(e) => panic!("unexpected error creating directory symlink for state_dir: {e}"),
+    }
+
+    // 4d. Ancestor directory (`%LOCALAPPDATA%\patmat`) is an NTFS junction pointing to external dir
+    //     with corrupted `state\install-manifest.json` + sentinel -> rejected before reading manifest.
+    let (iso_anc_home, iso_anc_appdata, iso_anc_local, iso_anc_patmat_home) =
+        make_iso_dirs("iso-purge-ancestor-junc");
+    let anc_victim = tmp.path().join("purge-victim-anc");
+    fs::create_dir_all(anc_victim.join("state")).unwrap();
+    let anc_sentinel = anc_victim.join("state").join("SENTINEL.txt");
+    fs::write(&anc_sentinel, b"PURGE_VICTIM_ANC_KEEP").unwrap();
+    fs::write(
+        anc_victim.join("state").join("install-manifest.json"),
+        b"{corrupt-ancestor-manifest",
+    )
+    .unwrap();
+    let patmat_anc_junc = iso_anc_local.join("patmat");
+    let mk_anc = Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            patmat_anc_junc.to_str().unwrap(),
+            anc_victim.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn cmd mklink /J for ancestor dir");
+    assert!(mk_anc.status.success(), "mklink /J for ancestor dir failed");
+
+    let (ok_anc_dry, doc_anc_dry) = run_isolated_uninstall(
+        &iso_anc_home,
+        &iso_anc_appdata,
+        &iso_anc_local,
+        &iso_anc_patmat_home,
+        &["--purge-data", "--dry-run"],
+    );
+    assert_unsafe_state_dir_blocked(ok_anc_dry, &doc_anc_dry, "ancestor junction --dry-run");
+
+    let (ok_anc, doc_anc) = run_isolated_uninstall(
+        &iso_anc_home,
+        &iso_anc_appdata,
+        &iso_anc_local,
+        &iso_anc_patmat_home,
+        &["--purge-data"],
+    );
+    assert_unsafe_state_dir_blocked(ok_anc, &doc_anc, "ancestor junction real purge");
+
+    let (ok_anc_wait, doc_anc_wait) = run_isolated_uninstall(
+        &iso_anc_home,
+        &iso_anc_appdata,
+        &iso_anc_local,
+        &iso_anc_patmat_home,
+        &["--purge-data", "--wait", "--wait-timeout", "2"],
+    );
+    assert_unsafe_state_dir_blocked(ok_anc_wait, &doc_anc_wait, "ancestor junction --wait");
+    assert!(fs::symlink_metadata(&patmat_anc_junc).is_ok());
+    assert_eq!(fs::read(&anc_sentinel).unwrap(), b"PURGE_VICTIM_ANC_KEEP");
+    let _ = fs::remove_dir(&patmat_anc_junc);
+
+    // 4e. State dir is a normal dir, but `daemon.lock` inside it is an NTFS junction:
+    //     dry-run must NOT open/modify daemon.lock or victim, and real execution must still fail
+    //     closed in `verify_purge_preconditions` (`personal:daemon_lock`).
+    let (iso2_home, iso2_appdata, iso2_local, iso2_patmat_home) =
+        make_iso_dirs("iso-purge-lock-junc");
     let iso2_state = iso2_local.join("patmat").join("state");
-    fs::create_dir_all(&iso2_appdata).unwrap();
     fs::create_dir_all(&iso2_state).unwrap();
-    fs::create_dir_all(&iso2_patmat_home).unwrap();
     let purge_victim_2 = tmp.path().join("purge-victim-2");
     fs::create_dir(&purge_victim_2).unwrap();
     let purge_sentinel_2 = purge_victim_2.join("SENTINEL.txt");
@@ -3413,14 +3681,120 @@ fn windows_native_fix25_bundle_and_uninstall_no_reparse_fail_closed() {
         .expect("spawn cmd mklink /J for daemon.lock");
     assert!(mk_lock.status.success(), "mklink /J for daemon.lock failed");
 
-    let (ok_p2, doc_p2) =
-        run_isolated_purge(&iso2_home, &iso2_appdata, &iso2_local, &iso2_patmat_home);
+    let (ok_p2_dry, doc_p2_dry) = run_isolated_uninstall(
+        &iso2_home,
+        &iso2_appdata,
+        &iso2_local,
+        &iso2_patmat_home,
+        &["--purge-data", "--dry-run"],
+    );
+    assert!(
+        ok_p2_dry && doc_p2_dry["ok"] == true,
+        "dry-run with normal state_dir must remain strictly read-only and not open daemon.lock: {doc_p2_dry}"
+    );
+    assert_eq!(fs::read(&purge_sentinel_2).unwrap(), b"PURGE_VICTIM_2_KEEP");
+
+    let (ok_p2, doc_p2) = run_isolated_uninstall(
+        &iso2_home,
+        &iso2_appdata,
+        &iso2_local,
+        &iso2_patmat_home,
+        &["--purge-data"],
+    );
     assert!(
         !ok_p2 && doc_p2["ok"] == false,
         "uninstall --purge-data must refuse junction daemon.lock fail-closed: {doc_p2}"
     );
+    assert_eq!(
+        doc_p2["data"]["recovery_manifest"]["failed_step"], "personal:daemon_lock",
+        "expected execution-side personal:daemon_lock failure for daemon.lock junction: {doc_p2}"
+    );
+    assert_eq!(
+        doc_p2["data"]["recovery_manifest"]["applied_steps"],
+        serde_json::json!([]),
+        "no steps may apply before daemon.lock preflight check: {doc_p2}"
+    );
+    assert!(fs::symlink_metadata(&lock_junc).is_ok());
     assert_eq!(fs::read(&purge_sentinel_2).unwrap(), b"PURGE_VICTIM_2_KEEP");
     let _ = fs::remove_dir(&lock_junc);
+
+    // 4f. Non-existent state dir -> allowed without false positive and never creates daemon.lock.
+    let (iso_missing_home, iso_missing_appdata, iso_missing_local, iso_missing_patmat_home) =
+        make_iso_dirs("iso-purge-missing-state");
+    let missing_state = iso_missing_local.join("patmat").join("state");
+    assert!(!missing_state.exists());
+    let (ok_miss_dry, doc_miss_dry) = run_isolated_uninstall(
+        &iso_missing_home,
+        &iso_missing_appdata,
+        &iso_missing_local,
+        &iso_missing_patmat_home,
+        &["--purge-data", "--dry-run"],
+    );
+    assert!(
+        ok_miss_dry && doc_miss_dry["ok"] == true,
+        "non-existent state_dir must not trigger false positive in dry-run: {doc_miss_dry}"
+    );
+    assert!(!missing_state.exists());
+    assert!(!missing_state.join("daemon.lock").exists());
+
+    let (ok_miss, doc_miss) = run_isolated_uninstall(
+        &iso_missing_home,
+        &iso_missing_appdata,
+        &iso_missing_local,
+        &iso_missing_patmat_home,
+        &["--purge-data"],
+    );
+    assert!(
+        ok_miss && doc_miss["ok"] == true,
+        "non-existent state_dir must succeed on purge without creating daemon.lock: {doc_miss}"
+    );
+    assert!(!missing_state.exists());
+    assert!(!missing_state.join("daemon.lock").exists());
+
+    // 4g. Normal state dir -> dry-run plans purge without touching disk; real purge removes local data.
+    let (iso_norm_home, iso_norm_appdata, iso_norm_local, iso_norm_patmat_home) =
+        make_iso_dirs("iso-purge-normal-state");
+    let norm_cfg = iso_norm_appdata.join("patmat");
+    let norm_state = iso_norm_local.join("patmat").join("state");
+    fs::create_dir_all(&norm_cfg).unwrap();
+    fs::create_dir_all(&norm_state).unwrap();
+    fs::write(norm_cfg.join("config.toml"), "# clean config\n").unwrap();
+    fs::write(norm_state.join("local-note.txt"), b"remove-me").unwrap();
+
+    let (ok_norm_dry, doc_norm_dry) = run_isolated_uninstall(
+        &iso_norm_home,
+        &iso_norm_appdata,
+        &iso_norm_local,
+        &iso_norm_patmat_home,
+        &["--purge-data", "--dry-run"],
+    );
+    assert!(
+        ok_norm_dry && doc_norm_dry["ok"] == true,
+        "normal state_dir --purge-data --dry-run must succeed: {doc_norm_dry}"
+    );
+    assert!(
+        doc_norm_dry["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["id"] == "personal:state" && i["action"] == "purge"),
+        "expected personal:state purge item in dry-run: {doc_norm_dry}"
+    );
+    assert!(norm_state.join("local-note.txt").is_file());
+
+    let (ok_norm, doc_norm) = run_isolated_uninstall(
+        &iso_norm_home,
+        &iso_norm_appdata,
+        &iso_norm_local,
+        &iso_norm_patmat_home,
+        &["--purge-data"],
+    );
+    assert!(
+        ok_norm && doc_norm["ok"] == true,
+        "normal state_dir --purge-data must succeed: {doc_norm}"
+    );
+    assert!(!norm_state.exists(), "normal state_dir should be purged");
+    assert!(!norm_cfg.exists(), "normal config_dir should be purged");
 }
 
 #[cfg(windows)]
