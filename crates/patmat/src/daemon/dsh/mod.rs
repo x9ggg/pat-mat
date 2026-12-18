@@ -728,12 +728,13 @@ pub fn steer_or_host(
     }
 }
 
-/// Ownership-verified dismissal for a `dsh` sub-agent (never touches replacement instances!), or
-/// delegate to `adapter.dismiss`.
-pub fn dismiss_or_host(
+/// Ownership-verified dismissal/close for a formal `dsh` ACP instance (never touches replacement
+/// instances!), or delegate to `adapter.dismiss` for non-`dsh` targets.
+pub fn close_formal_or_host(
     state: &DaemonState,
     adapter: &dyn HostAdapter,
     target: &VerifiedInstance,
+    expected_owner_kind: ExecutionOwnerKind,
     spec: &DismissSpec,
 ) -> HostResult<CloseEvidence> {
     if !is_dsh_target(state, target) {
@@ -742,13 +743,30 @@ pub fn dismiss_or_host(
     state.dsh.close_formal_instance_checked(
         state,
         &target.instance_id,
-        ExecutionOwnerKind::ManagedSubAgent,
+        expected_owner_kind,
         target.session.host,
         &target.session.endpoint,
         &target.session.host_generation,
         &target.pane_id,
         &target.incarnation,
         spec.created_tab_id.as_deref(),
+    )
+}
+
+/// Ownership-verified dismissal for a `dsh` sub-agent (never touches replacement instances!), or
+/// delegate to `adapter.dismiss`.
+pub fn dismiss_or_host(
+    state: &DaemonState,
+    adapter: &dyn HostAdapter,
+    target: &VerifiedInstance,
+    spec: &DismissSpec,
+) -> HostResult<CloseEvidence> {
+    close_formal_or_host(
+        state,
+        adapter,
+        target,
+        ExecutionOwnerKind::ManagedSubAgent,
+        spec,
     )
 }
 
