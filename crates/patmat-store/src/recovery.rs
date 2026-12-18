@@ -4,21 +4,22 @@
 //! Guarantees:
 //! - Strictly redacted: NEVER reads prompt bodies, reply bodies, rendered envelopes, or screen
 //!   text; surfaces ONLY IDs, categories, target addresses, and redacted status summaries.
-//! - Zero-mutation read-only inspection: when the daemon is stopped and `state.sqlite3-wal` is
-//!   clean, opens via `?mode=ro&immutable=1`. When uncheckpointed WAL data exists, copies
-//!   `state.sqlite3` (+ `-wal`/`-shm`) to a private `0700` ephemeral temp directory outside
-//!   `state_dir`, replays WAL strictly inside the temp copy, and removes the temp copy on drop
-//!   so `state_dir` files and mtimes are NEVER mutated.
+//! - Strictly zero-write read-only inspection (`docs/privacy-and-retention.md` §5; ADR 0009):
+//!   when the daemon is stopped and `state.sqlite3-wal` is clean, opens via `?mode=ro&immutable=1`
+//!   with `PRAGMA temp_store = MEMORY`. When uncheckpointed WAL data exists, reads `state.sqlite3`
+//!   and `state.sqlite3-wal` strictly read-only into memory, overlays valid committed WAL frames
+//!   purely in RAM, and queries via `sqlite3_deserialize(..., SQLITE_DESERIALIZE_READONLY)` —
+//!   performing ZERO filesystem writes in `state_dir`, `PATMAT_HOME`, or `TMPDIR`/`/tmp`!
 //! - Queue-resume eligibility confirmation NEVER unpauses or bypasses `delivery_unknown` items:
 //!   only confirmed-unsent eligible queued items on live unpaused targets are eligible to resume.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
+use std::time::SystemTime;
 
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::service::{UninstallWorkCategory, UninstallWorkItem, UninstallWorkSummary};
@@ -34,8 +35,13 @@ use crate::{
     wal_sidecar_path,
 };
 
-const MAX_WAL_SNAP_COPY_BYTES: u64 = 64 * 1024 * 1024;
-static TEMP_SNAP_COUNTER: AtomicU64 = AtomicU64::new(1);
+const MAX_WAL_SNAP_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
+const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+const SQLITE_WAL_MAGIC_LE: u32 = 0x377f_0682;
+const SQLITE_WAL_MAGIC_BE: u32 = 0x377f_0683;
+const SQLITE_WAL_FORMAT_VERSION: u32 = 3_007_000;
+const SQLITE_WAL_HEADER_BYTES: usize = 32;
+const SQLITE_WAL_FRAME_HEADER_BYTES: usize = 24;
 
 /// Snapshot of live/persisted running, queued, and `delivery_unknown` work for uninstall impact
 /// checks and pre-reinstall queue gate arming.
@@ -64,50 +70,6 @@ pub struct QueueResumeEligibility {
     pub isolated_delivery_unknown_ids: Vec<String>,
 }
 
-struct TempSnapDir {
-    path: PathBuf,
-}
-
-impl TempSnapDir {
-    fn create_private() -> std::io::Result<Self> {
-        let base = std::env::temp_dir();
-        let pid = std::process::id();
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        for _ in 0..32 {
-            let seq = TEMP_SNAP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let cand = base.join(format!("patmat-ro-snap-{pid}-{nanos}-{seq}"));
-            match fs::create_dir(&cand) {
-                Ok(()) => {
-                    #[cfg(unix)]
-                    fs::set_permissions(&cand, fs::Permissions::from_mode(0o700))?;
-                    return Ok(Self { path: cand });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            }
-        }
-        Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "failed to allocate temporary snapshot directory",
-        ))
-    }
-}
-
-impl Drop for TempSnapDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-fn shm_sidecar_path(db_path: &Path) -> PathBuf {
-    let mut os = db_path.as_os_str().to_os_string();
-    os.push("-shm");
-    PathBuf::from(os)
-}
-
 fn effective_uid() -> u32 {
     #[cfg(unix)]
     {
@@ -119,15 +81,22 @@ fn effective_uid() -> u32 {
     }
 }
 
-fn copy_regular_owned_file(
+struct ReadOwnedFileSnapshot {
+    bytes: Vec<u8>,
+    len: u64,
+    mtime: Option<SystemTime>,
+}
+
+/// Strictly read-only, `O_NOFOLLOW`-protected, ownership-checked, size-bounded file reader
+/// returning bytes + stat signature without creating or modifying ANY filesystem entry.
+fn read_regular_owned_file_bytes(
     src: &Path,
-    dst: &Path,
     expected_uid: u32,
     max_bytes: u64,
-) -> Result<bool, String> {
+) -> Result<Option<ReadOwnedFileSnapshot>, String> {
     let meta = match fs::symlink_metadata(src) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("cannot stat {}: {e}", src.display())),
     };
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -145,14 +114,276 @@ fn copy_regular_owned_file(
     let _ = expected_uid;
     if meta.len() > max_bytes {
         return Err(format!(
-            "{} exceeds snapshot copy limit ({max_bytes} bytes)",
+            "{} exceeds in-memory snapshot limit ({max_bytes} bytes)",
             src.display()
         ));
     }
-    fs::copy(src, dst).map_err(|e| format!("copy {} failed: {e}", src.display()))?;
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
     #[cfg(unix)]
-    let _ = fs::set_permissions(dst, fs::Permissions::from_mode(0o600));
-    Ok(true)
+    opts.custom_flags(libc::O_NOFOLLOW);
+    let file = opts
+        .open(src)
+        .map_err(|e| format!("open {} read-only failed: {e}", src.display()))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| format!("fstat {} failed: {e}", src.display()))?;
+    if !fmeta.file_type().is_file() {
+        return Err(format!("refusing non-regular file {}", src.display()));
+    }
+    #[cfg(unix)]
+    if fmeta.uid() != expected_uid {
+        return Err(format!(
+            "{} is owned by uid {}, expected {expected_uid}",
+            src.display(),
+            fmeta.uid()
+        ));
+    }
+
+    let mut buf = Vec::with_capacity(fmeta.len().min(max_bytes) as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read {} failed: {e}", src.display()))?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(format!(
+            "{} grew beyond in-memory snapshot limit ({max_bytes} bytes)",
+            src.display()
+        ));
+    }
+    Ok(Some(ReadOwnedFileSnapshot {
+        bytes: buf,
+        len: fmeta.len(),
+        mtime: fmeta.modified().ok(),
+    }))
+}
+
+/// Read `state.sqlite3` and `state.sqlite3-wal` strictly in memory, verifying neither file
+/// changed size/mtime mid-read (bounded retries against concurrent writers to prevent torn reads).
+fn read_db_and_wal_consistent(
+    db_path: &Path,
+    wal_path: &Path,
+    expected_uid: u32,
+    max_bytes: u64,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let stat_sig = |p: &Path| -> Option<(u64, Option<SystemTime>)> {
+        fs::symlink_metadata(p)
+            .ok()
+            .filter(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+            .map(|m| (m.len(), m.modified().ok()))
+    };
+    for attempt in 0..3 {
+        let pre_wal_sig = stat_sig(wal_path);
+        let Some(db_snap) = read_regular_owned_file_bytes(db_path, expected_uid, max_bytes)? else {
+            return Err(format!(
+                "database {} disappeared during read",
+                db_path.display()
+            ));
+        };
+        let (wal_bytes, wal_sig_during) =
+            match read_regular_owned_file_bytes(wal_path, expected_uid, max_bytes)? {
+                Some(snap) => (snap.bytes, Some((snap.len, snap.mtime))),
+                None => (Vec::new(), None),
+            };
+        let post_db_sig = stat_sig(db_path);
+        let post_wal_sig = stat_sig(wal_path);
+        if post_db_sig == Some((db_snap.len, db_snap.mtime))
+            && pre_wal_sig == wal_sig_during
+            && post_wal_sig == wal_sig_during
+        {
+            return Ok((db_snap.bytes, wal_bytes));
+        }
+        if attempt == 2 {
+            return Err("database or WAL changed concurrently during in-memory snapshot".into());
+        }
+    }
+    Err("in-memory WAL snapshot retries exhausted".into())
+}
+
+/// Official SQLite WAL cumulative checksum algorithm (SQLite File Format §4.3).
+fn sqlite_wal_checksum(data: &[u8], s0: u32, s1: u32, big_endian: bool) -> (u32, u32) {
+    let mut c0 = s0;
+    let mut c1 = s1;
+    for chunk in data.chunks_exact(8) {
+        let x0 = if big_endian {
+            u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+        } else {
+            u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+        };
+        let x1 = if big_endian {
+            u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]])
+        } else {
+            u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]])
+        };
+        c0 = c0.wrapping_add(x0).wrapping_add(c1);
+        c1 = c1.wrapping_add(x1).wrapping_add(c0);
+    }
+    (c0, c1)
+}
+
+/// Apply all valid, checksum-verified, committed transactions from `wal_bytes` onto the in-memory
+/// `db_bytes` buffer (ignoring trailing uncommitted or stale-salt frames, matching SQLite WAL
+/// recovery semantics), and normalize the in-memory page-1 header from WAL mode (`2`) to standard
+/// journal mode (`1`) so `sqlite3_deserialize` can query the image purely in RAM with zero disk I/O.
+fn apply_wal_overlay_in_memory(
+    db_bytes: &mut Vec<u8>,
+    wal_bytes: &[u8],
+    max_db_bytes: u64,
+) -> Result<(), String> {
+    if db_bytes.len() < 100 || &db_bytes[0..16] != SQLITE_HEADER_MAGIC {
+        return Err("invalid SQLite database header".into());
+    }
+    let raw_ps = u16::from_be_bytes([db_bytes[16], db_bytes[17]]);
+    let page_size: usize = if raw_ps == 1 {
+        65_536
+    } else {
+        usize::from(raw_ps)
+    };
+    if !(512..=65_536).contains(&page_size) || !page_size.is_power_of_two() {
+        return Err(format!("invalid SQLite page size {page_size}"));
+    }
+
+    if wal_bytes.len() >= SQLITE_WAL_HEADER_BYTES {
+        let magic = u32::from_be_bytes([wal_bytes[0], wal_bytes[1], wal_bytes[2], wal_bytes[3]]);
+        let big_endian = match magic {
+            SQLITE_WAL_MAGIC_LE => false,
+            SQLITE_WAL_MAGIC_BE => true,
+            _ => return Err(format!("unrecognized SQLite WAL magic 0x{magic:08x}")),
+        };
+        let format_ver =
+            u32::from_be_bytes([wal_bytes[4], wal_bytes[5], wal_bytes[6], wal_bytes[7]]);
+        if format_ver != SQLITE_WAL_FORMAT_VERSION {
+            return Err(format!("unsupported SQLite WAL format version {format_ver}"));
+        }
+        let wal_page_size =
+            u32::from_be_bytes([wal_bytes[8], wal_bytes[9], wal_bytes[10], wal_bytes[11]]) as usize;
+        if wal_page_size != page_size {
+            return Err(format!(
+                "WAL page size {wal_page_size} does not match DB page size {page_size}"
+            ));
+        }
+        let salt1 = u32::from_be_bytes([wal_bytes[16], wal_bytes[17], wal_bytes[18], wal_bytes[19]]);
+        let salt2 = u32::from_be_bytes([wal_bytes[20], wal_bytes[21], wal_bytes[22], wal_bytes[23]]);
+        let hdr_cksum1 =
+            u32::from_be_bytes([wal_bytes[24], wal_bytes[25], wal_bytes[26], wal_bytes[27]]);
+        let hdr_cksum2 =
+            u32::from_be_bytes([wal_bytes[28], wal_bytes[29], wal_bytes[30], wal_bytes[31]]);
+        let (calc0, calc1) = sqlite_wal_checksum(&wal_bytes[0..24], 0, 0, big_endian);
+        if (calc0, calc1) != (hdr_cksum1, hdr_cksum2) {
+            return Err("SQLite WAL header checksum mismatch".into());
+        }
+
+        let frame_stride = SQLITE_WAL_FRAME_HEADER_BYTES + page_size;
+        let mut s0 = hdr_cksum1;
+        let mut s1 = hdr_cksum2;
+        let mut committed_pages: HashMap<u32, &[u8]> = HashMap::new();
+        let mut pending_tx: Vec<(u32, &[u8])> = Vec::new();
+        let mut committed_db_size: Option<u32> = None;
+
+        let mut offset = SQLITE_WAL_HEADER_BYTES;
+        while offset + frame_stride <= wal_bytes.len() {
+            let fh = &wal_bytes[offset..offset + SQLITE_WAL_FRAME_HEADER_BYTES];
+            let page_data =
+                &wal_bytes[offset + SQLITE_WAL_FRAME_HEADER_BYTES..offset + frame_stride];
+            offset += frame_stride;
+
+            let page_no = u32::from_be_bytes([fh[0], fh[1], fh[2], fh[3]]);
+            let db_size_after_commit = u32::from_be_bytes([fh[4], fh[5], fh[6], fh[7]]);
+            let f_salt1 = u32::from_be_bytes([fh[8], fh[9], fh[10], fh[11]]);
+            let f_salt2 = u32::from_be_bytes([fh[12], fh[13], fh[14], fh[15]]);
+            let f_cksum1 = u32::from_be_bytes([fh[16], fh[17], fh[18], fh[19]]);
+            let f_cksum2 = u32::from_be_bytes([fh[20], fh[21], fh[22], fh[23]]);
+
+            if f_salt1 != salt1 || f_salt2 != salt2 || page_no == 0 {
+                break;
+            }
+            let (n0, n1) = sqlite_wal_checksum(&fh[0..8], s0, s1, big_endian);
+            let (n0, n1) = sqlite_wal_checksum(page_data, n0, n1, big_endian);
+            if (n0, n1) != (f_cksum1, f_cksum2) {
+                break;
+            }
+            s0 = n0;
+            s1 = n1;
+
+            pending_tx.push((page_no, page_data));
+            if db_size_after_commit > 0 {
+                for (pg, slice) in pending_tx.drain(..) {
+                    committed_pages.insert(pg, slice);
+                }
+                committed_db_size = Some(db_size_after_commit);
+            }
+        }
+
+        if let Some(new_pages) = committed_db_size {
+            let new_len = u64::from(new_pages)
+                .checked_mul(page_size as u64)
+                .ok_or_else(|| "WAL committed DB size overflow".to_string())?;
+            if new_len > max_db_bytes {
+                return Err(format!(
+                    "WAL committed DB size ({new_len} bytes) exceeds in-memory limit ({max_db_bytes} bytes)"
+                ));
+            }
+            db_bytes.resize(new_len as usize, 0);
+            for (&pgno, &page_slice) in &committed_pages {
+                if pgno >= 1 && pgno <= new_pages {
+                    let start = (pgno as usize - 1) * page_size;
+                    db_bytes[start..start + page_size].copy_from_slice(page_slice);
+                }
+            }
+            if db_bytes.len() >= 32 {
+                db_bytes[28..32].copy_from_slice(&new_pages.to_be_bytes());
+            }
+        }
+    }
+
+    // Normalize WAL-mode header version bytes (`2` -> `1`) on our purely in-memory copy so
+    // `sqlite3_deserialize` opens it without requiring external `-wal`/`-shm` sidecars.
+    if db_bytes.len() >= 100 {
+        if db_bytes[18] == 2 {
+            db_bytes[18] = 1;
+        }
+        if db_bytes[19] == 2 {
+            db_bytes[19] = 1;
+        }
+    }
+    Ok(())
+}
+
+/// Query a serialized SQLite database image strictly in memory via `sqlite3_deserialize` with
+/// `SQLITE_DESERIALIZE_READONLY`, `PRAGMA query_only = ON`, and `PRAGMA temp_store = MEMORY`
+/// (guarantees ZERO filesystem writes anywhere, including `TMPDIR` and `PATMAT_HOME`).
+fn query_deserialized_readonly<R>(
+    db_bytes: &[u8],
+    f: impl FnOnce(&Connection) -> Result<R, rusqlite::Error>,
+) -> Result<R, String> {
+    if db_bytes.is_empty() {
+        return Err("empty SQLite database image".into());
+    }
+    let sz: rusqlite::ffi::sqlite3_int64 = db_bytes
+        .len()
+        .try_into()
+        .map_err(|_| "database image exceeds sqlite3_int64".to_string())?;
+    let conn = Connection::open_in_memory()
+        .map_err(|e| format!("open in-memory SQLite connection: {e}"))?;
+    let rc = unsafe {
+        rusqlite::ffi::sqlite3_deserialize(
+            conn.handle(),
+            c"main".as_ptr(),
+            db_bytes.as_ptr().cast_mut(),
+            sz,
+            sz,
+            rusqlite::ffi::SQLITE_DESERIALIZE_READONLY,
+        )
+    };
+    if rc != rusqlite::ffi::SQLITE_OK {
+        return Err(format!("sqlite3_deserialize failed with code {rc}"));
+    }
+    let _ = conn.pragma_update(None, "query_only", "ON");
+    let _ = conn.pragma_update(None, "temp_store", "MEMORY");
+    let res = f(&conn).map_err(|e| format!("in-memory SQLite inspection failed: {e}"));
+    // Explicitly close `conn` strictly BEFORE `db_bytes` borrow ends.
+    drop(conn);
+    res
 }
 
 fn inspect_active_work_in_conn(
@@ -539,51 +770,33 @@ pub fn inspect_active_work_readonly(state_dir: &Path) -> ActiveWorkSnapshot {
         .map(|m| !m.file_type().is_symlink() && m.file_type().is_file() && m.len() > 0)
         .unwrap_or(false);
 
-    // When uncheckpointed WAL exists, copy DB + WAL (+ SHM if present) into a private ephemeral
-    // temp directory outside `state_dir` so SQLite can read 100% of WAL-committed transactions
-    // with ZERO bytes or mtimes modified in `state_dir`!
+    // When uncheckpointed WAL exists, read `state.sqlite3` + `-wal` strictly into memory, overlay
+    // valid committed WAL frames in RAM, and query via `sqlite3_deserialize(..., READONLY)` with
+    // ZERO filesystem writes in `state_dir`, `PATMAT_HOME`, or `TMPDIR`/`/tmp` (Standards #9)!
     if has_nonempty_wal {
         let uid = effective_uid();
-        if let Ok(temp_dir) = TempSnapDir::create_private() {
-            let tmp_db = temp_dir.path.join("state.sqlite3");
-            let tmp_wal = wal_sidecar_path(&tmp_db);
-            let tmp_shm = shm_sidecar_path(&tmp_db);
-            let copied = copy_regular_owned_file(&db_path, &tmp_db, uid, MAX_WAL_SNAP_COPY_BYTES)
-                .and_then(|_| {
-                    copy_regular_owned_file(&wal_path, &tmp_wal, uid, MAX_WAL_SNAP_COPY_BYTES)
-                })
-                .map(|_| {
-                    let _ = copy_regular_owned_file(
-                        &shm_sidecar_path(&db_path),
-                        &tmp_shm,
-                        uid,
-                        MAX_WAL_SNAP_COPY_BYTES,
-                    );
-                });
-            if copied.is_ok() {
-                if let Ok(conn) = Connection::open_with_flags(
-                    &tmp_db,
-                    OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                ) {
-                    let _ = conn.busy_timeout(Duration::from_millis(250));
-                    let _ = conn.pragma_update(None, "query_only", "ON");
-                    if let Ok((summary, max_seq)) =
-                        inspect_active_work_in_conn(&conn, "readonly_store_wal_snapshot")
-                    {
-                        return ActiveWorkSnapshot {
-                            summary,
-                            max_queue_seq: max_seq,
-                            db_exists: true,
-                            db_readable: true,
-                            warning: None,
-                        };
-                    }
+        if let Ok((mut db_bytes, wal_bytes)) =
+            read_db_and_wal_consistent(&db_path, &wal_path, uid, MAX_WAL_SNAP_MEMORY_BYTES)
+        {
+            if apply_wal_overlay_in_memory(&mut db_bytes, &wal_bytes, MAX_WAL_SNAP_MEMORY_BYTES)
+                .is_ok()
+            {
+                if let Ok((summary, max_seq)) = query_deserialized_readonly(&db_bytes, |conn| {
+                    inspect_active_work_in_conn(conn, "readonly_store_wal_memory")
+                }) {
+                    return ActiveWorkSnapshot {
+                        summary,
+                        max_queue_seq: max_seq,
+                        db_exists: true,
+                        db_readable: true,
+                        warning: None,
+                    };
                 }
             }
         }
     }
 
-    // Standard zero-write immutable read-only open when WAL is clean (or snapshot copy fell back).
+    // Standard zero-write immutable read-only open when WAL is clean (or in-memory overlay fell back).
     let uri = sqlite_immutable_ro_uri(&db_path);
     let conn = match Connection::open_with_flags(
         uri,
@@ -606,6 +819,7 @@ pub fn inspect_active_work_readonly(state_dir: &Path) -> ActiveWorkSnapshot {
         }
     };
     let _ = conn.pragma_update(None, "query_only", "ON");
+    let _ = conn.pragma_update(None, "temp_store", "MEMORY");
 
     match inspect_active_work_in_conn(&conn, "readonly_store") {
         Ok((summary, max_seq)) => ActiveWorkSnapshot {
@@ -1052,6 +1266,12 @@ mod tests {
         QueueEnqueueMeta,
     };
 
+    fn shm_sidecar_path(db_path: &Path) -> std::path::PathBuf {
+        let mut os = db_path.as_os_str().to_os_string();
+        os.push("-shm");
+        std::path::PathBuf::from(os)
+    }
+
     #[test]
     fn active_work_inventory_and_wal_snapshot_preserve_zero_mutation_and_classify_all_three_categories()
     {
@@ -1339,6 +1559,8 @@ mod tests {
         let after = (snap_stat(&db_path), snap_stat(&wal_path), snap_stat(&shm_path));
         assert_eq!(before, after, "readonly inspection MUST NOT mutate state_dir files/mtimes");
         assert!(ro.db_readable);
+        assert_eq!(ro.summary.source, "readonly_store_wal_memory");
+        assert!(ro.warning.is_none());
         assert_eq!(ro.summary.running_count, 1);
         assert_eq!(ro.summary.queued_count, 1);
         assert_eq!(ro.summary.delivery_unknown_count, 1);
@@ -1367,5 +1589,46 @@ mod tests {
             .unwrap();
         assert_eq!(tqs_b.paused_reason.as_deref(), Some("delivery_unknown"));
         assert_eq!(DeliveryState::Unknown.as_str(), "unknown");
+    }
+
+    #[test]
+    fn wal_memory_overlay_handles_multipage_growth_and_ignores_uncommitted_tail_frames() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("state.sqlite3");
+        let wal_path = wal_sidecar_path(&db_path);
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE items (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+             INSERT INTO items VALUES (1, 'checkpointed');
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+
+        let base_db_len = fs::metadata(&db_path).unwrap().len();
+        // Grow the DB across multiple new WAL pages without checkpointing.
+        let big = "x".repeat(3000);
+        for i in 2..=25i64 {
+            conn.execute("INSERT INTO items VALUES (?1, ?2)", params![i, &big])
+                .unwrap();
+        }
+        assert!(
+            fs::metadata(&wal_path).unwrap().len() > base_db_len,
+            "WAL must grow beyond checkpointed main DB size"
+        );
+
+        let mut db_bytes = fs::read(&db_path).unwrap();
+        let mut wal_bytes = fs::read(&wal_path).unwrap();
+        // Append a torn/uncommitted tail frame (invalid checksum / garbage) to simulate crash tail.
+        wal_bytes.extend_from_slice(&vec![0xABu8; 4096 + 24]);
+
+        apply_wal_overlay_in_memory(&mut db_bytes, &wal_bytes, MAX_WAL_SNAP_MEMORY_BYTES).unwrap();
+        let count: i64 = query_deserialized_readonly(&db_bytes, |mem_conn| {
+            mem_conn.query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))
+        })
+        .unwrap();
+        assert_eq!(count, 25, "all 25 committed rows across new WAL pages must be visible");
     }
 }

@@ -2669,3 +2669,329 @@ fn ac4_concurrent_enqueue_and_reconnect_during_stop_upgrade_uninstall_and_resume
     assert_eq!(u_iso_res["data"]["delivery"], "unknown");
     assert_eq!(u_iso_res["data"]["target_paused_reason"], "delivery_unknown");
 }
+
+/// Regression test for Standards #9 (D7):
+/// `patmat uninstall --dry-run` against an offline WAL-mode SQLite database with a non-empty
+/// uncheckpointed `state.sqlite3-wal` MUST perform strictly ZERO filesystem writes in BOTH
+/// `PATMAT_HOME`/`PATMAT_STATE_DIR` AND `TMPDIR` (enforced with a `0555` read-only `TMPDIR` AND
+/// full directory/byte/mtime snapshots!), while still reporting 100% accurate active-work counts
+/// (`running_count`, `queued_count`, `delivery_unknown_count`) purely from in-memory WAL overlay.
+#[test]
+fn uninstall_dry_run_offline_nonempty_wal_performs_zero_writes_in_patmat_home_and_tmpdir() {
+    use patmat_core::envelope::SubjectSource;
+    use patmat_core::evidence::ExecutionState;
+    use patmat_core::identity::{HostKind, Incarnation};
+    use patmat_core::queue::{QueueMessageKind, QueueOriginClass};
+    use patmat_core::results::{ResultMode, TaskKind};
+    use patmat_store::{
+        AskAdmission, NewAskParams, NewTaskMetaParams, QueueBatchClaimResult, QueueEnqueueMeta,
+        Store,
+    };
+
+    let sb = Recovery46Sandbox::new();
+    let t0 = 1_700_000_000_000i64;
+
+    // 1. Populate an offline WAL-mode SQLite DB inside `sb.state_dir`, disable auto-checkpoint so
+    //    active work (1 running, 1 queued, 1 delivery_unknown) lives ONLY in `state.sqlite3-wal`!
+    {
+        let mut store = Store::open(&sb.state_dir, t0).unwrap();
+        let sess = store
+            .upsert_workspace_session(
+                HostKind::Herdr,
+                "main",
+                "/tmp/d7-main.sock",
+                "g-d7",
+                t0,
+                || [0x71; 16],
+            )
+            .unwrap();
+        let target_a = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p2",
+                "codex",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "d7-target-a".into(),
+                    source: "herdr".into(),
+                },
+                Some("worker-a"),
+                t0,
+                || [0x72; 16],
+            )
+            .unwrap();
+        let target_b = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p3",
+                "claude",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "d7-target-b".into(),
+                    source: "herdr".into(),
+                },
+                Some("worker-b"),
+                t0,
+                || [0x73; 16],
+            )
+            .unwrap();
+        store
+            .upsert_management_client(
+                "claude-desktop",
+                "claude-desktop",
+                "Claude Desktop",
+                "local",
+                &[0xaa; 32],
+                t0,
+            )
+            .unwrap();
+
+        // Checkpoint baseline schema/instances, then turn off autocheckpoint so ALL tasks stay in WAL!
+        store
+            .connection()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint = 0;")
+            .unwrap();
+
+        let admit = |store: &mut Store, op: &str, target: &patmat_store::InstanceRecord, b: u8, now: i64| -> String {
+            let ask = NewAskParams {
+                operation_id: op,
+                principal_id: "mgmt:claude-desktop",
+                canonical_args: op.as_bytes(),
+                from_type: "management",
+                from_id: "mgmt:claude-desktop",
+                from_connection_id: Some("conn-d7"),
+                from_conversation_id: Some("conv-d7"),
+                from_address: "Claude Desktop",
+                from_session_id: None,
+                from_pane_id: None,
+                to_instance_id: &target.instance_id,
+                to_session_id: &sess.session_id,
+                to_pane_id: &target.pane_id,
+                to_address: target.current_name.as_deref().unwrap_or(&target.pane_id),
+                subject: "d7",
+                subject_source: SubjectSource::Explicit,
+                body: SECRET_BODY_CANARY,
+                id_prefix: "mgmt",
+                now_ms: now,
+            };
+            let scope = format!("management:client:claude-desktop@{t0}");
+            let label = target.current_name.as_deref().unwrap_or(&target.pane_id);
+            let qmeta = QueueEnqueueMeta {
+                message_kind: QueueMessageKind::SendMessage,
+                origin_class: QueueOriginClass::Management,
+                from_type: "management",
+                from_id: "mgmt:claude-desktop",
+                auth_scope: &scope,
+                auth_connection_id: Some("conn-d7"),
+                auth_conversation_id: Some("conv-d7"),
+                target_host: HostKind::Herdr,
+                target_session_id: &sess.session_id,
+                target_instance_id: &target.instance_id,
+                target_pane_id: &target.pane_id,
+                target_address: label,
+                target_display: label,
+                subject: Some("d7"),
+            };
+            let tmeta = NewTaskMetaParams {
+                task_kind: TaskKind::ManagementSend,
+                result_mode: ResultMode::AutoResult,
+                parent_instance_id: None,
+                target_cwd: Some("/repo"),
+                target_kind: Some(&target.kind),
+                target_name: target.current_name.as_deref(),
+                codex_session_id: None,
+                input_marker: None,
+                transcript_path: None,
+                transcript_baseline_offset: None,
+            };
+            match store
+                .admit_ask_with_meta_and_queue(
+                    &ask,
+                    Some(&qmeta),
+                    Some(&tmeta),
+                    || Ok([b; 16]),
+                    |id| Ok((format!("mk-{id}"), format!("env-{id}"))),
+                )
+                .unwrap()
+            {
+                AskAdmission::Admitted { ask_id } => ask_id,
+                other => panic!("expected admitted ask: {other:?}"),
+            }
+        };
+
+        let run_id = admit(&mut store, "op_d7000000000000000000000000000001", &target_a, 0x81, t0 + 10);
+        let claimed_run = match store
+            .claim_next_delivery_batch(&target_a.instance_id, Some(&run_id), t0 + 11)
+            .unwrap()
+        {
+            QueueBatchClaimResult::Claimed { items, .. } => items,
+            other => panic!("expected claimed running item: {other:?}"),
+        };
+        store
+            .finish_queue_batch_delivered(
+                &claimed_run,
+                ExecutionState::Started,
+                None,
+                &[r#"{"receipt":true}"#.to_string()],
+                &[None],
+                false,
+                t0 + 12,
+            )
+            .unwrap();
+
+        let _queued_id = admit(&mut store, "op_d7000000000000000000000000000002", &target_a, 0x82, t0 + 20);
+
+        let unk_id = admit(&mut store, "op_d7000000000000000000000000000003", &target_b, 0x83, t0 + 30);
+        let claimed_unk = match store
+            .claim_next_delivery_batch(&target_b.instance_id, Some(&unk_id), t0 + 31)
+            .unwrap()
+        {
+            QueueBatchClaimResult::Claimed { items, .. } => items,
+            other => panic!("expected claimed unknown item: {other:?}"),
+        };
+        store
+            .finish_queue_batch_unknown_and_pause_target(
+                &claimed_unk,
+                ExecutionState::Unknown,
+                Some("ack_lost"),
+                "ack lost",
+                &[r#"{"receipt":false}"#.to_string()],
+                &[None],
+                false,
+                t0 + 32,
+            )
+            .unwrap();
+
+        // Keep `store` open inside a second block OR drop after persisting non-empty WAL!
+        // Note: SQLite checkpoints WAL on clean last connection close unless another reader holds
+        // it or we snapshot/restore the raw DB + non-empty WAL bytes to simulate an offline crash/
+        // uncheckpointed WAL on disk! Copy the uncheckpointed bytes now, then restore after drop.
+        let db_path = sb.state_dir.join("state.sqlite3");
+        let wal_path = sb.state_dir.join("state.sqlite3-wal");
+        let db_snap = fs::read(&db_path).unwrap();
+        let wal_snap = fs::read(&wal_path).unwrap();
+        assert!(!wal_snap.is_empty(), "WAL must be non-empty before close");
+        drop(store);
+        fs::write(&db_path, &db_snap).unwrap();
+        fs::write(&wal_path, &wal_snap).unwrap();
+        let shm_path = sb.state_dir.join("state.sqlite3-shm");
+        if shm_path.exists() {
+            let _ = fs::remove_file(&shm_path);
+        }
+    }
+
+    // 2. Snapshot EVERY file (path, len, mtime, bytes) under `sb.home_dir`, `sb.state_dir`,
+    //    `sb.config_dir`, and create a `0555` READ-ONLY `TMPDIR` so ANY write to `TMPDIR` fails!
+    fn snapshot_tree_with_bytes(
+        root: &Path,
+    ) -> BTreeMap<PathBuf, (u64, std::time::SystemTime, Vec<u8>)> {
+        let mut out = BTreeMap::new();
+        fn walk(dir: &Path, out: &mut BTreeMap<PathBuf, (u64, std::time::SystemTime, Vec<u8>)>) {
+            let Ok(rd) = fs::read_dir(dir) else {
+                return;
+            };
+            for ent in rd.flatten() {
+                let p = ent.path();
+                let m = fs::symlink_metadata(&p).unwrap();
+                if m.file_type().is_dir() {
+                    walk(&p, out);
+                } else if m.file_type().is_file() {
+                    out.insert(p.clone(), (m.len(), m.modified().unwrap(), fs::read(&p).unwrap()));
+                }
+            }
+        }
+        walk(root, &mut out);
+        out
+    }
+
+    let ro_tmp = TempDir::new().unwrap();
+    fs::set_permissions(ro_tmp.path(), Permissions::from_mode(0o555)).unwrap();
+    let ro_tmp_mtime_before = fs::metadata(ro_tmp.path()).unwrap().modified().unwrap();
+
+    let before_home = snapshot_tree_with_bytes(&sb.home_dir);
+    let before_state = snapshot_tree_with_bytes(&sb.state_dir);
+    let before_config = snapshot_tree_with_bytes(&sb.config_dir);
+    assert!(
+        sb.state_dir.join("state.sqlite3-wal").metadata().unwrap().len() > 0,
+        "offline WAL must be non-empty before uninstall --dry-run"
+    );
+
+    // 3. Run BOTH `patmat uninstall --dry-run --json` (default pause-guard on active work) AND
+    //    `patmat uninstall --dry-run --continue-with-active-work --json` with NO daemon running
+    //    and `TMPDIR` set to `0555`!
+    let mut cmd = sb.cmd(&["uninstall", "--dry-run", "--json"]);
+    cmd.env("TMPDIR", ro_tmp.path())
+        .env("TEMP", ro_tmp.path())
+        .env("TMP", ro_tmp.path())
+        .env("PATMAT_HOME", &sb.home_dir);
+    let out = cmd.output().unwrap();
+
+    let mut cmd_cont = sb.cmd(&[
+        "uninstall",
+        "--dry-run",
+        "--continue-with-active-work",
+        "--json",
+    ]);
+    cmd_cont
+        .env("TMPDIR", ro_tmp.path())
+        .env("TEMP", ro_tmp.path())
+        .env("TMP", ro_tmp.path())
+        .env("PATMAT_HOME", &sb.home_dir);
+    let out_cont = cmd_cont.output().unwrap();
+
+    // Capture post-run snapshots BEFORE restoring `ro_tmp` permissions for TempDir cleanup.
+    let after_home = snapshot_tree_with_bytes(&sb.home_dir);
+    let after_state = snapshot_tree_with_bytes(&sb.state_dir);
+    let after_config = snapshot_tree_with_bytes(&sb.config_dir);
+    let ro_tmp_entries: Vec<_> = fs::read_dir(ro_tmp.path()).unwrap().collect();
+    let ro_tmp_mtime_after = fs::metadata(ro_tmp.path()).unwrap().modified().unwrap();
+    fs::set_permissions(ro_tmp.path(), Permissions::from_mode(0o755)).unwrap();
+
+    // Default `--dry-run` pauses on active work (exit 1, `pause_enforced: true`) while still
+    // surfacing the exact in-memory WAL inventory.
+    assert_eq!(out.status.code(), Some(1));
+    let doc = parse_json_stdout(&out);
+    assert_eq!(doc["data"]["uninstall_impact"]["pause_enforced"], true);
+    let work = &doc["data"]["uninstall_impact"]["work"];
+    assert_eq!(work["source"], "readonly_store_wal_memory+exec_handles");
+    assert_eq!(work["running_count"], 1, "expected 1 running task from WAL: {doc}");
+    assert_eq!(work["queued_count"], 1, "expected 1 queued task from WAL: {doc}");
+    assert_eq!(
+        work["delivery_unknown_count"], 1,
+        "expected 1 delivery_unknown task from WAL: {doc}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains(SECRET_BODY_CANARY),
+        "uninstall --dry-run must never leak message bodies"
+    );
+
+    // `--dry-run --continue-with-active-work` succeeds (exit 0) with the same exact WAL inventory.
+    assert!(
+        out_cont.status.success(),
+        "uninstall --dry-run --continue-with-active-work failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_cont.stdout),
+        String::from_utf8_lossy(&out_cont.stderr)
+    );
+    let doc_cont = parse_json_stdout(&out_cont);
+    assert_eq!(doc_cont["ok"], true);
+    let work_cont = &doc_cont["data"]["uninstall_impact"]["work"];
+    assert_eq!(work_cont["source"], "readonly_store_wal_memory+exec_handles");
+    assert_eq!(work_cont["running_count"], 1);
+    assert_eq!(work_cont["queued_count"], 1);
+    assert_eq!(work_cont["delivery_unknown_count"], 1);
+    assert!(
+        !String::from_utf8_lossy(&out_cont.stdout).contains(SECRET_BODY_CANARY),
+        "uninstall --dry-run --continue-with-active-work must never leak message bodies"
+    );
+
+    // Strictly ZERO writes in PATMAT_HOME, PATMAT_STATE_DIR, PATMAT_CONFIG_DIR, AND TMPDIR!
+    assert_eq!(before_home, after_home, "PATMAT_HOME must have ZERO writes on --dry-run");
+    assert_eq!(before_state, after_state, "PATMAT_STATE_DIR must have ZERO writes on --dry-run");
+    assert_eq!(before_config, after_config, "PATMAT_CONFIG_DIR must have ZERO writes on --dry-run");
+    assert!(ro_tmp_entries.is_empty(), "TMPDIR must remain 100% empty on --dry-run");
+    assert_eq!(ro_tmp_mtime_before, ro_tmp_mtime_after, "TMPDIR mtime must not change");
+    assert!(
+        !sb.socket_path.exists(),
+        "uninstall --dry-run must NEVER wake the stopped daemon"
+    );
+}

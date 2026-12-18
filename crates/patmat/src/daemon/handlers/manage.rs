@@ -463,9 +463,12 @@ impl ManagementRuntime {
             .with_stage("auth"));
         }
 
-        // Special Q21 L1941 + #43 allowance: the single bounded wait immediately following an
-        // authorized `ask` or `send` on the SAME connection for the SAME admitted ask ID.
-        if verb == "result" && matches!(grant.verb.as_str(), "ask" | "send") && grant.consumed {
+        // Special Q21 L1941 + #36 + #43 allowance: the single bounded wait immediately following an
+        // authorized `ask`, `send`, or `start` on the SAME connection for the SAME admitted ask ID.
+        if verb == "result"
+            && matches!(grant.verb.as_str(), "ask" | "send" | "start")
+            && grant.consumed
+        {
             if !grant.wait_consumed
                 && wait_ask_id.is_some()
                 && grant.allowed_wait_ask_id.as_deref() == wait_ask_id
@@ -680,6 +683,112 @@ fn cli_verb_for_operation(op: ManagementOperation) -> &'static str {
     }
 }
 
+fn subagent_cli_session_err(host: Option<HostKind>) -> PatmatError {
+    let mut err = PatmatError::new(
+        ErrorCode::NotAuthorized,
+        "sub-agents cannot open or inherit a CLI management session (ADR 0005 / ADR 0006)",
+    )
+    .with_stage("auth");
+    if let Some(h) = host {
+        err = err.with_host(h.as_str());
+    }
+    err
+}
+
+fn matches_caller_ancestry(peer: PeerCreds, binding: &CliProcessBinding, sub_pid: i32) -> bool {
+    if sub_pid <= 1 {
+        return false;
+    }
+    let peer_match = peer
+        .pid
+        .is_some_and(|p| is_process_descendant(p as i32, sub_pid));
+    let parent_match = is_process_descendant(binding.bound_pid as i32, sub_pid);
+    peer_match || parent_match
+}
+
+fn extract_hc_terminal_live_pids(raw: &Value) -> Vec<i32> {
+    let mut pids = Vec::new();
+    for cand in [
+        raw.get("program")
+            .and_then(|p| p.get("pid"))
+            .and_then(Value::as_i64),
+        raw.get("foreground")
+            .and_then(|f| f.get("pid"))
+            .and_then(Value::as_i64),
+        raw.get("pid").and_then(Value::as_i64),
+    ] {
+        if let Some(p) = cand.filter(|&v| v > 1 && v <= i64::from(i32::MAX)) {
+            let pid = p as i32;
+            if !pids.contains(&pid) {
+                pids.push(pid);
+            }
+        }
+    }
+    pids
+}
+
+fn pane_is_active_subagent_in_store(
+    store: &patmat_store::Store,
+    host: HostKind,
+    session_id_hint: Option<&str>,
+    pane_id: &str,
+) -> bool {
+    if store
+        .find_unreleased_subagent_reservation_for_caller(None, session_id_hint, pane_id)
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return true;
+    }
+    if let Some(sid) = session_id_hint {
+        if let Ok(Some(inst)) = store.get_live_instance_on_pane(sid, pane_id) {
+            if store
+                .get_spawn_relation_any(&inst.instance_id)
+                .ok()
+                .flatten()
+                .is_some()
+                || store
+                    .has_unreleased_subagent_reservation_for_instance(&inst.instance_id)
+                    .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    if let Ok(sessions) = store.list_workspace_sessions() {
+        for sess in sessions.into_iter().filter(|s| s.host == host) {
+            if store
+                .find_unreleased_subagent_reservation_for_caller(
+                    None,
+                    Some(&sess.session_id),
+                    pane_id,
+                )
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                return true;
+            }
+            if let Ok(Some(inst)) = store.get_live_instance_on_pane(&sess.session_id, pane_id) {
+                if store
+                    .get_spawn_relation_any(&inst.instance_id)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                    || store
+                        .has_unreleased_subagent_reservation_for_instance(&inst.instance_id)
+                        .unwrap_or(false)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Inspect active sub-agent instances in SQLite plus optional host caller claims to guarantee a
 /// sub-agent can NEVER start or inherit a continuous CLI management session (Issue #35 AC3), and
 /// return the verified live Main Agent instance when running inside `herdr` or `hc`.
@@ -690,29 +799,78 @@ fn verify_cli_not_subagent_and_bind_host(
     binding: &CliProcessBinding,
     now_ms: i64,
 ) -> Result<Option<BoundHostMainAgent>, PatmatError> {
-    // 1. Even if a sub-agent strips HERDR_*/HC_* env vars, check if peer or bound parent descends
-    //    from any live sub-agent PID recorded in SQLite.
+    // 1. Even if a sub-agent strips ALL HERDR_*/HC_* env vars, check if peer or bound parent
+    //    descends from any live sub-agent PID recorded in SQLite (active `spawn_relations` +
+    //    unreleased `spawn_reservations`) or live `hc` sub-agent terminal PIDs (`program.pid`,
+    //    `foreground.pid`, `pid`).
+    let mut hc_subagent_addrs: Vec<HostAddress> = Vec::new();
     {
         let store = state.store();
         if let Ok(sessions) = store.list_workspace_sessions() {
             for sess in sessions {
+                let ws = WorkspaceSession {
+                    host: sess.host,
+                    session_name: sess.session_name.clone(),
+                    endpoint: sess.endpoint.clone(),
+                    host_generation: sess.host_generation.clone(),
+                };
                 if let Ok(rels) = store.list_active_spawn_relations_in_session(&sess.session_id) {
                     for (_rel, child_inst) in rels {
                         if let Some(sub_pid) = extract_pid_from_incarnation(
                             &child_inst.incarnation_kind,
                             &child_inst.incarnation_value,
                         ) {
-                            let peer_match = peer
-                                .pid
-                                .is_some_and(|p| is_process_descendant(p as i32, sub_pid));
-                            let parent_match =
-                                is_process_descendant(binding.bound_pid as i32, sub_pid);
-                            if peer_match || parent_match {
-                                return Err(PatmatError::new(
-                                    ErrorCode::NotAuthorized,
-                                    "sub-agents cannot open or inherit a CLI management session (ADR 0005 / ADR 0006)",
-                                )
-                                .with_stage("auth"));
+                            if matches_caller_ancestry(peer, binding, sub_pid) {
+                                return Err(subagent_cli_session_err(Some(sess.host)));
+                            }
+                        }
+                        if sess.host == HostKind::Hc {
+                            hc_subagent_addrs.push(HostAddress {
+                                session: ws.clone(),
+                                pane_id: child_inst.pane_id,
+                            });
+                        }
+                    }
+                }
+                if let Ok(mut stmt) = store.connection().prepare(
+                    "SELECT sr.pane_id, i.incarnation_kind, i.incarnation_value
+                     FROM spawn_reservations sr
+                     LEFT JOIN instances i
+                       ON i.instance_id = sr.child_instance_id AND i.ended_at IS NULL
+                     WHERE sr.session_id = ?1
+                       AND sr.released_at IS NULL",
+                ) {
+                    if let Ok(rows) = stmt.query_map([&sess.session_id], |row| {
+                        Ok((
+                            row.get::<_, Option<String>>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    }) {
+                        for row in rows.flatten() {
+                            let (pane_opt, inc_kind_opt, inc_val_opt) = row;
+                            if let (Some(k), Some(v)) =
+                                (inc_kind_opt.as_deref(), inc_val_opt.as_deref())
+                            {
+                                if let Some(sub_pid) = extract_pid_from_incarnation(k, v) {
+                                    if matches_caller_ancestry(peer, binding, sub_pid) {
+                                        return Err(subagent_cli_session_err(Some(sess.host)));
+                                    }
+                                }
+                            }
+                            if sess.host == HostKind::Hc {
+                                if let Some(pane_id) = pane_opt.filter(|s| !s.is_empty()) {
+                                    if !hc_subagent_addrs.iter().any(|a| {
+                                        a.pane_id == pane_id
+                                            && a.session.endpoint == ws.endpoint
+                                            && a.session.host_generation == ws.host_generation
+                                    }) {
+                                        hc_subagent_addrs.push(HostAddress {
+                                            session: ws.clone(),
+                                            pane_id,
+                                        });
+                                    }
+                                }
                             }
                         }
                     }
@@ -720,27 +878,68 @@ fn verify_cli_not_subagent_and_bind_host(
             }
         }
     }
+    if !hc_subagent_addrs.is_empty() {
+        let hc_adapter = state.adapter(HostKind::Hc);
+        for addr in hc_subagent_addrs {
+            if let Ok(live_term) = hc_adapter.inspect(&addr, now_ms) {
+                for live_pid in extract_hc_terminal_live_pids(&live_term.raw) {
+                    if matches_caller_ancestry(peer, binding, live_pid) {
+                        return Err(subagent_cli_session_err(Some(HostKind::Hc)));
+                    }
+                }
+            }
+        }
+    }
 
     // 2. When host caller env hints are present (herdr or hc), verify the live instance against
-    //    the host adapter and SQLite: reject sub-agents, bind live Main Agents.
+    //    the host adapter and SQLite: reject sub-agents, bind live Main Agents, and FAIL CLOSED
+    //    (NEVER `Ok(None)`) when host env claims are stripped, tampered, or unverifiable!
     let Some(claims) = caller_opt.filter(|c| c.host.is_some()) else {
         return Ok(None);
     };
     let Some(host_kind) = claims.host else {
         return Ok(None);
     };
+    if let Some(claimed_pane) = claims.pane_id.as_deref().filter(|s| !s.is_empty()) {
+        let store = state.store();
+        if pane_is_active_subagent_in_store(&store, host_kind, None, claimed_pane) {
+            return Err(subagent_cli_session_err(Some(host_kind)));
+        }
+    } else {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "incomplete {} host caller environment (missing pane/terminal ID); cannot verify caller is not a sub-agent — fall back to per-operation authentication",
+                host_kind.as_str()
+            ),
+        )
+        .with_stage("auth")
+        .with_host(host_kind.as_str()));
+    }
+
     let adapter = state.adapter(host_kind);
-    let Ok(caller_ev) = adapter.identify_caller(claims, peer.pid, now_ms) else {
-        return Ok(None);
-    };
+    let caller_ev = adapter.identify_caller(claims, peer.pid, now_ms).map_err(|e| {
+        PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "cannot verify {} host caller identity for CLI management session ({}); fall back to per-operation authentication",
+                host_kind.as_str(),
+                e.message
+            ),
+        )
+        .with_stage("auth")
+        .with_host(host_kind.as_str())
+    })?;
     let Some(pane_id) = caller_ev.pane_id.as_deref() else {
-        return Ok(None);
-    };
-    let Some(agent) = caller_ev.agent.as_ref() else {
-        return Ok(None);
-    };
-    let Some(inc) = agent.incarnation.as_ref() else {
-        return Ok(None);
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "host {} did not confirm a caller pane/terminal ID; fall back to per-operation authentication",
+                host_kind.as_str()
+            ),
+        )
+        .with_stage("auth")
+        .with_host(host_kind.as_str()));
     };
 
     let store = state.store();
@@ -752,19 +951,47 @@ fn verify_cli_not_subagent_and_bind_host(
         )
         .ok()
         .flatten();
-    let Some(session_id) = sess_id_opt else {
-        return Ok(None);
+    if pane_is_active_subagent_in_store(&store, host_kind, sess_id_opt.as_deref(), pane_id) {
+        return Err(subagent_cli_session_err(Some(host_kind)));
+    }
+
+    let (Some(agent), Some(session_id)) = (caller_ev.agent.as_ref(), sess_id_opt) else {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "cannot bind continuous CLI management session to an unverified {} host instance; fall back to per-operation authentication",
+                host_kind.as_str()
+            ),
+        )
+        .with_stage("auth")
+        .with_host(host_kind.as_str()));
     };
-    let inst_opt = store
+    let Some(inc) = agent.incarnation.as_ref() else {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "host {} caller incarnation is unverified; fall back to per-operation authentication",
+                host_kind.as_str()
+            ),
+        )
+        .with_stage("auth")
+        .with_host(host_kind.as_str()));
+    };
+    let Some(inst) = store
         .get_live_instance_on_pane(&session_id, pane_id)
         .ok()
-        .flatten();
-    let Some(inst) = inst_opt else {
-        return Ok(None);
+        .flatten()
+    else {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "host {} caller pane {pane_id} is not a verified live instance in store; fall back to per-operation authentication",
+                host_kind.as_str()
+            ),
+        )
+        .with_stage("auth")
+        .with_host(host_kind.as_str()));
     };
-    if inst.incarnation_kind != inc.kind || inst.incarnation_value != inc.value {
-        return Ok(None);
-    }
     if store
         .get_spawn_relation_any(&inst.instance_id)
         .ok()
@@ -774,9 +1001,15 @@ fn verify_cli_not_subagent_and_bind_host(
             .has_unreleased_subagent_reservation_for_instance(&inst.instance_id)
             .unwrap_or(false)
     {
+        return Err(subagent_cli_session_err(Some(host_kind)));
+    }
+    if inst.incarnation_kind != inc.kind || inst.incarnation_value != inc.value {
         return Err(PatmatError::new(
-            ErrorCode::NotAuthorized,
-            "sub-agents cannot open or inherit a CLI management session (ADR 0005 / ADR 0006)",
+            ErrorCode::AuthDenied,
+            format!(
+                "host {} caller incarnation mismatch on pane {pane_id}; fall back to per-operation authentication",
+                host_kind.as_str()
+            ),
         )
         .with_stage("auth")
         .with_host(host_kind.as_str()));
@@ -793,25 +1026,38 @@ fn verify_cli_not_subagent_and_bind_host(
 }
 
 fn extract_pid_from_incarnation(kind: &str, value: &str) -> Option<i32> {
-    if matches!(
-        kind,
-        "pid" | "process_pid" | "hc:agent_ancestry_pid" | "herdr:pid"
-    ) {
-        if let Ok(p) = value.parse::<i32>() {
-            if p > 1 {
-                return Some(p);
-            }
-        }
-        // Handle formats like `<pid>:<start_us>`
-        if let Some(prefix) = value.split(':').next() {
-            if let Ok(p) = prefix.parse::<i32>() {
+    match kind {
+        // Real `hc` instances store `incarnation_kind = "process"` (`<pid>:<start_us>` or
+        // `<pid>:<created_ms>`) or `"terminal"` (`<pid>:<created_ms>`), alongside explicit PID kinds.
+        "process" | "terminal" | "pid" | "process_pid" | "hc:agent_ancestry_pid" | "herdr:pid" => {
+            if let Ok(p) = value.parse::<i32>() {
                 if p > 1 {
                     return Some(p);
                 }
             }
+            if let Some(prefix) = value.split(':').next() {
+                if let Ok(p) = prefix.parse::<i32>() {
+                    if p > 1 {
+                        return Some(p);
+                    }
+                }
+            }
+            None
         }
+        // Detached `dsh_acp` bindings store `v1:<transport_gen>:<acp_session_id>:<dsh_pid>:<dsh_start_us>`.
+        "dsh_acp" => {
+            let parts: Vec<&str> = value.split(':').collect();
+            if parts.len() >= 5 && parts[0] == "v1" {
+                if let Ok(p) = parts[parts.len() - 2].parse::<i32>() {
+                    if p > 1 {
+                        return Some(p);
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
     }
-    None
 }
 
 fn verify_bound_host_main_agent_live(state: &DaemonState, bh: &BoundHostMainAgent) -> bool {
@@ -1220,35 +1466,41 @@ pub fn handle_manage_authorize(
                     ..CliManagementSessionInfo::default()
                 },
                 Ok(binding) => {
-                    if verify_cli_not_subagent_and_bind_host(
+                    match verify_cli_not_subagent_and_bind_host(
                         state,
                         peer,
                         caller.as_ref(),
                         &binding,
                         now,
-                    )
-                    .is_err()
-                    {
-                        CliManagementSessionInfo {
-                            active: false,
-                            bound_pid: Some(binding.bound_pid),
-                            bound_executable: Some(
-                                binding.bound_executable.to_string_lossy().into_owned(),
-                            ),
-                            bound_tty: binding.bound_tty,
-                            idle_timeout_ms: CLI_SESSION_IDLE_TIMEOUT_MS,
-                            binding_available: false,
-                            status_reason: Some("subagent_forbidden".to_string()),
-                            ..CliManagementSessionInfo::default()
+                    ) {
+                        Err(e) => {
+                            let reason = if e.code == ErrorCode::NotAuthorized {
+                                "subagent_forbidden"
+                            } else {
+                                "binding_unavailable"
+                            };
+                            CliManagementSessionInfo {
+                                active: false,
+                                bound_pid: Some(binding.bound_pid),
+                                bound_executable: Some(
+                                    binding.bound_executable.to_string_lossy().into_owned(),
+                                ),
+                                bound_tty: binding.bound_tty,
+                                idle_timeout_ms: CLI_SESSION_IDLE_TIMEOUT_MS,
+                                binding_available: false,
+                                status_reason: Some(reason.to_string()),
+                                ..CliManagementSessionInfo::default()
+                            }
                         }
-                    } else {
-                        // Strictly passive read: NEVER modifies `last_activity_ms`.
-                        state.management.inspect_cli_session(
-                            &binding,
-                            peer.uid,
-                            now,
-                            |bh| verify_bound_host_main_agent_live(state, bh),
-                        )
+                        Ok(_) => {
+                            // Strictly passive read: NEVER modifies `last_activity_ms`.
+                            state.management.inspect_cli_session(
+                                &binding,
+                                peer.uid,
+                                now,
+                                |bh| verify_bound_host_main_agent_live(state, bh),
+                            )
+                        }
                     }
                 }
             };
@@ -6169,5 +6421,96 @@ mod tests {
         };
         assert_eq!(err.code, ErrorCode::DaemonStopping);
         assert_eq!(state.active_mutations.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn extract_pid_from_incarnation_supports_real_hc_process_terminal_and_dsh_acp() {
+        assert_eq!(
+            extract_pid_from_incarnation("process", "4242:1700000000000000"),
+            Some(4242)
+        );
+        assert_eq!(
+            extract_pid_from_incarnation("terminal", "5151:1700000000000"),
+            Some(5151)
+        );
+        assert_eq!(
+            extract_pid_from_incarnation("dsh_acp", "v1:3:sess-abc:6262:1700000000123456"),
+            Some(6262)
+        );
+        assert_eq!(
+            extract_pid_from_incarnation("hc:agent_ancestry_pid", "7373:12345"),
+            Some(7373)
+        );
+        assert_eq!(extract_pid_from_incarnation("pid", "8484"), Some(8484));
+        // PID <= 1 (init/kernel) and non-PID incarnations must never match.
+        assert_eq!(extract_pid_from_incarnation("process", "1:1700000000"), None);
+        assert_eq!(extract_pid_from_incarnation("process", "0:1700000000"), None);
+        assert_eq!(
+            extract_pid_from_incarnation("host_session", "33333333-4444-5555-6666-777777777777"),
+            None
+        );
+        assert_eq!(
+            extract_pid_from_incarnation("host_terminal", "term_w1:p2"),
+            None
+        );
+    }
+
+    #[test]
+    fn consume_cli_grant_allows_single_bound_wait_after_start_and_rejects_other_ids() {
+        let mgr = ManagementRuntime::default();
+        let grant_id = "cg_test_start_wait".to_string();
+        mgr.insert_cli_grant(
+            grant_id.clone(),
+            CliGrant {
+                ipc_conn_id: 7,
+                principal_id: "mgr:cli:501".into(),
+                connection_id: "mc_test".into(),
+                conversation_id: "mv_test".into(),
+                verb: "start".into(),
+                args_sha256: "deadbeef".into(),
+                target_summary: Some("herdr/main".into()),
+                expires_at: Instant::now() + Duration::from_secs(60),
+                consumed: false,
+                allowed_wait_ask_id: None,
+                wait_consumed: false,
+            },
+        );
+
+        // 1. First consumption for `start` succeeds.
+        mgr.consume_cli_grant(7, &grant_id, "start", "deadbeef", Some("herdr/main"), None)
+            .expect("initial start grant consumption must succeed");
+
+        // 2. Bind the admitted initial ask_id to the start grant (as `manage_lifecycle.rs` does).
+        mgr.bind_ask_wait_to_grant(&grant_id, "ask_initial_001");
+
+        // 3. Wrong ask_id MUST be rejected.
+        let wrong_err = mgr
+            .consume_cli_grant(7, &grant_id, "result", "ignored", None, Some("ask_other_999"))
+            .unwrap_err();
+        assert_eq!(wrong_err.code, ErrorCode::AuthDenied);
+
+        // 4. Matching bound initial ask_id succeeds ONCE.
+        mgr.consume_cli_grant(
+            7,
+            &grant_id,
+            "result",
+            "ignored",
+            None,
+            Some("ask_initial_001"),
+        )
+        .expect("bound wait after start must succeed under per-op CLI auth");
+
+        // 5. Replaying the bound wait a second time MUST be rejected.
+        let replay_err = mgr
+            .consume_cli_grant(
+                7,
+                &grant_id,
+                "result",
+                "ignored",
+                None,
+                Some("ask_initial_001"),
+            )
+            .unwrap_err();
+        assert_eq!(replay_err.code, ErrorCode::AuthDenied);
     }
 }

@@ -40,6 +40,7 @@ use serde_json::Value;
 use crate::daemon::dsh;
 use crate::daemon::handlers::ask::classify_deliver_err_certainty;
 use crate::daemon::handlers::reply::persisted_to_request_record;
+use crate::daemon::handlers::stop::{HcTransientCheck, check_hc_transient_live};
 use crate::daemon::state::DaemonState;
 use crate::sys::{daemon_now_ms, now_utc_ms};
 
@@ -780,7 +781,10 @@ fn dispatch_batch_under_lock(
     );
 
     // Verify exact incarnation & delivery eligibility (replacement / exit to shell MUST terminate,
-    // NEVER redirecting queued messages to a same-name reopened instance!).
+    // NEVER redirecting queued messages to a same-name reopened instance!). On `hc`, an agent
+    // executing a transient foreground shell command (e.g. `bash`/`zsh`) temporarily reports
+    // `listed: false, incarnation: None`; check `check_hc_transient_live` first so we defer as
+    // busy instead of permanently killing a live target and terminating its queue (#39 AC1/AC4).
     let same_incarnation = fresh_target.incarnation.as_ref().is_some_and(|inc| {
         inc.kind == target_inst.incarnation_kind && inc.value == target_inst.incarnation_value
     });
@@ -790,6 +794,65 @@ fn dispatch_batch_under_lock(
         || fresh_target.kind != target_inst.kind
         || !same_incarnation
     {
+        if head.target_host == HostKind::Hc && !is_dsh && !fresh_target.listed {
+            let expected_inc = Incarnation {
+                kind: target_inst.incarnation_kind.clone(),
+                value: target_inst.incarnation_value.clone(),
+                source: "store".into(),
+            };
+            match check_hc_transient_live(
+                state,
+                adapter,
+                &target_addr,
+                &target_inst.session_id,
+                &target_inst.kind,
+                &expected_inc,
+                &target_inst,
+            ) {
+                HcTransientCheck::ConfirmedTransient => {
+                    let mut store = state.store();
+                    let _ = store.defer_queue_item(
+                        &head.message_id,
+                        false,
+                        DeliveryDeferReason::TargetWorking,
+                        Some("target_working"),
+                        Some(
+                            "Target is running a transient foreground command on hc; deferring delivery.",
+                        ),
+                        false,
+                        now,
+                    );
+                    return DispatchOutcome::Queued {
+                        defer_reason: Some(DeliveryDeferReason::TargetWorking),
+                        last_attempt_at: Some(now),
+                        target_paused_reason: None,
+                        to_brief: format!("{} ({}, working)", head.target_display, target_inst.kind),
+                    };
+                }
+                HcTransientCheck::Unknown => {
+                    let mut store = state.store();
+                    let _ = store.defer_queue_item(
+                        &head.message_id,
+                        false,
+                        DeliveryDeferReason::TargetUnreachable,
+                        Some("host_unavailable"),
+                        Some("Could not verify hc transient live status; deferring delivery."),
+                        false,
+                        now,
+                    );
+                    return DispatchOutcome::Queued {
+                        defer_reason: Some(DeliveryDeferReason::TargetUnreachable),
+                        last_attempt_at: Some(now),
+                        target_paused_reason: None,
+                        to_brief: format!(
+                            "{} ({}, unreachable)",
+                            head.target_display, target_inst.kind
+                        ),
+                    };
+                }
+                HcTransientCheck::NotTransient => {}
+            }
+        }
         let affected = {
             let mut store = state.store();
             store
@@ -1870,13 +1933,48 @@ pub fn verify_unknown_item_live(
     let same_incarnation = fresh.incarnation.as_ref().is_some_and(|inc| {
         inc.kind == inst.incarnation_kind && inc.value == inst.incarnation_value
     });
+    let mut hc_transient_live = false;
     if !fresh.delivery_eligible || fresh.kind != inst.kind || !same_incarnation {
-        input.target_confirmed_gone = true;
-        return evaluate_auto_verification(&input);
+        let is_dsh = dsh::inspect_if_dsh(state, &addr).is_some();
+        if sess.host == HostKind::Hc && !is_dsh && !fresh.listed {
+            let expected_inc = Incarnation {
+                kind: inst.incarnation_kind.clone(),
+                value: inst.incarnation_value.clone(),
+                source: "store".into(),
+            };
+            match check_hc_transient_live(
+                state,
+                adapter,
+                &addr,
+                &inst.session_id,
+                &inst.kind,
+                &expected_inc,
+                &inst,
+            ) {
+                HcTransientCheck::ConfirmedTransient => {
+                    hc_transient_live = true;
+                }
+                HcTransientCheck::Unknown => {
+                    input.host_unreachable = true;
+                    return evaluate_auto_verification(&input);
+                }
+                HcTransientCheck::NotTransient => {
+                    input.target_confirmed_gone = true;
+                    return evaluate_auto_verification(&input);
+                }
+            }
+        } else {
+            input.target_confirmed_gone = true;
+            return evaluate_auto_verification(&input);
+        }
     }
 
     input.original_instance_verified = true;
-    input.observed_status = Some(fresh.status.clone());
+    input.observed_status = Some(if hc_transient_live {
+        "working".to_string()
+    } else {
+        fresh.status.clone()
+    });
     let seq_after = fresh.raw.get("state_change_seq").and_then(Value::as_i64);
     let turn_after = fresh.raw.get("turn").and_then(Value::as_i64);
     input.seq_after = seq_after;
@@ -1898,7 +1996,7 @@ pub fn verify_unknown_item_live(
         instance_id: inst.instance_id.clone(),
         session: ws,
         pane_id: fresh.pane_id.clone(),
-        kind: fresh.kind.clone(),
+        kind: inst.kind.clone(),
         incarnation: fresh.incarnation.clone().unwrap_or(Incarnation {
             kind: inst.incarnation_kind.clone(),
             value: inst.incarnation_value.clone(),

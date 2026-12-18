@@ -20,7 +20,6 @@
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
-use std::ffi::CStr;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
@@ -425,20 +424,9 @@ fn find_fixed_binary(candidates: &[&str]) -> Option<PathBuf> {
     None
 }
 
-/// Resolve the local OS username for `uid` strictly via `getpwuid` (never trusting `$USER`).
+/// Resolve the local OS username for `uid` strictly via thread-safe `getpwuid_r` (never trusting `$USER`).
 pub fn resolve_username_for_uid(uid: u32) -> Option<String> {
-    unsafe {
-        let pw = libc::getpwuid(uid as libc::uid_t);
-        if pw.is_null() || (*pw).pw_name.is_null() {
-            return None;
-        }
-        let s = CStr::from_ptr((*pw).pw_name).to_str().ok()?.trim();
-        if s.is_empty() || s.contains('\0') {
-            None
-        } else {
-            Some(s.to_string())
-        }
-    }
+    crate::paths::passwd_username_for_uid(uid)
 }
 
 /// Probe Linux host authentication capabilities strictly read-only.

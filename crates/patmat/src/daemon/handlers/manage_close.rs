@@ -452,24 +452,30 @@ enum OwnedChildLiveState {
     IdentityUnverified,
 }
 
-type CloseLockSet = (Vec<Arc<Mutex<()>>>, Vec<(SpawnRelationRecord, InstanceRecord)>);
-
 type ChildCloseAttempt = Result<
     (CloseItemOutcomeKind, bool, Option<String>, String),
     (CloseItemOutcomeKind, String, String),
 >;
 
 /// Acquire sorted per-instance locks for `target_id` and all its currently active owned children,
-/// refreshing the lock set if a child spawned concurrently before locks settled (bounded retries).
-fn acquire_close_lock_set(
+/// looping until the child set stabilizes while holding the locks and passing the LIVE
+/// `MutexGuard`s directly to `f` WITHOUT ever dropping them between child re-query, impact
+/// inspection, and close execution (eliminates the lock-drop TOCTOU gap; ADR 0005 §操作边界).
+fn with_close_lock_set<R>(
     state: &DaemonState,
     target_id: &str,
     is_main_agent: bool,
-) -> Result<CloseLockSet, PatmatError> {
+    f: impl FnOnce(
+        Vec<MutexGuard<'_, ()>>,
+        Vec<(SpawnRelationRecord, InstanceRecord)>,
+    ) -> Result<R, RpcError>,
+) -> Result<R, RpcError> {
     for _ in 0..MAX_LOCK_SET_RETRIES {
         let initial_children = if is_main_agent {
             let store = state.store();
-            store.list_active_owned_children_for_parent(target_id)?
+            store
+                .list_active_owned_children_for_parent(target_id)
+                .map_err(|e| RpcError::application(&e))?
         } else {
             Vec::new()
         };
@@ -491,29 +497,32 @@ fn acquire_close_lock_set(
             .collect();
 
         if !is_main_agent {
-            drop(guards);
-            return Ok((locks, Vec::new()));
+            return f(guards, Vec::new());
         }
 
         let current_children = {
             let store = state.store();
-            store.list_active_owned_children_for_parent(target_id)?
+            store
+                .list_active_owned_children_for_parent(target_id)
+                .map_err(|e| RpcError::application(&e))?
         };
         let covered = current_children
             .iter()
             .all(|(_, ch)| ids.binary_search(&ch.instance_id).is_ok());
-        drop(guards);
         if covered {
-            return Ok((locks, current_children));
+            return f(guards, current_children);
         }
+        drop(guards);
     }
 
-    Err(PatmatError::new(
-        ErrorCode::Busy,
-        "owned sub-agent set changed repeatedly while acquiring close locks; retry shortly.",
-    )
-    .with_stage("close")
-    .with_retry_safe(true))
+    Err(RpcError::application(
+        &PatmatError::new(
+            ErrorCode::Busy,
+            "owned sub-agent set changed repeatedly while acquiring close locks; retry shortly.",
+        )
+        .with_stage("close")
+        .with_retry_safe(true),
+    ))
 }
 
 /// Read screen strictly in memory and return ONLY the zero-text `ScreenAssessment` (dropping raw
@@ -1581,15 +1590,14 @@ pub fn handle_close_agent(
         ));
     }
 
-    // 4. Acquire sorted per-instance locks covering target + all actual owned sub-agents.
-    let (locks, owned_children) =
-        acquire_close_lock_set(state, &target.inst.instance_id, is_main_agent)
-            .map_err(|e| RpcError::application(&e))?;
-    let guards: Vec<MutexGuard<'_, ()>> = locks
-        .iter()
-        .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()))
-        .collect();
-
+    // 4. Acquire sorted per-instance locks covering target + all actual owned sub-agents,
+    //    holding every acquired `MutexGuard` continuously across child stabilization, impact
+    //    inspection, and close execution (zero lock-drop TOCTOU gap).
+    with_close_lock_set(
+        state,
+        &target.inst.instance_id,
+        is_main_agent,
+        |guards, owned_children| {
     // F7: Re-verify desktop pairing & connection still active inside lock.
     caller
         .verify_desktop_still_active(state, "close_agent")
@@ -2400,6 +2408,8 @@ pub fn handle_close_agent(
     }
 
     serde_json::to_value(result).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
+        },
+    )
 }
 
 // ===========================================================================
@@ -3027,5 +3037,214 @@ fn sweep_parent_exits_once(state: &Arc<DaemonState>) {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Barrier;
+
+    fn make_test_daemon_state() -> (tempfile::TempDir, Arc<DaemonState>) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let paths = crate::paths::RuntimePaths {
+            state_dir: state_dir.clone(),
+            config_dir: state_dir.join("config"),
+            backups_dir: state_dir.join("backups"),
+            log_dir: state_dir.join("logs"),
+            credentials_dir: state_dir.join("credentials"),
+            runtime_dir: tmp.path().join("run"),
+            socket_path: tmp.path().join("run/d.sock"),
+            daemon_lock: state_dir.join("daemon.lock"),
+            spawn_lock: state_dir.join("spawn.lock"),
+            uid: crate::paths::effective_uid(),
+            test_mode: true,
+        };
+        let store = patmat_store::Store::open(&state_dir, 1_000).unwrap();
+        let exec_env = patmat_host::process::HostExecEnv::resolve("", None, None, false);
+        let state = Arc::new(DaemonState::new("d_close_test".into(), 1_000, paths, store, exec_env));
+        (tmp, state)
+    }
+
+    fn seed_parent_and_child(
+        state: &DaemonState,
+        session_id: &str,
+        parent_id: &str,
+        child_pane: &str,
+        child_seed: u8,
+        op_id: &str,
+    ) -> InstanceRecord {
+        let mut store = state.store();
+        let child = store
+            .reconcile_instance(
+                session_id,
+                child_pane,
+                "claude",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: format!("child-{child_pane}"),
+                    source: "herdr".into(),
+                },
+                Some(child_pane),
+                1_000 + i64::from(child_seed),
+                || [child_seed; 16],
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "INSERT INTO operations(operation_id, principal_id, method, args_sha256, state, request_id, outcome_json, created_at, updated_at) \
+                 VALUES(?1, ?2, 'spawn', '00', 'completed', NULL, NULL, 1000, 1000)",
+                (op_id, parent_id),
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "INSERT INTO spawn_relations(child_instance_id, parent_instance_id, session_id, operation_id, created_tab_id, created_at, ended_at) \
+                 VALUES(?1, ?2, ?3, ?4, NULL, 1000, NULL)",
+                (&child.instance_id, parent_id, session_id, op_id),
+            )
+            .unwrap();
+        child
+    }
+
+    /// Regression test for Standards #10 (D8):
+    /// 1. When a child spawns concurrently while `parent_lock` is held before `with_close_lock_set`
+    ///    settles, `with_close_lock_set` retries and captures ALL owned children.
+    /// 2. Once `with_close_lock_set` enters its callback, EVERY acquired lock (`parent` + ALL
+    ///    children) stays continuously held with ZERO lock-drop TOCTOU gap, blocking any concurrent
+    ///    spawner trying to acquire `parent_lock` until the close critical section finishes!
+    #[test]
+    fn with_close_lock_set_holds_locks_continuously_across_concurrent_child_spawn() {
+        let (_tmp, state) = make_test_daemon_state();
+        let (sess_id, parent_id) = {
+            let mut store = state.store();
+            let sess = store
+                .upsert_workspace_session(
+                    HostKind::Herdr,
+                    "main",
+                    "/tmp/close-lock-test.sock",
+                    "gen-1",
+                    1_000,
+                    || [0x11; 16],
+                )
+                .unwrap();
+            let parent = store
+                .reconcile_instance(
+                    &sess.session_id,
+                    "w1:p1",
+                    "codex",
+                    &Incarnation {
+                        kind: "host_session".into(),
+                        value: "parent-1".into(),
+                        source: "herdr".into(),
+                    },
+                    Some("lead"),
+                    1_000,
+                    || [0x12; 16],
+                )
+                .unwrap();
+            (sess.session_id, parent.instance_id)
+        };
+        let child1 = seed_parent_and_child(
+            &state,
+            &sess_id,
+            &parent_id,
+            "w1:p2",
+            0x21,
+            "op_close_lock_child_1",
+        );
+
+        // Hold `parent_lock` on a spawner thread while `with_close_lock_set` starts:
+        // spawner inserts `child2` BEFORE releasing `parent_lock`, forcing `with_close_lock_set`
+        // to see `child2` in its re-query, retry, and acquire locks for `[parent, child1, child2]`.
+        let spawner_holding = Arc::new(Barrier::new(2));
+        let state_spawner = Arc::clone(&state);
+        let sess_sp = sess_id.clone();
+        let parent_sp = parent_id.clone();
+        let bar_sp = Arc::clone(&spawner_holding);
+        let spawner1 = thread::spawn(move || {
+            let plock = state_spawner.instance_locks.lock_for(&parent_sp);
+            let _pg = plock.lock().unwrap();
+            bar_sp.wait();
+            // Brief yield so `with_close_lock_set` reads `initial_children = [child1]` and blocks
+            // waiting on `parent_lock`.
+            thread::sleep(Duration::from_millis(40));
+            let c2 = seed_parent_and_child(
+                &state_spawner,
+                &sess_sp,
+                &parent_sp,
+                "w1:p3",
+                0x22,
+                "op_close_lock_child_2",
+            );
+            c2.instance_id
+        });
+
+        spawner_holding.wait();
+
+        // Also prepare a second concurrent spawner that tries to acquire `parent_lock` while
+        // `with_close_lock_set`'s callback is executing — MUST stay blocked until callback drops
+        // `guards`!
+        let callback_entered = Arc::new(Barrier::new(2));
+        let spawner2_acquired = Arc::new(AtomicBool::new(false));
+        let state_sp2 = Arc::clone(&state);
+        let parent_sp2 = parent_id.clone();
+        let bar_cb = Arc::clone(&callback_entered);
+        let acquired_sp2 = Arc::clone(&spawner2_acquired);
+        let spawner2 = thread::spawn(move || {
+            bar_cb.wait();
+            let plock = state_sp2.instance_locks.lock_for(&parent_sp2);
+            let _g = plock.lock().unwrap();
+            acquired_sp2.store(true, Ordering::SeqCst);
+        });
+
+        let observed_children: Vec<String> = with_close_lock_set(&state, &parent_id, true, |guards, children| {
+            // Verify EVERY lock (`parent` + ALL returned children) is CURRENTLY held right now!
+            let p_lock = state.instance_locks.lock_for(&parent_id);
+            assert!(
+                p_lock.try_lock().is_err(),
+                "parent_lock MUST stay continuously held upon entering close callback"
+            );
+            for (_, ch) in &children {
+                let c_lock = state.instance_locks.lock_for(&ch.instance_id);
+                assert!(
+                    c_lock.try_lock().is_err(),
+                    "child lock {} MUST stay continuously held upon entering close callback",
+                    ch.instance_id
+                );
+            }
+            assert_eq!(guards.len(), 1 + children.len());
+
+            // Unblock spawner2 and sleep briefly while holding `guards`: spawner2 MUST stay
+            // blocked (zero TOCTOU gap!).
+            callback_entered.wait();
+            thread::sleep(Duration::from_millis(60));
+            assert!(
+                !spawner2_acquired.load(Ordering::SeqCst),
+                "concurrent child spawner MUST NOT acquire parent_lock before close drops guards"
+            );
+
+            drop(guards);
+            Ok(children.into_iter().map(|(_, ch)| ch.instance_id).collect())
+        })
+        .expect("with_close_lock_set must stabilize and succeed");
+
+        let child2_id = spawner1.join().unwrap();
+        spawner2.join().unwrap();
+        assert!(
+            spawner2_acquired.load(Ordering::SeqCst),
+            "spawner2 must proceed cleanly once close drops guards"
+        );
+        assert!(observed_children.contains(&child1.instance_id));
+        assert!(
+            observed_children.contains(&child2_id),
+            "with_close_lock_set MUST capture concurrently spawned child2: {observed_children:?}"
+        );
+        assert_eq!(observed_children.len(), 2);
     }
 }

@@ -1007,6 +1007,92 @@ fn production_state_dir(uid: u32) -> Result<PathBuf, PatmatError> {
     }
 }
 
+#[cfg(unix)]
+fn lookup_passwd_r_with_init_buf<T>(
+    uid: u32,
+    initial_buf_len: usize,
+    extract: impl FnOnce(&libc::passwd) -> Option<T>,
+) -> Option<T> {
+    const MAX_BUF_LEN: usize = 1024 * 1024;
+    let mut buf_len = initial_buf_len.clamp(1, MAX_BUF_LEN);
+    loop {
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let mut buf: Vec<u8> = vec![0u8; buf_len];
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid as libc::uid_t,
+                &mut pwd,
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == 0 {
+            if result.is_null() {
+                return None;
+            }
+            return extract(&pwd);
+        }
+        let is_erange = rc == libc::ERANGE
+            || (rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ERANGE));
+        if is_erange && buf_len < MAX_BUF_LEN {
+            buf_len = buf_len.saturating_mul(2).min(MAX_BUF_LEN);
+            continue;
+        }
+        return None;
+    }
+}
+
+#[cfg(unix)]
+fn lookup_passwd_r<T>(uid: u32, extract: impl FnOnce(&libc::passwd) -> Option<T>) -> Option<T> {
+    const DEFAULT_BUF_LEN: usize = 1024;
+    const MAX_BUF_LEN: usize = 1024 * 1024;
+    let sys_len = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
+    let init_len = if sys_len > 0 {
+        (sys_len as usize).clamp(DEFAULT_BUF_LEN, MAX_BUF_LEN)
+    } else {
+        DEFAULT_BUF_LEN
+    };
+    lookup_passwd_r_with_init_buf(uid, init_len, extract)
+}
+
+/// Thread-safe POSIX `getpwuid_r` lookup for the local OS user's home directory (`pw_dir`).
+#[cfg(unix)]
+pub(crate) fn passwd_home_dir_for_uid(uid: u32) -> Option<PathBuf> {
+    lookup_passwd_r(uid, |pwd| {
+        if pwd.pw_dir.is_null() {
+            return None;
+        }
+        let bytes = unsafe { std::ffi::CStr::from_ptr(pwd.pw_dir) }.to_bytes();
+        if bytes.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(OsStr::from_bytes(bytes)))
+        }
+    })
+}
+
+/// Thread-safe POSIX `getpwuid_r` lookup for the local OS username (`pw_name`, never trusting `$USER`).
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn passwd_username_for_uid(uid: u32) -> Option<String> {
+    lookup_passwd_r(uid, |pwd| {
+        if pwd.pw_name.is_null() {
+            return None;
+        }
+        let s = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }
+            .to_str()
+            .ok()?
+            .trim();
+        if s.is_empty() || s.contains('\0') {
+            None
+        } else {
+            Some(s.to_string())
+        }
+    })
+}
+
 fn effective_user_home(uid: u32) -> Option<PathBuf> {
     #[cfg(windows)]
     {
@@ -1017,17 +1103,8 @@ fn effective_user_home(uid: u32) -> Option<PathBuf> {
             .map(PathBuf::from)
     }
     #[cfg(unix)]
-    unsafe {
-        let pw = libc::getpwuid(uid as libc::uid_t);
-        if pw.is_null() || (*pw).pw_dir.is_null() {
-            return None;
-        }
-        let cstr = std::ffi::CStr::from_ptr((*pw).pw_dir);
-        let bytes = cstr.to_bytes();
-        if bytes.is_empty() {
-            return None;
-        }
-        Some(PathBuf::from(OsStr::from_bytes(bytes)))
+    {
+        passwd_home_dir_for_uid(uid)
     }
 }
 
@@ -1320,5 +1397,38 @@ mod tests {
             resolve_linux_production_runtime_dir(uid, None),
             PathBuf::from(format!("/tmp/patmat-{uid}"))
         );
+    }
+
+    #[test]
+    fn getpwuid_r_handles_erange_retry_and_concurrent_threads() {
+        let uid = effective_uid();
+        let expected_home = passwd_home_dir_for_uid(uid).expect("current uid must have pw_dir");
+        let expected_user = passwd_username_for_uid(uid).expect("current uid must have pw_name");
+        assert!(!expected_home.as_os_str().is_empty());
+        assert!(!expected_user.is_empty());
+
+        // Start with a tiny 1-byte buffer so ERANGE retry growth loop is deterministically exercised.
+        let retried_home = lookup_passwd_r_with_init_buf(uid, 1, |pwd| {
+            let bytes = unsafe { std::ffi::CStr::from_ptr(pwd.pw_dir) }.to_bytes();
+            Some(PathBuf::from(OsStr::from_bytes(bytes)))
+        })
+        .expect("ERANGE retry must succeed");
+        assert_eq!(retried_home, expected_home);
+
+        // Concurrent multi-threaded lookups must all agree without racing on static buffers.
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let eh = expected_home.clone();
+            let eu = expected_user.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..64 {
+                    assert_eq!(passwd_home_dir_for_uid(uid).as_ref(), Some(&eh));
+                    assert_eq!(passwd_username_for_uid(uid).as_ref(), Some(&eu));
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }

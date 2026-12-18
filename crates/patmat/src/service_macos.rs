@@ -10,11 +10,7 @@
 //!   (`bootout` + `disable`), uninstall (`bootout` + ownership-checked plist removal), status
 //!   (`print`), start (`kickstart`), stop (`SIGTERM` clean exit), and single-instance restart.
 
-#[cfg(unix)]
-use std::ffi::OsStr;
 use std::fs;
-#[cfg(unix)]
-use std::os::unix::ffi::OsStrExt;
 #[cfg(all(unix, any(target_os = "macos", feature = "test-support")))]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -280,18 +276,7 @@ impl LaunchctlRunner for NoopLaunchctlRunner {
 
 #[cfg(unix)]
 fn passwd_home_dir(uid: u32) -> Option<PathBuf> {
-    unsafe {
-        let pw = libc::getpwuid(uid as libc::uid_t);
-        if pw.is_null() || (*pw).pw_dir.is_null() {
-            return None;
-        }
-        let cstr = std::ffi::CStr::from_ptr((*pw).pw_dir);
-        let bytes = cstr.to_bytes();
-        if bytes.is_empty() {
-            return None;
-        }
-        Some(PathBuf::from(OsStr::from_bytes(bytes)))
-    }
+    crate::paths::passwd_home_dir_for_uid(uid)
 }
 
 #[cfg(not(unix))]

@@ -3403,3 +3403,141 @@ fn issue40_ac2_ac4_atomic_concurrency_non_cancellable_states_and_store_commit_fa
     assert_eq!(cu_j["error"]["delivery"], "unknown");
     assert_eq!(cu_j["error"]["retry_safe"], false);
 }
+
+/// Regression test for Spec Review Blocker #2 (D2):
+/// On `hc`, when an agent executes a foreground shell tool (`bash`/`zsh`), `HcAdapter::inspect`
+/// returns `listed: false, identity_verified: false, delivery_eligible: false, incarnation: None`
+/// while `roster_snapshot` preserves it in `transient_live`.
+/// Both `dispatch_batch_under_lock` (must defer as `target_busy`, NEVER terminating the target or
+/// queue!) AND `verify_unknown_item_live` (must NEVER misclassify as `target_gone`!) must honor
+/// `check_hc_transient_live`.
+#[test]
+fn hc_transient_foreground_shell_defers_queue_and_avoids_false_target_gone() {
+    let sb = QueueSandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    sb.seed_herdr_agents(standard_herdr_three());
+
+    // Use the test process's real live PID so `process_start_time_and_ppid` succeeds on `hc`,
+    // matching real `hc` `program.pid` + `transient_live` verification.
+    let live_pid = std::process::id();
+    let make_hc_terms = |t2_fg_name: &str, t2_status_state: &str| {
+        json!([
+            {
+                "address": "t1", "name": "t1", "state": "live", "reported": true, "turn": 1,
+                "pid": 6201, "created_ms": 1700000201000i64, "cwd": "/tmp/web",
+                "foreground": { "name": "claude", "cwd": "/tmp/web" },
+                "status": { "app": "claude", "state": "idle" },
+                "labels": { "patmat.name": "web-hc", "patmat.role": "WebHC" }
+            },
+            {
+                "address": "t2", "name": "t2", "state": "live", "reported": true, "turn": 1,
+                "pid": live_pid, "created_ms": 1700000202000i64, "cwd": "/tmp/api",
+                "program": { "name": "codex", "pid": live_pid },
+                "foreground": { "name": t2_fg_name, "pid": live_pid, "cwd": "/tmp/api" },
+                "status": { "app": "codex", "state": t2_status_state },
+                "labels": { "patmat.name": "api-hc", "patmat.role": "ApiHC" }
+            }
+        ])
+    };
+    sb.seed_hc_terminals(make_hc_terms("codex", "working"));
+    let hc_web_env = [("HC_TERMINAL_ID", "t1")];
+
+    // 1. Enqueue an ask while `api-hc` is `working` -> enters `queued` (`target_busy`).
+    let queued = sb.run_with_stdin(
+        &["ask", "api-hc", "-s", "TransientShell", "--json"],
+        &hc_web_env,
+        "HC_TRANSIENT_SHELL_ASK",
+    );
+    assert_eq!(
+        queued.status.code(),
+        Some(0),
+        "ask to working hc target failed: {}",
+        String::from_utf8_lossy(&queued.stderr)
+    );
+    let qj: Value = serde_json::from_slice(&queued.stdout).unwrap();
+    assert_eq!(qj["data"]["delivery"], "queued");
+    let ask_id = qj["data"]["id"].as_str().unwrap().to_string();
+
+    // 2. Switch `api-hc` to a foreground shell (`bash`) while `program` remains `codex` (same PID).
+    //    Wait across several worker poll ticks (`WORKER_POLL_TEST_MS = 40ms`)!
+    sb.seed_hc_terminals(make_hc_terms("bash", "working"));
+    thread::sleep(Duration::from_millis(260));
+
+    // Target instance MUST remain live (`ended_at IS NULL`) and queued ask MUST stay `queued`
+    // (NOT `ended_target_gone`!). Check via `result --json` so we never run `Store::open` crash
+    // recovery concurrently with the live daemon.
+    let mid_res = sb.run_no_stdin(&["result", &ask_id, "--json"], &hc_web_env);
+    assert_eq!(
+        mid_res.status.code(),
+        Some(0),
+        "result during transient hc shell failed: {}",
+        String::from_utf8_lossy(&mid_res.stderr)
+    );
+    let mid_j: Value = serde_json::from_slice(&mid_res.stdout).unwrap();
+    assert_eq!(
+        mid_j["data"]["delivery"], "queued",
+        "hc foreground shell MUST keep queued ask alive, not kill target: {mid_j}"
+    );
+    assert_eq!(
+        mid_j["data"]["defer_reason"], "target_working",
+        "hc foreground shell MUST defer as target_working: {mid_j}"
+    );
+
+    // 3. Foreground shell completes and `api-hc` returns to `codex` `idle` -> queued ask delivers!
+    sb.seed_hc_terminals(make_hc_terms("codex", "idle"));
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let r = sb.run_no_stdin(&["result", &ask_id, "--json"], &hc_web_env);
+            r.status.success()
+                && serde_json::from_slice::<Value>(&r.stdout)
+                    .ok()
+                    .and_then(|v| v["data"]["delivery"].as_str().map(str::to_string))
+                    .as_deref()
+                    == Some("delivered")
+        }),
+        "queued ask must deliver cleanly once hc foreground shell finishes"
+    );
+    assert!(
+        sb.hc_deliveries()
+            .iter()
+            .any(|d| d["text"].as_str().unwrap_or("").contains("HC_TRANSIENT_SHELL_ASK")),
+        "hc delivery must contain queued ask body"
+    );
+
+    // 4. Verify `verify_unknown_item_live` also preserves transient `hc` foreground shell instead
+    //    of misclassifying it as `target_gone`!
+    fs::write(sb.mock_state.join("hc_send_mode_t2"), "started_false").unwrap();
+    let unk = sb.run_with_stdin(
+        &["ask", "api-hc", "-s", "TransientUnknown", "--json"],
+        &hc_web_env,
+        "HC_TRANSIENT_UNKNOWN_ASK",
+    );
+    assert_eq!(unk.status.code(), Some(7));
+    fs::remove_file(sb.mock_state.join("hc_send_mode_t2")).unwrap();
+    let unk_id = serde_json::from_slice::<Value>(&unk.stdout).unwrap()["error"]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Stop daemon, switch `api-hc` to foreground `bash` (still same live `codex` program PID),
+    // and trigger daemon startup which re-runs `verify_unknown_item_live` on pending unknowns!
+    let _ = sb.run_no_stdin(&["daemon", "stop"], &[]);
+    sb.seed_hc_terminals(make_hc_terms("bash", "working"));
+    let _ = sb.run_no_stdin(&["who", "--json"], &hc_web_env);
+    thread::sleep(Duration::from_millis(250));
+    let _ = sb.run_no_stdin(&["daemon", "stop"], &[]);
+
+    {
+        let store = Store::open(&sb.state_dir, 1_700_000_000_000).unwrap();
+        let res = store
+            .get_delivery_resolution(&unk_id)
+            .unwrap()
+            .expect("delivery_resolution row must exist");
+        assert_ne!(
+            res.auto_check_verdict.as_str(),
+            "target_gone",
+            "verify_unknown_item_live MUST NOT misclassify hc foreground shell as target_gone: {res:?}"
+        );
+    }
+}
