@@ -2502,3 +2502,522 @@ fn ac4_disconnect_unreachable_rebuild_and_concurrent_close_send_cancel_races() {
         assert_eq!(fc_doc["data"]["status"], "impact_changed");
     }
 }
+
+// ---------------------------------------------------------------------------
+// FIX-06 (SPEC-2): Positive evidence required for parent-agent exit cleanup
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fix06_parent_verified_unverified_verified_zero_host_closes() {
+    let sb = CloseSandbox::new("pm06-unv-");
+    fs::write(
+        sb.state_dir.join("test_parent_monitor_config.json"),
+        json!({"poll_interval_ms": 60}).to_string(),
+    )
+    .unwrap();
+
+    // 1. Both verified parents (`herdr` `lead` on `w1:p1`, `hc` `hc-main` on `t1`) spawn children.
+    let sp_h = sb.run_herdr_as(
+        "w1:p1",
+        &["spawn", "claude", "--name", "sub-h-unv", "--no-prompt", "--json"],
+        None,
+    );
+    assert!(
+        sp_h.status.success(),
+        "herdr spawn failed: {}",
+        String::from_utf8_lossy(&sp_h.stderr)
+    );
+    let sp_h_doc = parse_json_stdout(&sp_h);
+    let sub_h_pane = sp_h_doc["data"]["pane_id"].as_str().unwrap().to_string();
+    let sub_h_inst = sp_h_doc["data"]["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let sp_hc = sb.run_hc_as(
+        "t1",
+        &["spawn", "claude", "--name", "sub-hc-unv", "--no-prompt", "--json"],
+        None,
+    );
+    assert!(
+        sp_hc.status.success(),
+        "hc spawn failed: {}",
+        String::from_utf8_lossy(&sp_hc.stderr)
+    );
+    let sp_hc_doc = parse_json_stdout(&sp_hc);
+    let sub_hc_addr = sp_hc_doc["data"]["pane_id"].as_str().unwrap().to_string();
+    let sub_hc_inst = sp_hc_doc["data"]["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2a. First test `herdr` transient loss of `agent_session` (fallback to `host_terminal`) AND
+    //     `hc` unverified (`identity_verified == false`):
+    //    - `herdr`: clear `agent_session` on `w1:p1` (keeping `terminal_id`).
+    //    - `hc`: clear `pid` / `created_ms` on `t1` while keeping `state: "live"`, `reported: true`, `claude`.
+    let orig_herdr_agents = fs::read_to_string(sb.mock_state.join("agents.json")).unwrap();
+    let orig_hc_terms = fs::read_to_string(sb.mock_state.join("terminals.json")).unwrap();
+    {
+        let mut doc: Value = serde_json::from_str(&orig_herdr_agents).unwrap();
+        for a in doc["result"]["agents"].as_array_mut().unwrap() {
+            if a["pane_id"] == "w1:p1" {
+                a["agent_session"] = Value::Null;
+            }
+        }
+        fs::write(sb.mock_state.join("agents.json"), doc.to_string()).unwrap();
+    }
+    {
+        let mut doc: Value = serde_json::from_str(&orig_hc_terms).unwrap();
+        for t in doc["result"]["terminals"].as_array_mut().unwrap() {
+            if t["address"] == "t1" {
+                t["pid"] = Value::Null;
+                t["created_ms"] = Value::Null;
+                t["program"]["pid"] = Value::Null;
+                t["foreground"]["pid"] = Value::Null;
+            }
+        }
+        fs::write(sb.mock_state.join("terminals.json"), doc.to_string()).unwrap();
+    }
+
+    // Let background parent-exit monitor poll multiple cycles AND run `manage who` reconciliation:
+    // ZERO host closes are allowed while parent identity is transiently degraded/unverified!
+    thread::sleep(Duration::from_millis(260));
+    let who_deg = sb.run_manage(&["manage", "who", "--json"], None);
+    assert!(who_deg.status.success());
+    thread::sleep(Duration::from_millis(180));
+    assert_eq!(
+        sb.log_lines("herdr_closes.log").len(),
+        0,
+        "transiently degraded herdr parent (agent_session=null) MUST cause 0 host closes: {:?}",
+        sb.log_lines("herdr_closes.log")
+    );
+
+    // 2b. Now also clear `terminal_id` on `w1:p1` so `herdr` reports `listed == true, identity_verified == false`:
+    {
+        let mut doc: Value =
+            serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
+                .unwrap();
+        for a in doc["result"]["agents"].as_array_mut().unwrap() {
+            if a["pane_id"] == "w1:p1" {
+                a["agent_session"] = Value::Null;
+                a["terminal_id"] = Value::Null;
+            }
+        }
+        fs::write(sb.mock_state.join("agents.json"), doc.to_string()).unwrap();
+    }
+    thread::sleep(Duration::from_millis(260));
+    let who_unv = sb.run_manage(&["manage", "who", "--json"], None);
+    assert!(who_unv.status.success());
+    thread::sleep(Duration::from_millis(180));
+
+    assert_eq!(
+        sb.log_lines("herdr_closes.log").len(),
+        0,
+        "transiently unverified herdr parent (identity_verified=false) MUST cause 0 host closes: {:?}",
+        sb.log_lines("herdr_closes.log")
+    );
+    assert_eq!(
+        sb.log_lines("hc_kills.log").len(),
+        0,
+        "transiently unverified hc parent MUST cause 0 host kills: {:?}",
+        sb.log_lines("hc_kills.log")
+    );
+
+    // 3. Recover BOTH parents back to verified (`verified -> unverified -> verified`).
+    {
+        let mut doc: Value =
+            serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
+                .unwrap();
+        for a in doc["result"]["agents"].as_array_mut().unwrap() {
+            if a["pane_id"] == "w1:p1" {
+                a["terminal_id"] = json!("term_lead_1");
+                a["agent_session"] = json!({
+                    "agent": "claude",
+                    "source": "herdr:claude",
+                    "kind": "id",
+                    "value": "sess-lead-1"
+                });
+            }
+        }
+        fs::write(sb.mock_state.join("agents.json"), doc.to_string()).unwrap();
+    }
+    {
+        let mut doc: Value = serde_json::from_str(
+            &fs::read_to_string(sb.mock_state.join("terminals.json")).unwrap(),
+        )
+        .unwrap();
+        for t in doc["result"]["terminals"].as_array_mut().unwrap() {
+            if t["address"] == "t1" {
+                t["pid"] = json!(4001);
+                t["created_ms"] = json!(1_700_000_001_000i64);
+                t["program"]["pid"] = json!(4001);
+                t["foreground"]["pid"] = json!(4001);
+            }
+        }
+        fs::write(sb.mock_state.join("terminals.json"), doc.to_string()).unwrap();
+    }
+
+    thread::sleep(Duration::from_millis(260));
+    assert_eq!(sb.log_lines("herdr_closes.log").len(), 0);
+    assert_eq!(sb.log_lines("hc_kills.log").len(), 0);
+
+    // Both children remain live on hosts AND un-ended in SQLite!
+    let live_herdr: Value =
+        serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
+            .unwrap();
+    assert!(
+        live_herdr["result"]["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["pane_id"] == sub_h_pane),
+        "herdr child must remain live after verified -> unverified -> verified"
+    );
+    let live_hc: Value =
+        serde_json::from_str(&fs::read_to_string(sb.mock_state.join("terminals.json")).unwrap())
+            .unwrap();
+    assert!(
+        live_hc["result"]["terminals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["address"] == sub_hc_addr && t["state"] == "live"),
+        "hc child must remain live after verified -> unverified -> verified"
+    );
+
+    let store = Store::open(&sb.state_dir, 1_700_000_000_000).unwrap();
+    assert!(store.get_instance(&sub_h_inst).unwrap().unwrap().ended_at.is_none());
+    assert!(store.get_instance(&sub_hc_inst).unwrap().unwrap().ended_at.is_none());
+}
+
+#[test]
+fn fix06_formal_dsh_reconnect_window_none_binding_zero_host_closes() {
+    let sb = CloseSandbox::new("pm06-dsh-");
+
+    // 1. Spawn a real child on `herdr` so it exists in both `agents.json` and SQLite.
+    let sp = sb.run_herdr_as(
+        "w1:p1",
+        &["spawn", "claude", "--name", "dsh-sub", "--no-prompt", "--json"],
+        None,
+    );
+    assert!(
+        sp.status.success(),
+        "spawn dsh-sub failed: {}",
+        String::from_utf8_lossy(&sp.stderr)
+    );
+    let sp_doc = parse_json_stdout(&sp);
+    let child_pane = sp_doc["data"]["pane_id"].as_str().unwrap().to_string();
+    let child_inst = sp_doc["data"]["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Stop daemon and re-parent `dsh-owned-sub` under a formal `dsh` Main Agent (`kind = "dsh"`,
+    // `incarnation_kind = "dsh_acp"`, `pane_id = "w1:p9"`) that currently has NO live ACP binding
+    // in `state.dsh` (simulating the reconnect / deferred-reattach window where `dsh::inspect_if_dsh`
+    // returns `None` while `w1:p9` is not in `herdr` `agents.json` and session `main` is running!).
+    sb.stop_daemon();
+    let dsh_parent_id = {
+        let mut store = Store::open(&sb.state_dir, 1_700_000_000_000).unwrap();
+        let child_rec = store.get_instance(&child_inst).unwrap().unwrap();
+        let dsh_parent = store
+            .reconcile_instance(
+                &child_rec.session_id,
+                "w1:p9",
+                "dsh",
+                &patmat_core::identity::Incarnation {
+                    kind: "dsh_acp".into(),
+                    value: "dsh:1:sess-dsh-reconnect-1".into(),
+                    source: "daemon:dsh_acp".into(),
+                },
+                Some("dsh-parent"),
+                1_700_000_002_000,
+                || [0xD5; 16],
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE spawn_relations SET parent_instance_id = ?1 WHERE child_instance_id = ?2",
+                (&dsh_parent.instance_id, &child_inst),
+            )
+            .unwrap();
+        dsh_parent.instance_id
+    };
+
+    // Enable fast background parent-exit monitor and restart daemon.
+    fs::write(
+        sb.state_dir.join("test_parent_monitor_config.json"),
+        json!({"poll_interval_ms": 60}).to_string(),
+    )
+    .unwrap();
+
+    // Exercise BOTH active-parent background polling (`sweep_parent_exits_once`) AND
+    // reconciliation (`manage who` -> `cleanup_confirmed_exited_parents`).
+    let who1 = sb.run_manage(&["manage", "who", "--json"], None);
+    assert!(who1.status.success());
+    thread::sleep(Duration::from_millis(320));
+
+    assert_eq!(
+        sb.log_lines("herdr_closes.log").len(),
+        0,
+        "formal dsh parent with None ACP binding MUST NOT fall into pane-missing cleanup: {:?}",
+        sb.log_lines("herdr_closes.log")
+    );
+
+    // Even if `dsh_parent` was marked ended in SQLite prior to reattach probing,
+    // `cleanup_confirmed_exited_parents` MUST still treat `dsh::inspect_if_dsh == None`
+    // as `HostUnreachable` and emit ZERO host closes!
+    {
+        let store = Store::open(&sb.state_dir, 1_700_000_000_000).unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE instances SET ended_at = 1700000010000 WHERE instance_id = ?1",
+                [&dsh_parent_id],
+            )
+            .unwrap();
+    }
+    let who2 = sb.run_manage(&["manage", "who", "--json"], None);
+    assert!(who2.status.success());
+    thread::sleep(Duration::from_millis(240));
+
+    assert_eq!(
+        sb.log_lines("herdr_closes.log").len(),
+        0,
+        "ended-row dsh parent with None ACP binding MUST still defer with 0 host closes: {:?}",
+        sb.log_lines("herdr_closes.log")
+    );
+    let agents_doc: Value =
+        serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
+            .unwrap();
+    assert!(
+        agents_doc["result"]["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["pane_id"] == child_pane),
+        "dsh-owned child must remain live during dsh reconnect window"
+    );
+    let store = Store::open(&sb.state_dir, 1_700_000_000_000).unwrap();
+    assert!(store.get_instance(&child_inst).unwrap().unwrap().ended_at.is_none());
+}
+
+#[test]
+fn fix06_verified_replacement_incarnation_reclaims_old_children_without_touching_new_incarnation() {
+    let sb = CloseSandbox::new("pm06-rep-");
+    fs::write(
+        sb.state_dir.join("test_parent_monitor_config.json"),
+        json!({"poll_interval_ms": 60}).to_string(),
+    )
+    .unwrap();
+
+    // 1. Original parent `lead` (`w1:p1`, `sess-lead-1`) spawns owned `old-sub`.
+    let sp = sb.run_herdr_as(
+        "w1:p1",
+        &["spawn", "claude", "--name", "old-sub", "--no-prompt", "--json"],
+        None,
+    );
+    assert!(sp.status.success());
+    let sp_doc = parse_json_stdout(&sp);
+    let old_sub_pane = sp_doc["data"]["pane_id"].as_str().unwrap().to_string();
+    let old_sub_inst = sp_doc["data"]["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let old_lead_inst = {
+        let store = Store::open(&sb.state_dir, 1_700_000_000_000).unwrap();
+        store
+            .get_active_spawn_relation(&old_sub_inst)
+            .unwrap()
+            .unwrap()
+            .parent_instance_id
+    };
+
+    // 2. Replace `w1:p1` IN-PLACE with a reliably verified DIFFERENT incarnation (`sess-lead-2`).
+    sb.add_or_replace_herdr_agent("w1:p1", "lead-v2", "sess-lead-2", "term_lead_2", "idle");
+
+    // 3. Background monitor MUST detect the verified replacement incarnation and reclaim `old-sub`!
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let agents_doc: Value =
+            serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
+                .unwrap();
+        let old_sub_gone = !agents_doc["result"]["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["pane_id"] == old_sub_pane);
+        let closes = sb.log_lines("herdr_closes.log");
+        let db_finalized = {
+            let store = Store::open(&sb.state_dir, 1_700_000_000_000).unwrap();
+            store
+                .get_instance(&old_sub_inst)
+                .unwrap()
+                .is_some_and(|i| i.ended_at.is_some())
+                && store
+                    .get_instance(&old_lead_inst)
+                    .unwrap()
+                    .is_some_and(|i| i.ended_at.is_some())
+        };
+        if old_sub_gone && !closes.is_empty() && db_finalized {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "verified replacement incarnation did not reclaim old-sub in time! closes={closes:?} old_sub_gone={old_sub_gone} db_finalized={db_finalized}"
+        );
+        thread::sleep(Duration::from_millis(40));
+    }
+
+    // Old parent's pane (`w1:p1` / `tab-1`) MUST NEVER be closed, and the new verified incarnation
+    // on `w1:p1` MUST remain completely untouched!
+    let closes = sb.log_lines("herdr_closes.log");
+    assert!(
+        !closes.iter().any(|c| c.contains("w1:p1") || c.contains("tab-1")),
+        "new incarnation reusing pane w1:p1 MUST NOT be closed: {closes:?}"
+    );
+    let agents_doc: Value =
+        serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
+            .unwrap();
+    assert!(
+        agents_doc["result"]["agents"].as_array().unwrap().iter().any(|a| {
+            a["pane_id"] == "w1:p1" && a["agent_session"]["value"] == "sess-lead-2"
+        }),
+        "new incarnation sess-lead-2 on w1:p1 must stay live: {agents_doc}"
+    );
+
+    // SQLite truth: old parent and old child are ended; spawn_relation ended.
+    {
+        let store = Store::open(&sb.state_dir, 1_700_000_000_000).unwrap();
+        assert!(store.get_instance(&old_lead_inst).unwrap().unwrap().ended_at.is_some());
+        assert!(store.get_instance(&old_sub_inst).unwrap().unwrap().ended_at.is_some());
+        assert!(
+            store
+                .get_active_spawn_relation(&old_sub_inst)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // New incarnation on `w1:p1` can spawn its own fresh child and stays live!
+    let sp_new = sb.run_herdr_as(
+        "w1:p1",
+        &["spawn", "claude", "--name", "new-sub", "--no-prompt", "--json"],
+        None,
+    );
+    assert!(
+        sp_new.status.success(),
+        "new incarnation spawn failed: {}",
+        String::from_utf8_lossy(&sp_new.stderr)
+    );
+    let new_sub_inst = parse_json_stdout(&sp_new)["data"]["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let closes_after_new = sb.log_lines("herdr_closes.log").len();
+    thread::sleep(Duration::from_millis(240));
+    assert_eq!(sb.log_lines("herdr_closes.log").len(), closes_after_new);
+    let store = Store::open(&sb.state_dir, 1_700_000_000_000).unwrap();
+    assert!(store.get_instance(&new_sub_inst).unwrap().unwrap().ended_at.is_none());
+}
+
+#[test]
+fn fix06_authoritative_session_disappearance_reclaims_children() {
+    let sb = CloseSandbox::new("pm06-sess-");
+    fs::write(
+        sb.state_dir.join("test_parent_monitor_config.json"),
+        json!({"poll_interval_ms": 60}).to_string(),
+    )
+    .unwrap();
+
+    // 1. Spawn child under `lead` (`herdr/main`) AND an unrelated child under `hc-main` (`hc/app`).
+    let sp_h = sb.run_herdr_as(
+        "w1:p1",
+        &["spawn", "claude", "--name", "sess-sub", "--no-prompt", "--json"],
+        None,
+    );
+    assert!(sp_h.status.success());
+    let sp_h_doc = parse_json_stdout(&sp_h);
+    let sub_h_inst = sp_h_doc["data"]["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let lead_inst = {
+        let store = Store::open(&sb.state_dir, 1_700_000_000_000).unwrap();
+        store
+            .get_active_spawn_relation(&sub_h_inst)
+            .unwrap()
+            .unwrap()
+            .parent_instance_id
+    };
+
+    let sp_hc = sb.run_hc_as(
+        "t1",
+        &["spawn", "claude", "--name", "hc-other-sub", "--no-prompt", "--json"],
+        None,
+    );
+    assert!(sp_hc.status.success());
+    let hc_other_inst = parse_json_stdout(&sp_hc)["data"]["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Start an active management turn on `sess-sub` and a blocked waiter.
+    let mgmt_send = sb.run_manage(
+        &["manage", "send", "sess-sub", "--json"],
+        Some("active turn before session disappears"),
+    );
+    assert!(
+        mgmt_send.status.success(),
+        "manage send failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&mgmt_send.stdout),
+        String::from_utf8_lossy(&mgmt_send.stderr)
+    );
+    let task_id = parse_json_stdout(&mgmt_send)["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut waiter_cmd = sb.cmd(&["manage", "result", &task_id, "--wait", "10", "--json"]);
+    waiter_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let waiter_start = Instant::now();
+    let waiter_handle = thread::spawn(move || waiter_cmd.output().unwrap());
+    thread::sleep(Duration::from_millis(150));
+
+    // 2. Authoritatively mark `herdr` session `main` disappeared in `sessions.json`!
+    fs::write(
+        sb.mock_state.join("sessions.json"),
+        json!({"sessions": []}).to_string(),
+    )
+    .unwrap();
+
+    // 3. Blocked waiter MUST wake promptly with `exited` and SQLite records MUST be reclaimed!
+    let waiter_out = waiter_handle.join().unwrap();
+    assert!(
+        waiter_start.elapsed() < Duration::from_secs(5),
+        "authoritative session disappearance did not wake waiter in time"
+    );
+    let waiter_doc = parse_json_stdout(&waiter_out);
+    assert_eq!(waiter_doc["data"]["result_availability"], "exited");
+
+    let store = Store::open(&sb.state_dir, 1_700_000_000_000).unwrap();
+    assert!(store.get_instance(&lead_inst).unwrap().unwrap().ended_at.is_some());
+    assert!(store.get_instance(&sub_h_inst).unwrap().unwrap().ended_at.is_some());
+    assert!(
+        store
+            .get_active_spawn_relation(&sub_h_inst)
+            .unwrap()
+            .is_none()
+    );
+    let mt = store.get_managed_turn_by_ask_id(&task_id).unwrap().unwrap();
+    assert_eq!(mt.state, patmat_core::evidence::ManagedTurnState::Closed);
+    assert_eq!(
+        mt.terminal_outcome,
+        Some(patmat_core::evidence::ManagedTurnOutcome::Exited)
+    );
+
+    // Unrelated `hc` session and its sub-agent MUST remain completely untouched!
+    assert_eq!(sb.log_lines("hc_kills.log").len(), 0);
+    assert!(store.get_instance(&hc_other_inst).unwrap().unwrap().ended_at.is_none());
+}

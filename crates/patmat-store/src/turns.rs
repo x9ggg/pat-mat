@@ -1263,8 +1263,9 @@ impl Store {
     }
 
     /// Stage 1 atomic `stop` preparation inside ONE `BEGIN IMMEDIATE` transaction (#29; ADR 0006):
-    /// - Verifies parent-child ownership (`spawn_relations`).
+    /// - Verifies parent-child ownership (`spawn_relations`) and live child instance (`instances`).
     /// - Validates `expected_turn` when provided (never touches a newer turn on stale `--turn N`).
+    /// - Authorizes turn ownership (`asks.from_type`) BEFORE any state mutation.
     /// - Atomically transitions `active -> stopping` (immediately blocking any new `ask` turn).
     /// - Preserves `closed` turns untouched (returns `StopPrepareOutcome::AlreadyClosed`).
     /// - Leaves `awaiting_reply` untouched so the caller can inspect live status before deciding
@@ -1275,6 +1276,36 @@ impl Store {
         parent_instance_id: &str,
         child_label: &str,
         expected_turn: Option<i64>,
+        now_ms: i64,
+    ) -> Result<StopPrepareOutcome, PatmatError> {
+        self.prepare_turn_stop_for_child_with_observation(
+            child_instance_id,
+            parent_instance_id,
+            child_label,
+            expected_turn,
+            false,
+            now_ms,
+        )
+    }
+
+    /// Stage 1 atomic `stop` preparation incorporating a live `child_already_idle` observation
+    /// inside ONE `BEGIN IMMEDIATE` transaction (FIX-07.1 / SPEC-3; #29; #43):
+    /// 1. Verify parent-child ownership (`spawn_relations`).
+    /// 2. Verify live child instance (`instances`) and `expected_turn` / `turn_no`.
+    /// 3. Verify `asks.from_type` BEFORE any `managed_turns` mutation.
+    /// 4. If management-initiated -> return `NotAuthorized` without mutating `state` or `updated_at`.
+    /// 5. If valid parent-owned `active` turn and `child_already_idle` -> atomically transition
+    ///    `active -> awaiting_reply` and commit (caller emits zero `ctrl+c`).
+    /// 6. If valid parent-owned `active` turn and still working -> CAS `active -> stopping`.
+    /// 7. Preserve existing semantics for already `stopping`, `awaiting_reply`, `closed`, or stale
+    ///    `expected_turn`.
+    pub fn prepare_turn_stop_for_child_with_observation(
+        &mut self,
+        child_instance_id: &str,
+        parent_instance_id: &str,
+        child_label: &str,
+        expected_turn: Option<i64>,
+        child_already_idle: bool,
         now_ms: i64,
     ) -> Result<StopPrepareOutcome, PatmatError> {
         if self.schema_version < 2 {
@@ -1294,6 +1325,7 @@ impl Store {
                 )
             })?;
 
+        // 1. Verify parent-child ownership (`spawn_relations`).
         let rel: Option<(String, Option<i64>)> = tx
             .query_row(
                 "SELECT parent_instance_id, ended_at FROM spawn_relations WHERE child_instance_id = ?1",
@@ -1336,6 +1368,32 @@ impl Store {
             )
             .with_stage("state")
             .with_target(child_label));
+        }
+
+        // 2. Verify live child instance & resolve/validate turn number.
+        let inst_ended_at: Option<Option<i64>> = tx
+            .query_row(
+                "SELECT ended_at FROM instances WHERE instance_id = ?1",
+                params![child_instance_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("check child instance in prepare_turn_stop: {e}"),
+                )
+            })?;
+        match inst_ended_at {
+            None | Some(Some(_)) => {
+                return Err(PatmatError::new(
+                    ErrorCode::TargetGone,
+                    format!("sub-agent {child_label} is no longer live."),
+                )
+                .with_stage("state")
+                .with_target(child_label));
+            }
+            Some(None) => {}
         }
 
         let open_turn: Option<ManagedTurnRecord> = tx
@@ -1440,7 +1498,9 @@ impl Store {
                 current_open: open_turn,
             });
         }
-        // #43 AC1: parent MUST NOT stop or interfere with an open management-initiated turn.
+
+        // 3 & 4. Verify `asks.from_type` BEFORE any mutation (#43 AC1 / FIX-07.1 / SPEC-3):
+        //        parent MUST NOT stop or mutate state/updated_at of a management-initiated turn.
         let target_from_type: Option<String> = tx
             .query_row(
                 "SELECT from_type FROM asks WHERE id = ?1",
@@ -1469,6 +1529,19 @@ impl Store {
                 "Inspect status or result with `patmat result --child {child_label}`, or interrupt from a full management entry."
             )));
         }
+        if target_from_type.as_deref() != Some("agent") {
+            return Err(PatmatError::new(
+                ErrorCode::NotAuthorized,
+                format!(
+                    "sub-agent {child_label} turn {} (ask {}) is not a parent-initiated turn; parent cannot stop it.",
+                    target_turn.turn, target_turn.ask_id
+                ),
+            )
+            .with_stage("auth")
+            .with_target(child_label)
+            .with_request_id(&target_turn.ask_id));
+        }
+
         if target_turn.state == ManagedTurnState::AwaitingReply {
             return Ok(StopPrepareOutcome::AwaitingReply(target_turn));
         }
@@ -1479,7 +1552,40 @@ impl Store {
             });
         }
 
-        // Transition `active -> stopping` atomically.
+        // 5. Valid parent-owned `active` turn whose child is already idle on host:
+        //    atomically transition `active -> awaiting_reply` and commit (caller sends zero ctrl+c).
+        if child_already_idle {
+            let changed = mark_turn_awaiting_reply_in_tx(
+                &tx,
+                self.schema_version,
+                &target_turn.ask_id,
+                now_ms,
+            )?;
+            if !changed {
+                return Err(PatmatError::new(
+                    ErrorCode::OperationConflict,
+                    format!(
+                        "managed turn {} for ask {} changed state concurrently while entering awaiting_reply.",
+                        target_turn.turn, target_turn.ask_id
+                    ),
+                )
+                .with_stage("state")
+                .with_target(child_label)
+                .with_request_id(&target_turn.ask_id));
+            }
+            tx.commit().map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("prepare_turn_stop_for_child awaiting_reply commit: {e}"),
+                )
+            })?;
+            let mut awaiting_turn = target_turn;
+            awaiting_turn.state = ManagedTurnState::AwaitingReply;
+            awaiting_turn.updated_at = now_ms;
+            return Ok(StopPrepareOutcome::AwaitingReply(awaiting_turn));
+        }
+
+        // 6. Valid parent-owned `active` turn still working: transition `active -> stopping` atomically.
         let updated = tx
             .execute(
                 "UPDATE managed_turns
@@ -4020,5 +4126,369 @@ mod tests {
         let det_restored = fx.store.get_spawn_reservation(&res_id).unwrap().unwrap();
         assert_eq!(det_restored.record.state, SpawnReservationState::Active);
         assert!(det_restored.record.released_at.is_none());
+    }
+
+    #[test]
+    fn fix07_prepare_turn_stop_with_observation_atomic_auth_and_idle_transition() {
+        use crate::QueueEnqueueMeta;
+        use patmat_core::queue::{QueueMessageKind, QueueOriginClass};
+
+        let mut fx = setup_fixture();
+        let t0 = fx.t0;
+
+        // 1. Admit & claim a management-initiated Turn 1 on `fx.child` (`asks.from_type = 'management'`,
+        //    `managed_turns.state = 'active'`).
+        let meta = QueueEnqueueMeta {
+            message_kind: QueueMessageKind::Ask,
+            origin_class: QueueOriginClass::Management,
+            from_type: "management",
+            from_id: "mgr:cli:test",
+            auth_scope: "management_cli:mgr:cli:test",
+            auth_connection_id: None,
+            auth_conversation_id: None,
+            target_host: HostKind::Herdr,
+            target_session_id: &fx.sess.session_id,
+            target_instance_id: &fx.child.instance_id,
+            target_pane_id: "w1:p3",
+            target_address: "reviewer@w1:p3",
+            target_display: "reviewer",
+            subject: Some("mgmt task"),
+        };
+        let mgmt_ask_id = match fx
+            .store
+            .admit_management_subagent_queue_item(
+                &NewAskParams {
+                    operation_id: "op_81000000000000000000000000000001",
+                    principal_id: "mgr:cli:test",
+                    canonical_args: b"mgmt turn 1",
+                    from_type: "management",
+                    from_id: "mgr:cli:test",
+                    from_connection_id: None,
+                    from_conversation_id: None,
+                    from_address: "management/cli",
+                    from_session_id: None,
+                    from_pane_id: None,
+                    to_instance_id: &fx.child.instance_id,
+                    to_session_id: &fx.sess.session_id,
+                    to_pane_id: "w1:p3",
+                    to_address: "reviewer@w1:p3",
+                    subject: "mgmt task",
+                    subject_source: SubjectSource::Explicit,
+                    body: "management work",
+                    id_prefix: "mgmt",
+                    now_ms: t0 + 95,
+                },
+                &meta,
+                || Ok([0x81; 16]),
+                |id| Ok((format!("[pat&mat ask {id}]"), format!("[pat&mat ask {id}]\nmanagement work"))),
+            )
+            .unwrap()
+        {
+            AskAdmission::Admitted { ask_id, .. } => ask_id,
+            other => panic!("expected Admitted, got {other:?}"),
+        };
+        let claimed_items = match fx
+            .store
+            .claim_next_delivery_batch(&fx.child.instance_id, Some(&mgmt_ask_id), t0 + 98)
+            .unwrap()
+        {
+            crate::QueueBatchClaimResult::Claimed { items, .. } => items,
+            other => panic!("expected Claimed, got {other:?}"),
+        };
+        fx.store
+            .finish_queue_batch_delivered(
+                &claimed_items,
+                ExecutionState::Started,
+                None,
+                &["{}".to_string()],
+                &[None],
+                false,
+                t0 + 100,
+            )
+            .unwrap();
+        let mgmt_before = fx
+            .store
+            .get_managed_turn_by_ask_id(&mgmt_ask_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(mgmt_before.turn, 1);
+        assert_eq!(mgmt_before.state, ManagedTurnState::Active);
+        assert_eq!(mgmt_before.updated_at, t0 + 98);
+
+        // Parent stop on an IDLE management-owned turn (both `expected_turn = None` and `Some(1)`)
+        // AND while working (`child_already_idle = false`) MUST return `NotAuthorized` with
+        // `managed_turns.state` AND `updated_at` completely unchanged!
+        for (exp_turn, idle_flag, ts) in [
+            (None, true, t0 + 150),
+            (Some(1), true, t0 + 160),
+            (None, false, t0 + 170),
+            (Some(1), false, t0 + 180),
+        ] {
+            let err = fx
+                .store
+                .prepare_turn_stop_for_child_with_observation(
+                    &fx.child.instance_id,
+                    &fx.parent.instance_id,
+                    "reviewer",
+                    exp_turn,
+                    idle_flag,
+                    ts,
+                )
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::NotAuthorized);
+            let after = fx
+                .store
+                .get_managed_turn_by_ask_id(&mgmt_ask_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                after.state,
+                ManagedTurnState::Active,
+                "unauthorized stop must not mutate managed_turns.state (exp_turn={exp_turn:?}, idle={idle_flag})"
+            );
+            assert_eq!(
+                after.updated_at, mgmt_before.updated_at,
+                "unauthorized stop must not mutate managed_turns.updated_at (exp_turn={exp_turn:?}, idle={idle_flag})"
+            );
+        }
+
+        // Complete Turn 1 via child reply so Turn 2 can open.
+        let rep1 = fx
+            .store
+            .commit_reply(&CommitReplyParams {
+                operation_id: "op_81000000000000000000000000000002",
+                ask_id: &mgmt_ask_id,
+                canonical_args: b"mgmt reply 1",
+                caller_inst: &fx.child,
+                caller_by_address: "reviewer@w1:p3",
+                explicit_target: None,
+                live_roster: &[],
+                kind: ReplyKind::Answer,
+                body: "mgmt done",
+                now_ms: t0 + 200,
+            })
+            .unwrap();
+        assert!(matches!(rep1, crate::ReplyCommitOutcome::Committed(_)));
+
+        // 2. Open valid parent-initiated Turn 2 (`active`).
+        let parent_ask2 = admit_parent_ask(
+            &mut fx,
+            "op_81000000000000000000000000000003",
+            0x82,
+            "parent turn 2",
+            t0 + 210,
+        )
+        .unwrap();
+        let t2_before = fx
+            .store
+            .get_managed_turn_by_ask_id(&parent_ask2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(t2_before.turn, 2);
+        assert_eq!(t2_before.state, ManagedTurnState::Active);
+        assert_eq!(t2_before.updated_at, t0 + 210);
+
+        // Non-parent caller with `child_already_idle = true` MUST fail `NotParent` without mutating Turn 2!
+        let np_err = fx
+            .store
+            .prepare_turn_stop_for_child_with_observation(
+                &fx.child.instance_id,
+                &fx.peer.instance_id,
+                "reviewer",
+                Some(2),
+                true,
+                t0 + 220,
+            )
+            .unwrap_err();
+        assert_eq!(np_err.code, ErrorCode::NotParent);
+        let t2_after_np = fx
+            .store
+            .get_managed_turn_by_ask_id(&parent_ask2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(t2_after_np.state, ManagedTurnState::Active);
+        assert_eq!(t2_after_np.updated_at, t2_before.updated_at);
+
+        // Stale closed `--turn 1` with `child_already_idle = true` MUST return `AlreadyClosed`
+        // without mutating open Turn 2!
+        let stale = fx
+            .store
+            .prepare_turn_stop_for_child_with_observation(
+                &fx.child.instance_id,
+                &fx.parent.instance_id,
+                "reviewer",
+                Some(1),
+                true,
+                t0 + 225,
+            )
+            .unwrap();
+        assert!(matches!(
+            stale,
+            StopPrepareOutcome::AlreadyClosed {
+                ref turn,
+                current_open: Some(ref open)
+            } if turn.turn == 1 && open.turn == 2
+        ));
+        let t2_after_stale = fx
+            .store
+            .get_managed_turn_by_ask_id(&parent_ask2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(t2_after_stale.state, ManagedTurnState::Active);
+        assert_eq!(t2_after_stale.updated_at, t2_before.updated_at);
+
+        // Mismatched `--turn 99` with `child_already_idle = true` MUST fail `OperationConflict`
+        // without mutating Turn 2!
+        let mismatch = fx
+            .store
+            .prepare_turn_stop_for_child_with_observation(
+                &fx.child.instance_id,
+                &fx.parent.instance_id,
+                "reviewer",
+                Some(99),
+                true,
+                t0 + 228,
+            )
+            .unwrap_err();
+        assert_eq!(mismatch.code, ErrorCode::OperationConflict);
+        let t2_after_mismatch = fx
+            .store
+            .get_managed_turn_by_ask_id(&parent_ask2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(t2_after_mismatch.state, ManagedTurnState::Active);
+        assert_eq!(t2_after_mismatch.updated_at, t2_before.updated_at);
+
+        // Authorized parent stop on IDLE Turn 2 -> atomically transitions `active -> awaiting_reply`!
+        let idle_prep = fx
+            .store
+            .prepare_turn_stop_for_child_with_observation(
+                &fx.child.instance_id,
+                &fx.parent.instance_id,
+                "reviewer",
+                Some(2),
+                true,
+                t0 + 230,
+            )
+            .unwrap();
+        match idle_prep {
+            StopPrepareOutcome::AwaitingReply(mt) => {
+                assert_eq!(mt.ask_id, parent_ask2);
+                assert_eq!(mt.turn, 2);
+                assert_eq!(mt.state, ManagedTurnState::AwaitingReply);
+                assert_eq!(mt.updated_at, t0 + 230);
+            }
+            other => panic!("expected AwaitingReply on idle parent turn, got {other:?}"),
+        }
+        let t2_db = fx
+            .store
+            .get_managed_turn_by_ask_id(&parent_ask2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(t2_db.state, ManagedTurnState::AwaitingReply);
+        assert_eq!(t2_db.updated_at, t0 + 230);
+
+        // Second call when already `awaiting_reply` preserves `updated_at` without extra mutation.
+        let idle_again = fx
+            .store
+            .prepare_turn_stop_for_child_with_observation(
+                &fx.child.instance_id,
+                &fx.parent.instance_id,
+                "reviewer",
+                Some(2),
+                true,
+                t0 + 240,
+            )
+            .unwrap();
+        assert!(matches!(idle_again, StopPrepareOutcome::AwaitingReply(_)));
+        assert_eq!(
+            fx.store
+                .get_managed_turn_by_ask_id(&parent_ask2)
+                .unwrap()
+                .unwrap()
+                .updated_at,
+            t0 + 230
+        );
+
+        // Close Turn 2 via abandon, open Turn 3 (working) -> `child_already_idle = false` CAS to `stopping`,
+        // then repeated call with `child_already_idle = true` preserves `was_already_stopping = true`!
+        let _ = fx
+            .store
+            .abandon_managed_turn(&fx.child.instance_id, &fx.parent.instance_id, "reviewer", 2, t0 + 250)
+            .unwrap();
+        let parent_ask3 = admit_parent_ask(
+            &mut fx,
+            "op_81000000000000000000000000000004",
+            0x83,
+            "parent turn 3",
+            t0 + 260,
+        )
+        .unwrap();
+        let stop3 = fx
+            .store
+            .prepare_turn_stop_for_child_with_observation(
+                &fx.child.instance_id,
+                &fx.parent.instance_id,
+                "reviewer",
+                Some(3),
+                false,
+                t0 + 270,
+            )
+            .unwrap();
+        match stop3 {
+            StopPrepareOutcome::Stopping {
+                turn,
+                was_already_stopping,
+            } => {
+                assert_eq!(turn.ask_id, parent_ask3);
+                assert_eq!(turn.state, ManagedTurnState::Stopping);
+                assert!(!was_already_stopping);
+            }
+            other => panic!("expected Stopping, got {other:?}"),
+        }
+        let stop3_reap = fx
+            .store
+            .prepare_turn_stop_for_child_with_observation(
+                &fx.child.instance_id,
+                &fx.parent.instance_id,
+                "reviewer",
+                Some(3),
+                true,
+                t0 + 280,
+            )
+            .unwrap();
+        match stop3_reap {
+            StopPrepareOutcome::Stopping {
+                turn,
+                was_already_stopping,
+            } => {
+                assert_eq!(turn.ask_id, parent_ask3);
+                assert_eq!(turn.state, ManagedTurnState::Stopping);
+                assert_eq!(turn.updated_at, t0 + 270);
+                assert!(was_already_stopping);
+            }
+            other => panic!("expected already-Stopping, got {other:?}"),
+        }
+
+        // 3. Ended child instance (`instances.ended_at IS NOT NULL`) MUST return `TargetGone`.
+        fx.store
+            .connection()
+            .execute(
+                "UPDATE instances SET ended_at = ?1 WHERE instance_id = ?2",
+                params![t0 + 290, fx.child.instance_id],
+            )
+            .unwrap();
+        let gone_err = fx
+            .store
+            .prepare_turn_stop_for_child_with_observation(
+                &fx.child.instance_id,
+                &fx.parent.instance_id,
+                "reviewer",
+                Some(3),
+                true,
+                t0 + 300,
+            )
+            .unwrap_err();
+        assert_eq!(gone_err.code, ErrorCode::TargetGone);
     }
 }

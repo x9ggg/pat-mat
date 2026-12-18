@@ -3136,3 +3136,180 @@ fn x4_steer_zero_persistence_of_unredacted_host_error_canary_and_wait60_hint() {
         }
     }
 }
+
+#[test]
+fn fix07_stop_on_idle_management_turn_preserves_state_and_valid_idle_parent_turn_sends_zero_ctrl_c()
+{
+    let sb = SteerStopSandbox::new();
+    fs::write(sb.mock_state.join("prompt_marks_working"), "1").unwrap();
+
+    // 1. Parent (`w1:p1`) spawns child (`--no-prompt`), then management CLI starts Turn 1.
+    let sp = sb.run_as(
+        "w1:p1",
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "mgmt-guard",
+            "--no-prompt",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        sp.status.success(),
+        "spawn failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&sp.stdout),
+        String::from_utf8_lossy(&sp.stderr)
+    );
+    let sp_doc = parse_json(&sp);
+    let child_pane = sp_doc["data"]["pane_id"].as_str().unwrap().to_string();
+
+    let mut mgmt_cmd = sb.cmd(&["manage", "send", "mgmt-guard", "--json"]);
+    mgmt_cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut mgmt_child = mgmt_cmd.spawn().unwrap();
+    mgmt_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"management owned task on sub-agent")
+        .unwrap();
+    let mgmt_out = mgmt_child.wait_with_output().unwrap();
+    assert!(
+        mgmt_out.status.success(),
+        "manage send failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&mgmt_out.stdout),
+        String::from_utf8_lossy(&mgmt_out.stderr)
+    );
+    let mgmt_ask_id = parse_json(&mgmt_out)["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Child becomes `idle` on host while management Turn 1 is still `active` in SQLite!
+    sb.set_herdr_agent_status(&child_pane, "idle");
+    let before_mt = {
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
+        store
+            .get_managed_turn_by_ask_id(&mgmt_ask_id)
+            .unwrap()
+            .expect("management managed_turn row must exist")
+    };
+    assert_eq!(before_mt.turn, 1);
+    assert_eq!(before_mt.state, ManagedTurnState::Active);
+
+    // Ensure wall clock strictly advances before unauthorized parent `stop` calls.
+    thread::sleep(Duration::from_millis(25));
+
+    // Parent attempts `stop` (both without `--turn` and with `--turn 1`):
+    // MUST return `not_authorized`, send ZERO interrupts, and leave BOTH
+    // `managed_turns.state` AND `managed_turns.updated_at` completely unchanged!
+    for args in [
+        vec!["stop", "mgmt-guard", "--json"],
+        vec!["stop", "mgmt-guard", "--turn", "1", "--json"],
+    ] {
+        let stop_out = sb.run_as("w1:p1", &args, None);
+        assert_eq!(
+            stop_out.status.code(),
+            Some(9),
+            "parent stop on idle management turn must exit 9 (not_authorized): stdout={} stderr={}",
+            String::from_utf8_lossy(&stop_out.stdout),
+            String::from_utf8_lossy(&stop_out.stderr)
+        );
+        let stop_doc = parse_json(&stop_out);
+        assert_eq!(stop_doc["error"]["code"], "not_authorized");
+
+        let after_mt = {
+            let store = Store::open_readonly(&sb.state_dir).unwrap();
+            store
+                .get_managed_turn_by_ask_id(&mgmt_ask_id)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(
+            after_mt.state,
+            ManagedTurnState::Active,
+            "unauthorized parent stop MUST NOT mutate management turn state to awaiting_reply"
+        );
+        assert_eq!(
+            after_mt.updated_at, before_mt.updated_at,
+            "unauthorized parent stop MUST NOT mutate management turn updated_at"
+        );
+    }
+    assert!(
+        !sb.mock_state.join("interrupts.log").exists(),
+        "unauthorized parent stop on idle management turn must send 0 interrupts"
+    );
+
+    // 2. Child replies to close Turn 1, then parent starts valid Turn 2 (`active`).
+    //    Child goes `idle` without replying -> valid parent `stop` atomically transitions
+    //    `active -> awaiting_reply` with ZERO `ctrl+c`!
+    let rep1 = sb.run_as(
+        &child_pane,
+        &["reply", &mgmt_ask_id, "--json"],
+        Some("management turn complete"),
+    );
+    assert!(
+        rep1.status.success(),
+        "child reply failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&rep1.stdout),
+        String::from_utf8_lossy(&rep1.stderr)
+    );
+
+    let ask2 = sb.run_as(
+        "w1:p1",
+        &["ask", "mgmt-guard", "-s", "parent turn 2", "--json"],
+        Some("parent-owned turn 2"),
+    );
+    assert!(
+        ask2.status.success(),
+        "parent ask turn 2 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&ask2.stdout),
+        String::from_utf8_lossy(&ask2.stderr)
+    );
+    let ask2_id = parse_json(&ask2)["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    sb.set_herdr_agent_status(&child_pane, "idle");
+    let t2_before = {
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
+        store.get_managed_turn_by_ask_id(&ask2_id).unwrap().unwrap()
+    };
+    assert_eq!(t2_before.turn, 2);
+    assert_eq!(t2_before.state, ManagedTurnState::Active);
+
+    thread::sleep(Duration::from_millis(25));
+    let stop2 = sb.run_as("w1:p1", &["stop", "mgmt-guard", "--json"], None);
+    assert_eq!(
+        stop2.status.code(),
+        Some(11),
+        "stop on idle parent turn must return OperationConflict (awaiting_reply): stdout={} stderr={}",
+        String::from_utf8_lossy(&stop2.stdout),
+        String::from_utf8_lossy(&stop2.stderr)
+    );
+    let stop2_doc = parse_json(&stop2);
+    assert_eq!(stop2_doc["error"]["code"], "operation_conflict");
+    assert!(
+        stop2_doc["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("awaiting_reply"),
+        "expected awaiting_reply explanation: {stop2_doc}"
+    );
+    assert!(
+        !sb.mock_state.join("interrupts.log").exists(),
+        "valid parent stop on already-idle turn MUST emit 0 Ctrl+C interrupts"
+    );
+
+    let t2_after = {
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
+        store.get_managed_turn_by_ask_id(&ask2_id).unwrap().unwrap()
+    };
+    assert_eq!(t2_after.state, ManagedTurnState::AwaitingReply);
+    assert!(t2_after.updated_at > t2_before.updated_at);
+}

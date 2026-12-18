@@ -3217,3 +3217,151 @@ fn x3_spawn_initial_prompt_persistence_failures_and_wait_hints() {
 
     sb.stop_daemon();
 }
+
+#[test]
+fn fix07_multiturn_stop_auth_before_idle_sync_and_valid_idle_transition() {
+    let sb = TurnsSandbox::new();
+
+    // 1. Parent (`w1:p1`) spawns child with Turn 1 and child answers Turn 1.
+    let sp = sb.run_as(
+        "w1:p1",
+        &[
+            "spawn",
+            "claude",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "fix07-turn-child",
+            "--prompt",
+            "Turn 1 parent work",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        sp.status.success(),
+        "spawn failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&sp.stdout),
+        String::from_utf8_lossy(&sp.stderr)
+    );
+    let sp_doc: Value = serde_json::from_slice(&sp.stdout).unwrap();
+    let child_pane = sp_doc["data"]["pane_id"].as_str().unwrap().to_string();
+    let ask1_id = sp_doc["data"]["initial_ask_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let rep1 = sb.run_as(
+        &child_pane,
+        &["reply", &ask1_id, "--json"],
+        Some("Turn 1 complete"),
+    );
+    assert!(rep1.status.success());
+
+    // 2. Management CLI starts Turn 2 (`from_type = 'management'`, `state = 'active'`).
+    //    Child stays `idle` in mock `agents.json` (simulating idle child before auto-result/reply).
+    let mgmt_send = sb.run_manage(
+        &["manage", "send", "fix07-turn-child", "--json"],
+        Some("Turn 2 management work"),
+    );
+    assert!(
+        mgmt_send.status.success(),
+        "manage send failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&mgmt_send.stdout),
+        String::from_utf8_lossy(&mgmt_send.stderr)
+    );
+    let mgmt_doc: Value = serde_json::from_slice(&mgmt_send.stdout).unwrap();
+    let ask2_id = mgmt_doc["data"]["id"].as_str().unwrap().to_string();
+
+    let t2_before = {
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
+        store.get_managed_turn_by_ask_id(&ask2_id).unwrap().unwrap()
+    };
+    assert_eq!(t2_before.turn, 2);
+    assert_eq!(t2_before.state, patmat_store::ManagedTurnState::Active);
+
+    thread::sleep(Duration::from_millis(25));
+
+    // Parent attempts `stop` on idle management Turn 2 -> MUST fail `not_authorized`
+    // with BOTH `managed_turns.state` AND `updated_at` untouched and 0 `send-keys`!
+    for args in [
+        vec!["stop", "fix07-turn-child", "--json"],
+        vec!["stop", "fix07-turn-child", "--turn", "2", "--json"],
+    ] {
+        let stop_out = sb.run_as("w1:p1", &args, None);
+        assert_eq!(
+            stop_out.status.code(),
+            Some(9),
+            "expected not_authorized (exit 9): stdout={} stderr={}",
+            String::from_utf8_lossy(&stop_out.stdout),
+            String::from_utf8_lossy(&stop_out.stderr)
+        );
+        let stop_doc: Value = serde_json::from_slice(&stop_out.stdout).unwrap();
+        assert_eq!(stop_doc["error"]["code"], "not_authorized");
+
+        let t2_after = {
+            let store = Store::open_readonly(&sb.state_dir).unwrap();
+            store.get_managed_turn_by_ask_id(&ask2_id).unwrap().unwrap()
+        };
+        assert_eq!(t2_after.state, patmat_store::ManagedTurnState::Active);
+        assert_eq!(t2_after.updated_at, t2_before.updated_at);
+    }
+
+    // 3. Child answers Turn 2; parent starts Turn 3 (`active`), child is `idle` on host.
+    let rep2 = sb.run_as(
+        &child_pane,
+        &["reply", &ask2_id, "--json"],
+        Some("Turn 2 management done"),
+    );
+    assert!(rep2.status.success());
+
+    let ask3 = sb.run_as(
+        "w1:p1",
+        &["ask", "fix07-turn-child", "-s", "Turn 3 parent", "--json"],
+        Some("Turn 3 parent work"),
+    );
+    assert!(ask3.status.success());
+    let ask3_id = serde_json::from_slice::<Value>(&ask3.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let t3_before = {
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
+        store.get_managed_turn_by_ask_id(&ask3_id).unwrap().unwrap()
+    };
+    assert_eq!(t3_before.turn, 3);
+    assert_eq!(t3_before.state, patmat_store::ManagedTurnState::Active);
+
+    thread::sleep(Duration::from_millis(25));
+    let stop3 = sb.run_as(
+        "w1:p1",
+        &["stop", "fix07-turn-child", "--turn", "3", "--json"],
+        None,
+    );
+    assert_eq!(
+        stop3.status.code(),
+        Some(11),
+        "valid idle parent turn stop must exit 11 (operation_conflict/awaiting_reply): stdout={} stderr={}",
+        String::from_utf8_lossy(&stop3.stdout),
+        String::from_utf8_lossy(&stop3.stderr)
+    );
+    let stop3_doc: Value = serde_json::from_slice(&stop3.stdout).unwrap();
+    assert_eq!(stop3_doc["error"]["code"], "operation_conflict");
+
+    let t3_after = {
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
+        store.get_managed_turn_by_ask_id(&ask3_id).unwrap().unwrap()
+    };
+    assert_eq!(t3_after.state, patmat_store::ManagedTurnState::AwaitingReply);
+    assert!(t3_after.updated_at > t3_before.updated_at);
+
+    // Verify ZERO `send-keys` (Ctrl+C) calls occurred across the entire run!
+    let herdr_log = fs::read_to_string(sb.mock_state.join("herdr.log")).unwrap_or_default();
+    assert!(
+        !herdr_log.contains("send-keys"),
+        "expected 0 Ctrl+C interrupts across unauthorized + idle parent stop: {herdr_log}"
+    );
+
+    sb.stop_daemon();
+}
