@@ -2416,10 +2416,98 @@ pub fn handle_close_agent(
 // 2. Confirmed True Parent Exit Detection & Cascade Sub-Agent Cleanup
 // ===========================================================================
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ParentLivenessVerdict {
     StillAlive,
     HostUnreachable,
     ConfirmedExited { session_authoritatively_exited: bool },
+}
+
+/// Classify a live host observation for a parent instance using positive-evidence rules (FIX-06):
+/// - Matching identity (`live_agent_matches_instance`) -> `StillAlive`.
+/// - Pane mismatch or `listed == true` with unverified/missing/degraded incarnation ->
+///   `HostUnreachable` (insufficient evidence; NEVER treat unverified or fallback identity as exit!).
+/// - Unlisted record (e.g. `hc` non-live/exited terminal after transient foreground checks) ->
+///   `ConfirmedExited`.
+/// - Same pane positively hosting a reliably verified DIFFERENT incarnation (different verified
+///   agent kind, or same `incarnation_kind` with different verified value, or `herdr` codex
+///   `v1:<other_tid>:<uuid>`) -> `ConfirmedExited`.
+fn classify_parent_observation(
+    host: HostKind,
+    original: &InstanceRecord,
+    live: &HostAgent,
+) -> ParentLivenessVerdict {
+    if live_agent_matches_instance(host, live, original) {
+        return ParentLivenessVerdict::StillAlive;
+    }
+    if live.pane_id != original.pane_id {
+        return ParentLivenessVerdict::HostUnreachable;
+    }
+    if !live.listed {
+        return ParentLivenessVerdict::ConfirmedExited {
+            session_authoritatively_exited: false,
+        };
+    }
+    if live.identity_verified {
+        if let Some(inc) = live.incarnation.as_ref() {
+            if live.kind != original.kind {
+                return ParentLivenessVerdict::ConfirmedExited {
+                    session_authoritatively_exited: false,
+                };
+            }
+            if inc.kind == original.incarnation_kind && inc.value != original.incarnation_value {
+                return ParentLivenessVerdict::ConfirmedExited {
+                    session_authoritatively_exited: false,
+                };
+            }
+            if host == HostKind::Herdr
+                && original.kind == "codex"
+                && original.incarnation_kind == HERDR_SPAWN_TERMINAL_KIND
+                && inc.kind == "host_session"
+                && inc.source == "herdr:codex"
+            {
+                if let Some(rest) = inc.value.strip_prefix("v1:") {
+                    if let Some((live_tid, _)) = rest.split_once(':') {
+                        if !live_tid.is_empty() && live_tid != original.incarnation_value {
+                            return ParentLivenessVerdict::ConfirmedExited {
+                                session_authoritatively_exited: false,
+                            };
+                        }
+                    }
+                }
+            }
+            // Different incarnation kind on the same agent kind (e.g. transient loss of
+            // `agent_session` falling back to `host_terminal` on `herdr`, or `process` ->
+            // `terminal` on `hc`) does NOT positively prove the original incarnation exited.
+            return ParentLivenessVerdict::HostUnreachable;
+        }
+    }
+    ParentLivenessVerdict::HostUnreachable
+}
+
+/// Classify a transient foreground-shell `hc` observation for a parent terminal when `hc.inspect`
+/// sees `!live.listed`:
+/// - Matching verified transient incarnation -> `StillAlive`.
+/// - Reliably verified DIFFERENT transient incarnation -> `ConfirmedExited`.
+/// - Known transient foreground shell without conflicting incarnation -> conservative defer
+///   (`HostUnreachable`).
+fn classify_hc_transient_parent_observation(
+    original: &InstanceRecord,
+    transient: &patmat_host::TransientLiveAgent,
+) -> ParentLivenessVerdict {
+    if let Some(t_inc) = &transient.incarnation {
+        let kind_matches = transient.kind.as_deref().is_none_or(|k| k == original.kind);
+        if kind_matches
+            && t_inc.kind == original.incarnation_kind
+            && t_inc.value == original.incarnation_value
+        {
+            return ParentLivenessVerdict::StillAlive;
+        }
+        return ParentLivenessVerdict::ConfirmedExited {
+            session_authoritatively_exited: false,
+        };
+    }
+    ParentLivenessVerdict::HostUnreachable
 }
 
 /// Probe a host to verify whether a parent instance is TRULY exited/replaced versus alive or
@@ -2439,6 +2527,8 @@ fn probe_parent_exit_from_host(
 
     // Formal `dsh` Main Agents live in `state.dsh` (augmented over host roster): check ACP
     // binding liveness directly so a live `dsh` parent is NEVER falsely declared exited (#46 AC2).
+    // Explicitly handle `None` so an official `dsh` instance during a reconnect/deferred-reattach
+    // window NEVER falls through to generic host pane-missing cleanup (FIX-06 / SPEC-2).
     if is_dsh_instance(
         state,
         &ws,
@@ -2451,22 +2541,29 @@ fn probe_parent_exit_from_host(
             session: ws.clone(),
             pane_id: parent_inst.pane_id.clone(),
         };
-        if let Some(res) = dsh::inspect_if_dsh(state, &addr) {
-            return match res {
-                Ok(live) if live_agent_matches_instance(parent_sess.host, &live, parent_inst) => {
-                    ParentLivenessVerdict::StillAlive
-                }
-                Ok(_) => ParentLivenessVerdict::ConfirmedExited {
+        return match dsh::inspect_if_dsh(state, &addr) {
+            Some(Ok(live)) => classify_parent_observation(parent_sess.host, parent_inst, &live),
+            Some(Err(e)) if matches!(e.code, ErrorCode::TargetNotFound | ErrorCode::TargetGone) => {
+                ParentLivenessVerdict::ConfirmedExited {
                     session_authoritatively_exited: false,
-                },
-                Err(e) if matches!(e.code, ErrorCode::TargetNotFound | ErrorCode::TargetGone) => {
-                    ParentLivenessVerdict::ConfirmedExited {
-                        session_authoritatively_exited: false,
+                }
+            }
+            Some(Err(_)) => ParentLivenessVerdict::HostUnreachable,
+            None => {
+                if parent_sess.host == HostKind::Herdr {
+                    if let Ok(listing) = state.herdr.list_all_sessions() {
+                        let running_match =
+                            listing.running.iter().any(|s| s.endpoint == ws.endpoint);
+                        if listing.authoritative && !running_match {
+                            return ParentLivenessVerdict::ConfirmedExited {
+                                session_authoritatively_exited: true,
+                            };
+                        }
                     }
                 }
-                Err(_) => ParentLivenessVerdict::HostUnreachable,
-            };
-        }
+                ParentLivenessVerdict::HostUnreachable
+            }
+        };
     }
 
     match parent_sess.host {
@@ -2497,15 +2594,7 @@ fn probe_parent_exit_from_host(
                 pane_id: parent_inst.pane_id.clone(),
             };
             match state.herdr.inspect(&addr, now_utc_ms()) {
-                Ok(live) => {
-                    if live_agent_matches_instance(HostKind::Herdr, &live, parent_inst) {
-                        ParentLivenessVerdict::StillAlive
-                    } else {
-                        ParentLivenessVerdict::ConfirmedExited {
-                            session_authoritatively_exited: false,
-                        }
-                    }
-                }
+                Ok(live) => classify_parent_observation(HostKind::Herdr, parent_inst, &live),
                 Err(e) if matches!(e.code, ErrorCode::TargetNotFound | ErrorCode::TargetGone) => {
                     ParentLivenessVerdict::ConfirmedExited {
                         session_authoritatively_exited: false,
@@ -2546,26 +2635,19 @@ fn probe_parent_exit_from_host(
             };
             match state.hc.inspect(&addr, now_utc_ms()) {
                 Ok(live) => {
-                    if live_agent_matches_instance(HostKind::Hc, &live, parent_inst) {
-                        ParentLivenessVerdict::StillAlive
-                    } else if !live.listed {
-                        // Re-verify not transiently masked behind a foreground command.
-                        if snap
+                    if !live.listed {
+                        if let Some(transient) = snap
                             .transient_live
                             .iter()
-                            .any(|t| t.pane_id == parent_inst.pane_id)
+                            .find(|t| t.pane_id == parent_inst.pane_id)
                         {
-                            ParentLivenessVerdict::StillAlive
-                        } else {
-                            ParentLivenessVerdict::ConfirmedExited {
-                                session_authoritatively_exited: false,
-                            }
-                        }
-                    } else {
-                        ParentLivenessVerdict::ConfirmedExited {
-                            session_authoritatively_exited: false,
+                            return classify_hc_transient_parent_observation(
+                                parent_inst,
+                                transient,
+                            );
                         }
                     }
+                    classify_parent_observation(HostKind::Hc, parent_inst, &live)
                 }
                 Err(e) if matches!(e.code, ErrorCode::TargetNotFound | ErrorCode::TargetGone) => {
                     ParentLivenessVerdict::ConfirmedExited {
@@ -2706,25 +2788,38 @@ fn cleanup_one_confirmed_exited_parent(
             .unwrap_or_default()
     };
 
-    for (rel, child_inst) in owned_children {
+    for (_rel, child_inst) in owned_children {
         if state.is_stopping() {
             break;
         }
         let child_lock = state.instance_locks.lock_for(&child_inst.instance_id);
         let _child_guard = child_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-        // Re-verify active ownership inside lock.
-        let still_owned = {
+        // Re-verify active `spawn_relations` and child instance identity inside child's target lock.
+        let verified_owned = {
             let store = state.store();
-            store
+            let rel_opt = store
                 .get_active_spawn_relation(&child_inst.instance_id)
                 .ok()
-                .flatten()
-                .is_some_and(|r| r.parent_instance_id == parent_inst.instance_id)
+                .flatten();
+            let inst_opt = store.get_instance(&child_inst.instance_id).ok().flatten();
+            match (rel_opt, inst_opt) {
+                (Some(r), Some(inst))
+                    if r.parent_instance_id == parent_inst.instance_id
+                        && r.session_id == parent_sess.session_id
+                        && inst.instance_id == child_inst.instance_id
+                        && inst.pane_id == child_inst.pane_id
+                        && inst.incarnation_kind == child_inst.incarnation_kind
+                        && inst.incarnation_value == child_inst.incarnation_value =>
+                {
+                    Some((r, inst))
+                }
+                _ => None,
+            }
         };
-        if !still_owned {
+        let Some((rel, child_inst)) = verified_owned else {
             continue;
-        }
+        };
 
         let child_is_dsh = is_dsh_instance(
             state,
@@ -2793,10 +2888,16 @@ fn cleanup_one_confirmed_exited_parent(
                                 }
                                 Err(_) => false,
                             }
-                        } else {
+                        } else if live_ch.listed
+                            && live_ch.identity_verified
+                            && live_ch.incarnation.is_some()
+                        {
                             // Replacement instance occupies old child's pane -> leave untouched,
                             // finalize ONLY old child's SQLite records.
                             true
+                        } else {
+                            // Unverified observation -> wait for clarity.
+                            false
                         }
                     }
                     Some(Err(e))
@@ -2888,7 +2989,10 @@ fn cleanup_one_confirmed_exited_parent(
                             }
                             Err(_) => false,
                         }
-                    } else if live_ch.listed && live_ch.identity_verified {
+                    } else if live_ch.listed
+                        && live_ch.identity_verified
+                        && live_ch.incarnation.is_some()
+                    {
                         // Replacement instance occupies old child's pane -> NEVER kill it;
                         // finalize ONLY old child's SQLite records.
                         true
@@ -3246,5 +3350,231 @@ mod tests {
             "with_close_lock_set MUST capture concurrently spawned child2: {observed_children:?}"
         );
         assert_eq!(observed_children.len(), 2);
+    }
+
+    #[test]
+    fn classify_parent_observation_requires_positive_evidence_across_hosts() {
+        let orig = InstanceRecord {
+            instance_id: "inst_01010101010101010101010101010101".into(),
+            session_id: "sess_01010101010101010101010101010101".into(),
+            pane_id: "w1:p1".into(),
+            kind: "claude".into(),
+            incarnation_kind: "host_session".into(),
+            incarnation_value: "sess-lead-1".into(),
+            current_name: Some("lead".into()),
+            first_seen_at: 1_000,
+            last_seen_at: 1_000,
+            ended_at: None,
+        };
+
+        let make_live =
+            |pane_id: &str, kind: &str, listed: bool, verified: bool, inc: Option<Incarnation>| {
+                HostAgent {
+                    pane_id: pane_id.into(),
+                    name: Some("lead".into()),
+                    kind: kind.into(),
+                    status: "idle".into(),
+                    incarnation: inc,
+                    listed,
+                    identity_verified: verified,
+                    delivery_eligible: verified,
+                    raw: json!({}),
+                }
+            };
+
+        // 1. Matching identity -> StillAlive.
+        let matching = make_live(
+            "w1:p1",
+            "claude",
+            true,
+            true,
+            Some(Incarnation {
+                kind: "host_session".into(),
+                value: "sess-lead-1".into(),
+                source: "herdr:claude".into(),
+            }),
+        );
+        assert_eq!(
+            classify_parent_observation(HostKind::Herdr, &orig, &matching),
+            ParentLivenessVerdict::StillAlive
+        );
+
+        // 2. Pane exists with `identity_verified == false` -> HostUnreachable (NEVER ConfirmedExited!).
+        let unverified_same_kind = make_live("w1:p1", "claude", true, false, None);
+        assert_eq!(
+            classify_parent_observation(HostKind::Herdr, &orig, &unverified_same_kind),
+            ParentLivenessVerdict::HostUnreachable
+        );
+        assert_eq!(
+            classify_parent_observation(HostKind::Hc, &orig, &unverified_same_kind),
+            ParentLivenessVerdict::HostUnreachable
+        );
+
+        // 3. Pane exists with `identity_verified == false` even with unverified different kind -> HostUnreachable.
+        let unverified_diff_kind = make_live("w1:p1", "codex", true, false, None);
+        assert_eq!(
+            classify_parent_observation(HostKind::Herdr, &orig, &unverified_diff_kind),
+            ParentLivenessVerdict::HostUnreachable
+        );
+
+        // 4. `identity_verified == true` but missing incarnation payload (insufficient identity info) -> HostUnreachable.
+        let missing_inc = make_live("w1:p1", "claude", true, true, None);
+        assert_eq!(
+            classify_parent_observation(HostKind::Herdr, &orig, &missing_inc),
+            ParentLivenessVerdict::HostUnreachable
+        );
+
+        // 4b. Degraded fallback incarnation kind on same agent kind (`host_session` ->
+        //     `host_terminal` when `herdr` transiently omits `agent_session`) -> HostUnreachable.
+        let degraded_fallback = make_live(
+            "w1:p1",
+            "claude",
+            true,
+            true,
+            Some(Incarnation {
+                kind: "host_terminal".into(),
+                value: "term_lead_1".into(),
+                source: "herdr:terminal_id".into(),
+            }),
+        );
+        assert_eq!(
+            classify_parent_observation(HostKind::Herdr, &orig, &degraded_fallback),
+            ParentLivenessVerdict::HostUnreachable
+        );
+
+        // 5. Same pane shows reliably verified DIFFERENT incarnation -> ConfirmedExited.
+        let replaced_same_kind = make_live(
+            "w1:p1",
+            "claude",
+            true,
+            true,
+            Some(Incarnation {
+                kind: "host_session".into(),
+                value: "sess-lead-2".into(),
+                source: "herdr:claude".into(),
+            }),
+        );
+        assert_eq!(
+            classify_parent_observation(HostKind::Herdr, &orig, &replaced_same_kind),
+            ParentLivenessVerdict::ConfirmedExited {
+                session_authoritatively_exited: false,
+            }
+        );
+
+        // 6. Same pane shows reliably verified DIFFERENT kind + incarnation -> ConfirmedExited.
+        let replaced_diff_kind = make_live(
+            "w1:p1",
+            "codex",
+            true,
+            true,
+            Some(Incarnation {
+                kind: "host_session".into(),
+                value: "v1:term_2:uuid-2".into(),
+                source: "herdr:codex".into(),
+            }),
+        );
+        assert_eq!(
+            classify_parent_observation(HostKind::Herdr, &orig, &replaced_diff_kind),
+            ParentLivenessVerdict::ConfirmedExited {
+                session_authoritatively_exited: false,
+            }
+        );
+
+        // 7. Unlisted record (e.g. exited `hc` terminal after transient check) -> ConfirmedExited.
+        let unlisted = make_live("w1:p1", "claude", false, false, None);
+        assert_eq!(
+            classify_parent_observation(HostKind::Hc, &orig, &unlisted),
+            ParentLivenessVerdict::ConfirmedExited {
+                session_authoritatively_exited: false,
+            }
+        );
+
+        // 8. Pane mismatch (parse/routing anomaly) -> HostUnreachable.
+        let wrong_pane = make_live("w1:p9", "claude", true, true, matching.incarnation.clone());
+        assert_eq!(
+            classify_parent_observation(HostKind::Herdr, &orig, &wrong_pane),
+            ParentLivenessVerdict::HostUnreachable
+        );
+
+        // 9. `hc` transient foreground shell classification.
+        let matching_transient = patmat_host::TransientLiveAgent {
+            pane_id: "w1:p1".into(),
+            kind: Some("claude".into()),
+            incarnation: Some(Incarnation {
+                kind: "host_session".into(),
+                value: "sess-lead-1".into(),
+                source: "hc:program_pid".into(),
+            }),
+            foreground_pid: Some(4001),
+        };
+        assert_eq!(
+            classify_hc_transient_parent_observation(&orig, &matching_transient),
+            ParentLivenessVerdict::StillAlive
+        );
+        let unverified_transient = patmat_host::TransientLiveAgent {
+            pane_id: "w1:p1".into(),
+            kind: None,
+            incarnation: None,
+            foreground_pid: Some(4002),
+        };
+        assert_eq!(
+            classify_hc_transient_parent_observation(&orig, &unverified_transient),
+            ParentLivenessVerdict::HostUnreachable
+        );
+        let replaced_transient = patmat_host::TransientLiveAgent {
+            pane_id: "w1:p1".into(),
+            kind: Some("codex".into()),
+            incarnation: Some(Incarnation {
+                kind: "process".into(),
+                value: "9999:1700000099000".into(),
+                source: "hc:program_pid".into(),
+            }),
+            foreground_pid: Some(9999),
+        };
+        assert_eq!(
+            classify_hc_transient_parent_observation(&orig, &replaced_transient),
+            ParentLivenessVerdict::ConfirmedExited {
+                session_authoritatively_exited: false,
+            }
+        );
+    }
+
+    #[test]
+    fn probe_parent_exit_formal_dsh_none_binding_returns_host_unreachable() {
+        let (_tmp, state) = make_test_daemon_state();
+        for (host, ep, pane, seed) in [
+            (HostKind::Herdr, "/tmp/dsh-none-herdr.sock", "w1:p9", 0x51u8),
+            (HostKind::Hc, "default", "t9", 0x52u8),
+        ] {
+            let (sess, parent) = {
+                let mut store = state.store();
+                let sess = store
+                    .upsert_workspace_session(host, "main", ep, "gen-1", 1_000, || [seed; 16])
+                    .unwrap();
+                let parent = store
+                    .reconcile_instance(
+                        &sess.session_id,
+                        pane,
+                        "dsh",
+                        &Incarnation {
+                            kind: "dsh_acp".into(),
+                            value: format!("dsh:1:sess-dsh-{seed}"),
+                            source: "daemon:dsh_acp".into(),
+                        },
+                        Some("dsh-parent"),
+                        1_000,
+                        || [seed.wrapping_add(1); 16],
+                    )
+                    .unwrap();
+                (sess, parent)
+            };
+            // No live ACP binding in `state.dsh` (`dsh::inspect_if_dsh` returns `None`):
+            // MUST return `HostUnreachable`, NEVER fall through to pane-missing cleanup!
+            assert_eq!(
+                probe_parent_exit_from_host(&state, &sess, &parent),
+                ParentLivenessVerdict::HostUnreachable,
+                "formal dsh parent on {host:?} with None binding must defer as HostUnreachable"
+            );
+        }
     }
 }

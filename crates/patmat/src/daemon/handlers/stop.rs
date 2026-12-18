@@ -1030,28 +1030,22 @@ pub fn handle_stop(
         }
     };
 
-    // 1c. Lazily sync an `active` turn whose child already went idle on the host without replying
-    //     to `awaiting_reply` BEFORE `prepare_turn_stop_for_child`, so `stop` never sends `ctrl+c`
-    //     to an already-idle child or fabricates `interrupted` (ADR 0006 / #29).
+    // 1c. Atomically verify ownership, turn authorization (`asks.from_type`), and idle/working
+    //     transition inside ONE `BEGIN IMMEDIATE` SQLite transaction (FIX-07.1 / SPEC-3; ADR 0006):
+    //     - Unauthorized management-owned turns return `NotAuthorized` without mutating
+    //       `managed_turns.state` or `updated_at`.
+    //     - Valid parent-owned `active` turns whose child already went idle transition atomically
+    //       to `awaiting_reply` (never sending `ctrl+c` or faking `interrupted`).
+    //     - Valid parent-owned `active` turns still working CAS `active -> stopping`.
     let child_already_idle = live_child.status == "idle" || live_child.status == "done";
-    if child_already_idle {
-        let mut store = state.store();
-        if let Ok(Some(open)) = store.get_open_managed_turn(&child_rec.instance_id) {
-            let turn_matches = parsed.args.turn.is_none_or(|t| t == open.turn);
-            if turn_matches && open.state == ManagedTurnState::Active {
-                let _ = store.mark_turn_awaiting_reply(&open.ask_id, now_utc_ms());
-            }
-        }
-    }
-
-    // 1d. Atomically validate turn & transition `active -> stopping` in SQLite (blocking new turns!).
     let prep = {
         let mut store = state.store();
-        store.prepare_turn_stop_for_child(
+        store.prepare_turn_stop_for_child_with_observation(
             &child_rec.instance_id,
             &caller_rec.instance_id,
             target_input,
             parsed.args.turn,
+            child_already_idle,
             now_utc_ms(),
         )
     }
