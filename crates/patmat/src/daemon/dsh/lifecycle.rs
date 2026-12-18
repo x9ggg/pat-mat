@@ -6909,6 +6909,7 @@ fn attach_optional_host(err: PatmatError, host: Option<HostKind>) -> PatmatError
     }
 }
 
+#[cfg(unix)]
 fn validate_private_non_symlink_dir_metadata(
     path: &Path,
     meta: &fs::Metadata,
@@ -6933,40 +6934,32 @@ fn validate_private_non_symlink_dir_metadata(
             host,
         ));
     }
-    #[cfg(unix)]
-    {
-        if meta.uid() != expected_uid {
-            return Err(dsh_fs_error(
-                ErrorCode::AuthDenied,
-                format!(
-                    "{label} directory {} is owned by uid {}, expected {expected_uid}",
-                    path.display(),
-                    meta.uid()
-                ),
-                host,
-            ));
-        }
-        let mode = meta.permissions().mode() & 0o777;
-        if (mode & 0o077) != 0 {
-            return Err(dsh_fs_error(
-                ErrorCode::AuthDenied,
-                format!(
-                    "{label} directory {} has insecure permissions (mode {mode:04o}); owner-only 0700 required",
-                    path.display()
-                ),
-                host,
-            ));
-        }
+    if meta.uid() != expected_uid {
+        return Err(dsh_fs_error(
+            ErrorCode::AuthDenied,
+            format!(
+                "{label} directory {} is owned by uid {}, expected {expected_uid}",
+                path.display(),
+                meta.uid()
+            ),
+            host,
+        ));
     }
-    #[cfg(windows)]
-    {
-        let _ = expected_uid;
-        patmat::sys_windows::verify_owner_only_path(path, "dsh")
-            .map_err(|e| attach_optional_host(e, host))?;
+    let mode = meta.permissions().mode() & 0o777;
+    if (mode & 0o077) != 0 {
+        return Err(dsh_fs_error(
+            ErrorCode::AuthDenied,
+            format!(
+                "{label} directory {} has insecure permissions (mode {mode:04o}); owner-only 0700 required",
+                path.display()
+            ),
+            host,
+        ));
     }
     Ok(())
 }
 
+#[cfg(unix)]
 fn verify_no_ancestor_symlink(
     existing: &Path,
     requested: &Path,
@@ -7088,7 +7081,8 @@ fn rollback_created_private_objects<O: PrivateFsOps>(
     }
 }
 
-/// Result of the read-only pre-creation probe of one private directory layer.
+/// Result of the read-only pre-creation probe of one private directory layer (Unix).
+#[cfg(unix)]
 enum PrivateDirLayerProbe {
     /// The leaf already exists and passed full type/owner/permission/symlink verification.
     Existing,
@@ -7096,6 +7090,7 @@ enum PrivateDirLayerProbe {
     Missing(Vec<PathBuf>),
 }
 
+#[cfg(unix)]
 fn probe_private_dir_layer(
     path: &Path,
     label: &str,
@@ -7185,6 +7180,7 @@ fn probe_private_dir_layer(
     Ok(PrivateDirLayerProbe::Missing(missing))
 }
 
+#[cfg(unix)]
 fn post_validate_private_dir_layer(
     path: &Path,
     label: &str,
@@ -7621,7 +7617,6 @@ impl<P: UnixFsPrims> PrivateFsOps for UnixPrivateFs<P> {
 #[cfg(windows)]
 struct WindowsPrivateFs {
     host: Option<HostKind>,
-    expected_uid: u32,
 }
 
 #[cfg(windows)]
@@ -7631,47 +7626,51 @@ impl PrivateFsOps for WindowsPrivateFs {
         path: &Path,
         label: &str,
     ) -> Result<Vec<CreatedPrivateObject>, PatmatError> {
-        let missing = match probe_private_dir_layer(path, label, self.host, self.expected_uid)? {
-            PrivateDirLayerProbe::Existing => return Ok(Vec::new()),
-            PrivateDirLayerProbe::Missing(missing) => missing,
-        };
-        // Per-component owner-only `SECURITY_ATTRIBUTES` creation + handle-bound DACL/identity
-        // verification with internal identity-matched rollback (never `create_dir_all`).
-        if let Err(mut err) = patmat::sys_windows::ensure_private_dir_tree_windows(path, "dsh") {
-            err.message = format!(
-                "failed to create isolated {label} directory {}: {}",
-                path.display(),
-                err.message
-            );
-            return Err(attach_optional_host(err, self.host));
+        if !path.is_absolute() {
+            return Err(dsh_fs_error(
+                ErrorCode::InvalidArgument,
+                format!("{label} must be an absolute path: {}", path.display()),
+                self.host,
+            ));
         }
-        let mut created = Vec::new();
-        for dir in &missing {
-            match patmat_core::windows_file_identity::inspect_dir_identity(dir) {
-                Ok(inspected) => created.push(CreatedPrivateObject {
-                    path: dir.clone(),
-                    kind: PrivateObjectKind::Directory,
-                    id: PrivateObjectId::Windows(inspected.identity),
-                }),
-                Err(err) => {
-                    rollback_created_private_objects(self, created);
-                    return Err(dsh_fs_error(
-                        ErrorCode::AuthDenied,
-                        format!(
-                            "cannot pin identity of newly created {label} directory {}: {err}",
-                            dir.display()
-                        ),
-                        self.host,
-                    ));
-                }
-            }
-        }
-        if let Err(err) = post_validate_private_dir_layer(path, label, self.host, self.expected_uid)
+        if path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
         {
-            rollback_created_private_objects(self, created);
-            return Err(err);
+            return Err(dsh_fs_error(
+                ErrorCode::AuthDenied,
+                format!(
+                    "{label} must not contain '..' path traversal: {}",
+                    path.display()
+                ),
+                self.host,
+            ));
         }
-        Ok(created)
+        // Per-component owner-only `SECURITY_ATTRIBUTES` creation + handle-bound DACL/reparse/
+        // identity verification with internal identity-matched rollback (never `create_dir_all`,
+        // and never Unix `fs::canonicalize` equality against non-verbatim Windows paths).
+        // Returns ONLY the exact directories newly created in this call (excluding pre-existing
+        // and concurrently `AlreadyExists`-created directories).
+        let (_inspected, created_dirs) =
+            match patmat::sys_windows::ensure_private_dir_tree_with_created_windows(path, "dsh") {
+                Ok(res) => res,
+                Err(mut err) => {
+                    err.message = format!(
+                        "failed to create isolated {label} directory {}: {}",
+                        path.display(),
+                        err.message
+                    );
+                    return Err(attach_optional_host(err, self.host));
+                }
+            };
+        Ok(created_dirs
+            .into_iter()
+            .map(|(dir, id)| CreatedPrivateObject {
+                path: dir,
+                kind: PrivateObjectKind::Directory,
+                id: PrivateObjectId::Windows(id),
+            })
+            .collect())
     }
 
     fn write_managed_private_file(
@@ -7747,8 +7746,8 @@ fn native_private_fs(host: Option<HostKind>, expected_uid: u32) -> UnixPrivateFs
 }
 
 #[cfg(windows)]
-fn native_private_fs(host: Option<HostKind>, expected_uid: u32) -> WindowsPrivateFs {
-    WindowsPrivateFs { host, expected_uid }
+fn native_private_fs(host: Option<HostKind>, _expected_uid: u32) -> WindowsPrivateFs {
+    WindowsPrivateFs { host }
 }
 
 fn current_private_fs_uid() -> u32 {
@@ -13986,16 +13985,103 @@ mod dsh_bridge_platform_env_and_auth_tests {
     fn fix28_windows_private_fs_layers_managed_files_and_identity_rollback() {
         let tmp = tempfile::TempDir::new().unwrap();
         let mut ops = native_private_fs(None, current_private_fs_uid());
-        let root = tmp.path().join("dh");
+
+        // Normal non-verbatim Windows paths (e.g. `C:\Users\...\Temp\...`) MUST pass without
+        // false-rejection against `\\?\` canonicalized paths.
+        let non_verbatim_base = tmp
+            .path()
+            .to_str()
+            .and_then(|s| s.strip_prefix(r"\\?\"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| tmp.path().to_path_buf());
+        assert!(
+            !non_verbatim_base.to_string_lossy().starts_with(r"\\?\"),
+            "test base path should be a normal non-verbatim Windows path: {}",
+            non_verbatim_base.display()
+        );
+
+        let root = non_verbatim_base.join("dh");
         let leaf = root.join("profiles");
         let created = ops.ensure_private_dir_layer(&leaf, "dsh_profiles").unwrap();
-        assert_eq!(created.len(), 2);
+        assert_eq!(
+            created,
+            vec![
+                CreatedPrivateObject {
+                    path: root.clone(),
+                    kind: PrivateObjectKind::Directory,
+                    id: PrivateObjectId::Windows(
+                        patmat_core::windows_file_identity::inspect_dir_identity(&root)
+                            .unwrap()
+                            .identity
+                    ),
+                },
+                CreatedPrivateObject {
+                    path: leaf.clone(),
+                    kind: PrivateObjectKind::Directory,
+                    id: PrivateObjectId::Windows(
+                        patmat_core::windows_file_identity::inspect_dir_identity(&leaf)
+                            .unwrap()
+                            .identity
+                    ),
+                },
+            ]
+        );
+        patmat::sys_windows::verify_owner_only_path(&root, "dsh").unwrap();
         patmat::sys_windows::verify_owner_only_path(&leaf, "dsh").unwrap();
         assert!(
             ops.ensure_private_dir_layer(&leaf, "dsh_profiles")
                 .unwrap()
                 .is_empty()
         );
+
+        // Partial extension records ONLY the newly created child, not pre-existing ancestors.
+        let child = leaf.join("acp");
+        let child_created = ops
+            .ensure_private_dir_layer(&child, "dsh_acp_profile")
+            .unwrap();
+        assert_eq!(child_created.len(), 1);
+        assert_eq!(child_created[0].path, child);
+        rollback_created_private_objects(&mut ops, child_created);
+        assert!(!child.exists());
+        assert!(
+            leaf.is_dir(),
+            "pre-existing parent must survive child rollback"
+        );
+
+        // Relative paths, `..` traversal, and NTFS directory junctions are rejected fail-closed.
+        let rel_err = ops
+            .ensure_private_dir_layer(Path::new(r"relative\dsh"), "dsh_home")
+            .unwrap_err();
+        assert_eq!(rel_err.code, ErrorCode::InvalidArgument);
+        let trav_err = ops
+            .ensure_private_dir_layer(&leaf.join("..").join("escape"), "dsh_home")
+            .unwrap_err();
+        assert_eq!(trav_err.code, ErrorCode::AuthDenied);
+
+        let victim_dir = non_verbatim_base.join("junction-victim");
+        fs::create_dir(&victim_dir).unwrap();
+        let junction = non_verbatim_base.join("junction-layer");
+        let mklink = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                junction.to_str().unwrap(),
+                victim_dir.to_str().unwrap(),
+            ])
+            .output()
+            .expect("spawn cmd mklink /J");
+        assert!(mklink.status.success(), "mklink /J failed");
+        let junc_err = ops
+            .ensure_private_dir_layer(&junction, "dsh_home")
+            .unwrap_err();
+        assert_eq!(junc_err.code, ErrorCode::AuthDenied);
+        let junc_sub_err = ops
+            .ensure_private_dir_layer(&junction.join("nested"), "dsh_home")
+            .unwrap_err();
+        assert_eq!(junc_sub_err.code, ErrorCode::AuthDenied);
+        assert!(!victim_dir.join("nested").exists());
+        let _ = fs::remove_dir(&junction);
 
         let file = leaf.join("cordis.patch.yml");
         let obj = ops

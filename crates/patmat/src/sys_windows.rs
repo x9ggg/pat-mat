@@ -576,6 +576,9 @@ fn verify_existing_ancestors_for_dir<O: PrivateObjectOps>(
 /// - Never calls plain `create_dir_all` for missing sensitive parent directories: creates every
 ///   missing component top-down with owner-only `SECURITY_ATTRIBUTES`, verifies handle-bound
 ///   type/DACL/identity, and re-verifies full type/DACL/identity on `AlreadyExists`.
+/// - Returns `(leaf_inspected, created_stack)` where `created_stack` contains ONLY directories
+///   newly created by this call in top-down creation order (strictly excluding pre-existing
+///   directories and directories that raced with `AlreadyExists`).
 /// - On any failure, rolls back ONLY newly-created directories in reverse order strictly when
 ///   their kernel identity still matches (never deleting pre-existing or swapped objects).
 #[cfg(any(windows, test))]
@@ -583,7 +586,7 @@ fn ensure_private_dir_with_ops<O: PrivateObjectOps>(
     ops: &mut O,
     path: &Path,
     stage: &'static str,
-) -> Result<WindowsInspectedObject, WindowsPrivateDirError> {
+) -> Result<(WindowsInspectedObject, Vec<(PathBuf, WindowsFileIdentity)>), WindowsPrivateDirError> {
     let cleaned =
         normalize_private_object_path(path, stage).map_err(WindowsPrivateDirError::Integrity)?;
     if is_filesystem_root_or_empty(&cleaned) {
@@ -688,7 +691,7 @@ fn ensure_private_dir_with_ops<O: PrivateObjectOps>(
     if let Some(inspected) = leaf_existing {
         ops.verify_dir_owner_only_bound(&cleaned, inspected.identity, stage)
             .map_err(WindowsPrivateDirError::Integrity)?;
-        return Ok(inspected);
+        return Ok((inspected, Vec::new()));
     }
 
     to_create.reverse();
@@ -778,7 +781,7 @@ fn ensure_private_dir_with_ops<O: PrivateObjectOps>(
         }
     }
 
-    last_inspected.ok_or_else(|| {
+    let inspected = last_inspected.ok_or_else(|| {
         WindowsPrivateDirError::Integrity(
             PatmatError::new(
                 ErrorCode::InternalError,
@@ -786,7 +789,8 @@ fn ensure_private_dir_with_ops<O: PrivateObjectOps>(
             )
             .with_stage(stage),
         )
-    })
+    })?;
+    Ok((inspected, created_stack))
 }
 
 /// Core exclusive new private file creation state machine:
@@ -2448,7 +2452,21 @@ mod native {
         stage: &'static str,
     ) -> Result<WindowsInspectedObject, WindowsPrivateDirError> {
         let mut ops = WindowsNativeOps;
+        ensure_private_dir_with_ops(&mut ops, path, stage).map(|(inspected, _)| inspected)
+    }
+
+    /// Ensure a private Windows directory tree exists with strict ancestor/leaf verification,
+    /// per-component owner-only DACL creation (never plain `create_dir_all`), and identity-matched
+    /// rollback on failure, returning BOTH the verified leaf object AND the exact top-down stack
+    /// of directories newly created by this call (excluding pre-existing directories and
+    /// concurrently `AlreadyExists`-created directories).
+    pub fn ensure_private_dir_tree_with_created_windows(
+        path: &Path,
+        stage: &'static str,
+    ) -> Result<(WindowsInspectedObject, Vec<(PathBuf, WindowsFileIdentity)>), PatmatError> {
+        let mut ops = WindowsNativeOps;
         ensure_private_dir_with_ops(&mut ops, path, stage)
+            .map_err(WindowsPrivateDirError::into_patmat_error)
     }
 
     /// Ensure a private Windows directory tree exists with strict ancestor/leaf verification,
@@ -2458,8 +2476,7 @@ mod native {
         path: &Path,
         stage: &'static str,
     ) -> Result<WindowsInspectedObject, PatmatError> {
-        ensure_private_dir_classified_windows(path, stage)
-            .map_err(WindowsPrivateDirError::into_patmat_error)
+        ensure_private_dir_tree_with_created_windows(path, stage).map(|(inspected, _)| inspected)
     }
 
     /// Atomically create a brand-new empty private Windows regular file (`CREATE_NEW`,
@@ -3038,7 +3055,8 @@ pub use native::{
     create_private_dir_new_windows, create_private_file_exclusive_windows,
     create_private_file_new_windows, current_logon_session_id, current_user_sid, effective_uid,
     ensure_private_dir_classified_windows, ensure_private_dir_tree_windows,
-    ensure_private_dir_windows, install_ctrl_c_handler, is_pid_alive_windows, is_reparse_point,
+    ensure_private_dir_tree_with_created_windows, ensure_private_dir_windows,
+    install_ctrl_c_handler, is_pid_alive_windows, is_reparse_point,
     open_existing_private_file_windows, open_private_file_windows, query_process_command_line,
     query_process_creation_and_ppid, query_process_executable_path, query_process_session_id,
     query_process_user_sid, read_existing_private_file_bounded_windows,
@@ -3916,7 +3934,7 @@ mod tests {
             let acp = base.join("dsh").join("profiles").join("acp");
 
             // 1. Multi-level creation creates each missing dir individually top-down (no create_dir_all).
-            let inspected = ensure_private_dir_with_ops(&mut fs, &acp, "dsh").unwrap();
+            let (inspected, created) = ensure_private_dir_with_ops(&mut fs, &acp, "dsh").unwrap();
             assert_eq!(inspected.kind, WindowsObjectKind::Directory);
             assert_eq!(
                 fs.created_dirs_log,
@@ -3926,6 +3944,11 @@ mod tests {
                     acp.clone()
                 ]
             );
+            assert_eq!(
+                created.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(),
+                fs.created_dirs_log
+            );
+            assert_eq!(created.last().unwrap().1, inspected.identity);
 
             // 2. Existing broad-ACL leaf directory is rejected as Integrity(AuthDenied).
             let broad_dir = base.join("broad-state");
@@ -3976,8 +3999,13 @@ mod tests {
                     reported_size_override: None,
                 },
             ));
-            let raced_info = ensure_private_dir_with_ops(&mut fs, &ok_raced, "dsh").unwrap();
+            let (raced_info, raced_created) =
+                ensure_private_dir_with_ops(&mut fs, &ok_raced, "dsh").unwrap();
             assert_eq!(raced_info.identity, ok_raced_id);
+            assert!(
+                raced_created.is_empty(),
+                "AlreadyExists-raced directory must never be reported as newly created"
+            );
 
             // 5. Reparse-point ancestor and `..` traversal are rejected as Integrity(AuthDenied).
             let junction = base.join("junction-dir");
@@ -4119,11 +4147,157 @@ mod tests {
             assert_eq!(grow_err.code, ErrorCode::MessageTooLarge);
             assert!(grow_err.message.contains("exceeds max size"));
         }
+
+        #[test]
+        fn ensure_private_dir_with_ops_tracks_only_newly_created_dirs_in_order_and_excludes_existing_or_raced()
+         {
+            let mut fs = MockPrivateObjectFs::new();
+            let base = seed_clean_base(&mut fs);
+
+            // 1. Fresh multi-level tree under pre-existing base records ONLY newly created dirs
+            //    in exact top-down creation order with exact WindowsFileIdentity.
+            let lvl1 = base.join("lvl1");
+            let lvl2 = lvl1.join("lvl2");
+            let lvl3 = lvl2.join("lvl3");
+            let (inspected, created) = ensure_private_dir_with_ops(&mut fs, &lvl3, "dsh").unwrap();
+            let expected_created = vec![
+                (lvl1.clone(), fs.entries.get(&lvl1).unwrap().identity),
+                (lvl2.clone(), fs.entries.get(&lvl2).unwrap().identity),
+                (lvl3.clone(), fs.entries.get(&lvl3).unwrap().identity),
+            ];
+            assert_eq!(created, expected_created);
+            assert_eq!(inspected.identity, expected_created[2].1);
+
+            // 2. Re-running on an already-existing verified dir returns an empty created stack.
+            let (recheck, recheck_created) =
+                ensure_private_dir_with_ops(&mut fs, &lvl3, "dsh").unwrap();
+            assert_eq!(recheck.identity, inspected.identity);
+            assert!(recheck_created.is_empty());
+
+            // 3. Partial extension beneath pre-existing dirs returns ONLY the newly added dirs,
+            //    and reverse rollback removes ONLY those newly added dirs while preserving parents.
+            let ext1 = lvl3.join("ext1");
+            let ext2 = ext1.join("ext2");
+            let (ext_inspected, ext_created) =
+                ensure_private_dir_with_ops(&mut fs, &ext2, "dsh").unwrap();
+            assert_eq!(
+                ext_created,
+                vec![
+                    (ext1.clone(), fs.entries.get(&ext1).unwrap().identity),
+                    (ext2.clone(), fs.entries.get(&ext2).unwrap().identity),
+                ]
+            );
+            assert_eq!(ext_inspected.identity, ext_created[1].1);
+
+            fs.rollback_dir_attempts.clear();
+            rollback_created_dirs(&mut fs, ext_created.clone());
+            assert_eq!(
+                fs.rollback_dir_attempts,
+                vec![
+                    (ext2.clone(), ext_created[1].1, true),
+                    (ext1.clone(), ext_created[0].1, true),
+                ],
+                "rollback must remove newly created dirs in strict reverse creation order"
+            );
+            assert!(!fs.entries.contains_key(&ext2));
+            assert!(!fs.entries.contains_key(&ext1));
+            assert!(fs.entries.contains_key(&lvl3));
+            assert!(fs.entries.contains_key(&lvl2));
+            assert!(fs.entries.contains_key(&lvl1));
+
+            // 4. Concurrent `AlreadyExists` race on an intermediate ancestor excludes the raced
+            //    ancestor from `created` while recording newly created descendants beneath it;
+            //    rolling back `created` preserves the raced ancestor untouched.
+            let raced_mid = base.join("race-mid");
+            let child1 = raced_mid.join("child1");
+            let child2 = child1.join("child2");
+            let raced_mid_id = fs.alloc_id();
+            fs.race_already_exists_dir = Some((
+                raced_mid.clone(),
+                MockEntry {
+                    kind: MockEntryKind::Dir,
+                    identity: raced_mid_id,
+                    acl: MockAcl::owner_only(),
+                    bytes: Vec::new(),
+                    reported_size_override: None,
+                },
+            ));
+            let (child_inspected, race_created) =
+                ensure_private_dir_with_ops(&mut fs, &child2, "dsh").unwrap();
+            assert_eq!(
+                race_created,
+                vec![
+                    (child1.clone(), fs.entries.get(&child1).unwrap().identity),
+                    (child2.clone(), fs.entries.get(&child2).unwrap().identity),
+                ],
+                "concurrent AlreadyExists ancestor must NOT be recorded in created stack"
+            );
+            assert_eq!(child_inspected.identity, race_created[1].1);
+
+            fs.rollback_dir_attempts.clear();
+            rollback_created_dirs(&mut fs, race_created.clone());
+            assert_eq!(
+                fs.rollback_dir_attempts,
+                vec![
+                    (child2.clone(), race_created[1].1, true),
+                    (child1.clone(), race_created[0].1, true),
+                ]
+            );
+            assert!(!fs.entries.contains_key(&child2));
+            assert!(!fs.entries.contains_key(&child1));
+            assert_eq!(
+                fs.entries
+                    .get(&raced_mid)
+                    .expect("concurrently created ancestor must survive rollback")
+                    .identity,
+                raced_mid_id
+            );
+
+            // 5. Reverse rollback checks identity on every entry: a swapped leaf survives while
+            //    unswapped newly-created parent is rolled back and pre-existing base is untouched.
+            let rb_parent = base.join("rb-parent");
+            let rb_leaf = rb_parent.join("rb-leaf");
+            let (_rb_info, rb_created) =
+                ensure_private_dir_with_ops(&mut fs, &rb_leaf, "dsh").unwrap();
+            assert_eq!(rb_created.len(), 2);
+            let swapped_leaf_id = fs.alloc_id();
+            fs.entries.insert(
+                rb_leaf.clone(),
+                MockEntry {
+                    kind: MockEntryKind::Dir,
+                    identity: swapped_leaf_id,
+                    acl: MockAcl::owner_only(),
+                    bytes: b"SWAPPED_VICTIM".to_vec(),
+                    reported_size_override: None,
+                },
+            );
+
+            fs.rollback_dir_attempts.clear();
+            rollback_created_dirs(&mut fs, rb_created.clone());
+            assert_eq!(
+                fs.rollback_dir_attempts,
+                vec![
+                    (rb_leaf.clone(), rb_created[1].1, false),
+                    (rb_parent.clone(), rb_created[0].1, true),
+                ]
+            );
+            let surviving_swapped = fs
+                .entries
+                .get(&rb_leaf)
+                .expect("swapped directory must NOT be deleted by rollback");
+            assert_eq!(surviving_swapped.identity, swapped_leaf_id);
+            assert_eq!(surviving_swapped.bytes, b"SWAPPED_VICTIM");
+            assert!(!fs.entries.contains_key(&rb_parent));
+            assert!(fs.entries.contains_key(&base));
+        }
     }
 
     #[cfg(windows)]
     mod windows_native_private_object_tests {
         use super::*;
+        use patmat_core::windows_file_identity::{
+            inspect_dir_identity, remove_empty_dir_if_identity_matches,
+        };
         use std::fs;
         use std::process::Command;
         use tempfile::TempDir;
@@ -4133,17 +4307,50 @@ mod tests {
             let tmp = TempDir::new().unwrap();
 
             // 1. Multi-level sensitive directory tree created without plain create_dir_all:
-            //    both intermediate `profiles` and leaf `acp` have verified owner-only DACLs.
-            let profiles = tmp.path().join("dsh-home").join("profiles");
+            //    both intermediate `profiles` and leaf `acp` have verified owner-only DACLs, and
+            //    `ensure_private_dir_tree_with_created_windows` returns ONLY newly created dirs in
+            //    creation order with exact WindowsFileIdentity.
+            let dsh_home = tmp.path().join("dsh-home");
+            let profiles = dsh_home.join("profiles");
             let acp = profiles.join("acp");
-            let acp_info = ensure_private_dir_tree_windows(&acp, "dsh").unwrap();
+            let (acp_info, created) =
+                ensure_private_dir_tree_with_created_windows(&acp, "dsh").unwrap();
             assert_eq!(acp_info.kind, WindowsObjectKind::Directory);
-            verify_owner_only_path(&tmp.path().join("dsh-home"), "dsh").unwrap();
+            assert_eq!(
+                created,
+                vec![
+                    (
+                        dsh_home.clone(),
+                        inspect_dir_identity(&dsh_home).unwrap().identity
+                    ),
+                    (
+                        profiles.clone(),
+                        inspect_dir_identity(&profiles).unwrap().identity
+                    ),
+                    (acp.clone(), acp_info.identity),
+                ]
+            );
+            verify_owner_only_path(&dsh_home, "dsh").unwrap();
             verify_owner_only_path(&profiles, "dsh").unwrap();
             verify_owner_only_path(&acp, "dsh").unwrap();
-            // Idempotent re-verification on existing private dir succeeds.
-            let recheck = ensure_private_dir_tree_windows(&acp, "dsh").unwrap();
+            // Idempotent re-verification on existing private dir succeeds and records 0 newly created dirs.
+            let (recheck, recheck_created) =
+                ensure_private_dir_tree_with_created_windows(&acp, "dsh").unwrap();
             assert_eq!(recheck.identity, acp_info.identity);
+            assert!(recheck_created.is_empty());
+            // Partial extension returns only the newly created child, not pre-existing ancestors.
+            let temp_child = acp.join("ephemeral-child");
+            let (child_info, child_created) =
+                ensure_private_dir_tree_with_created_windows(&temp_child, "dsh").unwrap();
+            assert_eq!(
+                child_created,
+                vec![(temp_child.clone(), child_info.identity)]
+            );
+            assert!(
+                remove_empty_dir_if_identity_matches(&temp_child, child_info.identity).unwrap()
+            );
+            assert!(!temp_child.exists());
+            assert!(acp.is_dir());
 
             // 2. Exclusive file write + handle-bound open/read round-trip.
             let secret_path = acp.join("plugin.mjs");

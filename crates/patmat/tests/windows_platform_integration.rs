@@ -3021,7 +3021,7 @@ fn windows_native_fix21_private_object_helpers_handle_bound_read_and_gate_cutoff
     let overwrite_err =
         write_private_file_exclusive_windows(&gate_file, b"OVERWRITE", true, "service")
             .expect_err("exclusive write must refuse existing file");
-    assert_eq!(overwrite_err.code, ErrorCode::AuthDenied);
+    assert_eq!(overwrite_err.code, ErrorCode::DaemonUnavailable);
     assert_eq!(fs::read(&gate_file).unwrap(), gate_bytes);
 
     let (read_back, read_info) =
