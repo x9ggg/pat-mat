@@ -55,10 +55,25 @@ $EffectiveDryRun = [bool]$DryRun -or ($env:PATMAT_DRY_RUN -eq "1")
 $UserHome = if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) { $env:USERPROFILE } else { $HOME }
 $Dir = if (-not [string]::IsNullOrWhiteSpace($InstallDir)) {
     $InstallDir
-} elseif (-not [string]::IsNullOrWhiteSpace($env:PATMAT_HOME)) {
+} elseif ($null -ne $env:PATMAT_HOME) {
     $env:PATMAT_HOME
 } else {
     Join-Path $UserHome "pat-mat"
+}
+if ([string]::IsNullOrWhiteSpace($Dir)) {
+    [Console]::Error.WriteLine("pat&mat: install_failed: PATMAT_HOME / -InstallDir must not be empty.")
+    exit 1
+}
+$FullDir = [System.IO.Path]::GetFullPath($Dir)
+$DirRoot = [System.IO.Path]::GetPathRoot($FullDir)
+if ([string]::IsNullOrWhiteSpace($DirRoot) -or $FullDir.TrimEnd('\', '/').Equals($DirRoot.TrimEnd('\', '/'), [System.StringComparison]::OrdinalIgnoreCase)) {
+    [Console]::Error.WriteLine("pat&mat: install_failed: refusing unsafe install directory '$Dir' (filesystem root).")
+    exit 1
+}
+$Dir = $FullDir.TrimEnd('\', '/')
+if (-not [string]::IsNullOrWhiteSpace($UserHome) -and $Dir.Equals($UserHome.TrimEnd('\', '/'), [System.StringComparison]::OrdinalIgnoreCase)) {
+    [Console]::Error.WriteLine("pat&mat: install_failed: refusing unsafe install directory '$Dir' (equals user profile home).")
+    exit 1
 }
 $RepoUrl = if (-not [string]::IsNullOrWhiteSpace($Repo)) {
     $Repo
@@ -240,6 +255,10 @@ function Expand-ZipSafely {
             $entryNorm = $entry.FullName -replace "\\", "/"
             if ($entryNorm.StartsWith("/") -or $entryNorm -match '^[A-Za-z]:' -or $entryNorm -match '(^|/)\.\.(/|$)') {
                 throw "archive contains unsafe path traversal entry '$($entry.FullName)' (existing installation untouched)"
+            }
+            $unixModeType = ($entry.ExternalAttributes -shr 16) -band 0xF000
+            if ($unixModeType -eq 0xA000) {
+                throw "archive contains disallowed symlink entry '$($entry.FullName)' (existing installation untouched)"
             }
             $targetPath = [System.IO.Path]::GetFullPath((Join-Path $DestDir ($entryNorm -replace "/", [System.IO.Path]::DirectorySeparatorChar)))
             if (-not $targetPath.StartsWith($fullDest, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -436,6 +455,7 @@ if ($EffectiveMethod -eq "release") {
                     }
                     desktop_clients     = @("antigravity-desktop", "codex-desktop", "deepseek-desktop", "claude-desktop")
                     pause_old_queue     = [bool]$PauseOldQueue
+                    skip_path_update    = [bool]$SkipPathUpdate
                     source_fallback     = "install.ps1 -FromSource (supports PATMAT_REF)"
                     items               = @(
                         [ordered]@{
@@ -488,6 +508,11 @@ if ($EffectiveMethod -eq "release") {
     }
 
     if (Test-Path -LiteralPath $Dir) {
+        $dirItem = Get-Item -LiteralPath $Dir -Force
+        if ($dirItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            Write-InstallError -Message "Refusing symlink/reparse point install directory '$Dir' (existing target untouched). Set PATMAT_HOME or -InstallDir to a regular directory."
+            exit 1
+        }
         $isPatmatInstall = (Test-Path -LiteralPath (Join-Path $Dir "bundle-manifest.json") -PathType Leaf) `
             -or (Test-Path -LiteralPath (Join-Path $Dir "bin\patmat.cmd") -PathType Leaf) `
             -or (Test-Path -LiteralPath (Join-Path $Dir "SKILL.md") -PathType Leaf)
@@ -534,7 +559,10 @@ if ($EffectiveMethod -eq "release") {
         Assert-StagedBundlePreExecChecks -StageDir $StageDir -ExpectedVersion $RelVer
 
         $VerifierBin = ""
-        if (-not [string]::IsNullOrWhiteSpace($env:PATMAT_BIN) -and (Test-Path -LiteralPath $env:PATMAT_BIN -PathType Leaf)) {
+        if (-not [string]::IsNullOrWhiteSpace($env:PATMAT_BIN)) {
+            if (-not (Test-Path -LiteralPath $env:PATMAT_BIN -PathType Leaf)) {
+                throw "PATMAT_BIN ('$($env:PATMAT_BIN)') does not exist or is not a file (existing installation untouched)"
+            }
             $VerifierBin = $env:PATMAT_BIN
         } elseif (Test-Path -LiteralPath (Join-Path $Dir "bin\patmat-rs.exe") -PathType Leaf) {
             $VerifierBin = Join-Path $Dir "bin\patmat-rs.exe"
@@ -602,6 +630,10 @@ if ($EffectiveMethod -eq "release") {
 
     Ensure-UserPathContains -BinDir (Join-Path $Dir "bin")
     $InstalledBin = Join-Path $Dir "bin\patmat-rs.exe"
+    if (-not (Test-Path -LiteralPath $InstalledBin -PathType Leaf)) {
+        Write-InstallError -Message "installed binary not found at $InstalledBin"
+        exit 1
+    }
     & $InstalledBin @ForwardArgs
     $InstallRc = $LASTEXITCODE
     if ($InstallRc -eq 0 -and $UpgradeDaemonWasRunning -and -not $PauseOldQueue -and (Test-Path -LiteralPath $InstalledBin -PathType Leaf)) {
@@ -684,6 +716,13 @@ function Switch-GitRefDetached {
     }
 }
 
+if (Test-Path -LiteralPath $Dir) {
+    $srcDirItem = Get-Item -LiteralPath $Dir -Force
+    if ($srcDirItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+        Write-InstallError -Message "Refusing symlink/reparse point install directory '$Dir'. Set PATMAT_HOME or -InstallDir to a regular directory."
+        exit 1
+    }
+}
 if (Test-Path -LiteralPath (Join-Path $Dir ".git") -PathType Container) {
     if (-not [string]::IsNullOrWhiteSpace($PinnedRef)) {
         & git -C $Dir fetch --tags origin

@@ -31,9 +31,21 @@ jobs:
 
       - name: Lint shell scripts and JSON
         run: |
-          /bin/bash -n scripts/patmat scripts/package-linux-release.sh install.sh tests/run.sh tests/helpers.sh tests/test_*.sh
+          for script in scripts/patmat install.sh \
+            scripts/package-macos-arm64.sh \
+            scripts/package-linux-release.sh \
+            scripts/ci-linux-release-smoke.sh \
+            tests/run.sh tests/helpers.sh tests/test_*.sh
+          do
+            /bin/bash -n "$script"
+          done
           jq empty mods/patmat/mod.json
-          shellcheck -x -S warning scripts/patmat scripts/package-linux-release.sh install.sh tests/run.sh tests/helpers.sh tests/test_*.sh
+          shellcheck -x -S warning \
+            scripts/patmat install.sh \
+            scripts/package-macos-arm64.sh \
+            scripts/package-linux-release.sh \
+            scripts/ci-linux-release-smoke.sh \
+            tests/run.sh tests/helpers.sh tests/test_*.sh
 
       - name: Rust format and clippy checks (linux-x64)
         run: |
@@ -53,28 +65,11 @@ jobs:
             --out-dir dist/linux-x64 \
             --verifier-bin target/x86_64-unknown-linux-gnu/release/patmat-rs
 
-      - name: Native linux-x64 isolated install.sh & daemon lifecycle smoke test
+      - name: Native linux-x64 isolated temp-user install.sh & daemon lifecycle smoke test
         run: |
-          set -euo pipefail
-          sandbox=$(mktemp -d /tmp/patmat-ci-x64.XXXXXX)
-          trap 'rm -rf "$sandbox"' EXIT
-          mkdir -p "$sandbox/home" "$sandbox/bin"
-          cat >"$sandbox/bin/herdr" <<'EOF'
-          #!/usr/bin/env bash
-          exit 0
-          EOF
-          chmod +x "$sandbox/bin/herdr"
-          HOME="$sandbox/home" PATH="$sandbox/bin:$PATH" \
-            PATMAT_HOME="$sandbox/pat-mat" \
-            PATMAT_RELEASE_BASE_URL="file://$PWD/dist/linux-x64" \
-            ./install.sh --no-login-autostart
-          "$sandbox/home/.local/bin/patmat" --version
-          HOME="$sandbox/home" "$sandbox/home/.local/bin/patmat" doctor --no-start --json || true
-          HOME="$sandbox/home" "$sandbox/home/.local/bin/patmat" daemon start --json
-          HOME="$sandbox/home" "$sandbox/home/.local/bin/patmat" daemon status --json
-          HOME="$sandbox/home" "$sandbox/home/.local/bin/patmat" daemon restart --json
-          HOME="$sandbox/home" "$sandbox/home/.local/bin/patmat" daemon stop --json
-          HOME="$sandbox/home" "$sandbox/home/.local/bin/patmat" uninstall --json
+          ./scripts/ci-linux-release-smoke.sh \
+            --target linux-x64 \
+            --dist-dir dist/linux-x64
 
       - uses: actions/upload-artifact@v4
         with:
@@ -104,9 +99,21 @@ jobs:
 
       - name: Lint shell scripts and JSON
         run: |
-          /bin/bash -n scripts/patmat scripts/package-linux-release.sh install.sh tests/run.sh tests/helpers.sh tests/test_*.sh
+          for script in scripts/patmat install.sh \
+            scripts/package-macos-arm64.sh \
+            scripts/package-linux-release.sh \
+            scripts/ci-linux-release-smoke.sh \
+            tests/run.sh tests/helpers.sh tests/test_*.sh
+          do
+            /bin/bash -n "$script"
+          done
           jq empty mods/patmat/mod.json
-          shellcheck -x -S warning scripts/patmat scripts/package-linux-release.sh install.sh tests/run.sh tests/helpers.sh tests/test_*.sh
+          shellcheck -x -S warning \
+            scripts/patmat install.sh \
+            scripts/package-macos-arm64.sh \
+            scripts/package-linux-release.sh \
+            scripts/ci-linux-release-smoke.sh \
+            tests/run.sh tests/helpers.sh tests/test_*.sh
 
       - name: Rust format and clippy checks (linux-arm64)
         run: |
@@ -126,28 +133,11 @@ jobs:
             --out-dir dist/linux-arm64 \
             --verifier-bin target/aarch64-unknown-linux-gnu/release/patmat-rs
 
-      - name: Native linux-arm64 isolated install.sh & daemon lifecycle smoke test
+      - name: Native linux-arm64 isolated temp-user install.sh & daemon lifecycle smoke test
         run: |
-          set -euo pipefail
-          sandbox=$(mktemp -d /tmp/patmat-ci-arm64.XXXXXX)
-          trap 'rm -rf "$sandbox"' EXIT
-          mkdir -p "$sandbox/home" "$sandbox/bin"
-          cat >"$sandbox/bin/herdr" <<'EOF'
-          #!/usr/bin/env bash
-          exit 0
-          EOF
-          chmod +x "$sandbox/bin/herdr"
-          HOME="$sandbox/home" PATH="$sandbox/bin:$PATH" \
-            PATMAT_HOME="$sandbox/pat-mat" \
-            PATMAT_RELEASE_BASE_URL="file://$PWD/dist/linux-arm64" \
-            ./install.sh --no-login-autostart
-          "$sandbox/home/.local/bin/patmat" --version
-          HOME="$sandbox/home" "$sandbox/home/.local/bin/patmat" doctor --no-start --json || true
-          HOME="$sandbox/home" "$sandbox/home/.local/bin/patmat" daemon start --json
-          HOME="$sandbox/home" "$sandbox/home/.local/bin/patmat" daemon status --json
-          HOME="$sandbox/home" "$sandbox/home/.local/bin/patmat" daemon restart --json
-          HOME="$sandbox/home" "$sandbox/home/.local/bin/patmat" daemon stop --json
-          HOME="$sandbox/home" "$sandbox/home/.local/bin/patmat" uninstall --json
+          ./scripts/ci-linux-release-smoke.sh \
+            --target linux-arm64 \
+            --dist-dir dist/linux-arm64
 
       - uses: actions/upload-artifact@v4
         with:

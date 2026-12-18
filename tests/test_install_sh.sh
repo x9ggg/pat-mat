@@ -673,6 +673,308 @@ PYEOF
   assert_eq "" "$leftovers" "staging dirs inside PATMAT_HOME parent must be cleaned up on exit"
 }
 
+test_install_sh_patmat_home_normalization_and_unsafe_targets() {
+  install_mock_herdr
+  make_dummy_bin claude
+  cat >"$MOCK_STATE/integration_status" <<'EOF'
+claude: current (/mock)
+EOF
+
+  local host_target="macos-arm64"
+  case "$(uname -s):$(uname -m)" in
+    Darwin:arm64 | Darwin:aarch64) host_target="macos-arm64" ;;
+    Linux:x86_64 | Linux:amd64) host_target="linux-x64" ;;
+    Linux:aarch64 | Linux:arm64) host_target="linux-arm64" ;;
+  esac
+
+  # 1. Unsafe PATMAT_HOME values MUST be rejected fail-closed (both plain & --dry-run --json).
+  local bad_target out rc
+  for bad_target in "" "   " "/" "///" "." ".." "$TEST_SANDBOX/a/../b" "$MOCK_HOME" "$MOCK_HOME/"; do
+    rc=0
+    out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+      PATMAT_HOME="$bad_target" PATMAT_TARGET="$host_target" \
+      "$REPO_ROOT/install.sh" --dry-run 2>&1) || rc=$?
+    assert_eq 1 "$rc" "unsafe PATMAT_HOME='$bad_target' must fail"
+    assert_contains "$out" "invalid or unsafe PATMAT_HOME" "unsafe PATMAT_HOME='$bad_target' error message"
+  done
+
+  rc=0
+  out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_HOME="/" PATMAT_TARGET="$host_target" \
+    "$REPO_ROOT/install.sh" --dry-run --json) || rc=$?
+  assert_eq 1 "$rc" "PATMAT_HOME=/ --dry-run --json must exit 1"
+  assert_eq "false" "$(jq -r '.ok' <<<"$out")"
+  assert_eq "install_failed" "$(jq -r '.error.code' <<<"$out")"
+
+  # 2. Symlink PATMAT_HOME must be rejected without mutating target.
+  local real_dir="$TEST_SANDBOX/real-symlink-target"
+  local link_dir="$TEST_SANDBOX/link-pat-mat"
+  mkdir -p "$real_dir"
+  printf '# keep real target\n' >"$real_dir/SKILL.md"
+  ln -s "$real_dir" "$link_dir"
+  local rel_v1="$TEST_SANDBOX/rel-norm-v1"
+  make_release_bundle_dir "$rel_v1" "$host_target" "0.1.0" "norm-v1" 0
+
+  rc=0
+  out=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_HOME="$link_dir/" PATMAT_TARGET="$host_target" \
+    PATMAT_RELEASE_BASE_URL="file://$rel_v1" PATMAT_RELEASE_VERSION="0.1.0" \
+    "$REPO_ROOT/install.sh" 2>&1) || rc=$?
+  assert_eq 1 "$rc" "symlink PATMAT_HOME must be rejected"
+  assert_contains "$out" "refusing symlink PATMAT_HOME"
+  assert_contains "$(cat "$real_dir/SKILL.md")" "keep real target"
+
+  # 3. Trailing slashes on valid PATMAT_HOME normalize cleanly in --dry-run --json, fresh install, and upgrade!
+  local dest="$TEST_SANDBOX/pat-mat-trailing"
+  local dry_json
+  dry_json=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_HOME="${dest}///" PATMAT_TARGET="$host_target" \
+    "$REPO_ROOT/install.sh" --dry-run --json)
+  assert_eq "true" "$(jq -r '.ok' <<<"$dry_json")"
+  assert_eq "$dest" "$(jq -r '.data.repo_root' <<<"$dry_json")" "trailing slashes must be normalized in repo_root"
+
+  out=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_HOME="${dest}///" PATMAT_TARGET="$host_target" \
+    PATMAT_RELEASE_BASE_URL="file://$rel_v1" PATMAT_RELEASE_VERSION="0.1.0" \
+    "$REPO_ROOT/install.sh" 2>&1)
+  assert_contains "$out" "Done."
+  assert_contains "$(cat "$dest/SKILL.md")" "norm-v1"
+
+  local rel_v2="$TEST_SANDBOX/rel-norm-v2"
+  make_release_bundle_dir "$rel_v2" "$host_target" "0.1.0" "norm-v2" 0
+  out=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_HOME="${dest}///" PATMAT_TARGET="$host_target" \
+    PATMAT_RELEASE_BASE_URL="file://$rel_v2" PATMAT_RELEASE_VERSION="0.1.0" \
+    "$REPO_ROOT/install.sh" 2>&1)
+  assert_contains "$out" "Done."
+  assert_contains "$(cat "$dest/SKILL.md")" "norm-v2"
+
+  local leftovers
+  leftovers=$(find "$TEST_SANDBOX" -maxdepth 1 \( -name '.patmat-release-stage.*' -o -name '.pat-mat-trailing.prev.*' \))
+  assert_eq "" "$leftovers" "upgrade with trailing slash must leave zero staging/backup leftovers"
+}
+
+test_install_sh_unique_sibling_backup_and_rollback() {
+  install_mock_herdr
+  make_dummy_bin claude
+  cat >"$MOCK_STATE/integration_status" <<'EOF'
+claude: current (/mock)
+EOF
+
+  local host_target="macos-arm64"
+  case "$(uname -s):$(uname -m)" in
+    Darwin:arm64 | Darwin:aarch64) host_target="macos-arm64" ;;
+    Linux:x86_64 | Linux:amd64) host_target="linux-x64" ;;
+    Linux:aarch64 | Linux:arm64) host_target="linux-arm64" ;;
+  esac
+
+  local dest="$TEST_SANDBOX/pat-mat-rollback"
+  local rel_v1="$TEST_SANDBOX/rel-rb-v1"
+  local rel_v2="$TEST_SANDBOX/rel-rb-v2"
+  make_release_bundle_dir "$rel_v1" "$host_target" "0.1.0" "rollback-v1" 0
+  make_release_bundle_dir "$rel_v2" "$host_target" "0.1.0" "rollback-v2" 0
+
+  # 1. Establish working v1 install.
+  local out
+  out=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_HOME="$dest" PATMAT_TARGET="$host_target" \
+    PATMAT_RELEASE_BASE_URL="file://$rel_v1" PATMAT_RELEASE_VERSION="0.1.0" \
+    "$REPO_ROOT/install.sh" 2>&1)
+  assert_contains "$out" "Done."
+  assert_contains "$(cat "$dest/SKILL.md")" "rollback-v1"
+
+  # 2. Seed unrelated sibling `${dest}.prev.sentinel` so predictable-path deletion would be caught.
+  local sibling_sentinel="${dest}.prev.sentinel"
+  mkdir -p "$sibling_sentinel"
+  printf 'keep-sibling\n' >"$sibling_sentinel/marker.txt"
+
+  # 3. Wrap `mv` to fail ONLY the 2nd mv (moving staged v2 into `$dest`) after the 1st mv moved
+  #    `$dest` into its unique sibling backup directory, exercising real rollback!
+  local real_mv
+  real_mv=$(command -v mv)
+  cat >"$MOCK_BIN/mv" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+count_file="\${MOCK_STATE}/mv_count"
+n=\$(cat "\$count_file" 2>/dev/null || echo 0)
+n=\$((n + 1))
+printf '%s\n' "\$n" >"\$count_file"
+printf '%s|%s\n' "\$n" "\$*" >>"\${MOCK_STATE}/mv_calls.log"
+if [ "\$n" -eq 2 ]; then
+  echo "simulated mv swap failure" >&2
+  exit 1
+fi
+exec "$real_mv" "\$@"
+EOF
+  chmod +x "$MOCK_BIN/mv"
+
+  local rc=0
+  out=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_HOME="${dest}//" PATMAT_TARGET="$host_target" \
+    PATMAT_RELEASE_BASE_URL="file://$rel_v2" PATMAT_RELEASE_VERSION="0.1.0" \
+    "$REPO_ROOT/install.sh" 2>&1) || rc=$?
+  rm -f "$MOCK_BIN/mv"
+
+  assert_eq 1 "$rc" "failed mv during swap must exit 1"
+  assert_contains "$out" "previous installation restored"
+  assert_contains "$(cat "$dest/SKILL.md")" "rollback-v1" "rollback must restore previous v1 install intact"
+  assert_eq "keep-sibling" "$(cat "$sibling_sentinel/marker.txt")" "unrelated sibling .prev dir must remain untouched"
+
+  # Confirm backup used a unique sibling container under TEST_SANDBOX (not `${dest}.prev.$$`).
+  local mv_log
+  mv_log=$(cat "$MOCK_STATE/mv_calls.log")
+  assert_contains "$mv_log" "/.pat-mat-rollback.prev." "backup must use unique sibling mktemp directory"
+  local leftovers
+  leftovers=$(find "$TEST_SANDBOX" -maxdepth 1 \( -name '.patmat-release-stage.*' -o -name '.pat-mat-rollback.prev.*' \))
+  assert_eq "" "$leftovers" "rollback must clean up staging and empty sibling backup dirs"
+
+  # 4. Subsequent normal upgrade succeeds and preserves unrelated sibling sentinel.
+  out=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_HOME="${dest}/" PATMAT_TARGET="$host_target" \
+    PATMAT_RELEASE_BASE_URL="file://$rel_v2" PATMAT_RELEASE_VERSION="0.1.0" \
+    "$REPO_ROOT/install.sh" 2>&1)
+  assert_contains "$out" "Done."
+  assert_contains "$(cat "$dest/SKILL.md")" "rollback-v2"
+  assert_eq "keep-sibling" "$(cat "$sibling_sentinel/marker.txt")"
+}
+
+make_windows_zip_bundle_dir() {
+  local release_dir=$1 ver=$2 include_cmd=${3:-1} valid_pe=${4:-1}
+  local stage="$TEST_SANDBOX/win-bundle-${include_cmd}-${valid_pe}"
+  rm -rf "$stage" "$release_dir"
+  mkdir -p "$stage/bin" "$stage/mods/patmat" "$release_dir"
+
+  if [ "$valid_pe" = "1" ]; then
+    python3 - "$stage/bin/patmat-rs.exe" <<'PYEOF'
+import struct, sys
+buf = bytearray(256)
+buf[0:2] = b"MZ"
+struct.pack_into("<I", buf, 0x3C, 0x80)
+buf[0x80:0x84] = b"PE\x00\x00"
+struct.pack_into("<H", buf, 0x84, 0x8664)
+with open(sys.argv[1], "wb") as f:
+    f.write(buf)
+PYEOF
+  else
+    printf 'not-a-pe-binary\n' >"$stage/bin/patmat-rs.exe"
+  fi
+  chmod 755 "$stage/bin/patmat-rs.exe"
+
+  if [ "$include_cmd" = "1" ]; then
+    cp "$REPO_ROOT/scripts/patmat.cmd" "$stage/bin/patmat.cmd"
+    chmod 755 "$stage/bin/patmat.cmd"
+  fi
+  printf '# pat-mat windows skill\n' >"$stage/SKILL.md"
+  cp "$REPO_ROOT/mods/patmat/main.js" "$stage/mods/patmat/main.js"
+  cp "$REPO_ROOT/mods/patmat/mod.json" "$stage/mods/patmat/mod.json"
+  chmod 644 "$stage/SKILL.md" "$stage/mods/patmat/main.js" "$stage/mods/patmat/mod.json"
+
+  local sha_cmd="sha256sum"
+  if command -v shasum >/dev/null 2>&1; then
+    sha_cmd="shasum -a 256"
+  fi
+  local f sha sz mode exec_bool files_json="[]"
+  for f in bin/patmat-rs.exe bin/patmat.cmd SKILL.md mods/patmat/main.js mods/patmat/mod.json; do
+    [ -f "$stage/$f" ] || continue
+    sha=$($sha_cmd "$stage/$f" | awk '{print tolower($1)}')
+    sz=$(wc -c <"$stage/$f" | awk '{print $1}')
+    if [ "$f" = "bin/patmat-rs.exe" ] || [ "$f" = "bin/patmat.cmd" ]; then
+      mode="0755"
+      exec_bool="true"
+    else
+      mode="0644"
+      exec_bool="false"
+    fi
+    files_json=$(jq -c --arg p "$f" --arg sha "$sha" --argjson sz "$sz" --arg mode "$mode" --argjson ex "$exec_bool" \
+      '. + [{path:$p, sha256:$sha, size_bytes:$sz, mode:$mode, executable:$ex, required:true}]' <<<"$files_json")
+  done
+
+  jq -n --arg ver "$ver" --argjson files "$files_json" \
+    '{schema_version:1, patmat_version:$ver, target:"windows-x64", os:"windows", arch:"x64", launcher_path:"bin/patmat.cmd", binary_path:"bin/patmat-rs.exe", git_commit:"win-fixture", files:$files}' \
+    >"$stage/bundle-manifest.json"
+  chmod 644 "$stage/bundle-manifest.json"
+
+  local archive_name="patmat-${ver}-windows-x64.zip"
+  python3 - "$stage" "$release_dir/$archive_name" "patmat-${ver}-windows-x64" <<'PYEOF'
+import os, sys, zipfile
+src, out_zip, prefix = sys.argv[1], sys.argv[2], sys.argv[3]
+with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for root, _, files in os.walk(src):
+        for name in sorted(files):
+            full = os.path.join(root, name)
+            rel = os.path.relpath(full, src).replace(os.sep, "/")
+            zf.write(full, f"{prefix}/{rel}")
+PYEOF
+  local arch_sha
+  arch_sha=$($sha_cmd "$release_dir/$archive_name" | awk '{print tolower($1)}')
+  printf '%s  %s\n' "$arch_sha" "$archive_name" >"$release_dir/SHA256SUMS"
+}
+
+test_install_sh_windows_zip_verifier_and_smoke_script_contracts() {
+  # 1. windows-x64 --dry-run --json uses bin/patmat.cmd (does not assume scripts/patmat).
+  local dry_json dest="$TEST_SANDBOX/win-dry"
+  dry_json=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_HOME="$dest" PATMAT_TARGET="windows-x64" \
+    "$REPO_ROOT/install.sh" --dry-run --json)
+  assert_eq "true" "$(jq -r '.ok' <<<"$dry_json")"
+  assert_eq "${dest}/bin/patmat.cmd" "$(jq -r '.data.items[] | select(.id=="bin:patmat") | .path' <<<"$dry_json")"
+  assert_eq "${dest}/bin/patmat-rs.exe" "$(jq -r '.data.items[] | select(.id=="bin:patmat") | .target' <<<"$dry_json")"
+
+  # 2. Valid Windows ZIP bundle (without scripts/patmat) passes PE32+ x64 + bin/patmat.cmd +
+  #    6-point verification via PATMAT_BIN, then refuses cross-OS replacement on macOS/Linux.
+  local existing_dest="$TEST_SANDBOX/existing-win-check"
+  mkdir -p "$existing_dest"
+  printf '# untouched non-windows install\n' >"$existing_dest/SKILL.md"
+
+  local win_valid="$TEST_SANDBOX/win-rel-valid"
+  make_windows_zip_bundle_dir "$win_valid" "0.1.0" 1 1
+  local rc=0 err_out=""
+  err_out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_BIN="$PATMAT_BIN" PATMAT_HOME="$existing_dest" PATMAT_TARGET="windows-x64" \
+    PATMAT_RELEASE_BASE_URL="file://$win_valid" PATMAT_RELEASE_VERSION="0.1.0" \
+    "$REPO_ROOT/install.sh" 2>&1) || rc=$?
+  assert_eq 1 "$rc" "installing windows-x64 bundle on non-Windows host must fail cleanly after verification"
+  assert_contains "$err_out" "verified windows-x64 bundle cannot be installed"
+  assert_contains "$err_out" "install.ps1"
+  assert_contains "$(cat "$existing_dest/SKILL.md")" "untouched non-windows install"
+
+  # 3. Windows ZIP missing bin/patmat.cmd fails closed BEFORE touching existing install.
+  local win_no_cmd="$TEST_SANDBOX/win-rel-nocmd"
+  make_windows_zip_bundle_dir "$win_no_cmd" "0.1.0" 0 1
+  rc=0
+  err_out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_BIN="$PATMAT_BIN" PATMAT_HOME="$existing_dest" PATMAT_TARGET="windows-x64" \
+    PATMAT_RELEASE_BASE_URL="file://$win_no_cmd" PATMAT_RELEASE_VERSION="0.1.0" \
+    "$REPO_ROOT/install.sh" 2>&1) || rc=$?
+  assert_eq 1 "$rc" "windows ZIP missing bin/patmat.cmd must fail closed"
+  assert_contains "$err_out" "bin/patmat.cmd"
+
+  # 4. Windows ZIP with non-PE bin/patmat-rs.exe fails closed BEFORE exec/verification.
+  local win_bad_pe="$TEST_SANDBOX/win-rel-badpe"
+  make_windows_zip_bundle_dir "$win_bad_pe" "0.1.0" 1 0
+  rc=0
+  err_out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_BIN="$PATMAT_BIN" PATMAT_HOME="$existing_dest" PATMAT_TARGET="windows-x64" \
+    PATMAT_RELEASE_BASE_URL="file://$win_bad_pe" PATMAT_RELEASE_VERSION="0.1.0" \
+    "$REPO_ROOT/install.sh" 2>&1) || rc=$?
+  assert_eq 1 "$rc" "windows ZIP with non-PE binary must fail closed"
+  assert_contains "$err_out" "not a valid PE executable"
+
+  # 5. Static contracts for scripts/patmat.cmd (FIX-18.2) & scripts/ci-linux-release-smoke.sh (FIX-18.1).
+  local cmd_src
+  cmd_src=$(cat "$REPO_ROOT/scripts/patmat.cmd")
+  assert_contains "$cmd_src" "exit /b 4" "scripts/patmat.cmd must exit 4 on missing PATMAT_BIN"
+  assert_not_contains "$cmd_src" 'target\debug\patmat-rs.exe' "scripts/patmat.cmd must never fall back to target\\debug"
+
+  [ -x "$REPO_ROOT/scripts/ci-linux-release-smoke.sh" ] || fail "scripts/ci-linux-release-smoke.sh must be executable"
+  local smoke_help
+  smoke_help=$("$REPO_ROOT/scripts/ci-linux-release-smoke.sh" --help)
+  assert_contains "$smoke_help" "--target <linux-x64|linux-arm64>"
+  rc=0
+  err_out=$("$REPO_ROOT/scripts/ci-linux-release-smoke.sh" --target macos-arm64 --dist-dir "$TEST_SANDBOX" 2>&1) || rc=$?
+  assert_eq 2 "$rc" "ci-linux-release-smoke.sh must reject non-Linux target with exit 2"
+}
+
 echo "Running install.sh tests..."
 run_test "install_sh_clone_pin_upgrade_and_errors" test_install_sh_clone_pin_upgrade_and_errors
 run_test "install_build_failure_leaves_configs_untouched" test_install_build_failure_leaves_configs_untouched
@@ -681,6 +983,9 @@ run_test "install_real_checkout_source_build_path" test_install_real_checkout_so
 run_test "install_sh_release_bundle_dry_run_verify_and_failure_protection" test_install_sh_release_bundle_dry_run_verify_and_failure_protection
 run_test "linux_x64_and_arm64_packaging_and_install_sh_guards" test_linux_x64_and_arm64_packaging_and_install_sh_guards
 run_test "install_sh_archive_prescan_and_same_fs_staging" test_install_sh_archive_prescan_and_same_fs_staging
+run_test "install_sh_patmat_home_normalization_and_unsafe_targets" test_install_sh_patmat_home_normalization_and_unsafe_targets
+run_test "install_sh_unique_sibling_backup_and_rollback" test_install_sh_unique_sibling_backup_and_rollback
+run_test "install_sh_windows_zip_verifier_and_smoke_script_contracts" test_install_sh_windows_zip_verifier_and_smoke_script_contracts
 
 printf 'install.sh tests: %d run, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
 [ "$TESTS_FAILED" -eq 0 ]

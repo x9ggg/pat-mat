@@ -27,7 +27,6 @@ set -euo pipefail
 DEFAULT_REPO="https://github.com/x9ggg/pat-mat"
 DEFAULT_RELEASE_VERSION="0.1.0"
 
-dir=${PATMAT_HOME:-$HOME/pat-mat}
 repo=${PATMAT_REPO:-$DEFAULT_REPO}
 ref=${PATMAT_REF:-}
 method=${PATMAT_INSTALL_METHOD:-auto}
@@ -38,6 +37,8 @@ dry_run=0
 want_json=0
 login_autostart=1
 pause_old_queue=0
+has_desktop_app_or_scope=0
+desktop_clients=()
 forward_args=()
 
 if [ "${PATMAT_DRY_RUN:-0}" = "1" ]; then
@@ -48,6 +49,11 @@ expect_opt=""
 for arg in "$@"; do
   if [ -n "$expect_opt" ]; then
     forward_args+=("$expect_opt" "$arg")
+    if [ "$expect_opt" = "--desktop" ]; then
+      desktop_clients+=("$arg")
+    elif [ "$expect_opt" = "--desktop-app" ] || [ "$expect_opt" = "--desktop-scope" ]; then
+      has_desktop_app_or_scope=1
+    fi
     expect_opt=""
     continue
   fi
@@ -82,6 +88,71 @@ done
 if [ -n "$expect_opt" ]; then
   printf 'pat&mat: %s requires a value\n' "$expect_opt" >&2
   exit 2
+fi
+
+fail_install() {
+  local msg=$1 next_step=${2:-"Set PATMAT_HOME=<dir> to a valid target directory and retry."}
+  if [ "$want_json" = "1" ] && command -v jq >/dev/null 2>&1; then
+    jq -cn --arg msg "$msg" --arg next "$next_step" \
+      '{ok:false, error:{code:"install_failed", exit_code:1, stage:"install", message:$msg, next_step:$next}}'
+  else
+    printf 'pat&mat: install_failed: %s\n' "$msg" >&2
+  fi
+  exit 1
+}
+
+normalize_install_dir() {
+  local raw=$1 home_norm="${HOME:-}" trimmed norm
+  while [ "${home_norm%/}" != "$home_norm" ]; do
+    home_norm="${home_norm%/}"
+  done
+
+  trimmed=$(printf '%s' "$raw" | tr -d '[:space:]')
+  if [ -z "$trimmed" ]; then
+    return 1
+  fi
+  case "$raw" in
+    *$'\n'* | *$'\r'*)
+      return 1
+      ;;
+  esac
+
+  norm="$raw"
+  while [ "${norm%/}" != "$norm" ]; do
+    norm="${norm%/}"
+  done
+  if [ -z "$norm" ]; then
+    return 1
+  fi
+
+  case "$norm" in
+    "/" | "." | ".." | */.. | ../* | */../* | */. | ./* | */./* | [A-Za-z]:)
+      return 1
+      ;;
+  esac
+  if [ -n "$home_norm" ] && [ "$norm" = "$home_norm" ]; then
+    return 1
+  fi
+
+  printf '%s' "$norm"
+  return 0
+}
+
+if [ -n "${PATMAT_HOME+x}" ]; then
+  raw_dir=$PATMAT_HOME
+else
+  home_base=${HOME:-}
+  while [ "${home_base%/}" != "$home_base" ]; do
+    home_base="${home_base%/}"
+  done
+  if [ -z "$home_base" ]; then
+    fail_install "HOME is unset or root; set PATMAT_HOME to a dedicated install directory."
+  fi
+  raw_dir="${home_base}/pat-mat"
+fi
+
+if ! dir=$(normalize_install_dir "$raw_dir"); then
+  fail_install "invalid or unsafe PATMAT_HOME '${raw_dir}' (must not be empty, '/', '.', '..', contain '..' segments, or equal HOME; existing installation untouched)."
 fi
 
 case "$method" in
@@ -258,6 +329,128 @@ verify_linux_elf_arch() {
   return 0
 }
 
+# Pre-exec PE32+ x86-64 architecture check for Windows x64 targets so a wrong-arch or non-PE
+# staged binary is rejected BEFORE attempting to execute it.
+verify_windows_pe64_arch() {
+  local bin_path=$1
+  command -v od >/dev/null 2>&1 || return 0
+  local mz pe_off_hex b0 b1 b2 b3 pe_off pe_hdr
+  mz=$(od -An -tx1 -N 2 "$bin_path" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//' | tr '[:upper:]' '[:lower:]')
+  if [ "$mz" != "4d 5a" ]; then
+    printf 'pat&mat: install_failed: staged binary %s is not a valid PE executable (MZ header=%s; existing installation untouched)\n' \
+      "$bin_path" "$mz" >&2
+    return 1
+  fi
+  pe_off_hex=$(od -An -tx1 -j 60 -N 4 "$bin_path" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//' | tr '[:upper:]' '[:lower:]')
+  b0=""
+  b1=""
+  b2=""
+  b3=""
+  read -r b0 b1 b2 b3 <<<"$pe_off_hex"
+  if [ -z "$b3" ]; then
+    printf 'pat&mat: install_failed: staged binary %s has truncated DOS header (existing installation untouched)\n' "$bin_path" >&2
+    return 1
+  fi
+  case "$b0$b1$b2$b3" in
+    *[!0-9a-f]*)
+      printf 'pat&mat: install_failed: staged binary %s has malformed PE offset bytes (existing installation untouched)\n' "$bin_path" >&2
+      return 1
+      ;;
+  esac
+  pe_off=$(( 16#${b0} + (16#${b1} << 8) + (16#${b2} << 16) + (16#${b3} << 24) ))
+  if [ "$pe_off" -lt 64 ] || [ "$pe_off" -gt 4090 ]; then
+    printf 'pat&mat: install_failed: staged binary %s has out-of-range PE offset %s (existing installation untouched)\n' "$bin_path" "$pe_off" >&2
+    return 1
+  fi
+  pe_hdr=$(od -An -tx1 -j "$pe_off" -N 6 "$bin_path" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//' | tr '[:upper:]' '[:lower:]')
+  if [ "$pe_hdr" != "50 45 00 00 64 86" ]; then
+    printf 'pat&mat: install_failed: staged binary %s failed PE32+ x86-64 architecture check (header=%s, expected 50 45 00 00 64 86; existing installation untouched)\n' \
+      "$bin_path" "$pe_hdr" >&2
+    return 1
+  fi
+  return 0
+}
+
+is_windows_shell_host() {
+  case "$(uname -s)" in
+    MINGW* | MSYS* | CYGWIN*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+windows_launcher_is_valid() {
+  local launcher=$1
+  [ -f "$launcher" ] && [ ! -L "$launcher" ] && [ -r "$launcher" ] \
+    && grep -q 'patmat-rs\.exe' "$launcher" 2>/dev/null \
+    && grep -q 'patmat-capability: zero-write-dry-run-v1' "$launcher" 2>/dev/null
+}
+
+to_windows_path() {
+  local p=$1
+  if command -v cygpath >/dev/null 2>&1; then
+    cygpath -w "$p"
+  else
+    printf '%s' "$p"
+  fi
+}
+
+try_handoff_windows_install_ps1() {
+  local rel_ver=$1
+  is_windows_shell_host || return 1
+  [ "$has_desktop_app_or_scope" = "0" ] || return 1
+  local self_src="${BASH_SOURCE[0]:-}"
+  [ -n "$self_src" ] && [ -f "$self_src" ] || return 1
+  local script_dir ps_script ps_bin=""
+  script_dir=$(cd -- "$(dirname "$self_src")" && pwd -P)
+  ps_script="${script_dir}/install.ps1"
+  [ -f "$ps_script" ] && [ ! -L "$ps_script" ] && [ -r "$ps_script" ] || return 1
+
+  if command -v pwsh >/dev/null 2>&1; then
+    ps_bin="pwsh"
+  elif command -v powershell.exe >/dev/null 2>&1; then
+    ps_bin="powershell.exe"
+  elif command -v powershell >/dev/null 2>&1; then
+    ps_bin="powershell"
+  else
+    return 1
+  fi
+
+  local win_script win_dir win_base ps_args=()
+  win_script=$(to_windows_path "$ps_script")
+  win_dir=$(to_windows_path "$dir")
+  ps_args=(-NoProfile -File "$win_script" -Release -InstallDir "$win_dir" -ReleaseVersion "$rel_ver")
+  if [ "$dry_run" = "1" ]; then ps_args+=(-DryRun); fi
+  if [ "$want_json" = "1" ]; then ps_args+=(-Json); fi
+  if [ "$login_autostart" = "0" ]; then ps_args+=(-NoLoginAutostart); fi
+  if [ "$pause_old_queue" = "1" ]; then ps_args+=(-PauseOldQueue); fi
+  if [ -n "$ref" ]; then ps_args+=(-Ref "$ref"); fi
+  if [ "$repo" != "$DEFAULT_REPO" ]; then ps_args+=(-Repo "$repo"); fi
+  if [ -n "$release_base_env" ]; then
+    case "$release_base_env" in
+      /*)
+        win_base=$(to_windows_path "$release_base_env")
+        ps_args+=(-ReleaseBaseUrl "$win_base")
+        ;;
+      file:///*)
+        win_base=$(to_windows_path "${release_base_env#file://}")
+        ps_args+=(-ReleaseBaseUrl "$win_base")
+        ;;
+      *)
+        ps_args+=(-ReleaseBaseUrl "$release_base_env")
+        ;;
+    esac
+  fi
+  local joined_desktop="" c
+  for c in ${desktop_clients[@]+"${desktop_clients[@]}"}; do
+    if [ -n "$joined_desktop" ]; then joined_desktop="${joined_desktop},"; fi
+    joined_desktop="${joined_desktop}${c}"
+  done
+  if [ -n "$joined_desktop" ]; then
+    ps_args+=(-Desktop "$joined_desktop")
+  fi
+  exec "$ps_bin" "${ps_args[@]}"
+}
+
 # =============================================================================
 # Prebuilt Release Bundle Path (default one-command install)
 # =============================================================================
@@ -347,7 +540,11 @@ if [ "$effective_method" = "release" ]; then
             source_fallback: "install.sh --from-source (supports PATMAT_REF)",
             items: [
               {id:"release:download", kind:"release_bundle", component:"release", action:"download_and_verify", path:$dir, target:$archive_url, summary:("would download " + $archive_url + " + SHA256SUMS into temp staging and verify version, architecture, launcher, manifest, permissions, and integrity before replacing " + $dir)},
-              {id:"bin:patmat", kind:"symlink", component:"path", action:"ensure", path:$bin_link, target:($dir + "/scripts/patmat"), summary:"link patmat shim"},
+              (if $target == "windows-x64" then
+                {id:"bin:patmat", kind:"launcher", component:"path", action:"ensure", path:($dir + "/bin/patmat.cmd"), target:($dir + "/bin/patmat-rs.exe"), summary:"Windows launcher bin/patmat.cmd (prefer install.ps1 on Windows)"}
+              else
+                {id:"bin:patmat", kind:"symlink", component:"path", action:"ensure", path:$bin_link, target:($dir + "/scripts/patmat"), summary:"link patmat shim"}
+              end),
               {id:"service:login_autostart", kind:"service", component:"service", action:(if $autostart then "plan_login_autostart" else "service_on_demand_only" end), path:$svc_unit, summary:("include per-user " + $svc_mgr + " service and login auto-start plan")},
               {id:"manifest:install", kind:"manifest", component:"manifest", action:"ensure", path:$manifest, permissions:"0600", summary:"record ownership manifest"}
             ],
@@ -374,18 +571,42 @@ if [ "$effective_method" = "release" ]; then
     exit 0
   fi
 
+  # On native MSYS/Git Bash/Cygwin, prefer deterministic handoff to sibling install.ps1 when available.
+  if [ "$target" = "windows-x64" ]; then
+    try_handoff_windows_install_ps1 "$rel_ver" || true
+  fi
+
   # Real release bundle install: stage in temp dir, verify ALL 6 dimensions BEFORE touching `$dir`.
+  if [ -L "$dir" ]; then
+    fail_install "refusing symlink PATMAT_HOME $dir (existing target untouched). Set PATMAT_HOME=<dir> to a regular directory."
+  fi
   if [ -e "$dir" ]; then
-    if [ ! -d "$dir" ] || { [ ! -f "$dir/scripts/patmat" ] && [ ! -f "$dir/bundle-manifest.json" ] && [ ! -f "$dir/SKILL.md" ]; }; then
-      printf 'pat&mat: install_failed: %s exists but is not a pat-mat installation. Set PATMAT_HOME=<dir> to use another location.\n' "$dir" >&2
-      exit 1
+    if [ ! -d "$dir" ] || { [ ! -f "$dir/scripts/patmat" ] && [ ! -f "$dir/bin/patmat.cmd" ] && [ ! -f "$dir/bundle-manifest.json" ] && [ ! -f "$dir/SKILL.md" ]; }; then
+      fail_install "$dir exists but is not a pat-mat installation. Set PATMAT_HOME=<dir> to use another location."
     fi
   fi
 
   parent_dir=$(dirname "$dir")
+  base_name=$(basename "$dir")
   mkdir -p "$parent_dir"
   stage_root=$(mktemp -d "${parent_dir}/.patmat-release-stage.XXXXXX")
-  trap 'rm -rf "$stage_root"' EXIT
+  backup_root=""
+  backup_dir=""
+  swap_committed=0
+
+  cleanup_release_swap() {
+    if [ "$swap_committed" != "1" ] && [ -n "$backup_dir" ] && [ -e "$backup_dir" ]; then
+      if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then
+        if mv "$backup_dir" "$dir" 2>/dev/null; then
+          rmdir "$backup_root" 2>/dev/null || true
+        fi
+      fi
+    fi
+    if [ -n "$stage_root" ] && [ -e "$stage_root" ]; then
+      rm -rf "$stage_root"
+    fi
+  }
+  trap cleanup_release_swap EXIT
   chmod 700 "$stage_root"
 
   archive_path="$stage_root/$archive_name"
@@ -518,12 +739,42 @@ PYEOF
     if [ "$target" = "linux-x64" ] || [ "$target" = "linux-arm64" ]; then
       verify_linux_elf_arch "$stage_dir/bin/patmat-rs" "$target"
     fi
+  else
+    if ! windows_launcher_is_valid "$stage_dir/bin/patmat.cmd"; then
+      printf 'pat&mat: install_failed: staged Windows bundle missing valid bin/patmat.cmd launcher (launcher check failed; existing installation untouched)\n' >&2
+      exit 1
+    fi
+    if [ ! -f "$stage_dir/bin/patmat-rs.exe" ] || [ -L "$stage_dir/bin/patmat-rs.exe" ]; then
+      printf 'pat&mat: install_failed: staged Windows bundle missing regular bin/patmat-rs.exe (manifest/permissions check failed; existing installation untouched)\n' >&2
+      exit 1
+    fi
+    verify_windows_pe64_arch "$stage_dir/bin/patmat-rs.exe"
   fi
 
-  # Full 6-point verification via trusted existing binary (preferred) or staged binary on matching host.
+  # Full 6-point verification via explicit PATMAT_BIN, trusted existing binary, or staged binary on matching host.
   verifier_bin=""
-  if [ -n "${PATMAT_BIN:-}" ] && [ -f "$PATMAT_BIN" ] && [ -x "$PATMAT_BIN" ]; then
+  if [ -n "${PATMAT_BIN:-}" ]; then
+    if [ ! -f "$PATMAT_BIN" ] || [ ! -x "$PATMAT_BIN" ]; then
+      printf 'pat&mat: install_failed: PATMAT_BIN (%s) is missing or not executable (existing installation untouched)\n' "$PATMAT_BIN" >&2
+      exit 1
+    fi
     verifier_bin="$PATMAT_BIN"
+  elif [ "$target" = "windows-x64" ]; then
+    if is_windows_shell_host; then
+      if [ -f "$dir/bin/patmat-rs.exe" ] && [ -x "$dir/bin/patmat-rs.exe" ]; then
+        verifier_bin="$dir/bin/patmat-rs.exe"
+      elif [ -f "$dir/target/release/patmat-rs.exe" ] && [ -x "$dir/target/release/patmat-rs.exe" ]; then
+        verifier_bin="$dir/target/release/patmat-rs.exe"
+      elif [ -f "$stage_dir/bin/patmat-rs.exe" ] && [ -x "$stage_dir/bin/patmat-rs.exe" ]; then
+        verifier_bin="$stage_dir/bin/patmat-rs.exe"
+      fi
+    else
+      if [ -f "$dir/bin/patmat-rs" ] && [ -x "$dir/bin/patmat-rs" ]; then
+        verifier_bin="$dir/bin/patmat-rs"
+      elif [ -f "$dir/target/release/patmat-rs" ] && [ -x "$dir/target/release/patmat-rs" ]; then
+        verifier_bin="$dir/target/release/patmat-rs"
+      fi
+    fi
   elif [ -f "$dir/bin/patmat-rs" ] && [ -x "$dir/bin/patmat-rs" ]; then
     verifier_bin="$dir/bin/patmat-rs"
   elif [ -f "$dir/target/release/patmat-rs" ] && [ -x "$dir/target/release/patmat-rs" ]; then
@@ -546,17 +797,31 @@ PYEOF
     exit 1
   fi
 
+  # Refuse to replace a non-Windows installation with a Windows ZIP bundle on macOS/Linux.
+  if [ "$target" = "windows-x64" ] && ! is_windows_shell_host; then
+    printf 'pat&mat: install_failed: verified windows-x64 bundle cannot be installed on %s; run install.ps1 on Windows (existing installation untouched)\n' "$(uname -s)" >&2
+    exit 1
+  fi
+
   # All 6 verification checks passed -> gracefully retire any running daemon BEFORE unlinking the
   # previous binary during atomic swap (prevents stale unlinked daemon executables breaking macOS
   # `proc_pidpath` / Linux `/proc/self/exe` verification, while preserving detached execution
   # handles and leaving stopped/fresh installs untouched with zero wake).
   upgrade_daemon_was_running=0
-  if [ "$target" != "windows-x64" ] && [ -e "$dir" ]; then
+  if [ -e "$dir" ]; then
     existing_daemon_bin=""
-    if [ -f "$dir/bin/patmat-rs" ] && [ -x "$dir/bin/patmat-rs" ]; then
-      existing_daemon_bin="$dir/bin/patmat-rs"
-    elif [ -f "$dir/target/release/patmat-rs" ] && [ -x "$dir/target/release/patmat-rs" ]; then
-      existing_daemon_bin="$dir/target/release/patmat-rs"
+    if [ "$target" = "windows-x64" ]; then
+      if [ -f "$dir/bin/patmat-rs.exe" ] && [ -x "$dir/bin/patmat-rs.exe" ]; then
+        existing_daemon_bin="$dir/bin/patmat-rs.exe"
+      elif [ -f "$dir/target/release/patmat-rs.exe" ] && [ -x "$dir/target/release/patmat-rs.exe" ]; then
+        existing_daemon_bin="$dir/target/release/patmat-rs.exe"
+      fi
+    else
+      if [ -f "$dir/bin/patmat-rs" ] && [ -x "$dir/bin/patmat-rs" ]; then
+        existing_daemon_bin="$dir/bin/patmat-rs"
+      elif [ -f "$dir/target/release/patmat-rs" ] && [ -x "$dir/target/release/patmat-rs" ]; then
+        existing_daemon_bin="$dir/target/release/patmat-rs"
+      fi
     fi
     if [ -n "$existing_daemon_bin" ] && "$existing_daemon_bin" daemon status >/dev/null 2>&1; then
       upgrade_daemon_was_running=1
@@ -566,42 +831,69 @@ PYEOF
     fi
   fi
 
-  # Atomic swap into `$dir` with rollback on failure.
-  mkdir -p "$(dirname "$dir")"
-  backup_dir=""
+  # Atomic swap into `$dir` using a unique sibling backup directory (never predictable `${dir}.prev.$$`),
+  # preserving rollback and any pre-existing installation on failure.
+  mkdir -p "$parent_dir"
   if [ -e "$dir" ]; then
-    backup_dir="${dir}.prev.$$"
-    rm -rf "$backup_dir"
+    backup_root=$(mktemp -d "${parent_dir}/.${base_name}.prev.XXXXXX")
+    chmod 700 "$backup_root"
+    backup_dir="${backup_root}/${base_name}"
     if ! mv "$dir" "$backup_dir"; then
+      rmdir "$backup_root" 2>/dev/null || true
+      backup_root=""
+      backup_dir=""
       printf 'pat&mat: install_failed: could not move existing %s aside safely (original untouched)\n' "$dir" >&2
       exit 1
     fi
   fi
   if ! mv "$stage_dir" "$dir"; then
     if [ -n "$backup_dir" ] && [ -e "$backup_dir" ]; then
-      if [ -e "$dir" ] || [ -L "$dir" ]; then
-        rm -rf "$dir"
+      if [ ! -e "$dir" ] && [ ! -L "$dir" ] && mv "$backup_dir" "$dir"; then
+        rmdir "$backup_root" 2>/dev/null || true
+        backup_root=""
+        backup_dir=""
+        printf 'pat&mat: install_failed: could not move verified bundle into %s (previous installation restored)\n' "$dir" >&2
+      else
+        printf 'pat&mat: install_failed: could not move verified bundle into %s and could not restore automatically; previous installation preserved at %s\n' "$dir" "$backup_dir" >&2
       fi
-      mv "$backup_dir" "$dir" || true
+    else
+      printf 'pat&mat: install_failed: could not move verified bundle into %s\n' "$dir" >&2
     fi
-    printf 'pat&mat: install_failed: could not move verified bundle into %s (previous installation restored)\n' "$dir" >&2
     exit 1
   fi
-  if [ -n "$backup_dir" ] && [ -e "$backup_dir" ]; then
-    rm -rf "$backup_dir"
+  swap_committed=1
+  if [ -n "$backup_root" ] && [ -e "$backup_root" ]; then
+    rm -rf "$backup_root"
   fi
   rm -rf "$stage_root"
   trap - EXIT
 
   install_rc=0
-  if [ "$want_json" = "1" ]; then
-    PATMAT_REF="$ref" "$dir/scripts/patmat" install --json ${forward_args[@]+"${forward_args[@]}"} || install_rc=$?
+  if [ "$target" = "windows-x64" ]; then
+    if [ ! -f "$dir/bin/patmat-rs.exe" ]; then
+      printf 'pat&mat: install_failed: installed Windows bundle missing %s/bin/patmat-rs.exe\n' "$dir" >&2
+      exit 1
+    fi
+    if [ "$want_json" = "1" ]; then
+      PATMAT_REF="$ref" "$dir/bin/patmat-rs.exe" install --json ${forward_args[@]+"${forward_args[@]}"} || install_rc=$?
+    else
+      PATMAT_REF="$ref" "$dir/bin/patmat-rs.exe" install ${forward_args[@]+"${forward_args[@]}"} || install_rc=$?
+    fi
+    if [ "$install_rc" -eq 0 ] && [ "$upgrade_daemon_was_running" = "1" ] && [ "$pause_old_queue" = "0" ] && [ -x "$dir/bin/patmat-rs.exe" ]; then
+      if ! "$dir/bin/patmat-rs.exe" daemon status >/dev/null 2>&1; then
+        "$dir/bin/patmat-rs.exe" daemon start >/dev/null 2>&1 || true
+      fi
+    fi
   else
-    PATMAT_REF="$ref" "$dir/scripts/patmat" install ${forward_args[@]+"${forward_args[@]}"} || install_rc=$?
-  fi
-  if [ "$install_rc" -eq 0 ] && [ "$upgrade_daemon_was_running" = "1" ] && [ "$pause_old_queue" = "0" ] && [ "$target" != "windows-x64" ] && [ -x "$dir/bin/patmat-rs" ]; then
-    if ! "$dir/bin/patmat-rs" daemon status >/dev/null 2>&1; then
-      "$dir/bin/patmat-rs" daemon start >/dev/null 2>&1 || true
+    if [ "$want_json" = "1" ]; then
+      PATMAT_REF="$ref" "$dir/scripts/patmat" install --json ${forward_args[@]+"${forward_args[@]}"} || install_rc=$?
+    else
+      PATMAT_REF="$ref" "$dir/scripts/patmat" install ${forward_args[@]+"${forward_args[@]}"} || install_rc=$?
+    fi
+    if [ "$install_rc" -eq 0 ] && [ "$upgrade_daemon_was_running" = "1" ] && [ "$pause_old_queue" = "0" ] && [ -x "$dir/bin/patmat-rs" ]; then
+      if ! "$dir/bin/patmat-rs" daemon status >/dev/null 2>&1; then
+        "$dir/bin/patmat-rs" daemon start >/dev/null 2>&1 || true
+      fi
     fi
   fi
   exit "$install_rc"
@@ -613,7 +905,9 @@ fi
 
 # Zero-write --dry-run path: NEVER clone, fetch, pull, checkout, mkdir, or run cargo build.
 if [ "$dry_run" = "1" ]; then
-  if [ -d "$dir/.git" ]; then
+  if [ -L "$dir" ]; then
+    fail_install "refusing symlink PATMAT_HOME $dir (existing target untouched). Set PATMAT_HOME=<dir> to a regular directory."
+  elif [ -d "$dir/.git" ]; then
     local_head="unknown"
     if command -v git >/dev/null 2>&1; then
       local_head=$(git --no-optional-locks -C "$dir" rev-parse --short HEAD 2>/dev/null || echo "unknown")
@@ -851,7 +1145,10 @@ checkout_ref() {
   git -C "$dir" checkout --detach "$ref" 2>/dev/null || git -C "$dir" checkout --detach "origin/$ref"
 }
 
-if [ -d "$dir/.git" ]; then
+if [ -L "$dir" ]; then
+  echo "pat&mat: refusing symlink PATMAT_HOME $dir. Set PATMAT_HOME=<dir> to a regular directory and retry." >&2
+  exit 1
+elif [ -d "$dir/.git" ]; then
   if [ -n "$ref" ]; then
     if ! git -C "$dir" fetch --tags origin || ! checkout_ref; then
       echo "pat&mat: could not switch $dir to $ref (local edits or unknown ref). Resolve git state or run \"$dir/scripts/patmat\" install directly." >&2
