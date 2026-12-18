@@ -3,7 +3,7 @@
 > **Scope**: Wire Phase 3 unified turn auto-result collection (established in `#43`, ADR 0007) into both Grok Build (`grok`) and DeepSeek Harness CLI (`dsh`); promote DeepSeek `dsh --profile acp` from isolated selftest to formal production execution across BOTH `herdr` and `hc` for BOTH independent Main Agents (`start_agent`) and parent-managed Sub-Agents (`spawn dsh`) strictly over ACP with ZERO pane text/key injections; separate `dsh` execution-side lifecycle from Daemon lifecycle via `#47`'s `ExecutionReattachRegistry` / `ExecutionReattachVerifier` seam (ADR 0009); enforce verified role/host cleanup protecting replacement instances; and honestly record live-host / live-LLM continuity gaps for `#46`/`#52`/`#53` (DeepSeek Desktop remains separately verified).
 > **Date**: `2026-12-18` (UTC)
 > **Local CLI Versions Observed Read-Only (zero paid LLM calls, zero dotfile mutations)**:
-> - Grok Build: `grok 1.0.112 (87734434fd21)` (`/Users/nineofour/.local/bin/grok`)
+> - Grok Build: `grok 1.0.112 (87734434fd21)` (`~/.local/bin/grok`)
 > - DeepSeek Harness CLI: `dsh 0.2.2-rc.5` (`/opt/homebrew/bin/dsh`)
 > **Redaction**: Zero credentials, API keys, tokens, private prompts, raw transcripts, or terminal screens are persisted; only structural schemas, sanitized deterministic fixtures, test identifiers, outcomes, and explicit environment gap statuses are recorded.
 
