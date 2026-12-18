@@ -103,6 +103,8 @@ pub enum EntryKind {
     MarkdownSection,
     TomlSection,
     JsonRule,
+    JsonMcpServer,
+    ServiceUnit,
     CopiedFile,
     HerdrIntegration,
 }

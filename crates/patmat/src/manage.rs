@@ -6645,6 +6645,78 @@ fn run_manage_upgrade(args: &[String]) -> i32 {
     }
 }
 
+/// Pair one desktop management client through the daemon's OS-native authentication & bundle
+/// inspection flow (reused by `patmat install --desktop <id>`; Issue #49 AC2).
+pub(crate) fn pair_desktop_client_via_daemon(
+    client_id: &str,
+    app_path: &str,
+    scope: ManagementScope,
+) -> Result<ManagePairResult, PatmatError> {
+    let pair_args = ManagePairArgs {
+        client_id: client_id.to_string(),
+        app_path: app_path.to_string(),
+        scope,
+    };
+    let paths = RuntimePaths::resolve()?;
+    let mut client = DaemonClient::connect_or_start(&paths, ClientKind::ManageCli)?;
+    let auth_res = authorize_cli_on_connection(
+        &mut client,
+        ManageCliOperation::Pair {
+            args: pair_args.clone(),
+        },
+    )?;
+    let Some(grant_id) = auth_res.grant_id else {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            "daemon returned no CLI grant",
+        ));
+    };
+    let params = ManagePairParams {
+        operation_id: format_id(IdKind::Operation, random_16()),
+        auth: ManagementAuth::Cli { grant_id },
+        args: pair_args,
+    };
+    client.call_with_timeout::<_, ManagePairResult>(
+        "manage_pair",
+        &params,
+        MANAGE_ADMIN_IPC_TIMEOUT,
+    )
+}
+
+/// Explicitly upgrade an existing legacy desktop pairing to Phase 3 full scope via independent
+/// per-operation OS-native authentication (reused by `patmat install --desktop <id> --desktop-scope full`).
+pub(crate) fn upgrade_desktop_client_via_daemon(
+    client_id: &str,
+) -> Result<ManageUpgradeResult, PatmatError> {
+    let upgrade_args = ManageUpgradeArgs {
+        client_id: client_id.to_string(),
+    };
+    let paths = RuntimePaths::resolve()?;
+    let mut client = DaemonClient::connect_or_start(&paths, ClientKind::ManageCli)?;
+    let auth_res = authorize_cli_on_connection(
+        &mut client,
+        ManageCliOperation::Upgrade {
+            args: upgrade_args.clone(),
+        },
+    )?;
+    let Some(grant_id) = auth_res.grant_id else {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            "daemon returned no CLI grant",
+        ));
+    };
+    let params = ManageUpgradeParams {
+        operation_id: format_id(IdKind::Operation, random_16()),
+        auth: ManagementAuth::Cli { grant_id },
+        args: upgrade_args,
+    };
+    client.call_with_timeout::<_, ManageUpgradeResult>(
+        "manage_upgrade",
+        &params,
+        MANAGE_ADMIN_IPC_TIMEOUT,
+    )
+}
+
 fn run_manage_connections(args: &[String]) -> i32 {
     let want_json_hint = want_json_flag(args);
     let mut as_json = false;

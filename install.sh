@@ -10,7 +10,9 @@
 #   --release              Force prebuilt release bundle installation
 #   --no-login-autostart   Keep on-demand service only (disable login auto-start in service plan)
 #   --pause-old-queue      Arm pre-reinstall old-queue pause gate
-#   --desktop <client-id>  Select a desktop client for registration/auth steps (repeatable)
+#   --desktop <client-id>  Select a desktop client for selective auth & config setup (repeatable)
+#   --desktop-app ID=PATH  Optional absolute .app bundle path override for a desktop client
+#   --desktop-scope SCOPE  Optional desktop pairing scope (legacy_basic|full)
 # Optional environment variables:
 #   PATMAT_HOME             install directory (default ~/pat-mat)
 #   PATMAT_INSTALL_METHOD   auto (default) | release | source
@@ -42,11 +44,11 @@ if [ "${PATMAT_DRY_RUN:-0}" = "1" ]; then
   dry_run=1
 fi
 
-expect_desktop=0
+expect_opt=""
 for arg in "$@"; do
-  if [ "$expect_desktop" = "1" ]; then
-    forward_args+=("--desktop" "$arg")
-    expect_desktop=0
+  if [ -n "$expect_opt" ]; then
+    forward_args+=("$expect_opt" "$arg")
+    expect_opt=""
     continue
   fi
   case "$arg" in
@@ -62,23 +64,23 @@ for arg in "$@"; do
       pause_old_queue=1
       forward_args+=("--pause-old-queue")
       ;;
-    --desktop)
-      expect_desktop=1
+    --desktop | --desktop-app | --desktop-scope)
+      expect_opt="$arg"
       ;;
     -h | --help)
-      printf 'usage: install.sh [--dry-run] [--json] [--from-source | --release] [--no-login-autostart] [--pause-old-queue] [--desktop ID] [--help]\n'
+      printf 'usage: install.sh [--dry-run] [--json] [--from-source | --release] [--no-login-autostart] [--pause-old-queue] [--desktop ID] [--desktop-app ID=PATH] [--desktop-scope SCOPE] [--help]\n'
       printf 'Environment: PATMAT_HOME, PATMAT_INSTALL_METHOD, PATMAT_RELEASE_BASE_URL, PATMAT_RELEASE_VERSION, PATMAT_TARGET, PATMAT_REPO, PATMAT_REF, PATMAT_BIN, PATMAT_DRY_RUN\n'
       exit 0
       ;;
     *)
-      printf 'pat&mat: unknown argument %s (supported: --dry-run, --json, --from-source, --release, --no-login-autostart, --pause-old-queue, --desktop, --help)\n' "$arg" >&2
+      printf 'pat&mat: unknown argument %s (supported: --dry-run, --json, --from-source, --release, --no-login-autostart, --pause-old-queue, --desktop, --desktop-app, --desktop-scope, --help)\n' "$arg" >&2
       exit 2
       ;;
   esac
 done
 
-if [ "$expect_desktop" = "1" ]; then
-  printf 'pat&mat: --desktop requires a desktop client ID\n' >&2
+if [ -n "$expect_opt" ]; then
+  printf 'pat&mat: %s requires a value\n' "$expect_opt" >&2
   exit 2
 fi
 
@@ -376,7 +378,8 @@ if [ "$effective_method" = "release" ]; then
       exit 1
     }
     # Reject tar archives containing absolute paths, `..` traversal, or symlinks before unpacking.
-    if tar -tzf "$archive_path" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
+    tar_entries=$(tar -tzf "$archive_path")
+    if grep -Eq '(^/|(^|/)\.\.(/|$))' <<<"$tar_entries"; then
       printf 'pat&mat: install_failed: archive %s contains unsafe path traversal (existing installation untouched)\n' "$archive_name" >&2
       exit 1
     fi

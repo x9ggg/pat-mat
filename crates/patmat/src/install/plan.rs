@@ -5,7 +5,7 @@
 //! symlink & permission analysis, restart impact analysis, and builds an execution plan that
 //! `apply` can execute against the exact captured pre-parse snapshots.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -15,10 +15,10 @@ use patmat_core::VERSION;
 use patmat_core::config::{CONFIG_FILE_NAME, validate_config_toml};
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::service::{
-    DesktopClientInstallPlan, DesktopConfigStrategy, DesktopPairingState, DesktopSetupStatus,
-    DesktopSetupStep, QueueResumeGateRecord, ServiceInstallPlan, TargetPlatform,
-    UninstallImpactPreview, UninstallWorkSummary,
+    DesktopClientInstallPlan, DesktopConfigStrategy, QueueResumeGateRecord, ServiceInstallPlan,
+    TargetPlatform, UninstallImpactPreview, UninstallWorkSummary,
 };
+use patmat_proto::ManagementScope;
 use patmat_store::{
     SnapshotCompleteness, inspect_active_work_readonly, inspect_personal_data_readonly,
 };
@@ -27,7 +27,6 @@ use serde_json::{Value, json};
 
 use crate::client::DaemonClient;
 use crate::daemon::handlers::control::merge_surviving_exec_handles_into_summary;
-use patmat::desktop::{ConfigIsolation, all_profiles};
 use crate::install::config::{
     AGY_ALLOW_RULE, AgyInstallPatch, AgyUninstallPatch, CodexMcpInstallPatch, InstallOwnership,
     KNOWN_CLIS, PointerInstallPatch, PointerUninstallPatch, SidebarInstallPatch,
@@ -37,12 +36,18 @@ use crate::install::config::{
     patch_codex_mcp_uninstall, patch_herdr_sidebar_install, patch_herdr_sidebar_uninstall,
     patch_pointer_install, patch_pointer_uninstall, sha256_hex,
 };
+use crate::install::desktop_setup::{
+    build_desktop_client_plans, desktop_config_logical_path, desktop_manifest_id,
+    prevalidate_desktop_config_readonly,
+};
 use crate::install::fs_safe::FileSnapshot;
 use crate::install::manifest::{
-    EntryKind, InstallManifest, LoadedManifest, OwnershipEvidence, logical_paths_match,
+    EntryKind, EntryOwnership, InstallManifest, LoadedManifest, OwnershipEvidence,
+    logical_paths_match,
 };
 use crate::paths::{RuntimePaths, effective_uid};
 use crate::service::{GenericServiceManager, QueueResumeGateStore, ServiceManagerBackend};
+use crate::service_macos::MacosLaunchdServiceManager;
 
 /// Resolved install/personal-data directories shared by `InstallEnv::from_process` and `doctor`
 /// (SPEC-SC1).
@@ -773,6 +778,36 @@ pub enum PlannedOp {
         cli_header: Option<String>,
         message: String,
     },
+    InstallMacosLaunchdService {
+        id: String,
+        unit_path: PathBuf,
+        enable_login_autostart: bool,
+        snapshot: FileSnapshot,
+        new_bytes: Vec<u8>,
+        changed: bool,
+        preserve_user_modified: bool,
+        preserve_reason: Option<String>,
+        adopt_legacy_ownership: bool,
+    },
+    UninstallMacosLaunchdService {
+        id: String,
+        unit_path: PathBuf,
+        snapshot: Option<FileSnapshot>,
+        remove_file: bool,
+        preserve_reason: Option<String>,
+    },
+    SetupDesktopClient {
+        client_id: String,
+        display_name: String,
+        detected_app_path: Option<PathBuf>,
+        requested_scope: Option<ManagementScope>,
+        executable_path: PathBuf,
+        strategy: DesktopConfigStrategy,
+    },
+    RemoveDesktopConfig {
+        client_id: String,
+        expected_section_sha: Option<String>,
+    },
     PurgePersonalData {
         config_dir: PathBuf,
         state_dir: PathBuf,
@@ -868,13 +903,17 @@ fn run_git_readonly(repo_root: &Path, args: &[&str]) -> Option<String> {
     if text.is_empty() { None } else { Some(text) }
 }
 
-/// Options for generic multi-platform installation planning (Issue #47 AC4).
+/// Options for generic multi-platform installation planning (Issue #47 AC4; extended by #49).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstallPlanOptions {
     /// Include login auto-start by default (`--no-login-autostart` sets `false`).
     pub include_login_autostart: bool,
     /// Optional explicit subset of the 4 desktop management clients (`--desktop <client_id>`).
     pub selected_desktop_clients: Vec<String>,
+    /// Optional explicit `.app` bundle path overrides (`--desktop-app <client_id>=<abs_path>`).
+    pub desktop_app_overrides: HashMap<String, PathBuf>,
+    /// Optional explicit scope requested for selected desktop clients (`--desktop-scope`).
+    pub desktop_scope: Option<ManagementScope>,
     /// Arm the pre-reinstall old-queue pause hook (`--pause-old-queue`).
     pub pause_old_queue: bool,
 }
@@ -884,6 +923,8 @@ impl Default for InstallPlanOptions {
         Self {
             include_login_autostart: true,
             selected_desktop_clients: Vec::new(),
+            desktop_app_overrides: HashMap::new(),
+            desktop_scope: None,
             pause_old_queue: false,
         }
     }
@@ -1020,197 +1061,26 @@ fn build_service_install_plan(env: &InstallEnv, include_login_autostart: bool) -
     let exe = env
         .binary_path
         .as_ref()
+        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| env.shim_path.to_string_lossy().into_owned());
-    let mgr = GenericServiceManager::current();
     let dir_override = isolated_service_dir_override(env);
+    if TargetPlatform::current() == Some(TargetPlatform::MacosArm64) {
+        let mgr = MacosLaunchdServiceManager::planner();
+        return mgr.plan_install(
+            &exe,
+            &env.home,
+            dir_override.as_deref(),
+            include_login_autostart,
+        );
+    }
+    let mgr = GenericServiceManager::current();
     mgr.plan_install(
         &exe,
         &env.home,
         dir_override.as_deref(),
         include_login_autostart,
     )
-}
-
-fn desktop_app_bundle_candidates(client_id: &str) -> &'static [&'static str] {
-    match client_id {
-        "claude-desktop" => &["Claude.app"],
-        "antigravity-desktop" => &["Antigravity.app"],
-        "codex-desktop" => &["Codex.app", "Codex (Aperitif).app"],
-        "deepseek-desktop" => &["DeepSeek Harness.app", "DeepSeek.app"],
-        _ => &[],
-    }
-}
-
-fn probe_desktop_app_readonly(client_id: &str, home: &Path) -> Option<String> {
-    let mut search_roots: Vec<PathBuf> = Vec::new();
-    #[cfg(feature = "test-support")]
-    let test_mode = std::env::var("PATMAT_TEST_MODE").as_deref() == Ok("1");
-    #[cfg(not(feature = "test-support"))]
-    let test_mode = false;
-
-    if test_mode {
-        if let Ok(raw) = std::env::var("PATMAT_DESKTOP_PROBE_ROOT") {
-            if !raw.trim().is_empty() {
-                search_roots.push(PathBuf::from(raw));
-            }
-        }
-        search_roots.push(home.join("Applications"));
-    } else {
-        search_roots.push(home.join("Applications"));
-        search_roots.push(PathBuf::from("/Applications"));
-    }
-
-    for root in search_roots {
-        for app_name in desktop_app_bundle_candidates(client_id) {
-            let cand = root.join(app_name);
-            if fs::symlink_metadata(&cand).is_ok() {
-                return Some(cand.to_string_lossy().into_owned());
-            }
-        }
-    }
-    None
-}
-
-fn build_desktop_client_plans(
-    env: &InstallEnv,
-    selected_clients: &[String],
-) -> Vec<DesktopClientInstallPlan> {
-    let exe_path = env
-        .binary_path
-        .as_deref()
-        .unwrap_or(env.shim_path.as_path());
-    let db_snap = inspect_personal_data_readonly(&env.patmat_state_dir);
-    let paired_ids: HashSet<String> = db_snap
-        .active_management_pairings
-        .iter()
-        .map(|p| p.client_id.clone())
-        .collect();
-
-    let mut plans = Vec::new();
-    for profile in all_profiles() {
-        let client_id = profile.client_id();
-        let reg = profile.registration(exe_path);
-        let detected_app_path = probe_desktop_app_readonly(client_id, &env.home);
-        let detected = detected_app_path.is_some();
-        let selected = selected_clients.iter().any(|s| s == client_id);
-
-        let (config_strategy, config_path, shared_cli_isolation_proven, config_step) =
-            match &reg.isolation {
-                ConfigIsolation::DesktopDedicated { default_config_path } => (
-                    DesktopConfigStrategy::BackupAndMergeIndependent,
-                    Some(default_config_path.clone()),
-                    None,
-                    DesktopSetupStep {
-                        step: "register_mcp_config".to_string(),
-                        status: "pending_registration".to_string(),
-                        summary: format!(
-                            "Backup {default_config_path} and merge `patmat-manage` (connection details only, zero credentials; per-client writer via #35)"
-                        ),
-                        command_hint: Some(format!(
-                            "patmat manage pair --client {client_id} (prints registration snippet & pairs)"
-                        )),
-                    },
-                ),
-                ConfigIsolation::SharedWithCli {
-                    shared_config_path,
-                    shared_cli_name,
-                    safe_to_suggest_shared_write,
-                } => (
-                    DesktopConfigStrategy::RequireCliIsolationProofBeforeMerge,
-                    Some(shared_config_path.clone()),
-                    Some(*safe_to_suggest_shared_write),
-                    DesktopSetupStep {
-                        step: "verify_cli_isolation_before_merge".to_string(),
-                        status: if *safe_to_suggest_shared_write {
-                            "pending_registration".to_string()
-                        } else {
-                            "blocked_needs_isolation_proof".to_string()
-                        },
-                        summary: format!(
-                            "Config {shared_config_path} is shared with `{shared_cli_name}` CLI; must verify CLI cannot escalate before merging `patmat-manage` (zero credentials)"
-                        ),
-                        command_hint: Some(format!(
-                            "patmat manage pair --client {client_id} (enforces runtime provenance & CLI isolation)"
-                        )),
-                    },
-                ),
-                ConfigIsolation::InAppSettingsOnly { manager_hint } => (
-                    DesktopConfigStrategy::InAppSettingsGuidanceOnly,
-                    None,
-                    None,
-                    DesktopSetupStep {
-                        step: "in_app_settings_guidance".to_string(),
-                        status: "guided_in_app".to_string(),
-                        summary: format!(
-                            "Configure `patmat-manage` inside app settings ({manager_hint}); installer never edits internal app storage"
-                        ),
-                        command_hint: None,
-                    },
-                ),
-            };
-
-        let pairing_state = if paired_ids.contains(client_id) {
-            DesktopPairingState::Paired
-        } else if db_snap.db_exists && !db_snap.db_readable {
-            DesktopPairingState::Unknown
-        } else {
-            DesktopPairingState::NotPaired
-        };
-
-        // Spec item 87 / ADR 0009: NEVER report an unverified desktop client as completed!
-        let status = if !detected && !selected {
-            DesktopSetupStatus::SkippedNotDetected
-        } else if config_strategy == DesktopConfigStrategy::InAppSettingsGuidanceOnly {
-            DesktopSetupStatus::GuidedInApp
-        } else if config_strategy == DesktopConfigStrategy::RequireCliIsolationProofBeforeMerge
-            && shared_cli_isolation_proven == Some(false)
-        {
-            DesktopSetupStatus::BlockedNeedsIsolationProof
-        } else if !selected {
-            DesktopSetupStatus::PendingSelection
-        } else if pairing_state != DesktopPairingState::Paired {
-            DesktopSetupStatus::PendingAuth
-        } else {
-            DesktopSetupStatus::PendingVerification
-        };
-
-        let auth_step = DesktopSetupStep {
-            step: "platform_auth_and_pairing".to_string(),
-            status: if pairing_state == DesktopPairingState::Paired {
-                "paired".to_string()
-            } else {
-                "pending_auth".to_string()
-            },
-            summary: format!(
-                "Run OS-native management authorization & pairing for {} (credentials stored strictly in daemon private state, never in client config)",
-                profile.display_name()
-            ),
-            command_hint: Some(format!("patmat manage pair --client {client_id}")),
-        };
-        let verify_step = DesktopSetupStep {
-            step: "verify_management_connection".to_string(),
-            status: "pending_verification".to_string(),
-            summary: "Reload desktop client and verify connection via `patmat doctor --no-start` (never marked completed before verification)".to_string(),
-            command_hint: Some("patmat doctor --no-start".to_string()),
-        };
-
-        plans.push(DesktopClientInstallPlan {
-            client_id: client_id.to_string(),
-            display_name: profile.display_name().to_string(),
-            detected,
-            detected_app_path,
-            selected,
-            config_strategy,
-            config_path,
-            shared_cli_isolation_proven,
-            credentials_written_to_config: false,
-            pairing_state,
-            status,
-            steps: vec![config_step, auth_step, verify_step],
-        });
-    }
-    plans
 }
 
 /// Build a complete, strictly zero-write plan for `patmat install [--dry-run]`.
@@ -1229,7 +1099,11 @@ pub fn plan_install_with_options(
     let manifest_path = InstallManifest::manifest_path(&env.install_state_dir);
     let backup_root = env.install_state_dir.join("backups/install");
     let service_plan = build_service_install_plan(env, opts.include_login_autostart);
-    let desktop_clients = build_desktop_client_plans(env, &opts.selected_desktop_clients);
+    let desktop_clients = build_desktop_client_plans(
+        env,
+        &opts.selected_desktop_clients,
+        &opts.desktop_app_overrides,
+    );
     let existing_queue_gate =
         QueueResumeGateStore::load_readonly(&env.patmat_state_dir, effective_uid())
             .ok()
@@ -1356,6 +1230,7 @@ pub fn plan_install_with_options(
     detect_global_conflicts(env, &git, loaded_manifest.as_manifest(), &mut plan, dry_run);
 
     // 1. Binary item
+    let bundle_bin = env.repo_root.join("bin/patmat-rs");
     let release_bin = env.repo_root.join("target/release/patmat-rs");
     if let Some(ref ov) = env.binary_override {
         let valid = ov.is_absolute() && is_executable_file(ov);
@@ -1394,6 +1269,19 @@ pub fn plan_install_with_options(
                 ),
             });
         }
+    } else if is_executable_file(&bundle_bin) {
+        plan.items.push(PlanItem {
+            id: "binary:patmat-rs".to_string(),
+            kind: "release_bundle".to_string(),
+            component: "binary".to_string(),
+            action: "keep".to_string(),
+            path: bundle_bin.to_string_lossy().into_owned(),
+            target: None,
+            preserves_symlink: false,
+            permissions: Some("0755".to_string()),
+            backup_planned: false,
+            summary: "prebuilt release bundle binary ready".to_string(),
+        });
     } else if is_executable_file(&release_bin) {
         plan.items.push(PlanItem {
             id: "binary:patmat-rs".to_string(),
@@ -2572,6 +2460,195 @@ pub fn plan_install_with_options(
                 env.herdr_app_home.display()
             ),
         });
+    }
+
+    // 5b. macOS launchd per-user LaunchAgent service installation (Issue #49 AC1).
+    if service_plan.platform == TargetPlatform::MacosArm64 {
+        let unit_path = PathBuf::from(&service_plan.unit_path);
+        let new_bytes = service_plan.unit_preview.as_bytes().to_vec();
+        if let Ok(meta) = fs::symlink_metadata(&unit_path) {
+            if meta.file_type().is_symlink() {
+                plan.parse_errors.push(ParseErrorItem {
+                    path: unit_path.to_string_lossy().into_owned(),
+                    format: "plist".to_string(),
+                    reason: "launchd unit path is a symlink; refusing to overwrite symlinked LaunchAgent plist".to_string(),
+                    next_step: format!(
+                        "Remove or replace the symlink at {} with a regular plist file, then rerun `patmat install`.",
+                        unit_path.display()
+                    ),
+                });
+            }
+        }
+        if !plan
+            .parse_errors
+            .iter()
+            .any(|pe| pe.path == service_plan.unit_path)
+        {
+            match FileSnapshot::capture(&unit_path) {
+                Ok(snap) => {
+                    let svc_ev = loaded_manifest.classify(
+                        &["service:login_autostart"],
+                        EntryKind::ServiceUnit,
+                        &unit_path,
+                    );
+                    let mut preserve_user_modified = false;
+                    let mut preserve_reason = None;
+                    let mut adopt_legacy_ownership = false;
+                    if snap.existed {
+                        let cur_sha = snap.orig_sha256.as_deref();
+                        match svc_ev {
+                            OwnershipEvidence::Managed(entry) => {
+                                if let Some(exp_sha) = entry.content_sha256.as_deref() {
+                                    if cur_sha != Some(exp_sha) && snap.orig_bytes != new_bytes {
+                                        preserve_user_modified = true;
+                                        preserve_reason = Some(format!(
+                                            "launchd plist {} was modified by user since install; preserved",
+                                            unit_path.display()
+                                        ));
+                                    }
+                                }
+                            }
+                            OwnershipEvidence::LegacyWithoutManifest => {
+                                if crate::service_macos::validate_launchd_plist(&snap.orig_bytes)
+                                    .is_ok()
+                                {
+                                    adopt_legacy_ownership = true;
+                                } else {
+                                    preserve_user_modified = true;
+                                    preserve_reason = Some(format!(
+                                        "pre-existing launchd plist {} is not a standard patmat plist; preserved",
+                                        unit_path.display()
+                                    ));
+                                }
+                            }
+                            OwnershipEvidence::Preexisting | OwnershipEvidence::Untracked => {
+                                if snap.orig_bytes != new_bytes {
+                                    preserve_user_modified = true;
+                                    preserve_reason = Some(format!(
+                                        "pre-existing launchd plist {} is not owned by patmat install; preserved",
+                                        unit_path.display()
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    let changed = !preserve_user_modified
+                        && (!snap.existed || snap.orig_bytes != new_bytes);
+                    if let Some(svc_item) = plan
+                        .items
+                        .iter_mut()
+                        .find(|i| i.id == "service:login_autostart")
+                    {
+                        svc_item.backup_planned = snap.existed && changed;
+                    }
+                    ops.push(PlannedOp::InstallMacosLaunchdService {
+                        id: "service:login_autostart".to_string(),
+                        unit_path,
+                        enable_login_autostart: service_plan.login_autostart_enabled,
+                        snapshot: snap,
+                        new_bytes,
+                        changed,
+                        preserve_user_modified,
+                        preserve_reason,
+                        adopt_legacy_ownership,
+                    });
+                }
+                Err(e) => {
+                    plan.parse_errors.push(ParseErrorItem {
+                        path: unit_path.to_string_lossy().into_owned(),
+                        format: "filesystem".to_string(),
+                        reason: e.to_string(),
+                        next_step: format!(
+                            "Fix {} before rerunning patmat install.",
+                            unit_path.display()
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    // 5c. Selected desktop management client setup (Issue #49 AC2).
+    if !opts.selected_desktop_clients.is_empty() {
+        let desktop_exe = env
+            .binary_path
+            .clone()
+            .unwrap_or_else(|| env.shim_path.clone());
+        for selected_id in &opts.selected_desktop_clients {
+            let Some(dc) = plan
+                .desktop_clients
+                .iter()
+                .find(|d| d.client_id == *selected_id)
+                .cloned()
+            else {
+                continue;
+            };
+            match prevalidate_desktop_config_readonly(&dc.client_id, &env.home) {
+                Ok(cfg_opt) => {
+                    let (cfg_str, is_sym, existed) = if let Some(ref cp) = cfg_opt {
+                        let snap = FileSnapshot::capture(cp).ok();
+                        (
+                            cp.to_string_lossy().into_owned(),
+                            snap.as_ref().is_some_and(|s| s.is_symlink),
+                            snap.as_ref().is_some_and(|s| s.existed),
+                        )
+                    } else {
+                        (
+                            "in-app-connectors-ui".to_string(),
+                            false,
+                            false,
+                        )
+                    };
+                    let backup_planned = existed
+                        && dc.config_strategy != DesktopConfigStrategy::InAppSettingsGuidanceOnly;
+                    plan.items.push(PlanItem {
+                        id: desktop_manifest_id(&dc.client_id),
+                        kind: "desktop_mcp".to_string(),
+                        component: "desktop".to_string(),
+                        action: match dc.config_strategy {
+                            DesktopConfigStrategy::InAppSettingsGuidanceOnly => {
+                                "guide_in_app".to_string()
+                            }
+                            DesktopConfigStrategy::BackupAndMergeIndependent => {
+                                "backup_and_merge".to_string()
+                            }
+                            DesktopConfigStrategy::RequireCliIsolationProofBeforeMerge => {
+                                "prove_isolation_and_merge".to_string()
+                            }
+                        },
+                        path: cfg_str,
+                        target: dc.detected_app_path.clone(),
+                        preserves_symlink: is_sym,
+                        permissions: None,
+                        backup_planned,
+                        summary: format!(
+                            "selective desktop management setup for {} (zero credentials in client config; pending until verified connected)",
+                            dc.display_name
+                        ),
+                    });
+                    ops.push(PlannedOp::SetupDesktopClient {
+                        client_id: dc.client_id.clone(),
+                        display_name: dc.display_name.clone(),
+                        detected_app_path: dc.detected_app_path.as_deref().map(PathBuf::from),
+                        requested_scope: opts.desktop_scope,
+                        executable_path: desktop_exe.clone(),
+                        strategy: dc.config_strategy,
+                    });
+                }
+                Err((bad_path, fmt, reason)) => {
+                    plan.parse_errors.push(ParseErrorItem {
+                        path: bad_path.to_string_lossy().into_owned(),
+                        format: fmt.to_string(),
+                        reason,
+                        next_step: format!(
+                            "Fix malformed desktop config at {} before rerunning `patmat install --desktop {}` (original preserved untouched).",
+                            bad_path.display(),
+                            dc.client_id
+                        ),
+                    });
+                }
+            }
+        }
     }
 
     // 6. Manifest item
@@ -3778,6 +3855,152 @@ pub fn plan_uninstall_with_provider(
                 mod_dir,
                 files: removals,
             });
+        }
+    }
+
+    // 4b. macOS launchd per-user LaunchAgent uninstall (unload + remove owned plist, preserving
+    //     any user-modified plist; Issue #49 AC1).
+    if platform == TargetPlatform::MacosArm64 {
+        let plist_exists = fs::symlink_metadata(&unit_path).is_ok();
+        let plist_is_symlink = fs::symlink_metadata(&unit_path)
+            .is_ok_and(|m| m.file_type().is_symlink());
+        if plist_exists && !plist_is_symlink {
+            match FileSnapshot::capture(&unit_path) {
+                Ok(snap) => {
+                    let svc_ev = loaded_manifest.classify(
+                        &["service:login_autostart"],
+                        EntryKind::ServiceUnit,
+                        &unit_path,
+                    );
+                    let mut remove_file = false;
+                    let mut preserve_reason = None;
+                    match svc_ev {
+                        OwnershipEvidence::Managed(entry) => {
+                            if entry.content_sha256.as_deref() == snap.orig_sha256.as_deref() {
+                                remove_file = true;
+                            } else {
+                                preserve_reason = Some(format!(
+                                    "launchd plist {} was modified by user since install; preserved on disk",
+                                    unit_path.display()
+                                ));
+                            }
+                        }
+                        OwnershipEvidence::LegacyWithoutManifest => {
+                            if crate::service_macos::validate_launchd_plist(&snap.orig_bytes)
+                                .is_ok()
+                            {
+                                remove_file = true;
+                            } else {
+                                preserve_reason = Some(format!(
+                                    "launchd plist {} is not a standard patmat plist; preserved",
+                                    unit_path.display()
+                                ));
+                            }
+                        }
+                        OwnershipEvidence::Preexisting | OwnershipEvidence::Untracked => {
+                            preserve_reason = Some(format!(
+                                "launchd plist {} is not owned by patmat install; preserved",
+                                unit_path.display()
+                            ));
+                        }
+                    }
+                    plan.items.push(PlanItem {
+                        id: "service:login_autostart".to_string(),
+                        kind: "service".to_string(),
+                        component: "service".to_string(),
+                        action: if remove_file { "remove" } else { "skip" }.to_string(),
+                        path: unit_path.to_string_lossy().into_owned(),
+                        target: None,
+                        preserves_symlink: false,
+                        permissions: None,
+                        backup_planned: remove_file,
+                        summary: if remove_file {
+                            "unload launchd LaunchAgent and remove installer-owned plist"
+                                .to_string()
+                        } else {
+                            preserve_reason.clone().unwrap_or_else(|| {
+                                "unload launchd LaunchAgent and preserve user-owned plist"
+                                    .to_string()
+                            })
+                        },
+                    });
+                    ops.push(PlannedOp::UninstallMacosLaunchdService {
+                        id: "service:login_autostart".to_string(),
+                        unit_path: unit_path.clone(),
+                        snapshot: Some(snap),
+                        remove_file,
+                        preserve_reason,
+                    });
+                }
+                Err(e) => {
+                    plan.parse_errors.push(ParseErrorItem {
+                        path: unit_path.to_string_lossy().into_owned(),
+                        format: "filesystem".to_string(),
+                        reason: e.to_string(),
+                        next_step: format!(
+                            "Fix {} before rerunning patmat uninstall.",
+                            unit_path.display()
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    // 4c. Installer-owned desktop MCP config cleanup (only `patmat-manage`, preserving symlinks,
+    //     unrelated servers/keys, and user edits; never touches DeepSeek internal files).
+    if let Some(m) = loaded_manifest.as_manifest() {
+        for client_id in ["claude-desktop", "antigravity-desktop", "codex-desktop"] {
+            let entry_id = desktop_manifest_id(client_id);
+            let Some(entry) = m.find_entry(&entry_id) else {
+                continue;
+            };
+            if !matches!(
+                entry.ownership,
+                EntryOwnership::Created | EntryOwnership::Modified
+            ) {
+                continue;
+            }
+            match desktop_config_logical_path(client_id, &env.home) {
+                Ok(Some(cfg_path)) if fs::symlink_metadata(&cfg_path).is_ok() => {
+                    match prevalidate_desktop_config_readonly(client_id, &env.home) {
+                        Ok(_) => {
+                            let is_sym = fs::symlink_metadata(&cfg_path)
+                                .is_ok_and(|meta| meta.file_type().is_symlink());
+                            plan.items.push(PlanItem {
+                                id: entry_id,
+                                kind: "desktop_mcp".to_string(),
+                                component: "desktop".to_string(),
+                                action: "clean".to_string(),
+                                path: cfg_path.to_string_lossy().into_owned(),
+                                target: None,
+                                preserves_symlink: is_sym,
+                                permissions: None,
+                                backup_planned: true,
+                                summary: format!(
+                                    "remove installer-owned `patmat-manage` from {client_id} config (preserving symlinks and unrelated entries)"
+                                ),
+                            });
+                            ops.push(PlannedOp::RemoveDesktopConfig {
+                                client_id: client_id.to_string(),
+                                expected_section_sha: entry.section_sha256.clone(),
+                            });
+                        }
+                        Err((bad_path, fmt, reason)) => {
+                            plan.parse_errors.push(ParseErrorItem {
+                                path: bad_path.to_string_lossy().into_owned(),
+                                format: fmt.to_string(),
+                                reason,
+                                next_step: format!(
+                                    "Fix malformed desktop config at {} before rerunning `patmat uninstall` (original preserved untouched).",
+                                    bad_path.display()
+                                ),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
 

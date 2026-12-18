@@ -1,0 +1,92 @@
+name: Release macOS arm64
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  package-and-verify-macos-arm64:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify Apple Silicon runner architecture
+        run: |
+          uname -a
+          test "$(uname -s)" = "Darwin"
+          test "$(uname -m)" = "arm64"
+
+      - name: Install stable Rust toolchain
+        run: |
+          rustup toolchain install stable --component rustfmt --component clippy
+          rustup default stable
+
+      - name: Check dependencies
+        run: |
+          command -v jq >/dev/null || brew install jq
+          command -v shellcheck >/dev/null || brew install shellcheck
+
+      - name: Lint packaging and installer shell scripts
+        run: |
+          /bin/bash -n scripts/package-macos-arm64.sh scripts/patmat install.sh tests/test_macos_arm64_release.sh
+          shellcheck -x -S warning scripts/package-macos-arm64.sh scripts/patmat install.sh tests/test_macos_arm64_release.sh
+
+      - name: Build release patmat-rs (macos-arm64)
+        run: cargo build --locked --release --package patmat --bin patmat-rs
+
+      - name: Package macOS arm64 standalone release bundle
+        run: |
+          /bin/bash scripts/package-macos-arm64.sh \
+            --output-dir dist/macos-arm64 \
+            --binary target/release/patmat-rs \
+            --json
+
+      - name: Verify version, architecture, manifest, launcher, permissions, and SHA-256
+        run: |
+          set -euo pipefail
+          (cd dist/macos-arm64 && shasum -a 256 -c SHA256SUMS)
+          ver=$(awk -F= '/^VERSION=/{print $2; exit}' scripts/patmat)
+          archive="dist/macos-arm64/patmat-${ver}-macos-arm64.tar.gz"
+          stage=$(mktemp -d "${TMPDIR:-/tmp}/patmat-ci-verify.XXXXXX")
+          trap 'rm -rf "$stage"' EXIT
+          tar -xzf "$archive" -C "$stage"
+
+          # Architecture: Mach-O arm64 binary check
+          lipo -archs "$stage/bin/patmat-rs" | grep -qw arm64
+
+          # Permissions: zero symlinks, zero group/world write bits, executable launcher & binary
+          test -z "$(find "$stage" -type l)"
+          test -x "$stage/scripts/patmat"
+          test -x "$stage/bin/patmat-rs"
+
+          # 6-point Rust verification (version, architecture, launcher, manifest, permissions, integrity)
+          "$stage/bin/patmat-rs" install --verify-bundle "$stage" \
+            --target macos-arm64 \
+            --expected-version "$ver" \
+            --archive "$archive" \
+            --checksums "dist/macos-arm64/SHA256SUMS" \
+            --json
+
+          # Smoke-check unpacked launcher & passive diagnostics (zero host launchd/config mutation)
+          test "$(PATMAT_BIN="" "$stage/scripts/patmat" --version)" = "patmat $ver"
+          iso_home=$(mktemp -d "${TMPDIR:-/tmp}/patmat-ci-home.XXXXXX")
+          trap 'rm -rf "$stage" "$iso_home"' EXIT
+          HOME="$iso_home" PATMAT_BIN="" "$stage/scripts/patmat" install --dry-run --json | jq -e '.ok == true and .data.service_plan.platform == "macos-arm64"'
+          HOME="$iso_home" PATMAT_BIN="" "$stage/scripts/patmat" manage desktop-plan --home "$iso_home" --applications-dir "$iso_home/Applications" --json | jq -e '.ok == true and (.data.clients | length == 4) and .data.zero_credentials_in_plan == true'
+
+      - name: Run Rust clippy, Rust tests, and full /bin/bash tests/run.sh
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          /bin/bash tests/run.sh
+
+      - name: Upload macOS arm64 release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: patmat-macos-arm64
+          path: dist/macos-arm64/
+          if-no-files-found: error

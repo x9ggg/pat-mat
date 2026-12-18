@@ -11,6 +11,7 @@ mod mcp;
 mod paths;
 mod selftest;
 mod service;
+mod service_macos;
 mod sys;
 
 fn main() {
