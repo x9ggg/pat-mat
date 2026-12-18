@@ -331,6 +331,7 @@ impl RecoveryManifest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
 
@@ -369,14 +370,19 @@ mod tests {
         });
 
         let path = m.save_atomic(&state_dir).unwrap();
-        assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert_eq!(
-            fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        #[cfg(not(unix))]
+        let _ = path;
 
         let loaded = InstallManifest::load_readonly(&state_dir).unwrap().unwrap();
         assert_eq!(loaded.pinned_ref.as_deref(), Some("v0.1.0"));

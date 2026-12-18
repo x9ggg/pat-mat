@@ -1,12 +1,18 @@
 //! Thin IPC client with serialized on-demand daemon startup (`spawn.lock`), environment
 //! allowlist scrubbing, same-UID verification, and explicit no-fallback errors (rulings Q4–Q7).
 
+#[cfg(unix)]
 use std::fs::{self, File, OpenOptions};
+#[cfg(not(unix))]
+use std::fs::{self, File};
 use std::io::{BufReader, BufWriter};
 use std::net::Shutdown;
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,7 +48,7 @@ use crate::paths::{
     RuntimePaths, open_private_lock_file, verify_existing_private_dir, verify_private_regular_file,
 };
 use crate::sys::{
-    FlockGuard, daemon_now_ms, hmac_sha256_hex, random_16, verify_peer_credentials,
+    FlockGuard, LocalIpcStream, daemon_now_ms, hmac_sha256_hex, random_16, verify_peer_credentials,
 };
 
 const STARTUP_DEADLINE: Duration = Duration::from_secs(5);
@@ -63,6 +69,14 @@ pub(crate) const DAEMON_ENV_ALLOWLIST: &[&str] = &[
     "LC_ALL",
     "LC_CTYPE",
     "TMPDIR",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
     "CODEX_HOME",
     "CLAUDE_CONFIG_DIR",
     "ANTIGRAVITY_CLI_DATA_DIR",
@@ -75,7 +89,7 @@ pub(crate) const DAEMON_ENV_ALLOWLIST: &[&str] = &[
 #[derive(Clone, Default)]
 pub struct CancelToken {
     cancelled: Arc<AtomicBool>,
-    stream: Arc<Mutex<Option<UnixStream>>>,
+    stream: Arc<Mutex<Option<LocalIpcStream>>>,
 }
 
 impl CancelToken {
@@ -99,7 +113,7 @@ impl CancelToken {
         }
     }
 
-    fn bind_stream(&self, s: Option<UnixStream>) {
+    fn bind_stream(&self, s: Option<LocalIpcStream>) {
         let mut guard = self.stream.lock().unwrap_or_else(|e| e.into_inner());
         *guard = s;
         if self.is_cancelled() {
@@ -153,8 +167,8 @@ impl Drop for RelayRequestGuard {
 
 enum ClientTransport {
     Direct {
-        reader: BufReader<UnixStream>,
-        writer: BufWriter<UnixStream>,
+        reader: BufReader<LocalIpcStream>,
+        writer: BufWriter<LocalIpcStream>,
         #[cfg(feature = "test-support")]
         test_state_dir: Option<PathBuf>,
     },
@@ -170,13 +184,22 @@ pub struct DaemonClient {
 }
 
 fn is_os_direct_ipc_restricted(err: &std::io::Error) -> bool {
-    err.kind() == std::io::ErrorKind::PermissionDenied
-        || err.raw_os_error().is_some_and(|code| {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        err.raw_os_error().is_some_and(|code| {
             matches!(
                 code,
                 libc::EPERM | libc::EACCES | libc::EROFS | libc::EOPNOTSUPP
             )
         })
+    }
+    #[cfg(not(unix))]
+    {
+        err.raw_os_error().is_some_and(|code| matches!(code, 5 | 19))
+    }
 }
 
 fn test_simulated_direct_ipc_restricted(#[allow(unused_variables)] paths: &RuntimePaths) -> bool {
@@ -388,14 +411,19 @@ impl RelayClient {
         // Atomically create & exclusively flock a hidden lease file BEFORE renaming into leases/
         // so the daemon never observes an unlocked brand-new lease.
         let tmp_lease = leases_dir.join(format!(".tmp.lease.{}", hex(&random_16())));
-        let lease_file: File = match OpenOptions::new()
+        #[cfg(unix)]
+        let lease_res = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp_lease)
-        {
+            .open(&tmp_lease);
+        #[cfg(windows)]
+        let lease_res = patmat::sys_windows::open_private_file_windows(
+            &tmp_lease, true, true, false, true, false,
+        );
+        let lease_file: File = match lease_res {
             Ok(f) => f,
             Err(e) => {
                 return CancellableCall::Err(
@@ -408,6 +436,7 @@ impl RelayClient {
                 );
             }
         };
+        #[cfg(unix)]
         let _ = fs::set_permissions(&tmp_lease, fs::Permissions::from_mode(0o600));
         let lock_guard = match FlockGuard::try_lock_exclusive(lease_file) {
             Ok(Some(g)) => g,
@@ -714,7 +743,7 @@ impl DaemonClient {
         if !paths.verify_existing_socket_path_safe()? {
             return Err(daemon_unavailable(paths));
         }
-        let stream = UnixStream::connect(&paths.socket_path).map_err(|e| {
+        let stream = LocalIpcStream::connect(&paths.socket_path).map_err(|e| {
             if is_os_direct_ipc_restricted(&e)
                 && matches!(kind, ClientKind::ManageCli | ClientKind::ManageMcp)
             {
@@ -766,7 +795,7 @@ impl DaemonClient {
         // (0755 unsafe perms or symlink), fail closed immediately — NEVER treat an integrity
         // attack as a restricted sandbox!
         match paths.verify_existing_socket_path_safe() {
-            Ok(true) => match UnixStream::connect(&paths.socket_path) {
+            Ok(true) => match LocalIpcStream::connect(&paths.socket_path) {
                 Ok(stream) => return Self::handshake(stream, paths, kind),
                 Err(e) if is_os_direct_ipc_restricted(&e) => {
                     return Self::open_restricted_relay(paths, kind, caller_host);
@@ -841,7 +870,7 @@ impl DaemonClient {
         // 1. Fast path: try connecting and completing hello.
         if paths.socket_path.exists() {
             paths.verify_socket_path_safe()?;
-            match UnixStream::connect(&paths.socket_path) {
+            match LocalIpcStream::connect(&paths.socket_path) {
                 Ok(stream) => return Ok((Self::handshake(stream, paths, kind)?, true)),
                 Err(e)
                     if matches!(
@@ -873,7 +902,7 @@ impl DaemonClient {
         // 3. Reconnect and repeat hello under `spawn.lock` in case a peer just started it.
         if paths.socket_path.exists() {
             paths.verify_socket_path_safe()?;
-            match UnixStream::connect(&paths.socket_path) {
+            match LocalIpcStream::connect(&paths.socket_path) {
                 Ok(stream) => return Ok((Self::handshake(stream, paths, kind)?, true)),
                 Err(e)
                     if matches!(
@@ -920,7 +949,7 @@ impl DaemonClient {
 
         let mut stopped_id = None;
         if paths.socket_path.exists() {
-            if let Ok(stream) = UnixStream::connect(&paths.socket_path) {
+            if let Ok(stream) = LocalIpcStream::connect(&paths.socket_path) {
                 if let Ok(mut old) = Self::handshake(stream, paths, kind) {
                     stopped_id = Some(old.hello().daemon_id.clone());
                     old.daemon_stop_with_reason(DaemonStopReason::RestartHandoff)?;
@@ -946,7 +975,7 @@ impl DaemonClient {
         loop {
             if paths.socket_path.exists() {
                 paths.verify_socket_path_safe()?;
-                match UnixStream::connect(&paths.socket_path) {
+                match LocalIpcStream::connect(&paths.socket_path) {
                     Ok(stream) => return Self::handshake(stream, paths, kind),
                     Err(e)
                         if matches!(
@@ -964,7 +993,7 @@ impl DaemonClient {
     }
 
     fn handshake(
-        stream: UnixStream,
+        stream: LocalIpcStream,
         paths: &RuntimePaths,
         kind: ClientKind,
     ) -> Result<Self, PatmatError> {
@@ -1360,6 +1389,7 @@ fn spawn_detached_daemon(
     })?;
 
     let log_path = paths.log_dir.join("daemon-stderr.log");
+    #[cfg(unix)]
     let stderr_file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -1373,10 +1403,24 @@ fn spawn_detached_daemon(
             )
             .with_stage("daemon")
         })?;
+    #[cfg(windows)]
+    let stderr_file = patmat::sys_windows::open_private_file_windows(
+        &log_path, false, true, true, false, true,
+    )
+    .map_err(|e| {
+        PatmatError::new(
+            ErrorCode::DaemonUnavailable,
+            format!("cannot open daemon log {}: {e}", log_path.display()),
+        )
+        .with_stage("daemon")
+    })?;
 
     let mut cmd = Command::new(exe);
     cmd.args(["daemon", "run", "--start-mode", start_mode.as_str()]);
+    #[cfg(unix)]
     cmd.current_dir("/");
+    #[cfg(windows)]
+    cmd.current_dir(&paths.state_dir);
     cmd.env_clear();
 
     for &key in DAEMON_ENV_ALLOWLIST {
@@ -1407,6 +1451,7 @@ fn spawn_detached_daemon(
     cmd.stdout(Stdio::null());
     cmd.stderr(Stdio::from(stderr_file));
 
+    #[cfg(unix)]
     unsafe {
         cmd.pre_exec(|| {
             if libc::setsid() < 0 {
@@ -1415,6 +1460,8 @@ fn spawn_detached_daemon(
             Ok(())
         });
     }
+    #[cfg(windows)]
+    cmd.creation_flags(patmat::sys_windows::DETACHED_DAEMON_CREATION_FLAGS);
 
     cmd.spawn().map_err(|e| {
         PatmatError::new(

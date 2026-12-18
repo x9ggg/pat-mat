@@ -12,6 +12,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -172,13 +173,26 @@ fn walk_bundle_tree(
             });
             continue;
         }
-        let mode = meta.permissions().mode() & 0o777;
-        if (mode & 0o022) != 0 {
+        #[cfg(windows)]
+        if patmat::sys_windows::is_reparse_point(&full).unwrap_or(false) {
             errors.push(BundleVerificationError {
                 check: BundleCheckKind::Permissions,
-                path: Some(rel_str.clone()),
-                message: format!("staged entry has group/world-writable mode {:04o}", mode),
+                path: Some(rel_str),
+                message: "staged release bundle must not contain reparse points or junctions"
+                    .to_string(),
             });
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            let mode = meta.permissions().mode() & 0o777;
+            if (mode & 0o022) != 0 {
+                errors.push(BundleVerificationError {
+                    check: BundleCheckKind::Permissions,
+                    path: Some(rel_str.clone()),
+                    message: format!("staged entry has group/world-writable mode {:04o}", mode),
+                });
+            }
         }
         if meta.file_type().is_dir() {
             walk_bundle_tree(root, &rel, out_files, errors);
@@ -312,7 +326,18 @@ pub fn verify_staged_bundle(
                     continue;
                 }
                 if !declared_paths.contains(rel.as_str()) {
+                    #[cfg(unix)]
                     let is_exec = (meta.permissions().mode() & 0o111) != 0;
+                    #[cfg(not(unix))]
+                    let is_exec = {
+                        let _ = meta;
+                        let lower = rel.to_ascii_lowercase();
+                        lower.ends_with(".exe")
+                            || lower.ends_with(".cmd")
+                            || lower.ends_with(".bat")
+                            || lower.ends_with(".com")
+                            || lower.ends_with(".ps1")
+                    };
                     errors.push(BundleVerificationError {
                         check: BundleCheckKind::Manifest,
                         path: Some(rel.clone()),
@@ -352,38 +377,56 @@ pub fn verify_staged_bundle(
                 }
 
                 // Permissions verification
-                let actual_mode = meta.permissions().mode() & 0o777;
-                if (actual_mode & 0o022) != 0 {
-                    errors.push(BundleVerificationError {
-                        check: BundleCheckKind::Permissions,
-                        path: Some(entry.path.clone()),
-                        message: format!(
-                            "file '{}' has unsafe group/world-writable mode {:04o}",
-                            entry.path, actual_mode
-                        ),
-                    });
-                }
-                if entry.executable && !expected_target.is_windows() && (actual_mode & 0o111) == 0 {
-                    errors.push(BundleVerificationError {
-                        check: BundleCheckKind::Permissions,
-                        path: Some(entry.path.clone()),
-                        message: format!(
-                            "executable file '{}' is missing execute bit (mode {:04o})",
-                            entry.path, actual_mode
-                        ),
-                    });
-                }
-                if let Some(exp_mode) = parse_octal_mode(&entry.mode) {
-                    if !expected_target.is_windows() && actual_mode != exp_mode {
+                #[cfg(unix)]
+                {
+                    let actual_mode = meta.permissions().mode() & 0o777;
+                    if (actual_mode & 0o022) != 0 {
                         errors.push(BundleVerificationError {
                             check: BundleCheckKind::Permissions,
                             path: Some(entry.path.clone()),
                             message: format!(
-                                "file '{}' mode {:04o} does not match manifest mode {:04o}",
-                                entry.path, actual_mode, exp_mode
+                                "file '{}' has unsafe group/world-writable mode {:04o}",
+                                entry.path, actual_mode
                             ),
                         });
                     }
+                    if entry.executable && !expected_target.is_windows() && (actual_mode & 0o111) == 0
+                    {
+                        errors.push(BundleVerificationError {
+                            check: BundleCheckKind::Permissions,
+                            path: Some(entry.path.clone()),
+                            message: format!(
+                                "executable file '{}' is missing execute bit (mode {:04o})",
+                                entry.path, actual_mode
+                            ),
+                        });
+                    }
+                    if let Some(exp_mode) = parse_octal_mode(&entry.mode) {
+                        if !expected_target.is_windows() && actual_mode != exp_mode {
+                            errors.push(BundleVerificationError {
+                                check: BundleCheckKind::Permissions,
+                                path: Some(entry.path.clone()),
+                                message: format!(
+                                    "file '{}' mode {:04o} does not match manifest mode {:04o}",
+                                    entry.path, actual_mode, exp_mode
+                                ),
+                            });
+                        }
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    if patmat::sys_windows::is_reparse_point(&full).unwrap_or(false) {
+                        errors.push(BundleVerificationError {
+                            check: BundleCheckKind::Permissions,
+                            path: Some(entry.path.clone()),
+                            message: format!(
+                                "file '{}' is a reparse point / junction (forbidden in release bundle)",
+                                entry.path
+                            ),
+                        });
+                    }
+                    let _ = parse_octal_mode(&entry.mode);
                 }
 
                 // Size & SHA-256 integrity verification
@@ -699,6 +742,7 @@ mod tests {
         for (rel, data, mode, executable) in files {
             let p = root.join(rel);
             fs::write(&p, &data).unwrap();
+            #[cfg(unix)]
             fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
             let (sha, size) = sha256_regular_file(&p).unwrap();
             entries.push(BundleFileEntry {
@@ -724,6 +768,7 @@ mod tests {
         };
         let manifest_path = root.join(BUNDLE_MANIFEST_FILENAME);
         fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o644)).unwrap();
     }
 
@@ -795,32 +840,35 @@ mod tests {
                 .any(|e| e.check == BundleCheckKind::Architecture)
         );
 
-        // 4. World-writable file fails Permissions.
-        let staged_bad_perm = dir.path().join("staged-bad-perm");
-        build_valid_staged_bundle(
-            &staged_bad_perm,
-            TargetPlatform::MacosArm64,
-            "0.1.0",
-            &macho_arm64,
-        );
-        fs::set_permissions(
-            staged_bad_perm.join("SKILL.md"),
-            fs::Permissions::from_mode(0o666),
-        )
-        .unwrap();
-        let perm_rep = verify_staged_bundle(
-            &staged_bad_perm,
-            TargetPlatform::MacosArm64,
-            Some("0.1.0"),
-            None,
-        );
-        assert!(!perm_rep.ok);
-        assert!(
-            perm_rep
-                .errors
-                .iter()
-                .any(|e| e.check == BundleCheckKind::Permissions)
-        );
+        // 4. World-writable file fails Permissions (POSIX mode bits).
+        #[cfg(unix)]
+        {
+            let staged_bad_perm = dir.path().join("staged-bad-perm");
+            build_valid_staged_bundle(
+                &staged_bad_perm,
+                TargetPlatform::MacosArm64,
+                "0.1.0",
+                &macho_arm64,
+            );
+            fs::set_permissions(
+                staged_bad_perm.join("SKILL.md"),
+                fs::Permissions::from_mode(0o666),
+            )
+            .unwrap();
+            let perm_rep = verify_staged_bundle(
+                &staged_bad_perm,
+                TargetPlatform::MacosArm64,
+                Some("0.1.0"),
+                None,
+            );
+            assert!(!perm_rep.ok);
+            assert!(
+                perm_rep
+                    .errors
+                    .iter()
+                    .any(|e| e.check == BundleCheckKind::Permissions)
+            );
+        }
 
         // 5. Verified install swaps atomically and replaces existing install.
         let installed = install_verified_bundle(

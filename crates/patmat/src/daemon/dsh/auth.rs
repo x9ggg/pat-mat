@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
@@ -403,7 +404,16 @@ pub fn process_start_time_and_ppid_verified(pid: i32) -> Option<(u64, i32)> {
     Some((start_ticks.max(1), ppid))
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+pub fn process_start_time_and_ppid_verified(pid: i32) -> Option<(u64, i32)> {
+    if pid <= 0 {
+        return None;
+    }
+    let (start_us, ppid) = patmat::sys_windows::query_process_creation_and_ppid(pid as u32)?;
+    Some((start_us, ppid as i32))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn process_start_time_and_ppid_verified(_pid: i32) -> Option<(u64, i32)> {
     None
 }
@@ -442,7 +452,15 @@ pub fn process_executable_path_verified(pid: i32) -> Option<PathBuf> {
     fs::read_link(format!("/proc/{pid}/exe")).ok()
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+pub fn process_executable_path_verified(pid: i32) -> Option<PathBuf> {
+    if pid <= 0 {
+        return None;
+    }
+    patmat::sys_windows::query_process_executable_path(pid as u32)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn process_executable_path_verified(_pid: i32) -> Option<PathBuf> {
     None
 }
@@ -453,7 +471,20 @@ fn canonical_exe_and_dev_ino(path: &Path) -> Option<(PathBuf, (u64, u64))> {
     if !meta.is_file() {
         return None;
     }
-    Some((canon, (meta.dev(), meta.ino())))
+    #[cfg(unix)]
+    {
+        Some((canon, (meta.dev(), meta.ino())))
+    }
+    #[cfg(not(unix))]
+    {
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        Some((canon, (meta.len(), mtime)))
+    }
 }
 
 /// Check if a previously verified coordinator process is still alive with the exact same start time
@@ -631,8 +662,26 @@ fn is_test_harness_exe_allowlisted(
     let Ok(meta) = fs::symlink_metadata(&policy_path) else {
         return false;
     };
+    #[cfg(unix)]
     if meta.file_type().is_symlink() || !meta.is_file() || meta.uid() != expected_uid {
         return false;
+    }
+    #[cfg(windows)]
+    {
+        let _ = expected_uid;
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || patmat::sys_windows::verify_owner_only_path(&policy_path, "auth").is_err()
+        {
+            return false;
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = expected_uid;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return false;
+        }
     }
     let Ok(raw) = fs::read_to_string(&policy_path) else {
         return false;
@@ -683,20 +732,28 @@ pub fn validate_isolated_workspace_root(
         )
         .with_stage("auth"));
     }
-    if lmeta.uid() != state.paths.uid {
-        return Err(PatmatError::new(
-            ErrorCode::AuthDenied,
-            "selftest workspace_root is not owned by the current user",
-        )
-        .with_stage("auth"));
+    #[cfg(unix)]
+    {
+        if lmeta.uid() != state.paths.uid {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                "selftest workspace_root is not owned by the current user",
+            )
+            .with_stage("auth"));
+        }
+        let mode = lmeta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!("selftest workspace_root must be owner-only (0700), found mode {mode:04o}"),
+            )
+            .with_stage("auth"));
+        }
     }
-    let mode = lmeta.permissions().mode() & 0o777;
-    if (mode & 0o077) != 0 {
-        return Err(PatmatError::new(
-            ErrorCode::AuthDenied,
-            format!("selftest workspace_root must be owner-only (0700), found mode {mode:04o}"),
-        )
-        .with_stage("auth"));
+    #[cfg(windows)]
+    {
+        let _ = state.paths.uid;
+        patmat::sys_windows::verify_owner_only_path(path, "auth")?;
     }
     let canon = fs::canonicalize(path).map_err(|e| {
         PatmatError::new(

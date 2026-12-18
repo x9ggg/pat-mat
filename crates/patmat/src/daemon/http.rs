@@ -19,6 +19,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -234,7 +235,10 @@ fn handle_http_connection(inner: Arc<LoopbackHttpInner>, stream: TcpStream) {
     let Ok(mut writer) = stream.try_clone() else {
         return;
     };
+    #[cfg(unix)]
     let stream_fd = stream.as_raw_fd();
+    #[cfg(windows)]
+    let stream_fd: crate::sys::RawIpcHandle = 0;
     let mut reader = BufReader::new(stream);
 
     // 1. Read HTTP request line and headers with strict byte & line limits (blocks header floods).
@@ -483,9 +487,13 @@ fn handle_http_connection(inner: Arc<LoopbackHttpInner>, stream: TcpStream) {
 
     let method_name = rpc_req.method.clone();
     let disconnect = PeerDisconnectProbe::SocketFd(stream_fd);
+    #[cfg(unix)]
+    let gid = unsafe { libc::getegid() };
+    #[cfg(not(unix))]
+    let gid = inner.state.paths.uid;
     let peer = PeerCreds {
         uid: inner.state.paths.uid,
-        gid: unsafe { libc::getegid() },
+        gid,
         pid: None, // TCP loopback has no kernel peer PID; never trust self-reported PID.
     };
     let rpc_resp = handlers::dispatch_on_transport(

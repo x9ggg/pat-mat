@@ -4,7 +4,6 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::os::unix::io::RawFd;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -80,7 +79,9 @@ use crate::manage::{
     resolve_trusted_patmat_identity, verify_cli_local_auth, verify_desktop_peer_origin_detailed,
     verify_sensitive_operation_local_auth,
 };
-use crate::sys::{PeerCreds, daemon_now_ms, is_peer_disconnected, now_utc_ms, random_16};
+use crate::sys::{
+    PeerCreds, RawIpcHandle, daemon_now_ms, is_peer_disconnected, now_utc_ms, random_16,
+};
 
 const WAIT_POLL_SLICE: Duration = Duration::from_millis(100);
 
@@ -5055,7 +5056,7 @@ pub fn handle_manage_get_result(
     client_kind: ClientKind,
     ipc_conn_id: u64,
     peer: PeerCreds,
-    peer_fd: RawFd,
+    peer_fd: RawIpcHandle,
     transport: TransportChannel,
     params: Value,
 ) -> Result<Value, RpcError> {
@@ -6149,7 +6150,7 @@ mod tests {
             socket_path: tmp.path().join("run/d.sock"),
             daemon_lock: state_dir.join("daemon.lock"),
             spawn_lock: state_dir.join("spawn.lock"),
-            uid: unsafe { libc::geteuid() },
+            uid: crate::paths::effective_uid(),
             test_mode: true,
         };
         let store = patmat_store::Store::open(&state_dir, 1_000).unwrap();

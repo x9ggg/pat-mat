@@ -18,8 +18,12 @@
 //!   and sweeps all temporary files cleanly while already-submitted tasks continue.
 
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::fs::{self, OpenOptions};
+#[cfg(not(unix))]
+use std::fs;
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -724,9 +728,13 @@ fn process_claimed_relay_file(
         expected_uid: inner.state.paths.uid,
         expires_at_ms: envelope.expires_at_ms,
     };
+    #[cfg(unix)]
+    let gid = unsafe { libc::getegid() };
+    #[cfg(not(unix))]
+    let gid = inner.state.paths.uid;
     let peer = PeerCreds {
         uid: inner.state.paths.uid,
-        gid: unsafe { libc::getegid() },
+        gid,
         pid: None,
     };
     let rpc_req = RpcRequest {
@@ -1080,6 +1088,44 @@ fn remove_non_dir_entry_safe(path: &Path) {
 }
 
 /// Read a private `0600` non-symlink same-UID regular file with a hard byte ceiling (`O_NOFOLLOW`).
+#[cfg(windows)]
+pub fn read_private_file_bounded(
+    path: &Path,
+    _expected_uid: u32,
+    max_bytes: usize,
+) -> Result<Vec<u8>, PatmatError> {
+    let meta =
+        patmat::sys_windows::verify_private_regular_file_windows(path, max_bytes as u64, "relay")?;
+    let file = patmat::sys_windows::open_private_file_windows(
+        path, true, false, false, false, false,
+    )
+    .map_err(|e| {
+        PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!("cannot open private relay file {}: {e}", path.display()),
+        )
+        .with_stage("relay")
+    })?;
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    let mut limited = file.take((max_bytes as u64).saturating_add(1));
+    limited.read_to_end(&mut buf).map_err(|e| {
+        PatmatError::new(
+            ErrorCode::IpcError,
+            format!("failed reading relay file {}: {e}", path.display()),
+        )
+        .with_stage("relay")
+    })?;
+    if buf.len() > max_bytes {
+        return Err(PatmatError::new(
+            ErrorCode::MessageTooLarge,
+            format!("relay file exceeds {max_bytes}-byte limit"),
+        )
+        .with_stage("relay"));
+    }
+    Ok(buf)
+}
+
+#[cfg(unix)]
 pub fn read_private_file_bounded(
     path: &Path,
     expected_uid: u32,
@@ -1155,6 +1201,48 @@ pub fn read_private_file_bounded(
 }
 
 /// Write a private `0600` regular file atomically via `O_CREAT | O_EXCL | O_NOFOLLOW` + `rename`.
+#[cfg(windows)]
+pub fn write_private_file_atomic(
+    dir: &Path,
+    target: &Path,
+    prefix: &str,
+    payload: &[u8],
+) -> Result<(), PatmatError> {
+    let tmp_path = dir.join(format!(".tmp.{prefix}.{}", hex(&random_16())));
+    let mut file = patmat::sys_windows::open_private_file_windows(
+        &tmp_path, false, true, false, true, false,
+    )
+    .map_err(|e| {
+        PatmatError::new(
+            ErrorCode::IpcError,
+            format!("cannot create private temp file {}: {e}", tmp_path.display()),
+        )
+        .with_stage("relay")
+    })?;
+    if let Err(e) = file.write_all(payload).and_then(|_| file.flush()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(PatmatError::new(
+            ErrorCode::IpcError,
+            format!("cannot write private temp file {}: {e}", tmp_path.display()),
+        )
+        .with_stage("relay"));
+    }
+    drop(file);
+    if target.exists() {
+        let _ = fs::remove_file(target);
+    }
+    if let Err(e) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(PatmatError::new(
+            ErrorCode::IpcError,
+            format!("cannot publish private file {}: {e}", target.display()),
+        )
+        .with_stage("relay"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 pub fn write_private_file_atomic(
     dir: &Path,
     target: &Path,

@@ -6,9 +6,16 @@
 use std::collections::HashMap;
 #[cfg(target_os = "macos")]
 use std::collections::HashSet;
-use std::ffi::{CStr, CString};
+#[cfg(unix)]
+use std::ffi::CStr;
+#[cfg(target_os = "macos")]
+use std::ffi::CString;
+#[cfg(unix)]
 use std::fs::{self, OpenOptions};
+#[cfg(not(unix))]
+use std::fs;
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -86,18 +93,38 @@ const DESKTOP_KEEPALIVE_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
 static MANAGE_SIGINT: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unix)]
 extern "C" fn handle_manage_sigint(_sig: libc::c_int) {
     MANAGE_SIGINT.store(true, Ordering::SeqCst);
 }
 
 fn install_manage_wait_sigint() {
     MANAGE_SIGINT.store(false, Ordering::SeqCst);
+    #[cfg(unix)]
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
         sa.sa_sigaction = handle_manage_sigint as *const () as usize;
         libc::sigemptyset(&raw mut sa.sa_mask);
         sa.sa_flags = 0;
         libc::sigaction(libc::SIGINT, &raw const sa, std::ptr::null_mut());
+    }
+    #[cfg(windows)]
+    patmat::sys_windows::install_ctrl_c_handler(&MANAGE_SIGINT);
+}
+
+fn file_identity(meta: &fs::Metadata) -> (u64, u64) {
+    #[cfg(unix)]
+    {
+        (meta.dev(), meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos() as u64);
+        (meta.len(), mtime)
     }
 }
 
@@ -277,6 +304,7 @@ fn write_private_synced_temp(
 ) -> Result<PathBuf, PatmatError> {
     let tmp_name = format!(".{prefix}.{}.tmp", hex(&random_16()));
     let tmp_path = dir.join(tmp_name);
+    #[cfg(unix)]
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -293,6 +321,20 @@ fn write_private_synced_temp(
             )
             .with_stage("auth")
         })?;
+    #[cfg(windows)]
+    let mut file = patmat::sys_windows::open_private_file_windows(
+        &tmp_path, false, true, false, true, false,
+    )
+    .map_err(|e| {
+        PatmatError::new(
+            ErrorCode::StoreFailure,
+            format!(
+                "failed to create private credential file {}: {e}",
+                tmp_path.display()
+            ),
+        )
+        .with_stage("auth")
+    })?;
     if let Err(e) = file.write_all(payload).and_then(|_| file.sync_all()) {
         let _ = fs::remove_file(&tmp_path);
         return Err(PatmatError::new(
@@ -305,6 +347,7 @@ fn write_private_synced_temp(
         .with_stage("auth"));
     }
     drop(file);
+    #[cfg(unix)]
     fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         PatmatError::new(
@@ -373,6 +416,7 @@ impl PreparedCredentialFile {
                     )
                     .with_stage("auth"));
                 }
+                #[cfg(unix)]
                 if meta.uid() != paths.uid {
                     return Err(PatmatError::new(
                         ErrorCode::AuthDenied,
@@ -383,6 +427,8 @@ impl PreparedCredentialFile {
                     )
                     .with_stage("auth"));
                 }
+                #[cfg(windows)]
+                patmat::sys_windows::verify_owner_only_path(&target, "auth")?;
                 true
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
@@ -406,6 +452,7 @@ impl PreparedCredentialFile {
                 )
                 .with_stage("auth"));
             }
+            #[cfg(unix)]
             if meta.uid() != paths.uid {
                 return Err(PatmatError::new(
                     ErrorCode::AuthDenied,
@@ -416,6 +463,8 @@ impl PreparedCredentialFile {
                 )
                 .with_stage("auth"));
             }
+            #[cfg(windows)]
+            patmat::sys_windows::verify_owner_only_path(&backup_path, "auth")?;
         }
 
         #[cfg(feature = "test-support")]
@@ -442,11 +491,16 @@ impl PreparedCredentialFile {
         }
 
         if had_previous {
-            let mut old_file = OpenOptions::new()
+            #[cfg(unix)]
+            let old_file_res = OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW)
-                .open(&target)
-                .map_err(|e| {
+                .open(&target);
+            #[cfg(windows)]
+            let old_file_res = patmat::sys_windows::open_private_file_windows(
+                &target, true, false, false, false, false,
+            );
+            let mut old_file = old_file_res.map_err(|e| {
                     let _ = fs::remove_file(&tmp_path);
                     PatmatError::new(
                         ErrorCode::StoreFailure,
@@ -614,6 +668,7 @@ fn validate_removable_credential_meta(
         )
         .with_stage("auth"));
     }
+    #[cfg(unix)]
     if meta.uid() != expected_uid {
         return Err(PatmatError::new(
             ErrorCode::AuthDenied,
@@ -623,6 +678,11 @@ fn validate_removable_credential_meta(
             ),
         )
         .with_stage("auth"));
+    }
+    #[cfg(windows)]
+    {
+        let _ = expected_uid;
+        patmat::sys_windows::verify_owner_only_path(path, "auth")?;
     }
     Ok(())
 }
@@ -675,11 +735,16 @@ fn verify_credentials_dir_identity(
             .with_stage("auth")
         }
     })?;
-    if meta.file_type().is_symlink()
+    #[cfg(unix)]
+    let dir_unsafe = meta.file_type().is_symlink()
         || !meta.file_type().is_dir()
         || meta.uid() != expected_uid
-        || (meta.permissions().mode() & 0o077) != 0
-    {
+        || (meta.permissions().mode() & 0o077) != 0;
+    #[cfg(windows)]
+    let dir_unsafe = meta.file_type().is_symlink()
+        || !meta.file_type().is_dir()
+        || patmat::sys_windows::verify_owner_only_path(credentials_dir, "auth").is_err();
+    if dir_unsafe {
         return Err(PatmatError::new(
             ErrorCode::AuthDenied,
             format!(
@@ -689,7 +754,7 @@ fn verify_credentials_dir_identity(
         )
         .with_stage("auth"));
     }
-    let identity = (meta.dev(), meta.ino());
+    let identity = file_identity(&meta);
     if let Some(expected) = expected_identity {
         if identity != expected {
             return Err(PatmatError::new(
@@ -719,6 +784,7 @@ fn sanitize_client_id_for_log(client_id: &str) -> String {
 }
 
 fn sync_verified_dir_best_effort(dir: &Path) {
+    #[cfg(unix)]
     if let Ok(d) = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_NONBLOCK)
@@ -726,6 +792,8 @@ fn sync_verified_dir_best_effort(dir: &Path) {
     {
         let _ = d.sync_all();
     }
+    #[cfg(not(unix))]
+    let _ = dir;
 }
 
 /// Reversible 2-phase credential file removal for coordinated `manage revoke` (F7).
@@ -797,7 +865,7 @@ impl PreparedCredentialRemoval {
                     .with_stage("auth")
                 })?;
                 sync_verified_dir_best_effort(&self.credentials_dir);
-                self.staged_identity = Some((tmeta.dev(), tmeta.ino()));
+                self.staged_identity = Some(file_identity(&tmeta));
                 self.moved = true;
                 #[cfg(feature = "test-support")]
                 if self.fault_stage.as_deref() == Some("revoke_crash_after_stage_before_commit") {
@@ -847,7 +915,7 @@ impl PreparedCredentialRemoval {
             .with_stage("auth")
         })?;
         if let Some(expected_id) = self.staged_identity {
-            if (backup_meta.dev(), backup_meta.ino()) != expected_id {
+            if file_identity(&backup_meta) != expected_id {
                 return Err(PatmatError::new(
                     ErrorCode::AuthDenied,
                     format!(
@@ -905,7 +973,7 @@ impl PreparedCredentialRemoval {
             return Ok(());
         };
         if let Some(expected_id) = self.staged_identity {
-            if (backup_meta.dev(), backup_meta.ino()) != expected_id {
+            if file_identity(&backup_meta) != expected_id {
                 return Err(PatmatError::new(
                     ErrorCode::AuthDenied,
                     format!(
@@ -1007,33 +1075,43 @@ pub fn read_credential_file(paths: &RuntimePaths, client_id: &str) -> Result<Str
         )
         .with_stage("auth"));
     }
-    if meta.uid() != paths.uid {
-        return Err(PatmatError::new(
-            ErrorCode::AuthDenied,
-            format!(
-                "credential file {} is owned by another user",
-                path.display()
-            ),
-        )
-        .with_stage("auth"));
+    #[cfg(unix)]
+    {
+        if meta.uid() != paths.uid {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!(
+                    "credential file {} is owned by another user",
+                    path.display()
+                ),
+            )
+            .with_stage("auth"));
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!(
+                    "credential file {} has unsafe permissions {:04o}; expected 0600",
+                    path.display(),
+                    mode
+                ),
+            )
+            .with_stage("auth"));
+        }
     }
-    let mode = meta.permissions().mode() & 0o777;
-    if (mode & 0o077) != 0 {
-        return Err(PatmatError::new(
-            ErrorCode::AuthDenied,
-            format!(
-                "credential file {} has unsafe permissions {:04o}; expected 0600",
-                path.display(),
-                mode
-            ),
-        )
-        .with_stage("auth"));
-    }
-    let mut file = OpenOptions::new()
+    #[cfg(windows)]
+    patmat::sys_windows::verify_owner_only_path(&path, "auth")?;
+    #[cfg(unix)]
+    let file_res = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)
-        .map_err(|e| {
+        .open(&path);
+    #[cfg(windows)]
+    let file_res = patmat::sys_windows::open_private_file_windows(
+        &path, true, false, false, false, false,
+    );
+    let mut file = file_res.map_err(|e| {
             PatmatError::new(
                 ErrorCode::AuthDenied,
                 format!("cannot open credential file {}: {e}", path.display()),
@@ -1075,6 +1153,7 @@ pub fn remove_credential_file(paths: &RuntimePaths, client_id: &str) -> Result<b
                 )
                 .with_stage("auth"));
             }
+            #[cfg(unix)]
             if meta.uid() != paths.uid {
                 return Err(PatmatError::new(
                     ErrorCode::AuthDenied,
@@ -1085,6 +1164,8 @@ pub fn remove_credential_file(paths: &RuntimePaths, client_id: &str) -> Result<b
                 )
                 .with_stage("auth"));
             }
+            #[cfg(windows)]
+            patmat::sys_windows::verify_owner_only_path(&path, "auth")?;
             fs::remove_file(&path).map_err(|e| {
                 PatmatError::new(
                     ErrorCode::StoreFailure,
@@ -1106,23 +1187,30 @@ pub fn remove_credential_file(paths: &RuntimePaths, client_id: &str) -> Result<b
 /// Check whether the current client process has an accessible controlling terminal `/dev/tty`
 /// (rulings Q21). Returns the resolved TTY device path when available.
 pub fn probe_client_tty() -> Option<String> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NOCTTY)
-        .open("/dev/tty")
-        .ok()?;
-    use std::os::unix::io::AsRawFd;
-    let fd = file.as_raw_fd();
-    if unsafe { libc::isatty(fd) } != 1 {
-        return None;
+    #[cfg(unix)]
+    {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open("/dev/tty")
+            .ok()?;
+        use std::os::unix::io::AsRawFd;
+        let fd = file.as_raw_fd();
+        if unsafe { libc::isatty(fd) } != 1 {
+            return None;
+        }
+        let ptr = unsafe { libc::ttyname(fd) };
+        if ptr.is_null() {
+            return Some("/dev/tty".to_string());
+        }
+        let cstr = unsafe { CStr::from_ptr(ptr) };
+        Some(cstr.to_string_lossy().into_owned())
     }
-    let ptr = unsafe { libc::ttyname(fd) };
-    if ptr.is_null() {
-        return Some("/dev/tty".to_string());
+    #[cfg(windows)]
+    {
+        patmat::windows_auth::current_console_binding_label()
     }
-    let cstr = unsafe { CStr::from_ptr(ptr) };
-    Some(cstr.to_string_lossy().into_owned())
 }
 
 /// Check via kernel process inspection whether `pid` has a controlling terminal device (`pbi_tdev`).
@@ -1146,7 +1234,12 @@ pub fn peer_has_controlling_tty(pid: u32) -> bool {
     info.e_tdev != 0 && info.e_tdev != u32::MAX
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub fn peer_has_controlling_tty(pid: u32) -> bool {
+    patmat::windows_auth::peer_has_interactive_console(pid)
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn peer_has_controlling_tty(_pid: u32) -> bool {
     false
 }
@@ -1172,7 +1265,16 @@ pub fn process_executable_path(pid: i32) -> Option<String> {
     String::from_utf8(slice.to_vec()).ok()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub fn process_executable_path(pid: i32) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    patmat::sys_windows::query_process_executable_path(pid as u32)
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn process_executable_path(_pid: i32) -> Option<String> {
     None
 }
@@ -1268,7 +1370,22 @@ pub fn inspect_cli_process_binding_from_kernel(
     })
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub fn inspect_cli_process_binding_from_kernel(
+    peer_pid: Option<u32>,
+    _expected_uid: u32,
+) -> Result<CliProcessBinding, String> {
+    let win = patmat::windows_auth::inspect_windows_cli_binding_from_kernel(peer_pid)?;
+    Ok(CliProcessBinding {
+        bound_pid: win.bound_pid,
+        bound_start_time_us: win.bound_start_time_us,
+        bound_tdev: win.bound_console_token,
+        bound_executable: win.bound_executable,
+        bound_tty: win.bound_console_label,
+    })
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn inspect_cli_process_binding_from_kernel(
     _peer_pid: Option<u32>,
     _expected_uid: u32,
@@ -1295,7 +1412,23 @@ pub fn inspect_cli_process_binding(
     Ok(binding)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub fn inspect_cli_process_binding(
+    peer_pid: Option<u32>,
+    _expected_uid: u32,
+    client_tty_path: Option<&str>,
+) -> Result<CliProcessBinding, String> {
+    let win = patmat::windows_auth::inspect_windows_cli_binding(peer_pid, client_tty_path)?;
+    Ok(CliProcessBinding {
+        bound_pid: win.bound_pid,
+        bound_start_time_us: win.bound_start_time_us,
+        bound_tdev: win.bound_console_token,
+        bound_executable: win.bound_executable,
+        bound_tty: win.bound_console_label,
+    })
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn inspect_cli_process_binding(
     _peer_pid: Option<u32>,
     _expected_uid: u32,
@@ -1328,7 +1461,19 @@ pub fn is_bound_process_alive(binding: &CliProcessBinding, expected_uid: u32) ->
     canon_exe == binding.bound_executable
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub fn is_bound_process_alive(binding: &CliProcessBinding, _expected_uid: u32) -> bool {
+    let win = patmat::windows_auth::WindowsCliBinding {
+        bound_pid: binding.bound_pid,
+        bound_start_time_us: binding.bound_start_time_us,
+        bound_console_token: binding.bound_tdev,
+        bound_executable: binding.bound_executable.clone(),
+        bound_console_label: binding.bound_tty.clone(),
+    };
+    patmat::windows_auth::is_windows_bound_process_alive(&win)
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn is_bound_process_alive(_binding: &CliProcessBinding, _expected_uid: u32) -> bool {
     false
 }
@@ -1617,7 +1762,12 @@ fn evaluate_native_local_auth(reason: &str) -> Result<(), PatmatError> {
     Err(PatmatError::new(ErrorCode::AuthDenied, msg).with_stage("auth"))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+fn evaluate_native_local_auth(reason: &str) -> Result<(), PatmatError> {
+    patmat::windows_auth::evaluate_native_local_auth(reason)
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 fn evaluate_native_local_auth(_reason: &str) -> Result<(), PatmatError> {
     Err(PatmatError::new(
         ErrorCode::AuthDenied,
@@ -2540,10 +2690,11 @@ fn capture_self_executable_snapshot() -> Result<SelfExecutableSnapshot, PatmatEr
         )
         .with_stage("auth"));
     }
+    let (dev, ino) = file_identity(&meta);
     Ok(SelfExecutableSnapshot {
         canonical_executable,
-        dev: meta.dev(),
-        ino: meta.ino(),
+        dev,
+        ino,
     })
 }
 
@@ -4757,7 +4908,11 @@ fn run_manage_send(args: &[String]) -> i32 {
 
 fn read_optional_manage_start_stdin() -> Result<Option<String>, PatmatError> {
     // TTY defaults to start-only: never block waiting on interactive terminal stdin.
-    if unsafe { libc::isatty(libc::STDIN_FILENO) == 1 } {
+    #[cfg(unix)]
+    let is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) == 1 };
+    #[cfg(windows)]
+    let is_tty = patmat::sys_windows::stdin_is_console_tty();
+    if is_tty {
         return Ok(None);
     }
     let mut raw_bytes = Vec::new();
@@ -7858,7 +8013,11 @@ pub fn format_list_tasks_text(res: &ListTasksResult) -> String {
 }
 
 fn read_manage_stdin_body() -> Result<String, PatmatError> {
-    if unsafe { libc::isatty(libc::STDIN_FILENO) == 1 } {
+    #[cfg(unix)]
+    let is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) == 1 };
+    #[cfg(windows)]
+    let is_tty = patmat::sys_windows::stdin_is_console_tty();
+    if is_tty {
         return Err(PatmatError::new(
             ErrorCode::Usage,
             "The body goes on stdin: patmat manage ask <target> <<'EOF', then the body on the following lines, ending with EOF",
@@ -7942,7 +8101,7 @@ fn print_manage_err(err: &PatmatError, as_json: bool) {
     eprintln!("{}", err.cli_text());
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

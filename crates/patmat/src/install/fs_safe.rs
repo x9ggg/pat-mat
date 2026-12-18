@@ -8,6 +8,7 @@
 use std::fmt;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -161,6 +162,16 @@ struct ResolvedTarget {
     mode: Option<u32>,
 }
 
+#[cfg(unix)]
+fn metadata_mode(meta: &fs::Metadata) -> Option<u32> {
+    Some(meta.permissions().mode() & 0o777)
+}
+
+#[cfg(not(unix))]
+fn metadata_mode(_meta: &fs::Metadata) -> Option<u32> {
+    None
+}
+
 fn resolve_config_target(logical_path: &Path) -> Result<ResolvedTarget, FsProtectError> {
     let first_meta = match fs::symlink_metadata(logical_path) {
         Ok(m) => m,
@@ -193,7 +204,7 @@ fn resolve_config_target(logical_path: &Path) -> Result<ResolvedTarget, FsProtec
             is_symlink: false,
             raw_link_target: None,
             existed: true,
-            mode: Some(first_meta.permissions().mode() & 0o777),
+            mode: metadata_mode(&first_meta),
         });
     }
 
@@ -227,7 +238,7 @@ fn resolve_config_target(logical_path: &Path) -> Result<ResolvedTarget, FsProtec
                     is_symlink: true,
                     raw_link_target: Some(first_raw),
                     existed: true,
-                    mode: Some(meta.permissions().mode() & 0o777),
+                    mode: metadata_mode(&meta),
                 });
             }
             Ok(_) => {
@@ -288,12 +299,36 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (year, m as u32, d as u32)
 }
 
-/// Ensure a private directory exists with mode `0700`, owned by effective UID, and NOT a symlink.
+/// Ensure a private directory exists with mode `0700` (or owner-only DACL on Windows), owned by
+/// effective user, and NOT a symlink/reparse point.
 pub fn ensure_private_install_dir(path: &Path) -> Result<(), FsProtectError> {
-    let uid = effective_uid();
-    ensure_private_dir_recursive(path, uid)
+    #[cfg(unix)]
+    {
+        let uid = effective_uid();
+        ensure_private_dir_recursive(path, uid)
+    }
+    #[cfg(windows)]
+    {
+        let _ = effective_uid();
+        patmat::sys_windows::ensure_private_dir_windows(path).map_err(|e| {
+            FsProtectError::UnsafeDirectory {
+                path: path.to_path_buf(),
+                reason: e.message,
+            }
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = effective_uid();
+        fs::create_dir_all(path).map_err(|err| FsProtectError::Io {
+            path: path.to_path_buf(),
+            op: "create dir",
+            message: err.to_string(),
+        })
+    }
 }
 
+#[cfg(unix)]
 fn ensure_private_dir_recursive(path: &Path, uid: u32) -> Result<(), FsProtectError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -420,9 +455,12 @@ impl BackupSession {
             };
             let cand = install_backups.join(name);
             let mut db = DirBuilder::new();
+            #[cfg(unix)]
             db.mode(0o700);
             match db.create(&cand) {
                 Ok(()) => {
+                    #[cfg(windows)]
+                    let _ = patmat::sys_windows::apply_owner_only_dacl(&cand);
                     self.run_dir = Some(cand.clone());
                     return Ok(cand);
                 }
@@ -468,13 +506,11 @@ impl BackupSession {
                 format!("{ts}-{slug}-{seq:02}.bak")
             };
             let cand = dir.join(fname);
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&cand)
-            {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            match opts.open(&cand) {
                 Ok(mut f) => {
                     if let Err(e) = f
                         .write_all(&snapshot.orig_bytes)
@@ -487,7 +523,10 @@ impl BackupSession {
                             message: e.to_string(),
                         });
                     }
+                    #[cfg(unix)]
                     let _ = fs::set_permissions(&cand, fs::Permissions::from_mode(0o600));
+                    #[cfg(windows)]
+                    let _ = patmat::sys_windows::apply_owner_only_dacl(&cand);
                     backup_path = Some(cand);
                     break;
                 }
@@ -600,13 +639,11 @@ fn create_unique_tmp_file(
     for _ in 0..1024 {
         let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let cand = parent.join(format!(".patmat-tmp-{pid}-{n}"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&cand)
-        {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(mode).custom_flags(libc::O_NOFOLLOW);
+        match opts.open(&cand) {
             Ok(mut f) => {
                 if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
                     let _ = fs::remove_file(&cand);
@@ -616,6 +653,7 @@ fn create_unique_tmp_file(
                         message: e.to_string(),
                     });
                 }
+                #[cfg(unix)]
                 if let Err(e) = fs::set_permissions(&cand, fs::Permissions::from_mode(mode)) {
                     let _ = fs::remove_file(&cand);
                     return Err(FsProtectError::Io {
@@ -623,6 +661,10 @@ fn create_unique_tmp_file(
                         op: "chmod temp file",
                         message: e.to_string(),
                     });
+                }
+                #[cfg(windows)]
+                if (mode & 0o077) == 0 {
+                    let _ = patmat::sys_windows::apply_owner_only_dacl(&cand);
                 }
                 return Ok(cand);
             }
@@ -769,7 +811,11 @@ where
             ),
         });
     }
+    #[cfg(unix)]
     let actual_mode = after.mode.unwrap_or(0) & 0o777;
+    #[cfg(not(unix))]
+    let actual_mode = after.mode.unwrap_or(target_mode) & 0o777;
+    #[cfg(unix)]
     if actual_mode != target_mode {
         return Err(FsProtectError::ReadbackMismatch {
             path: snapshot.logical_path.clone(),
@@ -793,7 +839,7 @@ where
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;

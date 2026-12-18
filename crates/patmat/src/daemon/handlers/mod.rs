@@ -28,7 +28,6 @@ pub mod stop;
 pub mod tell;
 pub mod who;
 
-use std::os::unix::io::RawFd;
 use std::sync::Arc;
 
 use patmat_core::error::{ErrorCode, PatmatError};
@@ -37,7 +36,7 @@ use patmat_proto::{ClientKind, Method, RpcError, RpcRequest, RpcResponse, rpc_co
 use serde_json::Value;
 
 use crate::daemon::state::DaemonState;
-use crate::sys::{PeerCreds, PeerDisconnectProbe};
+use crate::sys::{PeerCreds, PeerDisconnectProbe, RawIpcHandle};
 
 /// Strict Phase 1 + Phase 2 RPC allowlist for `ClientKind::ManageCli | ClientKind::ManageMcp`
 /// connections: ordinary collaboration and sub-agent lifecycle RPCs (`me`, `who`, `card`, `ask`,
@@ -129,7 +128,7 @@ pub fn dispatch(
     client_kind: ClientKind,
     ipc_conn_id: u64,
     peer: PeerCreds,
-    peer_fd: RawFd,
+    peer_fd: RawIpcHandle,
     req: RpcRequest,
 ) -> RpcResponse {
     dispatch_on_transport(

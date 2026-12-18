@@ -405,6 +405,7 @@ where
 
 /// Run the native Rust MCP JSON-RPC 2.0 server over stdin/stdout.
 pub fn run_stdio(mode: McpMode) -> i32 {
+    #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
@@ -609,7 +610,11 @@ pub fn run_stdio(mode: McpMode) -> i32 {
     // - If stdout has closed (`POLLHUP`/`POLLERR` — client disconnected/died), cancel all active
     //   waits immediately so the daemon releases its waiters without cancelling the underlying asks.
     while inflight.active_count() > 0 {
-        if is_write_fd_closed(libc::STDOUT_FILENO) {
+        #[cfg(unix)]
+        let stdout_closed = is_write_fd_closed(libc::STDOUT_FILENO);
+        #[cfg(windows)]
+        let stdout_closed = is_write_fd_closed(0);
+        if stdout_closed {
             inflight.cancel_all();
             break;
         }

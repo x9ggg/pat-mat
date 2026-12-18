@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -79,8 +80,32 @@ where
     F: Fn(&str) -> Option<String>,
 {
     let raw_install_override = env_get("PATMAT_INSTALL_STATE_DIR").filter(|s| !s.is_empty());
-    let default_config_dir = home.join(".config/patmat");
-    let default_state_dir = home.join(".local/state/patmat");
+    #[cfg(windows)]
+    let (default_config_dir, default_state_dir) = {
+        let home_str = home.to_string_lossy().into_owned();
+        let appdata = env_get("APPDATA");
+        let localappdata = env_get("LOCALAPPDATA");
+        patmat::sys_windows::windows_user_dirs_from_env(
+            Some(&home_str),
+            appdata.as_deref(),
+            localappdata.as_deref(),
+        )
+        .map(|d| (d.config_dir, d.state_dir))
+        .unwrap_or_else(|| {
+            (
+                home.join("AppData").join("Roaming").join("patmat"),
+                home.join("AppData")
+                    .join("Local")
+                    .join("patmat")
+                    .join("state"),
+            )
+        })
+    };
+    #[cfg(not(windows))]
+    let (default_config_dir, default_state_dir) = (
+        home.join(".config/patmat"),
+        home.join(".local/state/patmat"),
+    );
 
     #[cfg(feature = "test-support")]
     {
@@ -156,7 +181,7 @@ fn validate_isolated_test_install_path(label: &str, cand: &Path) -> Result<(), P
     Ok(())
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(all(feature = "test-support", unix))]
 fn is_real_user_home_or_ancestor(norm: &Path) -> bool {
     let uid = crate::paths::effective_uid();
     let Some(real_home) = real_user_home_from_passwd(uid) else {
@@ -177,7 +202,35 @@ fn is_real_user_home_or_ancestor(norm: &Path) -> bool {
         || canon_state.starts_with(&canon_norm)
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(all(feature = "test-support", not(unix)))]
+fn is_real_user_home_or_ancestor(norm: &Path) -> bool {
+    let userprofile = std::env::var("USERPROFILE").ok().filter(|s| !s.is_empty());
+    let appdata = std::env::var("APPDATA").ok().filter(|s| !s.is_empty());
+    let localappdata = std::env::var("LOCALAPPDATA").ok().filter(|s| !s.is_empty());
+    let Some(ref home_str) = userprofile else {
+        return false;
+    };
+    let real_home = PathBuf::from(home_str);
+    let Some(dirs) = patmat::sys_windows::windows_user_dirs_from_env(
+        userprofile.as_deref(),
+        appdata.as_deref(),
+        localappdata.as_deref(),
+    ) else {
+        return true;
+    };
+    let canon_norm = fs::canonicalize(norm).unwrap_or_else(|_| norm.to_path_buf());
+    let canon_home = fs::canonicalize(&real_home).unwrap_or_else(|_| real_home.clone());
+    let canon_cfg = fs::canonicalize(&dirs.config_dir).unwrap_or_else(|_| dirs.config_dir.clone());
+    let canon_state = fs::canonicalize(&dirs.state_dir).unwrap_or_else(|_| dirs.state_dir.clone());
+    norm == real_home
+        || canon_norm == canon_home
+        || dirs.config_dir.starts_with(norm)
+        || canon_cfg.starts_with(&canon_norm)
+        || dirs.state_dir.starts_with(norm)
+        || canon_state.starts_with(&canon_norm)
+}
+
+#[cfg(all(feature = "test-support", unix))]
 fn real_user_home_from_passwd(uid: u32) -> Option<PathBuf> {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
@@ -221,16 +274,19 @@ pub struct InstallEnv {
 
 impl InstallEnv {
     pub fn from_process() -> Result<Self, PatmatError> {
-        let home_raw = std::env::var("HOME")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                PatmatError::new(
-                    ErrorCode::InstallFailed,
-                    "HOME environment variable is not set; cannot determine target config paths.",
-                )
-                .with_stage("install")
-            })?;
+        #[allow(unused_mut)]
+        let mut home_opt = std::env::var("HOME").ok().filter(|s| !s.is_empty());
+        #[cfg(windows)]
+        if home_opt.is_none() {
+            home_opt = std::env::var("USERPROFILE").ok().filter(|s| !s.is_empty());
+        }
+        let home_raw = home_opt.ok_or_else(|| {
+            PatmatError::new(
+                ErrorCode::InstallFailed,
+                "HOME (or USERPROFILE on Windows) environment variable is not set; cannot determine target config paths.",
+            )
+            .with_stage("install")
+        })?;
         let home = PathBuf::from(home_raw);
         let path_env = std::env::var("PATH").unwrap_or_default();
 
@@ -249,15 +305,22 @@ impl InstallEnv {
         let binary_path = match &binary_override {
             Some(p) => Some(p.clone()),
             None => {
-                let bundle_bin = repo_root.join("bin/patmat-rs");
-                let release_bin = repo_root.join("target/release/patmat-rs");
-                if is_executable_file(&bundle_bin) {
-                    Some(bundle_bin)
-                } else if is_executable_file(&release_bin) {
-                    Some(release_bin)
-                } else {
-                    std::env::current_exe().ok()
-                }
+                #[cfg(windows)]
+                let candidates = [
+                    repo_root.join("bin/patmat-rs.exe"),
+                    repo_root.join("target/release/patmat-rs.exe"),
+                    repo_root.join("bin/patmat-rs"),
+                    repo_root.join("target/release/patmat-rs"),
+                ];
+                #[cfg(not(windows))]
+                let candidates = [
+                    repo_root.join("bin/patmat-rs"),
+                    repo_root.join("target/release/patmat-rs"),
+                ];
+                candidates
+                    .into_iter()
+                    .find(|p| is_executable_file(p))
+                    .or_else(|| std::env::current_exe().ok())
             }
         };
 
@@ -1032,12 +1095,35 @@ fn build_service_install_plan(env: &InstallEnv, include_login_autostart: bool) -
     )
 }
 
+#[cfg(not(windows))]
 fn desktop_app_bundle_candidates(client_id: &str) -> &'static [&'static str] {
     match client_id {
         "claude-desktop" => &["Claude.app"],
         "antigravity-desktop" => &["Antigravity.app"],
         "codex-desktop" => &["Codex.app", "Codex (Aperitif).app"],
         "deepseek-desktop" => &["DeepSeek Harness.app", "DeepSeek.app"],
+        _ => &[],
+    }
+}
+
+#[cfg(windows)]
+fn desktop_app_bundle_candidates(client_id: &str) -> &'static [&'static str] {
+    match client_id {
+        "claude-desktop" => &[
+            "AnthropicClaude\\claude.exe",
+            "Programs\\Claude\\Claude.exe",
+            "Claude\\Claude.exe",
+        ],
+        "antigravity-desktop" => &[
+            "Programs\\Antigravity\\Antigravity.exe",
+            "Antigravity\\Antigravity.exe",
+        ],
+        "codex-desktop" => &["Programs\\Codex\\Codex.exe", "Codex\\Codex.exe"],
+        "deepseek-desktop" => &[
+            "Programs\\DeepSeek Harness\\DeepSeek Harness.exe",
+            "Programs\\DeepSeek\\DeepSeek.exe",
+            "DeepSeek\\DeepSeek.exe",
+        ],
         _ => &[],
     }
 }
@@ -1055,10 +1141,30 @@ fn probe_desktop_app_readonly(client_id: &str, home: &Path) -> Option<String> {
                 search_roots.push(PathBuf::from(raw));
             }
         }
+        #[cfg(windows)]
+        search_roots.push(home.join("AppData").join("Local"));
+        #[cfg(not(windows))]
         search_roots.push(home.join("Applications"));
     } else {
-        search_roots.push(home.join("Applications"));
-        search_roots.push(PathBuf::from("/Applications"));
+        #[cfg(windows)]
+        {
+            if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                if !local.trim().is_empty() {
+                    search_roots.push(PathBuf::from(local));
+                }
+            }
+            search_roots.push(home.join("AppData").join("Local"));
+            if let Ok(pf) = std::env::var("ProgramFiles") {
+                if !pf.trim().is_empty() {
+                    search_roots.push(PathBuf::from(pf));
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            search_roots.push(home.join("Applications"));
+            search_roots.push(PathBuf::from("/Applications"));
+        }
     }
 
     for root in search_roots {
@@ -1095,46 +1201,83 @@ fn build_desktop_client_plans(
         let detected = detected_app_path.is_some();
         let selected = selected_clients.iter().any(|s| s == client_id);
 
+        #[cfg(windows)]
+        let win_appdata = std::env::var("APPDATA")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| env.home.join("AppData").join("Roaming"));
+
         let (config_strategy, config_path, shared_cli_isolation_proven, config_step) =
             match &reg.isolation {
-                ConfigIsolation::DesktopDedicated { default_config_path } => (
-                    DesktopConfigStrategy::BackupAndMergeIndependent,
-                    Some(default_config_path.clone()),
-                    None,
-                    DesktopSetupStep {
-                        step: "register_mcp_config".to_string(),
-                        status: "pending_registration".to_string(),
-                        summary: format!(
-                            "Backup {default_config_path} and merge `patmat-manage` (connection details only, zero credentials; per-client writer via #35)"
-                        ),
-                        command_hint: Some(format!(
-                            "patmat manage pair --client {client_id} (prints registration snippet & pairs)"
-                        )),
-                    },
-                ),
+                ConfigIsolation::DesktopDedicated { default_config_path } => {
+                    #[cfg(windows)]
+                    let resolved_cfg = patmat::windows_auth::windows_desktop_config_path(
+                        client_id,
+                        &env.home,
+                        &win_appdata,
+                    )
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| default_config_path.clone());
+                    #[cfg(not(windows))]
+                    let resolved_cfg = default_config_path.clone();
+                    (
+                        DesktopConfigStrategy::BackupAndMergeIndependent,
+                        Some(resolved_cfg.clone()),
+                        None,
+                        DesktopSetupStep {
+                            step: "register_mcp_config".to_string(),
+                            status: "pending_registration".to_string(),
+                            summary: format!(
+                                "Backup {resolved_cfg} and merge `patmat-manage` (connection details only, zero credentials; per-client writer via #35)"
+                            ),
+                            command_hint: Some(format!(
+                                "patmat manage pair --client {client_id} (prints registration snippet & pairs)"
+                            )),
+                        },
+                    )
+                }
                 ConfigIsolation::SharedWithCli {
                     shared_config_path,
                     shared_cli_name,
                     safe_to_suggest_shared_write,
-                } => (
-                    DesktopConfigStrategy::RequireCliIsolationProofBeforeMerge,
-                    Some(shared_config_path.clone()),
-                    Some(*safe_to_suggest_shared_write),
-                    DesktopSetupStep {
-                        step: "verify_cli_isolation_before_merge".to_string(),
-                        status: if *safe_to_suggest_shared_write {
-                            "pending_registration".to_string()
-                        } else {
-                            "blocked_needs_isolation_proof".to_string()
+                } => {
+                    #[cfg(windows)]
+                    let resolved_cfg = patmat::windows_auth::windows_desktop_config_path(
+                        client_id,
+                        &env.home,
+                        &win_appdata,
+                    )
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| shared_config_path.clone());
+                    #[cfg(not(windows))]
+                    let resolved_cfg = shared_config_path.clone();
+                    // On Windows, shared desktop/CLI configs remain fail-closed until CLI isolation
+                    // is explicitly proven for this Windows desktop/CLI installation.
+                    #[cfg(windows)]
+                    let isolation_proven = false;
+                    #[cfg(not(windows))]
+                    let isolation_proven = *safe_to_suggest_shared_write;
+                    (
+                        DesktopConfigStrategy::RequireCliIsolationProofBeforeMerge,
+                        Some(resolved_cfg.clone()),
+                        Some(isolation_proven),
+                        DesktopSetupStep {
+                            step: "verify_cli_isolation_before_merge".to_string(),
+                            status: if isolation_proven {
+                                "pending_registration".to_string()
+                            } else {
+                                "blocked_needs_isolation_proof".to_string()
+                            },
+                            summary: format!(
+                                "Config {resolved_cfg} is shared with `{shared_cli_name}` CLI; must verify CLI cannot escalate before merging `patmat-manage` (zero credentials)"
+                            ),
+                            command_hint: Some(format!(
+                                "patmat manage pair --client {client_id} (enforces runtime provenance & CLI isolation)"
+                            )),
                         },
-                        summary: format!(
-                            "Config {shared_config_path} is shared with `{shared_cli_name}` CLI; must verify CLI cannot escalate before merging `patmat-manage` (zero credentials)"
-                        ),
-                        command_hint: Some(format!(
-                            "patmat manage pair --client {client_id} (enforces runtime provenance & CLI isolation)"
-                        )),
-                    },
-                ),
+                    )
+                }
                 ConfigIsolation::InAppSettingsOnly { manager_hint } => (
                     DesktopConfigStrategy::InAppSettingsGuidanceOnly,
                     None,
@@ -5261,9 +5404,16 @@ pub fn fmt_mode(mode: u32) -> String {
 }
 
 pub fn is_executable_file(path: &Path) -> bool {
-    fs::metadata(path)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-        .unwrap_or(false)
+    #[cfg(unix)]
+    {
+        fs::metadata(path)
+            .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::metadata(path).map(|m| m.is_file()).unwrap_or(false)
+    }
 }
 
 pub fn find_on_path(path_env: &str, name: &str) -> Option<PathBuf> {
@@ -5272,10 +5422,26 @@ pub fn find_on_path(path_env: &str, name: &str) -> Option<PathBuf> {
 
 pub fn find_all_on_path(path_env: &str, name: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    for dir in path_env.split(':').filter(|s| !s.is_empty()) {
-        let cand = Path::new(dir).join(name);
-        if is_executable_file(&cand) {
-            out.push(cand);
+    for dir in std::env::split_paths(path_env) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        #[cfg(windows)]
+        {
+            for ext in ["", ".exe", ".cmd", ".bat"] {
+                let cand = dir.join(format!("{name}{ext}"));
+                if is_executable_file(&cand) {
+                    out.push(cand);
+                    break;
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let cand = dir.join(name);
+            if is_executable_file(&cand) {
+                out.push(cand);
+            }
         }
     }
     out
@@ -5292,8 +5458,22 @@ pub fn resolve_shim_and_repo_root() -> Option<(PathBuf, PathBuf)> {
     if let Ok(exe) = std::env::current_exe() {
         let mut cur = exe.parent();
         while let Some(dir) = cur {
-            if dir.join("SKILL.md").is_file() && dir.join("scripts/patmat").is_file() {
-                return Some((dir.join("scripts/patmat"), dir.to_path_buf()));
+            if dir.join("SKILL.md").is_file() {
+                #[cfg(windows)]
+                {
+                    if dir.join("bin/patmat.cmd").is_file() {
+                        return Some((dir.join("bin/patmat.cmd"), dir.to_path_buf()));
+                    }
+                    if dir.join("scripts/patmat.cmd").is_file() {
+                        return Some((dir.join("scripts/patmat.cmd"), dir.to_path_buf()));
+                    }
+                }
+                if dir.join("scripts/patmat").is_file() {
+                    return Some((dir.join("scripts/patmat"), dir.to_path_buf()));
+                }
+                if dir.join("bin/patmat.cmd").is_file() {
+                    return Some((dir.join("bin/patmat.cmd"), dir.to_path_buf()));
+                }
             }
             cur = dir.parent();
         }
@@ -5303,8 +5483,26 @@ pub fn resolve_shim_and_repo_root() -> Option<(PathBuf, PathBuf)> {
 
 pub fn read_shim_version_from_file(shim: &Path) -> Option<String> {
     let content = fs::read_to_string(shim).ok()?;
-    for line in content.lines().take(30) {
-        if let Some(rest) = line.strip_prefix("VERSION=") {
+    for line in content.lines().take(40) {
+        let trimmed = line.trim();
+        let rest_opt = trimmed
+            .strip_prefix("VERSION=")
+            .or_else(|| trimmed.strip_prefix("PATMAT_VERSION="))
+            .or_else(|| {
+                let lower = trimmed.to_ascii_lowercase();
+                if lower.starts_with("set \"version=") {
+                    Some(&trimmed["set \"version=".len()..])
+                } else if lower.starts_with("set \"patmat_version=") {
+                    Some(&trimmed["set \"patmat_version=".len()..])
+                } else if lower.starts_with("set version=") {
+                    Some(&trimmed["set version=".len()..])
+                } else if lower.starts_with("set patmat_version=") {
+                    Some(&trimmed["set patmat_version=".len()..])
+                } else {
+                    None
+                }
+            });
+        if let Some(rest) = rest_opt {
             let v = rest
                 .split('#')
                 .next()
@@ -5321,11 +5519,19 @@ pub fn read_shim_version_from_file(shim: &Path) -> Option<String> {
 }
 
 /// Infer a patmat version (plus optional short git commit) from either a shim path
-/// (`<repo>/scripts/patmat`) or a repo root directory (`<repo>`).
+/// (`<repo>/scripts/patmat` or `<repo>/bin/patmat.cmd`) or a repo root directory (`<repo>`).
 pub fn read_version_for_source_path(path: &Path) -> Option<String> {
     let (shim, root) = if path.is_dir() {
-        (path.join("scripts/patmat"), path.to_path_buf())
-    } else if path.file_name().and_then(|n| n.to_str()) == Some("patmat") {
+        let cand = if path.join("scripts/patmat").is_file() {
+            path.join("scripts/patmat")
+        } else {
+            path.join("bin/patmat.cmd")
+        };
+        (cand, path.to_path_buf())
+    } else if matches!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("patmat" | "patmat.cmd")
+    ) {
         let r = path
             .parent()
             .and_then(Path::parent)
@@ -5343,7 +5549,7 @@ pub fn read_version_for_source_path(path: &Path) -> Option<String> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;

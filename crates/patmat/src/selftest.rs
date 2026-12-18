@@ -18,6 +18,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -6343,6 +6344,7 @@ pub fn resolve_workspace_base(
             )
             .with_stage("selftest"));
         }
+        #[cfg(unix)]
         if meta.uid() != uid {
             return Err(PatmatError::new(
                 ErrorCode::InvalidArgument,
@@ -6353,6 +6355,11 @@ pub fn resolve_workspace_base(
                 ),
             )
             .with_stage("selftest"));
+        }
+        #[cfg(windows)]
+        {
+            let _ = uid;
+            patmat::sys_windows::verify_owner_only_path(root, "selftest")?;
         }
         let canon = fs::canonicalize(root).map_err(|e| {
             PatmatError::new(
@@ -6384,6 +6391,7 @@ fn create_exclusive_private_dir(
     uid: u32,
 ) -> Result<(), PatmatError> {
     let mut db = DirBuilder::new();
+    #[cfg(unix)]
     db.mode(0o700);
     db.create(dir).map_err(|e| {
         PatmatError::new(
@@ -6402,14 +6410,24 @@ fn create_exclusive_private_dir(
         )
         .with_stage("selftest")
     })?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() || meta.uid() != uid {
+    #[cfg(unix)]
+    let bad_owner = meta.uid() != uid;
+    #[cfg(not(unix))]
+    let bad_owner = {
+        let _ = uid;
+        false
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() || bad_owner {
         return Err(PatmatError::new(
             ErrorCode::InternalError,
             format!("unsafe directory ownership or symlink at {}", dir.display()),
         )
         .with_stage("selftest"));
     }
+    #[cfg(unix)]
     let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    #[cfg(windows)]
+    let _ = patmat::sys_windows::apply_owner_only_dacl(dir);
     let canon_dir = fs::canonicalize(dir).map_err(|e| {
         PatmatError::new(
             ErrorCode::InternalError,
@@ -6433,20 +6451,17 @@ fn create_exclusive_private_dir(
 
 /// Write a private `0600` file using `O_NOFOLLOW` so symlinks are never followed.
 fn write_private_file(path: &Path, content: &str) -> Result<(), PatmatError> {
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|e| {
-            PatmatError::new(
-                ErrorCode::InternalError,
-                format!("failed to write {}: {e}", path.display()),
-            )
-            .with_stage("selftest")
-        })?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    let mut f = opts.open(path).map_err(|e| {
+        PatmatError::new(
+            ErrorCode::InternalError,
+            format!("failed to write {}: {e}", path.display()),
+        )
+        .with_stage("selftest")
+    })?;
     f.write_all(content.as_bytes()).map_err(|e| {
         PatmatError::new(
             ErrorCode::InternalError,
@@ -6454,7 +6469,10 @@ fn write_private_file(path: &Path, content: &str) -> Result<(), PatmatError> {
         )
         .with_stage("selftest")
     })?;
+    #[cfg(unix)]
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    #[cfg(windows)]
+    let _ = patmat::sys_windows::apply_owner_only_dacl(path);
     Ok(())
 }
 
@@ -6480,12 +6498,19 @@ pub fn safe_remove_owned_dir(
             path.display()
         ));
     }
+    #[cfg(unix)]
     if meta.uid() != expected_uid {
         return Err(format!(
             "refused removal of {}: owner uid {} != expected {expected_uid}",
             path.display(),
             meta.uid()
         ));
+    }
+    #[cfg(windows)]
+    {
+        let _ = expected_uid;
+        patmat::sys_windows::verify_owner_only_path(path, "selftest")
+            .map_err(|e| format!("refused removal of {}: {}", path.display(), e.message))?;
     }
     let name = path
         .file_name()
@@ -6942,6 +6967,7 @@ impl SelftestWorkspace {
         let patmat_wrapper = bin_dir.join("patmat");
         let wrapper_body = build_restricted_patmat_wrapper(&current_exe, &wrapper_log, paths);
         write_private_file(&patmat_wrapper, &wrapper_body)?;
+        #[cfg(unix)]
         fs::set_permissions(&patmat_wrapper, fs::Permissions::from_mode(0o700)).map_err(|e| {
             PatmatError::new(
                 ErrorCode::InternalError,
@@ -9529,7 +9555,9 @@ impl IsolatedHostEnv for HcSelftestEnv {
     ) -> Result<ThreeAgents, PatmatError> {
         for dir in [&self.xdg_run, &self.xdg_state, &self.xdg_cfg] {
             let mut db = DirBuilder::new();
-            db.recursive(true).mode(0o700);
+            db.recursive(true);
+            #[cfg(unix)]
+            db.mode(0o700);
             db.create(dir).map_err(|e| {
                 PatmatError::new(
                     ErrorCode::InternalError,
@@ -10161,7 +10189,9 @@ fn run_dsh_combination(
     let dsh_home = ws.root.join("dsh_home");
     {
         let mut db = DirBuilder::new();
-        db.recursive(true).mode(0o700);
+        db.recursive(true);
+        #[cfg(unix)]
+        db.mode(0o700);
         if let Err(e) = db.create(&dsh_home) {
             let _ = ws.remove(paths.uid);
             return CombinationReport {
@@ -11146,7 +11176,9 @@ impl DshSelftestEnv {
                 let hc = self.hc.as_mut().expect("hc env present");
                 for dir in [&hc.xdg_run, &hc.xdg_state, &hc.xdg_cfg] {
                     let mut db = DirBuilder::new();
-                    db.recursive(true).mode(0o700);
+                    db.recursive(true);
+                    #[cfg(unix)]
+                    db.mode(0o700);
                     db.create(dir).map_err(|e| {
                         PatmatError::new(
                             ErrorCode::InternalError,
@@ -11227,7 +11259,9 @@ impl DshSelftestEnv {
         let dsh_sub_home = self.dsh_home.join(full_name);
         let dsh_isolated_home = self.home_dir.join(full_name);
         let mut db = DirBuilder::new();
-        db.recursive(true).mode(0o700);
+        db.recursive(true);
+        #[cfg(unix)]
+        db.mode(0o700);
         let _ = db.create(&dsh_sub_home);
         let _ = db.create(&dsh_isolated_home);
         let (hc_session, hc_xdg_run, hc_xdg_state, hc_xdg_cfg) = match &self.hc {
@@ -12292,11 +12326,28 @@ fn run_cmd_with_timeout(
 }
 
 fn find_on_path(path_env: &str, name: &str) -> Option<PathBuf> {
-    for dir in path_env.split(':').filter(|s| !s.is_empty()) {
-        let cand = Path::new(dir).join(name);
-        if let Ok(meta) = fs::metadata(&cand) {
-            if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
-                return Some(cand);
+    for dir in std::env::split_paths(path_env) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        #[cfg(windows)]
+        let cands = [
+            dir.join(format!("{name}.exe")),
+            dir.join(format!("{name}.cmd")),
+            dir.join(format!("{name}.bat")),
+            dir.join(name),
+        ];
+        #[cfg(not(windows))]
+        let cands = [dir.join(name)];
+        for cand in cands {
+            if let Ok(meta) = fs::metadata(&cand) {
+                #[cfg(unix)]
+                let exec = meta.is_file() && (meta.permissions().mode() & 0o111) != 0;
+                #[cfg(not(unix))]
+                let exec = meta.is_file();
+                if exec {
+                    return Some(cand);
+                }
             }
         }
     }
@@ -12351,6 +12402,7 @@ fn embedded_build_revision() -> String {
 }
 
 fn socket_generation(path: &str) -> String {
+    #[cfg(unix)]
     if let Ok(meta) = fs::symlink_metadata(path) {
         if !meta.file_type().is_symlink() {
             return format!("sock:{}:{}", meta.dev(), meta.ino());
@@ -12364,20 +12416,21 @@ fn write_private_json<T: Serialize>(path: &Path, val: &T) -> std::io::Result<()>
         fs::create_dir_all(parent)?;
     }
     let bytes = serde_json::to_vec_pretty(val).map_err(std::io::Error::other)?;
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    let mut f = opts.open(path)?;
     f.write_all(&bytes)?;
     f.write_all(b"\n")?;
+    #[cfg(unix)]
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    #[cfg(windows)]
+    let _ = patmat::sys_windows::apply_owner_only_dacl(path);
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use patmat_core::envelope::SubjectSource;

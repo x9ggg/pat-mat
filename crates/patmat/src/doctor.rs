@@ -13,6 +13,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -274,9 +275,12 @@ fn check_install_layer(
 ) {
     // Rust runtime binary
     if let Some(bin) = rust_bin {
+        #[cfg(unix)]
         let exec_ok = fs::metadata(bin)
             .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
             .unwrap_or(false);
+        #[cfg(not(unix))]
+        let exec_ok = fs::metadata(bin).map(|m| m.is_file()).unwrap_or(false);
         if exec_ok {
             checks.push(
                 DoctorCheck::new(
@@ -2006,7 +2010,7 @@ fn check_daemon_layer(
             return None;
         }
         // Socket exists: try connecting without auto-starting.
-        match std::os::unix::net::UnixStream::connect(&paths.socket_path) {
+        match crate::sys::LocalIpcStream::connect(&paths.socket_path) {
             Err(e)
                 if matches!(
                     e.kind(),
@@ -2317,31 +2321,36 @@ fn inspect_runtime_paths_readonly(paths: &RuntimePaths) -> Result<(), PatmatErro
                 )
                 .with_stage("daemon"));
             }
-            if meta.uid() != paths.uid {
-                return Err(PatmatError::new(
-                    ErrorCode::AuthDenied,
-                    format!(
-                        "directory {} is owned by uid {}, expected {}",
-                        dir.display(),
-                        meta.uid(),
-                        paths.uid
-                    ),
-                )
-                .with_stage("daemon"));
+            #[cfg(unix)]
+            {
+                if meta.uid() != paths.uid {
+                    return Err(PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        format!(
+                            "directory {} is owned by uid {}, expected {}",
+                            dir.display(),
+                            meta.uid(),
+                            paths.uid
+                        ),
+                    )
+                    .with_stage("daemon"));
+                }
+                let mode = meta.permissions().mode() & 0o777;
+                if (mode & 0o077) != 0 {
+                    return Err(PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        format!(
+                            "directory {} has unsafe permissions {:04o}; expected 0700",
+                            dir.display(),
+                            mode
+                        ),
+                    )
+                    .with_stage("daemon")
+                    .with_next_step(format!("Run chmod 0700 \"{}\".", dir.display())));
+                }
             }
-            let mode = meta.permissions().mode() & 0o777;
-            if (mode & 0o077) != 0 {
-                return Err(PatmatError::new(
-                    ErrorCode::AuthDenied,
-                    format!(
-                        "directory {} has unsafe permissions {:04o}; expected 0700",
-                        dir.display(),
-                        mode
-                    ),
-                )
-                .with_stage("daemon")
-                .with_next_step(format!("Run chmod 0700 \"{}\".", dir.display())));
-            }
+            #[cfg(windows)]
+            patmat::sys_windows::verify_owner_only_path(dir, "daemon")?;
         }
     }
 
@@ -2356,6 +2365,7 @@ fn inspect_runtime_paths_readonly(paths: &RuntimePaths) -> Result<(), PatmatErro
             )
             .with_stage("daemon"));
         }
+        #[cfg(unix)]
         if meta.uid() != paths.uid {
             return Err(PatmatError::new(
                 ErrorCode::AuthDenied,
@@ -2368,6 +2378,8 @@ fn inspect_runtime_paths_readonly(paths: &RuntimePaths) -> Result<(), PatmatErro
             )
             .with_stage("daemon"));
         }
+        #[cfg(windows)]
+        patmat::sys_windows::verify_owner_only_path(&paths.socket_path, "daemon")?;
     }
 
     Ok(())
@@ -2631,7 +2643,14 @@ fn check_management_layer(
     if let Some(p) = paths {
         let cred_dir = p.state_dir.join("credentials");
         if let Ok(meta) = fs::symlink_metadata(&cred_dir) {
-            if meta.file_type().is_symlink() || (meta.permissions().mode() & 0o077) != 0 {
+            #[cfg(unix)]
+            let cred_unsafe = meta.file_type().is_symlink() || (meta.permissions().mode() & 0o077) != 0;
+            #[cfg(windows)]
+            let cred_unsafe = meta.file_type().is_symlink()
+                || patmat::sys_windows::verify_owner_only_path(&cred_dir, "auth").is_err();
+            #[cfg(not(any(unix, windows)))]
+            let cred_unsafe = meta.file_type().is_symlink();
+            if cred_unsafe {
                 checks.push(
                     DoctorCheck::new(
                         DoctorLayer::Management,
@@ -2725,11 +2744,30 @@ fn find_on_path(path_env: &str, name: &str) -> Option<PathBuf> {
 
 fn find_all_on_path(path_env: &str, name: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    for dir in path_env.split(':').filter(|s| !s.is_empty()) {
-        let cand = Path::new(dir).join(name);
-        if let Ok(meta) = fs::metadata(&cand) {
-            if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
-                out.push(cand);
+    for dir in std::env::split_paths(path_env) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        #[cfg(windows)]
+        let cands = [
+            dir.join(format!("{name}.exe")),
+            dir.join(format!("{name}.cmd")),
+            dir.join(format!("{name}.bat")),
+            dir.join(name),
+        ];
+        #[cfg(not(windows))]
+        let cands = [dir.join(name)];
+        for cand in cands {
+            if let Ok(meta) = fs::metadata(&cand) {
+                #[cfg(unix)]
+                let is_exec = meta.is_file() && (meta.permissions().mode() & 0o111) != 0;
+                #[cfg(not(unix))]
+                let is_exec = meta.is_file();
+                if is_exec {
+                    out.push(cand);
+                    #[cfg(windows)]
+                    break;
+                }
             }
         }
     }
@@ -2889,7 +2927,7 @@ fn extract_plist_string_value(xml: &str, key: &str) -> Option<String> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -2939,6 +2977,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn doctor_kimi_binary_lookup_respects_prod_dirs_aliases_and_test_isolation() {
         let tmp = tempfile::tempdir().unwrap();

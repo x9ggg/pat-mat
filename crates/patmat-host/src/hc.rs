@@ -2828,6 +2828,7 @@ mod tests {
         assert_ne!(after_restart.host_generation, from_discover.host_generation);
     }
 
+    #[cfg(unix)]
     #[test]
     fn hc_identify_caller_rejects_non_agent_and_deliver_handles_malformed_json_and_busy() {
         use std::os::unix::fs::PermissionsExt;
@@ -2910,6 +2911,7 @@ mod tests {
         assert_eq!(spawn_err.delivery, Some(DeliveryCertainty::Failed));
     }
 
+    #[cfg(unix)]
     #[test]
     fn f6_hc_deliver_final_check_rejects_replaced_incarnation_and_kind_with_zero_sends() {
         use std::os::unix::fs::PermissionsExt;
@@ -3027,6 +3029,7 @@ esac
         assert_eq!(sends.lines().count(), 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn p1_hc_stale_reported_and_status_app_rejects_reused_terminal_node_and_dsh() {
         use std::os::unix::fs::PermissionsExt;
@@ -3131,6 +3134,7 @@ esac
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn p1_hc_roster_snapshot_distinguishes_transient_shell_from_confirmed_exit() {
         use std::os::unix::fs::PermissionsExt;
@@ -3224,6 +3228,7 @@ esac
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn hc_spawn_immediate_exit_never_reads_or_leaks_screen_canary() {
         use std::os::unix::fs::PermissionsExt;
@@ -3313,6 +3318,7 @@ printf '{{}}\n'
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn hc_normalizes_error_status_to_blocked_and_supports_read_screen_and_interrupt() {
         use std::os::unix::fs::PermissionsExt;
@@ -3429,6 +3435,7 @@ printf '{{"ok":true,"result":{{}}}}\n'
         assert!(logged.contains("interrupt t_err --timeout 5 --json"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn hc_read_screen_omits_lines_for_visible_window_and_falls_back_on_scrollback_timeout() {
         use std::os::unix::fs::PermissionsExt;
@@ -3653,6 +3660,7 @@ printf '{{}}\n'
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn kimi_hc_aliases_truncated_titles_readonly_boundary_and_resolved_launch_path() {
         use std::os::unix::fs::PermissionsExt;
@@ -4119,6 +4127,7 @@ esac
         assert!(logged.contains("keys t9 esc --json"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn hc_steer_four_states_and_interrupt_turn_outcomes() {
         use std::os::unix::fs::PermissionsExt;
@@ -4244,6 +4253,7 @@ esac
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn x4_hc_error_passthrough_never_leaks_screen_canary_in_steer_deliver_or_classify() {
         use std::os::unix::fs::PermissionsExt;

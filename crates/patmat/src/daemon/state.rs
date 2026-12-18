@@ -1540,7 +1540,7 @@ mod tests {
             log_dir: dir.path().join("logs"),
             backups_dir: dir.path().join("backups"),
             credentials_dir: dir.path().join("credentials"),
-            uid: unsafe { libc::geteuid() },
+            uid: crate::paths::effective_uid(),
             test_mode: true,
         };
         let exec_env = HostExecEnv::resolve("/usr/bin:/bin", None, None, false);

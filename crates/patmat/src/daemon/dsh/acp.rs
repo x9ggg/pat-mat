@@ -1994,7 +1994,7 @@ fn mark_closed(shared: &Arc<AcpShared>, reason: &str) {
     shared.notify_listeners();
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::net::UnixStream;

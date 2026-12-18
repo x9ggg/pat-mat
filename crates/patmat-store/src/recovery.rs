@@ -14,6 +14,7 @@
 
 use std::collections::HashSet;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -80,6 +81,7 @@ impl TempSnapDir {
             let cand = base.join(format!("patmat-ro-snap-{pid}-{nanos}-{seq}"));
             match fs::create_dir(&cand) {
                 Ok(()) => {
+                    #[cfg(unix)]
                     fs::set_permissions(&cand, fs::Permissions::from_mode(0o700))?;
                     return Ok(Self { path: cand });
                 }
@@ -107,7 +109,14 @@ fn shm_sidecar_path(db_path: &Path) -> PathBuf {
 }
 
 fn effective_uid() -> u32 {
-    unsafe { libc::geteuid() }
+    #[cfg(unix)]
+    {
+        unsafe { libc::geteuid() }
+    }
+    #[cfg(not(unix))]
+    {
+        1
+    }
 }
 
 fn copy_regular_owned_file(
@@ -124,6 +133,7 @@ fn copy_regular_owned_file(
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Err(format!("refusing symlink or non-regular file {}", src.display()));
     }
+    #[cfg(unix)]
     if meta.uid() != expected_uid {
         return Err(format!(
             "{} is owned by uid {}, expected {expected_uid}",
@@ -131,6 +141,8 @@ fn copy_regular_owned_file(
             meta.uid()
         ));
     }
+    #[cfg(not(unix))]
+    let _ = expected_uid;
     if meta.len() > max_bytes {
         return Err(format!(
             "{} exceeds snapshot copy limit ({max_bytes} bytes)",
@@ -138,6 +150,7 @@ fn copy_regular_owned_file(
         ));
     }
     fs::copy(src, dst).map_err(|e| format!("copy {} failed: {e}", src.display()))?;
+    #[cfg(unix)]
     let _ = fs::set_permissions(dst, fs::Permissions::from_mode(0o600));
     Ok(true)
 }

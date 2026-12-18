@@ -44,10 +44,15 @@ pub use turns::{
 };
 
 use std::collections::BTreeSet;
+#[cfg(unix)]
 use std::ffi::{CStr, CString};
-use std::fs::{self, OpenOptions};
+#[cfg(unix)]
+use std::fs::OpenOptions;
+use std::fs;
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -545,6 +550,7 @@ impl Store {
                     format!("failed to create backup dir {}: {e}", backup_dir.display()),
                 )
             })?;
+            #[cfg(unix)]
             let _ = fs::set_permissions(&backup_dir, fs::Permissions::from_mode(0o700));
             let backup_path = backup_dir.join(format!("state-v{current_version}-{now_ms}.sqlite3"));
             create_online_backup(&conn, &backup_path)?;
@@ -5320,7 +5326,14 @@ impl Store {
                 format!("cannot inspect db metadata during credential recovery: {e}"),
             )
         })?;
-        self.reconcile_management_credentials_for_uid(credentials_dir, db_meta.uid())
+        #[cfg(unix)]
+        let expected_uid = db_meta.uid();
+        #[cfg(not(unix))]
+        let expected_uid = {
+            let _ = db_meta;
+            1u32
+        };
+        self.reconcile_management_credentials_for_uid(credentials_dir, expected_uid)
     }
 
     fn reconcile_management_credentials_for_uid(
@@ -7114,7 +7127,10 @@ fn run_integrity_checks(conn: &Connection) -> Result<(), PatmatError> {
 }
 
 fn set_private_mode(path: &Path) {
+    #[cfg(unix)]
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 fn tighten_sidecars(db_path: &Path) {
@@ -7217,11 +7233,227 @@ enum CredentialObservation {
     IoError(std::io::Error),
 }
 
+#[cfg(unix)]
 struct VerifiedCredentialsDir {
     file: fs::File,
     identity: (u64, u64),
 }
 
+#[cfg(not(unix))]
+struct VerifiedCredentialsDir {
+    file: PathBuf,
+    identity: (u64, u64),
+}
+
+#[cfg(not(unix))]
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+#[cfg(not(unix))]
+fn is_safe_single_component_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+}
+
+#[cfg(not(unix))]
+fn open_verified_credentials_dir(
+    credentials_dir: &Path,
+    _expected_uid: u32,
+) -> Result<Option<VerifiedCredentialsDir>, PatmatError> {
+    let dir_meta = match fs::symlink_metadata(credentials_dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(store_err(
+                ErrorCode::StoreFailure,
+                format!("cannot inspect credentials directory during recovery: {e}"),
+            ));
+        }
+    };
+    if is_reparse_or_symlink(&dir_meta) {
+        return Err(store_err(
+            ErrorCode::StoreFailure,
+            "refusing symlinked credentials directory during recovery",
+        ));
+    }
+    if !dir_meta.file_type().is_dir() {
+        return Err(store_err(
+            ErrorCode::StoreFailure,
+            "refusing non-directory credentials path during recovery",
+        ));
+    }
+    Ok(Some(VerifiedCredentialsDir {
+        file: credentials_dir.to_path_buf(),
+        identity: (0, 0),
+    }))
+}
+
+#[cfg(not(unix))]
+fn read_dir_entry_names_at(dir_path: &Path) -> Result<Vec<String>, std::io::Error> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(dir_path)? {
+        let entry = entry?;
+        if let Some(name) = entry.file_name().to_str() {
+            if name != "." && name != ".." {
+                names.push(name.to_string());
+            }
+        }
+    }
+    Ok(names)
+}
+
+#[cfg(not(unix))]
+fn read_safe_credential_hash_at(
+    dir_path: &Path,
+    name: &str,
+    _expected_uid: u32,
+) -> CredentialObservation {
+    if !is_safe_single_component_name(name) {
+        return CredentialObservation::UnsafeFile;
+    }
+    let full = dir_path.join(name);
+    let meta = match fs::symlink_metadata(&full) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return CredentialObservation::Missing;
+        }
+        Err(e) => return CredentialObservation::IoError(e),
+    };
+    if is_reparse_or_symlink(&meta) || !meta.file_type().is_file() {
+        return CredentialObservation::UnsafeFile;
+    }
+    if meta.len() > MAX_CREDENTIAL_FILE_BYTES {
+        return CredentialObservation::Malformed;
+    }
+    let file = match fs::File::open(&full) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return CredentialObservation::Missing;
+        }
+        Err(e) => return CredentialObservation::IoError(e),
+    };
+    let mut buf = Vec::new();
+    if let Err(e) = file
+        .take(MAX_CREDENTIAL_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+    {
+        return CredentialObservation::IoError(e);
+    }
+    if buf.len() as u64 > MAX_CREDENTIAL_FILE_BYTES {
+        return CredentialObservation::Malformed;
+    }
+    let Ok(raw) = std::str::from_utf8(&buf) else {
+        return CredentialObservation::Malformed;
+    };
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if !is_valid_credential_hex_token(trimmed) {
+        return CredentialObservation::Malformed;
+    }
+    CredentialObservation::Valid(sha256_bytes(trimmed.as_bytes()))
+}
+
+#[cfg(not(unix))]
+fn remove_safe_regular_file_at(
+    dir_path: &Path,
+    _expected_dir_identity: (u64, u64),
+    name: &str,
+    _expected_uid: u32,
+    label: &str,
+) -> Result<bool, PatmatError> {
+    if !is_safe_single_component_name(name) {
+        return Err(store_err(
+            ErrorCode::StoreFailure,
+            format!("refusing unsafe {label} name during credential recovery"),
+        ));
+    }
+    let full = dir_path.join(name);
+    let meta = match fs::symlink_metadata(&full) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(store_err(
+                ErrorCode::StoreFailure,
+                format!("cannot inspect {label} during credential recovery: {e}"),
+            ));
+        }
+    };
+    if is_reparse_or_symlink(&meta) || !meta.file_type().is_file() {
+        return Err(store_err(
+            ErrorCode::StoreFailure,
+            format!("refusing unsafe {label} during credential recovery"),
+        ));
+    }
+    match fs::remove_file(&full) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(store_err(
+            ErrorCode::StoreFailure,
+            format!("failed to remove {label} during credential recovery: {e}"),
+        )),
+    }
+}
+
+#[cfg(not(unix))]
+fn restore_private_prev_to_token_at(
+    dir_path: &Path,
+    _expected_dir_identity: (u64, u64),
+    prev_name: &str,
+    token_name: &str,
+    _expected_uid: u32,
+    client_id: &str,
+) -> Result<(), PatmatError> {
+    if !is_safe_single_component_name(prev_name) || !is_safe_single_component_name(token_name) {
+        return Err(store_err(
+            ErrorCode::StoreFailure,
+            format!("refusing unsafe credential name for client {client_id} during recovery"),
+        ));
+    }
+    let prev_full = dir_path.join(prev_name);
+    let token_full = dir_path.join(token_name);
+    let prev_meta = fs::symlink_metadata(&prev_full).map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!("cannot inspect credential backup for client {client_id}: {e}"),
+        )
+    })?;
+    if is_reparse_or_symlink(&prev_meta) || !prev_meta.file_type().is_file() {
+        return Err(store_err(
+            ErrorCode::StoreFailure,
+            format!("refusing unsafe credential backup for client {client_id}"),
+        ));
+    }
+    if let Ok(tok_meta) = fs::symlink_metadata(&token_full) {
+        if is_reparse_or_symlink(&tok_meta) || !tok_meta.file_type().is_file() {
+            return Err(store_err(
+                ErrorCode::StoreFailure,
+                format!("refusing to overwrite unsafe credential file for client {client_id}"),
+            ));
+        }
+        let _ = fs::remove_file(&token_full);
+    }
+    fs::rename(&prev_full, &token_full).map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!("failed to restore credential file for client {client_id}: {e}"),
+        )
+    })
+}
+
+#[cfg(unix)]
 fn open_verified_credentials_dir(
     credentials_dir: &Path,
     expected_uid: u32,
@@ -7308,6 +7540,7 @@ fn open_verified_credentials_dir(
     }))
 }
 
+#[cfg(unix)]
 fn verify_credentials_dir_fd(
     dir_file: &fs::File,
     expected_uid: u32,
@@ -7337,6 +7570,7 @@ fn verify_credentials_dir_fd(
     Ok(())
 }
 
+#[cfg(unix)]
 fn single_component_cstring(name: &str) -> Result<CString, std::io::Error> {
     if name.is_empty()
         || name == "."
@@ -7357,14 +7591,17 @@ fn single_component_cstring(name: &str) -> Result<CString, std::io::Error> {
     })
 }
 
+#[cfg(unix)]
 fn stat_is_regular(st: &libc::stat) -> bool {
     (st.st_mode & libc::S_IFMT) == libc::S_IFREG
 }
 
+#[cfg(unix)]
 fn stat_is_symlink(st: &libc::stat) -> bool {
     (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
 }
 
+#[cfg(unix)]
 #[allow(clippy::unnecessary_cast)]
 fn stat_perm_mode(st: &libc::stat) -> u32 {
     (st.st_mode as u32) & 0o777
@@ -7393,8 +7630,10 @@ fn clear_errno() {
     }
 }
 
+#[cfg(unix)]
 struct OwnedDirStream(*mut libc::DIR);
 
+#[cfg(unix)]
 impl Drop for OwnedDirStream {
     fn drop(&mut self) {
         // SAFETY: `self.0` was returned non-null by `fdopendir` and is closed exactly once here.
@@ -7404,6 +7643,7 @@ impl Drop for OwnedDirStream {
     }
 }
 
+#[cfg(unix)]
 fn read_dir_entry_names_at(dir_file: &fs::File) -> Result<Vec<String>, std::io::Error> {
     // SAFETY: `dir_file` is an open directory FD borrowed for the call duration.
     let dup_fd = unsafe { libc::fcntl(dir_file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
@@ -7455,6 +7695,7 @@ fn read_dir_entry_names_at(dir_file: &fs::File) -> Result<Vec<String>, std::io::
     Ok(names)
 }
 
+#[cfg(unix)]
 fn fstatat_nofollow(dir_file: &fs::File, name: &str) -> Result<libc::stat, std::io::Error> {
     let c_name = single_component_cstring(name)?;
     let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
@@ -7476,6 +7717,7 @@ fn fstatat_nofollow(dir_file: &fs::File, name: &str) -> Result<libc::stat, std::
     Ok(unsafe { st.assume_init() })
 }
 
+#[cfg(unix)]
 fn fstat_file(file: &fs::File) -> Result<libc::stat, std::io::Error> {
     let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
     // SAFETY: `file` is an open FD borrowed for the call duration and `st` points to writable
@@ -7488,6 +7730,7 @@ fn fstat_file(file: &fs::File) -> Result<libc::stat, std::io::Error> {
     Ok(unsafe { st.assume_init() })
 }
 
+#[cfg(unix)]
 fn openat_readonly_nofollow_nonblock(
     dir_file: &fs::File,
     name: &str,
@@ -7511,6 +7754,7 @@ fn openat_readonly_nofollow_nonblock(
     }
 }
 
+#[cfg(unix)]
 fn unlinkat_file(dir_file: &fs::File, name: &str) -> Result<(), std::io::Error> {
     let c_name = single_component_cstring(name)?;
     // SAFETY: `dir_file` is an open directory FD borrowed for the call duration and `c_name` is a
@@ -7522,6 +7766,7 @@ fn unlinkat_file(dir_file: &fs::File, name: &str) -> Result<(), std::io::Error> 
     Ok(())
 }
 
+#[cfg(unix)]
 fn renameat_in_dir(
     dir_file: &fs::File,
     from_name: &str,
@@ -7564,6 +7809,7 @@ fn emit_credential_recovery_anomaly(
     });
 }
 
+#[cfg(unix)]
 fn read_safe_credential_hash_at(
     dir_file: &fs::File,
     name: &str,
@@ -7634,6 +7880,7 @@ fn read_safe_credential_hash_at(
     CredentialObservation::Valid(sha256_bytes(trimmed.as_bytes()))
 }
 
+#[cfg(unix)]
 fn remove_safe_regular_file_at(
     dir_file: &fs::File,
     expected_dir_identity: (u64, u64),
@@ -7671,6 +7918,7 @@ fn remove_safe_regular_file_at(
     }
 }
 
+#[cfg(unix)]
 fn ensure_safe_target_for_replace_at(
     dir_file: &fs::File,
     name: &str,
@@ -7697,6 +7945,7 @@ fn ensure_safe_target_for_replace_at(
     }
 }
 
+#[cfg(unix)]
 fn restore_private_prev_to_token_at(
     dir_file: &fs::File,
     expected_dir_identity: (u64, u64),
@@ -7807,7 +8056,7 @@ fn store_err(code: ErrorCode, msg: impl Into<String>) -> PatmatError {
     PatmatError::new(code, msg).with_stage("store")
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
