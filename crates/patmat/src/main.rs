@@ -13,6 +13,7 @@ mod paths;
 mod selftest;
 mod service;
 mod service_linux;
+mod service_macos;
 mod sys;
 mod sys_linux;
 
