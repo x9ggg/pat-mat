@@ -86,7 +86,7 @@ The following Issue #51 acceptance criteria **CANNOT** be verified on `macos-arm
 
 ## Final Host Verification Command Log
 
-- **Integration Base Synced**: `phase3-integration` (`f13d9077815a523504341af5b0d574c419e7866d`, including `#50` Linux x64/arm64) merged cleanly into `phase3/issue-51` with macOS, Linux, and Windows platform hooks preserved side-by-side.
+- **Integration Base Synced**: `phase3-integration` (`ede95ffc4dc4deca80b03cef1a838790bc4a178a`, including `#49` macOS arm64 and `#50` Linux x64/arm64) merged cleanly into `phase3/issue-51` with macOS, Linux, and Windows platform hooks preserved side-by-side.
 - **Formatting**: `rustfmt --edition 2024 --check crates/patmat/src/{sys_windows,transport_windows,windows_auth,service_windows}.rs crates/patmat/tests/windows_platform_integration.rs` -> PASS
 - **Lint (all-features)**: `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` -> PASS (0 warnings)
 - **Lint (default features)**: `cargo clippy --workspace --all-targets --locked -- -D warnings` -> PASS (0 warnings)

@@ -1191,7 +1191,7 @@ cmd_install() {
         --dry-run) dry_run=1; continue ;;
         --json) want_json=1; continue ;;
         --no-login-autostart | --pause-old-queue) continue ;;
-        --desktop | --target | --expected-version | --archive | --checksums) expect_val=1; continue ;;
+        --desktop | --desktop-app | --desktop-scope | --target | --expected-version | --archive | --checksums) expect_val=1; continue ;;
         --verify-bundle) verify_bundle=1; expect_val=1; continue ;;
         -h | --help) want_help=1; continue ;;
       esac
@@ -1226,7 +1226,9 @@ rows, and Herdr app cards mod (preserves ~/.config/patmat/ presets, long-term ca
 Options:
   --dry-run             Zero-write preview before building or modifying any files
   --no-login-autostart  Disable login auto-start in service plan (keep on-demand start)
-  --desktop ID          Select desktop client(s) for registration/auth steps (repeatable)
+  --desktop ID          Select desktop client(s) for selective auth & config setup (repeatable)
+  --desktop-app ID=PATH Optional absolute .app bundle path override for a desktop client
+  --desktop-scope SCOPE Optional desktop pairing scope (`legacy_basic` or `full`)
   --pause-old-queue     Arm pre-reinstall old-queue pause gate
   --verify-bundle DIR   Strictly read-only 6-point verification of a staged release bundle
   --json                Emit structured JSON output

@@ -15,6 +15,7 @@ mod selftest;
 mod service;
 #[cfg(unix)]
 mod service_linux;
+mod service_macos;
 mod sys;
 #[cfg(unix)]
 mod sys_linux;

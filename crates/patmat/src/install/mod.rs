@@ -10,10 +10,12 @@
 
 pub mod bundle;
 pub mod config;
+pub mod desktop_setup;
 pub mod fs_safe;
 pub mod manifest;
 pub mod plan;
 
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -49,6 +51,9 @@ use crate::install::plan::{
 };
 use crate::paths::effective_uid;
 use crate::service::QueueResumeGateStore;
+use crate::service_macos::{
+    MacosLaunchdServiceManager, select_launchctl_runner, validate_launchd_plist,
+};
 use crate::sys::now_utc_ms;
 use patmat::desktop::profile_for_client;
 
@@ -60,6 +65,8 @@ struct InstallCliArgs {
     help: bool,
     include_login_autostart: bool,
     selected_desktops: Vec<String>,
+    desktop_app_overrides: HashMap<String, PathBuf>,
+    desktop_scope: Option<patmat_proto::ManagementScope>,
     pause_old_queue: bool,
     continue_with_active_work: bool,
     check_active_work: bool,
@@ -81,6 +88,8 @@ impl Default for InstallCliArgs {
             help: false,
             include_login_autostart: true,
             selected_desktops: Vec::new(),
+            desktop_app_overrides: HashMap::new(),
+            desktop_scope: None,
             pause_old_queue: false,
             continue_with_active_work: false,
             check_active_work: false,
@@ -150,6 +159,63 @@ fn parse_install_cli_args(cmd: &str, args: &[String]) -> Result<InstallCliArgs, 
                     if !parsed.selected_desktops.iter().any(|s| s == val) {
                         parsed.selected_desktops.push(val.clone());
                     }
+                    i += 2;
+                    continue;
+                }
+                "--desktop-app" if cmd == "install" => {
+                    let Some(val) = args.get(i + 1) else {
+                        return Err(PatmatError::new(
+                            ErrorCode::Usage,
+                            "install: --desktop-app requires <client-id>=<absolute-app-path>",
+                        ));
+                    };
+                    let Some((cid, app_path)) = val.split_once('=') else {
+                        return Err(PatmatError::new(
+                            ErrorCode::Usage,
+                            format!(
+                                "install: invalid --desktop-app '{val}' (expected <client-id>=<absolute-app-path>)"
+                            ),
+                        ));
+                    };
+                    if profile_for_client(cid).is_none() {
+                        return Err(PatmatError::new(
+                            ErrorCode::Usage,
+                            format!("install: unsupported desktop client '{cid}' in --desktop-app"),
+                        ));
+                    }
+                    let path = PathBuf::from(app_path);
+                    if !path.is_absolute() {
+                        return Err(PatmatError::new(
+                            ErrorCode::Usage,
+                            format!(
+                                "install: --desktop-app path for '{cid}' must be absolute: {app_path}"
+                            ),
+                        ));
+                    }
+                    parsed.desktop_app_overrides.insert(cid.to_string(), path);
+                    i += 2;
+                    continue;
+                }
+                "--desktop-scope" if cmd == "install" => {
+                    let Some(val) = args.get(i + 1) else {
+                        return Err(PatmatError::new(
+                            ErrorCode::Usage,
+                            "install: --desktop-scope requires `legacy_basic` or `full`",
+                        ));
+                    };
+                    let scope = match val.as_str() {
+                        "legacy_basic" | "legacy" => patmat_proto::ManagementScope::LegacyBasic,
+                        "full" => patmat_proto::ManagementScope::Full,
+                        other => {
+                            return Err(PatmatError::new(
+                                ErrorCode::Usage,
+                                format!(
+                                    "install: invalid --desktop-scope '{other}' (expected legacy_basic or full)"
+                                ),
+                            ));
+                        }
+                    };
+                    parsed.desktop_scope = Some(scope);
                     i += 2;
                     continue;
                 }
@@ -329,7 +395,9 @@ fn print_install_help(cmd: &str) {
              Options:\n  \
                --dry-run              Zero-write preview of files, service plan, 4-desktop plan, permissions, and conflicts\n  \
                --no-login-autostart   Keep on-demand service only (disable login auto-start in service plan)\n  \
-               --desktop ID           Select desktop client(s) for registration/auth steps (repeatable)\n  \
+               --desktop ID           Select desktop client(s) for selective auth & config setup (repeatable)\n  \
+               --desktop-app ID=PATH  Optional absolute .app bundle path override for a desktop client\n  \
+               --desktop-scope SCOPE  Optional desktop pairing scope (`legacy_basic` or `full`)\n  \
                --pause-old-queue      Arm pre-reinstall old-queue pause gate (awaits explicit user confirmation)\n  \
                --verify-bundle DIR    Strictly read-only 6-point verification of a staged prebuilt release bundle\n  \
                --json                 Emit structured JSON output\n  \
@@ -515,6 +583,8 @@ fn run_install_or_uninstall(mode: &str, args: &[String]) -> i32 {
             &InstallPlanOptions {
                 include_login_autostart: parsed.include_login_autostart,
                 selected_desktop_clients: parsed.selected_desktops.clone(),
+                desktop_app_overrides: parsed.desktop_app_overrides.clone(),
+                desktop_scope: parsed.desktop_scope,
                 pause_old_queue: parsed.pause_old_queue,
             },
         )
@@ -2023,6 +2093,286 @@ pub fn apply_execution_plan(
                     }
                 }
             }
+            PlannedOp::InstallMacosLaunchdService {
+                id,
+                unit_path,
+                enable_login_autostart,
+                snapshot,
+                new_bytes,
+                changed,
+                preserve_user_modified,
+                preserve_reason,
+                adopt_legacy_ownership,
+            } => {
+                ensure_header(
+                    &Some("macOS launchd service".to_string()),
+                    &mut current_header,
+                    &mut printed_patmat_command_header,
+                    &mut output_lines,
+                );
+                if *preserve_user_modified {
+                    output_lines.push(format!(
+                        "  preserved  {}",
+                        preserve_reason.as_deref().unwrap_or("user-modified plist")
+                    ));
+                } else {
+                    let mut bak_path_opt = manifest
+                        .find_entry(id)
+                        .and_then(|e| e.backup_path.clone());
+                    let new_sha = if *changed {
+                        let bak_rec = if snapshot.existed {
+                            match backups.backup_snapshot(snapshot, "com.patmat.daemon.plist") {
+                                Ok(rec) => Some(rec),
+                                Err(e) => {
+                                    return Err(build_failure(
+                                        env,
+                                        &mode,
+                                        id,
+                                        Some(unit_path),
+                                        format!("backup failed before writing launchd plist: {e}"),
+                                        &backups,
+                                        &applied_steps,
+                                        pending_after(),
+                                        &mut manifest,
+                                        is_install,
+                                        output_lines,
+                                    ));
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(ref mut hook) = before_write_hook {
+                            hook(unit_path);
+                        }
+                        let verified = match atomic_write_verified(
+                            snapshot,
+                            new_bytes,
+                            0o644,
+                            validate_launchd_plist,
+                        ) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                return Err(build_failure(
+                                    env,
+                                    &mode,
+                                    id,
+                                    Some(unit_path),
+                                    format!("failed to write launchd plist: {e}"),
+                                    &backups,
+                                    &applied_steps,
+                                    pending_after(),
+                                    &mut manifest,
+                                    is_install,
+                                    output_lines,
+                                ));
+                            }
+                        };
+                        let (restore_hint, bak_str) = if let Some(ref bak) = bak_rec {
+                            (
+                                format!(
+                                    "cp \"{}\" \"{}\" && chmod {:04o} \"{}\"",
+                                    bak.backup_path,
+                                    verified.real_target.display(),
+                                    bak.original_mode & 0o777,
+                                    verified.real_target.display()
+                                ),
+                                Some(bak.backup_path.clone()),
+                            )
+                        } else {
+                            (
+                                format!("rm -f \"{}\"", verified.real_target.display()),
+                                None,
+                            )
+                        };
+                        bak_path_opt = bak_str.clone();
+                        applied_steps.push(AppliedStep {
+                            step: id.clone(),
+                            action: if snapshot.existed {
+                                "update_launchd_plist".to_string()
+                            } else {
+                                "create_launchd_plist".to_string()
+                            },
+                            path: unit_path.to_string_lossy().into_owned(),
+                            real_target: Some(verified.real_target.to_string_lossy().into_owned()),
+                            backup_path: bak_str,
+                            restore_hint,
+                        });
+                        output_lines.push(format!(
+                            "  {}  {} (RunAtLoad={}, KeepAlive.SuccessfulExit=false)",
+                            if snapshot.existed { "updated  " } else { "installed" },
+                            unit_path.display(),
+                            enable_login_autostart
+                        ));
+                        verified.new_sha256
+                    } else {
+                        output_lines.push(format!(
+                            "  unchanged  {} (RunAtLoad={})",
+                            unit_path.display(),
+                            enable_login_autostart
+                        ));
+                        snapshot
+                            .orig_sha256
+                            .clone()
+                            .unwrap_or_else(|| crate::install::config::sha256_hex(new_bytes))
+                    };
+
+                    let prev_own = manifest
+                        .find_entry(id)
+                        .filter(|e| manifest_entry_matches(e, EntryKind::ServiceUnit, unit_path))
+                        .map(|e| e.ownership);
+                    let ownership = match prev_own {
+                        Some(EntryOwnership::Created) => EntryOwnership::Created,
+                        _ if !snapshot.existed || *adopt_legacy_ownership => {
+                            EntryOwnership::Created
+                        }
+                        _ => EntryOwnership::Modified,
+                    };
+                    manifest.upsert_entry(ManifestEntry {
+                        id: id.clone(),
+                        kind: EntryKind::ServiceUnit,
+                        component: "service".to_string(),
+                        path: unit_path.to_string_lossy().into_owned(),
+                        target: None,
+                        ownership,
+                        managed_section: Some(crate::service_macos::LAUNCHD_LABEL.to_string()),
+                        content_sha256: Some(new_sha),
+                        section_sha256: None,
+                        preexisting: snapshot.existed && !*adopt_legacy_ownership,
+                        backup_path: bak_path_opt,
+                        updated_at: now_rfc.clone(),
+                    });
+
+                    let uid = effective_uid();
+                    let runner = select_launchctl_runner(unit_path, uid);
+                    let mgr = MacosLaunchdServiceManager::new(runner);
+                    let report =
+                        mgr.register_installed_unit(uid, unit_path, *enable_login_autostart);
+                    if let Some(ref w) = report.warning {
+                        if report.runner_kind != "noop_sandbox" {
+                            output_lines.push(format!("  note       {w}"));
+                        }
+                    } else {
+                        output_lines.push(format!(
+                            "  registered {} in {} via {}",
+                            report.service_target, report.domain, report.runner_kind
+                        ));
+                    }
+                }
+            }
+
+            PlannedOp::UninstallMacosLaunchdService {
+                id,
+                unit_path,
+                snapshot,
+                remove_file,
+                preserve_reason,
+            } => {
+                ensure_header(
+                    &Some("macOS launchd service".to_string()),
+                    &mut current_header,
+                    &mut printed_patmat_command_header,
+                    &mut output_lines,
+                );
+                let uid = effective_uid();
+                let runner = select_launchctl_runner(unit_path, uid);
+                let mgr = MacosLaunchdServiceManager::new(runner);
+                let report = mgr.unregister_unit(uid, unit_path);
+                if report.runner_kind != "noop_sandbox" {
+                    output_lines.push(format!(
+                        "  unloaded   {} from {} via {}",
+                        report.service_target, report.domain, report.runner_kind
+                    ));
+                }
+                if *remove_file {
+                    if let Some(snap) = snapshot {
+                        let bak_rec = match backups.backup_snapshot(snap, "com.patmat.daemon.plist")
+                        {
+                            Ok(r) => Some(r),
+                            Err(e) => {
+                                return Err(build_failure(
+                                    env,
+                                    &mode,
+                                    id,
+                                    Some(unit_path),
+                                    format!("backup failed before removing launchd plist: {e}"),
+                                    &backups,
+                                    &applied_steps,
+                                    pending_after(),
+                                    &mut manifest,
+                                    is_install,
+                                    output_lines,
+                                ));
+                            }
+                        };
+                        if let Err(e) = verify_no_concurrent_change(snap) {
+                            return Err(build_failure(
+                                env,
+                                &mode,
+                                id,
+                                Some(unit_path),
+                                e.to_string(),
+                                &backups,
+                                &applied_steps,
+                                pending_after(),
+                                &mut manifest,
+                                is_install,
+                                output_lines,
+                            ));
+                        }
+                        if let Err(e) = fs::remove_file(unit_path) {
+                            if e.kind() != std::io::ErrorKind::NotFound {
+                                return Err(build_failure(
+                                    env,
+                                    &mode,
+                                    id,
+                                    Some(unit_path),
+                                    format!("failed to remove {}: {e}", unit_path.display()),
+                                    &backups,
+                                    &applied_steps,
+                                    pending_after(),
+                                    &mut manifest,
+                                    is_install,
+                                    output_lines,
+                                ));
+                            }
+                        }
+                        let (restore_hint, bak_str) = if let Some(ref bak) = bak_rec {
+                            (
+                                format!(
+                                    "cp \"{}\" \"{}\" && chmod {:04o} \"{}\"",
+                                    bak.backup_path,
+                                    unit_path.display(),
+                                    bak.original_mode & 0o777,
+                                    unit_path.display()
+                                ),
+                                Some(bak.backup_path.clone()),
+                            )
+                        } else {
+                            (
+                                format!(
+                                    "reinstall via `patmat install` to recreate {}",
+                                    unit_path.display()
+                                ),
+                                None,
+                            )
+                        };
+                        applied_steps.push(AppliedStep {
+                            step: id.clone(),
+                            action: "remove_launchd_plist".to_string(),
+                            path: unit_path.to_string_lossy().into_owned(),
+                            real_target: None,
+                            backup_path: bak_str,
+                            restore_hint,
+                        });
+                        manifest.remove_entry(id);
+                        output_lines.push(format!("  removed    {}", unit_path.display()));
+                    }
+                } else if let Some(reason) = preserve_reason {
+                    output_lines.push(format!("  preserved  {reason}"));
+                }
+            }
+
             #[cfg(target_os = "linux")]
             PlannedOp::InstallLinuxSystemdUnit {
                 unit_path,
@@ -2105,7 +2455,7 @@ pub fn apply_execution_plan(
                                 section_sha256: None,
                                 preexisting: false,
                                 backup_path: None,
-                                updated_at: now_rfc,
+                                updated_at: now_rfc.clone(),
                             });
                         }
                         Err(err) => {
@@ -2126,6 +2476,7 @@ pub fn apply_execution_plan(
                     }
                 }
             }
+
             #[cfg(target_os = "linux")]
             PlannedOp::RemoveLinuxSystemdUnit {
                 unit_path,
@@ -2208,6 +2559,129 @@ pub fn apply_execution_plan(
                     }
                 }
             }
+
+            PlannedOp::SetupDesktopClient {
+                client_id,
+                display_name,
+                detected_app_path,
+                requested_scope,
+                executable_path,
+                strategy,
+            } => {
+                ensure_header(
+                    &Some(format!("desktop ({client_id})")),
+                    &mut current_header,
+                    &mut printed_patmat_command_header,
+                    &mut output_lines,
+                );
+                match crate::install::desktop_setup::apply_selected_desktop_setup(
+                    env,
+                    client_id,
+                    display_name,
+                    detected_app_path.as_deref(),
+                    *requested_scope,
+                    executable_path,
+                    *strategy,
+                    &mut backups,
+                    &mut manifest,
+                    &now_rfc,
+                ) {
+                    Ok(outcome) => {
+                        output_lines.extend(outcome.output_lines);
+                        if let Some(step) = outcome.applied_step {
+                            applied_steps.push(step);
+                        }
+                        if let Some(dc) = exec_plan
+                            .plan
+                            .desktop_clients
+                            .iter_mut()
+                            .find(|d| d.client_id == *client_id)
+                        {
+                            dc.status = outcome.updated_status;
+                            dc.pairing_state = outcome.updated_pairing;
+                            if let Some(iso) = outcome.isolation_proven {
+                                dc.shared_cli_isolation_proven = Some(iso);
+                            }
+                            dc.credentials_written_to_config = false;
+                        }
+                        if let Some(warn) = outcome.warning {
+                            exec_plan.plan.conflicts.push(ConflictItem {
+                                component: format!("desktop:{client_id}"),
+                                kind: "desktop_setup_pending".to_string(),
+                                severity: "warn".to_string(),
+                                path: detected_app_path
+                                    .as_ref()
+                                    .map(|p| p.to_string_lossy().into_owned()),
+                                actual_source: None,
+                                actual_version: None,
+                                expected_source: None,
+                                expected_version: None,
+                                message: warn,
+                                next_step: Some(format!(
+                                    "Inspect `patmat manage desktop-plan` and retry `patmat install --desktop {client_id}` once ready."
+                                )),
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        return Err(build_failure(
+                            env,
+                            &mode,
+                            &format!("desktop:{client_id}"),
+                            detected_app_path.as_deref(),
+                            e,
+                            &backups,
+                            &applied_steps,
+                            pending_after(),
+                            &mut manifest,
+                            is_install,
+                            output_lines,
+                        ));
+                    }
+                }
+            }
+
+            PlannedOp::RemoveDesktopConfig {
+                client_id,
+                expected_section_sha,
+            } => {
+                ensure_header(
+                    &Some(format!("desktop ({client_id})")),
+                    &mut current_header,
+                    &mut printed_patmat_command_header,
+                    &mut output_lines,
+                );
+                match crate::install::desktop_setup::remove_managed_desktop_config_entry(
+                    env,
+                    client_id,
+                    expected_section_sha.as_deref(),
+                    &mut backups,
+                    &mut manifest,
+                ) {
+                    Ok((step_opt, lines)) => {
+                        output_lines.extend(lines);
+                        if let Some(step) = step_opt {
+                            applied_steps.push(step);
+                        }
+                    }
+                    Err(e) => {
+                        return Err(build_failure(
+                            env,
+                            &mode,
+                            &format!("desktop:{client_id}"),
+                            None,
+                            e,
+                            &backups,
+                            &applied_steps,
+                            pending_after(),
+                            &mut manifest,
+                            is_install,
+                            output_lines,
+                        ));
+                    }
+                }
+            }
+
             PlannedOp::PurgePersonalData {
                 config_dir,
                 state_dir,
@@ -2721,6 +3195,12 @@ fn describe_op(op: &PlannedOp) -> String {
         }
         PlannedOp::RecordNoop { id, path, .. } => format!("{id} (noop {})", path.display()),
         PlannedOp::PrintNote { message, .. } => format!("note ({})", message.trim()),
+        PlannedOp::InstallMacosLaunchdService { id, unit_path, .. } => {
+            format!("{id} (install launchd plist {})", unit_path.display())
+        }
+        PlannedOp::UninstallMacosLaunchdService { id, unit_path, .. } => {
+            format!("{id} (uninstall launchd plist {})", unit_path.display())
+        }
         #[cfg(target_os = "linux")]
         PlannedOp::InstallLinuxSystemdUnit { unit_path, .. } => {
             format!("service:systemd_user (install {})", unit_path.display())
@@ -2728,6 +3208,12 @@ fn describe_op(op: &PlannedOp) -> String {
         #[cfg(target_os = "linux")]
         PlannedOp::RemoveLinuxSystemdUnit { unit_path, .. } => {
             format!("service:systemd_user (remove {})", unit_path.display())
+        }
+        PlannedOp::SetupDesktopClient { client_id, .. } => {
+            format!("desktop:{client_id} (selective desktop setup)")
+        }
+        PlannedOp::RemoveDesktopConfig { client_id, .. } => {
+            format!("desktop:{client_id} (remove managed patmat-manage entry)")
         }
         PlannedOp::PurgePersonalData {
             config_dir,
