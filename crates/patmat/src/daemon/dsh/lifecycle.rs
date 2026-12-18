@@ -185,6 +185,7 @@ const WORKER_IDLE_GRACE: Duration = Duration::from_secs(2);
 const OFFICIAL_DEEPSEEK_ISSUER: &str = "https://platform.deepseek.com";
 const MAX_CREDENTIALS_FILE_BYTES: u64 = 256 * 1024;
 const MAX_CRED_PIPE_BYTES: usize = 4096;
+#[cfg(unix)]
 const CREDENTIAL_PIPE_CHILD_FD: i32 = 3;
 
 /// In-memory secret string that overwrites its buffer with zeros on drop and never prints its
@@ -2227,7 +2228,10 @@ impl DshManager {
             .with_stage("dsh")
         })?;
         let got_token = hello_val.get("token").and_then(Value::as_str).unwrap_or("");
-        if got_token != attach_token {
+        if !patmat_core::transport::constant_time_eq_bytes(
+            got_token.as_bytes(),
+            attach_token.as_bytes(),
+        ) {
             let _ = writeln!(writer, "{{\"ok\":false,\"error\":\"invalid_token\"}}");
             let _ = writer.flush();
             return Err(PatmatError::new(
@@ -3149,8 +3153,11 @@ impl DshManager {
             )
             .with_stage(stage)
         })?;
-        if hello_val.get("token").and_then(Value::as_str).unwrap_or("") != attach_token
-            || hello_val.get("wrapper_pid").and_then(Value::as_u64) != Some(wrapper_pid as u64)
+        let got_token = hello_val.get("token").and_then(Value::as_str).unwrap_or("");
+        if !patmat_core::transport::constant_time_eq_bytes(
+            got_token.as_bytes(),
+            attach_token.as_bytes(),
+        ) || hello_val.get("wrapper_pid").and_then(Value::as_u64) != Some(wrapper_pid as u64)
         {
             let _ = writeln!(writer, "{{\"ok\":false,\"error\":\"auth_failed\"}}");
             let _ = writer.flush();
@@ -7511,13 +7518,12 @@ pub fn run_dsh_bridge_cli(args: &[String]) -> i32 {
                 .to_string_lossy()
                 .into_owned()
         });
-    let allowed_path = ack
-        .get("path")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| std::env::var("PATH").ok().filter(|s| !s.is_empty()))
-        .unwrap_or_else(|| "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin".to_string());
+    let env_path = std::env::var_os("PATH");
+    let allowed_path = resolve_dsh_bridge_allowed_path(
+        ack.get("path").and_then(Value::as_str),
+        env_path.as_deref(),
+        cfg!(windows),
+    );
     let mut deepseek_api_key = ack
         .get("deepseek_api_key")
         .and_then(Value::as_str)
@@ -7575,25 +7581,35 @@ pub fn run_dsh_bridge_cli(args: &[String]) -> i32 {
     }
 
     // 3. Spawn `dsh --profile acp` with strictly allowlisted argv, `env_clear()` + explicit
-    //    environment allowlist (Codex ruling #184 §1.1), isolated `DSH_HOME`/`HOME`/`TMPDIR`,
-    //    and optional private inherited pipe FD for in-memory read-only account credentials.
+    //    environment allowlist (Codex ruling #184 §1.1), isolated `DSH_HOME`/`HOME`/`TMPDIR`
+    //    (plus isolated `USERPROFILE`/`TEMP`/`TMP`/`APPDATA`/`LOCALAPPDATA` and minimal system
+    //    allowlist on Windows), and optional private inherited pipe FD for in-memory read-only
+    //    account credentials.
+    #[cfg(windows)]
+    {
+        let (isolated_appdata_root, isolated_appdata, isolated_localappdata) =
+            dsh_bridge_isolated_appdata_dirs(&isolated_home);
+        let mut db = DirBuilder::new();
+        db.recursive(true);
+        let _ = db.create(&isolated_appdata);
+        let _ = db.create(&isolated_localappdata);
+        let _ = patmat::sys_windows::apply_owner_only_dacl(&isolated_appdata_root);
+        let _ = patmat::sys_windows::apply_owner_only_dacl(&isolated_appdata);
+        let _ = patmat::sys_windows::apply_owner_only_dacl(&isolated_localappdata);
+    }
     let mut cmd = Command::new(&dsh_bin);
     cmd.args(["--profile", "acp"]);
     cmd.current_dir(&cwd_str);
     cmd.env_clear();
-    cmd.env("PATH", &allowed_path);
-    cmd.env("HOME", &isolated_home);
-    cmd.env("DSH_HOME", &dsh_home);
-    cmd.env("TMPDIR", &isolated_tmp);
-    cmd.env("DSH_TELEMETRY_DISABLED", "1");
-    for safe_var in [
-        "LANG", "LC_ALL", "LC_CTYPE", "TERM", "USER", "LOGNAME", "TZ",
-    ] {
-        if let Ok(val) = std::env::var(safe_var) {
-            if !val.is_empty() {
-                cmd.env(safe_var, val);
-            }
-        }
+    for (k, v) in build_dsh_bridge_child_env(
+        allowed_path.as_deref(),
+        &isolated_home,
+        &dsh_home,
+        &isolated_tmp,
+        cfg!(windows),
+        |k| std::env::var_os(k),
+    ) {
+        cmd.env(k, v);
     }
     for (k, v) in &test_env {
         cmd.env(k, v);
@@ -7814,6 +7830,93 @@ pub fn run_dsh_bridge_cli(args: &[String]) -> i32 {
 fn kill_and_reap(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
+}
+
+const DSH_BRIDGE_UNIX_DEFAULT_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
+const DSH_BRIDGE_COMMON_ENV_ALLOWLIST: &[&str] = &[
+    "LANG", "LC_ALL", "LC_CTYPE", "TERM", "USER", "LOGNAME", "TZ",
+];
+const DSH_BRIDGE_WINDOWS_ENV_ALLOWLIST: &[&str] = &["SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"];
+
+fn resolve_dsh_bridge_allowed_path(
+    ack_path: Option<&str>,
+    env_path: Option<&std::ffi::OsStr>,
+    is_windows: bool,
+) -> Option<std::ffi::OsString> {
+    ack_path
+        .filter(|s| !s.is_empty())
+        .map(std::ffi::OsString::from)
+        .or_else(|| {
+            env_path
+                .filter(|s| !s.is_empty())
+                .map(std::ffi::OsStr::to_os_string)
+        })
+        .or_else(|| {
+            if is_windows {
+                None
+            } else {
+                Some(std::ffi::OsString::from(DSH_BRIDGE_UNIX_DEFAULT_PATH))
+            }
+        })
+}
+
+fn dsh_bridge_isolated_appdata_dirs(isolated_home: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let root = Path::new(isolated_home).join("AppData");
+    let roaming = root.join("Roaming");
+    let local = root.join("Local");
+    (root, roaming, local)
+}
+
+fn build_dsh_bridge_child_env<F>(
+    allowed_path: Option<&std::ffi::OsStr>,
+    isolated_home: &str,
+    dsh_home: &str,
+    isolated_tmp: &Path,
+    is_windows: bool,
+    mut lookup_env: F,
+) -> Vec<(String, std::ffi::OsString)>
+where
+    F: FnMut(&str) -> Option<std::ffi::OsString>,
+{
+    let mut env_pairs: Vec<(String, std::ffi::OsString)> = Vec::new();
+    if let Some(path) = allowed_path.filter(|s| !s.is_empty()) {
+        env_pairs.push(("PATH".to_string(), path.to_os_string()));
+    }
+    env_pairs.push(("HOME".to_string(), std::ffi::OsString::from(isolated_home)));
+    env_pairs.push(("DSH_HOME".to_string(), std::ffi::OsString::from(dsh_home)));
+    env_pairs.push(("TMPDIR".to_string(), isolated_tmp.as_os_str().to_os_string()));
+    env_pairs.push((
+        "DSH_TELEMETRY_DISABLED".to_string(),
+        std::ffi::OsString::from("1"),
+    ));
+    if is_windows {
+        let (_root, isolated_appdata, isolated_localappdata) =
+            dsh_bridge_isolated_appdata_dirs(isolated_home);
+        env_pairs.push((
+            "USERPROFILE".to_string(),
+            std::ffi::OsString::from(isolated_home),
+        ));
+        env_pairs.push(("TEMP".to_string(), isolated_tmp.as_os_str().to_os_string()));
+        env_pairs.push(("TMP".to_string(), isolated_tmp.as_os_str().to_os_string()));
+        env_pairs.push(("APPDATA".to_string(), isolated_appdata.into_os_string()));
+        env_pairs.push((
+            "LOCALAPPDATA".to_string(),
+            isolated_localappdata.into_os_string(),
+        ));
+    }
+    for safe_var in DSH_BRIDGE_COMMON_ENV_ALLOWLIST {
+        if let Some(val) = lookup_env(safe_var).filter(|v| !v.is_empty()) {
+            env_pairs.push(((*safe_var).to_string(), val));
+        }
+    }
+    if is_windows {
+        for win_var in DSH_BRIDGE_WINDOWS_ENV_ALLOWLIST {
+            if let Some(val) = lookup_env(win_var).filter(|v| !v.is_empty()) {
+                env_pairs.push(((*win_var).to_string(), val));
+            }
+        }
+    }
+    env_pairs
 }
 
 // =============================================================================
@@ -10420,5 +10523,243 @@ if __name__ == "__main__":
         assert!(state.dsh.is_known_dsh_instance(&summary.instance_id));
 
         state.dsh.shutdown_all(&state);
+    }
+}
+
+#[cfg(test)]
+mod dsh_bridge_platform_env_and_auth_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::ffi::{OsStr, OsString};
+
+    #[test]
+    fn resolve_dsh_bridge_allowed_path_respects_platform_fallback() {
+        // Unix keeps the historical default fallback only when both ack and env PATH are absent/empty.
+        assert_eq!(
+            resolve_dsh_bridge_allowed_path(Some("/custom/bin"), Some(OsStr::new("/env/bin")), false),
+            Some(OsString::from("/custom/bin"))
+        );
+        assert_eq!(
+            resolve_dsh_bridge_allowed_path(Some(""), Some(OsStr::new("/env/bin")), false),
+            Some(OsString::from("/env/bin"))
+        );
+        assert_eq!(
+            resolve_dsh_bridge_allowed_path(None, None, false),
+            Some(OsString::from(DSH_BRIDGE_UNIX_DEFAULT_PATH))
+        );
+        assert_eq!(
+            resolve_dsh_bridge_allowed_path(Some(""), Some(OsStr::new("")), false),
+            Some(OsString::from(DSH_BRIDGE_UNIX_DEFAULT_PATH))
+        );
+
+        // Windows prefers ack PATH, then ambient PATH, and NEVER falls back to Unix PATH.
+        let win_ack = r"C:\Program Files\Nodejs;D:\工具\bin";
+        let win_env = r"C:\Windows\System32;C:\Windows";
+        assert_eq!(
+            resolve_dsh_bridge_allowed_path(Some(win_ack), Some(OsStr::new(win_env)), true),
+            Some(OsString::from(win_ack))
+        );
+        assert_eq!(
+            resolve_dsh_bridge_allowed_path(Some(""), Some(OsStr::new(win_env)), true),
+            Some(OsString::from(win_env))
+        );
+        assert_eq!(resolve_dsh_bridge_allowed_path(None, None, true), None);
+        assert_eq!(
+            resolve_dsh_bridge_allowed_path(Some(""), Some(OsStr::new("")), true),
+            None
+        );
+    }
+
+    #[test]
+    fn build_dsh_bridge_child_env_windows_allowlist_and_strict_isolation() {
+        let mut ambient: BTreeMap<&str, &str> = BTreeMap::new();
+        ambient.insert("SYSTEMROOT", r"C:\Windows");
+        ambient.insert("WINDIR", r"C:\Windows");
+        ambient.insert("COMSPEC", r"C:\Windows\System32\cmd.exe");
+        ambient.insert("PATHEXT", ".COM;.EXE;.BAT;.CMD");
+        ambient.insert("LANG", "en_US.UTF-8");
+        ambient.insert("TZ", "UTC");
+        ambient.insert("TERM", "");
+        // Hostile / real-user / credential vars that MUST NEVER be inherited.
+        ambient.insert("HOME", r"C:\Users\real-user");
+        ambient.insert("USERPROFILE", r"C:\Users\real-user");
+        ambient.insert("APPDATA", r"C:\Users\real-user\AppData\Roaming");
+        ambient.insert("LOCALAPPDATA", r"C:\Users\real-user\AppData\Local");
+        ambient.insert("HOMEDRIVE", "C:");
+        ambient.insert("HOMEPATH", r"\Users\real-user");
+        ambient.insert("TEMP", r"C:\Users\real-user\AppData\Local\Temp");
+        ambient.insert("TMP", r"C:\Users\real-user\AppData\Local\Temp");
+        ambient.insert("TMPDIR", r"C:\Users\real-user\tmp");
+        ambient.insert("PATMAT_MANAGE_TOKEN", "secret-mgmt-token");
+        ambient.insert("PATMAT_BEARER_TOKEN", "secret-bearer-token");
+        ambient.insert("DEEPSEEK_API_KEY", "sk-real-user-secret");
+        ambient.insert("HTTP_PROXY", "http://proxy.invalid:8080");
+        ambient.insert("NODE_OPTIONS", "--require=/evil.js");
+
+        let isolated_home = r"D:\patmat-iso\home";
+        let dsh_home = r"D:\patmat-iso\dsh";
+        let isolated_tmp = Path::new(r"D:\patmat-iso\dsh\tmp");
+        let (_root, expected_appdata, expected_localappdata) =
+            dsh_bridge_isolated_appdata_dirs(isolated_home);
+
+        // 1. Without PATH fallback on Windows, PATH is omitted (never Unix `/opt/homebrew/bin:...`).
+        let pairs_no_path = build_dsh_bridge_child_env(
+            None,
+            isolated_home,
+            dsh_home,
+            isolated_tmp,
+            true,
+            |k| ambient.get(k).map(OsString::from),
+        );
+        let map_no_path: BTreeMap<String, OsString> = pairs_no_path.into_iter().collect();
+        assert!(!map_no_path.contains_key("PATH"));
+
+        // 2. With explicit Windows PATH, validate allowlist + strict account/config/temp isolation.
+        let win_path = r"C:\Windows\System32;C:\Program Files\dsh";
+        let pairs = build_dsh_bridge_child_env(
+            Some(OsStr::new(win_path)),
+            isolated_home,
+            dsh_home,
+            isolated_tmp,
+            true,
+            |k| ambient.get(k).map(OsString::from),
+        );
+        let map: BTreeMap<String, OsString> = pairs.into_iter().collect();
+
+        assert_eq!(map.get("PATH"), Some(&OsString::from(win_path)));
+        assert_eq!(map.get("HOME"), Some(&OsString::from(isolated_home)));
+        assert_eq!(map.get("USERPROFILE"), Some(&OsString::from(isolated_home)));
+        assert_eq!(map.get("DSH_HOME"), Some(&OsString::from(dsh_home)));
+        assert_eq!(map.get("TEMP"), Some(&isolated_tmp.as_os_str().to_os_string()));
+        assert_eq!(map.get("TMP"), Some(&isolated_tmp.as_os_str().to_os_string()));
+        assert_eq!(
+            map.get("TMPDIR"),
+            Some(&isolated_tmp.as_os_str().to_os_string())
+        );
+        assert_eq!(map.get("APPDATA"), Some(&expected_appdata.into_os_string()));
+        assert_eq!(
+            map.get("LOCALAPPDATA"),
+            Some(&expected_localappdata.into_os_string())
+        );
+        assert_eq!(map.get("DSH_TELEMETRY_DISABLED"), Some(&OsString::from("1")));
+        assert_eq!(map.get("SYSTEMROOT"), Some(&OsString::from(r"C:\Windows")));
+        assert_eq!(map.get("WINDIR"), Some(&OsString::from(r"C:\Windows")));
+        assert_eq!(
+            map.get("COMSPEC"),
+            Some(&OsString::from(r"C:\Windows\System32\cmd.exe"))
+        );
+        assert_eq!(
+            map.get("PATHEXT"),
+            Some(&OsString::from(".COM;.EXE;.BAT;.CMD"))
+        );
+        assert_eq!(map.get("LANG"), Some(&OsString::from("en_US.UTF-8")));
+        assert_eq!(map.get("TZ"), Some(&OsString::from("UTC")));
+        assert!(!map.contains_key("TERM"));
+
+        for forbidden in [
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "PATMAT_MANAGE_TOKEN",
+            "PATMAT_BEARER_TOKEN",
+            "DEEPSEEK_API_KEY",
+            "HTTP_PROXY",
+            "NODE_OPTIONS",
+        ] {
+            assert!(
+                !map.contains_key(forbidden),
+                "Windows dsh child env must never inherit {forbidden}: {map:?}"
+            );
+        }
+        for (k, v) in &map {
+            let s = v.to_string_lossy();
+            assert!(
+                !s.contains("real-user") && !s.contains("secret") && !s.contains("/opt/homebrew"),
+                "Windows dsh child env var {k} leaked disallowed value: {s}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_dsh_bridge_child_env_unix_omits_windows_only_vars() {
+        let mut ambient: BTreeMap<&str, &str> = BTreeMap::new();
+        ambient.insert("SYSTEMROOT", r"C:\Windows");
+        ambient.insert("WINDIR", r"C:\Windows");
+        ambient.insert("COMSPEC", r"C:\Windows\System32\cmd.exe");
+        ambient.insert("PATHEXT", ".EXE");
+        ambient.insert("USERPROFILE", "/real/user");
+        ambient.insert("APPDATA", "/real/appdata");
+        ambient.insert("LOCALAPPDATA", "/real/localappdata");
+        ambient.insert("PATMAT_MANAGE_TOKEN", "secret-mgmt-token");
+        ambient.insert("LANG", "C.UTF-8");
+
+        let pairs = build_dsh_bridge_child_env(
+            Some(OsStr::new("/usr/bin:/bin")),
+            "/iso/home",
+            "/iso/dsh",
+            Path::new("/iso/dsh/tmp"),
+            false,
+            |k| ambient.get(k).map(OsString::from),
+        );
+        let map: BTreeMap<String, OsString> = pairs.into_iter().collect();
+
+        assert_eq!(map.get("PATH"), Some(&OsString::from("/usr/bin:/bin")));
+        assert_eq!(map.get("HOME"), Some(&OsString::from("/iso/home")));
+        assert_eq!(map.get("DSH_HOME"), Some(&OsString::from("/iso/dsh")));
+        assert_eq!(map.get("TMPDIR"), Some(&OsString::from("/iso/dsh/tmp")));
+        assert_eq!(map.get("DSH_TELEMETRY_DISABLED"), Some(&OsString::from("1")));
+        assert_eq!(map.get("LANG"), Some(&OsString::from("C.UTF-8")));
+
+        for omitted in [
+            "SYSTEMROOT",
+            "WINDIR",
+            "COMSPEC",
+            "PATHEXT",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "TEMP",
+            "TMP",
+            "PATMAT_MANAGE_TOKEN",
+        ] {
+            assert!(
+                !map.contains_key(omitted),
+                "Unix dsh child env should not include {omitted}: {map:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn attach_token_constant_time_comparison_semantics() {
+        let expected = "0123456789abcdef0123456789abcdef";
+        assert!(patmat_core::transport::constant_time_eq_bytes(
+            expected.as_bytes(),
+            expected.as_bytes(),
+        ));
+        // Same-length mismatch at first, middle, and final byte.
+        assert!(!patmat_core::transport::constant_time_eq_bytes(
+            b"1123456789abcdef0123456789abcdef",
+            expected.as_bytes(),
+        ));
+        assert!(!patmat_core::transport::constant_time_eq_bytes(
+            b"0123456789abcdef1123456789abcdef",
+            expected.as_bytes(),
+        ));
+        assert!(!patmat_core::transport::constant_time_eq_bytes(
+            b"0123456789abcdef0123456789abcdee",
+            expected.as_bytes(),
+        ));
+        // Prefix, extended, and empty mismatches.
+        assert!(!patmat_core::transport::constant_time_eq_bytes(
+            b"0123456789abcdef",
+            expected.as_bytes(),
+        ));
+        assert!(!patmat_core::transport::constant_time_eq_bytes(
+            b"0123456789abcdef0123456789abcdef0",
+            expected.as_bytes(),
+        ));
+        assert!(!patmat_core::transport::constant_time_eq_bytes(
+            b"",
+            expected.as_bytes(),
+        ));
     }
 }
