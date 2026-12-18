@@ -1953,28 +1953,7 @@ impl DshManager {
         }
         let _cleanup = EphemeralCleanup(attach_sock.clone(), token_file.clone());
 
-        {
-            let mut opts = OpenOptions::new();
-            opts.create_new(true).write(true);
-            #[cfg(unix)]
-            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-            let mut f = opts.open(&token_file).map_err(|e| {
-                PatmatError::new(
-                    ErrorCode::IpcError,
-                    format!("failed to create token file {}: {e}", token_file.display()),
-                )
-                .with_stage("dsh")
-            })?;
-            #[cfg(windows)]
-            let _ = patmat::sys_windows::apply_owner_only_dacl(&token_file);
-            f.write_all(attach_token.as_bytes()).map_err(|e| {
-                PatmatError::new(
-                    ErrorCode::IpcError,
-                    format!("failed writing token file: {e}"),
-                )
-                .with_stage("dsh")
-            })?;
-        }
+        write_dsh_attach_token_file(&token_file, &attach_token, "dsh")?;
 
         // 3. Launch `patmat-rs dsh-bridge` inside the real host terminal!
 
@@ -2939,28 +2918,7 @@ impl DshManager {
         }
         let _cleanup = EphemeralCleanup(attach_sock.clone(), token_file.clone());
 
-        {
-            let mut opts = OpenOptions::new();
-            opts.create_new(true).write(true);
-            #[cfg(unix)]
-            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-            let mut f = opts.open(&token_file).map_err(|e| {
-                PatmatError::new(
-                    ErrorCode::IpcError,
-                    format!("failed to create token file {}: {e}", token_file.display()),
-                )
-                .with_stage(stage)
-            })?;
-            #[cfg(windows)]
-            let _ = patmat::sys_windows::apply_owner_only_dacl(&token_file);
-            f.write_all(attach_token.as_bytes()).map_err(|e| {
-                PatmatError::new(
-                    ErrorCode::IpcError,
-                    format!("failed writing token file: {e}"),
-                )
-                .with_stage(stage)
-            })?;
-        }
+        write_dsh_attach_token_file(&token_file, &attach_token, stage)?;
 
         // Launch guards for clean mid-launch rollback (never leaving orphaned tabs/terminals).
         struct HerdrTabRollback<'a> {
@@ -5342,16 +5300,16 @@ fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSe
         //     pre-reinstall notification cutoff: pop from RAM cache while keeping `pending` in
         //     SQLite so unpause / `resume-queue --confirm` wakes `queue.rs` cleanly!
         let paused_or_gated = {
+            let notif_cutoff =
+                crate::daemon::handlers::control::notification_cutoff_from_gate_state(
+                    &state.queue_resume_gate_state(),
+                );
             let store = state.store();
             let target_paused = store
                 .get_target_queue_state(&binding.instance_id)
                 .ok()
                 .flatten()
                 .is_some_and(|tqs| tqs.paused_reason.is_some());
-            let notif_cutoff =
-                crate::daemon::handlers::control::notification_cutoff_from_gate_state(
-                    &state.queue_resume_gate_state(),
-                );
             target_paused || is_notification_seq_gated(front.job_seq, notif_cutoff)
         };
         if paused_or_gated {
@@ -7060,6 +7018,53 @@ pub(crate) fn ensure_private_non_symlink_dir(
     })?;
     verify_no_ancestor_symlink(path, path, label, host)?;
     validate_private_non_symlink_dir_metadata(path, &post_meta, label, host, expected_uid)
+}
+
+/// Create a fresh ephemeral `dsh` attach-token secret file fail-closed before writing the token.
+///
+/// On Unix, uses `O_CREAT | O_EXCL | O_NOFOLLOW` with mode `0600`.
+/// On Windows, uses `open_private_file_windows(..., create_new = true)` (`CreateFileW` with
+/// atomic owner-only `SECURITY_ATTRIBUTES` + `FILE_FLAG_OPEN_REPARSE_POINT` + DACL/identity
+/// verification + fail-closed rollback before any secret byte is written).
+fn write_dsh_attach_token_file(
+    token_file: &Path,
+    attach_token: &str,
+    stage: &str,
+) -> Result<(), PatmatError> {
+    #[cfg(unix)]
+    let mut f = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(token_file)
+        .map_err(|e| {
+            PatmatError::new(
+                ErrorCode::IpcError,
+                format!("failed to create token file {}: {e}", token_file.display()),
+            )
+            .with_stage(stage)
+        })?;
+    #[cfg(windows)]
+    let mut f =
+        patmat::sys_windows::open_private_file_windows(token_file, false, true, false, true, false)
+            .map_err(|e| {
+                PatmatError::new(
+                    ErrorCode::IpcError,
+                    format!("failed to create token file {}: {e}", token_file.display()),
+                )
+                .with_stage(stage)
+            })?;
+    if let Err(e) = f.write_all(attach_token.as_bytes()) {
+        drop(f);
+        let _ = fs::remove_file(token_file);
+        return Err(PatmatError::new(
+            ErrorCode::IpcError,
+            format!("failed writing token file: {e}"),
+        )
+        .with_stage(stage));
+    }
+    Ok(())
 }
 
 /// Cleanup helper invoked by `HcTerminalLaunchGuard::drop` on any mid-launch failure after
@@ -11053,5 +11058,66 @@ mod dsh_bridge_platform_env_and_auth_tests {
             b"",
             expected.as_bytes(),
         ));
+    }
+
+    #[test]
+    fn write_dsh_attach_token_file_creates_private_file_and_refuses_existing_or_link() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let token_path = dir.path().join("dt-unit.tok");
+        let secret = "0123456789abcdef0123456789abcdef";
+
+        write_dsh_attach_token_file(&token_path, secret, "dsh").unwrap();
+        assert_eq!(fs::read_to_string(&token_path).unwrap(), secret);
+        #[cfg(unix)]
+        assert_eq!(
+            fs::symlink_metadata(&token_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        #[cfg(windows)]
+        patmat::sys_windows::verify_owner_only_path(&token_path, "dsh").unwrap();
+
+        // Pre-existing file must fail closed without overwriting the secret.
+        let dup_err = write_dsh_attach_token_file(&token_path, "different-secret", "dsh")
+            .expect_err("existing token file must be rejected");
+        assert_eq!(dup_err.code, ErrorCode::IpcError);
+        assert_eq!(fs::read_to_string(&token_path).unwrap(), secret);
+
+        // Symlink / NTFS junction at token path must fail closed without touching target.
+        #[cfg(unix)]
+        {
+            let victim = dir.path().join("victim.txt");
+            fs::write(&victim, "KEEP_VICTIM").unwrap();
+            let link = dir.path().join("dt-link.tok");
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            let err = write_dsh_attach_token_file(&link, "attacker-token", "dsh")
+                .expect_err("symlinked token path must be rejected");
+            assert_eq!(err.code, ErrorCode::IpcError);
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "KEEP_VICTIM");
+        }
+        #[cfg(windows)]
+        {
+            let victim_dir = dir.path().join("victim-dir");
+            fs::create_dir(&victim_dir).unwrap();
+            let junction = dir.path().join("dt-junction.tok");
+            let mklink = Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    junction.to_str().unwrap(),
+                    victim_dir.to_str().unwrap(),
+                ])
+                .output()
+                .expect("spawn cmd mklink /J");
+            assert!(mklink.status.success(), "mklink /J failed");
+            let err = write_dsh_attach_token_file(&junction, "attacker-token", "dsh")
+                .expect_err("NTFS junction at token path must be rejected");
+            assert_eq!(err.code, ErrorCode::IpcError);
+            let _ = fs::remove_dir(&junction);
+        }
     }
 }

@@ -343,6 +343,8 @@ mod native {
     const CREATE_NEW: u32 = 1;
     const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
 
     const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_INFORMATION_USER: u32 = 1;
@@ -504,6 +506,11 @@ mod native {
             dw_flags_and_attributes: u32,
             h_template_file: *mut c_void,
         ) -> *mut c_void;
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
         fn OpenProcess(
             dw_desired_access: u32,
             b_inherit_handle: i32,
@@ -1314,6 +1321,25 @@ mod native {
         Ok(file)
     }
 
+    /// Atomically replace `dst` with `src` via `MoveFileExW(MOVEFILE_REPLACE_EXISTING |
+    /// MOVEFILE_WRITE_THROUGH)` without ever deleting `dst` prior to replacement.
+    pub fn replace_file_atomic_windows(src: &Path, dst: &Path) -> io::Result<()> {
+        let src_w = path_to_wide_null(src);
+        let dst_w = path_to_wide_null(dst);
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
     /// Exclusive byte-range file lock on Windows (`LockFileEx`) backing `FlockGuard`.
     pub struct WindowsFileLockGuard {
         file: File,
@@ -1638,8 +1664,9 @@ pub use native::{
     current_user_sid, effective_uid, ensure_private_dir_windows, install_ctrl_c_handler,
     is_pid_alive_windows, is_reparse_point, open_private_file_windows, query_process_command_line,
     query_process_creation_and_ppid, query_process_executable_path, query_process_session_id,
-    query_process_user_sid, stdin_is_console_tty, verify_existing_private_dir_windows,
-    verify_owner_only_path, verify_private_regular_file_windows,
+    query_process_user_sid, replace_file_atomic_windows, stdin_is_console_tty,
+    verify_existing_private_dir_windows, verify_owner_only_path,
+    verify_private_regular_file_windows,
 };
 
 #[cfg(windows)]

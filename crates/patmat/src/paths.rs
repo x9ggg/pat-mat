@@ -896,20 +896,63 @@ pub(crate) fn ensure_private_dir_classified(
             })?;
         }
     }
-    match fs::create_dir(path) {
-        Ok(()) => patmat::sys_windows::apply_owner_only_dacl(path)
-            .map_err(PrivatePathCheckError::Integrity),
+    match patmat::sys_windows::create_private_dir_new_windows(path) {
+        Ok(()) => {
+            let created =
+                patmat_core::windows_file_identity::inspect_dir_identity(path).map_err(|err| {
+                    PrivatePathCheckError::Integrity(
+                        PatmatError::new(
+                            ErrorCode::DaemonUnavailable,
+                            format!(
+                                "cannot verify newly created directory {}: {err}",
+                                path.display()
+                            ),
+                        )
+                        .with_stage("daemon"),
+                    )
+                })?;
+            let protect_res = patmat::sys_windows::apply_owner_only_dacl(path)
+                .and_then(|()| patmat::sys_windows::verify_owner_only_path(path, "daemon"))
+                .and_then(|()| {
+                    patmat_core::windows_file_identity::verify_dir_identity(path, created.identity)
+                        .map_err(|err| {
+                            PatmatError::new(
+                                ErrorCode::AuthDenied,
+                                format!(
+                                    "newly created directory {} changed identity during DACL protection: {err}",
+                                    path.display()
+                                ),
+                            )
+                            .with_stage("daemon")
+                        })
+                });
+            if let Err(err) = protect_res {
+                let _ = patmat_core::windows_file_identity::remove_empty_dir_if_identity_matches(
+                    path,
+                    created.identity,
+                );
+                return Err(PrivatePathCheckError::Integrity(err));
+            }
+            Ok(())
+        }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             ensure_private_dir_classified(path, uid)
         }
-        Err(io) => Err(PrivatePathCheckError::OsIo {
-            error: PatmatError::new(
+        Err(io) => {
+            let error = PatmatError::new(
                 ErrorCode::DaemonUnavailable,
                 format!("failed to create directory {}: {io}", path.display()),
             )
-            .with_stage("daemon"),
-            io,
-        }),
+            .with_stage("daemon");
+            // `create_private_dir_new_windows` synthesizes `io::Error::new(PermissionDenied, ...)`
+            // without a raw Win32 OS error when `allocate_owner_only_sd()` fails; only genuine OS
+            // `CreateDirectoryW` failures carry a raw Win32 error code and qualify as `OsIo`.
+            if io.raw_os_error().is_some() {
+                Err(PrivatePathCheckError::OsIo { error, io })
+            } else {
+                Err(PrivatePathCheckError::Integrity(error))
+            }
+        }
     }
 }
 
@@ -1608,5 +1651,70 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::process::Command;
+    use tempfile::TempDir;
+
+    #[test]
+    fn windows_ensure_private_dir_classified_atomic_dacl_and_error_classification() {
+        let dir = TempDir::new().unwrap();
+        let uid = effective_uid();
+
+        // 1. Creating a fresh private dir atomically sets and verifies an owner-only DACL.
+        let fresh = dir.path().join("private-state");
+        ensure_private_dir_classified(&fresh, uid).unwrap();
+        patmat::sys_windows::verify_owner_only_path(&fresh, "daemon").unwrap();
+        // Re-running on an already-verified private dir succeeds cleanly.
+        ensure_private_dir_classified(&fresh, uid).unwrap();
+
+        // 2. Existing directory with broad ACL fails closed as `Integrity` (AuthDenied), never `OsIo`.
+        let open_dir = dir.path().join("broad-acl");
+        fs::create_dir(&open_dir).unwrap();
+        let icacls = Command::new("icacls")
+            .args([open_dir.to_str().unwrap(), "/grant", "*S-1-1-0:R"])
+            .output();
+        if icacls.is_ok_and(|out| out.status.success()) {
+            match ensure_private_dir_classified(&open_dir, uid) {
+                Err(PrivatePathCheckError::Integrity(err)) => {
+                    assert_eq!(err.code, ErrorCode::AuthDenied);
+                }
+                other => panic!("expected Integrity(AuthDenied) for broad ACL dir, got {other:?}"),
+            }
+        }
+
+        // 3. Existing NTFS junction fails closed as `Integrity`, never `OsIo`.
+        let target_dir = dir.path().join("junction-target");
+        fs::create_dir(&target_dir).unwrap();
+        let junction = dir.path().join("junction-dir");
+        let mklink = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                junction.to_str().unwrap(),
+                target_dir.to_str().unwrap(),
+            ])
+            .output()
+            .expect("spawn cmd mklink /J");
+        assert!(mklink.status.success(), "mklink /J failed");
+        assert!(matches!(
+            ensure_private_dir_classified(&junction, uid),
+            Err(PrivatePathCheckError::Integrity(_))
+        ));
+        let _ = fs::remove_dir(&junction);
+
+        // 4. Genuine Win32 OS creation failure (parent is a regular file) classifies as `OsIo`.
+        let blocker_file = dir.path().join("not-a-dir");
+        fs::write(&blocker_file, b"file").unwrap();
+        let impossible = blocker_file.join("child");
+        assert!(matches!(
+            ensure_private_dir_classified(&impossible, uid),
+            Err(PrivatePathCheckError::OsIo { .. })
+        ));
     }
 }

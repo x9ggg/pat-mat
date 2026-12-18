@@ -530,6 +530,7 @@ fn attempt_deliver_notification_job_inner(
     // 4a. Re-verify job state, target liveness, target pause (`delivery_unknown`), and
     //     pre-reinstall notification cutoff BEFORE invoking any host command!
     {
+        let notif_cutoff = notification_cutoff_from_gate_state(&state.queue_resume_gate_state());
         let mut store = state.store();
         match store.get_notification_job(key) {
             Ok(Some(fresh_job)) => {
@@ -577,7 +578,6 @@ fn attempt_deliver_notification_job_inner(
             }
         }
 
-        let notif_cutoff = notification_cutoff_from_gate_state(&state.queue_resume_gate_state());
         if is_notification_seq_gated(job.seq, notif_cutoff) {
             return NotificationOutcome::Pending {
                 brief: fallback_brief,

@@ -40,7 +40,7 @@ use crate::install::manifest::{
     AppliedStep, EntryKind, EntryOwnership, InstallManifest, ManifestEntry, RecoveryManifest,
     logical_paths_match,
 };
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use crate::install::plan::plan_install;
 use crate::install::plan::{
     ConflictItem, DefaultUninstallWorkImpactProvider, ExecutionPlan, IncompleteCheck, InstallEnv,

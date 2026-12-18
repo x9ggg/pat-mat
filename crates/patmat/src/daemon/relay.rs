@@ -1277,15 +1277,40 @@ pub fn read_private_file_bounded(
     Ok(buf)
 }
 
-/// Write a private `0600` regular file atomically via `O_CREAT | O_EXCL | O_NOFOLLOW` + `rename`.
 #[cfg(windows)]
+fn replace_relay_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    patmat::sys_windows::replace_file_atomic_windows(src, dst)
+}
+
+#[cfg(not(windows))]
+fn replace_relay_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::rename(src, dst)
+}
+
+/// Write a private `0600` regular file atomically via `O_CREAT | O_EXCL | O_NOFOLLOW` (or
+/// owner-only Win32 `CreateFileW` + `MoveFileExW`) without ever deleting an existing target prior
+/// to atomic replacement.
 pub fn write_private_file_atomic(
     dir: &Path,
     target: &Path,
     prefix: &str,
     payload: &[u8],
 ) -> Result<(), PatmatError> {
+    write_private_file_atomic_with_replacer(dir, target, prefix, payload, replace_relay_file_atomic)
+}
+
+fn write_private_file_atomic_with_replacer<F>(
+    dir: &Path,
+    target: &Path,
+    prefix: &str,
+    payload: &[u8],
+    replace_fn: F,
+) -> Result<(), PatmatError>
+where
+    F: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
     let tmp_path = dir.join(format!(".tmp.{prefix}.{}", hex(&random_16())));
+    #[cfg(windows)]
     let mut file =
         patmat::sys_windows::open_private_file_windows(&tmp_path, false, true, false, true, false)
             .map_err(|e| {
@@ -1298,37 +1323,7 @@ pub fn write_private_file_atomic(
                 )
                 .with_stage("relay")
             })?;
-    if let Err(e) = file.write_all(payload).and_then(|_| file.flush()) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(PatmatError::new(
-            ErrorCode::IpcError,
-            format!("cannot write private temp file {}: {e}", tmp_path.display()),
-        )
-        .with_stage("relay"));
-    }
-    drop(file);
-    if target.exists() {
-        let _ = fs::remove_file(target);
-    }
-    if let Err(e) = fs::rename(&tmp_path, target) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(PatmatError::new(
-            ErrorCode::IpcError,
-            format!("cannot publish private file {}: {e}", target.display()),
-        )
-        .with_stage("relay"));
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-pub fn write_private_file_atomic(
-    dir: &Path,
-    target: &Path,
-    prefix: &str,
-    payload: &[u8],
-) -> Result<(), PatmatError> {
-    let tmp_path = dir.join(format!(".tmp.{prefix}.{}", hex(&random_16())));
+    #[cfg(unix)]
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1346,6 +1341,7 @@ pub fn write_private_file_atomic(
             .with_stage("relay")
         })?;
     if let Err(e) = file.write_all(payload).and_then(|_| file.flush()) {
+        drop(file);
         let _ = fs::remove_file(&tmp_path);
         return Err(PatmatError::new(
             ErrorCode::IpcError,
@@ -1354,6 +1350,7 @@ pub fn write_private_file_atomic(
         .with_stage("relay"));
     }
     drop(file);
+    #[cfg(unix)]
     if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
         let _ = fs::remove_file(&tmp_path);
         return Err(PatmatError::new(
@@ -1362,7 +1359,7 @@ pub fn write_private_file_atomic(
         )
         .with_stage("relay"));
     }
-    if let Err(e) = fs::rename(&tmp_path, target) {
+    if let Err(e) = replace_fn(&tmp_path, target) {
         let _ = fs::remove_file(&tmp_path);
         return Err(PatmatError::new(
             ErrorCode::IpcError,
@@ -1573,5 +1570,52 @@ mod tests {
         assert!(!method_allows_absent_caller_on_relay(Method::Me));
         assert!(!method_allows_absent_caller_on_relay(Method::Ask));
         assert!(!method_allows_absent_caller_on_relay(Method::ListAgents));
+    }
+
+    #[test]
+    fn write_private_file_atomic_replaces_existing_and_preserves_target_on_replace_failure() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("relay.json");
+
+        write_private_file_atomic(dir.path(), &target, "desc", b"v1-original").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"v1-original");
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        #[cfg(windows)]
+        patmat::sys_windows::verify_owner_only_path(&target, "relay").unwrap();
+
+        let err = write_private_file_atomic_with_replacer(
+            dir.path(),
+            &target,
+            "desc",
+            b"v2-failed",
+            |_src, _dst| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected replace failure",
+                ))
+            },
+        )
+        .expect_err("injected replace failure must return error");
+        assert_eq!(err.code, ErrorCode::IpcError);
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            b"v1-original",
+            "existing target file must stay intact when replacement fails"
+        );
+        let stray: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp."))
+            .collect();
+        assert!(stray.is_empty(), "temp file must be removed: {stray:?}");
+
+        write_private_file_atomic(dir.path(), &target, "desc", b"v2-published").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"v2-published");
+        #[cfg(windows)]
+        patmat::sys_windows::verify_owner_only_path(&target, "relay").unwrap();
     }
 }

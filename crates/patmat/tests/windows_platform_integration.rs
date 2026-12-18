@@ -1835,6 +1835,111 @@ fn windows_native_identity_junction_store_reconcile_and_dacl_fail_closed() {
 
 #[cfg(windows)]
 #[test]
+fn windows_native_atomic_replace_and_fail_closed_private_dir_and_token_file() {
+    use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    use patmat::sys_windows::{
+        ensure_private_dir_windows, open_private_file_windows, replace_file_atomic_windows,
+        verify_owner_only_path,
+    };
+
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Private directory created via `ensure_private_dir_windows` has verified owner-only DACL.
+    let state_dir = tmp.path().join("state");
+    ensure_private_dir_windows(&state_dir).unwrap();
+    verify_owner_only_path(&state_dir, "daemon").unwrap();
+
+    // 2. Atomic replace (`MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`)
+    //    preserves an existing `queue-resume-gate.json` when replacement fails (never deleting the
+    //    target first into a fail-open NotFound window) and atomically swaps when unlocked.
+    let gate_path = state_dir.join("queue-resume-gate.json");
+    let original_bytes = b"{\"paused\":true,\"max_paused_queue_seq\":42}\n";
+    {
+        let mut f = open_private_file_windows(&gate_path, false, true, false, true, false).unwrap();
+        f.write_all(original_bytes).unwrap();
+        f.sync_all().unwrap();
+    }
+    verify_owner_only_path(&gate_path, "daemon").unwrap();
+
+    let tmp_fail = state_dir.join(".queue-resume-gate.json.tmp.fail");
+    {
+        let mut f = open_private_file_windows(&tmp_fail, false, true, false, true, false).unwrap();
+        f.write_all(b"{\"paused\":false}\n").unwrap();
+        f.sync_all().unwrap();
+    }
+    // Hold an exclusive non-delete-sharing handle so `MoveFileExW` fails without touching target.
+    let lock_guard = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&gate_path)
+        .unwrap();
+    let replace_err = replace_file_atomic_windows(&tmp_fail, &gate_path)
+        .expect_err("locked target must fail atomic replace");
+    assert!(
+        matches!(replace_err.raw_os_error(), Some(32 | 5)),
+        "expected ERROR_SHARING_VIOLATION (32) or ERROR_ACCESS_DENIED (5), got: {replace_err}"
+    );
+    drop(lock_guard);
+    let _ = fs::remove_file(&tmp_fail);
+    assert_eq!(
+        fs::read(&gate_path).unwrap(),
+        original_bytes,
+        "failed atomic replace must leave existing queue-resume-gate.json intact"
+    );
+
+    let tmp_ok = state_dir.join(".queue-resume-gate.json.tmp.ok");
+    let updated_bytes = b"{\"paused\":false,\"max_paused_queue_seq\":42}\n";
+    {
+        let mut f = open_private_file_windows(&tmp_ok, false, true, false, true, false).unwrap();
+        f.write_all(updated_bytes).unwrap();
+        f.sync_all().unwrap();
+    }
+    replace_file_atomic_windows(&tmp_ok, &gate_path).unwrap();
+    assert!(!tmp_ok.exists());
+    assert_eq!(fs::read(&gate_path).unwrap(), updated_bytes);
+    verify_owner_only_path(&gate_path, "daemon").unwrap();
+
+    // 3. `open_private_file_windows(..., create_new = true)` used for Windows `dsh` attach-token
+    //    files enforces atomic owner-only DACL and fails closed on pre-existing files & junctions.
+    let tok_path = state_dir.join("dt-test.tok");
+    {
+        let mut f = open_private_file_windows(&tok_path, false, true, false, true, false).unwrap();
+        f.write_all(b"0123456789abcdef0123456789abcdef").unwrap();
+        f.flush().unwrap();
+    }
+    verify_owner_only_path(&tok_path, "dsh").unwrap();
+    let dup_err = open_private_file_windows(&tok_path, false, true, false, true, false)
+        .expect_err("pre-existing token file must fail closed");
+    assert_eq!(dup_err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(
+        fs::read(&tok_path).unwrap(),
+        b"0123456789abcdef0123456789abcdef"
+    );
+
+    let victim_dir = tmp.path().join("tok-junction-target");
+    fs::create_dir(&victim_dir).unwrap();
+    let tok_junction = state_dir.join("dt-junction.tok");
+    let mklink = Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            tok_junction.to_str().unwrap(),
+            victim_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn cmd mklink /J");
+    assert!(mklink.status.success(), "mklink /J failed");
+    let j_err = open_private_file_windows(&tok_junction, false, true, false, true, false)
+        .expect_err("NTFS junction token path must fail closed");
+    assert_eq!(j_err.kind(), std::io::ErrorKind::PermissionDenied);
+    let _ = fs::remove_dir(&tok_junction);
+}
+
+#[cfg(windows)]
+#[test]
 fn windows_native_worktree_drive_and_unc_normalization_and_overlap() {
     use patmat_core::worktree::{
         ActiveWritePeer, GitPathProbe, TaskWriteMode, WorktreeOverlapKind, detect_root_overlap,

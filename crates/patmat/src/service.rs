@@ -10,6 +10,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::service::{
@@ -103,13 +104,39 @@ pub fn read_private_json_readonly<T: DeserializeOwned>(
     Ok(Some(parsed))
 }
 
-/// Atomically write a private `0600` JSON file (temp file + rename) inside an already-verified
-/// `0700` parent directory, refusing symlinks at both parent and target.
+#[cfg(windows)]
+fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    patmat::sys_windows::replace_file_atomic_windows(src, dst)
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::rename(src, dst)
+}
+
+/// Atomically write a private `0600` JSON file (temp file + atomic replace) inside an
+/// already-verified `0700` (or owner-only DACL) parent directory, refusing symlinks/reparse points
+/// at both parent and target and never deleting an existing target prior to atomic replacement.
 pub fn write_private_json_atomic<T: Serialize>(
     path: &Path,
     expected_uid: u32,
     value: &T,
 ) -> Result<(), PatmatError> {
+    write_private_json_atomic_with_replacer(path, expected_uid, value, replace_file_atomic)
+}
+
+fn write_private_json_atomic_with_replacer<T, F>(
+    path: &Path,
+    expected_uid: u32,
+    value: &T,
+    replace_fn: F,
+) -> Result<(), PatmatError>
+where
+    T: Serialize,
+    F: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     let parent = path.parent().ok_or_else(|| {
         PatmatError::new(
             ErrorCode::DaemonUnavailable,
@@ -160,10 +187,11 @@ pub fn write_private_json_atomic<T: Serialize>(
     }
 
     let tmp_name = format!(
-        ".{}.tmp.{}.{}",
+        ".{}.tmp.{}.{}.{}",
         path.file_name().and_then(|s| s.to_str()).unwrap_or("state"),
         std::process::id(),
-        crate::sys::now_utc_ms()
+        crate::sys::now_utc_ms(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
     );
     let tmp_path = parent.join(tmp_name);
     #[cfg(unix)]
@@ -191,6 +219,7 @@ pub fn write_private_json_atomic<T: Serialize>(
                 .with_stage("daemon")
             })?;
     if let Err(e) = f.write_all(&bytes).and_then(|()| f.sync_all()) {
+        drop(f);
         let _ = fs::remove_file(&tmp_path);
         return Err(PatmatError::new(
             ErrorCode::DaemonUnavailable,
@@ -201,11 +230,7 @@ pub fn write_private_json_atomic<T: Serialize>(
     drop(f);
     #[cfg(unix)]
     let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-    #[cfg(windows)]
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
-    if let Err(e) = fs::rename(&tmp_path, path) {
+    if let Err(e) = replace_fn(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(PatmatError::new(
             ErrorCode::DaemonUnavailable,
@@ -1403,5 +1428,106 @@ mod tests {
         let win_enabled = probe_login_autostart_for_platform(&paths, TargetPlatform::WindowsX64);
         assert_eq!(win_enabled.state, LoginItemState::Enabled);
         assert!(win_enabled.enabled);
+    }
+}
+
+#[cfg(test)]
+mod atomic_replace_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn write_private_json_atomic_preserves_existing_queue_resume_gate_on_replace_failure() {
+        let dir = TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let uid = crate::paths::effective_uid();
+        ensure_private_dir(&state_dir, uid).unwrap();
+
+        // 1. Arm a paused queue-resume-gate.json with explicit cutoffs.
+        let armed = QueueResumeGateStore::arm_with_cutoffs(
+            &state_dir,
+            uid,
+            QueuePauseReason::UninstallPreservedData,
+            1_700_000_000_000,
+            Some("0.1.0".to_string()),
+            UninstallWorkSummary {
+                running_count: 1,
+                queued_count: 3,
+                delivery_unknown_count: 0,
+                items: Vec::new(),
+                source: "unit".to_string(),
+            },
+            Some(42),
+            Some(9),
+            Some(2),
+        )
+        .unwrap();
+        let gate_path = QueueResumeGateStore::path_in(&state_dir);
+        assert!(armed.paused);
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&gate_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        #[cfg(windows)]
+        patmat::sys_windows::verify_owner_only_path(&gate_path, "daemon").unwrap();
+
+        // 2. Simulate an atomic-replace failure while attempting to overwrite the gate.
+        //    The existing paused gate file MUST remain intact (never deleted pre-rename into a
+        //    fail-open NotFound window), and the temp file MUST be cleaned up.
+        let mut attempted_unpause = armed.clone();
+        attempted_unpause.paused = false;
+        let err = write_private_json_atomic_with_replacer(
+            &gate_path,
+            uid,
+            &attempted_unpause,
+            |_src, _dst| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected replace failure",
+                ))
+            },
+        )
+        .expect_err("injected replace failure must return error");
+        assert_eq!(err.code, ErrorCode::DaemonUnavailable);
+
+        let preserved = QueueResumeGateStore::load_readonly(&state_dir, uid)
+            .unwrap()
+            .expect("existing queue-resume-gate.json must survive replace failure");
+        assert!(preserved.paused);
+        assert_eq!(preserved.max_paused_queue_seq, Some(42));
+        assert_eq!(preserved.max_paused_notification_seq, Some(9));
+        assert_eq!(preserved.pending_notification_count, Some(2));
+
+        let stray_temps: Vec<_> = fs::read_dir(&state_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            stray_temps.is_empty(),
+            "failed atomic replace must clean up temp file: {stray_temps:?}"
+        );
+
+        // 3. Real atomic replace overwrites the existing gate cleanly without stray temps.
+        let confirmed = QueueResumeGateStore::confirm_resume(
+            &state_dir,
+            uid,
+            1_700_000_050_000,
+            "unit:explicit_confirm",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!confirmed.paused);
+        assert_eq!(confirmed.max_paused_queue_seq, Some(42));
+        #[cfg(windows)]
+        patmat::sys_windows::verify_owner_only_path(&gate_path, "daemon").unwrap();
+
+        let stray_after: Vec<_> = fs::read_dir(&state_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(stray_after.is_empty());
     }
 }
