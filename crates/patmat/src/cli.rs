@@ -21,8 +21,8 @@ use patmat_core::roster::{
     render_who_filtered_text, render_who_lines_with_session,
 };
 use patmat_core::service::{
-    DaemonStartMode, LoginItemState, PASSIVE_OPERATIONS, ServiceRunState, WAKE_OPERATIONS,
-    format_uptime_compact,
+    DaemonStartMode, DaemonStopReason, LoginItemState, PASSIVE_OPERATIONS, ServiceRunState,
+    WAKE_OPERATIONS, format_uptime_compact,
 };
 use patmat_proto::{
     AnswerArgs, AnswerResult, AskArgs, AskResult, CancelTaskArgs, CancelTaskResult, CardArgs,
@@ -4509,35 +4509,91 @@ fn run_daemon_status(args: &[String]) -> i32 {
     }
 }
 
-fn run_daemon_stop(args: &[String]) -> i32 {
-    let want_json = want_json_flag(args);
+#[derive(Debug, PartialEq, Eq)]
+enum DaemonStopParseOutcome {
+    Help,
+    Run {
+        as_json: bool,
+        reason: DaemonStopReason,
+    },
+}
+
+fn parse_daemon_stop_args(args: &[String]) -> Result<DaemonStopParseOutcome, PatmatError> {
     let mut as_json = false;
+    let mut reason = DaemonStopReason::ManualStop;
     let mut after_sep = false;
-    for a in args {
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
         if !after_sep {
             match a.as_str() {
                 "--" => {
                     after_sep = true;
+                    i += 1;
                     continue;
                 }
                 "-h" | "--help" => {
-                    print_subcommand_help("daemon stop");
-                    return 0;
+                    return Ok(DaemonStopParseOutcome::Help);
                 }
                 "--json" => {
                     as_json = true;
+                    i += 1;
+                    continue;
+                }
+                "--reason" => {
+                    i += 1;
+                    let Some(val) = args.get(i) else {
+                        return Err(PatmatError::new(
+                            ErrorCode::Usage,
+                            "daemon stop: --reason requires a value (manual-stop|restart-handoff)",
+                        ));
+                    };
+                    reason = parse_daemon_stop_reason_arg(val)?;
+                    i += 1;
+                    continue;
+                }
+                _ if a.starts_with("--reason=") => {
+                    let val = &a["--reason=".len()..];
+                    reason = parse_daemon_stop_reason_arg(val)?;
+                    i += 1;
                     continue;
                 }
                 _ => {}
             }
         }
-        let err = PatmatError::new(
+        return Err(PatmatError::new(
             ErrorCode::Usage,
             format!("daemon stop: unexpected argument {a}"),
-        );
-        print_daemon_err(&err, want_json);
-        return err.exit_code;
+        ));
     }
+    Ok(DaemonStopParseOutcome::Run { as_json, reason })
+}
+
+fn parse_daemon_stop_reason_arg(raw: &str) -> Result<DaemonStopReason, PatmatError> {
+    match DaemonStopReason::parse(raw) {
+        Some(r @ (DaemonStopReason::ManualStop | DaemonStopReason::RestartHandoff)) => Ok(r),
+        _ => Err(PatmatError::new(
+            ErrorCode::Usage,
+            format!(
+                "daemon stop: invalid --reason `{raw}` (expected manual-stop or restart-handoff)"
+            ),
+        )),
+    }
+}
+
+fn run_daemon_stop(args: &[String]) -> i32 {
+    let want_json = want_json_flag(args);
+    let (as_json, stop_reason) = match parse_daemon_stop_args(args) {
+        Ok(DaemonStopParseOutcome::Help) => {
+            print_subcommand_help("daemon stop");
+            return 0;
+        }
+        Ok(DaemonStopParseOutcome::Run { as_json, reason }) => (as_json, reason),
+        Err(err) => {
+            print_daemon_err(&err, want_json);
+            return err.exit_code;
+        }
+    };
 
     let paths = match RuntimePaths::resolve() {
         Ok(p) => p,
@@ -4556,7 +4612,11 @@ fn run_daemon_stop(args: &[String]) -> i32 {
         }
     };
 
-    let info: Value = match client.daemon_stop() {
+    let info: Value = match if stop_reason == DaemonStopReason::ManualStop {
+        client.daemon_stop()
+    } else {
+        client.daemon_stop_with_reason(stop_reason)
+    } {
         Ok(v) => v,
         Err(err) => {
             print_daemon_err(&err, as_json);
@@ -4570,21 +4630,28 @@ fn run_daemon_stop(args: &[String]) -> i32 {
         return err.exit_code;
     }
     let id = info.get("daemon_id").and_then(Value::as_str).unwrap_or("");
+    let paused_by_manual_stop = stop_reason == DaemonStopReason::ManualStop;
     if as_json {
         let doc = json!({
             "ok": true,
             "data": {
                 "stopped": true,
                 "daemon_id": id,
-                "paused_by_manual_stop": true,
+                "stop_reason": stop_reason.as_str(),
+                "paused_by_manual_stop": paused_by_manual_stop,
                 "preserved_exec_handles": info.get("preserved_exec_handles").and_then(Value::as_u64).unwrap_or(0),
             },
             "warnings": [],
         });
         println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
-    } else {
+    } else if paused_by_manual_stop {
         println!(
             "Stopped patmat daemon ({id}); scheduling paused until next active call, `patmat daemon start`, or re-login."
+        );
+    } else {
+        println!(
+            "Stopped patmat daemon ({id}, reason={}).",
+            stop_reason.as_str()
         );
     }
     0
@@ -5437,6 +5504,38 @@ mod tests {
             DAEMON_STOP_WAIT_TIMEOUT >= Duration::from_secs(65),
             "MF-16 / Q7: daemon stop/restart wait must exceed 60s drain window"
         );
+    }
+
+    #[test]
+    fn daemon_stop_parses_restart_handoff_and_rejects_invalid_reasons() {
+        assert_eq!(
+            parse_daemon_stop_args(&[]),
+            Ok(DaemonStopParseOutcome::Run {
+                as_json: false,
+                reason: DaemonStopReason::ManualStop,
+            })
+        );
+        assert_eq!(
+            parse_daemon_stop_args(&[
+                "--reason".into(),
+                "restart-handoff".into(),
+                "--json".into(),
+            ]),
+            Ok(DaemonStopParseOutcome::Run {
+                as_json: true,
+                reason: DaemonStopReason::RestartHandoff,
+            })
+        );
+        assert_eq!(
+            parse_daemon_stop_args(&["--reason=manual-stop".into()]),
+            Ok(DaemonStopParseOutcome::Run {
+                as_json: false,
+                reason: DaemonStopReason::ManualStop,
+            })
+        );
+        assert!(parse_daemon_stop_args(&["--reason".into()]).is_err());
+        assert!(parse_daemon_stop_args(&["--reason".into(), "bogus".into()]).is_err());
+        assert!(parse_daemon_stop_args(&["--reason".into(), "signal".into()]).is_err());
     }
 
     #[test]
