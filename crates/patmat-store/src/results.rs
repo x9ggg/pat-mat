@@ -22,6 +22,11 @@ use patmat_core::results::{
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params};
 
+use crate::notifications::{
+    EnqueueNotificationJobParams, NOTIFICATION_JOBS_SCHEMA_VERSION, NotificationKind,
+    NotificationTaskKind, enqueue_notification_job_in_tx, has_ask_notification_jobs_in_tx,
+    suppress_pending_success_notification_jobs_up_to_revision_in_tx,
+};
 use crate::{
     PersistedAskRecord, Store, load_ask_in_conn, retention_days_to_ms, store_err,
     turns::{self, ManagedTurnRecord},
@@ -426,9 +431,9 @@ fn append_revision_in_tx(
     evidence_json: Option<&str>,
     discrepancy_against_prev: bool,
     now_ms: i64,
-) -> Result<(), PatmatError> {
+) -> Result<i64, PatmatError> {
     if schema_version < 4 {
-        return Ok(());
+        return Ok(0);
     }
     if let Some(ev) = evidence_json {
         validate_persisted_evidence_json(ev)?;
@@ -466,11 +471,14 @@ fn append_revision_in_tx(
             format!("insert result_revision {ask_id}: {e}"),
         )
     })?;
-    Ok(())
+    Ok(next_seq)
 }
 
 /// Reconcile an explicit `reply` commit with any earlier `task_results_meta` / `auto_result`
 /// inside `Store::commit_reply`'s `BEGIN IMMEDIATE` transaction (#43 AC3).
+///
+/// Returns `(reconcile_mode, revision_seq)`, where `revision_seq` is the newly inserted
+/// `result_revisions.revision_seq` (`>= 1`) or `0` when pre-v4 / no `task_results_meta` row exists.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn reconcile_explicit_reply_in_tx(
     tx: &Transaction<'_>,
@@ -481,13 +489,13 @@ pub(crate) fn reconcile_explicit_reply_in_tx(
     reply_kind: ReplyKind,
     reply_body: &str,
     now_ms: i64,
-) -> Result<ReplyReconcileMode, PatmatError> {
+) -> Result<(ReplyReconcileMode, i64), PatmatError> {
     if schema_version < 4 {
-        return Ok(ReplyReconcileMode::Standard);
+        return Ok((ReplyReconcileMode::Standard, 0));
     }
     let meta = load_task_meta_in_conn(tx, schema_version, ask_id)?;
     let Some(meta) = meta else {
-        return Ok(ReplyReconcileMode::Standard);
+        return Ok((ReplyReconcileMode::Standard, 0));
     };
 
     if meta.auto_result_saved_at.is_none() {
@@ -510,7 +518,7 @@ pub(crate) fn reconcile_explicit_reply_in_tx(
                 format!("update task_results_meta on explicit reply {ask_id}: {e}"),
             )
         })?;
-        append_revision_in_tx(
+        let rev_seq = append_revision_in_tx(
             tx,
             schema_version,
             ask_id,
@@ -521,7 +529,7 @@ pub(crate) fn reconcile_explicit_reply_in_tx(
             false,
             now_ms,
         )?;
-        return Ok(ReplyReconcileMode::Standard);
+        return Ok((ReplyReconcileMode::Standard, rev_seq));
     }
 
     // Auto-result arrived BEFORE this explicit reply -> explicit reply ALWAYS wins unless
@@ -569,7 +577,7 @@ pub(crate) fn reconcile_explicit_reply_in_tx(
                     format!("update dedup task_results_meta {ask_id}: {e}"),
                 )
             })?;
-            append_revision_in_tx(
+            let rev_seq = append_revision_in_tx(
                 tx,
                 schema_version,
                 ask_id,
@@ -580,7 +588,7 @@ pub(crate) fn reconcile_explicit_reply_in_tx(
                 false,
                 now_ms,
             )?;
-            Ok(ReplyReconcileMode::DeduplicatedAgainstAuto)
+            Ok((ReplyReconcileMode::DeduplicatedAgainstAuto, rev_seq))
         }
         ExplicitAfterAutoDecision::AcceptCorrected {
             result_source,
@@ -607,7 +615,7 @@ pub(crate) fn reconcile_explicit_reply_in_tx(
                     format!("update corrected task_results_meta {ask_id}: {e}"),
                 )
             })?;
-            append_revision_in_tx(
+            let rev_seq = append_revision_in_tx(
                 tx,
                 schema_version,
                 ask_id,
@@ -618,7 +626,7 @@ pub(crate) fn reconcile_explicit_reply_in_tx(
                 true,
                 now_ms,
             )?;
-            Ok(ReplyReconcileMode::CorrectedAuto)
+            Ok((ReplyReconcileMode::CorrectedAuto, rev_seq))
         }
     }
 }
@@ -794,7 +802,7 @@ impl Store {
                     format!("save late auto_result after explicit reply {ask_id}: {e}"),
                 )
             })?;
-            append_revision_in_tx(
+            let _ = append_revision_in_tx(
                 &tx,
                 self.schema_version,
                 ask_id,
@@ -860,7 +868,7 @@ impl Store {
             )
         })?;
 
-        append_revision_in_tx(
+        let rev_seq = append_revision_in_tx(
             &tx,
             self.schema_version,
             ask_id,
@@ -980,19 +988,52 @@ impl Store {
 
         // Insert notification row (at-most-once) for original agent initiator (NEVER parent for management!).
         let notify_agent = if ask.from_type == "agent" && kind != AutoResultKind::NoOutput {
-            let inserted = tx
-                .execute(
-                    "INSERT OR IGNORE INTO notifications (ask_id, target_instance_id, state, claimed_at, finished_at, error_code)
-                     VALUES (?1, ?2, 'pending', NULL, NULL, NULL)",
-                    params![ask_id, ask.from_id],
-                )
-                .map_err(|e| {
-                    store_err(
-                        ErrorCode::StoreFailure,
-                        format!("insert auto_result notification {ask_id}: {e}"),
+            if self.schema_version >= NOTIFICATION_JOBS_SCHEMA_VERSION {
+                // Only positive `FinalAnswer` maps to `Success` (eligible for original-initiator
+                // pull suppression). `Clarification`, `Failed`, and `Interrupted` map to
+                // non-suppressible `Failure` with exact structured metadata in `payload_json`.
+                let notif_kind = match kind {
+                    AutoResultKind::FinalAnswer => NotificationKind::Success,
+                    AutoResultKind::Clarification
+                    | AutoResultKind::Failed
+                    | AutoResultKind::Interrupted => NotificationKind::Failure,
+                    AutoResultKind::NoOutput => unreachable!(),
+                };
+                let payload_json = serde_json::json!({
+                    "auto_result_kind": kind.as_str(),
+                    "outcome_label": auto_outcome_label,
+                })
+                .to_string();
+                let enq = enqueue_notification_job_in_tx(
+                    &tx,
+                    self.schema_version,
+                    &EnqueueNotificationJobParams {
+                        task_id: ask_id,
+                        task_kind: NotificationTaskKind::Ask,
+                        notification_kind: notif_kind,
+                        revision_seq: rev_seq,
+                        target_instance_id: &ask.from_id,
+                        close_reason: None,
+                        payload_json: Some(&payload_json),
+                        now_ms,
+                    },
+                )?;
+                enq.was_inserted()
+            } else {
+                let inserted = tx
+                    .execute(
+                        "INSERT OR IGNORE INTO notifications (ask_id, target_instance_id, state, claimed_at, finished_at, error_code)
+                         VALUES (?1, ?2, 'pending', NULL, NULL, NULL)",
+                        params![ask_id, ask.from_id],
                     )
-                })?;
-            inserted == 1
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("insert auto_result notification {ask_id}: {e}"),
+                        )
+                    })?;
+                inserted == 1
+            }
         } else {
             let err_code = if ask.from_type != "agent" {
                 "no_pane"
@@ -1023,17 +1064,39 @@ impl Store {
         })
     }
 
-    /// Atomically suppress an UNSTARTED (`state = 'pending'`) success notification when the
-    /// ORIGINAL initiator actively pulls or waits and receives the success result (#43 AC4).
+    /// Atomically suppress an UNSTARTED (`state = 'pending'`) positive `success` notification when
+    /// the ORIGINAL initiator actively pulls or waits and receives the success result (#43 AC4;
+    /// FIX-10.6).
     ///
-    /// - NEVER alters `claimed`, `delivered`, `failed`, `unknown`, or already-`skipped` rows.
+    /// - On schema v6+, suppresses ONLY `notification_jobs` rows matching
+    ///   `notification_kind = 'success' AND state = 'pending'` — NEVER suppresses `correction`,
+    ///   `failure`, `refusal`, or `target_closed`, and NEVER alters `claimed` or terminal rows.
     /// - Persists `initiator_pulled_at` and `notification_suppressed_at` so daemon restart never
     ///   regenerates a suppressed notification.
-    /// - Returns `Ok(true)` iff a `pending` notification row was suppressed by this call.
+    /// - Returns `Ok(true)` iff a `pending` success notification was suppressed by this call.
     pub fn suppress_pending_success_notification(
         &mut self,
         ask_id: &str,
         is_agent_initiator: bool,
+        now_ms: i64,
+    ) -> Result<bool, PatmatError> {
+        self.suppress_pending_success_notification_for_revision(
+            ask_id,
+            is_agent_initiator,
+            i64::MAX,
+            now_ms,
+        )
+    }
+
+    /// Revision-bounded variant of [`Store::suppress_pending_success_notification`] (FIX-10.6):
+    /// suppresses ONLY `notification_kind = 'success' AND revision_seq <= max_revision_seq AND
+    /// state = 'pending'`. NEVER suppresses newer revisions (`revision_seq > max_revision_seq`),
+    /// `correction`, `failure`, `refusal`, `target_closed`, or already-`claimed` rows.
+    pub fn suppress_pending_success_notification_for_revision(
+        &mut self,
+        ask_id: &str,
+        is_agent_initiator: bool,
+        max_revision_seq: i64,
         now_ms: i64,
     ) -> Result<bool, PatmatError> {
         let tx = self
@@ -1047,20 +1110,30 @@ impl Store {
             })?;
 
         let suppressed = if is_agent_initiator {
-            let changed = tx
-                .execute(
-                    "UPDATE notifications
-                     SET state = 'skipped', finished_at = ?1, error_code = ?2
-                     WHERE ask_id = ?3 AND state = 'pending'",
-                    params![now_ms, SUPPRESSED_BY_INITIATOR_PULL, ask_id],
-                )
-                .map_err(|e| {
-                    store_err(
-                        ErrorCode::StoreFailure,
-                        format!("suppress pending notification {ask_id}: {e}"),
+            if has_ask_notification_jobs_in_tx(&tx, self.schema_version, ask_id)? {
+                suppress_pending_success_notification_jobs_up_to_revision_in_tx(
+                    &tx,
+                    self.schema_version,
+                    ask_id,
+                    max_revision_seq,
+                    now_ms,
+                )? > 0
+            } else {
+                let changed = tx
+                    .execute(
+                        "UPDATE notifications
+                         SET state = 'skipped', finished_at = ?1, error_code = ?2
+                         WHERE ask_id = ?3 AND state = 'pending'",
+                        params![now_ms, SUPPRESSED_BY_INITIATOR_PULL, ask_id],
                     )
-                })?;
-            changed == 1
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("suppress pending notification {ask_id}: {e}"),
+                        )
+                    })?;
+                changed == 1
+            }
         } else {
             false
         };

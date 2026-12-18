@@ -4,6 +4,7 @@
 pub mod after_start;
 pub mod cards;
 pub mod close;
+pub mod notifications;
 pub mod projections;
 pub mod queue;
 pub mod recovery;
@@ -20,6 +21,13 @@ pub use close::{
     ClosedAskTermination, ClosedInstanceTerminationSummary, ClosedQueueTermination,
     ClosedTurnTermination, ClosedUnknownDeliveryItem, OpenTargetAskSummary,
 };
+pub use notifications::{
+    EnqueueNotificationJobParams, NOTIFICATION_JOB_PAYLOAD_ALLOWED_KEYS,
+    NOTIFICATION_JOBS_SCHEMA_VERSION, NotificationCrashRecoveryReport, NotificationJobCasKey,
+    NotificationJobClaimResult, NotificationJobEnqueueOutcome, NotificationJobRecord,
+    NotificationJobState, NotificationKind, NotificationTaskKind, TargetClosedNotificationPayload,
+    is_notification_seq_gated, validate_notification_job_payload_json,
+};
 pub use patmat_core::evidence::{ManagedTurnOutcome, ManagedTurnState};
 pub use projections::{CardProjectionRecord, ProjectionUpdateOutcome};
 pub use queue::{
@@ -30,7 +38,10 @@ pub use queue::{
     QueuedNoticeAdmission, RedispatchAuthority, ResolveDeliveryParams, RevokeClientOutcome,
     TargetQueueState,
 };
-pub use recovery::{ActiveWorkSnapshot, QueueResumeEligibility, inspect_active_work_readonly};
+pub use recovery::{
+    ActiveWorkSnapshot, NotificationResumeEligibility, QueueResumeEligibility,
+    inspect_active_work_readonly,
+};
 pub use reservations::{
     NewSpawnReservationParams, SpawnAdmission, SpawnCapacitySnapshot, SpawnReservationDetail,
     SpawnReservationRecord, SpawnReservationState,
@@ -74,7 +85,7 @@ use rusqlite::{
 use sha2::{Digest, Sha256};
 
 /// Current schema `PRAGMA user_version` supported by this build.
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("migrations/0001_initial.sql")),
@@ -82,6 +93,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (3, include_str!("migrations/0003_delivery_queue.sql")),
     (4, include_str!("migrations/0004_phase3_turns_results.sql")),
     (5, include_str!("migrations/0005_delivery_recovery.sql")),
+    (6, include_str!("migrations/0006_notification_jobs.sql")),
 ];
 
 const DAY_MS: i64 = 86_400_000;
@@ -376,6 +388,7 @@ pub struct CleanupReport {
     pub expired_after_start_states: usize,
     pub expired_card_projections: usize,
     pub expired_spawn_reservations: usize,
+    pub expired_notification_jobs: usize,
     pub expired_instances: usize,
     pub expired_operations: usize,
     pub expired_management_connections: usize,
@@ -802,21 +815,11 @@ impl Store {
             params![now_ms],
         )
         .map_err(|e| store_err(ErrorCode::StoreFailure, format!("recover sending deliveries: {e}")))?;
-        tx.execute(
-            "UPDATE notifications SET state = 'failed', finished_at = ?1, error_code = 'interrupted_before_notify' WHERE state = 'pending'",
-            params![now_ms],
-        )
-        .map_err(|e| {
-            store_err(
-                ErrorCode::StoreFailure,
-                format!("recover pending notifications: {e}"),
-            )
-        })?;
-        tx.execute(
-            "UPDATE notifications SET state = 'unknown', finished_at = ?1, error_code = 'interrupted_during_notify' WHERE state = 'claimed'",
-            params![now_ms],
-        )
-        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("recover claimed notifications: {e}")))?;
+        let _ = notifications::recover_notification_jobs_on_startup_in_tx(
+            &tx,
+            self.schema_version,
+            now_ms,
+        )?;
         tx.execute(
             "UPDATE management_connections SET disconnected_at = ?1 WHERE disconnected_at IS NULL",
             params![now_ms],
@@ -4553,7 +4556,7 @@ impl Store {
         //     closing the managed turn, so an explicit reply superseding an auto-closed turn
         //     succeeds without reopening or double-advancing while still rejecting terminal
         //     `interrupted`/`exited`/`abandoned` turns.
-        let reconcile_mode = results::reconcile_explicit_reply_in_tx(
+        let (reconcile_mode, reply_revision_seq) = results::reconcile_explicit_reply_in_tx(
             &tx,
             self.schema_version,
             req.ask_id,
@@ -4606,21 +4609,47 @@ impl Store {
             )
         })?;
 
-        // 9. Insert or update notification row (Q18 + #43 AC3 reconciliation):
-        //    - `Standard`: insert exactly one notification row (`pending` for agent, `skipped/no_pane` for management).
-        //    - `DeduplicatedAgainstAuto`: preserve existing notification row (or insert skipped/dedup),
-        //      never sending a duplicate notification.
-        //    - `CorrectedAuto`: for agent initiator, arm a `pending` notification slot so the
-        //      discrepancy correction is delivered to the original initiator!
+        // 9. Insert or update notification row (Q18 + #43 AC3 reconciliation + FIX-10 v6 jobs):
+        //    - `Standard`: enqueue generation-scoped `notification_jobs` row (`success`/`refusal`/
+        //      `failure` for agent, synced into legacy `notifications`; `skipped/no_pane` for management).
+        //    - `DeduplicatedAgainstAuto`: preserve existing notification job & projection (or insert
+        //      skipped/dedup), never sending a duplicate notification.
+        //    - `CorrectedAuto`: for agent initiator, supersede any still-`pending` older generation
+        //      (leaving any already-`claimed` older generation untouched so stale receipts finish
+        //      only their own row) and enqueue a new `correction` generation at `reply_revision_seq`.
         let (notif_state, notif_error) = match reconcile_mode {
             ReplyReconcileMode::Standard => {
                 if ask.from_type == "agent" {
-                    tx.execute(
-                        "INSERT INTO notifications (ask_id, target_instance_id, state, claimed_at, finished_at, error_code)
-                         VALUES (?1, ?2, 'pending', NULL, NULL, NULL)",
-                        params![req.ask_id, ask.from_id],
-                    )
-                    .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert notification: {e}")))?;
+                    if self.schema_version >= notifications::NOTIFICATION_JOBS_SCHEMA_VERSION {
+                        let notif_kind = match req.kind {
+                            ReplyKind::Refusal => NotificationKind::Refusal,
+                            ReplyKind::Answer if !req.body.trim().is_empty() => {
+                                NotificationKind::Success
+                            }
+                            ReplyKind::Answer => NotificationKind::Failure,
+                        };
+                        let _ = notifications::enqueue_notification_job_in_tx(
+                            &tx,
+                            self.schema_version,
+                            &EnqueueNotificationJobParams {
+                                task_id: req.ask_id,
+                                task_kind: NotificationTaskKind::Ask,
+                                notification_kind: notif_kind,
+                                revision_seq: reply_revision_seq,
+                                target_instance_id: &ask.from_id,
+                                close_reason: None,
+                                payload_json: None,
+                                now_ms: req.now_ms,
+                            },
+                        )?;
+                    } else {
+                        tx.execute(
+                            "INSERT INTO notifications (ask_id, target_instance_id, state, claimed_at, finished_at, error_code)
+                             VALUES (?1, ?2, 'pending', NULL, NULL, NULL)",
+                            params![req.ask_id, ask.from_id],
+                        )
+                        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert notification: {e}")))?;
+                    }
                     ("pending".to_string(), None)
                 } else {
                     tx.execute(
@@ -4671,23 +4700,48 @@ impl Store {
             }
             ReplyReconcileMode::CorrectedAuto => {
                 if ask.from_type == "agent" {
-                    tx.execute(
-                        "INSERT INTO notifications (ask_id, target_instance_id, state, claimed_at, finished_at, error_code)
-                         VALUES (?1, ?2, 'pending', NULL, NULL, NULL)
-                         ON CONFLICT(ask_id) DO UPDATE SET
-                            target_instance_id = excluded.target_instance_id,
-                            state = 'pending',
-                            claimed_at = NULL,
-                            finished_at = NULL,
-                            error_code = NULL",
-                        params![req.ask_id, ask.from_id],
-                    )
-                    .map_err(|e| {
-                        store_err(
-                            ErrorCode::StoreFailure,
-                            format!("arm correction notification: {e}"),
+                    if self.schema_version >= notifications::NOTIFICATION_JOBS_SCHEMA_VERSION {
+                        let _ = notifications::supersede_older_pending_ask_notification_jobs_in_tx(
+                            &tx,
+                            self.schema_version,
+                            req.ask_id,
+                            reply_revision_seq,
+                            "superseded_by_correction",
+                            req.now_ms,
+                        )?;
+                        let _ = notifications::enqueue_notification_job_in_tx(
+                            &tx,
+                            self.schema_version,
+                            &EnqueueNotificationJobParams {
+                                task_id: req.ask_id,
+                                task_kind: NotificationTaskKind::Ask,
+                                notification_kind: NotificationKind::Correction,
+                                revision_seq: reply_revision_seq,
+                                target_instance_id: &ask.from_id,
+                                close_reason: None,
+                                payload_json: None,
+                                now_ms: req.now_ms,
+                            },
+                        )?;
+                    } else {
+                        tx.execute(
+                            "INSERT INTO notifications (ask_id, target_instance_id, state, claimed_at, finished_at, error_code)
+                             VALUES (?1, ?2, 'pending', NULL, NULL, NULL)
+                             ON CONFLICT(ask_id) DO UPDATE SET
+                                target_instance_id = excluded.target_instance_id,
+                                state = 'pending',
+                                claimed_at = NULL,
+                                finished_at = NULL,
+                                error_code = NULL",
+                            params![req.ask_id, ask.from_id],
                         )
-                    })?;
+                        .map_err(|e| {
+                            store_err(
+                                ErrorCode::StoreFailure,
+                                format!("arm correction notification: {e}"),
+                            )
+                        })?;
+                    }
                     ("pending".to_string(), None)
                 } else {
                     tx.execute(
@@ -4761,24 +4815,35 @@ impl Store {
                     format!("claim_notification tx: {e}"),
                 )
             })?;
-        let changed = tx
-            .execute(
-                "UPDATE notifications SET state = 'claimed', claimed_at = ?1 WHERE ask_id = ?2 AND state = 'pending'",
-                params![now_ms, ask_id],
-            )
-            .map_err(|e| {
-                store_err(
-                    ErrorCode::StoreFailure,
-                    format!("claim_notification update: {e}"),
-                )
-            })?;
+        let claimed = match notifications::claim_latest_ask_notification_job_legacy_in_tx(
+            &tx,
+            self.schema_version,
+            ask_id,
+            now_ms,
+        )? {
+            Some(v) => v,
+            None => {
+                let changed = tx
+                    .execute(
+                        "UPDATE notifications SET state = 'claimed', claimed_at = ?1 WHERE ask_id = ?2 AND state = 'pending'",
+                        params![now_ms, ask_id],
+                    )
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("claim_notification update: {e}"),
+                        )
+                    })?;
+                changed == 1
+            }
+        };
         tx.commit().map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
                 format!("claim_notification commit: {e}"),
             )
         })?;
-        Ok(changed == 1)
+        Ok(claimed)
     }
 
     /// Mark a `pending` notification as `skipped` without invoking the host (e.g. requester gone
@@ -4798,24 +4863,36 @@ impl Store {
                     format!("skip_notification tx: {e}"),
                 )
             })?;
-        let changed = tx
-            .execute(
-                "UPDATE notifications SET state = 'skipped', finished_at = ?1, error_code = ?2 WHERE ask_id = ?3 AND state = 'pending'",
-                params![now_ms, error_code, ask_id],
-            )
-            .map_err(|e| {
-                store_err(
-                    ErrorCode::StoreFailure,
-                    format!("skip_notification update: {e}"),
-                )
-            })?;
+        let skipped = match notifications::skip_latest_ask_notification_job_legacy_in_tx(
+            &tx,
+            self.schema_version,
+            ask_id,
+            error_code,
+            now_ms,
+        )? {
+            Some(v) => v,
+            None => {
+                let changed = tx
+                    .execute(
+                        "UPDATE notifications SET state = 'skipped', finished_at = ?1, error_code = ?2 WHERE ask_id = ?3 AND state = 'pending'",
+                        params![now_ms, error_code, ask_id],
+                    )
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("skip_notification update: {e}"),
+                        )
+                    })?;
+                changed == 1
+            }
+        };
         tx.commit().map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
                 format!("skip_notification commit: {e}"),
             )
         })?;
-        Ok(changed == 1)
+        Ok(skipped)
     }
 
     /// Mark a `pending` notification as `failed` without invoking the host (e.g. bounded async
@@ -4835,24 +4912,36 @@ impl Store {
                     format!("fail_pending_notification tx: {e}"),
                 )
             })?;
-        let changed = tx
-            .execute(
-                "UPDATE notifications SET state = 'failed', finished_at = ?1, error_code = ?2 WHERE ask_id = ?3 AND state = 'pending'",
-                params![now_ms, error_code, ask_id],
-            )
-            .map_err(|e| {
-                store_err(
-                    ErrorCode::StoreFailure,
-                    format!("fail_pending_notification update: {e}"),
-                )
-            })?;
+        let failed = match notifications::fail_latest_pending_ask_notification_job_legacy_in_tx(
+            &tx,
+            self.schema_version,
+            ask_id,
+            error_code,
+            now_ms,
+        )? {
+            Some(v) => v,
+            None => {
+                let changed = tx
+                    .execute(
+                        "UPDATE notifications SET state = 'failed', finished_at = ?1, error_code = ?2 WHERE ask_id = ?3 AND state = 'pending'",
+                        params![now_ms, error_code, ask_id],
+                    )
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("fail_pending_notification update: {e}"),
+                        )
+                    })?;
+                changed == 1
+            }
+        };
         tx.commit().map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
                 format!("fail_pending_notification commit: {e}"),
             )
         })?;
-        Ok(changed == 1)
+        Ok(failed)
     }
 
     /// Record the final outcome of a claimed notification (`delivered`, `failed`, or `unknown`,
@@ -4873,16 +4962,25 @@ impl Store {
                     format!("finish_notification tx: {e}"),
                 )
             })?;
-        tx.execute(
-            "UPDATE notifications SET state = ?1, finished_at = ?2, error_code = ?3 WHERE ask_id = ?4",
-            params![state.as_str(), now_ms, error_code, ask_id],
-        )
-        .map_err(|e| {
-            store_err(
-                ErrorCode::StoreFailure,
-                format!("finish_notification update: {e}"),
+        if !notifications::finish_claimed_ask_notification_job_legacy_in_tx(
+            &tx,
+            self.schema_version,
+            ask_id,
+            state,
+            error_code,
+            now_ms,
+        )? {
+            tx.execute(
+                "UPDATE notifications SET state = ?1, finished_at = ?2, error_code = ?3 WHERE ask_id = ?4",
+                params![state.as_str(), now_ms, error_code, ask_id],
             )
-        })?;
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("finish_notification update: {e}"),
+                )
+            })?;
+        }
         tx.commit().map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
@@ -6854,7 +6952,39 @@ impl Store {
             })?;
         }
 
-        let instances_cleanup_sql = if self.schema_version >= 5 {
+        if self.schema_version >= notifications::NOTIFICATION_JOBS_SCHEMA_VERSION {
+            report.expired_notification_jobs =
+                notifications::prune_expired_notification_jobs_in_tx(
+                    &tx,
+                    self.schema_version,
+                    now_ms,
+                    policy,
+                )?;
+        }
+
+        let instances_cleanup_sql = if self.schema_version >= 6 {
+            "DELETE FROM instances
+             WHERE ended_at IS NOT NULL AND ended_at <= ?1
+               AND instance_id NOT IN (SELECT from_id FROM asks WHERE from_type = 'agent')
+               AND instance_id NOT IN (SELECT to_instance_id FROM asks)
+               AND instance_id NOT IN (SELECT target_instance_id FROM deliveries)
+               AND instance_id NOT IN (SELECT target_instance_id FROM delivery_queue)
+               AND instance_id NOT IN (SELECT target_instance_id FROM delivery_resolutions)
+               AND instance_id NOT IN (SELECT target_instance_id FROM target_queue_states)
+               AND instance_id NOT IN (SELECT by_instance_id FROM replies)
+               AND instance_id NOT IN (SELECT target_instance_id FROM notifications WHERE target_instance_id IS NOT NULL)
+               AND instance_id NOT IN (SELECT target_instance_id FROM notification_jobs)
+               AND instance_id NOT IN (SELECT from_instance_id FROM notices)
+               AND instance_id NOT IN (SELECT to_instance_id FROM notices)
+               AND instance_id NOT IN (SELECT child_instance_id FROM spawn_relations)
+               AND instance_id NOT IN (SELECT parent_instance_id FROM spawn_relations)
+               AND instance_id NOT IN (SELECT child_instance_id FROM after_start_states)
+               AND instance_id NOT IN (SELECT child_instance_id FROM managed_turns)
+               AND instance_id NOT IN (SELECT parent_instance_id FROM managed_turns)
+               AND instance_id NOT IN (SELECT instance_id FROM card_projections)
+               AND instance_id NOT IN (SELECT parent_instance_id FROM spawn_reservations)
+               AND instance_id NOT IN (SELECT child_instance_id FROM spawn_reservations WHERE child_instance_id IS NOT NULL)"
+        } else if self.schema_version >= 5 {
             "DELETE FROM instances
              WHERE ended_at IS NOT NULL AND ended_at <= ?1
                AND instance_id NOT IN (SELECT from_id FROM asks WHERE from_type = 'agent')
@@ -10987,23 +11117,19 @@ mod tests {
             assert_eq!(ask_ids.len(), 2);
         }
 
-        // Reopen store (simulating daemon restart): pending -> failed (`interrupted_before_notify`),
-        // claimed -> unknown (`interrupted_during_notify`), and neither can be claimed again!
+        // Reopen store (simulating daemon restart, FIX-10.8):
+        // - v6 `notification_jobs`: `pending` is preserved for post-restart re-verification;
+        //   `claimed` recovers to `unknown` (`interrupted_during_notify`) and cannot be claimed again!
+        // - Legacy v4/v5 untracked `notifications` rows remain conservative (`pending -> failed` /
+        //   `interrupted_before_notify`, `claimed -> unknown` / `interrupted_during_notify`).
         let mut reopened = Store::open(dir.path(), t0 + 100).unwrap();
         let rec_pending = reopened
             .get_ask_record("a-01010101010101010101010101010101")
             .unwrap()
             .unwrap();
-        assert_eq!(rec_pending.notification_state.as_deref(), Some("failed"));
-        assert_eq!(
-            rec_pending.notification_error.as_deref(),
-            Some("interrupted_before_notify")
-        );
-        assert!(
-            !reopened
-                .claim_notification("a-01010101010101010101010101010101", t0 + 110)
-                .unwrap()
-        );
+        assert_eq!(rec_pending.notification_state.as_deref(), Some("pending"));
+        assert_eq!(rec_pending.notification_error.as_deref(), None);
+        assert_eq!(reopened.count_pending_notification_jobs().unwrap(), 1);
 
         let rec_claimed = reopened
             .get_ask_record("a-02020202020202020202020202020202")
@@ -11017,6 +11143,128 @@ mod tests {
         assert!(
             !reopened
                 .claim_notification("a-02020202020202020202020202020202", t0 + 110)
+                .unwrap()
+        );
+        drop(reopened);
+
+        // Also verify pre-v6 (v5) legacy DB upgrade preserves conservative recovery on legacy rows.
+        let legacy_dir = TempDir::new().unwrap();
+        let v5_migrations: &[(i64, &str)] = &MIGRATIONS[..5];
+        let (legacy_pending_id, legacy_claimed_id) = {
+            let mut v5 =
+                Store::open_with_migrations(legacy_dir.path(), t0, 5, v5_migrations).unwrap();
+            let sess = v5
+                .upsert_workspace_session(HostKind::Herdr, "s", "/tmp/h.sock", "gen1", t0, || {
+                    [11u8; 16]
+                })
+                .unwrap();
+            let inst_a = v5
+                .reconcile_instance(
+                    &sess.session_id,
+                    "w1:p1",
+                    "dsh",
+                    &Incarnation {
+                        kind: "dsh_acp".into(),
+                        value: "la1".into(),
+                        source: "dsh".into(),
+                    },
+                    Some("a"),
+                    t0,
+                    || [12u8; 16],
+                )
+                .unwrap();
+            let inst_r = v5
+                .reconcile_instance(
+                    &sess.session_id,
+                    "w1:p3",
+                    "dsh",
+                    &Incarnation {
+                        kind: "dsh_acp".into(),
+                        value: "lr1".into(),
+                        source: "dsh".into(),
+                    },
+                    Some("r"),
+                    t0,
+                    || [13u8; 16],
+                )
+                .unwrap();
+            let mut ids = Vec::new();
+            for (idx, claim_it) in [(3u8, false), (4u8, true)] {
+                let op_ask = format!("op_{:032x}", (idx as usize) * 10 + 1);
+                let op_rep = format!("op_{:032x}", (idx as usize) * 10 + 2);
+                let ask_id = match v5
+                    .admit_ask(
+                        &NewAskParams {
+                            operation_id: &op_ask,
+                            principal_id: &inst_a.instance_id,
+                            canonical_args: b"{}",
+                            from_type: "agent",
+                            from_id: &inst_a.instance_id,
+                            from_connection_id: None,
+                            from_conversation_id: None,
+                            from_address: "a@w1:p1",
+                            from_session_id: Some(&sess.session_id),
+                            from_pane_id: Some("w1:p1"),
+                            to_instance_id: &inst_r.instance_id,
+                            to_session_id: &sess.session_id,
+                            to_pane_id: "w1:p3",
+                            to_address: "r@w1:p3",
+                            subject: "sub",
+                            subject_source: SubjectSource::Explicit,
+                            body: "body",
+                            id_prefix: "a",
+                            now_ms: t0 + 10,
+                        },
+                        || Ok([idx; 16]),
+                    )
+                    .unwrap()
+                {
+                    AskAdmission::Admitted { ask_id } => ask_id,
+                    other => panic!("expected Admitted, got {other:?}"),
+                };
+                v5.commit_reply(&CommitReplyParams {
+                    operation_id: &op_rep,
+                    ask_id: &ask_id,
+                    canonical_args: b"{}",
+                    caller_inst: &inst_r,
+                    caller_by_address: "r@w1:p3",
+                    explicit_target: None,
+                    live_roster: &[],
+                    kind: ReplyKind::Answer,
+                    body: "answer",
+                    now_ms: t0 + 20,
+                })
+                .unwrap();
+                if claim_it {
+                    assert!(v5.claim_notification(&ask_id, t0 + 25).unwrap());
+                }
+                ids.push(ask_id);
+            }
+            (ids[0].clone(), ids[1].clone())
+        };
+
+        let mut upgraded = Store::open(legacy_dir.path(), t0 + 100).unwrap();
+        assert_eq!(upgraded.schema_version(), SCHEMA_VERSION);
+        let lp = upgraded.get_ask_record(&legacy_pending_id).unwrap().unwrap();
+        assert_eq!(lp.notification_state.as_deref(), Some("failed"));
+        assert_eq!(
+            lp.notification_error.as_deref(),
+            Some("interrupted_before_notify")
+        );
+        assert!(
+            !upgraded
+                .claim_notification(&legacy_pending_id, t0 + 110)
+                .unwrap()
+        );
+        let lc = upgraded.get_ask_record(&legacy_claimed_id).unwrap().unwrap();
+        assert_eq!(lc.notification_state.as_deref(), Some("unknown"));
+        assert_eq!(
+            lc.notification_error.as_deref(),
+            Some("interrupted_during_notify")
+        );
+        assert!(
+            !upgraded
+                .claim_notification(&legacy_claimed_id, t0 + 110)
                 .unwrap()
         );
     }

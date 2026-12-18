@@ -2,12 +2,21 @@
 //! parent-exit sub-agent cleanup (Phase 3 Issue #38; ADR 0005 / ADR 0006 / ADR 0007 / ADR 0008).
 //!
 //! Zero-persistence boundary: NEVER reads, accepts, or persists raw/redacted screen text or
-//! user input drafts. Uses strictly existing v5 tables (zero schema migrations required).
+//! user input drafts. Persists only allowlisted non-sensitive structured `target_closed`
+//! notification metadata on schema v6+.
+
+use std::collections::HashSet;
 
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::identity::HostKind;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
+use crate::notifications::{
+    EnqueueNotificationJobParams, NOTIFICATION_JOBS_SCHEMA_VERSION, NotificationJobRecord,
+    NotificationKind, NotificationTaskKind, TargetClosedNotificationPayload,
+    enqueue_notification_job_in_tx, sanitize_notification_close_reason,
+    sanitize_notification_payload_scalar,
+};
 use crate::{
     DeliveryQueueItem, InstanceRecord, SessionRecord, SpawnRelationRecord, SpawnReservationRecord,
     SpawnReservationState, Store, retention_days_to_ms, store_err,
@@ -87,6 +96,10 @@ pub struct ClosedInstanceTerminationSummary {
     pub terminated_queue_items: Vec<ClosedQueueTermination>,
     pub unresolved_unknown_items: Vec<ClosedUnknownDeliveryItem>,
     pub wake_ask_ids: Vec<String>,
+    /// Durable v6 `target_closed` `notification_jobs` enqueued (or already existing) for affected
+    /// agent-originated `ask`/`send_message` AND `tell` tasks, in priority order (`delivery_unknown`
+    /// first so uncertain delivery is never masked behind `turn_exited`/`ask_exited`).
+    pub notification_jobs: Vec<NotificationJobRecord>,
 }
 
 fn parse_host_kind_row(raw: &str) -> rusqlite::Result<HostKind> {
@@ -522,9 +535,10 @@ impl Store {
     ///    `sending`, or `delivery_unknown` items.
     /// 7. Collects any unresolved `delivery_unknown` items targeting `instance_id` while strictly
     ///    preserving their `delivery_unknown` state & evidence.
-    /// 8. Ensures a `pending` `notifications` row exists (`INSERT OR IGNORE`) for every affected
-    ///    agent-originated `asks` row so callers can send at-most-once outcome notices to actual
-    ///    live originators.
+    /// 8. Enqueues durable `target_closed` `notification_jobs` (schema v6+, supporting BOTH
+    ///    `ask`/`send_message` AND `tell` without any FK to `asks`, with strictly non-sensitive
+    ///    structured metadata) and keeps the legacy `notifications` projection synced for
+    ///    `ask`-backed rows (or inserts legacy `notifications` on schema v4/v5).
     pub fn finalize_closed_instance_atomic(
         &mut self,
         instance_id: &str,
@@ -547,6 +561,27 @@ impl Store {
                 summary.wake_ask_ids.push(id.to_string());
             }
         };
+
+        let closed_inst_meta: Option<(String, String)> = tx
+            .query_row(
+                "SELECT kind, pane_id FROM instances WHERE instance_id = ?1",
+                params![instance_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("load closed instance metadata {instance_id}: {e}"),
+                )
+            })?;
+        let closed_inst_kind = closed_inst_meta
+            .as_ref()
+            .and_then(|(k, _)| sanitize_notification_payload_scalar(k));
+        let closed_inst_pane_id = closed_inst_meta
+            .as_ref()
+            .and_then(|(_, p)| sanitize_notification_payload_scalar(p));
+        let safe_reason = sanitize_notification_close_reason(reason_code);
 
         // 1. Mark instance ended.
         tx.execute(
@@ -632,7 +667,10 @@ impl Store {
             }
             for turn in open_turns {
                 push_wake(&turn.ask_id);
-                if self.schema_version >= 4 && turn.from_type == "agent" {
+                if self.schema_version >= 4
+                    && self.schema_version < NOTIFICATION_JOBS_SCHEMA_VERSION
+                    && turn.from_type == "agent"
+                {
                     let _ = tx.execute(
                         "INSERT OR IGNORE INTO notifications (ask_id, target_instance_id, state)
                          VALUES (?1, ?2, 'pending')",
@@ -740,7 +778,9 @@ impl Store {
                             format!("mark open ask {} exited: {e}", ask.ask_id),
                         )
                     })?;
-                    if ask.from_type == "agent" {
+                    if self.schema_version < NOTIFICATION_JOBS_SCHEMA_VERSION
+                        && ask.from_type == "agent"
+                    {
                         let _ = tx.execute(
                             "INSERT OR IGNORE INTO notifications (ask_id, target_instance_id, state)
                              VALUES (?1, ?2, 'pending')",
@@ -816,6 +856,7 @@ impl Store {
             for item in queued_items {
                 push_wake(&item.message_id);
                 if self.schema_version >= 4
+                    && self.schema_version < NOTIFICATION_JOBS_SCHEMA_VERSION
                     && item.from_type == "agent"
                     && matches!(item.message_kind.as_str(), "ask" | "send_message")
                 {
@@ -881,6 +922,7 @@ impl Store {
             for unk in unk_items {
                 push_wake(&unk.message_id);
                 if self.schema_version >= 4
+                    && self.schema_version < NOTIFICATION_JOBS_SCHEMA_VERSION
                     && unk.from_type == "agent"
                     && matches!(unk.message_kind.as_str(), "ask" | "send_message")
                 {
@@ -891,6 +933,186 @@ impl Store {
                     );
                 }
                 summary.unresolved_unknown_items.push(unk);
+            }
+        }
+
+        // 8. On schema v6+, enqueue durable `target_closed` `notification_jobs` for every affected
+        //    agent-originated `ask`/`send_message` AND `tell` task (NO FK to `asks`), in strict
+        //    priority order (`delivery_unknown` first so uncertain delivery is never masked behind
+        //    `turn_exited`/`ask_exited`). Payload holds ONLY allowlisted non-sensitive structured
+        //    metadata (zero screen text, drafts, message bodies, or credentials).
+        if self.schema_version >= NOTIFICATION_JOBS_SCHEMA_VERSION {
+            let mut seen_task_ids: HashSet<String> = HashSet::new();
+
+            for u in &summary.unresolved_unknown_items {
+                if u.from_type != "agent"
+                    || u.from_id == instance_id
+                    || !matches!(u.message_kind.as_str(), "ask" | "send_message" | "tell")
+                    || !seen_task_ids.insert(u.message_id.clone())
+                {
+                    continue;
+                }
+                let task_kind = if u.message_kind == "tell" {
+                    NotificationTaskKind::Tell
+                } else {
+                    NotificationTaskKind::Ask
+                };
+                let payload = TargetClosedNotificationPayload {
+                    affected_kind: Some("delivery_unknown".into()),
+                    actual_outcome: Some("delivery_unknown_target_closed".into()),
+                    previous_state: Some("delivery_unknown".into()),
+                    close_reason: Some(safe_reason.clone()),
+                    closed_target_instance_id: sanitize_notification_payload_scalar(instance_id),
+                    target_address: sanitize_notification_payload_scalar(&u.target_address),
+                    target_kind: closed_inst_kind.clone(),
+                    target_pane_id: closed_inst_pane_id.clone(),
+                    subject: u
+                        .subject
+                        .as_deref()
+                        .and_then(sanitize_notification_payload_scalar),
+                    turn: None,
+                    message_kind: sanitize_notification_payload_scalar(&u.message_kind),
+                };
+                let payload_json = payload.to_validated_json()?;
+                let enq = enqueue_notification_job_in_tx(
+                    &tx,
+                    self.schema_version,
+                    &EnqueueNotificationJobParams {
+                        task_id: &u.message_id,
+                        task_kind,
+                        notification_kind: NotificationKind::TargetClosed,
+                        revision_seq: 0,
+                        target_instance_id: &u.from_id,
+                        close_reason: Some(&safe_reason),
+                        payload_json: Some(&payload_json),
+                        now_ms,
+                    },
+                )?;
+                summary.notification_jobs.push(enq.into_record());
+            }
+
+            for t in &summary.archived_turns {
+                if t.from_type != "agent"
+                    || t.from_id == instance_id
+                    || !seen_task_ids.insert(t.ask_id.clone())
+                {
+                    continue;
+                }
+                let payload = TargetClosedNotificationPayload {
+                    affected_kind: Some("managed_turn".into()),
+                    actual_outcome: Some("turn_exited".into()),
+                    previous_state: sanitize_notification_payload_scalar(&t.previous_state),
+                    close_reason: Some(safe_reason.clone()),
+                    closed_target_instance_id: sanitize_notification_payload_scalar(instance_id),
+                    target_address: sanitize_notification_payload_scalar(&t.to_address),
+                    target_kind: closed_inst_kind.clone(),
+                    target_pane_id: closed_inst_pane_id.clone(),
+                    subject: sanitize_notification_payload_scalar(&t.subject),
+                    turn: Some(t.turn),
+                    message_kind: Some("ask".into()),
+                };
+                let payload_json = payload.to_validated_json()?;
+                let enq = enqueue_notification_job_in_tx(
+                    &tx,
+                    self.schema_version,
+                    &EnqueueNotificationJobParams {
+                        task_id: &t.ask_id,
+                        task_kind: NotificationTaskKind::Ask,
+                        notification_kind: NotificationKind::TargetClosed,
+                        revision_seq: 0,
+                        target_instance_id: &t.from_id,
+                        close_reason: Some(&safe_reason),
+                        payload_json: Some(&payload_json),
+                        now_ms,
+                    },
+                )?;
+                summary.notification_jobs.push(enq.into_record());
+            }
+
+            for a in &summary.exited_open_asks {
+                if a.from_type != "agent"
+                    || a.from_id == instance_id
+                    || !seen_task_ids.insert(a.ask_id.clone())
+                {
+                    continue;
+                }
+                let payload = TargetClosedNotificationPayload {
+                    affected_kind: Some("open_ask".into()),
+                    actual_outcome: Some("ask_exited".into()),
+                    previous_state: Some("open".into()),
+                    close_reason: Some(safe_reason.clone()),
+                    closed_target_instance_id: sanitize_notification_payload_scalar(instance_id),
+                    target_address: sanitize_notification_payload_scalar(&a.to_address),
+                    target_kind: closed_inst_kind.clone(),
+                    target_pane_id: closed_inst_pane_id.clone(),
+                    subject: sanitize_notification_payload_scalar(&a.subject),
+                    turn: None,
+                    message_kind: Some("ask".into()),
+                };
+                let payload_json = payload.to_validated_json()?;
+                let enq = enqueue_notification_job_in_tx(
+                    &tx,
+                    self.schema_version,
+                    &EnqueueNotificationJobParams {
+                        task_id: &a.ask_id,
+                        task_kind: NotificationTaskKind::Ask,
+                        notification_kind: NotificationKind::TargetClosed,
+                        revision_seq: 0,
+                        target_instance_id: &a.from_id,
+                        close_reason: Some(&safe_reason),
+                        payload_json: Some(&payload_json),
+                        now_ms,
+                    },
+                )?;
+                summary.notification_jobs.push(enq.into_record());
+            }
+
+            for q in &summary.terminated_queue_items {
+                if q.from_type != "agent"
+                    || q.from_id == instance_id
+                    || !matches!(q.message_kind.as_str(), "ask" | "send_message" | "tell")
+                    || !seen_task_ids.insert(q.message_id.clone())
+                {
+                    continue;
+                }
+                let task_kind = if q.message_kind == "tell" {
+                    NotificationTaskKind::Tell
+                } else {
+                    NotificationTaskKind::Ask
+                };
+                let affected_kind = format!("queued_{}", q.message_kind);
+                let payload = TargetClosedNotificationPayload {
+                    affected_kind: sanitize_notification_payload_scalar(&affected_kind),
+                    actual_outcome: Some("queue_ended_target_gone".into()),
+                    previous_state: Some("queued".into()),
+                    close_reason: Some(safe_reason.clone()),
+                    closed_target_instance_id: sanitize_notification_payload_scalar(instance_id),
+                    target_address: sanitize_notification_payload_scalar(&q.target_address),
+                    target_kind: closed_inst_kind.clone(),
+                    target_pane_id: closed_inst_pane_id.clone(),
+                    subject: q
+                        .subject
+                        .as_deref()
+                        .and_then(sanitize_notification_payload_scalar),
+                    turn: None,
+                    message_kind: sanitize_notification_payload_scalar(&q.message_kind),
+                };
+                let payload_json = payload.to_validated_json()?;
+                let enq = enqueue_notification_job_in_tx(
+                    &tx,
+                    self.schema_version,
+                    &EnqueueNotificationJobParams {
+                        task_id: &q.message_id,
+                        task_kind,
+                        notification_kind: NotificationKind::TargetClosed,
+                        revision_seq: 0,
+                        target_instance_id: &q.from_id,
+                        close_reason: Some(&safe_reason),
+                        payload_json: Some(&payload_json),
+                        now_ms,
+                    },
+                )?;
+                summary.notification_jobs.push(enq.into_record());
             }
         }
 
@@ -1188,5 +1410,275 @@ mod tests {
                 .ended_at
                 .is_none()
         );
+    }
+
+    #[test]
+    fn finalize_closed_instance_enqueues_target_closed_jobs_for_tell_without_asks_row_and_preserves_unknown_precedence()
+    {
+        use crate::{
+            AskAdmission, NoticeAdmission, NotificationJobCasKey, NotificationJobState,
+            NotificationKind, NotificationTaskKind, TargetClosedNotificationPayload,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = 1_700_000_000_000i64;
+        let mut store = Store::open(dir.path(), t0).unwrap();
+        let sess = store
+            .upsert_workspace_session(HostKind::Herdr, "s1", "/tmp/s1.sock", "g1", t0, || {
+                rnd(11)
+            })
+            .unwrap();
+        let sender = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p1",
+                "claude",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "v1:sender".into(),
+                    source: "herdr".into(),
+                },
+                Some("lead"),
+                t0,
+                || rnd(12),
+            )
+            .unwrap();
+        let target = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p2",
+                "codex",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "v1:target".into(),
+                    source: "herdr".into(),
+                },
+                Some("worker"),
+                t0,
+                || rnd(13),
+            )
+            .unwrap();
+
+        // 1. Queued `tell` (in `notices` + `delivery_queue`, ZERO row in `asks`!).
+        let tell_queued_id = match store
+            .admit_notice_with_queue(
+                "op_tell_q_0000000000000000000001",
+                &sender.instance_id,
+                b"tell-q",
+                &sender.instance_id,
+                &target.instance_id,
+                "t",
+                t0 + 10,
+                &QueueEnqueueMeta {
+                    message_kind: QueueMessageKind::Tell,
+                    origin_class: QueueOriginClass::Peer,
+                    from_type: "agent",
+                    from_id: &sender.instance_id,
+                    auth_scope: &sender.instance_id,
+                    auth_connection_id: None,
+                    auth_conversation_id: None,
+                    target_host: HostKind::Herdr,
+                    target_session_id: &sess.session_id,
+                    target_instance_id: &target.instance_id,
+                    target_pane_id: "w1:p2",
+                    target_address: "herdr/s1/worker@w1:p2",
+                    target_display: "worker",
+                    subject: Some("heads up\nline2"),
+                },
+                || Ok(rnd(14)),
+                |id| Ok((format!("[pat&mat tell {id}]"), format!("[pat&mat tell {id}]\nhi"))),
+            )
+            .unwrap()
+        {
+            NoticeAdmission::Admitted { message_id } => message_id,
+            other => panic!("expected admitted tell, got {other:?}"),
+        };
+
+        // 2. Unresolved `delivery_unknown` `tell` (NO `asks` row!).
+        let tell_unk_id = match store
+            .admit_notice_with_queue(
+                "op_tell_u_0000000000000000000002",
+                &sender.instance_id,
+                b"tell-u",
+                &sender.instance_id,
+                &target.instance_id,
+                "t",
+                t0 + 11,
+                &QueueEnqueueMeta {
+                    message_kind: QueueMessageKind::Tell,
+                    origin_class: QueueOriginClass::Peer,
+                    from_type: "agent",
+                    from_id: &sender.instance_id,
+                    auth_scope: &sender.instance_id,
+                    auth_connection_id: None,
+                    auth_conversation_id: None,
+                    target_host: HostKind::Herdr,
+                    target_session_id: &sess.session_id,
+                    target_instance_id: &target.instance_id,
+                    target_pane_id: "w1:p2",
+                    target_address: "herdr/s1/worker@w1:p2",
+                    target_display: "worker",
+                    subject: Some("uncertain tell"),
+                },
+                || Ok(rnd(15)),
+                |id| Ok((format!("[pat&mat tell {id}]"), format!("[pat&mat tell {id}]\nuncertain"))),
+            )
+            .unwrap()
+        {
+            NoticeAdmission::Admitted { message_id } => message_id,
+            other => panic!("expected admitted tell, got {other:?}"),
+        };
+        store
+            .connection()
+            .execute(
+                "UPDATE delivery_queue SET state = 'delivery_unknown', claim_state = 'uncertain_sent' WHERE message_id = ?1",
+                params![&tell_unk_id],
+            )
+            .unwrap();
+
+        // 3. Managed turn ask that ALSO has an unresolved `delivery_unknown` queue item ->
+        //    `delivery_unknown_target_closed` MUST win precedence over `turn_exited`!
+        let dual_ask_id = match store
+            .admit_ask_with_queue(
+                &NewAskParams {
+                    operation_id: "op_ask_dual_00000000000000000003",
+                    principal_id: &sender.instance_id,
+                    canonical_args: b"dual",
+                    from_type: "agent",
+                    from_id: &sender.instance_id,
+                    from_connection_id: None,
+                    from_conversation_id: None,
+                    from_address: "lead@w1:p1",
+                    from_session_id: Some(&sess.session_id),
+                    from_pane_id: Some("w1:p1"),
+                    to_instance_id: &target.instance_id,
+                    to_session_id: &sess.session_id,
+                    to_pane_id: "w1:p2",
+                    to_address: "herdr/s1/worker@w1:p2",
+                    subject: "dual ask",
+                    subject_source: SubjectSource::Explicit,
+                    body: "secret body that must never leak into payload_json",
+                    id_prefix: "a",
+                    now_ms: t0 + 12,
+                },
+                &QueueEnqueueMeta {
+                    message_kind: QueueMessageKind::Ask,
+                    origin_class: QueueOriginClass::Peer,
+                    from_type: "agent",
+                    from_id: &sender.instance_id,
+                    auth_scope: &sender.instance_id,
+                    auth_connection_id: None,
+                    auth_conversation_id: None,
+                    target_host: HostKind::Herdr,
+                    target_session_id: &sess.session_id,
+                    target_instance_id: &target.instance_id,
+                    target_pane_id: "w1:p2",
+                    target_address: "herdr/s1/worker@w1:p2",
+                    target_display: "worker",
+                    subject: Some("dual ask"),
+                },
+                || Ok(rnd(16)),
+                |id| Ok((format!("[pat&mat ask {id}]"), format!("[pat&mat ask {id}]\ndual"))),
+            )
+            .unwrap()
+        {
+            AskAdmission::Admitted { ask_id } => ask_id,
+            other => panic!("expected admitted ask, got {other:?}"),
+        };
+        store
+            .connection()
+            .execute(
+                "UPDATE delivery_queue SET state = 'delivery_unknown', claim_state = 'uncertain_sent' WHERE message_id = ?1",
+                params![&dual_ask_id],
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "INSERT INTO managed_turns (ask_id, child_instance_id, parent_instance_id, turn, state, started_at, updated_at)
+                 VALUES (?1, ?2, ?3, 1, 'active', ?4, ?4)",
+                params![&dual_ask_id, &target.instance_id, &sender.instance_id, t0 + 13],
+            )
+            .unwrap();
+
+        // Finalize target with a control-character reason to verify safe sanitization.
+        let term = store
+            .finalize_closed_instance_atomic(&target.instance_id, "close_agent\nctrl", t0 + 50)
+            .unwrap();
+        assert_eq!(term.notification_jobs.len(), 3);
+
+        // Verify `tell` jobs persisted in `notification_jobs` WITHOUT any `asks` or legacy
+        // `notifications` rows!
+        for (tell_id, expected_outcome, expected_prev) in [
+            (&tell_queued_id, "queue_ended_target_gone", "queued"),
+            (&tell_unk_id, "delivery_unknown_target_closed", "delivery_unknown"),
+        ] {
+            let ask_exists: i64 = store
+                .connection()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM asks WHERE id = ?1)",
+                    params![tell_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(ask_exists, 0, "tell must not have an asks row");
+            let legacy_exists: i64 = store
+                .connection()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM notifications WHERE ask_id = ?1)",
+                    params![tell_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(legacy_exists, 0, "tell must not touch legacy notifications");
+
+            let key = NotificationJobCasKey::new(tell_id, NotificationKind::TargetClosed, 0);
+            let job = store.get_notification_job(&key).unwrap().unwrap();
+            assert_eq!(job.task_kind, NotificationTaskKind::Tell);
+            assert_eq!(job.state, NotificationJobState::Pending);
+            assert_eq!(job.target_instance_id, sender.instance_id);
+            assert_eq!(job.close_reason.as_deref(), Some("close_agent ctrl"));
+            let payload = TargetClosedNotificationPayload::from_json(
+                job.payload_json.as_deref().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(payload.actual_outcome.as_deref(), Some(expected_outcome));
+            assert_eq!(payload.previous_state.as_deref(), Some(expected_prev));
+            assert_eq!(payload.message_kind.as_deref(), Some("tell"));
+            assert_eq!(payload.target_kind.as_deref(), Some("codex"));
+            assert_eq!(payload.target_pane_id.as_deref(), Some("w1:p2"));
+        }
+
+        // Verify `dual_ask_id` preserved `delivery_unknown_target_closed` precedence over `turn_exited`
+        // AND NEVER leaked ask body into `payload_json`!
+        let dual_key = NotificationJobCasKey::new(&dual_ask_id, NotificationKind::TargetClosed, 0);
+        let dual_job = store.get_notification_job(&dual_key).unwrap().unwrap();
+        assert_eq!(dual_job.task_kind, NotificationTaskKind::Ask);
+        let dual_raw = dual_job.payload_json.as_deref().unwrap();
+        assert!(!dual_raw.contains("secret body"));
+        let dual_payload = TargetClosedNotificationPayload::from_json(dual_raw).unwrap();
+        assert_eq!(
+            dual_payload.actual_outcome.as_deref(),
+            Some("delivery_unknown_target_closed")
+        );
+        // Initiator pull suppression MUST NEVER suppress `target_closed`!
+        assert!(
+            !store
+                .suppress_pending_success_notification(&dual_ask_id, true, t0 + 55)
+                .unwrap()
+        );
+        assert_eq!(
+            store.get_notification_job(&dual_key).unwrap().unwrap().state,
+            NotificationJobState::Pending
+        );
+
+        let fk_violations: usize = store
+            .connection()
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .query_map([], |_| Ok(()))
+            .unwrap()
+            .count();
+        assert_eq!(fk_violations, 0);
     }
 }

@@ -26,6 +26,11 @@ use patmat_core::queue::parse_management_client_auth_scope;
 use patmat_core::service::{UninstallWorkCategory, UninstallWorkItem, UninstallWorkSummary};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
+use crate::notifications::{
+    NOTIFICATION_JOBS_SCHEMA_VERSION, NotificationJobCasKey, NotificationKind,
+    count_pending_notification_jobs_in_conn, max_notification_job_seq_in_conn,
+    skip_pending_notification_job_in_tx,
+};
 use crate::queue::{
     DeliveryQueueItem, QueueCancelMode, check_management_auth_active_in_tx, decode_queue_item_row,
     queue_fifo_order_by, queue_item_select_cols, terminate_queued_items_for_ended_target_in_tx,
@@ -45,11 +50,18 @@ const SQLITE_WAL_HEADER_BYTES: usize = 32;
 const SQLITE_WAL_FRAME_HEADER_BYTES: usize = 24;
 
 /// Snapshot of live/persisted running, queued, and `delivery_unknown` work for uninstall impact
-/// checks and pre-reinstall queue gate arming.
+/// checks and pre-reinstall queue/notification gate arming (FIX-05 × FIX-10).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ActiveWorkSnapshot {
     pub summary: UninstallWorkSummary,
     pub max_queue_seq: Option<i64>,
+    /// Monotonic `COALESCE(MAX(seq), 0)` upper bound over `notification_jobs` captured ONLY on
+    /// complete, verified snapshots (`Some(0)` when empty or pre-v6 table absent; `None` on
+    /// absent DB, unreadable DB, or degraded stale-WAL fallback so callers fail closed).
+    pub max_notification_seq: Option<i64>,
+    /// Best-effort count of currently `pending` v6 `notification_jobs` observed in this snapshot
+    /// (`0` when absent, unreadable, or pre-v6).
+    pub pending_notification_count: usize,
     pub db_exists: bool,
     pub db_readable: bool,
     pub warning: Option<String>,
@@ -69,6 +81,23 @@ pub struct QueueResumeEligibility {
     pub excluded_ended_ids: Vec<String>,
     /// Unresolved `delivery_unknown` items that MUST remain isolated & paused for `resolve_delivery`.
     pub isolated_delivery_unknown_ids: Vec<String>,
+}
+
+/// Eligibility breakdown for gated `pending` v6 `notification_jobs` under
+/// `paused_notification_cutoff` (independent of `delivery_queue.seq`; FIX-05 × FIX-10).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NotificationResumeEligibility {
+    /// Gated `pending` notification job `seq`s targeting live, unpaused instances that MAY be
+    /// re-verified and delivered once the user confirms resume.
+    pub eligible_job_seqs: Vec<i64>,
+    /// Distinct live, unpaused `target_instance_id`s to nudge after confirming resume.
+    pub eligible_target_ids: Vec<String>,
+    /// Gated `pending` notification job `seq`s targeting already-ended instances (`skipped` /
+    /// `stale_instance` on prepare; NEVER redirected).
+    pub excluded_ended_job_seqs: Vec<i64>,
+    /// Gated `pending` notification job `seq`s targeting instances paused in
+    /// `target_queue_states` (e.g. unresolved `delivery_unknown`); MUST stay `pending`.
+    pub paused_target_job_seqs: Vec<i64>,
 }
 
 fn effective_uid() -> u32 {
@@ -394,10 +423,17 @@ fn query_deserialized_readonly<R>(
     res
 }
 
+struct ActiveWorkConnSnapshot {
+    summary: UninstallWorkSummary,
+    max_queue_seq: i64,
+    max_notification_seq: i64,
+    pending_notification_count: usize,
+}
+
 fn inspect_active_work_in_conn(
     conn: &Connection,
     source: &str,
-) -> Result<(UninstallWorkSummary, i64), rusqlite::Error> {
+) -> Result<ActiveWorkConnSnapshot, rusqlite::Error> {
     let user_ver: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     let has_dq = table_exists_ro(conn, "delivery_queue")?;
     let has_dr = table_exists_ro(conn, "delivery_resolutions")?;
@@ -420,6 +456,8 @@ fn inspect_active_work_in_conn(
         // without seeding pending rows, so cutoff 0 confirms zero pre-existing queued rows.
         0
     };
+    let max_notification_seq = max_notification_job_seq_in_conn(conn)?;
+    let pending_notification_count = count_pending_notification_jobs_in_conn(conn)?;
 
     let mut items: Vec<UninstallWorkItem> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
@@ -719,8 +757,8 @@ fn inspect_active_work_in_conn(
         }
     }
 
-    Ok((
-        UninstallWorkSummary {
+    Ok(ActiveWorkConnSnapshot {
+        summary: UninstallWorkSummary {
             running_count,
             queued_count,
             delivery_unknown_count,
@@ -728,7 +766,9 @@ fn inspect_active_work_in_conn(
             source: source.to_string(),
         },
         max_queue_seq,
-    ))
+        max_notification_seq,
+        pending_notification_count,
+    })
 }
 
 /// Strictly zero-mutation read-only inspection of running, queued, and `delivery_unknown` tasks
@@ -752,6 +792,8 @@ fn inspect_active_work_readonly_with_limit(
                     ..UninstallWorkSummary::default()
                 },
                 max_queue_seq: None,
+                max_notification_seq: None,
+                pending_notification_count: 0,
                 db_exists: false,
                 db_readable: false,
                 warning: None,
@@ -764,6 +806,8 @@ fn inspect_active_work_readonly_with_limit(
                     ..UninstallWorkSummary::default()
                 },
                 max_queue_seq: None,
+                max_notification_seq: None,
+                pending_notification_count: 0,
                 db_exists: true,
                 db_readable: false,
                 warning: Some(format!("cannot stat {}: {e}", db_path.display())),
@@ -777,6 +821,8 @@ fn inspect_active_work_readonly_with_limit(
                 ..UninstallWorkSummary::default()
             },
             max_queue_seq: None,
+            max_notification_seq: None,
+            pending_notification_count: 0,
             db_exists: true,
             db_readable: false,
             warning: Some(format!(
@@ -808,10 +854,12 @@ fn inspect_active_work_readonly_with_limit(
                     },
                 );
             match wal_res {
-                Ok((summary, max_seq)) => {
+                Ok(snap) => {
                     return ActiveWorkSnapshot {
-                        summary,
-                        max_queue_seq: Some(max_seq),
+                        summary: snap.summary,
+                        max_queue_seq: Some(snap.max_queue_seq),
+                        max_notification_seq: Some(snap.max_notification_seq),
+                        pending_notification_count: snap.pending_notification_count,
                         db_exists: true,
                         db_readable: true,
                         warning: None,
@@ -828,7 +876,7 @@ fn inspect_active_work_readonly_with_limit(
     };
 
     // Standard zero-write immutable read-only open when WAL is clean (or degraded display-only
-    // fallback when WAL replay failed — NEVER leaks stale main DB `max_seq` as an allow cutoff!).
+    // fallback when WAL replay failed — NEVER leaks stale main DB cutoffs as an allow cutoff!).
     let uri = sqlite_immutable_ro_uri(&db_path);
     let conn = match Connection::open_with_flags(
         uri,
@@ -844,6 +892,8 @@ fn inspect_active_work_readonly_with_limit(
                     ..UninstallWorkSummary::default()
                 },
                 max_queue_seq: None,
+                max_notification_seq: None,
+                pending_notification_count: 0,
                 db_exists: true,
                 db_readable: false,
                 warning: Some(match wal_failure_reason {
@@ -862,21 +912,26 @@ fn inspect_active_work_readonly_with_limit(
         "readonly_store"
     };
     match inspect_active_work_in_conn(&conn, source) {
-        Ok((summary, max_seq)) => {
+        Ok(snap) => {
             if let Some(warning) = wal_failure_reason {
                 // Degraded display only: main DB pages may be stale relative to uncheckpointed
-                // WAL frames, so `max_queue_seq` MUST stay `None` (fail-closed, never allow cutoff).
+                // WAL frames, so BOTH `max_queue_seq` and `max_notification_seq` MUST stay `None`
+                // (fail-closed, never allow cutoff).
                 ActiveWorkSnapshot {
-                    summary,
+                    summary: snap.summary,
                     max_queue_seq: None,
+                    max_notification_seq: None,
+                    pending_notification_count: snap.pending_notification_count,
                     db_exists: true,
                     db_readable: true,
                     warning: Some(warning),
                 }
             } else {
                 ActiveWorkSnapshot {
-                    summary,
-                    max_queue_seq: Some(max_seq),
+                    summary: snap.summary,
+                    max_queue_seq: Some(snap.max_queue_seq),
+                    max_notification_seq: Some(snap.max_notification_seq),
+                    pending_notification_count: snap.pending_notification_count,
                     db_exists: true,
                     db_readable: true,
                     warning: None,
@@ -889,6 +944,8 @@ fn inspect_active_work_readonly_with_limit(
                 ..UninstallWorkSummary::default()
             },
             max_queue_seq: None,
+            max_notification_seq: None,
+            pending_notification_count: 0,
             db_exists: true,
             db_readable: false,
             warning: Some(match wal_failure_reason {
@@ -903,16 +960,17 @@ impl Store {
     /// Inspect live running, queued, and unresolved `delivery_unknown` tasks directly from the
     /// daemon's open SQLite connection (sees 100% of committed WAL state, zero disk writes).
     pub fn inspect_active_work(&self) -> Result<ActiveWorkSnapshot, PatmatError> {
-        let (summary, max_queue_seq) = inspect_active_work_in_conn(&self.conn, "live_daemon_store")
-            .map_err(|e| {
-                store_err(
-                    ErrorCode::StoreFailure,
-                    format!("inspect active work in live store: {e}"),
-                )
-            })?;
+        let snap = inspect_active_work_in_conn(&self.conn, "live_daemon_store").map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("inspect active work in live store: {e}"),
+            )
+        })?;
         Ok(ActiveWorkSnapshot {
-            summary,
-            max_queue_seq: Some(max_queue_seq),
+            summary: snap.summary,
+            max_queue_seq: Some(snap.max_queue_seq),
+            max_notification_seq: Some(snap.max_notification_seq),
+            pending_notification_count: snap.pending_notification_count,
             db_exists: true,
             db_readable: true,
             warning: None,
@@ -1349,6 +1407,206 @@ impl Store {
             }
         }
 
+        Ok(out)
+    }
+
+    /// Strictly read-only preview of gated `pending` v6 `notification_jobs` held back by
+    /// `paused_notification_cutoff` (independent of `delivery_queue.seq`; FIX-05 × FIX-10):
+    /// - `None` -> no gate active -> empty.
+    /// - `Some(Some(0))` -> confirmed empty at uninstall -> empty.
+    /// - `Some(Some(N))` -> inspects `pending` jobs with `seq <= N`.
+    /// - `Some(None)` -> legacy/incomplete fail-closed gate -> inspects all `pending` jobs.
+    pub fn preview_notification_resume_eligibility(
+        &self,
+        paused_notification_cutoff: Option<Option<i64>>,
+    ) -> Result<NotificationResumeEligibility, PatmatError> {
+        if self.schema_version < NOTIFICATION_JOBS_SCHEMA_VERSION {
+            return Ok(NotificationResumeEligibility::default());
+        }
+        let max_seq_bound: Option<i64> = match paused_notification_cutoff {
+            None => return Ok(NotificationResumeEligibility::default()),
+            Some(Some(max_seq)) if max_seq <= 0 => {
+                return Ok(NotificationResumeEligibility::default());
+            }
+            Some(bound) => bound,
+        };
+
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT nj.seq, nj.target_instance_id, i.ended_at, tqs.paused_reason
+                 FROM notification_jobs nj
+                 JOIN instances i ON i.instance_id = nj.target_instance_id
+                 LEFT JOIN target_queue_states tqs ON tqs.target_instance_id = nj.target_instance_id
+                 WHERE nj.state = 'pending'
+                   AND (?1 IS NULL OR nj.seq <= ?1)
+                 ORDER BY nj.seq ASC",
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("prepare notification resume preview: {e}"),
+                )
+            })?;
+        let rows = stmt
+            .query_map(params![max_seq_bound], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("query notification resume preview: {e}"),
+                )
+            })?;
+
+        let mut out = NotificationResumeEligibility::default();
+        let mut seen_targets: HashSet<String> = HashSet::new();
+        for row in rows {
+            let (seq, target_id, ended_at, paused_reason) = row.map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("read notification resume preview: {e}"),
+                )
+            })?;
+            if ended_at.is_some() {
+                out.excluded_ended_job_seqs.push(seq);
+            } else if paused_reason.is_some() {
+                out.paused_target_job_seqs.push(seq);
+            } else {
+                out.eligible_job_seqs.push(seq);
+                if seen_targets.insert(target_id.clone()) {
+                    out.eligible_target_ids.push(target_id);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Atomically filter gated `pending` v6 `notification_jobs` when the user confirms resuming
+    /// paused pre-reinstall work (`paused_notification_cutoff`, independent of
+    /// `delivery_queue.seq`; FIX-05 × FIX-10):
+    /// - Skips gated pending jobs targeting already-ended instances (`stale_instance`) and syncs
+    ///   legacy `notifications` projections.
+    /// - Keeps gated pending jobs on `target_queue_states`-paused instances untouched in `pending`
+    ///   (NEVER bypasses `delivery_unknown` target pauses).
+    /// - Returns distinct live unpaused `eligible_target_ids` to nudge once the gate is cleared.
+    pub fn prepare_notification_resume_eligibility(
+        &mut self,
+        now_ms: i64,
+        paused_notification_cutoff: Option<Option<i64>>,
+    ) -> Result<NotificationResumeEligibility, PatmatError> {
+        if self.schema_version < NOTIFICATION_JOBS_SCHEMA_VERSION {
+            return Ok(NotificationResumeEligibility::default());
+        }
+        let max_seq_bound: Option<i64> = match paused_notification_cutoff {
+            None => return Ok(NotificationResumeEligibility::default()),
+            Some(Some(max_seq)) if max_seq <= 0 => {
+                return Ok(NotificationResumeEligibility::default());
+            }
+            Some(bound) => bound,
+        };
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("prepare_notification_resume_eligibility tx: {e}"),
+                )
+            })?;
+
+        type PendingNotifRow = (
+            i64,
+            String,
+            String,
+            i64,
+            String,
+            Option<i64>,
+            Option<String>,
+        );
+        let candidates: Vec<PendingNotifRow> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT nj.seq, nj.task_id, nj.notification_kind, nj.revision_seq,
+                            nj.target_instance_id, i.ended_at, tqs.paused_reason
+                     FROM notification_jobs nj
+                     JOIN instances i ON i.instance_id = nj.target_instance_id
+                     LEFT JOIN target_queue_states tqs ON tqs.target_instance_id = nj.target_instance_id
+                     WHERE nj.state = 'pending'
+                       AND (?1 IS NULL OR nj.seq <= ?1)
+                     ORDER BY nj.seq ASC",
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("prepare notification resume candidates: {e}"),
+                    )
+                })?;
+            let rows = stmt
+                .query_map(params![max_seq_bound], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                })
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("query notification resume candidates: {e}"),
+                    )
+                })?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("read notification resume candidates: {e}"),
+                )
+            })?
+        };
+
+        let mut out = NotificationResumeEligibility::default();
+        let mut seen_targets: HashSet<String> = HashSet::new();
+        for (seq, task_id, kind_raw, revision_seq, target_id, ended_at, paused_reason) in candidates
+        {
+            if ended_at.is_some() {
+                if let Some(kind) = NotificationKind::parse(&kind_raw) {
+                    let key = NotificationJobCasKey::new(task_id, kind, revision_seq);
+                    if skip_pending_notification_job_in_tx(
+                        &tx,
+                        self.schema_version,
+                        &key,
+                        "stale_instance",
+                        now_ms,
+                    )? {
+                        out.excluded_ended_job_seqs.push(seq);
+                    }
+                }
+            } else if paused_reason.is_some() {
+                out.paused_target_job_seqs.push(seq);
+            } else {
+                out.eligible_job_seqs.push(seq);
+                if seen_targets.insert(target_id.clone()) {
+                    out.eligible_target_ids.push(target_id);
+                }
+            }
+        }
+
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("commit prepare_notification_resume_eligibility: {e}"),
+            )
+        })?;
         Ok(out)
     }
 }
@@ -2260,6 +2518,265 @@ mod tests {
         assert!(
             err.message.contains("preview management auth check"),
             "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn fix05_fix10_notification_cutoff_snapshot_wal_degraded_and_resume_eligibility() {
+        use crate::{
+            EnqueueNotificationJobParams, NotificationJobState, NotificationKind,
+            NotificationTaskKind,
+        };
+
+        let t0 = 1_700_000_000_000i64;
+
+        // 1. Absent DB -> `max_notification_seq: None`, `pending_notification_count: 0`.
+        let absent_dir = TempDir::new().unwrap();
+        let absent_snap = inspect_active_work_readonly(absent_dir.path());
+        assert!(!absent_snap.db_exists);
+        assert_eq!(absent_snap.max_notification_seq, None);
+        assert_eq!(absent_snap.pending_notification_count, 0);
+
+        // 2. Pre-v6 (v5) DB without `notification_jobs` -> complete snapshot reports `Some(0)`!
+        let v5_dir = TempDir::new().unwrap();
+        let v5_migrations: &[(i64, &str)] = &[
+            (1, include_str!("migrations/0001_initial.sql")),
+            (2, include_str!("migrations/0002_phase2.sql")),
+            (3, include_str!("migrations/0003_delivery_queue.sql")),
+            (4, include_str!("migrations/0004_phase3_turns_results.sql")),
+            (5, include_str!("migrations/0005_delivery_recovery.sql")),
+        ];
+        {
+            let v5 = Store::open_with_migrations(v5_dir.path(), t0, 5, v5_migrations).unwrap();
+            let live_v5 = v5.inspect_active_work().unwrap();
+            assert_eq!(live_v5.max_notification_seq, Some(0));
+            assert_eq!(live_v5.pending_notification_count, 0);
+        }
+        let ro_v5 = inspect_active_work_readonly(v5_dir.path());
+        assert!(ro_v5.db_readable);
+        assert!(ro_v5.warning.is_none());
+        assert_eq!(ro_v5.max_notification_seq, Some(0));
+        assert_eq!(ro_v5.pending_notification_count, 0);
+
+        // 3. Empty v6 DB -> complete snapshot reports `Some(0)`.
+        let dir = TempDir::new().unwrap();
+        let mut store = Store::open(dir.path(), t0).unwrap();
+        let empty_live = store.inspect_active_work().unwrap();
+        assert_eq!(empty_live.max_notification_seq, Some(0));
+        assert_eq!(empty_live.pending_notification_count, 0);
+
+        let sess = store
+            .upsert_workspace_session(HostKind::Herdr, "s1", "/tmp/s1.sock", "g1", t0, || {
+                [0xc1; 16]
+            })
+            .unwrap();
+        let live_t = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p1",
+                "claude",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "v1:live".into(),
+                    source: "herdr".into(),
+                },
+                Some("live"),
+                t0,
+                || [0xc2; 16],
+            )
+            .unwrap();
+        let ended_t = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p2",
+                "claude",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "v1:ended".into(),
+                    source: "herdr".into(),
+                },
+                Some("ended"),
+                t0,
+                || [0xc3; 16],
+            )
+            .unwrap();
+        let paused_t = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p3",
+                "claude",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "v1:paused".into(),
+                    source: "herdr".into(),
+                },
+                Some("paused"),
+                t0,
+                || [0xc4; 16],
+            )
+            .unwrap();
+
+        // Checkpoint baseline so subsequent notification jobs live strictly in uncheckpointed WAL!
+        store
+            .connection()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        store
+            .connection()
+            .execute_batch("PRAGMA wal_autocheckpoint = 0;")
+            .unwrap();
+
+        let j_live = store
+            .enqueue_notification_job(&EnqueueNotificationJobParams {
+                task_id: "t-live-1",
+                task_kind: NotificationTaskKind::Tell,
+                notification_kind: NotificationKind::TargetClosed,
+                revision_seq: 0,
+                target_instance_id: &live_t.instance_id,
+                close_reason: Some("close_agent"),
+                payload_json: None,
+                now_ms: t0 + 10,
+            })
+            .unwrap()
+            .into_record();
+        let j_ended = store
+            .enqueue_notification_job(&EnqueueNotificationJobParams {
+                task_id: "t-ended-2",
+                task_kind: NotificationTaskKind::Tell,
+                notification_kind: NotificationKind::TargetClosed,
+                revision_seq: 0,
+                target_instance_id: &ended_t.instance_id,
+                close_reason: Some("close_agent"),
+                payload_json: None,
+                now_ms: t0 + 11,
+            })
+            .unwrap()
+            .into_record();
+        let j_paused = store
+            .enqueue_notification_job(&EnqueueNotificationJobParams {
+                task_id: "t-paused-3",
+                task_kind: NotificationTaskKind::Tell,
+                notification_kind: NotificationKind::TargetClosed,
+                revision_seq: 0,
+                target_instance_id: &paused_t.instance_id,
+                close_reason: Some("close_agent"),
+                payload_json: None,
+                now_ms: t0 + 12,
+            })
+            .unwrap()
+            .into_record();
+
+        let cutoff_n = j_paused.seq;
+        assert_eq!(cutoff_n, 3);
+
+        // Live & WAL-memory read-only snapshot BOTH observe exact `Some(3)` and 3 pending jobs!
+        let live_snap = store.inspect_active_work().unwrap();
+        assert_eq!(live_snap.max_notification_seq, Some(cutoff_n));
+        assert_eq!(live_snap.pending_notification_count, 3);
+
+        let wal_path = wal_sidecar_path(store.db_path());
+        assert!(fs::metadata(&wal_path).unwrap().len() > 0);
+        let ro_wal = inspect_active_work_readonly(dir.path());
+        assert!(ro_wal.db_readable);
+        assert!(ro_wal.warning.is_none());
+        assert_eq!(ro_wal.summary.source, "readonly_store_wal_memory");
+        assert_eq!(ro_wal.max_notification_seq, Some(cutoff_n));
+        assert_eq!(ro_wal.pending_notification_count, 3);
+
+        // Degraded stale-WAL fallback (memory limit too small) MUST return `max_notification_seq: None`
+        // (fail-closed, NEVER leaking stale main DB `0` as an allow cutoff!).
+        let degraded = inspect_active_work_readonly_with_limit(dir.path(), 64);
+        assert!(degraded.warning.is_some());
+        assert_eq!(degraded.max_queue_seq, None);
+        assert_eq!(degraded.max_notification_seq, None);
+
+        // Enqueue a post-cutoff job (`seq = 4 > cutoff_n`), end `ended_t`, and pause `paused_t`.
+        let j_new = store
+            .enqueue_notification_job(&EnqueueNotificationJobParams {
+                task_id: "t-new-4",
+                task_kind: NotificationTaskKind::Tell,
+                notification_kind: NotificationKind::TargetClosed,
+                revision_seq: 0,
+                target_instance_id: &live_t.instance_id,
+                close_reason: Some("close_agent"),
+                payload_json: None,
+                now_ms: t0 + 20,
+            })
+            .unwrap()
+            .into_record();
+        assert!(j_new.seq > cutoff_n);
+
+        store.end_instance(&ended_t.instance_id, t0 + 25).unwrap();
+        store
+            .connection()
+            .execute(
+                "INSERT INTO target_queue_states (
+                     target_instance_id, target_host, target_session_id,
+                     paused_reason, paused_item_id, paused_at, updated_at
+                 ) VALUES (?1, 'herdr', ?2, 'delivery_unknown', NULL, ?3, ?3)",
+                params![&paused_t.instance_id, &sess.session_id, t0 + 26],
+            )
+            .unwrap();
+
+        // 4. Cutoff gating across all 4 cutoff shapes:
+        //    - `None` (no gate) -> empty gated eligibility.
+        assert_eq!(
+            store.preview_notification_resume_eligibility(None).unwrap(),
+            NotificationResumeEligibility::default()
+        );
+        //    - `Some(Some(0))` (confirmed empty) -> empty gated eligibility.
+        assert_eq!(
+            store
+                .preview_notification_resume_eligibility(Some(Some(0)))
+                .unwrap(),
+            NotificationResumeEligibility::default()
+        );
+        //    - `Some(None)` (legacy/incomplete fail-closed) -> includes ALL 4 pending jobs!
+        let prev_all = store
+            .preview_notification_resume_eligibility(Some(None))
+            .unwrap();
+        assert_eq!(prev_all.eligible_job_seqs, vec![j_live.seq, j_new.seq]);
+        assert_eq!(prev_all.eligible_target_ids, vec![live_t.instance_id.clone()]);
+        assert_eq!(prev_all.excluded_ended_job_seqs, vec![j_ended.seq]);
+        assert_eq!(prev_all.paused_target_job_seqs, vec![j_paused.seq]);
+
+        //    - `Some(Some(cutoff_n))` -> includes ONLY `seq <= cutoff_n` (`j_live`, `j_ended`, `j_paused`),
+        //      NEVER `j_new`!
+        let prev_cut = store
+            .preview_notification_resume_eligibility(Some(Some(cutoff_n)))
+            .unwrap();
+        assert_eq!(prev_cut.eligible_job_seqs, vec![j_live.seq]);
+        assert_eq!(prev_cut.eligible_target_ids, vec![live_t.instance_id.clone()]);
+        assert_eq!(prev_cut.excluded_ended_job_seqs, vec![j_ended.seq]);
+        assert_eq!(prev_cut.paused_target_job_seqs, vec![j_paused.seq]);
+
+        // Prepare under `Some(Some(cutoff_n))`: atomically skips `j_ended` (`stale_instance`),
+        // leaves `j_paused` untouched in `pending`, and leaves `j_new` untouched in `pending`!
+        let prep_cut = store
+            .prepare_notification_resume_eligibility(t0 + 30, Some(Some(cutoff_n)))
+            .unwrap();
+        assert_eq!(prep_cut, prev_cut);
+        let ended_after = store
+            .get_notification_job(&j_ended.cas_key())
+            .unwrap()
+            .unwrap();
+        assert_eq!(ended_after.state, NotificationJobState::Skipped);
+        assert_eq!(ended_after.error_code.as_deref(), Some("stale_instance"));
+        assert_eq!(
+            store
+                .get_notification_job(&j_paused.cas_key())
+                .unwrap()
+                .unwrap()
+                .state,
+            NotificationJobState::Pending
+        );
+        assert_eq!(
+            store
+                .get_notification_job(&j_new.cas_key())
+                .unwrap()
+                .unwrap()
+                .state,
+            NotificationJobState::Pending
         );
     }
 }
