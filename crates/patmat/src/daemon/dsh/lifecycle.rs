@@ -1982,25 +1982,23 @@ impl DshManager {
             .filter(|s| !s.trim().is_empty())
             .map(str::to_string);
         let (auth_mode, mut account_credentials_secret, enforce_account_model) =
-            if api_key_opt.is_some() {
-                ("api_key".to_string(), None, req.require_account_model)
-            } else if req.use_existing_auth {
-                let secret = extract_readonly_account_credentials(
-                    state.exec_env.home.as_deref(),
-                    existing_auth_source_override.as_deref(),
-                    state.paths.uid,
-                )
-                .map_err(|e| e.with_host(req.host.as_str()))?;
-                provision_readonly_credential_profile(dsh_home_path, state.paths.uid)
-                    .map_err(|e| e.with_host(req.host.as_str()))?;
-                ("existing_account_readonly".to_string(), Some(secret), true)
-            } else {
-                (
-                    "zero_credential".to_string(),
-                    None,
-                    req.require_account_model,
-                )
-            };
+            resolve_launch_and_bind_auth_with(
+                LaunchBindAuthContext {
+                    host: req.host,
+                    has_api_key: api_key_opt.is_some(),
+                    use_existing_auth: req.use_existing_auth,
+                    require_account_model: req.require_account_model,
+                },
+                require_existing_account_transport,
+                || {
+                    extract_readonly_account_credentials(
+                        state.exec_env.home.as_deref(),
+                        existing_auth_source_override.as_deref(),
+                        state.paths.uid,
+                    )
+                },
+                || provision_readonly_credential_profile(dsh_home_path, state.paths.uid),
+            )?;
 
         let mut hc_env: Vec<(String, String)> = Vec::new();
         if let Some(ref s) = req.hc_session {
@@ -2946,41 +2944,24 @@ impl DshManager {
         let api_key_opt = std::env::var("DEEPSEEK_API_KEY")
             .ok()
             .filter(|s| !s.trim().is_empty());
-        let (mut account_credentials_secret, enforce_account_model) = if api_key_opt.is_some() {
-            (None, false)
-        } else if state.paths.test_mode {
-            if let Ok(src) = std::env::var("PATMAT_TEST_DSH_AUTH_SOURCE") {
-                if !src.trim().is_empty() {
-                    let secret = extract_readonly_account_credentials(
-                        state.exec_env.home.as_deref(),
-                        Some(src.trim()),
-                        state.paths.uid,
-                    )
-                    .map_err(|e| e.with_host(session.host.as_str()))?;
-                    provision_readonly_credential_profile(&dsh_home_path, state.paths.uid)
-                        .map_err(|e| e.with_host(session.host.as_str()))?;
-                    (Some(secret), true)
-                } else {
-                    (None, false)
-                }
-            } else {
-                (None, false)
-            }
-        } else if let Some(home) = state.exec_env.home.as_deref() {
-            let default_creds = Path::new(home).join(".dsh").join(".credentials.yaml");
-            if default_creds.exists() {
-                let secret =
-                    extract_readonly_account_credentials(Some(home), None, state.paths.uid)
-                        .map_err(|e| e.with_host(session.host.as_str()))?;
-                provision_readonly_credential_profile(&dsh_home_path, state.paths.uid)
-                    .map_err(|e| e.with_host(session.host.as_str()))?;
-                (Some(secret), true)
-            } else {
-                (None, false)
-            }
+        let test_auth_source = if api_key_opt.is_none() && state.paths.test_mode {
+            std::env::var("PATMAT_TEST_DSH_AUTH_SOURCE").ok()
         } else {
-            (None, false)
+            None
         };
+        let (mut account_credentials_secret, enforce_account_model) =
+            resolve_formal_launch_auth_with(
+                FormalLaunchAuthContext {
+                    host: session.host,
+                    has_api_key: api_key_opt.is_some(),
+                    test_mode: state.paths.test_mode,
+                    test_auth_source: test_auth_source.as_deref(),
+                    home: state.exec_env.home.as_deref(),
+                },
+                require_existing_account_transport,
+                |home, src| extract_readonly_account_credentials(home, src, state.paths.uid),
+                || provision_readonly_credential_profile(&dsh_home_path, state.paths.uid),
+            )?;
 
         // Create private `0600` ephemeral attach socket + token file AND persistent reattach socket.
         let attach_sock = state.paths.runtime_dir.join(format!("da-{tag}.sock"));
@@ -9426,6 +9407,139 @@ fn credential_source_handle_facts(
     })
 }
 
+/// Verify that the current platform implements secure in-memory transport for read-only existing
+/// DeepSeek account credentials (`PATMAT_DSH_CRED_FD` POSIX pipe).
+///
+/// Unix platforms support the FD pipe and return `Ok(())`. Non-Unix platforms (Windows) fail early
+/// with [`ErrorCode::AuthDenied`] before reading any credential file, generating the read-only
+/// account plugin, or forwarding `account_credentials_json` to the bridge.
+pub(crate) fn require_existing_account_transport() -> Result<(), PatmatError> {
+    require_existing_account_transport_for_platform(cfg!(unix))
+}
+
+pub(crate) fn require_existing_account_transport_for_platform(
+    unix_credential_pipe_supported: bool,
+) -> Result<(), PatmatError> {
+    if unix_credential_pipe_supported {
+        return Ok(());
+    }
+
+    Err(PatmatError::new(
+        ErrorCode::AuthDenied,
+        "read-only existing DeepSeek account authentication is unavailable on Windows; secure credential transport is not implemented",
+    )
+    .with_stage("dsh"))
+}
+
+struct LaunchBindAuthContext {
+    host: HostKind,
+    has_api_key: bool,
+    use_existing_auth: bool,
+    require_account_model: bool,
+}
+
+struct FormalLaunchAuthContext<'a> {
+    host: HostKind,
+    has_api_key: bool,
+    test_mode: bool,
+    test_auth_source: Option<&'a str>,
+    home: Option<&'a str>,
+}
+
+fn prepare_readonly_existing_account_credentials_with<FTransport, FExtract, FProvision>(
+    host: HostKind,
+    require_transport: FTransport,
+    extract: FExtract,
+    provision: FProvision,
+) -> Result<ZeroizingSecret, PatmatError>
+where
+    FTransport: FnOnce() -> Result<(), PatmatError>,
+    FExtract: FnOnce() -> Result<ZeroizingSecret, PatmatError>,
+    FProvision: FnOnce() -> Result<(), PatmatError>,
+{
+    require_transport().map_err(|e| e.with_host(host.as_str()))?;
+    let secret = extract().map_err(|e| e.with_host(host.as_str()))?;
+    provision().map_err(|e| e.with_host(host.as_str()))?;
+    Ok(secret)
+}
+
+fn resolve_launch_and_bind_auth_with<FTransport, FExtract, FProvision>(
+    ctx: LaunchBindAuthContext,
+    require_transport: FTransport,
+    extract: FExtract,
+    provision: FProvision,
+) -> Result<(String, Option<ZeroizingSecret>, bool), PatmatError>
+where
+    FTransport: FnOnce() -> Result<(), PatmatError>,
+    FExtract: FnOnce() -> Result<ZeroizingSecret, PatmatError>,
+    FProvision: FnOnce() -> Result<(), PatmatError>,
+{
+    if ctx.has_api_key {
+        Ok(("api_key".to_string(), None, ctx.require_account_model))
+    } else if ctx.use_existing_auth {
+        let secret = prepare_readonly_existing_account_credentials_with(
+            ctx.host,
+            require_transport,
+            extract,
+            provision,
+        )?;
+        Ok(("existing_account_readonly".to_string(), Some(secret), true))
+    } else {
+        Ok((
+            "zero_credential".to_string(),
+            None,
+            ctx.require_account_model,
+        ))
+    }
+}
+
+fn resolve_formal_launch_auth_with<FTransport, FExtract, FProvision>(
+    ctx: FormalLaunchAuthContext<'_>,
+    require_transport: FTransport,
+    extract: FExtract,
+    provision: FProvision,
+) -> Result<(Option<ZeroizingSecret>, bool), PatmatError>
+where
+    FTransport: FnOnce() -> Result<(), PatmatError>,
+    FExtract: FnOnce(Option<&str>, Option<&str>) -> Result<ZeroizingSecret, PatmatError>,
+    FProvision: FnOnce() -> Result<(), PatmatError>,
+{
+    if ctx.has_api_key {
+        Ok((None, false))
+    } else if ctx.test_mode {
+        if let Some(src) = ctx
+            .test_auth_source
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let secret = prepare_readonly_existing_account_credentials_with(
+                ctx.host,
+                require_transport,
+                || extract(ctx.home, Some(src)),
+                provision,
+            )?;
+            Ok((Some(secret), true))
+        } else {
+            Ok((None, false))
+        }
+    } else if let Some(home_dir) = ctx.home {
+        let default_creds = Path::new(home_dir).join(".dsh").join(".credentials.yaml");
+        if default_creds.exists() {
+            let secret = prepare_readonly_existing_account_credentials_with(
+                ctx.host,
+                require_transport,
+                || extract(Some(home_dir), None),
+                provision,
+            )?;
+            Ok((Some(secret), true))
+        } else {
+            Ok((None, false))
+        }
+    } else {
+        Ok((None, false))
+    }
+}
+
 /// Trusted local read-only credential adapter (Codex ruling #184 §1.1):
 /// Opens the user's `~/.dsh/.credentials.yaml` (or `source_override` in `test_mode`), verifies
 /// UID, owner-only permissions (`0600`), regular file, and zero symlinks, and extracts ONLY
@@ -14102,5 +14216,413 @@ mod dsh_bridge_platform_env_and_auth_tests {
         assert!(ops.remove_if_identity_matches(&obj));
         rollback_created_private_objects(&mut ops, created);
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn existing_account_transport_capability_allows_unix_and_rejects_windows_early() {
+        assert!(require_existing_account_transport_for_platform(true).is_ok());
+
+        let win_err = require_existing_account_transport_for_platform(false).unwrap_err();
+        assert_eq!(win_err.code, ErrorCode::AuthDenied);
+        assert_eq!(win_err.stage.as_deref(), Some("dsh"));
+        assert!(
+            win_err.message.contains("Windows")
+                && win_err
+                    .message
+                    .contains("secure credential transport is not implemented"),
+            "unexpected capability error: {win_err:?}"
+        );
+
+        #[cfg(unix)]
+        assert!(require_existing_account_transport().is_ok());
+
+        #[cfg(not(unix))]
+        {
+            let err = require_existing_account_transport().unwrap_err();
+            assert_eq!(err.code, ErrorCode::AuthDenied);
+            assert_eq!(err.stage.as_deref(), Some("dsh"));
+            assert!(err.message.contains("Windows"), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn launch_and_bind_auth_resolution_rejects_windows_existing_auth_before_reading_or_provisioning()
+     {
+        // 1. Windows explicit existing-auth fails BEFORE reading credentials or generating plugin.
+        for host in [HostKind::Herdr, HostKind::Hc] {
+            let mut extract_calls = 0usize;
+            let mut provision_calls = 0usize;
+            let err = resolve_launch_and_bind_auth_with(
+                LaunchBindAuthContext {
+                    host,
+                    has_api_key: false,
+                    use_existing_auth: true,
+                    require_account_model: false,
+                },
+                || require_existing_account_transport_for_platform(false),
+                || {
+                    extract_calls += 1;
+                    Ok(ZeroizingSecret::from_string(
+                        "{\"should_never_read\":true}".into(),
+                    ))
+                },
+                || {
+                    provision_calls += 1;
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::AuthDenied);
+            assert_eq!(err.stage.as_deref(), Some("dsh"));
+            assert_eq!(err.host.as_deref(), Some(host.as_str()));
+            assert!(err.message.contains("Windows"), "{err:?}");
+            assert_eq!(extract_calls, 0, "must fail before reading credentials");
+            assert_eq!(
+                provision_calls, 0,
+                "must fail before generating account plugin"
+            );
+        }
+
+        // 2. DEEPSEEK_API_KEY priority is completely unchanged even when use_existing_auth is set
+        //    on a platform without existing-account transport.
+        let mut transport_calls = 0usize;
+        let mut extract_calls = 0usize;
+        let mut provision_calls = 0usize;
+        let (mode, secret, enforce) = resolve_launch_and_bind_auth_with(
+            LaunchBindAuthContext {
+                host: HostKind::Herdr,
+                has_api_key: true,
+                use_existing_auth: true,
+                require_account_model: false,
+            },
+            || {
+                transport_calls += 1;
+                require_existing_account_transport_for_platform(false)
+            },
+            || {
+                extract_calls += 1;
+                Ok(ZeroizingSecret::from_string("{}".into()))
+            },
+            || {
+                provision_calls += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(mode, "api_key");
+        assert!(secret.is_none());
+        assert!(!enforce);
+        assert_eq!(transport_calls, 0);
+        assert_eq!(extract_calls, 0);
+        assert_eq!(provision_calls, 0);
+
+        // 3. Zero-credential mode remains unaffected when neither API key nor existing-auth is requested.
+        let (mode, secret, enforce) = resolve_launch_and_bind_auth_with(
+            LaunchBindAuthContext {
+                host: HostKind::Hc,
+                has_api_key: false,
+                use_existing_auth: false,
+                require_account_model: false,
+            },
+            || require_existing_account_transport_for_platform(false),
+            || panic!("zero-credential mode must not read account credentials"),
+            || panic!("zero-credential mode must not provision account plugin"),
+        )
+        .unwrap();
+        assert_eq!(mode, "zero_credential");
+        assert!(secret.is_none());
+        assert!(!enforce);
+
+        // 4. Unix synthetic credentials path continues to extract and provision cleanly.
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let uid = unsafe { libc::geteuid() };
+            let home_dir = tmp.path().join("home");
+            let dsh_dir = home_dir.join(".dsh");
+            let dsh_home = tmp.path().join("dsh_home");
+            fs::create_dir_all(&dsh_dir).unwrap();
+            fs::create_dir_all(&dsh_home).unwrap();
+            fs::set_permissions(&dsh_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&dsh_home, fs::Permissions::from_mode(0o700)).unwrap();
+            let creds = dsh_dir.join(".credentials.yaml");
+            fs::write(
+                &creds,
+                "version: 1\nrecords:\n  deepseek-account-platform/default:\n    kind: grant\n    payload:\n      version: 1\n      token: dsh_mock_unix_launch_bind_tok\n      issuer: https://platform.deepseek.com\n",
+            )
+            .unwrap();
+            fs::set_permissions(&creds, fs::Permissions::from_mode(0o600)).unwrap();
+
+            let (mode, secret, enforce) = resolve_launch_and_bind_auth_with(
+                LaunchBindAuthContext {
+                    host: HostKind::Herdr,
+                    has_api_key: false,
+                    use_existing_auth: true,
+                    require_account_model: false,
+                },
+                require_existing_account_transport,
+                || {
+                    extract_readonly_account_credentials(
+                        Some(&home_dir.to_string_lossy()),
+                        None,
+                        uid,
+                    )
+                },
+                || provision_readonly_credential_profile(&dsh_home, uid),
+            )
+            .unwrap();
+            assert_eq!(mode, "existing_account_readonly");
+            assert!(enforce);
+            assert!(
+                secret
+                    .expect("synthetic credential payload")
+                    .as_str()
+                    .contains("dsh_mock_unix_launch_bind_tok")
+            );
+            assert!(dsh_home.join("profiles/acp/cordis.patch.yml").is_file());
+            assert!(
+                dsh_home
+                    .join("profiles/acp/patmat-readonly-credentials.mjs")
+                    .is_file()
+            );
+        }
+    }
+
+    #[test]
+    fn formal_launch_auth_resolution_windows_early_rejection_and_zero_credential_semantics() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home_with_creds = tmp.path().join("home_with_creds");
+        let dsh_dir = home_with_creds.join(".dsh");
+        fs::create_dir_all(&dsh_dir).unwrap();
+        let creds_path = dsh_dir.join(".credentials.yaml");
+        fs::write(&creds_path, "not-even-read-on-windows\n").unwrap();
+        let home_without_creds = tmp.path().join("home_without_creds");
+        fs::create_dir_all(&home_without_creds).unwrap();
+
+        let home_with_str = home_with_creds.to_string_lossy().into_owned();
+        let home_without_str = home_without_creds.to_string_lossy().into_owned();
+        let creds_str = creds_path.to_string_lossy().into_owned();
+
+        // 1. DEEPSEEK_API_KEY always wins in both test_mode and production, even on Windows.
+        for (test_mode, test_src, home) in [
+            (true, Some(creds_str.as_str()), Some(home_with_str.as_str())),
+            (false, None, Some(home_with_str.as_str())),
+        ] {
+            let (secret, enforce) = resolve_formal_launch_auth_with(
+                FormalLaunchAuthContext {
+                    host: HostKind::Herdr,
+                    has_api_key: true,
+                    test_mode,
+                    test_auth_source: test_src,
+                    home,
+                },
+                || panic!("API key path must not check existing-account transport"),
+                |_, _| panic!("API key path must not extract credentials"),
+                || panic!("API key path must not provision account plugin"),
+            )
+            .unwrap();
+            assert!(secret.is_none());
+            assert!(!enforce);
+        }
+
+        // 2. test_mode with explicit PATMAT_TEST_DSH_AUTH_SOURCE fails BEFORE reading or provisioning.
+        let mut extract_calls = 0usize;
+        let mut provision_calls = 0usize;
+        let err = resolve_formal_launch_auth_with(
+            FormalLaunchAuthContext {
+                host: HostKind::Hc,
+                has_api_key: false,
+                test_mode: true,
+                test_auth_source: Some(&creds_str),
+                home: Some(&home_without_str),
+            },
+            || require_existing_account_transport_for_platform(false),
+            |_, _| {
+                extract_calls += 1;
+                Ok(ZeroizingSecret::from_string("{}".into()))
+            },
+            || {
+                provision_calls += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::AuthDenied);
+        assert_eq!(err.stage.as_deref(), Some("dsh"));
+        assert_eq!(err.host.as_deref(), Some("hc"));
+        assert!(err.message.contains("Windows"), "{err:?}");
+        assert_eq!(extract_calls, 0);
+        assert_eq!(provision_calls, 0);
+
+        // 3. test_mode without PATMAT_TEST_DSH_AUTH_SOURCE (or blank) keeps zero-credential mode.
+        for empty_src in [None, Some(""), Some("   ")] {
+            let (secret, enforce) = resolve_formal_launch_auth_with(
+                FormalLaunchAuthContext {
+                    host: HostKind::Herdr,
+                    has_api_key: false,
+                    test_mode: true,
+                    test_auth_source: empty_src,
+                    home: Some(&home_with_str),
+                },
+                || panic!("zero-credential test_mode must not require existing-account transport"),
+                |_, _| panic!("zero-credential test_mode must not read credentials"),
+                || panic!("zero-credential test_mode must not provision plugin"),
+            )
+            .unwrap();
+            assert!(secret.is_none());
+            assert!(!enforce);
+        }
+
+        // 4. Production mode when ~/.dsh/.credentials.yaml EXISTS: MUST NOT silently downgrade to
+        //    zero credentials, and MUST error BEFORE reading content or provisioning plugin.
+        let mut prod_extract_calls = 0usize;
+        let mut prod_provision_calls = 0usize;
+        let prod_err = resolve_formal_launch_auth_with(
+            FormalLaunchAuthContext {
+                host: HostKind::Herdr,
+                has_api_key: false,
+                test_mode: false,
+                test_auth_source: None,
+                home: Some(&home_with_str),
+            },
+            || require_existing_account_transport_for_platform(false),
+            |_, _| {
+                prod_extract_calls += 1;
+                Ok(ZeroizingSecret::from_string("{}".into()))
+            },
+            || {
+                prod_provision_calls += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(prod_err.code, ErrorCode::AuthDenied);
+        assert_eq!(prod_err.stage.as_deref(), Some("dsh"));
+        assert_eq!(prod_err.host.as_deref(), Some("herdr"));
+        assert!(prod_err.message.contains("Windows"), "{prod_err:?}");
+        assert_eq!(
+            prod_extract_calls, 0,
+            "production Windows rejection must happen before reading credentials"
+        );
+        assert_eq!(
+            prod_provision_calls, 0,
+            "production Windows rejection must happen before provisioning account plugin"
+        );
+
+        // 5. Production mode when ~/.dsh/.credentials.yaml is ABSENT (or home is None): preserves
+        //    existing zero-credential behavior on Windows.
+        for home_opt in [Some(home_without_str.as_str()), None] {
+            let (secret, enforce) = resolve_formal_launch_auth_with(
+                FormalLaunchAuthContext {
+                    host: HostKind::Herdr,
+                    has_api_key: false,
+                    test_mode: false,
+                    test_auth_source: None,
+                    home: home_opt,
+                },
+                || panic!("absent credentials must preserve zero-credential mode"),
+                |_, _| panic!("absent credentials must not read credentials"),
+                || panic!("absent credentials must not provision plugin"),
+            )
+            .unwrap();
+            assert!(secret.is_none());
+            assert!(!enforce);
+        }
+
+        // 6. Unix formal launch extracts synthetic credentials and provisions plugin cleanly.
+        #[cfg(unix)]
+        {
+            let uid = unsafe { libc::geteuid() };
+            let unix_home = tmp.path().join("unix_prod_home");
+            let unix_dsh = unix_home.join(".dsh");
+            let dsh_home = tmp.path().join("unix_dsh_home");
+            fs::create_dir_all(&unix_dsh).unwrap();
+            fs::create_dir_all(&dsh_home).unwrap();
+            fs::set_permissions(&unix_dsh, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&dsh_home, fs::Permissions::from_mode(0o700)).unwrap();
+            let unix_creds = unix_dsh.join(".credentials.yaml");
+            fs::write(
+                &unix_creds,
+                "version: 1\nrecords:\n  deepseek-account-platform/default:\n    kind: grant\n    payload:\n      version: 1\n      token: dsh_mock_unix_formal_tok\n      issuer: https://platform.deepseek.com\n",
+            )
+            .unwrap();
+            fs::set_permissions(&unix_creds, fs::Permissions::from_mode(0o600)).unwrap();
+
+            let unix_home_str = unix_home.to_string_lossy().into_owned();
+            let (secret, enforce) = resolve_formal_launch_auth_with(
+                FormalLaunchAuthContext {
+                    host: HostKind::Herdr,
+                    has_api_key: false,
+                    test_mode: false,
+                    test_auth_source: None,
+                    home: Some(&unix_home_str),
+                },
+                require_existing_account_transport,
+                |home, src| extract_readonly_account_credentials(home, src, uid),
+                || provision_readonly_credential_profile(&dsh_home, uid),
+            )
+            .unwrap();
+            assert!(enforce);
+            assert!(
+                secret
+                    .expect("synthetic credential payload")
+                    .as_str()
+                    .contains("dsh_mock_unix_formal_tok")
+            );
+            assert!(dsh_home.join("profiles/acp/cordis.patch.yml").is_file());
+        }
+    }
+
+    /// Verify `extract_readonly_account_credentials` stays independently usable on Windows AND
+    /// preserves strict parent-directory DACL rejection (ordinary inherited-ACL parent +
+    /// strictly hardened owner-only credentials file MUST still be rejected).
+    #[cfg(windows)]
+    #[test]
+    fn fix28_windows_extract_readonly_account_credentials_preserves_strict_parent_acl_rejection() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().to_path_buf();
+        let dsh_dir = home.join(".dsh");
+        fs::create_dir(&dsh_dir).unwrap();
+        let creds = dsh_dir.join(".credentials.yaml");
+        let token = "dsh_mock_win_acl_parent_reject_tok";
+        fs::write(
+            &creds,
+            format!(
+                "version: 1\nrecords:\n  deepseek-account-platform/default:\n    kind: grant\n    payload:\n      version: 1\n      token: {token}\n      issuer: https://platform.deepseek.com\n"
+            ),
+        )
+        .unwrap();
+        // Strictly harden ONLY the credential file while leaving `.dsh` with ordinary inherited ACLs.
+        patmat::sys_windows::apply_owner_only_dacl(&creds).unwrap();
+        patmat::sys_windows::verify_owner_only_path(&creds, "dsh").unwrap();
+        assert!(
+            patmat::sys_windows::verify_owner_only_path(&dsh_dir, "dsh").is_err(),
+            "ordinary fs::create_dir parent must retain inherited (non-protected) ACL"
+        );
+
+        let home_str = home.to_string_lossy().into_owned();
+        let err = extract_readonly_account_credentials(
+            Some(&home_str),
+            None,
+            current_private_fs_uid(),
+        )
+        .expect_err(
+            "inherited-ACL parent directory must still be rejected even with strict file ACL",
+        );
+        assert_eq!(err.code, ErrorCode::AuthDenied);
+        assert!(
+            !err.message.contains(token),
+            "error must never echo secret token"
+        );
+
+        // Once the parent directory also has a strict protected owner-only DACL, the independent
+        // extractor continues to work for security tests.
+        patmat::sys_windows::apply_owner_only_dacl(&dsh_dir).unwrap();
+        let extracted =
+            extract_readonly_account_credentials(Some(&home_str), None, current_private_fs_uid())
+                .expect(
+                    "strict owner-only parent + file must remain readable via standalone extractor",
+                );
+        assert!(extracted.as_str().contains(token));
     }
 }

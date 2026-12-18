@@ -46,7 +46,8 @@ use crate::daemon::dsh::lifecycle::{
     LaunchResourceState, SelftestOp, SelftestRunBeginResult, SelftestRunResourcesResult,
     backfill_hc_terminal_process_identity_with_runner, extract_hc_terminal_pid,
     extract_readonly_account_credentials, is_structured_hc_already_finished,
-    is_structured_hc_not_found, probe_hc_core_observation_with_runner, valid_hc_core_id,
+    is_structured_hc_not_found, probe_hc_core_observation_with_runner,
+    require_existing_account_transport, valid_hc_core_id,
     verify_hc_get_backfill_response_with_runner, verify_hc_terminal_process_identity,
     verify_socket_incarnation,
 };
@@ -10136,6 +10137,70 @@ impl HcSelftestEnv {
 // Issue #15: Daemon-held `dsh --profile acp` selftest runner (rulings #83 Part 3 & #99)
 // =============================================================================
 
+fn precheck_dsh_existing_auth_with<T, FTransport, FExtract>(
+    use_existing_auth: bool,
+    require_transport: FTransport,
+    extract_credentials: FExtract,
+) -> Option<PatmatError>
+where
+    FTransport: FnOnce() -> Result<(), PatmatError>,
+    FExtract: FnOnce() -> Result<T, PatmatError>,
+{
+    if !use_existing_auth {
+        return None;
+    }
+    if let Err(err) = require_transport() {
+        return Some(err);
+    }
+    match extract_credentials() {
+        Ok(secret) => {
+            // Drop and zeroize immediately; Daemon will re-read directly into memory per instance.
+            drop(secret);
+            None
+        }
+        Err(err) => Some(err),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_dsh_existing_auth_unavailable_report(
+    host: HostKind,
+    host_version: String,
+    host_surface: Option<String>,
+    client_version: String,
+    isolation_label: &str,
+    workspace_strategy: &str,
+    nonce: String,
+    duration_ms: u64,
+    cleanup: CleanupReport,
+    workspace_retained: Option<String>,
+    auth_err: &PatmatError,
+) -> CombinationReport {
+    CombinationReport {
+        host: host.as_str().to_string(),
+        host_version,
+        host_surface,
+        client: "dsh".to_string(),
+        client_version,
+        status: SelftestStatus::Unverified,
+        reason_code: Some("authentication_unavailable".to_string()),
+        block_reason: Some(SelftestBlockReason::AuthenticationRequired),
+        message: Some(format!(
+            "Read-only existing DeepSeek account auth unavailable: {} (no paid scenarios started; ~/.dsh/.credentials.yaml was never modified).",
+            auth_err.message
+        )),
+        isolation: isolation_label.to_string(),
+        transport: "acp_stdio_mcp".to_string(),
+        mcp_status: "isolated_mcp_configured".to_string(),
+        workspace_strategy: workspace_strategy.to_string(),
+        nonce,
+        duration_ms,
+        scenarios: Vec::new(),
+        cleanup,
+        workspace_retained,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_dsh_combination(
     run_id: &str,
@@ -10266,26 +10331,22 @@ fn run_dsh_combination(
     };
     let has_safe_auth = deepseek_api_key.is_some() || use_existing_auth || fake_auth;
 
-    // If the user explicitly selected the read-only existing-auth account path, pre-validate that
-    // the local credentials source exists, has owner-only permissions, no symlinks, and contains a
-    // valid official `deepseek-account-platform/default` grant BEFORE launching host sessions.
-    let existing_auth_precheck_err = if use_existing_auth {
-        let real_home = std::env::var("HOME").ok();
-        match extract_readonly_account_credentials(
-            real_home.as_deref(),
-            existing_auth_source_override.as_deref(),
-            paths.uid,
-        ) {
-            Ok(secret) => {
-                // Drop and zeroize immediately; Daemon will re-read directly into memory per instance.
-                drop(secret);
-                None
-            }
-            Err(err) => Some(err),
-        }
-    } else {
-        None
-    };
+    // If the user explicitly selected the read-only existing-auth account path, verify platform
+    // credential transport capability first and then pre-validate that the local credentials
+    // source exists, has owner-only permissions, no symlinks, and contains a valid official
+    // `deepseek-account-platform/default` grant BEFORE launching host sessions.
+    let existing_auth_precheck_err = precheck_dsh_existing_auth_with(
+        use_existing_auth,
+        require_existing_account_transport,
+        || {
+            let real_home = std::env::var("HOME").ok();
+            extract_readonly_account_credentials(
+                real_home.as_deref(),
+                existing_auth_source_override.as_deref(),
+                paths.uid,
+            )
+        },
+    );
 
     if let Some(auth_err) = existing_auth_precheck_err {
         let mut cleanup = CleanupReport::default();
@@ -10297,29 +10358,19 @@ fn run_dsh_combination(
                 .errors
                 .push(format!("failed to remove temp workspace: {e}"));
         }
-        return CombinationReport {
-            host: host.as_str().to_string(),
+        return build_dsh_existing_auth_unavailable_report(
+            host,
             host_version,
             host_surface,
-            client: "dsh".to_string(),
             client_version,
-            status: SelftestStatus::Unverified,
-            reason_code: Some("authentication_unavailable".to_string()),
-            block_reason: Some(SelftestBlockReason::AuthenticationRequired),
-            message: Some(format!(
-                "Read-only existing DeepSeek account auth unavailable: {} (no paid scenarios started; ~/.dsh/.credentials.yaml was never modified).",
-                auth_err.message
-            )),
-            isolation: isolation_label.to_string(),
-            transport: "acp_stdio_mcp".to_string(),
-            mcp_status: "isolated_mcp_configured".to_string(),
-            workspace_strategy: ws.workspace_strategy.to_string(),
+            isolation_label,
+            ws.workspace_strategy,
             nonce,
-            duration_ms: combo_start.elapsed().as_millis() as u64,
-            scenarios: Vec::new(),
+            combo_start.elapsed().as_millis() as u64,
             cleanup,
             workspace_retained,
-        };
+            &auth_err,
+        );
     }
 
     // F3: Mint a short-lived authenticated selftest run context bound to this coordinator
@@ -16460,5 +16511,126 @@ exit 0
             serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
         assert_eq!(disk.resources[0].process_pid, Some(my_pid));
         assert_eq!(disk.resources[0].process_start_us, Some(my_start_us));
+    }
+}
+
+#[cfg(test)]
+mod dsh_existing_auth_platform_tests {
+    use super::*;
+    use crate::daemon::dsh::lifecycle::require_existing_account_transport_for_platform;
+
+    #[test]
+    fn dsh_selftest_existing_auth_precheck_rejects_windows_before_reading_and_maps_unverified() {
+        let mut extract_calls = 0usize;
+        let auth_err = precheck_dsh_existing_auth_with(
+            true,
+            || require_existing_account_transport_for_platform(false),
+            || -> Result<(), PatmatError> {
+                extract_calls += 1;
+                Ok(())
+            },
+        )
+        .expect("Windows existing-auth precheck must fail early");
+        assert_eq!(auth_err.code, ErrorCode::AuthDenied);
+        assert_eq!(auth_err.stage.as_deref(), Some("dsh"));
+        assert!(auth_err.message.contains("Windows"), "{auth_err:?}");
+        assert_eq!(
+            extract_calls, 0,
+            "selftest precheck must fail BEFORE reading credential files on Windows"
+        );
+
+        let report = build_dsh_existing_auth_unavailable_report(
+            HostKind::Herdr,
+            "herdr 1.0".to_string(),
+            None,
+            "dsh 1.0".to_string(),
+            "isolated_workdir_with_existing_auth",
+            "system_temp",
+            "nonce123".to_string(),
+            5,
+            CleanupReport::default(),
+            None,
+            &auth_err,
+        );
+        assert_eq!(report.status, SelftestStatus::Unverified);
+        assert_eq!(
+            report.reason_code.as_deref(),
+            Some("authentication_unavailable")
+        );
+        assert_eq!(
+            report.block_reason,
+            Some(SelftestBlockReason::AuthenticationRequired)
+        );
+        assert_eq!(report.isolation, "isolated_workdir_with_existing_auth");
+        assert!(report.scenarios.is_empty());
+        let msg = report.message.as_deref().unwrap_or_default();
+        assert!(
+            msg.contains("Read-only existing DeepSeek account auth unavailable:")
+                && msg.contains("Windows")
+                && msg.contains(
+                    "(no paid scenarios started; ~/.dsh/.credentials.yaml was never modified)."
+                ),
+            "unexpected selftest report message: {msg}"
+        );
+    }
+
+    #[test]
+    fn dsh_selftest_existing_auth_precheck_preserves_api_key_priority_zero_cred_and_unix_extract() {
+        // 1. DEEPSEEK_API_KEY present (`use_existing_auth = false` even with `--allow-existing-auth`)
+        //    and zero-credential mode (`allow_existing_auth = false`) bypass the existing-auth check.
+        for (deepseek_api_key, allow_existing_auth) in [(Some("sk-live-key"), true), (None, false)]
+        {
+            let use_existing_auth = deepseek_api_key.is_none() && allow_existing_auth;
+            assert!(!use_existing_auth);
+            let err = precheck_dsh_existing_auth_with(
+                use_existing_auth,
+                || panic!("transport check must not run when use_existing_auth is false"),
+                || -> Result<(), PatmatError> {
+                    panic!("credential reader must not run when use_existing_auth is false")
+                },
+            );
+            assert!(err.is_none());
+        }
+
+        // 2. Unix synthetic credentials precheck continues to pass cleanly.
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let uid = unsafe { libc::geteuid() };
+            let dsh_dir = tmp.path().join(".dsh");
+            fs::create_dir(&dsh_dir).unwrap();
+            fs::set_permissions(&dsh_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let creds = dsh_dir.join(".credentials.yaml");
+            fs::write(
+                &creds,
+                "version: 1\nrecords:\n  deepseek-account-platform/default:\n    kind: grant\n    payload:\n      version: 1\n      token: dsh_mock_selftest_precheck_tok\n      issuer: https://platform.deepseek.com\n",
+            )
+            .unwrap();
+            fs::set_permissions(&creds, fs::Permissions::from_mode(0o600)).unwrap();
+            let home_str = tmp.path().to_string_lossy().into_owned();
+
+            let err =
+                precheck_dsh_existing_auth_with(true, require_existing_account_transport, || {
+                    extract_readonly_account_credentials(Some(&home_str), None, uid)
+                });
+            assert!(err.is_none(), "expected Unix precheck to pass: {err:?}");
+        }
+
+        // 3. On non-Unix (Windows), calling the real precheck with `require_existing_account_transport`
+        //    returns the early capability error without invoking `extract_readonly_account_credentials`.
+        #[cfg(not(unix))]
+        {
+            let mut extract_calls = 0usize;
+            let err =
+                precheck_dsh_existing_auth_with(true, require_existing_account_transport, || {
+                    extract_calls += 1;
+                    extract_readonly_account_credentials(None, None, 0)
+                })
+                .expect("Windows real transport precheck must fail early");
+            assert_eq!(err.code, ErrorCode::AuthDenied);
+            assert_eq!(err.stage.as_deref(), Some("dsh"));
+            assert!(err.message.contains("Windows"), "{err:?}");
+            assert_eq!(extract_calls, 0);
+        }
     }
 }
