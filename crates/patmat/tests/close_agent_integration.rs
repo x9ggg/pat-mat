@@ -711,6 +711,10 @@ esac
         fs::write(self.mock_state.join(format!("screen_{pane}")), screen).unwrap();
     }
 
+    fn clear_herdr_screen(&self, pane: &str) {
+        let _ = fs::remove_file(self.mock_state.join(format!("screen_{pane}")));
+    }
+
     fn remove_herdr_agent(&self, pane: &str) {
         let p = self.mock_state.join("agents.json");
         let mut doc: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
@@ -1945,8 +1949,45 @@ fn ac3_main_close_and_confirmed_parent_exit_cascade_waiters_originators_partial_
     let waiter_doc = parse_json_stdout(&waiter_out);
     assert_eq!(waiter_doc["data"]["result_availability"], "exited");
 
-    // Live originator `peer` MUST have received a `[pat&mat closed <peer_tell_id>]` notice
-    // and NEVER received `MGMT_SECRET_BODY`!
+    // FIX-10: Earlier `send_message` transitioned `peer` (`w1:p2`) to `"working"`, so the
+    // `tell` `target_closed` notice is input-protected (`originator_notified == "pending"`, 0
+    // closed notices delivered while `peer` is working), then delivers once `peer` becomes `idle`!
+    assert!(
+        affected.iter().any(|t| {
+            t["task_id"] == peer_tell_id && t["originator_notified"] == "pending"
+        }),
+        "working peer originator must defer tell target_closed notice as pending: {affected:?}"
+    );
+    let peer_closed_while_working = sb
+        .herdr_deliveries()
+        .into_iter()
+        .filter(|d| {
+            d["pane"] == "w1:p2"
+                && d["text"]
+                    .as_str()
+                    .is_some_and(|txt| txt.contains("[pat&mat closed") && txt.contains(&peer_tell_id))
+        })
+        .count();
+    assert_eq!(
+        peer_closed_while_working, 0,
+        "working peer must NOT receive target_closed notice before becoming idle"
+    );
+
+    sb.set_herdr_status("w1:p2", "idle");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut peer_delivered = false;
+    while Instant::now() < deadline {
+        if sb.herdr_deliveries().iter().any(|d| {
+            d["pane"] == "w1:p2"
+                && d["text"]
+                    .as_str()
+                    .is_some_and(|txt| txt.contains("[pat&mat closed") && txt.contains(&peer_tell_id))
+        }) {
+            peer_delivered = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
     let deliveries = sb.herdr_deliveries();
     let peer_deliveries: Vec<&str> = deliveries
         .iter()
@@ -1954,10 +1995,8 @@ fn ac3_main_close_and_confirmed_parent_exit_cascade_waiters_originators_partial_
         .filter_map(|d| d["text"].as_str())
         .collect();
     assert!(
-        peer_deliveries
-            .iter()
-            .any(|txt| txt.contains("[pat&mat closed") && txt.contains(&peer_tell_id)),
-        "live originator peer must receive closed outcome notice for {peer_tell_id}: {peer_deliveries:?}"
+        peer_delivered,
+        "live originator peer must receive closed outcome notice for {peer_tell_id} once idle: {peer_deliveries:?}"
     );
     assert!(
         !peer_deliveries.iter().any(|txt| txt.contains(MGMT_SECRET_BODY)),
@@ -3020,4 +3059,153 @@ fn fix06_authoritative_session_disappearance_reclaims_children() {
     // Unrelated `hc` session and its sub-agent MUST remain completely untouched!
     assert_eq!(sb.log_lines("hc_kills.log").len(), 0);
     assert!(store.get_instance(&hc_other_inst).unwrap().unwrap().ended_at.is_none());
+}
+
+#[test]
+fn fix10_tell_target_closed_notification_obeys_input_protection() {
+    // FIX-10.9 #9: `tell` `target_closed` notifications (which have NO `asks` row) MUST flow
+    // through `notification_jobs` + input protection: an unsent draft on the live `tell`
+    // originator holds the notice `pending` with 0 host prompt calls, and once the draft clears
+    // it delivers EXACTLY ONCE and transitions the v6 `notification_jobs` row to `delivered`!
+    let sb = CloseSandbox::new("pm10-tell-");
+    // Make `lead` (`w1:p1`) busy so `peer` (`w1:p2`)'s `tell` queues in `delivery_queue`.
+    sb.set_herdr_status("w1:p1", "working");
+
+    let peer_tell = sb.run_herdr_as(
+        "w1:p2",
+        &["tell", "lead", "--json"],
+        Some("Queued peer tell before lead closes"),
+    );
+    assert!(
+        peer_tell.status.success(),
+        "peer tell lead failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&peer_tell.stdout),
+        String::from_utf8_lossy(&peer_tell.stderr)
+    );
+    let peer_tell_id = parse_json_stdout(&peer_tell)["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Put an unsent human draft on `peer` (`w1:p2`) while `peer` is `idle`!
+    sb.set_herdr_status("w1:p2", "idle");
+    sb.set_herdr_screen(
+        "w1:p2",
+        "────────────────────────────────────────\n› half typed draft on peer\n────────────────────────────────────────\n  ? for shortcuts\n",
+    );
+
+    // Preview + confirmed force-close `lead` via explicit management CLI.
+    let preview = sb.run_manage(&["manage", "close", "lead", "--json"], None);
+    assert!(!preview.status.success());
+    let snap = parse_json_stdout(&preview)["data"]["confirm_snapshot_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let closed = sb.run_manage(
+        &[
+            "manage",
+            "close",
+            "lead",
+            "--force",
+            "--confirm-snapshot",
+            &snap,
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        closed.status.success(),
+        "manage close lead failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&closed.stdout),
+        String::from_utf8_lossy(&closed.stderr)
+    );
+    let cdata = &parse_json_stdout(&closed)["data"];
+    let affected = cdata["affected_tasks"].as_array().unwrap();
+    let tell_item = affected
+        .iter()
+        .find(|t| t["task_id"] == peer_tell_id)
+        .unwrap_or_else(|| panic!("missing peer_tell_id {peer_tell_id} in affected_tasks: {affected:?}"));
+    assert_eq!(tell_item["actual_outcome"], "queue_ended_target_gone");
+    assert_eq!(
+        tell_item["originator_notified"], "pending",
+        "tell target_closed MUST defer as pending when originator has an unsent draft: {tell_item}"
+    );
+
+    let count_closed_to_peer = || -> usize {
+        sb.herdr_deliveries()
+            .into_iter()
+            .filter(|d| {
+                d["pane"] == "w1:p2"
+                    && d["text"]
+                        .as_str()
+                        .is_some_and(|t| t.contains("[pat&mat closed") && t.contains(&peer_tell_id))
+            })
+            .count()
+    };
+
+    thread::sleep(Duration::from_millis(320));
+    assert_eq!(
+        count_closed_to_peer(),
+        0,
+        "unsent draft on tell originator MUST block target_closed delivery (0 host prompts)"
+    );
+
+    // Verify SQLite truth: v6 `notification_jobs` has `task_kind='tell', notification_kind='target_closed',
+    // state='pending'` with NO `asks` row!
+    {
+        let ro = Store::open_readonly(&sb.state_dir).unwrap();
+        let (task_kind, notif_kind, state): (String, String, String) = ro
+            .connection()
+            .query_row(
+                "SELECT task_kind, notification_kind, state FROM notification_jobs WHERE task_id = ?1",
+                [&peer_tell_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(task_kind, "tell");
+        assert_eq!(notif_kind, "target_closed");
+        assert_eq!(state, "pending");
+        let ask_cnt: i64 = ro
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM asks WHERE id = ?1",
+                [&peer_tell_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ask_cnt, 0, "tell task must not have an asks row");
+    }
+
+    // Clear draft on `peer` -> deferred worker drains and delivers EXACTLY ONCE!
+    sb.clear_herdr_screen("w1:p2");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if count_closed_to_peer() >= 1 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    assert_eq!(
+        count_closed_to_peer(),
+        1,
+        "tell target_closed notification must deliver once draft clears"
+    );
+    thread::sleep(Duration::from_millis(250));
+    assert_eq!(
+        count_closed_to_peer(),
+        1,
+        "tell target_closed notification must deliver EXACTLY ONCE"
+    );
+
+    let ro = Store::open_readonly(&sb.state_dir).unwrap();
+    let final_state: String = ro
+        .connection()
+        .query_row(
+            "SELECT state FROM notification_jobs WHERE task_id = ?1 AND notification_kind = 'target_closed'",
+            [&peer_tell_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(final_state, "delivered");
 }

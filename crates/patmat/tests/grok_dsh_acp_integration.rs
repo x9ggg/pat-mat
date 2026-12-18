@@ -2809,3 +2809,217 @@ fn dsh_background_auto_result_persists_without_get_result_and_no_output_reports_
     assert!(parent_res["data"]["completed_at"].is_null());
     assert_eq!(sb.pane_write_count(), 0);
 }
+
+// ============================================================================
+// TEST 7: FIX-10.9 #6 & #7 — Busy `dsh` reply returns `pending` immediately
+//         (non-blocking), and daemon restart recovers pending ACP notification
+//         while original `dsh` task execution count stays strictly 1!
+// ============================================================================
+
+#[test]
+fn fix10_dsh_busy_reply_nonblocking_and_restart_recovers_pending_notification_without_rerun() {
+    let sb = FormalDshSandbox::new();
+    sb.start_daemon();
+
+    // 1. Start formal `dsh` Main Agent `dsh-req` on `herdr/main`.
+    let started = parse_json_stdout(&sb.run_manage(
+        &[
+            "manage",
+            "start",
+            "--host",
+            "herdr",
+            "--session",
+            "main",
+            "--kind",
+            "dsh",
+            "--cwd",
+            sb.work.to_str().unwrap(),
+            "--full-name",
+            "dsh-req",
+            "--no-prompt",
+            "--json",
+        ],
+        None,
+    ));
+    assert_eq!(started["ok"], true, "start dsh-req failed: {started}");
+    let dsh_req_inst = started["data"]["instance_id"].as_str().unwrap().to_string();
+
+    let find_handle = |inst_id: &str| -> Value {
+        sb.exec_handle_files()
+            .into_iter()
+            .find(|(_, v)| v["instance_id"] == inst_id)
+            .map(|(_, v)| v)
+            .unwrap_or_else(|| panic!("missing exec-handle for {inst_id}"))
+    };
+    let orig_h = find_handle(&dsh_req_inst);
+    let orig_dsh_pid = orig_h["exec_pid"].as_u64().unwrap() as u32;
+    let orig_wrap_pid = orig_h["wrapper_pid"].as_u64().unwrap() as u32;
+    let orig_acp_sid = orig_h["acp_session_id"].as_str().unwrap().to_string();
+
+    // 2. Have `dsh-req` send a real peer `ask` to `herdr-parent` via nested MCP `ask`.
+    let ask_trigger = parse_json_stdout(&sb.run_manage(
+        &["manage", "send", "dsh-req", "--json"],
+        Some("Patmat selftest S1 to=\"herdr-parent\" subject=\"restart-notif\" body=\"Ask from formal dsh\""),
+    ));
+    assert_eq!(ask_trigger["ok"], true, "manage send DIRECTIVE:ASK failed: {ask_trigger}");
+    let ask_trigger_id = ask_trigger["data"]["id"].as_str().unwrap().to_string();
+    let ask_trigger_res = sb.wait_manage_result(&ask_trigger_id);
+    assert_eq!(ask_trigger_res["data"]["answer"], "answered", "ask_trigger_res={ask_trigger_res}");
+
+    let peer_ask_id: String = {
+        let ro = Store::open_readonly(&sb.state_dir).unwrap();
+        ro.connection()
+            .query_row(
+                "SELECT id FROM asks WHERE from_id = ?1 ORDER BY created_at DESC LIMIT 1",
+                [&dsh_req_inst],
+                |r| r.get(0),
+            )
+            .expect("dsh-req must have created a persisted peer ask to herdr-parent")
+    };
+    assert_eq!(
+        sb.acp_events()
+            .iter()
+            .filter(|e| e["event"] == "prompt_received")
+            .count(),
+        1,
+        "expected exactly 1 prompt_received after DIRECTIVE:ASK"
+    );
+
+    // 3. Dispatch a long gated task (`DIRECTIVE:WAIT_FILE`) to make `dsh-req` busy.
+    let gate = sb.work.join("gate-dsh-notif-restart");
+    let busy_send = parse_json_stdout(&sb.run_manage(
+        &["manage", "send", "dsh-req", "--json"],
+        Some(&format!(
+            "DIRECTIVE:WAIT_FILE {} original task finished once",
+            gate.display()
+        )),
+    ));
+    assert_eq!(busy_send["ok"], true, "manage send WAIT_FILE failed: {busy_send}");
+    let busy_task_id = busy_send["data"]["id"].as_str().unwrap().to_string();
+
+    wait_until(
+        Duration::from_secs(6),
+        "dsh-req receives WAIT_FILE prompt",
+        || {
+            sb.acp_events()
+                .iter()
+                .filter(|e| e["event"] == "prompt_received")
+                .count()
+                >= 2
+        },
+    );
+
+    // 4. FIX-10.9 #6: While `dsh-req` is busy, `herdr-parent` replies -> MUST return
+    //    `notification == "pending"` immediately (non-blocking) without interrupting ACP!
+    let reply_t0 = Instant::now();
+    let rep_out = sb.run_herdr_parent(
+        &["reply", &peer_ask_id, "--json"],
+        Some("Reply while dsh-req is busy across daemon restart"),
+    );
+    let reply_elapsed = reply_t0.elapsed();
+    assert!(
+        rep_out.status.success(),
+        "herdr-parent reply failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&rep_out.stdout),
+        String::from_utf8_lossy(&rep_out.stderr)
+    );
+    assert!(
+        reply_elapsed < Duration::from_secs(3),
+        "reply to busy dsh MUST return immediately (non-blocking), took {reply_elapsed:?}"
+    );
+    let rep_doc = parse_json_stdout(&rep_out);
+    assert_eq!(rep_doc["data"]["notification"], "pending", "rep_doc={rep_doc}");
+    assert_eq!(
+        sb.acp_events()
+            .iter()
+            .filter(|e| e["event"] == "prompt_received")
+            .count(),
+        2
+    );
+
+    // 5. FIX-10.9 #7: Gracefully stop daemon while `dsh-req` is STILL busy and notification is
+    //    `pending` -> `detach_without_closing()` keeps `dsh-req` alive and preserves SQLite `pending`!
+    let stop_doc = sb.stop_daemon_gracefully();
+    assert_eq!(stop_doc["ok"], true, "daemon stop failed: {stop_doc}");
+    assert!(is_pid_alive(orig_dsh_pid), "dsh exec_pid must survive daemon stop");
+    assert!(is_pid_alive(orig_wrap_pid), "dsh wrapper_pid must survive daemon stop");
+
+    {
+        let ro = Store::open_readonly(&sb.state_dir).unwrap();
+        let notif_state: String = ro
+            .connection()
+            .query_row(
+                "SELECT state FROM notification_jobs WHERE task_id = ?1 AND notification_kind = 'success' AND revision_seq = 1",
+                [&peer_ask_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            notif_state, "pending",
+            "pending dsh notification must stay durably pending in SQLite across daemon stop"
+        );
+    }
+
+    // 6. Restart daemon -> reattaches original `dsh-req` (0 re-dispatch of WAIT_FILE!).
+    sb.start_daemon();
+    let st_doc = parse_json_stdout(&sb.cmd(&["daemon", "status", "--json"]).output().unwrap());
+    let decs = st_doc["data"]["reattach_decisions"].as_array().unwrap();
+    let dsh_dec = decs
+        .iter()
+        .find(|d| d["instance_id"] == dsh_req_inst)
+        .unwrap_or_else(|| panic!("missing reattach decision for dsh-req: {decs:?}"));
+    assert_eq!(dsh_dec["outcome"], "reattached");
+
+    let cur_h = find_handle(&dsh_req_inst);
+    assert_eq!(cur_h["exec_pid"].as_u64().unwrap() as u32, orig_dsh_pid);
+    assert_eq!(cur_h["wrapper_pid"].as_u64().unwrap() as u32, orig_wrap_pid);
+    assert_eq!(cur_h["acp_session_id"].as_str().unwrap(), orig_acp_sid);
+    assert_eq!(
+        sb.acp_events()
+            .iter()
+            .filter(|e| e["event"] == "prompt_received")
+            .count(),
+        2,
+        "reattach MUST NOT re-execute WAIT_FILE!"
+    );
+
+    // 7. Release gate -> original WAIT_FILE finishes once, AND pending notification recovers and
+    //    delivers EXACTLY ONCE over the reattached ACP session!
+    fs::write(&gate, "go\n").unwrap();
+    let busy_res = sb.wait_manage_result(&busy_task_id);
+    assert_eq!(busy_res["data"]["auto_result"]["body"], "original task finished once");
+
+    wait_until(
+        Duration::from_secs(8),
+        "recovered ACP notification job transitions to delivered",
+        || {
+            let Ok(ro) = Store::open_readonly(&sb.state_dir) else {
+                return false;
+            };
+            ro.connection()
+                .query_row(
+                    "SELECT state FROM notification_jobs WHERE task_id = ?1 AND notification_kind = 'success' AND revision_seq = 1",
+                    [&peer_ask_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+                .as_deref()
+                == Some("delivered")
+        },
+    );
+
+    thread::sleep(Duration::from_millis(300));
+    let final_peer_res = parse_json_stdout(&sb.run_manage(
+        &["manage", "result", &peer_ask_id, "--json"],
+        None,
+    ));
+    assert_eq!(final_peer_res["data"]["notification"], "delivered");
+
+    let evs = sb.acp_events();
+    let prompt_count = evs.iter().filter(|e| e["event"] == "prompt_received").count();
+    assert_eq!(
+        prompt_count, 3,
+        "expected EXACTLY 3 ACP prompts (1 DIRECTIVE:ASK + 1 original WAIT_FILE + 1 recovered reply notification); events={evs:?}"
+    );
+    assert_eq!(sb.pane_write_count(), 0);
+}

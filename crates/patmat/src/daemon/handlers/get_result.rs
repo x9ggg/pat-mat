@@ -1218,10 +1218,20 @@ fn maybe_suppress_for_agent_initiator(
         notification_state: notif_state,
     });
     if suppress {
+        let max_revision_seq = ask
+            .result_revisions
+            .last()
+            .map(|r| r.revision_seq)
+            .unwrap_or(0);
         let suppressed_now = {
             let mut store = state.store();
             store
-                .suppress_pending_success_notification(&ask.id, true, now_utc_ms())
+                .suppress_pending_success_notification_for_revision(
+                    &ask.id,
+                    true,
+                    max_revision_seq,
+                    now_utc_ms(),
+                )
                 .unwrap_or(false)
         };
         state.waiters.notify_suppression_done(&ask.id);

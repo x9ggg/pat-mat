@@ -40,7 +40,7 @@ use patmat_host::{
 use patmat_proto::{
     ClientKind, GetResultResult, RpcError, SessionSummary, WhoResult, rpc_code,
 };
-use patmat_store::{InstanceRecord, SessionRecord};
+use patmat_store::{InstanceRecord, NotificationJobRecord, SessionRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -237,11 +237,12 @@ pub fn deliver_or_host(
 }
 
 /// If the original requester is a `dsh` instance, deliver immediately when idle+empty OR enqueue
-/// into its bounded per-session FIFO async reply notification queue (#205 B1). Returns `None` for
-/// non-`dsh` targets so standard host adapters handle them synchronously.
+/// into its bounded per-session FIFO async reply notification queue keyed by exact
+/// `NotificationJobCasKey` (FIX-10.5 / #205 B1). Returns `None` for non-`dsh` targets so standard
+/// host adapters handle them with host input protection.
 pub fn notify_or_enqueue_reply_if_dsh(
     state: &Arc<DaemonState>,
-    ask_id: &str,
+    job: &NotificationJobRecord,
     orig_session: &SessionRecord,
     orig_inst: &InstanceRecord,
     req_ws: &WorkspaceSession,
@@ -251,13 +252,16 @@ pub fn notify_or_enqueue_reply_if_dsh(
     let is_dsh = orig_inst.kind.eq_ignore_ascii_case("dsh")
         || orig_inst.incarnation_kind == "dsh_acp"
         || state.dsh.has_binding_for(req_ws, req_pane)
-        || state.dsh.is_known_dsh_instance(&orig_inst.instance_id);
+        || state.dsh.is_known_dsh_instance(&orig_inst.instance_id)
+        || state
+            .dsh
+            .has_deferred_reattach_for_instance(&orig_inst.instance_id);
     if !is_dsh {
         return None;
     }
     Some(state.dsh.notify_or_enqueue_reply(
         state,
-        ask_id,
+        job,
         orig_session,
         orig_inst,
         req_pane,

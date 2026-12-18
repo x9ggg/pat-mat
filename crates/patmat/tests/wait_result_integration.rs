@@ -448,6 +448,17 @@ fn seed_three_herdr_agents(sb: &Sandbox) {
     .unwrap();
 }
 
+fn set_herdr_agent_status(sb: &Sandbox, pane_id: &str, status: &str) {
+    let p = sb.mock_state.join("agents.json");
+    let mut doc: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+    for a in doc["result"]["agents"].as_array_mut().unwrap() {
+        if a["pane_id"] == pane_id {
+            a["agent_status"] = json!(status);
+        }
+    }
+    fs::write(&p, doc.to_string()).unwrap();
+}
+
 #[test]
 fn reply_before_wait_after_timeout_reconnect_notification_failure_and_refusal() {
     let sb = Sandbox::new();
@@ -478,6 +489,9 @@ fn reply_before_wait_after_timeout_reconnect_notification_failure_and_refusal() 
     assert!(pend_json["data"]["reply"].is_null());
 
     // Recipient replies BEFORE requester waits.
+    // FIX-10.7: requester `web@w1:p1` is idle with empty input so synchronous notification delivers
+    // immediately (and step 2 `prompt_mode=blocked` exercises host rejection -> `failed`).
+    set_herdr_agent_status(&sb, "w1:p1", "idle");
     assert!(
         sb.run_with_stdin(&["reply", &id1], &db_env, "Schema verified.")
             .status
@@ -728,6 +742,8 @@ fn daemon_restart_preserves_state_without_duplicate_notifications_or_redispatch(
     }
     let (id1, id2, id3, id4) = (&ids[0], &ids[1], &ids[2], &ids[3]);
 
+    // FIX-10.7: transition requester `w1:p1` to `idle` with empty input before replies arrive.
+    set_herdr_agent_status(&sb, "w1:p1", "idle");
     assert!(
         sb.run_with_stdin(&["reply", id1], &db_env, "Answer 1")
             .status
@@ -762,6 +778,13 @@ fn daemon_restart_preserves_state_without_duplicate_notifications_or_redispatch(
             .connection()
             .execute(
                 "UPDATE notifications SET state = 'claimed', finished_at = NULL WHERE ask_id = ?1",
+                [id2],
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE notification_jobs SET state = 'claimed', claimed_at = 4000, finished_at = NULL WHERE task_id = ?1",
                 [id2],
             )
             .unwrap();
