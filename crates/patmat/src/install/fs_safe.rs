@@ -6,10 +6,14 @@
 //! - Post-write read-back & parser re-validation
 
 use std::fmt;
-use std::fs::{self, DirBuilder, OpenOptions};
+#[cfg(not(windows))]
+use std::fs::DirBuilder;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -36,6 +40,10 @@ pub enum FsProtectError {
         path: PathBuf,
     },
     UnsafeDirectory {
+        path: PathBuf,
+        reason: String,
+    },
+    UnsafePermissions {
         path: PathBuf,
         reason: String,
     },
@@ -75,6 +83,13 @@ impl fmt::Display for FsProtectError {
             }
             FsProtectError::UnsafeDirectory { path, reason } => {
                 write!(f, "refusing unsafe directory {}: {reason}", path.display())
+            }
+            FsProtectError::UnsafePermissions { path, reason } => {
+                write!(
+                    f,
+                    "refusing unsafe permissions on {}: {reason}",
+                    path.display()
+                )
             }
             FsProtectError::ConcurrentModification { path, reason } => write!(
                 f,
@@ -393,6 +408,423 @@ fn ensure_private_dir_recursive(path: &Path, uid: u32) -> Result<(), FsProtectEr
     }
 }
 
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CreatedObjectIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CreatedObjectIdentity(patmat_core::windows_file_identity::WindowsFileIdentity);
+
+#[cfg(not(any(unix, windows)))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CreatedObjectIdentity;
+
+#[derive(Clone, Debug)]
+struct CreatedTempFile {
+    path: PathBuf,
+    identity: CreatedObjectIdentity,
+}
+
+impl CreatedTempFile {
+    fn remove_if_same_identity(&self) {
+        remove_file_if_same_identity(&self.path, self.identity);
+    }
+}
+
+fn capture_file_handle_identity(
+    file: &fs::File,
+    path: &Path,
+) -> Result<CreatedObjectIdentity, FsProtectError> {
+    #[cfg(unix)]
+    {
+        let meta = file.metadata().map_err(|e| FsProtectError::Io {
+            path: path.to_path_buf(),
+            op: "fstat created file",
+            message: e.to_string(),
+        })?;
+        Ok(CreatedObjectIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(windows)]
+    {
+        let inspected =
+            patmat_core::windows_file_identity::inspect_file_handle_identity(file).map_err(
+                |e| FsProtectError::UnsafePermissions {
+                    path: path.to_path_buf(),
+                    reason: format!("cannot verify created file identity: {e}"),
+                },
+            )?;
+        Ok(CreatedObjectIdentity(inspected.identity))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, path);
+        Ok(CreatedObjectIdentity)
+    }
+}
+
+fn capture_dir_path_identity(path: &Path) -> Result<CreatedObjectIdentity, FsProtectError> {
+    #[cfg(unix)]
+    {
+        let meta = fs::symlink_metadata(path).map_err(|e| FsProtectError::Io {
+            path: path.to_path_buf(),
+            op: "stat created dir",
+            message: e.to_string(),
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(FsProtectError::UnsafeDirectory {
+                path: path.to_path_buf(),
+                reason: "created directory path is not a regular directory".to_string(),
+            });
+        }
+        Ok(CreatedObjectIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(windows)]
+    {
+        let inspected =
+            patmat_core::windows_file_identity::inspect_dir_identity(path).map_err(|e| {
+                FsProtectError::UnsafeDirectory {
+                    path: path.to_path_buf(),
+                    reason: format!("cannot verify created directory identity: {e}"),
+                }
+            })?;
+        Ok(CreatedObjectIdentity(inspected.identity))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Ok(CreatedObjectIdentity)
+    }
+}
+
+fn verify_file_path_identity(
+    path: &Path,
+    expected: CreatedObjectIdentity,
+) -> Result<(), FsProtectError> {
+    #[cfg(unix)]
+    {
+        let meta = fs::symlink_metadata(path).map_err(|e| FsProtectError::UnsafePermissions {
+            path: path.to_path_buf(),
+            reason: format!("cannot verify temp file identity: {e}"),
+        })?;
+        if meta.file_type().is_symlink()
+            || !meta.file_type().is_file()
+            || meta.dev() != expected.dev
+            || meta.ino() != expected.ino
+        {
+            return Err(FsProtectError::UnsafePermissions {
+                path: path.to_path_buf(),
+                reason: "temp file identity changed before write".to_string(),
+            });
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        patmat_core::windows_file_identity::verify_regular_file_identity(path, expected.0).map_err(
+            |e| FsProtectError::UnsafePermissions {
+                path: path.to_path_buf(),
+                reason: format!("temp file identity verification failed: {e}"),
+            },
+        )
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, expected);
+        Ok(())
+    }
+}
+
+fn verify_dir_path_identity(
+    path: &Path,
+    expected: CreatedObjectIdentity,
+) -> Result<(), FsProtectError> {
+    #[cfg(unix)]
+    {
+        let meta = fs::symlink_metadata(path).map_err(|e| FsProtectError::UnsafeDirectory {
+            path: path.to_path_buf(),
+            reason: format!("cannot verify created directory identity: {e}"),
+        })?;
+        if meta.file_type().is_symlink()
+            || !meta.file_type().is_dir()
+            || meta.dev() != expected.dev
+            || meta.ino() != expected.ino
+        {
+            return Err(FsProtectError::UnsafeDirectory {
+                path: path.to_path_buf(),
+                reason: "created directory identity changed during protection".to_string(),
+            });
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        patmat_core::windows_file_identity::verify_dir_identity(path, expected.0).map_err(|e| {
+            FsProtectError::UnsafeDirectory {
+                path: path.to_path_buf(),
+                reason: format!("created directory identity verification failed: {e}"),
+            }
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, expected);
+        Ok(())
+    }
+}
+
+fn remove_file_if_same_identity(path: &Path, expected: CreatedObjectIdentity) {
+    #[cfg(unix)]
+    {
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if !meta.file_type().is_symlink()
+                && meta.file_type().is_file()
+                && meta.dev() == expected.dev
+                && meta.ino() == expected.ino
+            {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = patmat_core::windows_file_identity::remove_regular_file_if_identity_matches(
+            path,
+            Some(expected.0),
+        );
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = expected;
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn remove_empty_dir_if_same_identity(path: &Path, expected: CreatedObjectIdentity) {
+    #[cfg(unix)]
+    {
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if !meta.file_type().is_symlink()
+                && meta.file_type().is_dir()
+                && meta.dev() == expected.dev
+                && meta.ino() == expected.ino
+            {
+                let _ = fs::remove_dir(path);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = patmat_core::windows_file_identity::remove_empty_dir_if_identity_matches(
+            path,
+            expected.0,
+        );
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = expected;
+        let _ = fs::remove_dir(path);
+    }
+}
+
+fn default_protect_new_dir(
+    path: &Path,
+    expected_id: CreatedObjectIdentity,
+) -> Result<(), FsProtectError> {
+    #[cfg(unix)]
+    {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|e| {
+            FsProtectError::UnsafeDirectory {
+                path: path.to_path_buf(),
+                reason: format!("failed to enforce 0700 permissions: {e}"),
+            }
+        })?;
+        verify_dir_path_identity(path, expected_id)?;
+        let meta = fs::symlink_metadata(path).map_err(|e| FsProtectError::UnsafeDirectory {
+            path: path.to_path_buf(),
+            reason: format!("cannot verify directory permissions: {e}"),
+        })?;
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(FsProtectError::UnsafeDirectory {
+                path: path.to_path_buf(),
+                reason: format!("unsafe permissions {mode:04o}; expected 0700"),
+            });
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        patmat::sys_windows::apply_owner_only_dacl(path).map_err(|e| {
+            FsProtectError::UnsafeDirectory {
+                path: path.to_path_buf(),
+                reason: e.message,
+            }
+        })?;
+        patmat::sys_windows::verify_owner_only_path(path, "install").map_err(|e| {
+            FsProtectError::UnsafeDirectory {
+                path: path.to_path_buf(),
+                reason: e.message,
+            }
+        })?;
+        verify_dir_path_identity(path, expected_id)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, expected_id);
+        Ok(())
+    }
+}
+
+fn default_protect_empty_file(
+    path: &Path,
+    expected_id: CreatedObjectIdentity,
+    mode: u32,
+    is_private: bool,
+) -> Result<(), FsProtectError> {
+    #[cfg(unix)]
+    {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|e| {
+            FsProtectError::Io {
+                path: path.to_path_buf(),
+                op: "chmod temp file",
+                message: e.to_string(),
+            }
+        })?;
+        verify_file_path_identity(path, expected_id)?;
+        if is_private {
+            let meta =
+                fs::symlink_metadata(path).map_err(|e| FsProtectError::UnsafePermissions {
+                    path: path.to_path_buf(),
+                    reason: format!("cannot verify private file permissions: {e}"),
+                })?;
+            let actual = meta.permissions().mode() & 0o777;
+            if (actual & 0o077) != 0 {
+                return Err(FsProtectError::UnsafePermissions {
+                    path: path.to_path_buf(),
+                    reason: format!("unsafe private file permissions {actual:04o}; expected 0600"),
+                });
+            }
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        let _ = mode;
+        if is_private {
+            patmat::sys_windows::apply_owner_only_dacl(path).map_err(|e| {
+                FsProtectError::UnsafePermissions {
+                    path: path.to_path_buf(),
+                    reason: e.message,
+                }
+            })?;
+            patmat::sys_windows::verify_owner_only_path(path, "install").map_err(|e| {
+                FsProtectError::UnsafePermissions {
+                    path: path.to_path_buf(),
+                    reason: e.message,
+                }
+            })?;
+        }
+        verify_file_path_identity(path, expected_id)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, expected_id, mode, is_private);
+        Ok(())
+    }
+}
+
+enum CreateFileAttempt {
+    AlreadyExists,
+    Created(CreatedTempFile),
+}
+
+/// Atomically create a new empty file, capture its kernel identity, apply and verify its
+/// permissions / owner-only DACL BEFORE writing a single byte of `bytes`, then write + `sync_all`.
+/// On any failure after creation, removes the file strictly when its on-disk identity still matches
+/// the newly created object.
+fn try_create_and_write_file_with_protector<P>(
+    cand: &Path,
+    bytes: &[u8],
+    mode: u32,
+    op_create: &'static str,
+    op_write: &'static str,
+    protect_empty: &mut P,
+) -> Result<CreateFileAttempt, FsProtectError>
+where
+    P: FnMut(&Path, CreatedObjectIdentity, u32, bool) -> Result<(), FsProtectError>,
+{
+    let is_private = (mode & 0o077) == 0;
+    #[cfg(unix)]
+    let open_res = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(cand);
+    #[cfg(windows)]
+    let open_res = if is_private {
+        patmat::sys_windows::create_private_file_new_windows(cand)
+    } else {
+        const GENERIC_WRITE_AND_READ_ATTRS: u32 = 0x4000_0000 | 0x0000_0080;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .access_mode(GENERIC_WRITE_AND_READ_ATTRS)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(cand)
+    };
+    #[cfg(not(any(unix, windows)))]
+    let open_res = OpenOptions::new().write(true).create_new(true).open(cand);
+
+    let mut file = match open_res {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Ok(CreateFileAttempt::AlreadyExists);
+        }
+        Err(e) => {
+            return Err(FsProtectError::Io {
+                path: cand.to_path_buf(),
+                op: op_create,
+                message: e.to_string(),
+            });
+        }
+    };
+
+    let created_id = capture_file_handle_identity(&file, cand)?;
+    if let Err(err) = protect_empty(cand, created_id, mode, is_private) {
+        drop(file);
+        remove_file_if_same_identity(cand, created_id);
+        return Err(err);
+    }
+
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        remove_file_if_same_identity(cand, created_id);
+        return Err(FsProtectError::Io {
+            path: cand.to_path_buf(),
+            op: op_write,
+            message: e.to_string(),
+        });
+    }
+    drop(file);
+
+    Ok(CreateFileAttempt::Created(CreatedTempFile {
+        path: cand.to_path_buf(),
+        identity: created_id,
+    }))
+}
+
 /// One immutable backup entry created before modifying an existing user file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupRecord {
@@ -436,6 +868,13 @@ impl BackupSession {
     }
 
     fn ensure_run_dir(&mut self) -> Result<PathBuf, FsProtectError> {
+        self.ensure_run_dir_with_protector(default_protect_new_dir)
+    }
+
+    fn ensure_run_dir_with_protector<P>(&mut self, mut protect_dir: P) -> Result<PathBuf, FsProtectError>
+    where
+        P: FnMut(&Path, CreatedObjectIdentity) -> Result<(), FsProtectError>,
+    {
         if let Some(ref d) = self.run_dir {
             return Ok(d.clone());
         }
@@ -454,13 +893,22 @@ impl BackupSession {
                 format!("{ts}-p{pid}-{seq:02}")
             };
             let cand = install_backups.join(name);
-            let mut db = DirBuilder::new();
-            #[cfg(unix)]
-            db.mode(0o700);
-            match db.create(&cand) {
+            #[cfg(windows)]
+            let create_res = patmat::sys_windows::create_private_dir_new_windows(&cand);
+            #[cfg(not(windows))]
+            let create_res = {
+                let mut db = DirBuilder::new();
+                #[cfg(unix)]
+                db.mode(0o700);
+                db.create(&cand)
+            };
+            match create_res {
                 Ok(()) => {
-                    #[cfg(windows)]
-                    let _ = patmat::sys_windows::apply_owner_only_dacl(&cand);
+                    let dir_id = capture_dir_path_identity(&cand)?;
+                    if let Err(err) = protect_dir(&cand, dir_id) {
+                        remove_empty_dir_if_same_identity(&cand, dir_id);
+                        return Err(err);
+                    }
                     self.run_dir = Some(cand.clone());
                     return Ok(cand);
                 }
@@ -487,6 +935,18 @@ impl BackupSession {
         snapshot: &FileSnapshot,
         label: &str,
     ) -> Result<BackupRecord, FsProtectError> {
+        self.backup_snapshot_with_protector(snapshot, label, default_protect_empty_file)
+    }
+
+    fn backup_snapshot_with_protector<P>(
+        &mut self,
+        snapshot: &FileSnapshot,
+        label: &str,
+        mut protect_empty: P,
+    ) -> Result<BackupRecord, FsProtectError>
+    where
+        P: FnMut(&Path, CreatedObjectIdentity, u32, bool) -> Result<(), FsProtectError>,
+    {
         if !snapshot.existed {
             return Err(FsProtectError::Io {
                 path: snapshot.logical_path.clone(),
@@ -506,37 +966,18 @@ impl BackupSession {
                 format!("{ts}-{slug}-{seq:02}.bak")
             };
             let cand = dir.join(fname);
-            let mut opts = OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-            match opts.open(&cand) {
-                Ok(mut f) => {
-                    if let Err(e) = f
-                        .write_all(&snapshot.orig_bytes)
-                        .and_then(|()| f.sync_all())
-                    {
-                        let _ = fs::remove_file(&cand);
-                        return Err(FsProtectError::Io {
-                            path: cand,
-                            op: "write backup",
-                            message: e.to_string(),
-                        });
-                    }
-                    #[cfg(unix)]
-                    let _ = fs::set_permissions(&cand, fs::Permissions::from_mode(0o600));
-                    #[cfg(windows)]
-                    let _ = patmat::sys_windows::apply_owner_only_dacl(&cand);
-                    backup_path = Some(cand);
+            match try_create_and_write_file_with_protector(
+                &cand,
+                &snapshot.orig_bytes,
+                0o600,
+                "create backup",
+                "write backup",
+                &mut protect_empty,
+            )? {
+                CreateFileAttempt::AlreadyExists => continue,
+                CreateFileAttempt::Created(created) => {
+                    backup_path = Some(created.path);
                     break;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => {
-                    return Err(FsProtectError::Io {
-                        path: cand,
-                        op: "create backup",
-                        message: e.to_string(),
-                    });
                 }
             }
         }
@@ -599,14 +1040,19 @@ fn sanitize_label(label: &str) -> String {
 }
 
 /// Write a private file (e.g. manifest or index) atomically inside its parent directory with
-/// explicit `mode` (e.g. `0600`), refusing symlinks.
+/// explicit `mode` (e.g. `0600`), refusing symlinks/reparse points.
 pub fn atomic_write_private_file(
     path: &Path,
     bytes: &[u8],
     mode: u32,
 ) -> Result<(), FsProtectError> {
     if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
+        #[cfg(windows)]
+        let is_link = meta.file_type().is_symlink()
+            || patmat::sys_windows::is_reparse_point(path).unwrap_or(true);
+        #[cfg(not(windows))]
+        let is_link = meta.file_type().is_symlink();
+        if is_link {
             return Err(FsProtectError::UnsafeDirectory {
                 path: path.to_path_buf(),
                 reason: "refusing to overwrite symlinked private state file".to_string(),
@@ -619,8 +1065,8 @@ pub fn atomic_write_private_file(
         message: "path has no parent directory".to_string(),
     })?;
     let tmp = create_unique_tmp_file(parent, bytes, mode)?;
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
+    if let Err(e) = fs::rename(&tmp.path, path) {
+        tmp.remove_if_same_identity();
         return Err(FsProtectError::Io {
             path: path.to_path_buf(),
             op: "rename",
@@ -634,48 +1080,33 @@ fn create_unique_tmp_file(
     parent: &Path,
     bytes: &[u8],
     mode: u32,
-) -> Result<PathBuf, FsProtectError> {
+) -> Result<CreatedTempFile, FsProtectError> {
+    create_unique_tmp_file_with_protector(parent, bytes, mode, default_protect_empty_file)
+}
+
+fn create_unique_tmp_file_with_protector<P>(
+    parent: &Path,
+    bytes: &[u8],
+    mode: u32,
+    mut protect_empty: P,
+) -> Result<CreatedTempFile, FsProtectError>
+where
+    P: FnMut(&Path, CreatedObjectIdentity, u32, bool) -> Result<(), FsProtectError>,
+{
     let pid = std::process::id();
     for _ in 0..1024 {
         let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let cand = parent.join(format!(".patmat-tmp-{pid}-{n}"));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        opts.mode(mode).custom_flags(libc::O_NOFOLLOW);
-        match opts.open(&cand) {
-            Ok(mut f) => {
-                if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
-                    let _ = fs::remove_file(&cand);
-                    return Err(FsProtectError::Io {
-                        path: cand,
-                        op: "write temp file",
-                        message: e.to_string(),
-                    });
-                }
-                #[cfg(unix)]
-                if let Err(e) = fs::set_permissions(&cand, fs::Permissions::from_mode(mode)) {
-                    let _ = fs::remove_file(&cand);
-                    return Err(FsProtectError::Io {
-                        path: cand,
-                        op: "chmod temp file",
-                        message: e.to_string(),
-                    });
-                }
-                #[cfg(windows)]
-                if (mode & 0o077) == 0 {
-                    let _ = patmat::sys_windows::apply_owner_only_dacl(&cand);
-                }
-                return Ok(cand);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(FsProtectError::Io {
-                    path: cand,
-                    op: "create temp file",
-                    message: e.to_string(),
-                });
-            }
+        match try_create_and_write_file_with_protector(
+            &cand,
+            bytes,
+            mode,
+            "create temp file",
+            "write temp file",
+            &mut protect_empty,
+        )? {
+            CreateFileAttempt::AlreadyExists => continue,
+            CreateFileAttempt::Created(created) => return Ok(created),
         }
     }
     Err(FsProtectError::Io {
@@ -751,6 +1182,26 @@ pub fn atomic_write_verified<F>(
 where
     F: FnOnce(&[u8]) -> Result<(), String>,
 {
+    atomic_write_verified_with_protector(
+        snapshot,
+        new_bytes,
+        create_mode,
+        validate_readback,
+        default_protect_empty_file,
+    )
+}
+
+fn atomic_write_verified_with_protector<F, P>(
+    snapshot: &FileSnapshot,
+    new_bytes: &[u8],
+    create_mode: u32,
+    validate_readback: F,
+    protect_empty: P,
+) -> Result<WriteVerification, FsProtectError>
+where
+    F: FnOnce(&[u8]) -> Result<(), String>,
+    P: FnMut(&Path, CreatedObjectIdentity, u32, bool) -> Result<(), FsProtectError>,
+{
     verify_no_concurrent_change(snapshot)?;
 
     let target_mode = snapshot.mode.unwrap_or(create_mode) & 0o777;
@@ -770,16 +1221,16 @@ where
         })?;
     }
 
-    let tmp_path = create_unique_tmp_file(parent, new_bytes, target_mode)?;
+    let tmp = create_unique_tmp_file_with_protector(parent, new_bytes, target_mode, protect_empty)?;
 
     // Second concurrency check right before atomic rename to keep the TOCTOU window minimal.
     if let Err(e) = verify_no_concurrent_change(snapshot) {
-        let _ = fs::remove_file(&tmp_path);
+        tmp.remove_if_same_identity();
         return Err(e);
     }
 
-    if let Err(e) = fs::rename(&tmp_path, &snapshot.real_target) {
-        let _ = fs::remove_file(&tmp_path);
+    if let Err(e) = fs::rename(&tmp.path, &snapshot.real_target) {
+        tmp.remove_if_same_identity();
         return Err(FsProtectError::Io {
             path: snapshot.real_target.clone(),
             op: "atomic rename",
@@ -976,5 +1427,217 @@ mod tests {
         symlink(&loop_a, &loop_b).unwrap();
         let err_loop = FileSnapshot::capture(&loop_a).unwrap_err();
         assert!(matches!(err_loop, FsProtectError::SymlinkLoop { .. }));
+    }
+}
+
+#[cfg(test)]
+mod fail_closed_protection_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn atomic_write_protects_empty_temp_before_writing_and_leaves_original_unchanged_on_failure() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("claude_desktop_config.json");
+        let original = b"{\"original\":true}\n";
+        fs::write(&target, original).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        let snap = FileSnapshot::capture(&target).unwrap();
+
+        let mut saw_empty_before_write = false;
+        let mut observed_private = false;
+        let sensitive = b"{\"secret\":\"must-never-hit-disk-before-dacl\"}\n";
+        let err = atomic_write_verified_with_protector(
+            &snap,
+            sensitive,
+            0o600,
+            |_| Ok(()),
+            |cand, _id, _mode, is_private| {
+                saw_empty_before_write = fs::read(cand).unwrap().is_empty();
+                observed_private = is_private;
+                Err(FsProtectError::UnsafePermissions {
+                    path: cand.to_path_buf(),
+                    reason: "injected owner-only DACL failure".to_string(),
+                })
+            },
+        )
+        .expect_err("DACL/permission failure must fail closed");
+
+        assert!(
+            saw_empty_before_write,
+            "temp file MUST be empty when DACL protection runs"
+        );
+        assert!(observed_private, "0600 target must trigger private protection");
+        assert!(matches!(err, FsProtectError::UnsafePermissions { .. }));
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            original,
+            "original config must remain unchanged on protection failure"
+        );
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".patmat-tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "failed empty temp file must be cleaned up: {leftovers:?}");
+    }
+
+    #[test]
+    fn protection_failure_refuses_to_unlink_swapped_temp_file() {
+        let dir = TempDir::new().unwrap();
+        let moved = dir.path().join("moved-original-tmp");
+        let mut swapped_path = None;
+
+        let err = create_unique_tmp_file_with_protector(
+            dir.path(),
+            b"SENSITIVE_PAYLOAD\n",
+            0o600,
+            |cand, _id, _mode, is_private| {
+                assert!(is_private);
+                assert!(
+                    fs::read(cand).unwrap().is_empty(),
+                    "must not write payload before protection completes"
+                );
+                // Move our empty temp aside (keeping its identity alive) and plant a distinct file.
+                fs::rename(cand, &moved).unwrap();
+                fs::write(cand, b"VICTIM_DO_NOT_DELETE").unwrap();
+                swapped_path = Some(cand.to_path_buf());
+                Err(FsProtectError::UnsafePermissions {
+                    path: cand.to_path_buf(),
+                    reason: "injected DACL failure after swap".to_string(),
+                })
+            },
+        )
+        .expect_err("injected protection failure must propagate");
+
+        assert!(matches!(err, FsProtectError::UnsafePermissions { .. }));
+        let swapped = swapped_path.expect("protector must have run");
+        assert_eq!(
+            fs::read(&swapped).unwrap(),
+            b"VICTIM_DO_NOT_DELETE",
+            "cleanup MUST refuse to delete a file whose identity differs from the created temp"
+        );
+        assert!(
+            fs::read(&moved).unwrap().is_empty(),
+            "original created temp file must remain empty (zero sensitive bytes written)"
+        );
+    }
+
+    #[test]
+    fn backup_run_dir_and_backup_file_protection_failures_fail_closed_and_preserve_swapped_objects()
+    {
+        let dir = TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let target = dir.path().join("config.json");
+        fs::write(&target, b"{\"keep\":1}\n").unwrap();
+        let snap = FileSnapshot::capture(&target).unwrap();
+
+        // 1. Run-dir protection failure cleans up empty run dir and propagates UnsafeDirectory.
+        let mut sess_dir_fail = BackupSession::new(state_dir.clone());
+        let mut created_run_dir = None;
+        let dir_err = sess_dir_fail
+            .ensure_run_dir_with_protector(|cand, _id| {
+                created_run_dir = Some(cand.to_path_buf());
+                Err(FsProtectError::UnsafeDirectory {
+                    path: cand.to_path_buf(),
+                    reason: "injected dir DACL failure".to_string(),
+                })
+            })
+            .expect_err("run dir DACL failure must fail closed");
+        assert!(matches!(dir_err, FsProtectError::UnsafeDirectory { .. }));
+        assert!(sess_dir_fail.run_dir().is_none());
+        assert!(
+            !created_run_dir.unwrap().exists(),
+            "same-identity empty run dir must be cleaned up on failure"
+        );
+
+        // 2. Run-dir protection failure after swap refuses to delete the swapped-in directory.
+        let mut sess_dir_swap = BackupSession::new(state_dir.clone());
+        let moved_dir = dir.path().join("moved-run-dir");
+        let mut swapped_dir = None;
+        let swap_err = sess_dir_swap
+            .ensure_run_dir_with_protector(|cand, _id| {
+                fs::rename(cand, &moved_dir).unwrap();
+                fs::create_dir(cand).unwrap();
+                swapped_dir = Some(cand.to_path_buf());
+                Err(FsProtectError::UnsafeDirectory {
+                    path: cand.to_path_buf(),
+                    reason: "injected dir DACL failure after swap".to_string(),
+                })
+            })
+            .expect_err("run dir DACL failure must fail closed");
+        assert!(matches!(swap_err, FsProtectError::UnsafeDirectory { .. }));
+        assert!(
+            swapped_dir.unwrap().is_dir(),
+            "cleanup must NOT remove a swapped directory with a different identity"
+        );
+
+        // 3. Backup file protection failure happens while file is empty and propagates error.
+        let mut sess_bak_fail = BackupSession::new(state_dir);
+        let mut bak_path = None;
+        let bak_err = sess_bak_fail
+            .backup_snapshot_with_protector(&snap, "secret-cfg", |cand, _id, _mode, is_private| {
+                assert!(is_private);
+                assert!(
+                    fs::read(cand).unwrap().is_empty(),
+                    "backup content must NOT be written before DACL protection succeeds"
+                );
+                bak_path = Some(cand.to_path_buf());
+                Err(FsProtectError::UnsafePermissions {
+                    path: cand.to_path_buf(),
+                    reason: "injected backup DACL failure".to_string(),
+                })
+            })
+            .expect_err("backup DACL failure must fail closed");
+        assert!(matches!(bak_err, FsProtectError::UnsafePermissions { .. }));
+        assert!(sess_bak_fail.records().is_empty());
+        assert!(!bak_path.unwrap().exists());
+        assert_eq!(fs::read(&target).unwrap(), b"{\"keep\":1}\n");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_dacl_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn windows_backup_and_private_atomic_writes_enforce_verified_owner_only_dacl() {
+        let dir = TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let target = dir.path().join("claude_desktop_config.json");
+        fs::write(&target, b"{\"v\":1}\n").unwrap();
+
+        let snap = FileSnapshot::capture(&target).unwrap();
+        let mut session = BackupSession::new(state_dir.clone());
+        let rec = session
+            .backup_snapshot(&snap, "claude-desktop")
+            .expect("backup with owner-only DACL must succeed");
+
+        let run_dir = session.run_dir().expect("run dir recorded");
+        patmat::sys_windows::verify_owner_only_path(run_dir, "install")
+            .expect("backup run dir must have verified owner-only DACL");
+        patmat::sys_windows::verify_owner_only_path(Path::new(&rec.backup_path), "install")
+            .expect("backup file must have verified owner-only DACL");
+        patmat::sys_windows::verify_owner_only_path(&run_dir.join("backup-index.json"), "install")
+            .expect("backup index must have verified owner-only DACL");
+        assert_eq!(fs::read(&rec.backup_path).unwrap(), b"{\"v\":1}\n");
+
+        let private_cfg = state_dir.join("manifest.json");
+        atomic_write_private_file(&private_cfg, b"{\"ok\":true}\n", 0o600).unwrap();
+        patmat::sys_windows::verify_owner_only_path(&private_cfg, "install")
+            .expect("atomic private file must have verified owner-only DACL");
+
+        let updated = b"{\"v\":2}\n";
+        let verified = atomic_write_verified(&snap, updated, 0o600, |bytes| {
+            serde_json::from_slice::<serde_json::Value>(bytes)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        assert_eq!(fs::read(&verified.real_target).unwrap(), updated);
+        patmat::sys_windows::verify_owner_only_path(&verified.real_target, "install")
+            .expect("private atomic_write_verified target must have verified owner-only DACL");
     }
 }

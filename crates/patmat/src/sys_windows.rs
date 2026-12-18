@@ -318,16 +318,31 @@ mod native {
     use std::fs::{self, File, OpenOptions};
     use std::io;
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::fs::MetadataExt;
-    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use std::ptr;
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use patmat_core::error::{ErrorCode, PatmatError};
+    use patmat_core::windows_file_identity::{
+        inspect_dir_identity, inspect_file_handle_identity, remove_empty_dir_if_identity_matches,
+        remove_regular_file_if_identity_matches, verify_dir_identity, verify_regular_file_identity,
+    };
 
     pub(crate) const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
     pub(crate) const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+    const FILE_GENERIC_WRITE_NO_OVERWRITE: u32 = 0x0012_0114;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const CREATE_NEW: u32 = 1;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
     const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_INFORMATION_USER: u32 = 1;
@@ -476,6 +491,19 @@ mod native {
         fn GetCurrentProcess() -> *mut c_void;
         fn CloseHandle(h_object: *mut c_void) -> i32;
         fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+        fn CreateDirectoryW(
+            lp_path_name: *const u16,
+            lp_security_attributes: *const SecurityAttributes,
+        ) -> i32;
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const SecurityAttributes,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut c_void,
+        ) -> *mut c_void;
         fn OpenProcess(
             dw_desired_access: u32,
             b_inherit_handle: i32,
@@ -1014,6 +1042,54 @@ mod native {
         Ok(())
     }
 
+    /// Atomically create a new private directory (`CreateDirectoryW`) with a protected owner-only
+    /// `SECURITY_ATTRIBUTES` descriptor (`D:P(A;;GA;;;{user_sid})(A;;GA;;;SY)`).
+    /// Returns `io::ErrorKind::AlreadyExists` if the path already exists.
+    pub fn create_private_dir_new_windows(path: &Path) -> io::Result<()> {
+        let sd = allocate_owner_only_sd()
+            .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.message))?;
+        let sa = SecurityAttributes {
+            n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+            lp_security_descriptor: sd.0,
+            b_inherit_handle: 0,
+        };
+        let wide = path_to_wide_null(path);
+        if unsafe { CreateDirectoryW(wide.as_ptr(), &raw const sa) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Atomically create a new empty private regular file (`CreateFileW` with `CREATE_NEW`,
+    /// `FILE_FLAG_OPEN_REPARSE_POINT`, and a protected owner-only `SECURITY_ATTRIBUTES`).
+    /// Returns `io::ErrorKind::AlreadyExists` if the path already exists.
+    pub fn create_private_file_new_windows(path: &Path) -> io::Result<File> {
+        let sd = allocate_owner_only_sd()
+            .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.message))?;
+        let sa = SecurityAttributes {
+            n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+            lp_security_descriptor: sd.0,
+            b_inherit_handle: 0,
+        };
+        let wide = path_to_wide_null(path);
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                &raw const sa,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                ptr::null_mut(),
+            )
+        };
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a newly created valid file handle owned solely by this caller.
+        Ok(unsafe { File::from_raw_handle(raw) })
+    }
+
     /// Ensure a private Windows directory exists, is not a reparse point, and has a protected
     /// owner-only DACL.
     pub fn ensure_private_dir_windows(path: &Path) -> Result<(), PatmatError> {
@@ -1049,8 +1125,38 @@ mod native {
                         })?;
                     }
                 }
-                match fs::create_dir(path) {
-                    Ok(()) => apply_owner_only_dacl(path),
+                match create_private_dir_new_windows(path) {
+                    Ok(()) => {
+                        let created = inspect_dir_identity(path).map_err(|err| {
+                            PatmatError::new(
+                                ErrorCode::DaemonUnavailable,
+                                format!(
+                                    "cannot verify newly created directory {}: {err}",
+                                    path.display()
+                                ),
+                            )
+                            .with_stage("daemon")
+                        })?;
+                        let protect_res = apply_owner_only_dacl(path)
+                            .and_then(|()| verify_owner_only_path(path, "daemon"))
+                            .and_then(|()| {
+                                verify_dir_identity(path, created.identity).map_err(|err| {
+                                    PatmatError::new(
+                                        ErrorCode::AuthDenied,
+                                        format!(
+                                            "newly created directory {} changed identity during DACL protection: {err}",
+                                            path.display()
+                                        ),
+                                    )
+                                    .with_stage("daemon")
+                                })
+                            });
+                        if let Err(err) = protect_res {
+                            let _ = remove_empty_dir_if_identity_matches(path, created.identity);
+                            return Err(err);
+                        }
+                        Ok(())
+                    }
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                         verify_owner_only_path(path, "daemon")
                     }
@@ -1131,8 +1237,8 @@ mod native {
         Ok(meta)
     }
 
-    /// Open or create a regular private file on Windows, rejecting reparse points and applying an
-    /// owner-only DACL when created.
+    /// Open or create a regular private file on Windows, rejecting reparse points and applying +
+    /// verifying an owner-only DACL before returning when created.
     pub fn open_private_file_windows(
         path: &Path,
         read: bool,
@@ -1156,17 +1262,52 @@ mod native {
             Err(e) if e.kind() == io::ErrorKind::NotFound => false,
             Err(e) => return Err(e),
         };
-        let mut opts = OpenOptions::new();
-        opts.read(read)
-            .write(write)
-            .create(create)
-            .create_new(create_new)
-            .append(append);
-        let file = opts.open(path)?;
+        let file = if create_new && !read && write && !append {
+            create_private_file_new_windows(path)?
+        } else {
+            let access_mode = match (read, write, append) {
+                (true, false, false) => GENERIC_READ,
+                (false, true, false) => GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+                (true, true, false) => GENERIC_READ | GENERIC_WRITE,
+                (false, _, true) => FILE_GENERIC_WRITE_NO_OVERWRITE | FILE_READ_ATTRIBUTES,
+                (true, _, true) => GENERIC_READ | FILE_GENERIC_WRITE_NO_OVERWRITE,
+                (false, false, false) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "open_private_file_windows requires read, write, or append access",
+                    ));
+                }
+            };
+            let mut opts = OpenOptions::new();
+            opts.read(read)
+                .write(write)
+                .create(create)
+                .create_new(create_new)
+                .append(append)
+                .access_mode(access_mode)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            opts.open(path)?
+        };
+        let inspected = inspect_file_handle_identity(&file)
+            .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
         if (!existed || create_new) && (write || append) {
-            if let Err(err) = apply_owner_only_dacl(path) {
+            let protect_res = apply_owner_only_dacl(path)
+                .and_then(|()| verify_owner_only_path(path, "security"))
+                .and_then(|()| {
+                    verify_regular_file_identity(path, inspected.identity).map_err(|err| {
+                        PatmatError::new(
+                            ErrorCode::AuthDenied,
+                            format!(
+                                "newly created private file {} changed identity during DACL protection: {err}",
+                                path.display()
+                            ),
+                        )
+                        .with_stage("security")
+                    })
+                });
+            if let Err(err) = protect_res {
                 drop(file);
-                let _ = fs::remove_file(path);
+                let _ = remove_regular_file_if_identity_matches(path, Some(inspected.identity));
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, err.message));
             }
         }
@@ -1492,7 +1633,8 @@ mod native {
 
 #[cfg(windows)]
 pub use native::{
-    WindowsFileLockGuard, WindowsNamedMutexGuard, apply_owner_only_dacl, current_logon_session_id,
+    WindowsFileLockGuard, WindowsNamedMutexGuard, apply_owner_only_dacl,
+    create_private_dir_new_windows, create_private_file_new_windows, current_logon_session_id,
     current_user_sid, effective_uid, ensure_private_dir_windows, install_ctrl_c_handler,
     is_pid_alive_windows, is_reparse_point, open_private_file_windows, query_process_command_line,
     query_process_creation_and_ppid, query_process_executable_path, query_process_session_id,
@@ -1501,9 +1643,7 @@ pub use native::{
 };
 
 #[cfg(windows)]
-pub(crate) use native::{
-    LocalAllocBuf, OwnedHandle, SecurityAttributes, allocate_owner_only_sd, to_wide_null,
-};
+pub(crate) use native::{OwnedHandle, SecurityAttributes, allocate_owner_only_sd, to_wide_null};
 
 #[cfg(test)]
 mod tests {

@@ -5363,6 +5363,7 @@ impl Store {
                     format!("cannot read credentials directory during recovery: {e}"),
                 )
             })?;
+            verify_credentials_dir_fd(&dir_file, expected_uid, dir_identity)?;
             for name in entry_names {
                 if name.starts_with('.') && name.ends_with(".tmp") {
                     if remove_safe_regular_file_at(
@@ -5631,7 +5632,7 @@ impl Store {
         })();
 
         if actions > 0 {
-            let _ = dir_file.sync_all();
+            sync_credentials_dir_best_effort(&dir_file);
         }
         result.map(|()| actions)
     }
@@ -7295,29 +7296,34 @@ enum CredentialObservation {
 }
 
 #[cfg(unix)]
+fn sync_credentials_dir_best_effort(dir_file: &fs::File) {
+    let _ = dir_file.sync_all();
+}
+
+#[cfg(not(unix))]
+fn sync_credentials_dir_best_effort(_dir_path: &Path) {}
+
+#[cfg(unix)]
 struct VerifiedCredentialsDir {
     file: fs::File,
     identity: (u64, u64),
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+struct VerifiedCredentialsDir {
+    file: PathBuf,
+    identity: patmat_core::windows_file_identity::WindowsFileIdentity,
+}
+
+#[cfg(not(any(unix, windows)))]
 struct VerifiedCredentialsDir {
     file: PathBuf,
     identity: (u64, u64),
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-        meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    }
-    #[cfg(not(windows))]
-    {
-        meta.file_type().is_symlink()
-    }
+    meta.file_type().is_symlink()
 }
 
 #[cfg(not(unix))]
@@ -7331,6 +7337,259 @@ fn is_safe_single_component_name(name: &str) -> bool {
 }
 
 #[cfg(not(unix))]
+fn read_dir_entry_names_at(dir_path: &Path) -> Result<Vec<String>, std::io::Error> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(dir_path)? {
+        let entry = entry?;
+        if let Some(name) = entry.file_name().to_str() {
+            if name != "." && name != ".." {
+                names.push(name.to_string());
+            }
+        }
+    }
+    Ok(names)
+}
+
+#[cfg(windows)]
+fn open_verified_credentials_dir(
+    credentials_dir: &Path,
+    _expected_uid: u32,
+) -> Result<Option<VerifiedCredentialsDir>, PatmatError> {
+    use patmat_core::windows_file_identity::{WindowsIdentityError, inspect_dir_identity};
+
+    match inspect_dir_identity(credentials_dir) {
+        Ok(inspected) => Ok(Some(VerifiedCredentialsDir {
+            file: credentials_dir.to_path_buf(),
+            identity: inspected.identity,
+        })),
+        Err(WindowsIdentityError::NotFound) => Ok(None),
+        Err(WindowsIdentityError::ReparsePoint) => Err(store_err(
+            ErrorCode::StoreFailure,
+            "refusing symlinked credentials directory during recovery",
+        )),
+        Err(WindowsIdentityError::WrongObjectKind { .. }) => Err(store_err(
+            ErrorCode::StoreFailure,
+            "refusing non-directory credentials path during recovery",
+        )),
+        Err(e) => Err(store_err(
+            ErrorCode::StoreFailure,
+            format!("cannot inspect credentials directory during recovery: {e}"),
+        )),
+    }
+}
+
+#[cfg(windows)]
+fn verify_credentials_dir_fd(
+    dir_path: &Path,
+    _expected_uid: u32,
+    expected_identity: patmat_core::windows_file_identity::WindowsFileIdentity,
+) -> Result<(), PatmatError> {
+    use patmat_core::windows_file_identity::{WindowsIdentityError, verify_dir_identity};
+
+    match verify_dir_identity(dir_path, expected_identity) {
+        Ok(()) => Ok(()),
+        Err(WindowsIdentityError::ReparsePoint) => Err(store_err(
+            ErrorCode::StoreFailure,
+            "credentials directory became a symlink/reparse point during recovery",
+        )),
+        Err(WindowsIdentityError::WrongObjectKind { .. }) => Err(store_err(
+            ErrorCode::StoreFailure,
+            "credentials directory path is no longer a directory during recovery",
+        )),
+        Err(WindowsIdentityError::IdentityMismatch { .. }) => Err(store_err(
+            ErrorCode::StoreFailure,
+            "credentials directory identity changed during recovery",
+        )),
+        Err(e) => Err(store_err(
+            ErrorCode::StoreFailure,
+            format!("cannot re-verify credentials directory during recovery: {e}"),
+        )),
+    }
+}
+
+#[cfg(windows)]
+fn read_safe_credential_hash_at(
+    dir_path: &Path,
+    name: &str,
+    _expected_uid: u32,
+) -> CredentialObservation {
+    use patmat_core::windows_file_identity::{WindowsIdentityError, open_regular_file_no_reparse};
+
+    if !is_safe_single_component_name(name) {
+        return CredentialObservation::UnsafeFile;
+    }
+    let full = dir_path.join(name);
+    let (file, inspected) = match open_regular_file_no_reparse(&full) {
+        Ok(pair) => pair,
+        Err(WindowsIdentityError::NotFound) => return CredentialObservation::Missing,
+        Err(
+            WindowsIdentityError::ReparsePoint
+            | WindowsIdentityError::WrongObjectKind { .. }
+            | WindowsIdentityError::UnstableIdentity
+            | WindowsIdentityError::IdentityMismatch { .. },
+        ) => return CredentialObservation::UnsafeFile,
+        Err(WindowsIdentityError::Io(e)) => return CredentialObservation::IoError(e),
+    };
+    if inspected.file_size > MAX_CREDENTIAL_FILE_BYTES {
+        return CredentialObservation::Malformed;
+    }
+    let mut buf = Vec::new();
+    if let Err(e) = file
+        .take(MAX_CREDENTIAL_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+    {
+        return CredentialObservation::IoError(e);
+    }
+    if buf.len() as u64 > MAX_CREDENTIAL_FILE_BYTES {
+        return CredentialObservation::Malformed;
+    }
+    let Ok(raw) = std::str::from_utf8(&buf) else {
+        return CredentialObservation::Malformed;
+    };
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if !is_valid_credential_hex_token(trimmed) {
+        return CredentialObservation::Malformed;
+    }
+    CredentialObservation::Valid(sha256_bytes(trimmed.as_bytes()))
+}
+
+#[cfg(windows)]
+fn remove_safe_regular_file_at(
+    dir_path: &Path,
+    expected_dir_identity: patmat_core::windows_file_identity::WindowsFileIdentity,
+    name: &str,
+    expected_uid: u32,
+    label: &str,
+) -> Result<bool, PatmatError> {
+    use patmat_core::windows_file_identity::{
+        WindowsIdentityError, inspect_regular_file_identity,
+        remove_regular_file_if_identity_matches,
+    };
+
+    if !is_safe_single_component_name(name) {
+        return Err(store_err(
+            ErrorCode::StoreFailure,
+            format!("refusing unsafe {label} name during credential recovery"),
+        ));
+    }
+    verify_credentials_dir_fd(dir_path, expected_uid, expected_dir_identity)?;
+    let full = dir_path.join(name);
+    let inspected = match inspect_regular_file_identity(&full) {
+        Ok(info) => info,
+        Err(WindowsIdentityError::NotFound) => return Ok(false),
+        Err(
+            WindowsIdentityError::ReparsePoint
+            | WindowsIdentityError::WrongObjectKind { .. }
+            | WindowsIdentityError::UnstableIdentity,
+        ) => {
+            return Err(store_err(
+                ErrorCode::StoreFailure,
+                format!("refusing unsafe {label} during credential recovery"),
+            ));
+        }
+        Err(e) => {
+            return Err(store_err(
+                ErrorCode::StoreFailure,
+                format!("cannot inspect {label} during credential recovery: {e}"),
+            ));
+        }
+    };
+    verify_credentials_dir_fd(dir_path, expected_uid, expected_dir_identity)?;
+    match remove_regular_file_if_identity_matches(&full, Some(inspected.identity)) {
+        Ok(removed) => Ok(removed),
+        Err(WindowsIdentityError::NotFound) => Ok(false),
+        Err(
+            WindowsIdentityError::ReparsePoint
+            | WindowsIdentityError::WrongObjectKind { .. }
+            | WindowsIdentityError::IdentityMismatch { .. }
+            | WindowsIdentityError::UnstableIdentity,
+        ) => Err(store_err(
+            ErrorCode::StoreFailure,
+            format!("refusing unsafe or replaced {label} during credential recovery"),
+        )),
+        Err(WindowsIdentityError::Io(e)) => Err(store_err(
+            ErrorCode::StoreFailure,
+            format!("failed to remove {label} during credential recovery: {e}"),
+        )),
+    }
+}
+
+#[cfg(windows)]
+fn restore_private_prev_to_token_at(
+    dir_path: &Path,
+    expected_dir_identity: patmat_core::windows_file_identity::WindowsFileIdentity,
+    prev_name: &str,
+    token_name: &str,
+    expected_uid: u32,
+    client_id: &str,
+) -> Result<(), PatmatError> {
+    use patmat_core::windows_file_identity::{
+        WindowsIdentityError, inspect_regular_file_identity, verify_regular_file_identity,
+    };
+
+    if !is_safe_single_component_name(prev_name) || !is_safe_single_component_name(token_name) {
+        return Err(store_err(
+            ErrorCode::StoreFailure,
+            format!("refusing unsafe credential name for client {client_id} during recovery"),
+        ));
+    }
+    verify_credentials_dir_fd(dir_path, expected_uid, expected_dir_identity)?;
+    let prev_full = dir_path.join(prev_name);
+    let token_full = dir_path.join(token_name);
+    let prev_inspected = match inspect_regular_file_identity(&prev_full) {
+        Ok(info) => info,
+        Err(
+            WindowsIdentityError::ReparsePoint
+            | WindowsIdentityError::WrongObjectKind { .. }
+            | WindowsIdentityError::UnstableIdentity,
+        ) => {
+            return Err(store_err(
+                ErrorCode::StoreFailure,
+                format!("refusing unsafe credential backup for client {client_id}"),
+            ));
+        }
+        Err(e) => {
+            return Err(store_err(
+                ErrorCode::StoreFailure,
+                format!("cannot inspect credential backup for client {client_id}: {e}"),
+            ));
+        }
+    };
+    match inspect_regular_file_identity(&token_full) {
+        Ok(_) | Err(WindowsIdentityError::NotFound) => {}
+        Err(
+            WindowsIdentityError::ReparsePoint
+            | WindowsIdentityError::WrongObjectKind { .. }
+            | WindowsIdentityError::UnstableIdentity,
+        ) => {
+            return Err(store_err(
+                ErrorCode::StoreFailure,
+                format!("refusing to overwrite unsafe credential file for client {client_id}"),
+            ));
+        }
+        Err(e) => {
+            return Err(store_err(
+                ErrorCode::StoreFailure,
+                format!("cannot inspect credential file for client {client_id} before restore: {e}"),
+            ));
+        }
+    }
+    verify_credentials_dir_fd(dir_path, expected_uid, expected_dir_identity)?;
+    verify_regular_file_identity(&prev_full, prev_inspected.identity).map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!("credential backup for client {client_id} changed before restore: {e}"),
+        )
+    })?;
+    fs::rename(&prev_full, &token_full).map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!("failed to restore credential file for client {client_id}: {e}"),
+        )
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
 fn open_verified_credentials_dir(
     credentials_dir: &Path,
     _expected_uid: u32,
@@ -7363,21 +7622,28 @@ fn open_verified_credentials_dir(
     }))
 }
 
-#[cfg(not(unix))]
-fn read_dir_entry_names_at(dir_path: &Path) -> Result<Vec<String>, std::io::Error> {
-    let mut names = Vec::new();
-    for entry in fs::read_dir(dir_path)? {
-        let entry = entry?;
-        if let Some(name) = entry.file_name().to_str() {
-            if name != "." && name != ".." {
-                names.push(name.to_string());
-            }
-        }
+#[cfg(not(any(unix, windows)))]
+fn verify_credentials_dir_fd(
+    dir_path: &Path,
+    _expected_uid: u32,
+    _expected_identity: (u64, u64),
+) -> Result<(), PatmatError> {
+    let dir_meta = fs::symlink_metadata(dir_path).map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!("cannot re-verify credentials directory during recovery: {e}"),
+        )
+    })?;
+    if is_reparse_or_symlink(&dir_meta) || !dir_meta.file_type().is_dir() {
+        return Err(store_err(
+            ErrorCode::StoreFailure,
+            "credentials directory is no longer a safe directory during recovery",
+        ));
     }
-    Ok(names)
+    Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn read_safe_credential_hash_at(
     dir_path: &Path,
     name: &str,
@@ -7427,12 +7693,12 @@ fn read_safe_credential_hash_at(
     CredentialObservation::Valid(sha256_bytes(trimmed.as_bytes()))
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn remove_safe_regular_file_at(
     dir_path: &Path,
-    _expected_dir_identity: (u64, u64),
+    expected_dir_identity: (u64, u64),
     name: &str,
-    _expected_uid: u32,
+    expected_uid: u32,
     label: &str,
 ) -> Result<bool, PatmatError> {
     if !is_safe_single_component_name(name) {
@@ -7441,6 +7707,7 @@ fn remove_safe_regular_file_at(
             format!("refusing unsafe {label} name during credential recovery"),
         ));
     }
+    verify_credentials_dir_fd(dir_path, expected_uid, expected_dir_identity)?;
     let full = dir_path.join(name);
     let meta = match fs::symlink_metadata(&full) {
         Ok(m) => m,
@@ -7468,13 +7735,13 @@ fn remove_safe_regular_file_at(
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn restore_private_prev_to_token_at(
     dir_path: &Path,
-    _expected_dir_identity: (u64, u64),
+    expected_dir_identity: (u64, u64),
     prev_name: &str,
     token_name: &str,
-    _expected_uid: u32,
+    expected_uid: u32,
     client_id: &str,
 ) -> Result<(), PatmatError> {
     if !is_safe_single_component_name(prev_name) || !is_safe_single_component_name(token_name) {
@@ -7483,6 +7750,7 @@ fn restore_private_prev_to_token_at(
             format!("refusing unsafe credential name for client {client_id} during recovery"),
         ));
     }
+    verify_credentials_dir_fd(dir_path, expected_uid, expected_dir_identity)?;
     let prev_full = dir_path.join(prev_name);
     let token_full = dir_path.join(token_name);
     let prev_meta = fs::symlink_metadata(&prev_full).map_err(|e| {
@@ -7504,7 +7772,6 @@ fn restore_private_prev_to_token_at(
                 format!("refusing to overwrite unsafe credential file for client {client_id}"),
             ));
         }
-        let _ = fs::remove_file(&token_full);
     }
     fs::rename(&prev_full, &token_full).map_err(|e| {
         store_err(
@@ -13827,5 +14094,85 @@ mod tests {
             )
             .unwrap();
         assert_eq!(pending_op_left, 1, "pending delivery_unknown operation must stay pinned");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_credential_recovery_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn windows_reconcile_restores_prev_cleans_stale_and_verifies_dir_identity() {
+        let dir = TempDir::new().unwrap();
+        let cred_dir = dir.path().join("credentials");
+        fs::create_dir_all(&cred_dir).unwrap();
+
+        let tok_old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let tok_new = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let hash_old = sha256_bytes(tok_old.as_bytes());
+        let hash_new = sha256_bytes(tok_new.as_bytes());
+
+        // Case 1: DB holds `hash_old`, `.token` has `tok_new`, `.prev` has `tok_old`, plus `.tmp`.
+        {
+            let mut store = Store::open(dir.path(), 1_000).unwrap();
+            store
+                .upsert_management_client(
+                    "claude-desktop",
+                    "desktop",
+                    "Claude Desktop",
+                    r#"{"version":2}"#,
+                    &hash_old,
+                    1_000,
+                )
+                .unwrap();
+        }
+        let token_path = cred_dir.join("claude-desktop.token");
+        let prev_path = cred_dir.join(".claude-desktop.prev");
+        let tmp_path = cred_dir.join(".claude-desktop.deadbeef.tmp");
+        fs::write(&token_path, format!("{tok_new}\n")).unwrap();
+        fs::write(&prev_path, format!("{tok_old}\n")).unwrap();
+        fs::write(&tmp_path, format!("{tok_new}\n")).unwrap();
+
+        {
+            let _store = Store::open(dir.path(), 2_000).unwrap();
+        }
+        assert_eq!(fs::read_to_string(&token_path).unwrap().trim(), tok_old);
+        assert!(!prev_path.exists());
+        assert!(!tmp_path.exists());
+
+        // Case 2: DB holds `hash_new`, `.token` has `tok_new`, `.prev` still exists -> `.prev` cleaned.
+        {
+            let mut store = Store::open(dir.path(), 3_000).unwrap();
+            store
+                .upsert_management_client(
+                    "claude-desktop",
+                    "desktop",
+                    "Claude Desktop",
+                    r#"{"version":2}"#,
+                    &hash_new,
+                    3_000,
+                )
+                .unwrap();
+        }
+        fs::write(&token_path, format!("{tok_new}\n")).unwrap();
+        fs::write(&prev_path, format!("{tok_old}\n")).unwrap();
+
+        {
+            let _store = Store::open(dir.path(), 4_000).unwrap();
+        }
+        assert_eq!(fs::read_to_string(&token_path).unwrap().trim(), tok_new);
+        assert!(!prev_path.exists());
+
+        // Case 3: Dir verification rejects replaced directory identity.
+        let verified = open_verified_credentials_dir(&cred_dir, 1)
+            .unwrap()
+            .expect("existing credentials dir");
+        let moved = dir.path().join("credentials-moved");
+        fs::rename(&cred_dir, &moved).unwrap();
+        fs::create_dir(&cred_dir).unwrap();
+        let err = verify_credentials_dir_fd(&cred_dir, 1, verified.identity)
+            .expect_err("replaced directory identity must fail closed");
+        assert_eq!(err.code, ErrorCode::StoreFailure);
     }
 }

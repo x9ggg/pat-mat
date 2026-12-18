@@ -31,6 +31,7 @@ pub mod screen;
 pub mod service;
 pub mod spawn;
 pub mod transport;
+pub mod windows_file_identity;
 pub mod worktree;
 
 pub use answer::{

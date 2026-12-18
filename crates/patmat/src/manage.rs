@@ -25,7 +25,7 @@ use std::time::Duration;
 
 #[cfg(any(target_os = "macos", feature = "test-support"))]
 use patmat::desktop::SigningPolicy;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use patmat::desktop::evaluate_origin_with_invariants;
 use patmat::desktop::{
     DesktopPairingSnapshot, DesktopPlanContext, ExpectedIdentity, InspectedBundle,
@@ -117,7 +117,17 @@ fn install_manage_wait_sigint() {
     patmat::sys_windows::install_ctrl_c_handler(&MANAGE_SIGINT);
 }
 
-fn file_identity(meta: &fs::Metadata) -> (u64, u64) {
+#[cfg(unix)]
+type FileObjectIdentity = (u64, u64);
+
+#[cfg(windows)]
+type FileObjectIdentity = patmat_core::windows_file_identity::WindowsFileIdentity;
+
+#[cfg(not(any(unix, windows)))]
+type FileObjectIdentity = (u64, u64);
+
+#[cfg(not(windows))]
+fn file_identity(meta: &fs::Metadata) -> FileObjectIdentity {
     #[cfg(unix)]
     {
         (meta.dev(), meta.ino())
@@ -657,6 +667,7 @@ impl Drop for PreparedCredentialFile {
     }
 }
 
+#[cfg(not(windows))]
 fn validate_removable_credential_meta(
     path: &Path,
     meta: &fs::Metadata,
@@ -684,23 +695,21 @@ fn validate_removable_credential_meta(
         )
         .with_stage("auth"));
     }
-    #[cfg(windows)]
-    {
-        let _ = expected_uid;
-        patmat::sys_windows::verify_owner_only_path(path, "auth")?;
-    }
+    #[cfg(not(unix))]
+    let _ = expected_uid;
     Ok(())
 }
 
+#[cfg(not(windows))]
 fn inspect_optional_removable_credential(
     path: &Path,
     expected_uid: u32,
     kind_label: &str,
-) -> Result<Option<fs::Metadata>, PatmatError> {
+) -> Result<Option<FileObjectIdentity>, PatmatError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             validate_removable_credential_meta(path, &meta, expected_uid, kind_label)?;
-            Ok(Some(meta))
+            Ok(Some(file_identity(&meta)))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(PatmatError::new(
@@ -711,11 +720,68 @@ fn inspect_optional_removable_credential(
     }
 }
 
+#[cfg(windows)]
+fn inspect_optional_removable_credential(
+    path: &Path,
+    _expected_uid: u32,
+    kind_label: &str,
+) -> Result<Option<FileObjectIdentity>, PatmatError> {
+    use patmat_core::windows_file_identity::{
+        WindowsIdentityError, inspect_regular_file_identity, verify_regular_file_identity,
+    };
+
+    let inspected = match inspect_regular_file_identity(path) {
+        Ok(info) => info,
+        Err(WindowsIdentityError::NotFound) => return Ok(None),
+        Err(
+            WindowsIdentityError::ReparsePoint
+            | WindowsIdentityError::WrongObjectKind { .. }
+            | WindowsIdentityError::UnstableIdentity,
+        ) => {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!(
+                    "refusing to unlink symlinked or non-regular {kind_label} {}",
+                    path.display()
+                ),
+            )
+            .with_stage("auth"));
+        }
+        Err(e) => {
+            return Err(PatmatError::new(
+                ErrorCode::StoreFailure,
+                format!("cannot inspect {kind_label} {}: {e}", path.display()),
+            )
+            .with_stage("auth"));
+        }
+    };
+    patmat::sys_windows::verify_owner_only_path(path, "auth")?;
+    if let Err(e) = verify_regular_file_identity(path, inspected.identity) {
+        let code = match e {
+            WindowsIdentityError::ReparsePoint
+            | WindowsIdentityError::WrongObjectKind { .. }
+            | WindowsIdentityError::IdentityMismatch { .. }
+            | WindowsIdentityError::UnstableIdentity => ErrorCode::AuthDenied,
+            WindowsIdentityError::NotFound | WindowsIdentityError::Io(_) => ErrorCode::StoreFailure,
+        };
+        return Err(PatmatError::new(
+            code,
+            format!(
+                "{kind_label} {} changed during verification: {e}",
+                path.display()
+            ),
+        )
+        .with_stage("auth"));
+    }
+    Ok(Some(inspected.identity))
+}
+
+#[cfg(not(windows))]
 fn verify_credentials_dir_identity(
     credentials_dir: &Path,
     expected_uid: u32,
-    expected_identity: Option<(u64, u64)>,
-) -> Result<(u64, u64), PatmatError> {
+    expected_identity: Option<FileObjectIdentity>,
+) -> Result<FileObjectIdentity, PatmatError> {
     if expected_identity.is_none() {
         ensure_private_dir(credentials_dir, expected_uid)?;
     }
@@ -745,10 +811,8 @@ fn verify_credentials_dir_identity(
         || !meta.file_type().is_dir()
         || meta.uid() != expected_uid
         || (meta.permissions().mode() & 0o077) != 0;
-    #[cfg(windows)]
-    let dir_unsafe = meta.file_type().is_symlink()
-        || !meta.file_type().is_dir()
-        || patmat::sys_windows::verify_owner_only_path(credentials_dir, "auth").is_err();
+    #[cfg(not(unix))]
+    let dir_unsafe = meta.file_type().is_symlink() || !meta.file_type().is_dir();
     if dir_unsafe {
         return Err(PatmatError::new(
             ErrorCode::AuthDenied,
@@ -773,6 +837,86 @@ fn verify_credentials_dir_identity(
         }
     }
     Ok(identity)
+}
+
+#[cfg(windows)]
+fn verify_credentials_dir_identity(
+    credentials_dir: &Path,
+    expected_uid: u32,
+    expected_identity: Option<FileObjectIdentity>,
+) -> Result<FileObjectIdentity, PatmatError> {
+    use patmat_core::windows_file_identity::{
+        WindowsIdentityError, inspect_dir_identity, verify_dir_identity,
+    };
+
+    if expected_identity.is_none() {
+        ensure_private_dir(credentials_dir, expected_uid)?;
+    }
+    let inspected = match inspect_dir_identity(credentials_dir) {
+        Ok(info) => info,
+        Err(WindowsIdentityError::NotFound) => {
+            let msg = if expected_identity.is_some() {
+                format!(
+                    "credentials directory {} disappeared during credential removal",
+                    credentials_dir.display()
+                )
+            } else {
+                format!(
+                    "cannot inspect credentials directory {}: path not found",
+                    credentials_dir.display()
+                )
+            };
+            return Err(PatmatError::new(ErrorCode::StoreFailure, msg).with_stage("auth"));
+        }
+        Err(
+            WindowsIdentityError::ReparsePoint
+            | WindowsIdentityError::WrongObjectKind { .. }
+            | WindowsIdentityError::UnstableIdentity,
+        ) => {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!(
+                    "refusing unsafe credentials directory {}",
+                    credentials_dir.display()
+                ),
+            )
+            .with_stage("auth"));
+        }
+        Err(e) => {
+            return Err(PatmatError::new(
+                ErrorCode::StoreFailure,
+                format!(
+                    "cannot inspect credentials directory {}: {e}",
+                    credentials_dir.display()
+                ),
+            )
+            .with_stage("auth"));
+        }
+    };
+    patmat::sys_windows::verify_owner_only_path(credentials_dir, "auth")?;
+    if let Err(e) = verify_dir_identity(credentials_dir, inspected.identity) {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "credentials directory {} changed during verification: {e}",
+                credentials_dir.display()
+            ),
+        )
+        .with_stage("auth"));
+    }
+    if let Some(expected) = expected_identity {
+        if inspected.identity != expected {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!(
+                    "credentials directory {} was replaced during credential removal",
+                    credentials_dir.display()
+                ),
+            )
+            .with_stage("auth"));
+        }
+    }
+    Ok(inspected.identity)
 }
 
 fn sanitize_client_id_for_log(client_id: &str) -> String {
@@ -808,8 +952,8 @@ pub struct PreparedCredentialRemoval {
     backup_path: PathBuf,
     credentials_dir: PathBuf,
     uid: u32,
-    dir_identity: (u64, u64),
-    staged_identity: Option<(u64, u64)>,
+    dir_identity: FileObjectIdentity,
+    staged_identity: Option<FileObjectIdentity>,
     moved: bool,
     committed: bool,
     last_error: Option<PatmatError>,
@@ -850,15 +994,15 @@ impl PreparedCredentialRemoval {
 
     pub fn stage_remove(&mut self) -> Result<bool, PatmatError> {
         verify_credentials_dir_identity(&self.credentials_dir, self.uid, Some(self.dir_identity))?;
-        let backup_meta = inspect_optional_removable_credential(
+        let backup_id = inspect_optional_removable_credential(
             &self.backup_path,
             self.uid,
             "credential backup",
         )?;
-        let target_meta =
+        let target_id =
             inspect_optional_removable_credential(&self.target, self.uid, "credential file")?;
-        match target_meta {
-            Some(tmeta) => {
+        match target_id {
+            Some(tid) => {
                 fs::rename(&self.target, &self.backup_path).map_err(|e| {
                     PatmatError::new(
                         ErrorCode::StoreFailure,
@@ -870,7 +1014,7 @@ impl PreparedCredentialRemoval {
                     .with_stage("auth")
                 })?;
                 sync_verified_dir_best_effort(&self.credentials_dir);
-                self.staged_identity = Some(file_identity(&tmeta));
+                self.staged_identity = Some(tid);
                 self.moved = true;
                 #[cfg(feature = "test-support")]
                 if self.fault_stage.as_deref() == Some("revoke_crash_after_stage_before_commit") {
@@ -879,17 +1023,56 @@ impl PreparedCredentialRemoval {
                 Ok(true)
             }
             None => {
-                if backup_meta.is_some() {
-                    if let Err(e) = fs::remove_file(&self.backup_path) {
-                        if e.kind() != std::io::ErrorKind::NotFound {
-                            return Err(PatmatError::new(
-                                ErrorCode::StoreFailure,
-                                format!(
-                                    "failed to remove stale credential backup {}: {e}",
-                                    self.backup_path.display()
-                                ),
-                            )
-                            .with_stage("auth"));
+                if let Some(bid) = backup_id {
+                    #[cfg(windows)]
+                    {
+                        use patmat_core::windows_file_identity::{
+                            WindowsIdentityError, remove_regular_file_if_identity_matches,
+                        };
+                        match remove_regular_file_if_identity_matches(&self.backup_path, Some(bid))
+                        {
+                            Ok(_) | Err(WindowsIdentityError::NotFound) => {}
+                            Err(
+                                WindowsIdentityError::ReparsePoint
+                                | WindowsIdentityError::WrongObjectKind { .. }
+                                | WindowsIdentityError::IdentityMismatch { .. }
+                                | WindowsIdentityError::UnstableIdentity,
+                            ) => {
+                                return Err(PatmatError::new(
+                                    ErrorCode::AuthDenied,
+                                    format!(
+                                        "stale credential backup {} changed or became unsafe before cleanup",
+                                        self.backup_path.display()
+                                    ),
+                                )
+                                .with_stage("auth"));
+                            }
+                            Err(WindowsIdentityError::Io(e)) => {
+                                return Err(PatmatError::new(
+                                    ErrorCode::StoreFailure,
+                                    format!(
+                                        "failed to remove stale credential backup {}: {e}",
+                                        self.backup_path.display()
+                                    ),
+                                )
+                                .with_stage("auth"));
+                            }
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = bid;
+                        if let Err(e) = fs::remove_file(&self.backup_path) {
+                            if e.kind() != std::io::ErrorKind::NotFound {
+                                return Err(PatmatError::new(
+                                    ErrorCode::StoreFailure,
+                                    format!(
+                                        "failed to remove stale credential backup {}: {e}",
+                                        self.backup_path.display()
+                                    ),
+                                )
+                                .with_stage("auth"));
+                            }
                         }
                     }
                     sync_verified_dir_best_effort(&self.credentials_dir);
@@ -904,7 +1087,7 @@ impl PreparedCredentialRemoval {
             return Ok(());
         }
         verify_credentials_dir_identity(&self.credentials_dir, self.uid, Some(self.dir_identity))?;
-        let backup_meta = inspect_optional_removable_credential(
+        let backup_id = inspect_optional_removable_credential(
             &self.backup_path,
             self.uid,
             "credential backup",
@@ -920,7 +1103,7 @@ impl PreparedCredentialRemoval {
             .with_stage("auth")
         })?;
         if let Some(expected_id) = self.staged_identity {
-            if file_identity(&backup_meta) != expected_id {
+            if backup_id != expected_id {
                 return Err(PatmatError::new(
                     ErrorCode::AuthDenied,
                     format!(
@@ -967,7 +1150,7 @@ impl PreparedCredentialRemoval {
             return Ok(());
         }
         verify_credentials_dir_identity(&self.credentials_dir, self.uid, Some(self.dir_identity))?;
-        let Some(backup_meta) = inspect_optional_removable_credential(
+        let Some(backup_id) = inspect_optional_removable_credential(
             &self.backup_path,
             self.uid,
             "credential backup",
@@ -978,7 +1161,7 @@ impl PreparedCredentialRemoval {
             return Ok(());
         };
         if let Some(expected_id) = self.staged_identity {
-            if file_identity(&backup_meta) != expected_id {
+            if backup_id != expected_id {
                 return Err(PatmatError::new(
                     ErrorCode::AuthDenied,
                     format!(
@@ -989,6 +1172,44 @@ impl PreparedCredentialRemoval {
                 .with_stage("auth"));
             }
         }
+        #[cfg(windows)]
+        {
+            use patmat_core::windows_file_identity::{
+                WindowsIdentityError, remove_regular_file_if_identity_matches,
+            };
+            match remove_regular_file_if_identity_matches(
+                &self.backup_path,
+                self.staged_identity.or(Some(backup_id)),
+            ) {
+                Ok(_) | Err(WindowsIdentityError::NotFound) => {}
+                Err(
+                    WindowsIdentityError::ReparsePoint
+                    | WindowsIdentityError::WrongObjectKind { .. }
+                    | WindowsIdentityError::IdentityMismatch { .. }
+                    | WindowsIdentityError::UnstableIdentity,
+                ) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        format!(
+                            "staged credential backup {} identity changed before cleanup",
+                            self.backup_path.display()
+                        ),
+                    )
+                    .with_stage("auth"));
+                }
+                Err(WindowsIdentityError::Io(e)) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::StoreFailure,
+                        format!(
+                            "failed to remove staged credential backup {}: {e}",
+                            self.backup_path.display()
+                        ),
+                    )
+                    .with_stage("auth"));
+                }
+            }
+        }
+        #[cfg(not(windows))]
         if let Err(e) = fs::remove_file(&self.backup_path) {
             if e.kind() != std::io::ErrorKind::NotFound {
                 return Err(PatmatError::new(
@@ -2264,7 +2485,7 @@ pub fn verify_desktop_peer_origin(
 /// Return the direct enclosing `.app` bundle directory when `canonical_exe` has the canonical
 /// macOS bundle layout `<Bundle>.app/Contents/MacOS/<Executable>`. Returns `None` for standalone
 /// Mach-O helpers outside `Contents/MacOS` (e.g. `Contents/Resources/bin/language_server`).
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 fn enclosing_app_bundle_for_executable(canonical_exe: &Path) -> Option<PathBuf> {
     let macos_dir = canonical_exe.parent()?;
     if macos_dir.file_name()?.to_str()? != "MacOS" {
@@ -2693,8 +2914,12 @@ fn inspect_native_process_node(
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SelfExecutableSnapshot {
     canonical_executable: PathBuf,
+    #[cfg(not(windows))]
     dev: u64,
+    #[cfg(not(windows))]
     ino: u64,
+    #[cfg(windows)]
+    identity: patmat_core::windows_file_identity::WindowsFileIdentity,
 }
 
 fn capture_self_executable_snapshot() -> Result<SelfExecutableSnapshot, PatmatError> {
@@ -2746,26 +2971,45 @@ fn capture_self_executable_snapshot() -> Result<SelfExecutableSnapshot, PatmatEr
         )
         .with_stage("auth"));
     }
-    let meta = fs::symlink_metadata(&canonical_executable).map_err(|e| {
-        PatmatError::new(
-            ErrorCode::AuthDenied,
-            format!("cannot inspect daemon executable metadata: {e}"),
-        )
-        .with_stage("auth")
-    })?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(PatmatError::new(
-            ErrorCode::AuthDenied,
-            "daemon executable is not a regular file",
-        )
-        .with_stage("auth"));
+    #[cfg(not(windows))]
+    {
+        let meta = fs::symlink_metadata(&canonical_executable).map_err(|e| {
+            PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!("cannot inspect daemon executable metadata: {e}"),
+            )
+            .with_stage("auth")
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                "daemon executable is not a regular file",
+            )
+            .with_stage("auth"));
+        }
+        let (dev, ino) = file_identity(&meta);
+        Ok(SelfExecutableSnapshot {
+            canonical_executable,
+            dev,
+            ino,
+        })
     }
-    let (dev, ino) = file_identity(&meta);
-    Ok(SelfExecutableSnapshot {
-        canonical_executable,
-        dev,
-        ino,
-    })
+    #[cfg(windows)]
+    {
+        let inspected =
+            patmat_core::windows_file_identity::inspect_regular_file_identity(&canonical_executable)
+                .map_err(|e| {
+                    PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        format!("cannot verify daemon executable identity: {e}"),
+                    )
+                    .with_stage("auth")
+                })?;
+        Ok(SelfExecutableSnapshot {
+            canonical_executable,
+            identity: inspected.identity,
+        })
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -3245,6 +3489,10 @@ pub struct DesktopMcpAuthState {
     pub provenance_ambiguous: bool,
 }
 
+fn credential_matches_constant_time(fresh_cred: &str, session_cred: &str) -> bool {
+    patmat_core::transport::constant_time_eq_bytes(fresh_cred.as_bytes(), session_cred.as_bytes())
+}
+
 /// Side-effect-free live daemon authorization re-check returning the exact [`PatmatError`] on
 /// failure (`auth_denied` when the local credential file was removed/rotated/tampered or live
 /// provenance failed; `credential_revoked` when the pairing/connection was upgraded, revoked, or
@@ -3254,7 +3502,7 @@ pub fn desktop_mcp_check_auth_state(
 ) -> Result<DesktopMcpAuthState, PatmatError> {
     let paths = RuntimePaths::resolve()?;
     let fresh_cred = read_credential_file(&paths, &session.client_id)?;
-    if fresh_cred != session.credential {
+    if !credential_matches_constant_time(&fresh_cred, &session.credential) {
         return Err(PatmatError::new(
             ErrorCode::AuthDenied,
             format!(
@@ -9553,6 +9801,120 @@ mod tests {
             err.message.contains("unsafe permissions 0644"),
             "unexpected error message: {}",
             err.message
+        );
+    }
+}
+
+#[cfg(test)]
+mod cross_platform_credential_tests {
+    use super::*;
+
+    #[test]
+    fn credential_matches_constant_time_compares_full_secret_bytes() {
+        let tok_a = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let tok_a_copy = tok_a.to_string();
+        let tok_diff_first = "1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let tok_diff_last = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdee";
+        let tok_short = &tok_a[..63];
+
+        assert!(credential_matches_constant_time(tok_a, &tok_a_copy));
+        assert!(!credential_matches_constant_time(tok_a, tok_diff_first));
+        assert!(!credential_matches_constant_time(tok_a, tok_diff_last));
+        assert!(!credential_matches_constant_time(tok_a, tok_short));
+        assert!(!credential_matches_constant_time(tok_a, ""));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_credential_removal_tests {
+    use super::*;
+
+    fn test_windows_runtime_paths(root: &Path) -> RuntimePaths {
+        let state_dir = root.join("state");
+        let runtime_dir = root.join("run");
+        let uid = crate::paths::effective_uid();
+        RuntimePaths {
+            daemon_lock: state_dir.join("daemon.lock"),
+            spawn_lock: state_dir.join("spawn.lock"),
+            log_dir: state_dir.join("logs"),
+            backups_dir: state_dir.join("backups"),
+            credentials_dir: state_dir.join("credentials"),
+            config_dir: root.join("config"),
+            socket_path: runtime_dir.join("patmatd.sock"),
+            state_dir,
+            runtime_dir,
+            test_mode: true,
+            uid,
+        }
+    }
+
+    #[test]
+    fn windows_prepared_credential_removal_survives_rename_and_rejects_tampering() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = test_windows_runtime_paths(tmp.path());
+        paths.ensure_private_dirs().unwrap();
+
+        let tok_hex = "4444444444444444444444444444444444444444444444444444444444444444";
+        let tok_path = write_credential_file(&paths, "claude-desktop", tok_hex).unwrap();
+        let backup_path = credential_backup_path(&paths, "claude-desktop");
+
+        // 1. Normal revoke -> rollback restores token cleanly even though stage_remove updates dir mtime.
+        let mut rem_rollback =
+            PreparedCredentialRemoval::prepare(&paths, "claude-desktop").unwrap();
+        assert!(rem_rollback.stage_remove().unwrap());
+        assert!(!tok_path.exists());
+        assert!(backup_path.exists());
+        rem_rollback.try_restore().unwrap();
+        assert_eq!(read_credential_file(&paths, "claude-desktop").unwrap(), tok_hex);
+        assert!(!backup_path.exists());
+
+        // 2. Normal revoke -> commit cleans up staged backup cleanly.
+        let mut rem_commit = PreparedCredentialRemoval::prepare(&paths, "claude-desktop").unwrap();
+        assert!(rem_commit.stage_remove().unwrap());
+        rem_commit.try_finish_committed().unwrap();
+        assert!(!tok_path.exists());
+        assert!(!backup_path.exists());
+
+        // 3. Replaced backup file between stage_remove and try_restore is rejected with AuthDenied.
+        write_credential_file(&paths, "claude-desktop", tok_hex).unwrap();
+        let mut rem_bad_bak = PreparedCredentialRemoval::prepare(&paths, "claude-desktop").unwrap();
+        assert!(rem_bad_bak.stage_remove().unwrap());
+        let moved_bak = tmp.path().join("moved-bak");
+        fs::rename(&backup_path, &moved_bak).unwrap();
+        fs::write(&backup_path, "replacement-backup\n").unwrap();
+        patmat::sys_windows::apply_owner_only_dacl(&backup_path).unwrap();
+        let err = rem_bad_bak
+            .try_restore()
+            .expect_err("replaced backup identity must be rejected");
+        assert_eq!(err.code, ErrorCode::AuthDenied);
+        rem_bad_bak.restore();
+        assert_eq!(
+            rem_bad_bak.last_error().map(|e| e.code),
+            Some(ErrorCode::AuthDenied)
+        );
+        fs::remove_file(&backup_path).unwrap();
+
+        // 4. Replaced credentials_dir between prepare and stage_remove is rejected with AuthDenied.
+        write_credential_file(&paths, "claude-desktop", tok_hex).unwrap();
+        let mut rem_dir_swap =
+            PreparedCredentialRemoval::prepare(&paths, "claude-desktop").unwrap();
+        let moved_dir = tmp.path().join("moved-creds");
+        fs::rename(&paths.credentials_dir, &moved_dir).unwrap();
+        patmat::sys_windows::ensure_private_dir_windows(&paths.credentials_dir).unwrap();
+        let swap_err = rem_dir_swap
+            .stage_remove()
+            .expect_err("replaced credentials_dir identity must be rejected");
+        assert_eq!(swap_err.code, ErrorCode::AuthDenied);
+
+        // 5. Deleted credentials_dir fails closed with StoreFailure without recreating it.
+        fs::remove_dir_all(&paths.credentials_dir).unwrap();
+        let del_err = rem_dir_swap
+            .stage_remove()
+            .expect_err("deleted credentials_dir must fail closed");
+        assert_eq!(del_err.code, ErrorCode::StoreFailure);
+        assert!(
+            !paths.credentials_dir.exists(),
+            "stage_remove must never recreate a deleted credentials_dir"
         );
     }
 }
