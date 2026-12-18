@@ -22,6 +22,7 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_core::queue::parse_management_client_auth_scope;
 use patmat_core::service::{UninstallWorkCategory, UninstallWorkItem, UninstallWorkSummary};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
@@ -243,6 +244,13 @@ fn apply_wal_overlay_in_memory(
         return Err(format!("invalid SQLite page size {page_size}"));
     }
 
+    if !wal_bytes.is_empty() && wal_bytes.len() < SQLITE_WAL_HEADER_BYTES {
+        return Err(format!(
+            "truncated SQLite WAL header ({} bytes; expected at least {SQLITE_WAL_HEADER_BYTES})",
+            wal_bytes.len()
+        ));
+    }
+
     if wal_bytes.len() >= SQLITE_WAL_HEADER_BYTES {
         let magic = u32::from_be_bytes([wal_bytes[0], wal_bytes[1], wal_bytes[2], wal_bytes[3]]);
         let big_endian = match magic {
@@ -389,7 +397,7 @@ fn query_deserialized_readonly<R>(
 fn inspect_active_work_in_conn(
     conn: &Connection,
     source: &str,
-) -> Result<(UninstallWorkSummary, Option<i64>), rusqlite::Error> {
+) -> Result<(UninstallWorkSummary, i64), rusqlite::Error> {
     let user_ver: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     let has_dq = table_exists_ro(conn, "delivery_queue")?;
     let has_dr = table_exists_ro(conn, "delivery_resolutions")?;
@@ -401,10 +409,16 @@ fn inspect_active_work_in_conn(
     let has_instances = table_exists_ro(conn, "instances")?;
     let has_replies = table_exists_ro(conn, "replies")?;
 
-    let max_queue_seq: Option<i64> = if has_dq {
-        conn.query_row("SELECT MAX(seq) FROM delivery_queue", [], |row| row.get(0))?
+    let max_queue_seq: i64 = if has_dq {
+        conn.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM delivery_queue",
+            [],
+            |row| row.get(0),
+        )?
     } else {
-        None
+        // Confirmed older schema without `delivery_queue`; migration 0003 creates an empty table
+        // without seeding pending rows, so cutoff 0 confirms zero pre-existing queued rows.
+        0
     };
 
     let mut items: Vec<UninstallWorkItem> = Vec::new();
@@ -721,6 +735,13 @@ fn inspect_active_work_in_conn(
 /// inside `state_dir/state.sqlite3` (without waking the daemon or modifying `state_dir` files or
 /// mtimes, even when uncheckpointed `-wal` sidecars exist!).
 pub fn inspect_active_work_readonly(state_dir: &Path) -> ActiveWorkSnapshot {
+    inspect_active_work_readonly_with_limit(state_dir, MAX_WAL_SNAP_MEMORY_BYTES)
+}
+
+fn inspect_active_work_readonly_with_limit(
+    state_dir: &Path,
+    max_wal_snap_bytes: u64,
+) -> ActiveWorkSnapshot {
     let db_path = state_dir.join("state.sqlite3");
     let meta = match fs::symlink_metadata(&db_path) {
         Ok(m) => m,
@@ -766,37 +787,48 @@ pub fn inspect_active_work_readonly(state_dir: &Path) -> ActiveWorkSnapshot {
     }
 
     let wal_path = wal_sidecar_path(&db_path);
-    let has_nonempty_wal = fs::symlink_metadata(&wal_path)
-        .map(|m| !m.file_type().is_symlink() && m.file_type().is_file() && m.len() > 0)
-        .unwrap_or(false);
-
-    // When uncheckpointed WAL exists, read `state.sqlite3` + `-wal` strictly into memory, overlay
-    // valid committed WAL frames in RAM, and query via `sqlite3_deserialize(..., READONLY)` with
-    // ZERO filesystem writes in `state_dir`, `PATMAT_HOME`, or `TMPDIR`/`/tmp` (Standards #9)!
-    if has_nonempty_wal {
-        let uid = effective_uid();
-        if let Ok((mut db_bytes, wal_bytes)) =
-            read_db_and_wal_consistent(&db_path, &wal_path, uid, MAX_WAL_SNAP_MEMORY_BYTES)
-        {
-            if apply_wal_overlay_in_memory(&mut db_bytes, &wal_bytes, MAX_WAL_SNAP_MEMORY_BYTES)
-                .is_ok()
-            {
-                if let Ok((summary, max_seq)) = query_deserialized_readonly(&db_bytes, |conn| {
-                    inspect_active_work_in_conn(conn, "readonly_store_wal_memory")
-                }) {
+    let wal_failure_reason: Option<String> = match fs::symlink_metadata(&wal_path) {
+        Ok(m) if m.file_type().is_symlink() || !m.file_type().is_file() => Some(format!(
+            "refused symlinked or non-regular WAL sidecar {}",
+            wal_path.display()
+        )),
+        Ok(m) if m.len() > 0 => {
+            // When uncheckpointed WAL exists, read `state.sqlite3` + `-wal` strictly into memory,
+            // overlay valid committed WAL frames in RAM, and query via
+            // `sqlite3_deserialize(..., READONLY)` with ZERO filesystem writes in `state_dir`,
+            // `PATMAT_HOME`, or `TMPDIR`/`/tmp` (Standards #9).
+            let uid = effective_uid();
+            let wal_res =
+                read_db_and_wal_consistent(&db_path, &wal_path, uid, max_wal_snap_bytes).and_then(
+                    |(mut db_bytes, wal_bytes)| {
+                        apply_wal_overlay_in_memory(&mut db_bytes, &wal_bytes, max_wal_snap_bytes)?;
+                        query_deserialized_readonly(&db_bytes, |conn| {
+                            inspect_active_work_in_conn(conn, "readonly_store_wal_memory")
+                        })
+                    },
+                );
+            match wal_res {
+                Ok((summary, max_seq)) => {
                     return ActiveWorkSnapshot {
                         summary,
-                        max_queue_seq: max_seq,
+                        max_queue_seq: Some(max_seq),
                         db_exists: true,
                         db_readable: true,
                         warning: None,
                     };
                 }
+                Err(err) => Some(format!(
+                    "uncheckpointed state.sqlite3-wal could not be replayed in memory ({err}); main DB fallback is degraded display only and cannot provide a safe queue cutoff"
+                )),
             }
         }
-    }
+        Ok(_) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => Some(format!("cannot stat WAL sidecar {}: {e}", wal_path.display())),
+    };
 
-    // Standard zero-write immutable read-only open when WAL is clean (or in-memory overlay fell back).
+    // Standard zero-write immutable read-only open when WAL is clean (or degraded display-only
+    // fallback when WAL replay failed — NEVER leaks stale main DB `max_seq` as an allow cutoff!).
     let uri = sqlite_immutable_ro_uri(&db_path);
     let conn = match Connection::open_with_flags(
         uri,
@@ -814,23 +846,43 @@ pub fn inspect_active_work_readonly(state_dir: &Path) -> ActiveWorkSnapshot {
                 max_queue_seq: None,
                 db_exists: true,
                 db_readable: false,
-                warning: Some(format!("could not open {}: {e}", db_path.display())),
+                warning: Some(match wal_failure_reason {
+                    Some(w) => format!("{w}; could not open {}: {e}", db_path.display()),
+                    None => format!("could not open {}: {e}", db_path.display()),
+                }),
             };
         }
     };
     let _ = conn.pragma_update(None, "query_only", "ON");
     let _ = conn.pragma_update(None, "temp_store", "MEMORY");
 
-    match inspect_active_work_in_conn(&conn, "readonly_store") {
-        Ok((summary, max_seq)) => ActiveWorkSnapshot {
-            summary,
-            max_queue_seq: max_seq,
-            db_exists: true,
-            db_readable: true,
-            warning: has_nonempty_wal.then(|| {
-                "uncheckpointed state.sqlite3-wal detected; fell back to main DB pages".to_string()
-            }),
-        },
+    let source = if wal_failure_reason.is_some() {
+        "readonly_store_degraded_stale_wal"
+    } else {
+        "readonly_store"
+    };
+    match inspect_active_work_in_conn(&conn, source) {
+        Ok((summary, max_seq)) => {
+            if let Some(warning) = wal_failure_reason {
+                // Degraded display only: main DB pages may be stale relative to uncheckpointed
+                // WAL frames, so `max_queue_seq` MUST stay `None` (fail-closed, never allow cutoff).
+                ActiveWorkSnapshot {
+                    summary,
+                    max_queue_seq: None,
+                    db_exists: true,
+                    db_readable: true,
+                    warning: Some(warning),
+                }
+            } else {
+                ActiveWorkSnapshot {
+                    summary,
+                    max_queue_seq: Some(max_seq),
+                    db_exists: true,
+                    db_readable: true,
+                    warning: None,
+                }
+            }
+        }
         Err(e) => ActiveWorkSnapshot {
             summary: UninstallWorkSummary {
                 source: "readonly_store_unavailable".to_string(),
@@ -839,7 +891,10 @@ pub fn inspect_active_work_readonly(state_dir: &Path) -> ActiveWorkSnapshot {
             max_queue_seq: None,
             db_exists: true,
             db_readable: false,
-            warning: Some(format!("could not inspect active work: {e}")),
+            warning: Some(match wal_failure_reason {
+                Some(w) => format!("{w}; could not inspect active work: {e}"),
+                None => format!("could not inspect active work: {e}"),
+            }),
         },
     }
 }
@@ -857,7 +912,7 @@ impl Store {
             })?;
         Ok(ActiveWorkSnapshot {
             summary,
-            max_queue_seq,
+            max_queue_seq: Some(max_queue_seq),
             db_exists: true,
             db_readable: true,
             warning: None,
@@ -865,15 +920,30 @@ impl Store {
     }
 
     /// Atomically filter queued items upon explicit user confirmation to resume an old queue after
-    /// uninstall/reinstall (`patmat daemon resume-queue --confirm`, #46 AC3; ADR 0009, Q31):
-    /// - Terminates queued items targeting already-ended instances (`ended_target_gone`).
-    /// - Cancels queued management items whose client pairing was revoked (`credential_revoked`).
-    /// - Returns ONLY confirmed-unsent eligible items on live UNPAUSED targets (`paused_reason IS NULL`).
-    /// - NEVER clears `target_queue_states.paused_reason = 'delivery_unknown'` and NEVER resolves
-    ///   or auto-resends `delivery_unknown` items (they stay isolated for manual `resolve_delivery`).
+    /// uninstall/reinstall (`patmat daemon resume-queue --confirm`, #46 AC3; ADR 0009, Q31).
+    /// Equivalent to [`Self::prepare_queue_resume_eligibility_for_cutoff`] with `None` (unbounded).
     pub fn prepare_queue_resume_eligibility(
         &mut self,
         now_ms: i64,
+    ) -> Result<QueueResumeEligibility, PatmatError> {
+        self.prepare_queue_resume_eligibility_for_cutoff(now_ms, None)
+    }
+
+    /// Cutoff-scoped atomic eligibility filter matching
+    /// [`Self::preview_queue_resume_eligibility_for_cutoff`]:
+    /// - When `max_paused_queue_seq` is `Some(cutoff)`, ONLY old gated items (`dq.seq <= cutoff`,
+    ///   using real monotonic `seq`, never `priority_seq`) are classified/approved for resume.
+    /// - When `max_paused_queue_seq` is `None` (legacy/conservative fail-closed gate), ALL queued
+    ///   items fall within the gate scope.
+    /// - Terminates queued items targeting already-ended instances (`ended_target_gone`).
+    /// - Cancels gated queued management items whose client pairing was revoked (`credential_revoked`).
+    /// - Returns ONLY confirmed-unsent eligible gated items on live UNPAUSED targets (`paused_reason IS NULL`).
+    /// - NEVER clears `target_queue_states.paused_reason = 'delivery_unknown'` and NEVER resolves
+    ///   or auto-resends `delivery_unknown` items (they stay isolated for manual `resolve_delivery`).
+    pub fn prepare_queue_resume_eligibility_for_cutoff(
+        &mut self,
+        now_ms: i64,
+        max_paused_queue_seq: Option<i64>,
     ) -> Result<QueueResumeEligibility, PatmatError> {
         if self.schema_version < 3 {
             return Ok(QueueResumeEligibility::default());
@@ -892,16 +962,19 @@ impl Store {
         let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
         let mut out = QueueResumeEligibility::default();
 
-        // 1. Terminate queued items for targets ALREADY confirmed ended in SQLite.
-        let ended_targets: Vec<String> = {
+        // 1. Terminate queued items for targets ALREADY confirmed ended in SQLite (scoped to
+        //    the gate cutoff for reporting, while cleanly ending any queued rows on ended targets).
+        let (gated_ended_ids, ended_targets): (Vec<String>, Vec<String>) = {
             let mut stmt = tx
                 .prepare(
-                    "SELECT DISTINCT dq.target_instance_id
+                    "SELECT dq.message_id, dq.target_instance_id
                      FROM delivery_queue dq
                      JOIN instances i ON i.instance_id = dq.target_instance_id
                      LEFT JOIN spawn_relations sr ON sr.child_instance_id = dq.target_instance_id
                      WHERE dq.state = 'queued'
-                       AND (i.ended_at IS NOT NULL OR sr.ended_at IS NOT NULL)",
+                       AND (?1 IS NULL OR dq.seq <= ?1)
+                       AND (i.ended_at IS NOT NULL OR sr.ended_at IS NOT NULL)
+                     ORDER BY dq.seq ASC",
                 )
                 .map_err(|e| {
                     store_err(
@@ -909,19 +982,34 @@ impl Store {
                         format!("prepare ended-target check on queue resume: {e}"),
                     )
                 })?;
-            let rows = stmt.query_map([], |row| row.get(0)).map_err(|e| {
-                store_err(
-                    ErrorCode::StoreFailure,
-                    format!("query ended-target check on queue resume: {e}"),
-                )
-            })?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(|e| {
-                store_err(
-                    ErrorCode::StoreFailure,
-                    format!("read ended-target check on queue resume: {e}"),
-                )
-            })?
+            let rows = stmt
+                .query_map(params![max_paused_queue_seq], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("query ended-target check on queue resume: {e}"),
+                    )
+                })?;
+            let mut ids = Vec::new();
+            let mut targets = Vec::new();
+            let mut seen_targets = HashSet::new();
+            for row in rows {
+                let (msg_id, target_id) = row.map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("read ended-target check on queue resume: {e}"),
+                    )
+                })?;
+                ids.push(msg_id);
+                if seen_targets.insert(target_id.clone()) {
+                    targets.push(target_id);
+                }
+            }
+            (ids, targets)
         };
+        let mut terminated_set = HashSet::new();
         for target_id in ended_targets {
             let ended_ids = terminate_queued_items_for_ended_target_in_tx(
                 &tx,
@@ -931,17 +1019,24 @@ impl Store {
                 answered_ms,
                 now_ms,
             )?;
-            out.excluded_ended_ids.extend(ended_ids);
+            terminated_set.extend(ended_ids);
+        }
+        for msg_id in gated_ended_ids {
+            if terminated_set.contains(&msg_id) {
+                out.excluded_ended_ids.push(msg_id);
+            }
         }
 
-        // 2. Cancel queued management items whose client pairing is revoked/superseded.
+        // 2. Cancel gated queued management items whose client pairing is revoked/superseded.
         let cols = queue_item_select_cols(self.schema_version);
         let order_by = queue_fifo_order_by(self.schema_version);
         let queued_mgmt: Vec<DeliveryQueueItem> = {
             let sql = format!(
                 "SELECT {cols}
                  FROM delivery_queue
-                 WHERE state = 'queued' AND origin_class = 'management'
+                 WHERE state = 'queued'
+                   AND origin_class = 'management'
+                   AND (?1 IS NULL OR seq <= ?1)
                  ORDER BY {order_by}"
             );
             let mut stmt = tx.prepare(&sql).map_err(|e| {
@@ -951,7 +1046,7 @@ impl Store {
                 )
             })?;
             let rows = stmt
-                .query_map([], decode_queue_item_row)
+                .query_map(params![max_paused_queue_seq], decode_queue_item_row)
                 .map_err(|e| {
                     store_err(
                         ErrorCode::StoreFailure,
@@ -983,7 +1078,7 @@ impl Store {
             }
         }
 
-        // 3. Collect strictly eligible queued items (live target, NOT paused by delivery_unknown).
+        // 3. Collect strictly eligible gated queued items (live target, NOT paused by delivery_unknown).
         let dq_order_by = if self.schema_version >= 5 {
             "COALESCE(dq.priority_seq, dq.seq) ASC, dq.seq ASC"
         } else {
@@ -997,6 +1092,7 @@ impl Store {
                  LEFT JOIN spawn_relations sr ON sr.child_instance_id = dq.target_instance_id
                  LEFT JOIN target_queue_states tqs ON tqs.target_instance_id = dq.target_instance_id
                  WHERE dq.state = 'queued'
+                   AND (?1 IS NULL OR dq.seq <= ?1)
                    AND i.ended_at IS NULL
                    AND (sr.child_instance_id IS NULL OR sr.ended_at IS NULL)
                    AND tqs.paused_reason IS NULL
@@ -1009,7 +1105,7 @@ impl Store {
                 )
             })?;
             let rows = stmt
-                .query_map([], |row| {
+                .query_map(params![max_paused_queue_seq], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })
                 .map_err(|e| {
@@ -1071,13 +1167,15 @@ impl Store {
             }
         }
 
-        // Clear any stale `queue_resume_gate_paused` defer_reason on newly eligible items so
-        // progress views accurately reflect resumed recovery.
+        // Clear any stale `queue_resume_gate_paused` defer_reason on gated items so progress views
+        // accurately reflect resumed recovery.
         tx.execute(
             "UPDATE delivery_queue
              SET defer_reason = 'recovered_unsent', updated_at = ?1
-             WHERE state = 'queued' AND defer_reason = 'queue_resume_gate_paused'",
-            params![now_ms],
+             WHERE state = 'queued'
+               AND defer_reason = 'queue_resume_gate_paused'
+               AND (?2 IS NULL OR seq <= ?2)",
+            params![now_ms, max_paused_queue_seq],
         )
         .map_err(|e| {
             store_err(
@@ -1096,8 +1194,19 @@ impl Store {
     }
 
     /// Read-only preview of what `prepare_queue_resume_eligibility` would resume vs exclude vs keep
-    /// isolated (used by `patmat daemon resume-queue --dry-run` or without `--confirm`).
+    /// isolated (unbounded legacy cutoff `None`).
     pub fn preview_queue_resume_eligibility(&self) -> Result<QueueResumeEligibility, PatmatError> {
+        self.preview_queue_resume_eligibility_for_cutoff(None)
+    }
+
+    /// Cutoff-scoped read-only preview matching [`Self::prepare_queue_resume_eligibility_for_cutoff`]:
+    /// lists ONLY old gated items (`max_paused_queue_seq` is `None` or `dq.seq <= cutoff`) for
+    /// user approval, propagates SQLite errors (never masquerading DB failures as revocation), and
+    /// always reports isolated `delivery_unknown` items.
+    pub fn preview_queue_resume_eligibility_for_cutoff(
+        &self,
+        max_paused_queue_seq: Option<i64>,
+    ) -> Result<QueueResumeEligibility, PatmatError> {
         if self.schema_version < 3 {
             return Ok(QueueResumeEligibility::default());
         }
@@ -1108,7 +1217,7 @@ impl Store {
             "dq.seq ASC"
         };
 
-        // Ended targets with queued items.
+        // Ended targets with gated queued items.
         {
             let mut stmt = self
                 .conn
@@ -1118,6 +1227,7 @@ impl Store {
                      JOIN instances i ON i.instance_id = dq.target_instance_id
                      LEFT JOIN spawn_relations sr ON sr.child_instance_id = dq.target_instance_id
                      WHERE dq.state = 'queued'
+                       AND (?1 IS NULL OR dq.seq <= ?1)
                        AND (i.ended_at IS NOT NULL OR sr.ended_at IS NOT NULL)
                      ORDER BY dq.seq ASC",
                 )
@@ -1128,7 +1238,7 @@ impl Store {
                     )
                 })?;
             let rows = stmt
-                .query_map([], |r| r.get::<_, String>(0))
+                .query_map(params![max_paused_queue_seq], |r| r.get::<_, String>(0))
                 .map_err(|e| store_err(ErrorCode::StoreFailure, format!("query ended: {e}")))?;
             for r in rows {
                 out.excluded_ended_ids.push(
@@ -1137,7 +1247,7 @@ impl Store {
             }
         }
 
-        // Active live queued items (checking paused target & revoked management auth read-only).
+        // Active live gated queued items (checking paused target & revoked management auth read-only).
         let live_queued: Vec<(String, String, String, String, Option<String>)> = {
             let sql = format!(
                 "SELECT dq.message_id, dq.origin_class, dq.auth_scope, dq.target_instance_id, tqs.paused_reason
@@ -1146,6 +1256,7 @@ impl Store {
                  LEFT JOIN spawn_relations sr ON sr.child_instance_id = dq.target_instance_id
                  LEFT JOIN target_queue_states tqs ON tqs.target_instance_id = dq.target_instance_id
                  WHERE dq.state = 'queued'
+                   AND (?1 IS NULL OR dq.seq <= ?1)
                    AND i.ended_at IS NULL
                    AND (sr.child_instance_id IS NULL OR sr.ended_at IS NULL)
                  ORDER BY {dq_order_by}"
@@ -1157,7 +1268,7 @@ impl Store {
                 )
             })?;
             let rows = stmt
-                .query_map([], |row| {
+                .query_map(params![max_paused_queue_seq], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
@@ -1175,7 +1286,8 @@ impl Store {
         for (message_id, origin_class, auth_scope, target_instance_id, paused_reason) in live_queued
         {
             if origin_class == "management" {
-                if let Some((client_id, exp_paired)) = parse_mgmt_scope_ro(&auth_scope) {
+                if let Some((client_id, exp_paired)) = parse_management_client_auth_scope(&auth_scope)
+                {
                     let row: Option<(i64, Option<i64>)> = self
                         .conn
                         .query_row(
@@ -1184,7 +1296,12 @@ impl Store {
                             |r| Ok((r.get(0)?, r.get(1)?)),
                         )
                         .optional()
-                        .unwrap_or(None);
+                        .map_err(|e| {
+                            store_err(
+                                ErrorCode::StoreFailure,
+                                format!("preview management auth check for {client_id}: {e}"),
+                            )
+                        })?;
                     let active = matches!(
                         row,
                         Some((paired_at, None)) if exp_paired.is_none_or(|e| e == paired_at)
@@ -1234,21 +1351,6 @@ impl Store {
 
         Ok(out)
     }
-}
-
-fn parse_mgmt_scope_ro(auth_scope: &str) -> Option<(&str, Option<i64>)> {
-    let rest = auth_scope.strip_prefix("management:client:")?;
-    if rest.is_empty() {
-        return None;
-    }
-    if let Some((client_id, paired_str)) = rest.rsplit_once('@') {
-        if let Ok(paired_at) = paired_str.parse::<i64>() {
-            if !client_id.is_empty() {
-                return Some((client_id, Some(paired_at)));
-            }
-        }
-    }
-    Some((rest, None))
 }
 
 #[cfg(test)]
@@ -1372,7 +1474,7 @@ mod tests {
                 id_prefix: "mgmt",
                 now_ms: now,
             };
-            let auth_scope = format!("management:client:claude-desktop@{t0}");
+            let auth_scope = patmat_core::queue::format_management_client_auth_scope("claude-desktop", t0);
             let target_label = target.current_name.as_deref().unwrap_or(&target.pane_id);
             let qmeta = QueueEnqueueMeta {
                 message_kind: QueueMessageKind::SendMessage,
@@ -1630,5 +1732,534 @@ mod tests {
         })
         .unwrap();
         assert_eq!(count, 25, "all 25 committed rows across new WAL pages must be visible");
+    }
+
+    #[test]
+    fn empty_queue_large_autoincrement_and_legacy_schema_return_confirmed_zero_cutoff() {
+        let dir = TempDir::new().unwrap();
+        let t0 = 1_700_000_000_000i64;
+        let mut store = Store::open(dir.path(), t0).unwrap();
+
+        // 1. Brand-new empty DB -> confirmed cutoff `Some(0)` in both live and readonly views.
+        let live_empty = store.inspect_active_work().unwrap();
+        assert_eq!(live_empty.max_queue_seq, Some(0));
+        assert!(live_empty.warning.is_none());
+        let ro_empty = inspect_active_work_readonly(dir.path());
+        assert_eq!(ro_empty.max_queue_seq, Some(0));
+        assert!(ro_empty.db_readable);
+        assert!(ro_empty.warning.is_none());
+
+        // 2. Emptied `delivery_queue` after large AUTOINCREMENT history (`sqlite_sequence.seq = 5000`):
+        //    cutoff is still `Some(0)`, and the next admitted row receives `seq = 5001 > 0`.
+        let sess = store
+            .upsert_workspace_session(
+                HostKind::Herdr,
+                "dev",
+                "/tmp/dev-empty.sock",
+                "g1",
+                t0,
+                || [0x31; 16],
+            )
+            .unwrap();
+        let target = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p2",
+                "codex",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "target-auto".into(),
+                    source: "herdr".into(),
+                },
+                Some("worker-auto"),
+                t0,
+                || [0x32; 16],
+            )
+            .unwrap();
+        store
+            .upsert_management_client(
+                "claude-desktop",
+                "claude-desktop",
+                "Claude Desktop",
+                "local",
+                &[0xbb; 32],
+                t0,
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "INSERT OR REPLACE INTO sqlite_sequence(name, seq) VALUES ('delivery_queue', 5000)",
+                [],
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+
+        let live_emptied = store.inspect_active_work().unwrap();
+        assert_eq!(live_emptied.max_queue_seq, Some(0));
+        let ro_emptied = inspect_active_work_readonly(dir.path());
+        assert_eq!(ro_emptied.max_queue_seq, Some(0));
+        assert!(ro_emptied.warning.is_none());
+
+        // Next admitted row gets seq = 5001 and claims freely under cutoff `Some(Some(0))`.
+        let op = "op_46000000000000000000000000005001";
+        let ask = NewAskParams {
+            operation_id: op,
+            principal_id: "mgmt:claude-desktop",
+            canonical_args: op.as_bytes(),
+            from_type: "management",
+            from_id: "mgmt:claude-desktop",
+            from_connection_id: Some("conn-1"),
+            from_conversation_id: Some("conv-1"),
+            from_address: "Claude Desktop",
+            from_session_id: None,
+            from_pane_id: None,
+            to_instance_id: &target.instance_id,
+            to_session_id: &sess.session_id,
+            to_pane_id: &target.pane_id,
+            to_address: "worker-auto",
+            subject: "new",
+            subject_source: SubjectSource::Explicit,
+            body: "hello",
+            id_prefix: "mgmt",
+            now_ms: t0 + 10,
+        };
+        let auth_scope = patmat_core::queue::format_management_client_auth_scope("claude-desktop", t0);
+        let qmeta = QueueEnqueueMeta {
+            message_kind: QueueMessageKind::SendMessage,
+            origin_class: QueueOriginClass::Management,
+            from_type: "management",
+            from_id: "mgmt:claude-desktop",
+            auth_scope: &auth_scope,
+            auth_connection_id: Some("conn-1"),
+            auth_conversation_id: Some("conv-1"),
+            target_host: HostKind::Herdr,
+            target_session_id: &sess.session_id,
+            target_instance_id: &target.instance_id,
+            target_pane_id: &target.pane_id,
+            target_address: "worker-auto",
+            target_display: "worker-auto",
+            subject: Some("new"),
+        };
+        let admitted_id = match store
+            .admit_ask_with_meta_and_queue(
+                &ask,
+                Some(&qmeta),
+                None,
+                || Ok([0x33; 16]),
+                |id| Ok((format!("mk-{id}"), format!("env-{id}"))),
+            )
+            .unwrap()
+        {
+            AskAdmission::Admitted { ask_id } => ask_id,
+            other => panic!("expected admitted ask, got {other:?}"),
+        };
+        let qitem = store.get_queue_item(&admitted_id).unwrap().unwrap();
+        assert_eq!(qitem.seq, 5001);
+        let claim = store
+            .claim_next_delivery_batch_with_gate(
+                &target.instance_id,
+                Some(&admitted_id),
+                Some(Some(0)),
+                t0 + 11,
+            )
+            .unwrap();
+        assert!(matches!(claim, QueueBatchClaimResult::Claimed { .. }));
+
+        // 3. Confirmed older schema without `delivery_queue` table -> cutoff `Some(0)`, no warning.
+        let legacy_dir = TempDir::new().unwrap();
+        let legacy_db = legacy_dir.path().join("state.sqlite3");
+        {
+            let conn = Connection::open(&legacy_db).unwrap();
+            conn.execute_batch(
+                "PRAGMA user_version = 2;
+                 CREATE TABLE instances (instance_id TEXT PRIMARY KEY, ended_at INTEGER NULL);",
+            )
+            .unwrap();
+        }
+        let ro_legacy = inspect_active_work_readonly(legacy_dir.path());
+        assert!(ro_legacy.db_exists);
+        assert!(ro_legacy.db_readable);
+        assert!(ro_legacy.warning.is_none());
+        assert_eq!(ro_legacy.max_queue_seq, Some(0));
+    }
+
+    #[test]
+    fn truncated_wal_and_snapshot_overflow_fail_closed_never_returning_stale_main_db_cutoff() {
+        let dir = TempDir::new().unwrap();
+        let t0 = 1_700_000_000_000i64;
+        let db_path = dir.path().join("state.sqlite3");
+        let wal_path = wal_sidecar_path(&db_path);
+
+        // Seed main DB with seq=1 checkpointed, then add WAL-only seq=2 without checkpointing.
+        {
+            let mut store = Store::open(dir.path(), t0).unwrap();
+            let sess = store
+                .upsert_workspace_session(
+                    HostKind::Herdr,
+                    "dev",
+                    "/tmp/dev-wal.sock",
+                    "g1",
+                    t0,
+                    || [0x41; 16],
+                )
+                .unwrap();
+            let target = store
+                .reconcile_instance(
+                    &sess.session_id,
+                    "w1:p2",
+                    "codex",
+                    &Incarnation {
+                        kind: "host_session".into(),
+                        value: "wal-target".into(),
+                        source: "herdr".into(),
+                    },
+                    Some("worker-wal"),
+                    t0,
+                    || [0x42; 16],
+                )
+                .unwrap();
+            store
+                .upsert_management_client(
+                    "claude-desktop",
+                    "claude-desktop",
+                    "Claude Desktop",
+                    "local",
+                    &[0xcc; 32],
+                    t0,
+                )
+                .unwrap();
+            let admit = |store: &mut Store, op: &str, rb: u8, now: i64| {
+                let ask = NewAskParams {
+                    operation_id: op,
+                    principal_id: "mgmt:claude-desktop",
+                    canonical_args: op.as_bytes(),
+                    from_type: "management",
+                    from_id: "mgmt:claude-desktop",
+                    from_connection_id: Some("conn-1"),
+                    from_conversation_id: Some("conv-1"),
+                    from_address: "Claude Desktop",
+                    from_session_id: None,
+                    from_pane_id: None,
+                    to_instance_id: &target.instance_id,
+                    to_session_id: &sess.session_id,
+                    to_pane_id: &target.pane_id,
+                    to_address: "worker-wal",
+                    subject: "wal",
+                    subject_source: SubjectSource::Explicit,
+                    body: "body",
+                    id_prefix: "mgmt",
+                    now_ms: now,
+                };
+                let scope = patmat_core::queue::format_management_client_auth_scope("claude-desktop", t0);
+                let qmeta = QueueEnqueueMeta {
+                    message_kind: QueueMessageKind::SendMessage,
+                    origin_class: QueueOriginClass::Management,
+                    from_type: "management",
+                    from_id: "mgmt:claude-desktop",
+                    auth_scope: &scope,
+                    auth_connection_id: Some("conn-1"),
+                    auth_conversation_id: Some("conv-1"),
+                    target_host: HostKind::Herdr,
+                    target_session_id: &sess.session_id,
+                    target_instance_id: &target.instance_id,
+                    target_pane_id: &target.pane_id,
+                    target_address: "worker-wal",
+                    target_display: "worker-wal",
+                    subject: Some("wal"),
+                };
+                store
+                    .admit_ask_with_meta_and_queue(
+                        &ask,
+                        Some(&qmeta),
+                        None,
+                        || Ok([rb; 16]),
+                        |id| Ok((format!("mk-{id}"), format!("env-{id}"))),
+                    )
+                    .unwrap()
+            };
+
+            let _seq1 = admit(&mut store, "op_46000000000000000000000000000101", 0x43, t0 + 1);
+            store
+                .connection()
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint = 0;")
+                .unwrap();
+            let _seq2_wal_only =
+                admit(&mut store, "op_46000000000000000000000000000102", 0x44, t0 + 2);
+
+            let db_snap = fs::read(&db_path).unwrap();
+            let wal_snap = fs::read(&wal_path).unwrap();
+            assert!(wal_snap.len() >= SQLITE_WAL_HEADER_BYTES);
+            drop(store);
+            fs::write(&db_path, &db_snap).unwrap();
+            fs::write(&wal_path, &wal_snap).unwrap();
+            let _ = fs::remove_file(shm_sidecar_path(&db_path));
+        }
+
+        // Control: complete WAL replay sees seq=2 with zero warning.
+        let complete = inspect_active_work_readonly(dir.path());
+        assert_eq!(complete.max_queue_seq, Some(2));
+        assert_eq!(complete.summary.queued_count, 2);
+        assert!(complete.warning.is_none());
+
+        // 1. Snapshot memory limit overflow -> MUST fail closed (`max_queue_seq == None`, warning set),
+        //    NEVER returning stale main DB seq=1 as cutoff!
+        let overflow = inspect_active_work_readonly_with_limit(dir.path(), 4096);
+        assert!(overflow.db_exists);
+        assert!(overflow.db_readable);
+        assert_eq!(
+            overflow.max_queue_seq, None,
+            "overflowed WAL snapshot MUST NEVER return stale main DB max_seq"
+        );
+        assert!(
+            overflow
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("exceeds in-memory snapshot limit")),
+            "expected snapshot limit warning, got {:?}",
+            overflow.warning
+        );
+
+        // 2. Truncated 1..31 byte WAL headers -> `apply_wal_overlay_in_memory` rejects AND
+        //    `inspect_active_work_readonly` returns `max_queue_seq == None` + warning.
+        let valid_db = fs::read(&db_path).unwrap();
+        for trunc_len in [1usize, 16, 31] {
+            let mut db_copy = valid_db.clone();
+            let short_wal = vec![0x37u8; trunc_len];
+            let err = apply_wal_overlay_in_memory(
+                &mut db_copy,
+                &short_wal,
+                MAX_WAL_SNAP_MEMORY_BYTES,
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("truncated SQLite WAL header"),
+                "len={trunc_len} expected truncated header error, got {err}"
+            );
+
+            fs::write(&wal_path, &short_wal).unwrap();
+            let snap = inspect_active_work_readonly(dir.path());
+            assert_eq!(
+                snap.max_queue_seq, None,
+                "truncated {trunc_len}B WAL MUST NOT leak stale main DB cutoff"
+            );
+            assert!(
+                snap.warning
+                    .as_deref()
+                    .is_some_and(|w| w.contains("truncated SQLite WAL header")),
+                "expected truncated WAL warning, got {:?}",
+                snap.warning
+            );
+        }
+
+        // 3. Symlinked WAL sidecar -> fail closed (`max_queue_seq == None`, warning set).
+        #[cfg(unix)]
+        {
+            fs::remove_file(&wal_path).unwrap();
+            let target_file = dir.path().join("other-wal");
+            fs::write(&target_file, b"hello").unwrap();
+            std::os::unix::fs::symlink(&target_file, &wal_path).unwrap();
+            let snap = inspect_active_work_readonly(dir.path());
+            assert_eq!(snap.max_queue_seq, None);
+            assert!(
+                snap.warning
+                    .as_deref()
+                    .is_some_and(|w| w.contains("symlinked or non-regular WAL")),
+                "expected symlink WAL warning, got {:?}",
+                snap.warning
+            );
+        }
+    }
+
+    #[test]
+    fn cutoff_scoped_preview_and_confirm_respect_fifo_real_seq_and_propagate_sql_errors() {
+        let dir = TempDir::new().unwrap();
+        let t0 = 1_700_000_000_000i64;
+        let mut store = Store::open(dir.path(), t0).unwrap();
+
+        let sess = store
+            .upsert_workspace_session(
+                HostKind::Herdr,
+                "dev",
+                "/tmp/dev-scope.sock",
+                "g1",
+                t0,
+                || [0x51; 16],
+            )
+            .unwrap();
+        let target_a = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p2",
+                "codex",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "scope-a".into(),
+                    source: "herdr".into(),
+                },
+                Some("worker-a"),
+                t0,
+                || [0x52; 16],
+            )
+            .unwrap();
+        let target_b = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p3",
+                "claude",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "scope-b".into(),
+                    source: "herdr".into(),
+                },
+                Some("worker-b"),
+                t0,
+                || [0x53; 16],
+            )
+            .unwrap();
+        store
+            .upsert_management_client(
+                "claude-desktop",
+                "claude-desktop",
+                "Claude Desktop",
+                "local",
+                &[0xdd; 32],
+                t0,
+            )
+            .unwrap();
+
+        let admit = |store: &mut Store,
+                     op: &str,
+                     target: &crate::InstanceRecord,
+                     rb: u8,
+                     now: i64|
+         -> String {
+            let ask = NewAskParams {
+                operation_id: op,
+                principal_id: "mgmt:claude-desktop",
+                canonical_args: op.as_bytes(),
+                from_type: "management",
+                from_id: "mgmt:claude-desktop",
+                from_connection_id: Some("conn-1"),
+                from_conversation_id: Some("conv-1"),
+                from_address: "Claude Desktop",
+                from_session_id: None,
+                from_pane_id: None,
+                to_instance_id: &target.instance_id,
+                to_session_id: &sess.session_id,
+                to_pane_id: &target.pane_id,
+                to_address: target.current_name.as_deref().unwrap_or(&target.pane_id),
+                subject: "scope",
+                subject_source: SubjectSource::Explicit,
+                body: "body",
+                id_prefix: "mgmt",
+                now_ms: now,
+            };
+            let scope = patmat_core::queue::format_management_client_auth_scope("claude-desktop", t0);
+            let label = target.current_name.as_deref().unwrap_or(&target.pane_id);
+            let qmeta = QueueEnqueueMeta {
+                message_kind: QueueMessageKind::SendMessage,
+                origin_class: QueueOriginClass::Management,
+                from_type: "management",
+                from_id: "mgmt:claude-desktop",
+                auth_scope: &scope,
+                auth_connection_id: Some("conn-1"),
+                auth_conversation_id: Some("conv-1"),
+                target_host: HostKind::Herdr,
+                target_session_id: &sess.session_id,
+                target_instance_id: &target.instance_id,
+                target_pane_id: &target.pane_id,
+                target_address: label,
+                target_display: label,
+                subject: Some("scope"),
+            };
+            match store
+                .admit_ask_with_meta_and_queue(
+                    &ask,
+                    Some(&qmeta),
+                    None,
+                    || Ok([rb; 16]),
+                    |id| Ok((format!("mk-{id}"), format!("env-{id}"))),
+                )
+                .unwrap()
+            {
+                AskAdmission::Admitted { ask_id } => ask_id,
+                other => panic!("expected admitted ask, got {other:?}"),
+            }
+        };
+
+        // Old A (seq=1), then gate cutoff = Some(1), then New A (seq=2), New B (seq=3).
+        let old_a = admit(&mut store, "op_46000000000000000000000000000201", &target_a, 0x54, t0 + 1);
+        let cutoff = store.inspect_active_work().unwrap().max_queue_seq.unwrap();
+        assert_eq!(cutoff, 1);
+
+        let new_a = admit(&mut store, "op_46000000000000000000000000000202", &target_a, 0x55, t0 + 2);
+        let new_b = admit(&mut store, "op_46000000000000000000000000000203", &target_b, 0x56, t0 + 3);
+
+        // Give `new_b` an artificial low `priority_seq = 0` to verify gate checks real `seq`, NEVER `priority_seq`.
+        store
+            .connection()
+            .execute(
+                "UPDATE delivery_queue SET priority_seq = 0 WHERE message_id = ?1",
+                params![&new_b],
+            )
+            .unwrap();
+
+        // Target A head (`old_a`, seq=1) is paused -> `new_a` CANNOT jump ahead of `old_a`.
+        assert_eq!(
+            store
+                .claim_next_delivery_batch_with_gate(
+                    &target_a.instance_id,
+                    None,
+                    Some(Some(cutoff)),
+                    t0 + 10,
+                )
+                .unwrap(),
+            QueueBatchClaimResult::QueueResumeGatePaused
+        );
+        // Target B (`new_b`, seq=3 > 1, even with priority_seq=0) claims normally!
+        let b_claim = store
+            .claim_next_delivery_batch_with_gate(
+                &target_b.instance_id,
+                Some(&new_b),
+                Some(Some(cutoff)),
+                t0 + 10,
+            )
+            .unwrap();
+        assert!(matches!(b_claim, QueueBatchClaimResult::Claimed { .. }));
+
+        // Preview & prepare scoped to `Some(cutoff)` include ONLY `old_a`, NEVER `new_a`!
+        let prev = store
+            .preview_queue_resume_eligibility_for_cutoff(Some(cutoff))
+            .unwrap();
+        assert_eq!(prev.eligible_queued_ids, vec![old_a.clone()]);
+        assert!(!prev.eligible_queued_ids.contains(&new_a));
+        assert_eq!(prev.eligible_target_ids, vec![target_a.instance_id.clone()]);
+        assert!(prev.excluded_revoked_ids.is_empty());
+
+        let prep = store
+            .prepare_queue_resume_eligibility_for_cutoff(t0 + 15, Some(cutoff))
+            .unwrap();
+        assert_eq!(prep, prev);
+        let new_a_item = store.get_queue_item(&new_a).unwrap().unwrap();
+        assert_eq!(new_a_item.state, patmat_core::queue::QueueItemState::Queued);
+
+        // SQLite failure in management auth lookup MUST propagate `StoreFailure`, NEVER masquerade
+        // as `excluded_revoked_ids`!
+        store
+            .connection()
+            .execute_batch("DROP TABLE management_clients;")
+            .unwrap();
+        let err = store
+            .preview_queue_resume_eligibility_for_cutoff(Some(cutoff))
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StoreFailure);
+        assert!(
+            err.message.contains("preview management auth check"),
+            "unexpected error: {err:?}"
+        );
     }
 }

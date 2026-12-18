@@ -1175,6 +1175,16 @@ pub fn effective_close_snapshot_ttl_ms(#[allow(unused_variables)] paths: &Runtim
     DEFAULT_CLOSE_SNAPSHOT_TTL_MS
 }
 
+/// Runtime state of `queue-resume-gate.json` in [`DaemonState`].
+/// Distinguishes absent gate (`None`), a loaded valid record (`Loaded`), and a read/parse/
+/// permission/size failure (`LoadFailed`, which ALWAYS fails closed to forbid dispatch).
+#[derive(Clone, Debug)]
+pub enum QueueResumeGateState {
+    None,
+    Loaded(QueueResumeGateRecord),
+    LoadFailed { reason: String },
+}
+
 /// Daemon runtime state shared across IPC worker threads.
 pub struct DaemonState {
     pub daemon_id: String,
@@ -1218,9 +1228,11 @@ pub struct DaemonState {
     pub stopping: AtomicBool,
     stop_reason: Mutex<Option<DaemonStopReason>>,
     last_error: Mutex<Option<LastDaemonError>>,
-    /// Serializes uninstall-preparation and post-reinstall queue-resume transitions (#46 AC3/AC4).
+    /// Serializes uninstall-preparation, queue-claim cutoff checks, and post-reinstall
+    /// queue-resume transitions (#46 AC3/AC4; FIX-05.3).
+    /// Lock ordering: `instance_locks -> queue_gate_lock -> queue_resume_gate -> store`.
     pub queue_gate_lock: Mutex<()>,
-    queue_resume_gate: Mutex<Option<QueueResumeGateRecord>>,
+    queue_resume_gate: Mutex<QueueResumeGateState>,
     reattach_decisions: Mutex<Vec<ReattachDecision>>,
     relay_enabled: AtomicBool,
     relay_allowed_hosts: Mutex<Vec<String>>,
@@ -1268,7 +1280,7 @@ impl DaemonState {
             stop_reason: Mutex::new(None),
             last_error: Mutex::new(None),
             queue_gate_lock: Mutex::new(()),
-            queue_resume_gate: Mutex::new(None),
+            queue_resume_gate: Mutex::new(QueueResumeGateState::None),
             reattach_decisions: Mutex::new(Vec::new()),
             relay_enabled: AtomicBool::new(false),
             relay_allowed_hosts: Mutex::new(Vec::new()),
@@ -1282,7 +1294,7 @@ impl DaemonState {
         start_mode: DaemonStartMode,
         login_session_id: Option<String>,
         last_error: Option<LastDaemonError>,
-        queue_resume_gate: Option<QueueResumeGateRecord>,
+        queue_resume_gate: QueueResumeGateState,
         reattach_decisions: Vec<ReattachDecision>,
     ) -> Self {
         self.generation = generation.max(1);
@@ -1347,14 +1359,29 @@ impl DaemonState {
     }
 
     pub fn is_queue_paused_pending_confirm(&self) -> bool {
-        self.queue_resume_gate
+        match &*self
+            .queue_resume_gate
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_some_and(|g| g.paused)
+        {
+            QueueResumeGateState::None => false,
+            QueueResumeGateState::Loaded(g) => g.has_pending_old_work_to_confirm(),
+            QueueResumeGateState::LoadFailed { .. } => true,
+        }
     }
 
     pub fn queue_resume_gate(&self) -> Option<QueueResumeGateRecord> {
+        match &*self
+            .queue_resume_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            QueueResumeGateState::Loaded(g) => Some(g.clone()),
+            QueueResumeGateState::None | QueueResumeGateState::LoadFailed { .. } => None,
+        }
+    }
+
+    pub fn queue_resume_gate_state(&self) -> QueueResumeGateState {
         self.queue_resume_gate
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1362,21 +1389,30 @@ impl DaemonState {
     }
 
     /// Returns `None` when no pause gate is active, `Some(None)` when paused fail-closed for all
-    /// queued items, or `Some(Some(max_seq))` when paused for all items with `seq <= max_seq`.
+    /// queued items (legacy `cutoff=None` OR corrupt/unreadable gate file), `Some(Some(0))` when
+    /// armed on a confirmed-empty queue (allowing all new `seq > 0`), or `Some(Some(max_seq))`
+    /// when paused for all items with `seq <= max_seq`.
     pub fn queue_resume_gate_cutoff(&self) -> Option<Option<i64>> {
-        self.queue_resume_gate
+        match &*self
+            .queue_resume_gate
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .filter(|g| g.paused)
-            .map(|g| g.max_paused_queue_seq)
+        {
+            QueueResumeGateState::None => None,
+            QueueResumeGateState::Loaded(g) if g.paused => Some(g.max_paused_queue_seq),
+            QueueResumeGateState::Loaded(_) => None,
+            QueueResumeGateState::LoadFailed { .. } => Some(None),
+        }
     }
 
     pub fn set_queue_resume_gate(&self, gate: Option<QueueResumeGateRecord>) {
         *self
             .queue_resume_gate
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = gate;
+            .unwrap_or_else(|e| e.into_inner()) = match gate {
+            Some(g) => QueueResumeGateState::Loaded(g),
+            None => QueueResumeGateState::None,
+        };
     }
 
     pub fn reattach_decisions(&self) -> Vec<ReattachDecision> {

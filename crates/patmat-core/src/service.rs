@@ -1082,10 +1082,14 @@ pub struct QueueResumeGateRecord {
     /// queue items; `delivery_unknown` items MUST ALWAYS remain isolated for manual resolution.
     pub unknown_deliveries_remain_isolated: bool,
     pub pending_snapshot: UninstallWorkSummary,
-    /// Monotonic `delivery_queue.seq` upper bound captured when this gate was armed, ensuring all
-    /// old pre-uninstall/reinstall queued items (`seq <= max_paused_queue_seq`) stay paused until
-    /// explicit user confirmation without blocking unrelated brand-new targets. When `None`
-    /// (legacy gate files), ALL `queued` items stay paused fail-closed until confirmation.
+    /// Monotonic `delivery_queue.seq` upper bound captured when this gate was armed:
+    /// - `Some(0)`: confirmed empty queue at uninstall time; all new queued items (`seq > 0`)
+    ///   dispatch immediately without requiring confirmation.
+    /// - `Some(n)` (`n > 0`): old pre-uninstall/reinstall queued items (`seq <= n`) stay paused
+    ///   until explicit user confirmation while brand-new items (`seq > n`) on unblocked targets
+    ///   continue delivering normally.
+    /// - `None`: legacy or conservative fail-closed gate without a verified cutoff; ALL `queued`
+    ///   items stay paused until explicit user confirmation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_paused_queue_seq: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1136,6 +1140,32 @@ impl QueueResumeGateRecord {
             // Legacy/manual gate without explicit seq cutoff -> fail closed on all queued items.
             None => true,
         }
+    }
+
+    /// True when this gate was armed on a confirmed-empty `delivery_queue` (`cutoff == Some(0)`).
+    pub fn is_confirmed_empty_queue(&self) -> bool {
+        self.paused && self.max_paused_queue_seq == Some(0)
+    }
+
+    /// True when this gate is armed and can actually hold back old `delivery_queue` rows
+    /// (`max_paused_queue_seq == None` fail-closed OR `Some(n)` with `n > 0`).
+    /// SQLite `AUTOINCREMENT` assigns `seq >= 1`, so `Some(0)` confirms zero old queued rows.
+    pub fn has_gated_old_queue(&self) -> bool {
+        if !self.paused {
+            return false;
+        }
+        match self.max_paused_queue_seq {
+            Some(max_seq) => max_seq > 0,
+            None => true,
+        }
+    }
+
+    /// True when this gate has actual pending old queue items or captured active work awaiting
+    /// confirmation (treats a clean empty-queue gate `paused && cutoff == Some(0)` with zero
+    /// captured active work as having no pending old items to confirm, while preserving
+    /// fail-closed behavior for `cutoff == None`).
+    pub fn has_pending_old_work_to_confirm(&self) -> bool {
+        self.paused && (self.has_gated_old_queue() || self.pending_snapshot.has_blocking_work())
     }
 
     /// Explicitly confirm resuming eligible confirmed-unsent queued items (never skips
@@ -1529,6 +1559,79 @@ mod tests {
         );
         assert!(legacy.is_queue_seq_gated(1));
         assert!(legacy.is_queue_seq_gated(999_999));
+        assert!(legacy.has_gated_old_queue());
+        assert!(legacy.has_pending_old_work_to_confirm());
+        assert!(!legacy.is_confirmed_empty_queue());
+    }
+
+    #[test]
+    fn queue_resume_gate_three_state_cutoff_semantics_and_legacy_json_compat() {
+        // 1. Confirmed-empty queue (`Some(0)`) allows all valid new `seq > 0` without confirmation.
+        let empty_gate = QueueResumeGateRecord::armed_with_cutoff(
+            QueuePauseReason::UninstallPreservedData,
+            1_700_000_020_000,
+            Some("0.1.0".to_string()),
+            UninstallWorkSummary::default(),
+            Some(0),
+        );
+        assert!(empty_gate.paused);
+        assert!(empty_gate.is_confirmed_empty_queue());
+        assert!(!empty_gate.has_gated_old_queue());
+        assert!(!empty_gate.has_pending_old_work_to_confirm());
+        assert!(!empty_gate.is_queue_seq_gated(1));
+        assert!(!empty_gate.is_queue_seq_gated(5_001));
+
+        // Confirmed-empty delivery_queue paired with active non-queue work (e.g. exec handle)
+        // still allows new queue seq > 0 while reporting pending active work until confirmed.
+        let empty_q_with_running = QueueResumeGateRecord::armed_with_cutoff(
+            QueuePauseReason::UninstallPreservedData,
+            1_700_000_020_000,
+            Some("0.1.0".to_string()),
+            UninstallWorkSummary {
+                running_count: 1,
+                ..UninstallWorkSummary::default()
+            },
+            Some(0),
+        );
+        assert!(!empty_q_with_running.is_queue_seq_gated(1));
+        assert!(!empty_q_with_running.has_gated_old_queue());
+        assert!(empty_q_with_running.has_pending_old_work_to_confirm());
+
+        // 2. Bounded cutoff `Some(10)` gates `seq <= 10` and allows `seq > 10`.
+        let bounded = QueueResumeGateRecord::armed_with_cutoff(
+            QueuePauseReason::UninstallPreservedData,
+            1_700_000_020_000,
+            Some("0.1.0".to_string()),
+            UninstallWorkSummary::default(),
+            Some(10),
+        );
+        assert!(!bounded.is_confirmed_empty_queue());
+        assert!(bounded.has_gated_old_queue());
+        assert!(bounded.has_pending_old_work_to_confirm());
+        assert!(bounded.is_queue_seq_gated(10));
+        assert!(!bounded.is_queue_seq_gated(11));
+
+        // 3. Legacy JSON lacking `max_paused_queue_seq` deserializes as `None` and stays fail-closed.
+        let legacy_json = r#"{
+            "schema_version": 1,
+            "paused": true,
+            "reason": "uninstall_preserved_data",
+            "paused_at_ms": 1700000020000,
+            "requires_user_confirmation": true,
+            "unknown_deliveries_remain_isolated": true,
+            "pending_snapshot": {
+                "running_count": 0,
+                "queued_count": 0,
+                "delivery_unknown_count": 0,
+                "source": "legacy"
+            }
+        }"#;
+        let parsed_legacy: QueueResumeGateRecord = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed_legacy.max_paused_queue_seq, None);
+        assert!(parsed_legacy.is_queue_seq_gated(1));
+        assert!(parsed_legacy.is_queue_seq_gated(100_000));
+        assert!(parsed_legacy.has_gated_old_queue());
+        assert!(parsed_legacy.has_pending_old_work_to_confirm());
     }
 
     #[test]

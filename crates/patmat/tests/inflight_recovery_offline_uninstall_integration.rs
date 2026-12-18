@@ -2995,3 +2995,982 @@ fn uninstall_dry_run_offline_nonempty_wal_performs_zero_writes_in_patmat_home_an
         "uninstall --dry-run must NEVER wake the stopped daemon"
     );
 }
+
+// ============================================================================
+// FIX-05 Regressions: Confirmed-empty `Some(0)` cutoff, large AUTOINCREMENT,
+// same-target FIFO, legacy `cutoff=null`, bidirectional claim-vs-prepare race,
+// WAL truncation/overflow, corrupt/unreadable/oversized gate, preview SQL err,
+// post-reinstall delivery_unknown isolation, and normal restart semantics.
+// ============================================================================
+
+#[test]
+fn fix05_empty_db_large_autoincrement_and_normal_restart_without_gate() {
+    use patmat_store::Store;
+
+    let sb = Recovery46Sandbox::new();
+    sb.add_herdr_agent("w1:p2", "target-a", "claude", "idle", "a-empty-1", "tab-2");
+    sb.add_herdr_agent("w1:p3", "target-b", "claude", "working", "b-empty-1", "tab-3");
+
+    // 1. Empty DB normal uninstall -> reinstall -> new ask delivers IMMEDIATELY without confirm!
+    assert!(sb.run_cli(&["install", "--json"], None).status.success());
+    sb.start_daemon();
+    sb.setup_desktop_origin_and_pair_full("claude-desktop");
+
+    let un_empty = sb.run_cli(&["uninstall", "--json"], None);
+    assert_eq!(
+        un_empty.status.code(),
+        Some(0),
+        "empty DB uninstall must succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&un_empty.stdout),
+        String::from_utf8_lossy(&un_empty.stderr)
+    );
+    let gate_path = sb.state_dir.join("queue-resume-gate.json");
+    let gate: QueueResumeGateRecord =
+        serde_json::from_str(&fs::read_to_string(&gate_path).unwrap()).unwrap();
+    assert!(gate.paused);
+    assert_eq!(
+        gate.max_paused_queue_seq,
+        Some(0),
+        "confirmed empty delivery_queue must record cutoff Some(0), never None"
+    );
+    assert!(!gate.has_gated_old_queue());
+    assert!(!gate.has_pending_old_work_to_confirm());
+
+    sb.stop_daemon_gracefully();
+    assert!(sb.run_cli(&["install", "--json"], None).status.success());
+    sb.start_daemon_login_autostart("relogin-empty-db");
+
+    let st_empty = parse_json_stdout(&sb.run_cli(&["daemon", "status", "--json"], None));
+    assert_eq!(
+        st_empty["data"]["queue_paused_pending_confirm"], false,
+        "confirmed-empty gate (cutoff=Some(0), 0 active work) should not claim pending old queue: {st_empty}"
+    );
+
+    let ask_new = parse_json_stdout(&sb.run_cli(
+        &["manage", "ask", "herdr/main/target-a@w1:p2", "--json"],
+        Some("EMPTY_DB_NEW_ASK_NO_CONFIRM"),
+    ));
+    assert_eq!(ask_new["ok"], true, "new ask after empty uninstall failed: {ask_new}");
+    let ask_new_id = ask_new["data"]["id"].as_str().unwrap().to_string();
+    wait_until(
+        Duration::from_secs(5),
+        "new ask delivers without resume-queue --confirm after empty DB uninstall",
+        || sb.deliveries_for_pane("w1:p2").len() == 1,
+    );
+    assert!(
+        sb.deliveries_for_pane("w1:p2")[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&ask_new_id)
+    );
+    // Complete `ask_new_id` so active work returns to 0 before testing emptied-table AUTOINCREMENT.
+    assert!(
+        sb.run_herdr("w1:p2", &["reply", &ask_new_id, "--json"], Some("DONE"))
+            .status
+            .success()
+    );
+
+    // 2. Emptied `delivery_queue` with large SQLite AUTOINCREMENT sequence (5000):
+    //    uninstall records `Some(0)`, reinstall allocates `seq = 5001 > 0` -> delivers without confirm!
+    sb.stop_daemon_gracefully();
+    {
+        let store = Store::open(&sb.state_dir, now_epoch_ms()).unwrap();
+        store
+            .connection()
+            .execute_batch(
+                "DELETE FROM delivery_queue;
+                 INSERT OR REPLACE INTO sqlite_sequence(name, seq) VALUES ('delivery_queue', 5000);
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )
+            .unwrap();
+    }
+    let un_emptied = sb.run_cli(&["uninstall", "--json"], None);
+    assert_eq!(
+        un_emptied.status.code(),
+        Some(0),
+        "emptied DB uninstall failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&un_emptied.stdout),
+        String::from_utf8_lossy(&un_emptied.stderr)
+    );
+    let gate_emptied: QueueResumeGateRecord =
+        serde_json::from_str(&fs::read_to_string(&gate_path).unwrap()).unwrap();
+    assert_eq!(gate_emptied.max_paused_queue_seq, Some(0));
+
+    assert!(sb.run_cli(&["install", "--json"], None).status.success());
+    sb.start_daemon_login_autostart("relogin-emptied-autoinc");
+
+    let ask_5001 = parse_json_stdout(&sb.run_cli(
+        &["manage", "ask", "herdr/main/target-a@w1:p2", "--json"],
+        Some("LARGE_AUTOINC_NEW_ASK"),
+    ));
+    assert_eq!(ask_5001["ok"], true, "ask after emptied autoinc failed: {ask_5001}");
+    let ask_5001_id = ask_5001["data"]["id"].as_str().unwrap().to_string();
+    wait_until(
+        Duration::from_secs(5),
+        "seq=5001 delivers immediately without confirm",
+        || sb.deliveries_for_pane("w1:p2").len() == 2,
+    );
+    assert!(
+        sb.deliveries_for_pane("w1:p2")[1]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&ask_5001_id)
+    );
+
+    // 3. Normal daemon restart WITHOUT any queue-resume-gate.json preserves existing recovery semantics.
+    sb.stop_daemon_gracefully();
+    let _ = fs::remove_file(&gate_path);
+    sb.start_daemon();
+    let q_normal = parse_json_stdout(&sb.run_cli(
+        &["manage", "ask", "herdr/main/target-b@w1:p3", "--json"],
+        Some("NORMAL_RESTART_QUEUED_ITEM"),
+    ));
+    assert_eq!(q_normal["ok"], true);
+    let q_normal_id = q_normal["data"]["id"].as_str().unwrap().to_string();
+    assert_eq!(q_normal["data"]["delivery"], "queued");
+
+    assert!(
+        sb.run_cli(&["daemon", "restart", "--json"], None)
+            .status
+            .success()
+    );
+    let st_normal = parse_json_stdout(&sb.run_cli(&["daemon", "status", "--json"], None));
+    assert_eq!(st_normal["data"]["queue_paused_pending_confirm"], false);
+    sb.set_herdr_agent_status("w1:p3", "idle");
+    wait_until(
+        Duration::from_secs(5),
+        "normal restart without gate auto-resumes queued item",
+        || sb.deliveries_for_pane("w1:p3").len() == 1,
+    );
+    assert!(
+        sb.deliveries_for_pane("w1:p3")[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&q_normal_id)
+    );
+}
+
+#[test]
+fn fix05_same_target_fifo_old_a_new_a_new_b_and_post_reinstall_unknown_isolation() {
+    let sb = Recovery46Sandbox::new();
+    sb.add_herdr_agent("w1:p2", "target-a", "claude", "working", "a-fifo-1", "tab-2");
+    sb.add_herdr_agent("w1:p3", "target-b", "claude", "idle", "b-fifo-1", "tab-3");
+    sb.add_herdr_agent("w1:p4", "target-c", "claude", "idle", "c-fifo-1", "tab-4");
+
+    assert!(sb.run_cli(&["install", "--json"], None).status.success());
+    sb.start_daemon();
+    sb.setup_desktop_origin_and_pair_full("claude-desktop");
+
+    // Old A queued while Target A is working.
+    let old_a = parse_json_stdout(&sb.run_cli(
+        &["manage", "ask", "herdr/main/target-a@w1:p2", "--json"],
+        Some("OLD_A_SEQ_BEFORE_UNINSTALL"),
+    ))["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Uninstall with --continue-with-active-work -> arms bounded cutoff covering `old_a`.
+    let un = sb.run_cli(
+        &["uninstall", "--continue-with-active-work", "--json"],
+        None,
+    );
+    assert_eq!(un.status.code(), Some(0));
+    let gate: QueueResumeGateRecord = serde_json::from_str(
+        &fs::read_to_string(sb.state_dir.join("queue-resume-gate.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(gate.paused);
+    assert!(gate.max_paused_queue_seq.is_some_and(|n| n >= 1));
+
+    // Stop daemon, reinstall, make Target A idle, start via --login-autostart.
+    sb.stop_daemon_gracefully();
+    assert!(sb.run_cli(&["install", "--json"], None).status.success());
+    sb.set_herdr_agent_status("w1:p2", "idle");
+    sb.start_daemon_login_autostart("relogin-fifo-test");
+
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        sb.deliveries_for_pane("w1:p2").len(),
+        0,
+        "old A must stay paused before confirmation"
+    );
+
+    // Enqueue New A (same target behind Old A) and New B (different target).
+    let new_a_doc = parse_json_stdout(&sb.run_cli(
+        &["manage", "ask", "herdr/main/target-a@w1:p2", "--json"],
+        Some("NEW_A_BEHIND_OLD_A"),
+    ));
+    assert_eq!(new_a_doc["ok"], true, "new A enqueue failed: {new_a_doc}");
+    let new_a = new_a_doc["data"]["id"].as_str().unwrap().to_string();
+    assert_eq!(new_a_doc["data"]["delivery"], "queued");
+
+    let new_b_doc = parse_json_stdout(&sb.run_cli(
+        &["manage", "ask", "herdr/main/target-b@w1:p3", "--json"],
+        Some("NEW_B_DISPATCHES_NORMALLY"),
+    ));
+    assert_eq!(new_b_doc["ok"], true, "new B enqueue failed: {new_b_doc}");
+    let new_b = new_b_doc["data"]["id"].as_str().unwrap().to_string();
+
+    // New B delivers immediately, while Old A stays paused and New A CANNOT jump ahead of Old A!
+    wait_until(
+        Duration::from_secs(5),
+        "new B delivers normally while old A is gated",
+        || sb.deliveries_for_pane("w1:p3").len() == 1,
+    );
+    assert!(
+        sb.deliveries_for_pane("w1:p3")[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&new_b)
+    );
+    thread::sleep(Duration::from_millis(250));
+    assert_eq!(
+        sb.deliveries_for_pane("w1:p2").len(),
+        0,
+        "new A must NOT jump ahead of gated old A"
+    );
+
+    // Create a post-reinstall `delivery_unknown` on Target C + a queued item behind it.
+    sb.arm_lost_ack_once("w1:p4");
+    let post_u_doc = parse_json_stdout(&sb.run_cli(
+        &["manage", "ask", "herdr/main/target-c@w1:p4", "--json"],
+        Some("POST_REINSTALL_UNKNOWN"),
+    ));
+    let post_u = post_u_doc["error"]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let delivs_c_after_unknown = sb.deliveries_for_pane("w1:p4").len();
+    let q_behind_post_u = parse_json_stdout(&sb.run_cli(
+        &["manage", "ask", "herdr/main/target-c@w1:p4", "--json"],
+        Some("QUEUED_BEHIND_POST_REINSTALL_UNKNOWN"),
+    ))["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!q_behind_post_u.is_empty());
+
+    // Preview lists ONLY old gated item (`old_a`), NEVER `new_a` or `new_b`!
+    let preview = parse_json_stdout(&sb.run_cli(
+        &["daemon", "resume-queue", "--dry-run", "--json"],
+        None,
+    ));
+    assert_eq!(preview["ok"], true);
+    let preview_ids: Vec<&str> = preview["data"]["resumed_queued_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(
+        preview_ids,
+        vec![old_a.as_str()],
+        "preview must list ONLY old gated items, not new A or new B: {preview}"
+    );
+    let preview_unknowns: Vec<&str> = preview["data"]["isolated_delivery_unknown_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(preview_unknowns.contains(&post_u.as_str()));
+
+    // Confirm resumes Target A in STRICT FIFO order `[old_a, new_a]` while post-reinstall
+    // `delivery_unknown` on Target C stays strictly isolated!
+    let confirm = parse_json_stdout(&sb.run_cli(
+        &["daemon", "resume-queue", "--confirm", "--json"],
+        None,
+    ));
+    assert_eq!(confirm["ok"], true, "confirm failed: {confirm}");
+    let confirm_ids: Vec<&str> = confirm["data"]["resumed_queued_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(confirm_ids, vec![old_a.as_str()]);
+
+    wait_until(
+        Duration::from_secs(6),
+        "Target A delivers old_a then new_a in strict FIFO order",
+        || sb.deliveries_for_pane("w1:p2").len() == 2,
+    );
+    thread::sleep(Duration::from_millis(200));
+    let delivs_a = sb.deliveries_for_pane("w1:p2");
+    assert_eq!(delivs_a.len(), 2);
+    assert!(
+        delivs_a[0]["text"].as_str().unwrap().contains(&old_a),
+        "first delivery on A must be old_a"
+    );
+    assert!(
+        delivs_a[1]["text"].as_str().unwrap().contains(&new_a),
+        "second delivery on A must be new_a"
+    );
+
+    // Post-reinstall `delivery_unknown` target MUST remain paused & isolated after gate confirm!
+    assert_eq!(
+        sb.deliveries_for_pane("w1:p4").len(),
+        delivs_c_after_unknown,
+        "confirming queue resume gate MUST NOT clear post-reinstall delivery_unknown pause"
+    );
+    let post_u_res = parse_json_stdout(&sb.run_cli(&["manage", "result", &post_u, "--json"], None));
+    assert_eq!(post_u_res["data"]["delivery"], "unknown");
+    assert_eq!(
+        post_u_res["data"]["target_paused_reason"],
+        "delivery_unknown"
+    );
+}
+
+#[test]
+fn fix05_legacy_null_cutoff_corrupt_unreadable_oversized_gate_and_write_error_propagation() {
+    use patmat_store::Store;
+
+    let sb = Recovery46Sandbox::new();
+    sb.add_herdr_agent("w1:p2", "target-a", "claude", "idle", "a-fail-1", "tab-2");
+    assert!(sb.run_cli(&["install", "--json"], None).status.success());
+    sb.start_daemon();
+    sb.setup_desktop_origin_and_pair_full("claude-desktop");
+    sb.stop_daemon_gracefully();
+
+    let gate_path = sb.state_dir.join("queue-resume-gate.json");
+
+    // 1. Legacy `cutoff=null` (`max_paused_queue_seq` absent) stays fail-closed on ALL queued seqs.
+    let legacy_json = r#"{
+        "schema_version": 1,
+        "paused": true,
+        "reason": "uninstall_preserved_data",
+        "paused_at_ms": 1700000000000,
+        "requires_user_confirmation": true,
+        "unknown_deliveries_remain_isolated": true,
+        "pending_snapshot": {
+            "running_count": 0,
+            "queued_count": 0,
+            "delivery_unknown_count": 0,
+            "source": "legacy"
+        }
+    }"#;
+    fs::write(&gate_path, legacy_json).unwrap();
+    fs::set_permissions(&gate_path, Permissions::from_mode(0o600)).unwrap();
+
+    sb.start_daemon();
+    let st_leg = parse_json_stdout(&sb.run_cli(&["daemon", "status", "--json"], None));
+    assert_eq!(st_leg["data"]["queue_paused_pending_confirm"], true);
+    let ask_leg = parse_json_stdout(&sb.run_cli(
+        &["manage", "ask", "herdr/main/target-a@w1:p2", "--json"],
+        Some("LEGACY_NULL_CUTOFF_MUST_PAUSE"),
+    ));
+    assert_eq!(ask_leg["ok"], true);
+    assert_eq!(ask_leg["data"]["delivery"], "queued");
+    thread::sleep(Duration::from_millis(250));
+    assert_eq!(
+        sb.deliveries_for_pane("w1:p2").len(),
+        0,
+        "legacy cutoff=null gate must fail closed and block new tasks until confirmed"
+    );
+    assert!(
+        sb.run_cli(&["daemon", "resume-queue", "--confirm", "--json"], None)
+            .status
+            .success()
+    );
+    wait_until(
+        Duration::from_secs(5),
+        "legacy gate item delivers after explicit confirm",
+        || sb.deliveries_for_pane("w1:p2").len() == 1,
+    );
+    sb.stop_daemon_gracefully();
+
+    // 2. Corrupt JSON gate -> daemon starts FAIL-CLOSED, blocks dispatch, preview & confirm refuse!
+    fs::write(&gate_path, "{corrupt json").unwrap();
+    fs::set_permissions(&gate_path, Permissions::from_mode(0o600)).unwrap();
+    sb.start_daemon();
+    let st_corrupt = parse_json_stdout(&sb.run_cli(&["daemon", "status", "--json"], None));
+    assert_eq!(st_corrupt["data"]["queue_paused_pending_confirm"], true);
+    assert_eq!(
+        st_corrupt["data"]["last_error"]["method"],
+        "load_queue_resume_gate"
+    );
+    let ask_corrupt = parse_json_stdout(&sb.run_cli(
+        &["manage", "ask", "herdr/main/target-a@w1:p2", "--json"],
+        Some("CORRUPT_GATE_MUST_BLOCK"),
+    ));
+    assert_eq!(ask_corrupt["ok"], true);
+    assert_eq!(ask_corrupt["data"]["delivery"], "queued");
+    thread::sleep(Duration::from_millis(250));
+    assert_eq!(
+        sb.deliveries_for_pane("w1:p2").len(),
+        1,
+        "corrupt gate must forbid all dispatch fail-closed"
+    );
+    let prev_corrupt = sb.run_cli(&["daemon", "resume-queue", "--dry-run", "--json"], None);
+    assert!(!prev_corrupt.status.success(), "preview must fail closed on corrupt gate");
+    let conf_corrupt = sb.run_cli(&["daemon", "resume-queue", "--confirm", "--json"], None);
+    assert!(!conf_corrupt.status.success(), "confirm must fail closed on corrupt gate");
+    sb.stop_daemon_gracefully();
+
+    // 3. Unreadable (`0000`) gate -> daemon starts FAIL-CLOSED (when non-root), blocks dispatch!
+    if unsafe { libc::geteuid() } != 0 {
+        fs::write(&gate_path, legacy_json).unwrap();
+        fs::set_permissions(&gate_path, Permissions::from_mode(0o000)).unwrap();
+        sb.start_daemon();
+        let st_unreadable = parse_json_stdout(&sb.run_cli(&["daemon", "status", "--json"], None));
+        assert_eq!(st_unreadable["data"]["queue_paused_pending_confirm"], true);
+        thread::sleep(Duration::from_millis(250));
+        assert_eq!(
+            sb.deliveries_for_pane("w1:p2").len(),
+            1,
+            "unreadable gate must forbid all dispatch fail-closed"
+        );
+        let conf_unreadable = sb.run_cli(&["daemon", "resume-queue", "--confirm", "--json"], None);
+        assert!(!conf_unreadable.status.success());
+        sb.stop_daemon_gracefully();
+        fs::set_permissions(&gate_path, Permissions::from_mode(0o600)).unwrap();
+    }
+
+    // 4. Oversized (>256 KiB) gate -> daemon starts FAIL-CLOSED, blocks dispatch!
+    fs::write(&gate_path, "x".repeat(256 * 1024 + 64)).unwrap();
+    fs::set_permissions(&gate_path, Permissions::from_mode(0o600)).unwrap();
+    sb.start_daemon();
+    let st_over = parse_json_stdout(&sb.run_cli(&["daemon", "status", "--json"], None));
+    assert_eq!(st_over["data"]["queue_paused_pending_confirm"], true);
+    thread::sleep(Duration::from_millis(250));
+    assert_eq!(
+        sb.deliveries_for_pane("w1:p2").len(),
+        1,
+        "oversized gate must forbid all dispatch fail-closed"
+    );
+    let conf_over = sb.run_cli(&["daemon", "resume-queue", "--confirm", "--json"], None);
+    assert!(!conf_over.status.success());
+    sb.stop_daemon_gracefully();
+
+    // 5. Gate write failure propagation: symlinked `queue-resume-gate.json` MUST make BOTH
+    //    `uninstall --continue-with-active-work` AND `install --pause-old-queue` fail cleanly!
+    fs::remove_file(&gate_path).unwrap();
+    let dummy_target = sb.state_dir.join("dummy-gate-target.json");
+    fs::write(&dummy_target, "{}").unwrap();
+    std::os::unix::fs::symlink(&dummy_target, &gate_path).unwrap();
+
+    let un_fail = sb.run_cli(
+        &["uninstall", "--continue-with-active-work", "--json"],
+        None,
+    );
+    assert!(
+        !un_fail.status.success(),
+        "uninstall MUST propagate queue-resume-gate write failure instead of swallowing it: stdout={}",
+        String::from_utf8_lossy(&un_fail.stdout)
+    );
+    let un_fail_doc = parse_json_stdout(&un_fail);
+    assert_eq!(un_fail_doc["ok"], false);
+    assert_eq!(un_fail_doc["error"]["code"], "install_failed");
+
+    let inst_fail = sb.run_cli(&["install", "--pause-old-queue", "--json"], None);
+    assert!(
+        !inst_fail.status.success(),
+        "install --pause-old-queue MUST propagate gate write failure: stdout={}",
+        String::from_utf8_lossy(&inst_fail.stdout)
+    );
+    let inst_fail_doc = parse_json_stdout(&inst_fail);
+    assert_eq!(inst_fail_doc["ok"], false);
+    assert_eq!(inst_fail_doc["error"]["code"], "install_failed");
+
+    // 6. Resume preview SQL failure propagates `store_failure` via live daemon RPC (never
+    //    masquerading as `excluded_revoked_ids`).
+    fs::remove_file(&gate_path).unwrap();
+    fs::write(&gate_path, legacy_json).unwrap();
+    fs::set_permissions(&gate_path, Permissions::from_mode(0o600)).unwrap();
+    sb.start_daemon();
+    {
+        let mut mcp = sb.spawn_manage_mcp("claude-desktop");
+        let enq = mcp.call_tool(
+            "ask_agent",
+            json!({ "to": "herdr/main/target-a@w1:p2", "body": "PREVIEW_SQL_ERROR_TEST" }),
+        );
+        assert_eq!(enq["ok"], true, "desktop mcp ask_agent failed: {enq}");
+        mcp.close_cleanly();
+    }
+    {
+        let store = Store::open(&sb.state_dir, now_epoch_ms()).unwrap();
+        store
+            .connection()
+            .execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE management_clients;")
+            .unwrap();
+    }
+    let prev_sql_err = sb.run_cli(&["daemon", "resume-queue", "--dry-run", "--json"], None);
+    assert!(
+        !prev_sql_err.status.success(),
+        "resume-queue preview MUST propagate SQLite error instead of misreporting revocation: stdout={}",
+        String::from_utf8_lossy(&prev_sql_err.stdout)
+    );
+    let prev_sql_doc = parse_json_stdout(&prev_sql_err);
+    assert_eq!(prev_sql_doc["ok"], false);
+    assert_eq!(prev_sql_doc["error"]["code"], "store_failure");
+}
+
+#[test]
+fn fix05_bidirectional_claim_vs_prepare_uninstall_race() {
+    // ------------------------------------------------------------------------
+    // Direction A: `prepare_uninstall` wins `queue_gate_lock` before `claim`
+    // ------------------------------------------------------------------------
+    {
+        let sb = Recovery46Sandbox::new();
+        sb.add_herdr_agent("w1:p2", "target-a", "claude", "idle", "a-race-1", "tab-2");
+        assert!(sb.run_cli(&["install", "--json"], None).status.success());
+        sb.start_daemon();
+        sb.setup_desktop_origin_and_pair_full("claude-desktop");
+
+        let pre_claim_gate = sb.state_dir.join("test_pause_before_claim.gate");
+        let pre_claim_marker = sb.state_dir.join("test_paused_before_claim.marker");
+        fs::write(&pre_claim_gate, "").unwrap();
+
+        let bin = sb.patmat_bin();
+        let p_env = sb.path_env();
+        let home = sb.home_dir.clone();
+        let codex_h = sb.codex_home.clone();
+        let mstate = sb.mock_state.clone();
+        let sdir = sb.state_dir.clone();
+        let cdir = sb.config_dir.clone();
+        let svdir = sb.service_dir.clone();
+        let sock = sb.socket_path.clone();
+        let xdg = sb.xdg_runtime_dir();
+        let apps = sb.apps_dir.clone();
+        let ask_thread = thread::spawn(move || {
+            let mut c = Command::new(bin);
+            c.args(["manage", "ask", "herdr/main/target-a@w1:p2", "--json"])
+                .env_clear()
+                .env("PATH", p_env)
+                .env("HOME", home)
+                .env("CODEX_HOME", codex_h)
+                .env("MOCK_STATE", mstate)
+                .env("XDG_RUNTIME_DIR", xdg)
+                .env("PATMAT_TEST_MODE", "1")
+                .env("PATMAT_STATE_DIR", sdir)
+                .env("PATMAT_CONFIG_DIR", cdir)
+                .env("PATMAT_SERVICE_DIR", svdir)
+                .env("PATMAT_SOCKET", sock)
+                .env("PATMAT_DESKTOP_PROBE_ROOT", apps)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut ch = c.spawn().unwrap();
+            ch.stdin
+                .as_mut()
+                .unwrap()
+                .write_all(b"RACE_PREPARE_WINS")
+                .unwrap();
+            ch.wait_with_output().unwrap()
+        });
+
+        // Wait until worker passed host input-protection and paused strictly BEFORE `queue_gate_lock`.
+        wait_until(
+            Duration::from_secs(6),
+            "worker reached pre-claim pause injection point",
+            || pre_claim_marker.exists(),
+        );
+
+        // `prepare_uninstall` acquires `queue_gate_lock`, persists gate, updates RAM gate.
+        let un = sb.run_cli(
+            &["uninstall", "--continue-with-active-work", "--json"],
+            None,
+        );
+        assert_eq!(
+            un.status.code(),
+            Some(0),
+            "uninstall during pre-claim pause failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&un.stdout),
+            String::from_utf8_lossy(&un.stderr)
+        );
+
+        // Release worker -> it locks `queue_gate_lock`, observes newly armed gate, MUST NOT claim!
+        fs::remove_file(&pre_claim_gate).unwrap();
+        let ask_out = ask_thread.join().unwrap();
+        let ask_doc = parse_json_stdout(&ask_out);
+        assert_eq!(ask_doc["ok"], true, "ask failed: {ask_doc}");
+        assert_eq!(ask_doc["data"]["delivery"], "queued");
+
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            sb.deliveries_for_pane("w1:p2").len(),
+            0,
+            "when prepare_uninstall wins queue_gate_lock, worker MUST NOT claim or deliver old item"
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // Direction B: `claim` wins `queue_gate_lock` before `prepare_uninstall`
+    // ------------------------------------------------------------------------
+    {
+        let sb = Recovery46Sandbox::new();
+        sb.add_herdr_agent("w1:p2", "target-b", "claude", "idle", "b-race-1", "tab-2");
+        assert!(sb.run_cli(&["install", "--json"], None).status.success());
+        sb.start_daemon();
+        sb.setup_desktop_origin_and_pair_full("claude-desktop");
+
+        let post_claim_gate = sb.state_dir.join("test_pause_after_claim.gate");
+        let post_claim_marker = sb.state_dir.join("test_paused_after_claim.marker");
+        fs::write(&post_claim_gate, "").unwrap();
+
+        let bin = sb.patmat_bin();
+        let p_env = sb.path_env();
+        let home = sb.home_dir.clone();
+        let codex_h = sb.codex_home.clone();
+        let mstate = sb.mock_state.clone();
+        let sdir = sb.state_dir.clone();
+        let cdir = sb.config_dir.clone();
+        let svdir = sb.service_dir.clone();
+        let sock = sb.socket_path.clone();
+        let xdg = sb.xdg_runtime_dir();
+        let apps = sb.apps_dir.clone();
+        let ask_thread = thread::spawn(move || {
+            let mut c = Command::new(bin);
+            c.args(["manage", "ask", "herdr/main/target-b@w1:p2", "--json"])
+                .env_clear()
+                .env("PATH", p_env)
+                .env("HOME", home)
+                .env("CODEX_HOME", codex_h)
+                .env("MOCK_STATE", mstate)
+                .env("XDG_RUNTIME_DIR", xdg)
+                .env("PATMAT_TEST_MODE", "1")
+                .env("PATMAT_STATE_DIR", sdir)
+                .env("PATMAT_CONFIG_DIR", cdir)
+                .env("PATMAT_SERVICE_DIR", svdir)
+                .env("PATMAT_SOCKET", sock)
+                .env("PATMAT_DESKTOP_PROBE_ROOT", apps)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut ch = c.spawn().unwrap();
+            ch.stdin
+                .as_mut()
+                .unwrap()
+                .write_all(b"RACE_CLAIM_WINS")
+                .unwrap();
+            ch.wait_with_output().unwrap()
+        });
+
+        // Wait until worker committed `state = 'sending'` in SQLite and released `queue_gate_lock`.
+        wait_until(
+            Duration::from_secs(6),
+            "worker reached post-claim pause injection point",
+            || post_claim_marker.exists(),
+        );
+        let claimed_id = fs::read_to_string(&post_claim_marker)
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Default uninstall MUST NOT block on `queue_gate_lock`, MUST observe `sending` as running,
+        // and MUST pause cleanly (exit 1, zero files removed)!
+        let un_paused = sb.run_cli(&["uninstall", "--json"], None);
+        assert_eq!(
+            un_paused.status.code(),
+            Some(1),
+            "when claim wins queue_gate_lock, default uninstall MUST see active sending task and pause: stdout={}",
+            String::from_utf8_lossy(&un_paused.stdout)
+        );
+        let un_doc = parse_json_stdout(&un_paused);
+        assert_eq!(un_doc["data"]["uninstall_impact"]["work"]["running_count"], 1);
+        assert!(
+            un_doc["data"]["uninstall_impact"]["work"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|it| it["task_id"] == claimed_id && it["category"] == "running"),
+            "claimed sending item must appear as running in uninstall inventory: {un_doc}"
+        );
+        assert!(
+            sb.home_dir.join(".local/bin/patmat").exists(),
+            "paused uninstall must remove zero files"
+        );
+
+        // Release worker -> delivery finishes cleanly with exact 1 delivery.
+        fs::remove_file(&post_claim_gate).unwrap();
+        let ask_out = ask_thread.join().unwrap();
+        let ask_doc = parse_json_stdout(&ask_out);
+        assert_eq!(ask_doc["ok"], true, "claimed ask failed to complete: {ask_doc}");
+        assert_eq!(sb.deliveries_for_pane("w1:p2").len(), 1);
+    }
+}
+
+#[test]
+fn fix05_incomplete_wal_truncated_and_overflow_block_uninstall_and_arm_conservative_null_cutoff() {
+    use patmat_core::envelope::SubjectSource;
+    use patmat_core::evidence::{ExecutionState, ReplyKind};
+    use patmat_core::identity::{HostKind, Incarnation};
+    use patmat_core::queue::{QueueMessageKind, QueueOriginClass};
+    use patmat_core::results::{ResultMode, TaskKind};
+    use patmat_store::{
+        AskAdmission, CommitReplyParams, NewAskParams, NewTaskMetaParams, QueueBatchClaimResult,
+        QueueEnqueueMeta, Store,
+    };
+
+    let sb = Recovery46Sandbox::new();
+    assert!(sb.run_cli(&["install", "--json"], None).status.success());
+
+    // Build an offline DB where main DB has ONLY a finished ask (seq=1, 0 active work),
+    // while `state.sqlite3-wal` holds an uncheckpointed queued task (seq=2)!
+    let db_path = sb.state_dir.join("state.sqlite3");
+    let wal_path = sb.state_dir.join("state.sqlite3-wal");
+    let shm_path = sb.state_dir.join("state.sqlite3-shm");
+    let (db_snap, wal_snap) = {
+        let t0 = 1_700_000_000_000i64;
+        let mut store = Store::open(&sb.state_dir, t0).unwrap();
+        let sess = store
+            .upsert_workspace_session(
+                HostKind::Herdr,
+                "main",
+                "/tmp/fix05-wal.sock",
+                "g-wal",
+                t0,
+                || [0x91; 16],
+            )
+            .unwrap();
+        let target = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p2",
+                "claude",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "wal-worker".into(),
+                    source: "herdr".into(),
+                },
+                Some("worker-wal"),
+                t0,
+                || [0x92; 16],
+            )
+            .unwrap();
+        store
+            .upsert_management_client(
+                "claude-desktop",
+                "claude-desktop",
+                "Claude Desktop",
+                "local",
+                &[0xee; 32],
+                t0,
+            )
+            .unwrap();
+        let admit = |store: &mut Store, op: &str, rb: u8, now: i64| -> String {
+            let ask = NewAskParams {
+                operation_id: op,
+                principal_id: "mgmt:claude-desktop",
+                canonical_args: op.as_bytes(),
+                from_type: "management",
+                from_id: "mgmt:claude-desktop",
+                from_connection_id: Some("conn-w"),
+                from_conversation_id: Some("conv-w"),
+                from_address: "Claude Desktop",
+                from_session_id: None,
+                from_pane_id: None,
+                to_instance_id: &target.instance_id,
+                to_session_id: &sess.session_id,
+                to_pane_id: &target.pane_id,
+                to_address: "worker-wal",
+                subject: "wal-test",
+                subject_source: SubjectSource::Explicit,
+                body: "body",
+                id_prefix: "mgmt",
+                now_ms: now,
+            };
+            let scope =
+                patmat_core::queue::format_management_client_auth_scope("claude-desktop", t0);
+            let qmeta = QueueEnqueueMeta {
+                message_kind: QueueMessageKind::SendMessage,
+                origin_class: QueueOriginClass::Management,
+                from_type: "management",
+                from_id: "mgmt:claude-desktop",
+                auth_scope: &scope,
+                auth_connection_id: Some("conn-w"),
+                auth_conversation_id: Some("conv-w"),
+                target_host: HostKind::Herdr,
+                target_session_id: &sess.session_id,
+                target_instance_id: &target.instance_id,
+                target_pane_id: &target.pane_id,
+                target_address: "worker-wal",
+                target_display: "worker-wal",
+                subject: Some("wal-test"),
+            };
+            let tmeta = NewTaskMetaParams {
+                task_kind: TaskKind::ManagementSend,
+                result_mode: ResultMode::AutoResult,
+                parent_instance_id: None,
+                target_cwd: Some("/repo"),
+                target_kind: Some("claude"),
+                target_name: Some("worker-wal"),
+                codex_session_id: None,
+                input_marker: None,
+                transcript_path: None,
+                transcript_baseline_offset: None,
+            };
+            match store
+                .admit_ask_with_meta_and_queue(
+                    &ask,
+                    Some(&qmeta),
+                    Some(&tmeta),
+                    || Ok([rb; 16]),
+                    |id| Ok((format!("mk-{id}"), format!("env-{id}"))),
+                )
+                .unwrap()
+            {
+                AskAdmission::Admitted { ask_id } => ask_id,
+                other => panic!("expected admitted ask: {other:?}"),
+            }
+        };
+
+        // Seq 1: delivered and answered, then checkpointed into main DB (so main DB shows 0 active work).
+        let done_id = admit(&mut store, "op_f5000000000000000000000000000001", 0x93, t0 + 1);
+        let claimed = match store
+            .claim_next_delivery_batch(&target.instance_id, Some(&done_id), t0 + 2)
+            .unwrap()
+        {
+            QueueBatchClaimResult::Claimed { items, .. } => items,
+            other => panic!("expected claimed: {other:?}"),
+        };
+        store
+            .finish_queue_batch_delivered(
+                &claimed,
+                ExecutionState::TurnEnded,
+                None,
+                &[r#"{"receipt":true}"#.to_string()],
+                &[None],
+                false,
+                t0 + 3,
+            )
+            .unwrap();
+        store
+            .commit_reply(&CommitReplyParams {
+                operation_id: "op_f5000000000000000000000000000002",
+                ask_id: &done_id,
+                canonical_args: b"done",
+                caller_inst: &target,
+                caller_by_address: "worker-wal@w1:p2",
+                explicit_target: None,
+                live_roster: &[],
+                kind: ReplyKind::Answer,
+                body: "done",
+                now_ms: t0 + 4,
+            })
+            .unwrap();
+        store
+            .connection()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint = 0;")
+            .unwrap();
+
+        // Seq 2: WAL-only queued task (never checkpointed to main DB!).
+        let _wal_only_id = admit(&mut store, "op_f5000000000000000000000000000003", 0x94, t0 + 5);
+        let db_bytes = fs::read(&db_path).unwrap();
+        let wal_bytes = fs::read(&wal_path).unwrap();
+        assert!(!wal_bytes.is_empty());
+        drop(store);
+        (db_bytes, wal_bytes)
+    };
+
+    let gate_path = sb.state_dir.join("queue-resume-gate.json");
+
+    // 1. Truncated 16-byte WAL -> dry-run warns + incomplete; real uninstall stops by default;
+    //    explicit --continue-with-active-work writes conservative full-pause gate (`cutoff=null`),
+    //    NEVER stale main DB cutoff `1`!
+    fs::write(&db_path, &db_snap).unwrap();
+    fs::write(&wal_path, vec![0x37u8; 16]).unwrap();
+    let _ = fs::remove_file(&shm_path);
+
+    let dry_trunc = sb.run_cli(&["uninstall", "--dry-run", "--json"], None);
+    assert_eq!(dry_trunc.status.code(), Some(1));
+    let dry_trunc_doc = parse_json_stdout(&dry_trunc);
+    assert!(
+        dry_trunc_doc["data"]["incomplete_checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|ic| ic["check"] == "active_work_inventory"),
+        "dry-run must report incomplete active_work_inventory: {dry_trunc_doc}"
+    );
+    assert!(
+        dry_trunc_doc["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| s.contains("truncated SQLite WAL header"))),
+        "dry-run warnings must surface truncated WAL: {dry_trunc_doc}"
+    );
+
+    let real_trunc_stop = sb.run_cli(&["uninstall", "--json"], None);
+    assert_eq!(
+        real_trunc_stop.status.code(),
+        Some(1),
+        "real uninstall MUST stop by default on truncated WAL even though main DB shows 0 active work"
+    );
+    assert!(sb.home_dir.join(".local/bin/patmat").exists());
+    assert!(!gate_path.exists());
+
+    let real_trunc_force = sb.run_cli(
+        &["uninstall", "--continue-with-active-work", "--json"],
+        None,
+    );
+    assert_eq!(
+        real_trunc_force.status.code(),
+        Some(0),
+        "explicit --continue-with-active-work failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&real_trunc_force.stdout),
+        String::from_utf8_lossy(&real_trunc_force.stderr)
+    );
+    let trunc_gate: QueueResumeGateRecord =
+        serde_json::from_str(&fs::read_to_string(&gate_path).unwrap()).unwrap();
+    assert!(trunc_gate.paused);
+    assert_eq!(
+        trunc_gate.max_paused_queue_seq, None,
+        "incomplete truncated WAL MUST arm conservative full-pause gate (cutoff=None), NEVER stale main DB cutoff 1"
+    );
+
+    // 2. Snapshot size overflow (> 64 MiB WAL containing real WAL-only seq=2 at head):
+    //    dry-run warns + incomplete; real uninstall stops by default; explicit force writes `cutoff=None`!
+    let _ = fs::remove_file(&gate_path);
+    assert!(sb.run_cli(&["install", "--json"], None).status.success());
+    fs::write(&db_path, &db_snap).unwrap();
+    fs::write(&wal_path, &wal_snap).unwrap();
+    let _ = fs::remove_file(&shm_path);
+    {
+        let f = fs::OpenOptions::new().write(true).open(&wal_path).unwrap();
+        f.set_len(64 * 1024 * 1024 + 4096).unwrap();
+    }
+
+    let dry_over = sb.run_cli(&["uninstall", "--dry-run", "--json"], None);
+    assert_eq!(dry_over.status.code(), Some(1));
+    let dry_over_doc = parse_json_stdout(&dry_over);
+    assert!(
+        dry_over_doc["data"]["incomplete_checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|ic| ic["check"] == "active_work_inventory"),
+        "dry-run must report incomplete check on WAL size overflow: {dry_over_doc}"
+    );
+    assert!(
+        dry_over_doc["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| s.contains("exceeds in-memory snapshot limit"))),
+        "dry-run warnings must surface snapshot overflow: {dry_over_doc}"
+    );
+
+    let real_over_stop = sb.run_cli(&["uninstall", "--json"], None);
+    assert_eq!(
+        real_over_stop.status.code(),
+        Some(1),
+        "real uninstall MUST stop by default on WAL snapshot overflow"
+    );
+    assert!(sb.home_dir.join(".local/bin/patmat").exists());
+
+    let real_over_force = sb.run_cli(
+        &["uninstall", "--continue-with-active-work", "--json"],
+        None,
+    );
+    assert_eq!(real_over_force.status.code(), Some(0));
+    let over_gate: QueueResumeGateRecord =
+        serde_json::from_str(&fs::read_to_string(&gate_path).unwrap()).unwrap();
+    assert!(over_gate.paused);
+    assert_eq!(
+        over_gate.max_paused_queue_seq, None,
+        "WAL snapshot overflow MUST arm conservative full-pause gate (cutoff=None), NEVER stale main DB cutoff 1"
+    );
+}

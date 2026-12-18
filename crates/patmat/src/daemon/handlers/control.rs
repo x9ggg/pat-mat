@@ -6,10 +6,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use patmat_core::VERSION;
-use patmat_core::error::PatmatError;
+use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::service::{
-    DaemonStopReason, QueuePauseReason, UninstallWorkCategory, UninstallWorkItem,
-    UninstallWorkSummary,
+    DaemonStopReason, QueuePauseReason, QueueResumeGateRecord, UninstallWorkCategory,
+    UninstallWorkItem, UninstallWorkSummary,
 };
 use patmat_proto::{
     DaemonPrepareUninstallParams, DaemonPrepareUninstallResult, DaemonResumeQueueParams,
@@ -19,7 +19,7 @@ use patmat_proto::{
 use serde_json::{Value, json};
 
 use crate::daemon::reattach::ExecutionReattachRegistry;
-use crate::daemon::state::DaemonState;
+use crate::daemon::state::{DaemonState, QueueResumeGateState};
 use crate::service::{QueueResumeGateStore, available_hosts_from_exec_env};
 use crate::sys::now_utc_ms;
 
@@ -235,12 +235,67 @@ pub fn handle_resume_queue(state: &Arc<DaemonState>, params: Value) -> Result<Va
             .queue_gate_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let gate = state.queue_resume_gate();
-        let is_paused = gate.as_ref().is_some_and(|g| g.paused);
+        let (gate, is_paused, preview_cutoff) = match state.queue_resume_gate_state() {
+            QueueResumeGateState::LoadFailed { reason } => {
+                match QueueResumeGateStore::load_readonly(&state.paths.state_dir, state.paths.uid) {
+                    Ok(Some(rec)) => {
+                        let paused = rec.has_pending_old_work_to_confirm();
+                        let cutoff = if paused {
+                            rec.max_paused_queue_seq
+                        } else {
+                            Some(0)
+                        };
+                        (Some(rec), paused, cutoff)
+                    }
+                    Ok(None) => (None, true, None),
+                    Err(disk_err) => {
+                        let err = PatmatError::new(
+                            ErrorCode::DaemonUnavailable,
+                            format!(
+                                "queue-resume-gate.json failed to load (fail-closed): {disk_err} (startup error: {reason})"
+                            ),
+                        )
+                        .with_stage("daemon");
+                        return Err(RpcError::application(&err));
+                    }
+                }
+            }
+            QueueResumeGateState::Loaded(g) => {
+                let paused = g.has_pending_old_work_to_confirm();
+                let cutoff = if paused {
+                    g.max_paused_queue_seq
+                } else {
+                    Some(0)
+                };
+                (Some(g), paused, cutoff)
+            }
+            QueueResumeGateState::None => {
+                match QueueResumeGateStore::load_readonly(&state.paths.state_dir, state.paths.uid) {
+                    Ok(Some(rec)) => {
+                        let paused = rec.has_pending_old_work_to_confirm();
+                        let cutoff = if paused {
+                            rec.max_paused_queue_seq
+                        } else {
+                            Some(0)
+                        };
+                        (Some(rec), paused, cutoff)
+                    }
+                    Ok(None) => (None, false, Some(0)),
+                    Err(disk_err) => {
+                        let err = PatmatError::new(
+                            ErrorCode::DaemonUnavailable,
+                            format!("queue-resume-gate.json failed to load (fail-closed): {disk_err}"),
+                        )
+                        .with_stage("daemon");
+                        return Err(RpcError::application(&err));
+                    }
+                }
+            }
+        };
         let preview = {
             let store = state.store();
             store
-                .preview_queue_resume_eligibility()
+                .preview_queue_resume_eligibility_for_cutoff(preview_cutoff)
                 .map_err(|e| RpcError::application(&e))?
         };
         let res = DaemonResumeQueueResult {
@@ -276,33 +331,90 @@ pub fn handle_resume_queue(state: &Arc<DaemonState>, params: Value) -> Result<Va
         .take(128)
         .collect::<String>();
 
-    let (elig, gate_after, already_resumed, wake_ids) = {
+    let (elig, gate_after, already_resumed, wake_ids, targets_to_nudge) = {
         let _gate_guard = state
             .queue_gate_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let current_gate = state.queue_resume_gate().or_else(|| {
-            QueueResumeGateStore::load_readonly(&state.paths.state_dir, state.paths.uid)
-                .ok()
-                .flatten()
-        });
-        let is_paused = current_gate.as_ref().is_some_and(|g| g.paused);
+        let disk_gate =
+            QueueResumeGateStore::load_readonly(&state.paths.state_dir, state.paths.uid).map_err(
+                |disk_err| {
+                    let err = PatmatError::new(
+                        ErrorCode::DaemonUnavailable,
+                        format!(
+                            "cannot confirm queue resume while queue-resume-gate.json is unreadable or corrupt: {disk_err}"
+                        ),
+                    )
+                    .with_stage("daemon");
+                    RpcError::application(&err)
+                },
+            )?;
+        let ram_state = state.queue_resume_gate_state();
+        let (effective_gate, is_paused, cutoff) = match (ram_state, disk_gate) {
+            (QueueResumeGateState::LoadFailed { .. }, Some(rec)) => {
+                let paused = rec.has_pending_old_work_to_confirm();
+                let cutoff = rec.max_paused_queue_seq;
+                (Some(rec), paused, cutoff)
+            }
+            (QueueResumeGateState::LoadFailed { .. }, None) => {
+                // Gate file was removed after a startup load failure: keep conservative `None`
+                // cutoff for this confirmation and persist a clean confirmed record.
+                (None, true, None)
+            }
+            (QueueResumeGateState::Loaded(ram_gate), disk_opt) => {
+                let g = disk_opt.unwrap_or(ram_gate);
+                let paused = g.has_pending_old_work_to_confirm();
+                let cutoff = g.max_paused_queue_seq;
+                (Some(g), paused, cutoff)
+            }
+            (QueueResumeGateState::None, Some(rec)) => {
+                let paused = rec.has_pending_old_work_to_confirm();
+                let cutoff = rec.max_paused_queue_seq;
+                (Some(rec), paused, cutoff)
+            }
+            (QueueResumeGateState::None, None) => (None, false, Some(0)),
+        };
+
         if !is_paused {
+            // If an empty confirmed-zero gate (`paused: true, cutoff: Some(0)`, 0 active work)
+            // is still marked `paused` on disk, confirm it cleanly while reporting `already_resumed`.
+            let final_gate = if effective_gate.as_ref().is_some_and(|g| g.paused) {
+                let now = now_utc_ms();
+                let persisted = QueueResumeGateStore::confirm_resume(
+                    &state.paths.state_dir,
+                    state.paths.uid,
+                    now,
+                    &confirmed_by,
+                )
+                .map_err(|e| RpcError::application(&e))?;
+                let next_gate = match persisted {
+                    Some(g) => Some(g),
+                    None => effective_gate,
+                };
+                state.set_queue_resume_gate(next_gate.clone());
+                next_gate
+            } else {
+                if matches!(state.queue_resume_gate_state(), QueueResumeGateState::LoadFailed { .. }) {
+                    state.set_queue_resume_gate(effective_gate.clone());
+                }
+                effective_gate
+            };
             let preview = {
                 let store = state.store();
                 store
-                    .preview_queue_resume_eligibility()
+                    .preview_queue_resume_eligibility_for_cutoff(Some(0))
                     .map_err(|e| RpcError::application(&e))?
             };
-            (preview, current_gate, true, Vec::new())
+            (preview, final_gate, true, Vec::new(), Vec::new())
         } else {
             let now = now_utc_ms();
             let elig = {
                 let mut store = state.store();
                 store
-                    .prepare_queue_resume_eligibility(now)
+                    .prepare_queue_resume_eligibility_for_cutoff(now, cutoff)
                     .map_err(|e| RpcError::application(&e))?
             };
+            // Persist confirmed gate strictly BEFORE updating RAM state or waking targets!
             let confirmed_gate = QueueResumeGateStore::confirm_resume(
                 &state.paths.state_dir,
                 state.paths.uid,
@@ -310,16 +422,45 @@ pub fn handle_resume_queue(state: &Arc<DaemonState>, params: Value) -> Result<Va
                 &confirmed_by,
             )
             .map_err(|e| RpcError::application(&e))?;
-            let final_gate = confirmed_gate.or_else(|| {
-                current_gate.map(|mut g| {
-                    g.confirm_resume(now, confirmed_by.clone());
-                    g
-                })
-            });
-            state.set_queue_resume_gate(final_gate.clone());
+            let final_gate = match confirmed_gate {
+                Some(g) => g,
+                None => {
+                    let mut fallback = effective_gate.unwrap_or_else(|| {
+                        QueueResumeGateRecord::armed_with_cutoff(
+                            QueuePauseReason::UninstallPreservedData,
+                            now,
+                            Some(VERSION.to_string()),
+                            UninstallWorkSummary::default(),
+                            cutoff,
+                        )
+                    });
+                    fallback.confirm_resume(now, confirmed_by.clone());
+                    QueueResumeGateStore::save_confirmed(
+                        &state.paths.state_dir,
+                        state.paths.uid,
+                        &fallback,
+                    )
+                    .map_err(|e| RpcError::application(&e))?
+                }
+            };
+            state.set_queue_resume_gate(Some(final_gate.clone()));
             let mut wake_ids = elig.excluded_revoked_ids.clone();
             wake_ids.extend(elig.excluded_ended_ids.iter().cloned());
-            (elig, final_gate, false, wake_ids)
+            // Nudge eligible targets PLUS any live unpaused target whose newer post-cutoff items
+            // were queued behind a gated item that just got cancelled/excluded (`delivery_unknown`
+            // targets have `paused_reason IS NOT NULL` and are NEVER returned here).
+            let mut targets_to_nudge = elig.eligible_target_ids.clone();
+            let mut seen_targets: HashSet<String> = targets_to_nudge.iter().cloned().collect();
+            let extra_targets = {
+                let store = state.store();
+                store.list_resumable_queued_targets().unwrap_or_default()
+            };
+            for target_id in extra_targets {
+                if seen_targets.insert(target_id.clone()) {
+                    targets_to_nudge.push(target_id);
+                }
+            }
+            (elig, Some(final_gate), false, wake_ids, targets_to_nudge)
         }
     };
 
@@ -329,7 +470,7 @@ pub fn handle_resume_queue(state: &Arc<DaemonState>, params: Value) -> Result<Va
     if !already_resumed {
         state
             .queue
-            .resume_eligible_targets_after_confirm(&elig.eligible_target_ids);
+            .resume_eligible_targets_after_confirm(&targets_to_nudge);
     }
 
     let res = DaemonResumeQueueResult {

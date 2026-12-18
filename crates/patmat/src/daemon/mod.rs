@@ -87,7 +87,7 @@ pub fn current_binary_identity() -> (Option<String>, Option<String>) {
 
 use crate::client::DAEMON_ENV_ALLOWLIST;
 use crate::daemon::reattach::ExecutionReattachRegistry;
-use crate::daemon::state::{DaemonState, MAX_IPC_CONNECTIONS};
+use crate::daemon::state::{DaemonState, MAX_IPC_CONNECTIONS, QueueResumeGateState};
 use crate::paths::{RuntimePaths, open_private_lock_file, set_private_umask};
 use crate::service::{QueueResumeGateStore, ServiceStateStore, current_login_session_id};
 use crate::sys::{
@@ -435,12 +435,46 @@ pub fn run_foreground_with_options(opts: DaemonRunOptions) -> Result<(), PatmatE
     }
 
     // 2b. Load persisted pre-reinstall queue pause gate (NEVER auto-cleared on startup/re-login!).
+    //     Distinguish absent gate (`Ok(None)`) vs read/parse/permission/size failure (`Err`):
+    //     any load failure enters `QueueResumeGateState::LoadFailed`, failing closed (`Some(None)`)
+    //     to forbid ALL queued dispatch until repaired (FIX-05.4).
     //     Cross-service-switch execution handle reconciliation runs right after `DaemonState::new`
     //     so detached `dsh` ACP bridges can reattach with live host/process/session/turn checks
     //     BEFORE binding the IPC socket or resuming target queues (ADR 0009, #45, #47).
-    let queue_resume_gate = QueueResumeGateStore::load_readonly(&paths.state_dir, paths.uid)
-        .ok()
-        .flatten();
+    let (queue_resume_gate_state, gate_load_error) =
+        match QueueResumeGateStore::load_readonly(&paths.state_dir, paths.uid) {
+            Ok(Some(gate)) => (QueueResumeGateState::Loaded(gate), None),
+            Ok(None) => (QueueResumeGateState::None, None),
+            Err(reason) => {
+                append_redacted_log(
+                    &daemon_log,
+                    true,
+                    &RedactedLogEntry {
+                        direction: "internal",
+                        method: "load_queue_resume_gate",
+                        request_id: None,
+                        operation_id: None,
+                        host: None,
+                        stage: Some("daemon"),
+                        error_code: Some(ErrorCode::DaemonUnavailable.as_str()),
+                        duration_ms: None,
+                        byte_count: None,
+                    },
+                );
+                let err_rec = LastDaemonError::redacted(
+                    now_utc_ms(),
+                    ErrorCode::DaemonUnavailable.as_str(),
+                    Some("daemon".to_string()),
+                    Some("load_queue_resume_gate".to_string()),
+                    "queue-resume-gate.json failed to load or validate; failing closed and pausing all queued dispatch until repaired",
+                    Some(
+                        "Inspect or repair queue-resume-gate.json permissions/JSON, then run `patmat daemon resume-queue --dry-run`."
+                            .to_string(),
+                    ),
+                );
+                (QueueResumeGateState::LoadFailed { reason }, Some(err_rec))
+            }
+        };
 
     // 3. Validate runtime directory and remove a stale socket ONLY after holding daemon.lock
     //    and confirming no listener answers (rulings Q7).
@@ -501,7 +535,7 @@ pub fn run_foreground_with_options(opts: DaemonRunOptions) -> Result<(), PatmatE
     let (binary_path, binary_sha256) = current_binary_identity();
 
     let daemon_id = format_id(IdKind::Daemon, random_16());
-    let queue_resume_paused = queue_resume_gate.as_ref().is_some_and(|g| g.paused);
+    let startup_last_error = gate_load_error.or_else(|| initial_last_error.clone());
     let state = Arc::new(
         DaemonState::new(
             daemon_id.clone(),
@@ -514,8 +548,8 @@ pub fn run_foreground_with_options(opts: DaemonRunOptions) -> Result<(), PatmatE
             generation,
             opts.start_mode,
             login_session_id.clone(),
-            initial_last_error.clone(),
-            queue_resume_gate,
+            startup_last_error,
+            queue_resume_gate_state,
             Vec::new(),
         ),
     );
@@ -525,9 +559,7 @@ pub fn run_foreground_with_options(opts: DaemonRunOptions) -> Result<(), PatmatE
             .dsh
             .reconcile_and_reattach_on_startup(&state, generation, started_at_ms);
     state.set_reattach_decisions(reattach_decisions);
-    if !queue_resume_paused {
-        state.queue.resume_unpaused_targets(&state);
-    }
+    state.queue.resume_unpaused_targets(&state);
     auto_result::start_auto_result_observer(Arc::clone(&state));
     handlers::manage_close::start_parent_exit_monitor(Arc::clone(&state));
     handlers::manage_close::reconcile_ended_parents_on_startup(Arc::clone(&state));

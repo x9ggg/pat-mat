@@ -167,8 +167,19 @@ impl DeliveryQueueScheduler {
     /// Resume all live, unpaused targets that have recovered `queued` items after daemon startup,
     /// and run a non-blocking automatic verification pass for any pending `delivery_unknown` items
     /// (e.g. items recovered from a mid-send crash, #42 AC2).
+    ///
+    /// Respects `queue-resume-gate.json` three-state semantics (FIX-05.1/5.2/5.4):
+    /// - `None` (no active gate): normal restart; nudges all resumable targets and runs startup
+    ///   unknown verification.
+    /// - `Some(None)` (legacy `cutoff=null` or fail-closed gate load failure): returns immediately
+    ///   without nudging any target or running unknown verification.
+    /// - `Some(Some(max_seq))`: nudges ONLY targets whose FIFO head queued item has real
+    ///   `seq > max_seq` (e.g. all new items when `max_seq == 0`, or unrelated targets with new
+    ///   items after reinstall) while keeping gated heads (`seq <= max_seq`) and `delivery_unknown`
+    ///   items strictly isolated.
     pub fn resume_unpaused_targets(&self, state: &Arc<DaemonState>) {
-        if state.is_queue_paused_pending_confirm() {
+        let gate_cutoff = state.queue_resume_gate_cutoff();
+        if matches!(gate_cutoff, Some(None)) {
             return;
         }
         let targets = {
@@ -176,9 +187,23 @@ impl DeliveryQueueScheduler {
             store.list_resumable_queued_targets().unwrap_or_default()
         };
         for target_id in targets {
+            if let Some(Some(max_seq)) = gate_cutoff {
+                let head_allowed = {
+                    let store = state.store();
+                    match store.peek_head_queued_item(&target_id) {
+                        Ok(Some(head)) => head.seq > max_seq,
+                        Ok(None) | Err(_) => false,
+                    }
+                };
+                if !head_allowed {
+                    continue;
+                }
+            }
             self.nudge_target(&target_id);
         }
-        verify_pending_unknowns_on_startup(Arc::clone(state));
+        if gate_cutoff.is_none() {
+            verify_pending_unknowns_on_startup(Arc::clone(state));
+        }
     }
 
     /// Resume ONLY explicitly confirmed eligible unpaused targets after user confirmation of
@@ -254,7 +279,7 @@ fn worker_loop(
     state.queue.active_workers.fetch_sub(1, Ordering::SeqCst);
 
     // If a concurrent nudge arrived right as we cleared `active`, re-nudge so no queued item strands.
-    if !state.is_stopping() {
+    if !state.is_stopping() && !matches!(state.queue_resume_gate_cutoff(), Some(None)) {
         let has_work = {
             let store = state.store();
             match store.get_target_queue_state(&target_instance_id) {
@@ -541,14 +566,14 @@ pub fn try_dispatch_item_now(
             state.queue.nudge_target(target_instance_id);
         }
         DispatchOutcome::Delivered { .. } => {
-            // If more items arrived behind this one while we dispatched, wake worker immediately.
+            // If more non-gated items arrived behind this one while we dispatched, wake worker immediately.
             let has_more = {
                 let store = state.store();
                 store
                     .peek_head_queued_item(target_instance_id)
                     .ok()
                     .flatten()
-                    .is_some()
+                    .is_some_and(|next| !is_queue_item_gated_by_resume_gate(state, &next))
             };
             if has_more {
                 state.queue.nudge_target(target_instance_id);
@@ -1026,9 +1051,17 @@ fn dispatch_batch_under_lock(
     }
 
     // 4. Transaction B: atomically claim exact active compatible batch in SQLite BEFORE host call!
+    //    Acquire `queue_gate_lock` strictly for the RAM gate read + SQLite claim so `prepare_uninstall`
+    //    and `claim` serialize cleanly (lock order: `instance_lock -> queue_gate_lock -> store`),
+    //    and release `queue_gate_lock` IMMEDIATELY after SQLite claim returns (never held across
+    //    host `inspect`/`read_screen`/prompt/ACP/receipt waits; FIX-05.3).
     let claim_now = daemon_now_ms(&state.paths);
-    let gate_cutoff = state.queue_resume_gate_cutoff();
     let claim_res = {
+        let _gate_guard = state
+            .queue_gate_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let gate_cutoff = state.queue_resume_gate_cutoff();
         let mut store = state.store();
         store.claim_next_delivery_batch_with_gate(
             &head.target_instance_id,
@@ -1263,8 +1296,10 @@ fn dispatch_batch_under_lock(
     let mut claimed_items = claimed_items;
     let head_claimed = claimed_items[0].clone();
 
-    // Deterministic test-only crash hook right AFTER SQLite send claim (BEFORE host send) so
-    // crash-recovery tests can prove `sending` -> `delivery_unknown` + target paused.
+    // Deterministic test-only crash / pause hooks right AFTER SQLite send claim (and AFTER
+    // `queue_gate_lock` has been released, strictly BEFORE host send) so crash-recovery and
+    // bidirectional claim-vs-prepare_uninstall race tests can verify SQLite `sending` visibility
+    // and lock release deterministically.
     #[cfg(feature = "test-support")]
     if state.paths.test_mode {
         let crash_flag = state.paths.state_dir.join("test_crash_after_claim.flag");
@@ -1275,6 +1310,21 @@ fn dispatch_batch_under_lock(
                 &head_claimed.message_id,
             );
             std::process::exit(99);
+        }
+        let after_gate = state.paths.state_dir.join("test_pause_after_claim.gate");
+        if let Ok(filter) = std::fs::read_to_string(&after_gate) {
+            let trimmed = filter.trim();
+            if trimmed.is_empty() || trimmed == head_claimed.message_id {
+                let marker = state.paths.state_dir.join("test_paused_after_claim.marker");
+                let _ = std::fs::write(&marker, &head_claimed.message_id);
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while after_gate.exists()
+                    && !state.is_stopping()
+                    && std::time::Instant::now() < deadline
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
         }
     }
 
