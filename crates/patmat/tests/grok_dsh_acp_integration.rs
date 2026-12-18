@@ -63,6 +63,9 @@ use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use patmat_core::evidence::ManagedTurnState;
+use patmat_core::results::{AutoResultKind, ResultAvailability, ResultSource};
+use patmat_store::Store;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -448,6 +451,17 @@ process.stdout.write("{}\n");
             .env("HERDR_PANE_ID", pane_id)
             .env("HERDR_SOCKET_PATH", &self.herdr_sock);
         run_with_stdin(c, stdin_body)
+    }
+
+    fn spawn_peer(&self, pane_id: &str, args: &[&str]) -> Child {
+        let mut c = self.cmd(args);
+        c.env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", pane_id)
+            .env("HERDR_SOCKET_PATH", &self.herdr_sock)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        c.spawn().unwrap()
     }
 
     fn set_agent_status(&self, pane_id: &str, status: &str) {
@@ -992,10 +1006,15 @@ fn grok_parent_child_continuous_turns_reconciliation_and_notifications() {
     let child_pane = sp["data"]["pane_id"].as_str().unwrap().to_string();
     let t1_id = sp["data"]["initial_ask_id"].as_str().unwrap().to_string();
 
+    // Start parent's active wait BEFORE the Grok turn finishes so the background auto-result
+    // observer sees the active initiator waiter and suppresses the unstarted success push.
+    let parent_wait = sb.spawn_peer("w1:p1", &["result", &t1_id, "--wait", "5", "--json"]);
+    thread::sleep(Duration::from_millis(120));
+
     sb.append_grok_history(GROK_CHILD_SID, &grok_user_entry(&format!("[pat&mat ask {t1_id}] Grok Turn 1 task"), 10000));
     sb.append_grok_history(GROK_CHILD_SID, &grok_assistant_final_entry("Grok Turn 1 output", 10200));
 
-    let t1_res = parse_json_stdout(&sb.run_peer("w1:p1", &["result", &t1_id, "--wait", "5", "--json"], None));
+    let t1_res = parse_json_stdout(&parent_wait.wait_with_output().unwrap());
     assert_eq!(t1_res["data"]["turn"], 1);
     assert_eq!(t1_res["data"]["turn_state"], "closed");
     assert_eq!(t1_res["data"]["result_source"], "auto_transcript");
@@ -2452,5 +2471,341 @@ fn dsh_cross_restart_reattach_completed_blocked_and_continuity_gaps_herdr_and_hc
         4,
         "continuity gaps MUST NEVER trigger silent re-dispatch!"
     );
+    assert_eq!(sb.pane_write_count(), 0);
+}
+
+// ============================================================================
+// TEST 5: Background Grok auto-result persistence without get_result/list_tasks
+//         + NoOutput completed_at == None + get_result Grok CLI label (FIX-12)
+// ============================================================================
+
+#[test]
+fn grok_background_auto_result_persists_without_get_result_and_no_output_keeps_open_state() {
+    let sb = GrokSandbox::new(|shared, _| {
+        json!([
+            {
+                "pane_id": "w1:p1",
+                "name": "parent-codex",
+                "agent": "codex",
+                "agent_status": "idle",
+                "cwd": shared.to_string_lossy(),
+                "tab_id": "t1",
+                "terminal_id": "term_w1:p1",
+                "agent_session": { "agent": "codex", "kind": "id", "source": "herdr:codex", "value": "parent-codex-bg-1" },
+                "state_change_seq": 1,
+                "tokens": { "name": "parent-codex", "short": "Parent", "role": "lead" }
+            },
+            {
+                "pane_id": "w1:p2",
+                "name": "grok-main",
+                "agent": "grok",
+                "agent_status": "idle",
+                "cwd": shared.to_string_lossy(),
+                "tab_id": "t2",
+                "terminal_id": "term_w1:p2",
+                "agent_session": { "agent": "grok", "kind": "id", "source": "herdr:grok", "value": GROK_MAIN_SID },
+                "state_change_seq": 1,
+                "tokens": { "name": "grok-main", "short": "Grok", "role": "impl" }
+            }
+        ])
+    });
+    fs::write(sb.mock_state.join("spawn_sid_grok.txt"), GROK_CHILD_SID).unwrap();
+    sb.write_grok_summary(GROK_MAIN_SID, &sb.project_shared);
+    sb.write_grok_summary(GROK_CHILD_SID, &sb.project_shared);
+    sb.start_daemon();
+
+    // 1. Dispatch a management `send` (auto_result) and `ask` (explicit_reply), then close ALL
+    //    management CLI processes. NEVER call `get_result` or `list_tasks`!
+    let bg_send = parse_json_stdout(&sb.run_manage(
+        &["manage", "send", "grok-main", "-s", "Grok bg", "--json"],
+        Some("Background Grok task"),
+    ));
+    assert_eq!(bg_send["ok"], true, "manage send failed: {bg_send}");
+    let bg_send_id = bg_send["data"]["id"].as_str().unwrap().to_string();
+
+    let bg_exp = parse_json_stdout(&sb.run_manage(
+        &["manage", "ask", "grok-main", "-s", "Grok explicit", "--json"],
+        Some("Explicit Grok question"),
+    ));
+    assert_eq!(bg_exp["ok"], true, "manage ask failed: {bg_exp}");
+    let bg_exp_id = bg_exp["data"]["id"].as_str().unwrap().to_string();
+
+    // Append final Grok responses to transcript while ZERO management connections exist.
+    sb.append_grok_history(
+        GROK_MAIN_SID,
+        &grok_user_entry(&format!("[pat&mat send {bg_send_id}] Background Grok task"), 2000),
+    );
+    sb.append_grok_history(
+        GROK_MAIN_SID,
+        &grok_assistant_final_entry("Grok background observer persisted answer.", 2200),
+    );
+    sb.append_grok_history(
+        GROK_MAIN_SID,
+        &grok_user_entry(&format!("[pat&mat ask {bg_exp_id}] Explicit Grok question"), 2300),
+    );
+    sb.append_grok_history(
+        GROK_MAIN_SID,
+        &grok_assistant_final_entry("MUST_NOT_AUTO_COMPLETE_EXPLICIT", 2400),
+    );
+
+    // Independently observe SQLite read-only WITHOUT calling `get_result` or `list_tasks`!
+    wait_until(
+        Duration::from_secs(5),
+        "background observer persists Grok auto_result to SQLite",
+        || {
+            let Ok(store) = Store::open_readonly(&sb.state_dir) else {
+                return false;
+            };
+            store
+                .get_ask_record(&bg_send_id)
+                .ok()
+                .flatten()
+                .and_then(|r| r.task_meta)
+                .is_some_and(|m| m.auto_result_saved_at.is_some())
+        },
+    );
+
+    let ro_store = Store::open_readonly(&sb.state_dir).unwrap();
+    let saved_send = ro_store.get_ask_record(&bg_send_id).unwrap().unwrap();
+    let send_meta = saved_send.task_meta.as_ref().unwrap();
+    assert_eq!(send_meta.result_source, ResultSource::AutoTranscript);
+    assert_eq!(send_meta.result_availability, ResultAvailability::Available);
+    assert_eq!(send_meta.auto_result_kind, Some(AutoResultKind::FinalAnswer));
+    assert_eq!(
+        send_meta.auto_result_body.as_deref(),
+        Some("Grok background observer persisted answer.")
+    );
+    assert!(send_meta.completed_at.is_some());
+
+    // Explicit `ask` MUST remain untouched by the background scanner!
+    let saved_exp = ro_store.get_ask_record(&bg_exp_id).unwrap().unwrap();
+    let exp_meta = saved_exp.task_meta.as_ref().unwrap();
+    assert_eq!(exp_meta.auto_result_saved_at, None);
+    assert_eq!(exp_meta.completed_at, None);
+    assert_eq!(exp_meta.result_source, ResultSource::None);
+    drop(ro_store);
+
+    // 2. Grok sub-agent `no_output`: background observer commits `no_output` with
+    //    `completed_at == None` and `awaiting_reply`, `patmat result` (get_result.rs) reports
+    //    `Grok turn` with `ErrorCode::NoReply`, and subsequent explicit reply sets `completed_at`.
+    let sp = parse_json_stdout(&sb.run_peer(
+        "w1:p1",
+        &[
+            "spawn",
+            "grok",
+            "--cwd",
+            &sb.project_shared.to_string_lossy(),
+            "--full-name",
+            "grok-bg-sub",
+            "--prompt",
+            "Silent grok sub turn",
+            "--json",
+        ],
+        None,
+    ));
+    assert_eq!(sp["ok"], true, "spawn grok failed: {sp}");
+    let child_pane = sp["data"]["pane_id"].as_str().unwrap().to_string();
+    let sub_ask_id = sp["data"]["initial_ask_id"].as_str().unwrap().to_string();
+
+    sb.append_grok_history(
+        GROK_CHILD_SID,
+        &grok_user_entry(&format!("[pat&mat ask {sub_ask_id}] Silent grok sub turn"), 3000),
+    );
+    sb.append_grok_history(GROK_CHILD_SID, &grok_assistant_final_entry("   ", 3100));
+
+    wait_until(
+        Duration::from_secs(5),
+        "background observer persists Grok sub-agent no_output to SQLite",
+        || {
+            let Ok(store) = Store::open_readonly(&sb.state_dir) else {
+                return false;
+            };
+            store
+                .get_ask_record(&sub_ask_id)
+                .ok()
+                .flatten()
+                .and_then(|r| r.task_meta)
+                .is_some_and(|m| m.auto_result_saved_at.is_some())
+        },
+    );
+
+    let ro_store = Store::open_readonly(&sb.state_dir).unwrap();
+    let sub_no_rec = ro_store.get_ask_record(&sub_ask_id).unwrap().unwrap();
+    let sub_no_meta = sub_no_rec.task_meta.as_ref().unwrap();
+    assert_eq!(sub_no_meta.auto_result_kind, Some(AutoResultKind::NoOutput));
+    assert_eq!(sub_no_meta.result_availability, ResultAvailability::NoOutput);
+    assert_eq!(sub_no_meta.result_source, ResultSource::AutoTranscript);
+    assert_eq!(sub_no_meta.completed_at, None);
+    assert_eq!(sub_no_rec.turn_state, Some(ManagedTurnState::AwaitingReply));
+    drop(ro_store);
+
+    let peer_res_out = sb.run_peer("w1:p1", &["result", &sub_ask_id, "--json"], None);
+    assert_eq!(peer_res_out.status.code(), Some(14));
+    let peer_res = parse_json_stdout(&peer_res_out);
+    assert_eq!(peer_res["error"]["code"], "no_reply", "peer_res={peer_res}");
+    assert!(
+        peer_res["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Grok turn"),
+        "expected Grok CLI label in get_result error message: {peer_res}"
+    );
+    assert!(peer_res["data"]["completed_at"].is_null());
+
+    assert!(
+        sb.run_peer(
+            &child_pane,
+            &["reply", &sub_ask_id, "--json"],
+            Some("Explicit Grok answer after no_output"),
+        )
+        .status
+        .success()
+    );
+    let ro_store = Store::open_readonly(&sb.state_dir).unwrap();
+    let sub_replied = ro_store.get_ask_record(&sub_ask_id).unwrap().unwrap();
+    assert_eq!(sub_replied.turn_state, Some(ManagedTurnState::Closed));
+    assert!(sub_replied.task_meta.as_ref().unwrap().completed_at.is_some());
+}
+
+// ============================================================================
+// TEST 6: Background `dsh` auto-result persistence without get_result/list_tasks
+//         + NoOutput completed_at == None + get_result dsh CLI label (FIX-12)
+// ============================================================================
+
+#[test]
+fn dsh_background_auto_result_persists_without_get_result_and_no_output_reports_dsh_label() {
+    let sb = FormalDshSandbox::new();
+    sb.start_daemon();
+
+    // 1. Launch formal `dsh` Main Agent and send a gated turn, then close ALL management commands
+    //    and NEVER call `get_result` or `list_tasks`!
+    let started = parse_json_stdout(&sb.run_manage(
+        &[
+            "manage",
+            "start",
+            "--host",
+            "herdr",
+            "--session",
+            "main",
+            "--kind",
+            "dsh",
+            "--cwd",
+            sb.work.to_str().unwrap(),
+            "--full-name",
+            "dsh-bg-main",
+            "--no-prompt",
+            "--json",
+        ],
+        None,
+    ));
+    assert_eq!(started["ok"], true, "start dsh-bg-main failed: {started}");
+
+    let gate = sb.work.join("gate-dsh-bg");
+    let sent = parse_json_stdout(&sb.run_manage(
+        &["manage", "send", "dsh-bg-main", "--json"],
+        Some(&format!(
+            "DIRECTIVE:WAIT_FILE {} dsh background observer persisted answer",
+            gate.display()
+        )),
+    ));
+    assert_eq!(sent["ok"], true, "manage send dsh-bg-main failed: {sent}");
+    let bg_ask_id = sent["data"]["id"].as_str().unwrap().to_string();
+
+    wait_until(Duration::from_secs(6), "dsh-bg-main receives prompt", || {
+        sb.acp_events()
+            .iter()
+            .any(|e| e["event"] == "prompt_received")
+    });
+
+    // Release the ACP peer while ZERO management connections exist and ZERO get_result/list_tasks calls happen!
+    fs::write(&gate, "go\n").unwrap();
+
+    wait_until(
+        Duration::from_secs(6),
+        "background observer persists dsh auto_result to SQLite without get_result",
+        || {
+            let Ok(store) = Store::open_readonly(&sb.state_dir) else {
+                return false;
+            };
+            store
+                .get_ask_record(&bg_ask_id)
+                .ok()
+                .flatten()
+                .and_then(|r| r.task_meta)
+                .is_some_and(|m| m.auto_result_saved_at.is_some())
+        },
+    );
+
+    let ro_store = Store::open_readonly(&sb.state_dir).unwrap();
+    let saved = ro_store.get_ask_record(&bg_ask_id).unwrap().unwrap();
+    let meta = saved.task_meta.as_ref().unwrap();
+    assert_eq!(meta.result_source, ResultSource::AutoTranscript);
+    assert_eq!(meta.result_availability, ResultAvailability::Available);
+    assert_eq!(meta.auto_result_kind, Some(AutoResultKind::FinalAnswer));
+    assert_eq!(
+        meta.auto_result_body.as_deref(),
+        Some("dsh background observer persisted answer")
+    );
+    assert!(meta.completed_at.is_some());
+    drop(ro_store);
+
+    // 2. Formal `dsh` sub-agent `no_output`: persisted in background with `completed_at == None`
+    //    and `awaiting_reply`, and parent `patmat result` (get_result.rs) reports `dsh turn` with
+    //    `ErrorCode::NoReply`.
+    let sp = parse_json_stdout(&sb.run_herdr_parent(
+        &[
+            "spawn",
+            "dsh",
+            "--cwd",
+            sb.work.to_str().unwrap(),
+            "--full-name",
+            "dsh-bg-sub",
+            "--prompt",
+            "DIRECTIVE:NO_OUTPUT",
+            "--json",
+        ],
+        None,
+    ));
+    assert_eq!(sp["ok"], true, "spawn dsh-bg-sub failed: {sp}");
+    let sub_ask_id = sp["data"]["initial_ask_id"].as_str().unwrap().to_string();
+
+    wait_until(
+        Duration::from_secs(6),
+        "background observer persists dsh sub-agent no_output to SQLite",
+        || {
+            let Ok(store) = Store::open_readonly(&sb.state_dir) else {
+                return false;
+            };
+            store
+                .get_ask_record(&sub_ask_id)
+                .ok()
+                .flatten()
+                .and_then(|r| r.task_meta)
+                .is_some_and(|m| m.auto_result_saved_at.is_some())
+        },
+    );
+
+    let ro_store = Store::open_readonly(&sb.state_dir).unwrap();
+    let sub_rec = ro_store.get_ask_record(&sub_ask_id).unwrap().unwrap();
+    let sub_meta = sub_rec.task_meta.as_ref().unwrap();
+    assert_eq!(sub_meta.auto_result_kind, Some(AutoResultKind::NoOutput));
+    assert_eq!(sub_meta.result_availability, ResultAvailability::NoOutput);
+    assert_eq!(sub_meta.result_source, ResultSource::AutoTranscript);
+    assert_eq!(sub_meta.completed_at, None);
+    assert_eq!(sub_rec.turn_state, Some(ManagedTurnState::AwaitingReply));
+    drop(ro_store);
+
+    let parent_res_out = sb.run_herdr_parent(&["result", &sub_ask_id, "--json"], None);
+    assert_eq!(parent_res_out.status.code(), Some(14));
+    let parent_res = parse_json_stdout(&parent_res_out);
+    assert_eq!(parent_res["error"]["code"], "no_reply", "parent_res={parent_res}");
+    assert!(
+        parent_res["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("dsh turn"),
+        "expected dsh CLI label in get_result error message: {parent_res}"
+    );
+    assert!(parent_res["data"]["completed_at"].is_null());
     assert_eq!(sb.pane_write_count(), 0);
 }

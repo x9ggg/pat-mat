@@ -274,12 +274,10 @@ pub fn match_codex_turn_from_bytes(
     }
 
     let header_slice = &full_bytes[..full_bytes.len().min(32 * 1024)];
-    let Some(meta) = parse_codex_session_meta(header_slice) else {
-        return CodexMatchOutcome::Unmatched {
-            reason: "missing_session_meta",
-        };
-    };
-    if let Some(expected_sid) = expected_session_id.filter(|s| !s.is_empty()) {
+    let meta = parse_codex_session_meta(header_slice);
+    if let (Some(meta), Some(expected_sid)) =
+        (&meta, expected_session_id.filter(|s| !s.is_empty()))
+    {
         if meta.session_id != expected_sid {
             return CodexMatchOutcome::Unmatched {
                 reason: "session_id_mismatch",
@@ -287,7 +285,22 @@ pub fn match_codex_turn_from_bytes(
         }
     }
 
-    let start_pos = (baseline_offset as usize).min(full_bytes.len());
+    let Ok(start_pos) = usize::try_from(baseline_offset) else {
+        return CodexMatchOutcome::Unmatched {
+            reason: "transcript_truncated_before_baseline",
+        };
+    };
+    if start_pos > full_bytes.len() {
+        return CodexMatchOutcome::Unmatched {
+            reason: "transcript_truncated_before_baseline",
+        };
+    }
+
+    let Some(meta) = meta else {
+        return CodexMatchOutcome::Unmatched {
+            reason: "missing_session_meta",
+        };
+    };
     // Capture the last assistant message strictly BEFORE `baseline_offset` so we can detect
     // stale carry-over if Codex repeats a prior `last_agent_message` on an empty turn.
     let prior_last_assistant = if start_pos > 0 {
@@ -536,12 +549,13 @@ pub fn match_codex_turn_from_bytes(
         }
     }
 
+    if bad_middle_lines > 0 {
+        return CodexMatchOutcome::Unmatched {
+            reason: "corrupt_transcript_slice",
+        };
+    }
+
     if !parsed_any_event {
-        if bad_middle_lines > 0 {
-            return CodexMatchOutcome::Unmatched {
-                reason: "corrupt_transcript_slice",
-            };
-        }
         return CodexMatchOutcome::NotFoundYet;
     }
 
@@ -1039,5 +1053,204 @@ mod tests {
             extract_codex_session_id(&inc_bare).as_deref(),
             Some("11111111-2222-3333-4444-555555555555")
         );
+    }
+
+    #[test]
+    fn baseline_offset_truncation_and_overflow_fail_closed_while_exact_eof_waits() {
+        let prefix = jsonl(&[
+            session_meta_line("sid-trunc-1111", "/repo"),
+            user_msg("[pat&mat send mgr-old] Old prompt"),
+            assistant_msg(Some("final_answer"), "STALE_ANSWER"),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t0", "last_agent_message": "STALE_ANSWER"}}),
+        ]);
+        let exact_eof = prefix.len() as u64;
+
+        // Baseline exactly equal to file length -> NotFoundYet (waiting for new bytes).
+        assert_eq!(
+            match_codex_turn_from_bytes(
+                &prefix,
+                Some("sid-trunc-1111"),
+                "[pat&mat send mgr-new]",
+                exact_eof
+            ),
+            CodexMatchOutcome::NotFoundYet
+        );
+
+        // Baseline strictly past EOF -> transcript_truncated_before_baseline (never NotFoundYet or tail fallback).
+        assert_eq!(
+            match_codex_turn_from_bytes(
+                &prefix,
+                Some("sid-trunc-1111"),
+                "[pat&mat send mgr-new]",
+                exact_eof + 1
+            ),
+            CodexMatchOutcome::Unmatched {
+                reason: "transcript_truncated_before_baseline"
+            }
+        );
+
+        // File truncated all the way to empty / partial header with positive baseline -> truncated.
+        assert_eq!(
+            match_codex_turn_from_bytes(
+                b"",
+                Some("sid-trunc-1111"),
+                "[pat&mat send mgr-new]",
+                exact_eof
+            ),
+            CodexMatchOutcome::Unmatched {
+                reason: "transcript_truncated_before_baseline"
+            }
+        );
+
+        // Extreme baseline_offset (`u64::MAX`, overflows usize on 32-bit / exceeds len on 64-bit).
+        assert_eq!(
+            match_codex_turn_from_bytes(
+                &prefix,
+                Some("sid-trunc-1111"),
+                "[pat&mat send mgr-new]",
+                u64::MAX
+            ),
+            CodexMatchOutcome::Unmatched {
+                reason: "transcript_truncated_before_baseline"
+            }
+        );
+
+        // Session ID mismatch still takes precedence when a different session header is present.
+        assert_eq!(
+            match_codex_turn_from_bytes(
+                &prefix,
+                Some("sid-other-9999"),
+                "[pat&mat send mgr-new]",
+                exact_eof + 100
+            ),
+            CodexMatchOutcome::Unmatched {
+                reason: "session_id_mismatch"
+            }
+        );
+    }
+
+    #[test]
+    fn corrupt_complete_middle_lines_fail_closed_across_all_match_paths_while_partial_trailing_waits()
+    {
+        let sid = "sid-corrupt-1111";
+        let marker = "[pat&mat send mgr-corrupt]";
+        let header = jsonl(&[session_meta_line(sid, "/repo")]);
+        let baseline = header.len() as u64;
+
+        // 1. Corrupt complete JSON line between user_message and task_complete -> Unmatched!
+        let mut with_complete = header.clone();
+        with_complete.extend_from_slice(&jsonl(&[
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}}),
+            user_msg(&format!("{marker} run")),
+        ]));
+        with_complete.extend_from_slice(b"{not valid json middle line\n");
+        with_complete.extend_from_slice(&jsonl(&[
+            assistant_msg(Some("final_answer"), "MUST_NOT_TRUST_THIS"),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1", "last_agent_message": "MUST_NOT_TRUST_THIS"}}),
+        ]));
+        assert_eq!(
+            match_codex_turn_from_bytes(&with_complete, Some(sid), marker, baseline),
+            CodexMatchOutcome::Unmatched {
+                reason: "corrupt_transcript_slice"
+            }
+        );
+
+        // 2. Corrupt invalid-UTF8 complete line before response_item final_answer (no task_complete) -> Unmatched!
+        let mut with_final_only = header.clone();
+        with_final_only.extend_from_slice(&jsonl(&[user_msg(&format!("{marker} run"))]));
+        with_final_only.extend_from_slice(&[0xff, 0xfe, b'\n']);
+        with_final_only.extend_from_slice(&jsonl(&[assistant_msg(
+            Some("final_answer"),
+            "MUST_NOT_TRUST_FINAL_ITEM",
+        )]));
+        assert_eq!(
+            match_codex_turn_from_bytes(&with_final_only, Some(sid), marker, baseline),
+            CodexMatchOutcome::Unmatched {
+                reason: "corrupt_transcript_slice"
+            }
+        );
+
+        // 3. Corrupt complete line before turn_aborted (interrupted) -> Unmatched!
+        let mut with_interrupted = header.clone();
+        with_interrupted.extend_from_slice(&jsonl(&[user_msg(&format!("{marker} run"))]));
+        with_interrupted.extend_from_slice(b"CORRUPT_MIDDLE_BEFORE_ABORT\n");
+        with_interrupted.extend_from_slice(&jsonl(&[
+            json!({"type": "event_msg", "payload": {"type": "turn_aborted", "reason": "interrupted"}}),
+        ]));
+        assert_eq!(
+            match_codex_turn_from_bytes(&with_interrupted, Some(sid), marker, baseline),
+            CodexMatchOutcome::Unmatched {
+                reason: "corrupt_transcript_slice"
+            }
+        );
+
+        // 4. Corrupt complete line before task_failed -> Unmatched!
+        let mut with_failed = header.clone();
+        with_failed.extend_from_slice(&jsonl(&[user_msg(&format!("{marker} run"))]));
+        with_failed.extend_from_slice(b"CORRUPT_MIDDLE_BEFORE_FAIL\n");
+        with_failed.extend_from_slice(&jsonl(&[
+            json!({"type": "event_msg", "payload": {"type": "task_failed", "message": "boom"}}),
+        ]));
+        assert_eq!(
+            match_codex_turn_from_bytes(&with_failed, Some(sid), marker, baseline),
+            CodexMatchOutcome::Unmatched {
+                reason: "corrupt_transcript_slice"
+            }
+        );
+
+        // 5. Valid event + corrupt complete line with NO matched marker (`parsed_any_event == true && !matched`) -> Unmatched!
+        let mut unmatched_with_corrupt = header.clone();
+        unmatched_with_corrupt.extend_from_slice(&jsonl(&[
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}}),
+        ]));
+        unmatched_with_corrupt.extend_from_slice(b"{corrupt_user_message_line\n");
+        assert_eq!(
+            match_codex_turn_from_bytes(&unmatched_with_corrupt, Some(sid), marker, baseline),
+            CodexMatchOutcome::Unmatched {
+                reason: "corrupt_transcript_slice"
+            }
+        );
+
+        // 6. Corrupt complete line BEFORE matched user_message within scanned slice -> Unmatched!
+        let mut corrupt_before_marker = header.clone();
+        corrupt_before_marker.extend_from_slice(b"{corrupt_prefix_after_baseline\n");
+        corrupt_before_marker.extend_from_slice(&jsonl(&[
+            user_msg(&format!("{marker} run")),
+            assistant_msg(Some("final_answer"), "MUST_NOT_TRUST_AFTER_CORRUPT"),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1", "last_agent_message": "MUST_NOT_TRUST_AFTER_CORRUPT"}}),
+        ]));
+        assert_eq!(
+            match_codex_turn_from_bytes(&corrupt_before_marker, Some(sid), marker, baseline),
+            CodexMatchOutcome::Unmatched {
+                reason: "corrupt_transcript_slice"
+            }
+        );
+
+        // 7. Partial incomplete FINAL line (no trailing newline) STILL waits (InProgress),
+        //    even after a `final_answer` response_item!
+        let mut partial_after_final = header.clone();
+        partial_after_final.extend_from_slice(&jsonl(&[
+            user_msg(&format!("{marker} run")),
+            assistant_msg(Some("final_answer"), "Answer waiting for task_complete"),
+        ]));
+        partial_after_final
+            .extend_from_slice(br#"{"type":"event_msg","payload":{"type":"task_com"#);
+        assert!(matches!(
+            match_codex_turn_from_bytes(&partial_after_final, Some(sid), marker, baseline),
+            CodexMatchOutcome::InProgress { .. }
+        ));
+
+        // 8. Once the partial final line finishes cleanly as valid JSON, it matches normally!
+        partial_after_final.extend_from_slice(
+            br#"plete","turn_id":"t1","last_agent_message":"Answer waiting for task_complete"}}"#,
+        );
+        partial_after_final.push(b'\n');
+        match match_codex_turn_from_bytes(&partial_after_final, Some(sid), marker, baseline) {
+            CodexMatchOutcome::Matched { kind, body, .. } => {
+                assert_eq!(kind, AutoResultKind::FinalAnswer);
+                assert_eq!(body.as_deref(), Some("Answer waiting for task_complete"));
+            }
+            other => panic!("expected Matched after partial line completed, got {other:?}"),
+        }
     }
 }

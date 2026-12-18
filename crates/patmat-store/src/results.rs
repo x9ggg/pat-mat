@@ -826,7 +826,7 @@ impl Store {
 
         let avail = kind.availability();
         let completed_at = match kind {
-            AutoResultKind::NoOutput => Some(now_ms),
+            AutoResultKind::NoOutput => None,
             AutoResultKind::FinalAnswer
             | AutoResultKind::Clarification
             | AutoResultKind::Failed
@@ -1159,7 +1159,7 @@ impl Store {
              WHERE a.to_instance_id = ?1
                AND r.ask_id IS NULL
                AND COALESCE(d.state, '') IN ('delivered', 'unknown')
-               AND COALESCE(dq.state, 'delivered') NOT IN ('queued', 'cancelled', 'replaced', 'revoked', 'failed', 'exited')
+               AND (dq.message_id IS NULL OR dq.state IN ('delivered', 'delivery_unknown'))
                AND m.completed_at IS NULL
              ORDER BY a.created_at DESC, a.id DESC
              LIMIT 1"
@@ -1172,7 +1172,7 @@ impl Store {
              WHERE a.to_instance_id = ?1
                AND r.ask_id IS NULL
                AND COALESCE(d.state, '') IN ('delivered', 'unknown')
-               AND COALESCE(dq.state, 'delivered') NOT IN ('queued', 'cancelled', 'replaced', 'revoked', 'failed', 'exited')
+               AND (dq.message_id IS NULL OR dq.state IN ('delivered', 'delivery_unknown'))
              ORDER BY a.created_at DESC, a.id DESC
              LIMIT 1"
         } else {
@@ -1391,7 +1391,8 @@ impl Store {
             })
     }
 
-    /// List open or recently-explicitly-replied Codex `auto_result` tasks needing transcript check.
+    /// List open or recently-explicitly-replied `auto_result` tasks across all supported CLI kinds
+    /// (`codex`, `agy`, `claude`, `grok`, `dsh`) needing transcript/event observation.
     pub fn list_open_auto_result_candidates(
         &self,
         explicit_discrepancy_cutoff_ms: i64,
@@ -1418,7 +1419,7 @@ impl Store {
                  LEFT JOIN managed_turns mt ON mt.ask_id = a.id
                  WHERE m.result_mode = 'auto_result'
                    AND m.auto_result_saved_at IS NULL
-                   AND COALESCE(m.target_kind, i.kind) IN ('codex', 'agy', 'claude')
+                   AND COALESCE(m.target_kind, i.kind) IN ('codex', 'agy', 'claude', 'grok', 'dsh')
                    AND COALESCE(d.state, 'unknown') IN ('delivered', 'unknown')
                    AND (
                        (r.ask_id IS NULL AND (mt.state IS NULL OR mt.state != 'closed'))
@@ -1948,5 +1949,723 @@ mod tests {
         let missing = dir.path().join("does_not_exist.db");
         assert!(read_agy_conversation_summaries_ro(&missing).is_empty());
         assert!(!missing.exists());
+    }
+
+    fn setup_results_test_store() -> (
+        tempfile::TempDir,
+        Store,
+        crate::SessionRecord,
+        crate::InstanceRecord,
+        i64,
+    ) {
+        use patmat_core::identity::Incarnation;
+
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = 1_700_000_000_000i64;
+        let mut store = Store::open(dir.path(), t0).unwrap();
+        let sess = store
+            .upsert_workspace_session(
+                HostKind::Herdr,
+                "default",
+                "/tmp/herdr.sock",
+                "gen1",
+                t0,
+                || [1u8; 16],
+            )
+            .unwrap();
+        let parent = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p0",
+                "claude",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "sess-parent".into(),
+                    source: "herdr:claude".into(),
+                },
+                Some("lead"),
+                t0,
+                || [2u8; 16],
+            )
+            .unwrap();
+        (dir, store, sess, parent, t0)
+    }
+
+    fn seed_target_instance(
+        store: &mut Store,
+        sess_id: &str,
+        pane_id: &str,
+        kind: &str,
+        name: &str,
+        rand_byte: u8,
+        now_ms: i64,
+    ) -> crate::InstanceRecord {
+        use patmat_core::identity::Incarnation;
+
+        store
+            .reconcile_instance(
+                sess_id,
+                pane_id,
+                kind,
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: format!("sid-{kind}-{rand_byte}"),
+                    source: format!("herdr:{kind}"),
+                },
+                Some(name),
+                now_ms,
+                || [rand_byte; 16],
+            )
+            .unwrap()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn seed_delivered_ask(
+        store: &mut Store,
+        sess_id: &str,
+        from_type: &str,
+        from_id: &str,
+        target: &crate::InstanceRecord,
+        op_id: &str,
+        task_kind: TaskKind,
+        result_mode: ResultMode,
+        meta_target_kind: Option<&str>,
+        with_queue: bool,
+        rand_byte: u8,
+        now_ms: i64,
+    ) -> String {
+        use patmat_core::envelope::SubjectSource;
+        use patmat_core::evidence::DeliveryState;
+        use patmat_core::queue::{QueueMessageKind, QueueOriginClass};
+
+        let to_addr = format!(
+            "{}@{}",
+            target.current_name.as_deref().unwrap_or(&target.pane_id),
+            target.pane_id
+        );
+        let req = crate::NewAskParams {
+            operation_id: op_id,
+            principal_id: from_id,
+            canonical_args: op_id.as_bytes(),
+            from_type,
+            from_id,
+            from_connection_id: None,
+            from_conversation_id: None,
+            from_address: if from_type == "management" {
+                "management"
+            } else {
+                "lead@w1:p0"
+            },
+            from_session_id: (from_type == "agent").then_some(sess_id),
+            from_pane_id: (from_type == "agent").then_some("w1:p0"),
+            to_instance_id: &target.instance_id,
+            to_session_id: sess_id,
+            to_pane_id: &target.pane_id,
+            to_address: &to_addr,
+            subject: "task",
+            subject_source: SubjectSource::Explicit,
+            body: "do work",
+            id_prefix: if from_type == "management" {
+                "mgr"
+            } else {
+                "lead"
+            },
+            now_ms,
+        };
+        let queue_meta = with_queue.then(|| crate::queue::QueueEnqueueMeta {
+            message_kind: QueueMessageKind::Ask,
+            origin_class: if from_type == "management" {
+                QueueOriginClass::Management
+            } else {
+                QueueOriginClass::Peer
+            },
+            from_type,
+            from_id,
+            auth_scope: "management_cli:local",
+            auth_connection_id: None,
+            auth_conversation_id: None,
+            target_host: HostKind::Herdr,
+            target_session_id: sess_id,
+            target_instance_id: &target.instance_id,
+            target_pane_id: &target.pane_id,
+            target_address: &to_addr,
+            target_display: target.current_name.as_deref().unwrap_or(&target.pane_id),
+            subject: Some("task"),
+        });
+        let task_meta = NewTaskMetaParams {
+            task_kind,
+            result_mode,
+            parent_instance_id: None,
+            target_cwd: Some("/work/repo"),
+            target_kind: meta_target_kind,
+            target_name: target.current_name.as_deref(),
+            codex_session_id: Some("sid-test"),
+            input_marker: None,
+            transcript_path: None,
+            transcript_baseline_offset: Some(0),
+        };
+        let adm = store
+            .admit_ask_with_meta_and_queue(
+                &req,
+                queue_meta.as_ref(),
+                Some(&task_meta),
+                || Ok([rand_byte; 16]),
+                |id| Ok((format!("[pat&mat send {id}]"), format!("[pat&mat send {id}]\ndo work"))),
+            )
+            .unwrap();
+        let ask_id = match adm {
+            crate::AskAdmission::Admitted { ask_id } => ask_id,
+            crate::AskAdmission::Replay { .. } => panic!("unexpected replay"),
+        };
+        store
+            .record_delivery_outcome(
+                &ask_id,
+                op_id,
+                DeliveryState::Delivered,
+                None,
+                r#"{"host":"herdr"}"#,
+                "completed",
+                Some(r#"{"ok":true}"#),
+                now_ms + 1,
+            )
+            .unwrap();
+        if with_queue {
+            store
+                .conn
+                .execute(
+                    "UPDATE delivery_queue SET state = 'delivered', claim_state = 'sent', updated_at = ?1, finished_at = ?1 WHERE message_id = ?2",
+                    params![now_ms + 1, ask_id],
+                )
+                .unwrap();
+        }
+        ask_id
+    }
+
+    #[test]
+    fn list_open_auto_result_candidates_covers_all_five_kinds_and_preserves_mode_and_saved_filters() {
+        let (_dir, mut store, sess, _parent, t0) = setup_results_test_store();
+
+        let kinds = [
+            ("codex", "w1:p1", 0x10u8, Some("codex")),
+            ("agy", "w1:p2", 0x11u8, Some("agy")),
+            ("claude", "w1:p3", 0x12u8, Some("claude")),
+            ("grok", "w1:p4", 0x13u8, Some("grok")),
+            ("dsh", "w1:p5", 0x14u8, Some("dsh")),
+            // Verify COALESCE(m.target_kind, i.kind) fallback when m.target_kind IS NULL.
+            ("grok", "w1:p6", 0x15u8, None),
+            ("dsh", "w1:p7", 0x16u8, None),
+        ];
+
+        let mut expected_ids = Vec::new();
+        for (idx, (inst_kind, pane, rb, meta_kind)) in kinds.iter().enumerate() {
+            let inst = seed_target_instance(
+                &mut store,
+                &sess.session_id,
+                pane,
+                inst_kind,
+                &format!("agent-{idx}"),
+                *rb,
+                t0,
+            );
+            let ask_id = seed_delivered_ask(
+                &mut store,
+                &sess.session_id,
+                "management",
+                "mgmt_cli",
+                &inst,
+                &format!("op_1201_{idx:02}"),
+                TaskKind::ManagementSend,
+                ResultMode::AutoResult,
+                *meta_kind,
+                false,
+                0x20 + idx as u8,
+                t0 + 10 + idx as i64,
+            );
+            expected_ids.push(ask_id);
+        }
+
+        // Negative cases that MUST stay excluded:
+        // 1. Explicit-reply Grok & dsh asks (`result_mode = 'explicit_reply'`)
+        let grok_exp_inst = seed_target_instance(
+            &mut store,
+            &sess.session_id,
+            "w1:p8",
+            "grok",
+            "grok-exp",
+            0x30,
+            t0,
+        );
+        let grok_exp_id = seed_delivered_ask(
+            &mut store,
+            &sess.session_id,
+            "management",
+            "mgmt_cli",
+            &grok_exp_inst,
+            "op_1201_exp_grok",
+            TaskKind::ManagementAsk,
+            ResultMode::ExplicitReply,
+            Some("grok"),
+            false,
+            0x31,
+            t0 + 100,
+        );
+        let dsh_exp_inst = seed_target_instance(
+            &mut store,
+            &sess.session_id,
+            "w1:p9",
+            "dsh",
+            "dsh-exp",
+            0x32,
+            t0,
+        );
+        let dsh_exp_id = seed_delivered_ask(
+            &mut store,
+            &sess.session_id,
+            "management",
+            "mgmt_cli",
+            &dsh_exp_inst,
+            "op_1201_exp_dsh",
+            TaskKind::ManagementAsk,
+            ResultMode::ExplicitReply,
+            Some("dsh"),
+            false,
+            0x33,
+            t0 + 101,
+        );
+
+        // 2. Unsupported CLI kind (`kimi`)
+        let unsupported_inst = seed_target_instance(
+            &mut store,
+            &sess.session_id,
+            "w1:p10",
+            "kimi",
+            "kimi-1",
+            0x34,
+            t0,
+        );
+        let unsupported_id = seed_delivered_ask(
+            &mut store,
+            &sess.session_id,
+            "management",
+            "mgmt_cli",
+            &unsupported_inst,
+            "op_1201_kimi",
+            TaskKind::ManagementSend,
+            ResultMode::AutoResult,
+            Some("kimi"),
+            false,
+            0x35,
+            t0 + 102,
+        );
+
+        // 3. Already-saved auto-result task (`auto_result_saved_at IS NOT NULL`)
+        let saved_grok_id = seed_delivered_ask(
+            &mut store,
+            &sess.session_id,
+            "management",
+            "mgmt_cli",
+            &grok_exp_inst,
+            "op_1201_saved_grok",
+            TaskKind::ManagementSend,
+            ResultMode::AutoResult,
+            Some("grok"),
+            false,
+            0x36,
+            t0 + 103,
+        );
+        let saved_out = store
+            .commit_auto_result(
+                &saved_grok_id,
+                AutoResultKind::FinalAnswer,
+                Some("already saved"),
+                r#"{"source":"grok_chat_history_jsonl"}"#,
+                t0 + 200,
+            )
+            .unwrap();
+        assert!(matches!(saved_out, AutoResultCommitOutcome::CommittedNew { .. }));
+
+        let cands = store.list_open_auto_result_candidates(t0).unwrap();
+        let cand_ids: Vec<String> = cands.into_iter().map(|c| c.ask_id).collect();
+        assert_eq!(cand_ids, expected_ids);
+        assert!(!cand_ids.contains(&grok_exp_id));
+        assert!(!cand_ids.contains(&dsh_exp_id));
+        assert!(!cand_ids.contains(&unsupported_id));
+        assert!(!cand_ids.contains(&saved_grok_id));
+    }
+
+    #[test]
+    fn commit_auto_result_no_output_keeps_completed_at_none_and_active_until_explicit_reply() {
+        use patmat_core::identity::Incarnation;
+
+        let (_dir, mut store, sess, parent, t0) = setup_results_test_store();
+
+        // A. Main Agent (`turn.is_none()`) NoOutput -> completed_at == None, stays active,
+        //    and subsequent explicit reply sets completed_at.
+        let main_grok = seed_target_instance(
+            &mut store,
+            &sess.session_id,
+            "w1:p2",
+            "grok",
+            "grok-main",
+            0x40,
+            t0,
+        );
+        let main_ask = seed_delivered_ask(
+            &mut store,
+            &sess.session_id,
+            "management",
+            "mgmt_cli",
+            &main_grok,
+            "op_1202_main_no",
+            TaskKind::ManagementSend,
+            ResultMode::AutoResult,
+            Some("grok"),
+            true,
+            0x41,
+            t0 + 10,
+        );
+
+        let no_out_ts = t0 + 50;
+        let committed = store
+            .commit_auto_result(
+                &main_ask,
+                AutoResultKind::NoOutput,
+                None,
+                r#"{"source":"grok_chat_history_jsonl","match_kind":"turn_ended_no_output"}"#,
+                no_out_ts,
+            )
+            .unwrap();
+        let rec = match committed {
+            AutoResultCommitOutcome::CommittedNew {
+                record,
+                closed_turn,
+                notify_agent,
+            } => {
+                assert!(closed_turn.is_none());
+                assert!(!notify_agent);
+                *record
+            }
+            other => panic!("expected CommittedNew, got {other:?}"),
+        };
+        let meta = rec.task_meta.as_ref().expect("task_meta");
+        assert_eq!(meta.completed_at, None);
+        assert_eq!(meta.auto_result_saved_at, Some(no_out_ts));
+        assert_eq!(meta.result_availability, ResultAvailability::NoOutput);
+        assert_eq!(meta.result_source, ResultSource::AutoTranscript);
+        assert_eq!(meta.auto_result_kind, Some(AutoResultKind::NoOutput));
+
+        // Still visible as active delivered ask on the target instance and in task history!
+        let active = store
+            .get_active_delivered_ask_for_instance(&main_grok.instance_id)
+            .unwrap()
+            .expect("NoOutput ask must remain active until explicit reply");
+        assert_eq!(active.ask_id, main_ask);
+
+        let (rows, _) = store
+            .list_task_history(
+                &TaskHistoryFilter {
+                    limit: 20,
+                    ..Default::default()
+                },
+                t0 + 60,
+            )
+            .unwrap();
+        let row = rows.iter().find(|r| r.id == main_ask).unwrap();
+        assert_eq!(row.completed_at, None);
+        assert_eq!(row.result_availability.as_deref(), Some("no_output"));
+
+        // Must NOT be re-returned as an unsaved auto-result candidate.
+        assert!(
+            store
+                .list_open_auto_result_candidates(t0)
+                .unwrap()
+                .iter()
+                .all(|c| c.ask_id != main_ask)
+        );
+
+        // Subsequent explicit reply sets `completed_at` and closes the active ask.
+        let reply_ts = t0 + 100;
+        let reply_res = store
+            .commit_reply(&crate::CommitReplyParams {
+                operation_id: "op_1202_main_reply",
+                ask_id: &main_ask,
+                canonical_args: b"explicit reply",
+                caller_inst: &main_grok,
+                caller_by_address: "grok-main@w1:p2",
+                explicit_target: None,
+                live_roster: &[],
+                kind: ReplyKind::Answer,
+                body: "Explicit answer after no_output",
+                now_ms: reply_ts,
+            })
+            .unwrap();
+        let replied = match reply_res {
+            crate::ReplyCommitOutcome::Committed(rec) => *rec,
+            other => panic!("expected Committed reply, got {other:?}"),
+        };
+        let meta_after = replied.task_meta.as_ref().unwrap();
+        assert_eq!(meta_after.completed_at, Some(reply_ts));
+        assert_eq!(meta_after.auto_result_saved_at, Some(no_out_ts));
+        assert!(
+            store
+                .get_active_delivered_ask_for_instance(&main_grok.instance_id)
+                .unwrap()
+                .is_none()
+        );
+
+        // B. Managed Sub-Agent (`turn.is_some()`) NoOutput -> awaiting_reply + completed_at == None,
+        //    and subsequent explicit reply sets completed_at & closes the turn.
+        let sp_op = "op_1202_spawn_dsh";
+        store
+            .reserve_operation(sp_op, &parent.instance_id, "spawn", b"{}", t0 + 110)
+            .unwrap();
+        let (child_dsh, _) = store
+            .commit_spawn_child(
+                &parent.instance_id,
+                &sess.session_id,
+                "w1:p3",
+                "dsh",
+                &Incarnation {
+                    kind: "dsh_acp_session".into(),
+                    value: "dsh-sess-1202".into(),
+                    source: "patmat:dsh_acp".into(),
+                },
+                Some("dsh-worker"),
+                sp_op,
+                Some("tab-3"),
+                t0 + 111,
+                || [0x42u8; 16],
+                |_| r#"{"ok":true}"#.into(),
+            )
+            .unwrap();
+        let sub_ask = seed_delivered_ask(
+            &mut store,
+            &sess.session_id,
+            "agent",
+            &parent.instance_id,
+            &child_dsh,
+            "op_1202_sub_no",
+            TaskKind::ParentChildAsk,
+            ResultMode::AutoResult,
+            Some("dsh"),
+            false,
+            0x43,
+            t0 + 120,
+        );
+        let sub_no_ts = t0 + 150;
+        let sub_committed = store
+            .commit_auto_result(
+                &sub_ask,
+                AutoResultKind::NoOutput,
+                None,
+                r#"{"source":"dsh_acp_events","match_kind":"acp_end_turn_no_output"}"#,
+                sub_no_ts,
+            )
+            .unwrap();
+        let sub_rec = match sub_committed {
+            AutoResultCommitOutcome::CommittedNew {
+                record,
+                closed_turn,
+                ..
+            } => {
+                assert!(closed_turn.is_none());
+                *record
+            }
+            other => panic!("expected CommittedNew for sub-agent, got {other:?}"),
+        };
+        assert_eq!(sub_rec.turn_state, Some(ManagedTurnState::AwaitingReply));
+        let sub_meta = sub_rec.task_meta.as_ref().unwrap();
+        assert_eq!(sub_meta.completed_at, None);
+        assert_eq!(sub_meta.auto_result_saved_at, Some(sub_no_ts));
+        assert_eq!(sub_meta.result_availability, ResultAvailability::NoOutput);
+        assert_eq!(sub_meta.result_source, ResultSource::AutoTranscript);
+
+        let sub_reply_ts = t0 + 180;
+        let sub_reply = store
+            .commit_reply(&crate::CommitReplyParams {
+                operation_id: "op_1202_sub_reply",
+                ask_id: &sub_ask,
+                canonical_args: b"sub explicit reply",
+                caller_inst: &child_dsh,
+                caller_by_address: "dsh-worker@w1:p3",
+                explicit_target: None,
+                live_roster: &[],
+                kind: ReplyKind::Answer,
+                body: "Sub explicit answer",
+                now_ms: sub_reply_ts,
+            })
+            .unwrap();
+        let sub_after = match sub_reply {
+            crate::ReplyCommitOutcome::Committed(rec) => *rec,
+            other => panic!("expected Committed sub reply, got {other:?}"),
+        };
+        assert_eq!(sub_after.turn_state, Some(ManagedTurnState::Closed));
+        assert_eq!(
+            sub_after.task_meta.as_ref().unwrap().completed_at,
+            Some(sub_reply_ts)
+        );
+
+        // C. Terminal auto-result kinds STILL set `completed_at = Some(now_ms)`.
+        for (idx, kind) in [
+            AutoResultKind::FinalAnswer,
+            AutoResultKind::Clarification,
+            AutoResultKind::Failed,
+            AutoResultKind::Interrupted,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let ask_id = seed_delivered_ask(
+                &mut store,
+                &sess.session_id,
+                "management",
+                "mgmt_cli",
+                &main_grok,
+                &format!("op_1202_term_{idx}"),
+                TaskKind::ManagementSend,
+                ResultMode::AutoResult,
+                Some("grok"),
+                false,
+                0x50 + idx as u8,
+                t0 + 200 + idx as i64,
+            );
+            let done_ts = t0 + 300 + idx as i64;
+            let body = match kind {
+                AutoResultKind::Interrupted => None,
+                _ => Some("done"),
+            };
+            let out = store
+                .commit_auto_result(
+                    &ask_id,
+                    *kind,
+                    body,
+                    r#"{"source":"grok_chat_history_jsonl"}"#,
+                    done_ts,
+                )
+                .unwrap();
+            let rec = match out {
+                AutoResultCommitOutcome::CommittedNew { record, .. } => *record,
+                other => panic!("expected CommittedNew for {kind:?}, got {other:?}"),
+            };
+            assert_eq!(
+                rec.task_meta.as_ref().unwrap().completed_at,
+                Some(done_ts),
+                "terminal kind {kind:?} must record completed_at"
+            );
+        }
+    }
+
+    #[test]
+    fn get_active_delivered_ask_enforces_positive_delivery_queue_state_allowlist() {
+        let (_dir, mut store, sess, _parent, t0) = setup_results_test_store();
+
+        // 1. Direct delivery with NO delivery_queue row (`dq.message_id IS NULL`) -> included.
+        let inst_direct = seed_target_instance(
+            &mut store,
+            &sess.session_id,
+            "w1:p20",
+            "codex",
+            "direct",
+            0x60,
+            t0,
+        );
+        let direct_id = seed_delivered_ask(
+            &mut store,
+            &sess.session_id,
+            "management",
+            "mgmt_cli",
+            &inst_direct,
+            "op_1203_direct",
+            TaskKind::ManagementSend,
+            ResultMode::AutoResult,
+            Some("codex"),
+            false,
+            0x61,
+            t0 + 10,
+        );
+        assert_eq!(
+            store
+                .get_active_delivered_ask_for_instance(&inst_direct.instance_id)
+                .unwrap()
+                .map(|a| a.ask_id),
+            Some(direct_id.clone())
+        );
+
+        // 2. Every real `delivery_queue.state` in schema v4 AND schema v3 SQL branches.
+        let states = [
+            ("delivered", "delivered", true),
+            ("delivery_unknown", "unknown", true),
+            ("queued", "delivered", false),
+            ("sending", "delivered", false),
+            ("failed", "delivered", false),
+            ("cancelled", "delivered", false),
+            ("replaced", "delivered", false),
+            ("ended_target_gone", "delivered", false),
+            ("ended_target_gone", "unknown", false),
+        ];
+
+        for (idx, (dq_state, deliv_state, expect_active)) in states.iter().enumerate() {
+            let inst = seed_target_instance(
+                &mut store,
+                &sess.session_id,
+                &format!("w1:p{}", 30 + idx),
+                "grok",
+                &format!("qstate-{idx}"),
+                0x70 + idx as u8,
+                t0,
+            );
+            let ask_id = seed_delivered_ask(
+                &mut store,
+                &sess.session_id,
+                "management",
+                "mgmt_cli",
+                &inst,
+                &format!("op_1203_state_{idx}"),
+                TaskKind::ManagementSend,
+                ResultMode::AutoResult,
+                Some("grok"),
+                true,
+                0x80 + idx as u8,
+                t0 + 20 + idx as i64,
+            );
+            store
+                .conn
+                .execute(
+                    "UPDATE deliveries SET state = ?1 WHERE message_id = ?2",
+                    params![deliv_state, ask_id],
+                )
+                .unwrap();
+            store
+                .conn
+                .execute(
+                    "UPDATE delivery_queue SET state = ?1 WHERE message_id = ?2",
+                    params![dq_state, ask_id],
+                )
+                .unwrap();
+
+            // Check v4+ branch.
+            let got_v4 = store
+                .get_active_delivered_ask_for_instance(&inst.instance_id)
+                .unwrap()
+                .map(|a| a.ask_id);
+            let expected = expect_active.then_some(ask_id.clone());
+            assert_eq!(
+                got_v4, expected,
+                "v4 active check mismatch for dq.state={dq_state}, d.state={deliv_state}"
+            );
+
+            // Check v3 branch explicitly as well.
+            let orig_ver = store.schema_version;
+            store.schema_version = 3;
+            let got_v3 = store
+                .get_active_delivered_ask_for_instance(&inst.instance_id)
+                .unwrap()
+                .map(|a| a.ask_id);
+            store.schema_version = orig_ver;
+            assert_eq!(
+                got_v3, expected,
+                "v3 active check mismatch for dq.state={dq_state}, d.state={deliv_state}"
+            );
+        }
     }
 }
