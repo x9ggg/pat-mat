@@ -45,9 +45,10 @@ use crate::install::plan::plan_install;
 use crate::install::plan::{
     ConflictItem, DefaultUninstallWorkImpactProvider, ExecutionPlan, InstallEnv,
     InstallPlanOptions, LeftInPlaceEntry, PlannedOp, UninstallPlanOptions,
-    UninstallWorkImpactProvider, ValidationKind, inspect_active_work_with_cutoff,
-    inspect_personal_data_for_uninstall, plan_install_with_options, plan_uninstall_with_provider,
-    render_left_in_place_lines, resolve_matching_live_daemon_paths,
+    UninstallWorkImpactProvider, ValidationKind, WindowsLoginItemInstallOp,
+    inspect_active_work_with_cutoff, inspect_personal_data_for_uninstall,
+    plan_install_with_options, plan_uninstall_with_provider, render_left_in_place_lines,
+    resolve_matching_live_daemon_paths, windows_login_item_left_in_place,
 };
 use crate::paths::effective_uid;
 use crate::service::QueueResumeGateStore;
@@ -754,127 +755,6 @@ fn run_install_or_uninstall(mode: &str, args: &[String]) -> i32 {
 
     match apply_execution_plan(&env, exec_plan, None) {
         Ok(mut res) => {
-            #[cfg(windows)]
-            {
-                let exe_path = env
-                    .binary_path
-                    .as_deref()
-                    .unwrap_or(env.shim_path.as_path());
-                let svc_dir_override = {
-                    #[cfg(feature = "test-support")]
-                    {
-                        if std::env::var("PATMAT_TEST_MODE").as_deref() == Ok("1") {
-                            std::env::var("PATMAT_SERVICE_DIR")
-                                .ok()
-                                .filter(|s| !s.trim().is_empty())
-                                .map(PathBuf::from)
-                        } else {
-                            None
-                        }
-                    }
-                    #[cfg(not(feature = "test-support"))]
-                    {
-                        None::<PathBuf>
-                    }
-                };
-                let unit_path = patmat::service_windows::resolve_windows_login_unit_path(
-                    &env.home,
-                    svc_dir_override.as_deref(),
-                );
-                if mode == "install" && parsed.include_login_autostart {
-                    let exe_str = exe_path.to_string_lossy();
-                    match patmat::service_windows::install_windows_login_item(
-                        &unit_path,
-                        &env.repo_root,
-                        &exe_str,
-                        true,
-                    ) {
-                        Ok(install_res) => {
-                            res.output_lines.push(format!(
-                                "  autostart  registered Windows per-user login item {} (install_id={})",
-                                install_res.unit_path.display(),
-                                install_res.install_id
-                            ));
-                            res.applied_steps.push(AppliedStep {
-                                step: "service:windows_login_item".to_string(),
-                                action: "write_windows_login_item".to_string(),
-                                path: install_res.unit_path.to_string_lossy().into_owned(),
-                                real_target: Some(exe_path.to_string_lossy().into_owned()),
-                                backup_path: None,
-                                restore_hint: format!(
-                                    "del /f /q \"{}\"",
-                                    install_res.unit_path.display()
-                                ),
-                            });
-                        }
-                        Err(err) => {
-                            res.warnings.push(format!(
-                                "failed to register Windows login startup item at {}: {}",
-                                unit_path.display(),
-                                err.message
-                            ));
-                        }
-                    }
-                } else if mode == "uninstall" {
-                    match patmat::service_windows::uninstall_windows_login_item_selective(
-                        &unit_path,
-                        &env.repo_root,
-                        exe_path,
-                        None,
-                    ) {
-                        Ok(patmat::service_windows::WindowsLoginItemRemovalDecision::RemoveOwned { .. }) => {
-                            res.output_lines.push(format!(
-                                "  removed    Windows per-user login startup item {}",
-                                unit_path.display()
-                            ));
-                            res.applied_steps.push(AppliedStep {
-                                step: "service:windows_login_item".to_string(),
-                                action: "remove_windows_login_item".to_string(),
-                                path: unit_path.to_string_lossy().into_owned(),
-                                real_target: None,
-                                backup_path: None,
-                                restore_hint: "Re-run `patmat install` to recreate the login item."
-                                    .to_string(),
-                            });
-                        }
-                        Ok(patmat::service_windows::WindowsLoginItemRemovalDecision::NotPresent) => {}
-                        Ok(
-                            patmat::service_windows::WindowsLoginItemRemovalDecision::PreserveForeignOrModified {
-                                reason,
-                            },
-                        ) => {
-                            res.left_in_place.push(LeftInPlaceEntry {
-                                id: "service:windows_login_item".to_string(),
-                                path: unit_path.to_string_lossy().into_owned(),
-                                reason,
-                            });
-                        }
-                        Err(err) => {
-                            res.warnings.push(format!(
-                                "could not inspect Windows login startup item at {}: {}",
-                                unit_path.display(),
-                                err.message
-                            ));
-                        }
-                    }
-                    let in_isolated_test = {
-                        #[cfg(feature = "test-support")]
-                        {
-                            std::env::var("PATMAT_TEST_MODE").as_deref() == Ok("1")
-                        }
-                        #[cfg(not(feature = "test-support"))]
-                        {
-                            false
-                        }
-                    };
-                    if !in_isolated_test {
-                        let _ = patmat::service_windows::cleanup_owned_hkcu_run_value(
-                            &env.repo_root,
-                            exe_path,
-                        );
-                    }
-                }
-            }
             if mode == "install" && parsed.pause_old_queue {
                 let state_dir_regular = fs::symlink_metadata(&env.patmat_state_dir)
                     .map(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
@@ -925,17 +805,21 @@ fn run_install_or_uninstall(mode: &str, args: &[String]) -> i32 {
                         "warnings": res.warnings,
                     })
                 } else {
+                    let mut data = json!({
+                        "mode": mode,
+                        "dry_run": false,
+                        "backup_dir": res.backup_dir,
+                        "backups": res.backups,
+                        "manifest_path": res.manifest_path,
+                        "applied_steps": res.applied_steps,
+                        "plan": res.plan,
+                    });
+                    if !res.left_in_place.is_empty() {
+                        data["left_in_place"] = json!(res.left_in_place);
+                    }
                     json!({
                         "ok": true,
-                        "data": {
-                            "mode": mode,
-                            "dry_run": false,
-                            "backup_dir": res.backup_dir,
-                            "backups": res.backups,
-                            "manifest_path": res.manifest_path,
-                            "applied_steps": res.applied_steps,
-                            "plan": res.plan,
-                        },
+                        "data": data,
                         "warnings": res.warnings,
                     })
                 };
@@ -1028,6 +912,7 @@ pub fn apply_execution_plan(
     let mut applied_steps: Vec<AppliedStep> = Vec::new();
     let mut output_lines: Vec<String> = Vec::new();
     let mut purged_paths: Vec<String> = Vec::new();
+    let mut preserved_left_in_place: Vec<LeftInPlaceEntry> = Vec::new();
 
     let mut manifest = match exec_plan.existing_manifest {
         Some(mut m) => {
@@ -1374,7 +1259,7 @@ pub fn apply_execution_plan(
                         output_lines,
                     ));
                 }
-                if let Err(e) = fs::remove_file(link_path) {
+                if let Err(e) = remove_symlink_path(link_path) {
                     return Err(build_failure(
                         env,
                         &mode,
@@ -2373,6 +2258,699 @@ pub fn apply_execution_plan(
                 }
             }
 
+            PlannedOp::CopySkillFile {
+                id,
+                cli_header,
+                skill_dir,
+                src_path,
+                snapshot,
+                new_bytes,
+                changed,
+                preserve_user_modified,
+                preserve_reason,
+                track_in_manifest,
+                shared_skill_dir,
+            } => {
+                ensure_header(
+                    cli_header,
+                    &mut current_header,
+                    &mut printed_patmat_command_header,
+                    &mut output_lines,
+                );
+                if *preserve_user_modified {
+                    let msg = preserve_reason.as_deref().unwrap_or(
+                        "existing user skill file/directory preserved untouched",
+                    );
+                    output_lines.push(format!("  skipped    {msg}"));
+                    continue;
+                }
+                if !*changed {
+                    output_lines.push(format!("  ready      {}", snapshot.logical_path.display()));
+                    if *track_in_manifest {
+                        match manifest.find_entry(id).cloned() {
+                            Some(p)
+                                if !manifest_entry_matches(
+                                    &p,
+                                    EntryKind::CopiedFile,
+                                    &snapshot.logical_path,
+                                ) => {}
+                            prev => {
+                                let (own, sha, pre, bak) = match prev {
+                                    Some(p) => (
+                                        p.ownership,
+                                        p.content_sha256,
+                                        p.preexisting,
+                                        p.backup_path,
+                                    ),
+                                    None => (
+                                        EntryOwnership::Preexisting,
+                                        None,
+                                        true,
+                                        None,
+                                    ),
+                                };
+                                manifest.upsert_entry(ManifestEntry {
+                                    id: id.clone(),
+                                    kind: EntryKind::CopiedFile,
+                                    component: "skill".to_string(),
+                                    path: snapshot.logical_path.to_string_lossy().into_owned(),
+                                    target: Some(src_path.to_string_lossy().into_owned()),
+                                    ownership: own,
+                                    managed_section: None,
+                                    content_sha256: sha,
+                                    section_sha256: None,
+                                    preexisting: pre,
+                                    backup_path: bak,
+                                    updated_at: now_rfc.clone(),
+                                });
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                // Shared `.agents/skills/pat-mat/SKILL.md` (codex + agy): if an earlier sibling op
+                // in this same install run already wrote the exact target bytes, record ownership
+                // idempotently without tripping concurrent-change detection.
+                if *shared_skill_dir
+                    && !snapshot.existed
+                    && fs::read(&snapshot.logical_path).ok().as_deref() == Some(new_bytes.as_slice())
+                {
+                    let new_sha = crate::install::config::sha256_hex(new_bytes);
+                    output_lines.push(format!("  ready      {}", snapshot.logical_path.display()));
+                    manifest.upsert_entry(ManifestEntry {
+                        id: id.clone(),
+                        kind: EntryKind::CopiedFile,
+                        component: "skill".to_string(),
+                        path: snapshot.logical_path.to_string_lossy().into_owned(),
+                        target: Some(src_path.to_string_lossy().into_owned()),
+                        ownership: EntryOwnership::Created,
+                        managed_section: None,
+                        content_sha256: Some(new_sha),
+                        section_sha256: None,
+                        preexisting: false,
+                        backup_path: None,
+                        updated_at: now_rfc.clone(),
+                    });
+                    continue;
+                }
+
+                if let Ok(dmeta) = fs::symlink_metadata(skill_dir) {
+                    let unsafe_dir = dmeta.file_type().is_symlink()
+                        || !dmeta.file_type().is_dir()
+                        || is_windows_reparse_point_meta(&dmeta);
+                    if unsafe_dir {
+                        return Err(build_failure(
+                            env,
+                            &mode,
+                            id,
+                            Some(skill_dir),
+                            format!(
+                                "refusing to write skill into symlink, reparse point, or non-directory {}",
+                                skill_dir.display()
+                            ),
+                            &backups,
+                            &applied_steps,
+                            pending_after(),
+                            &mut manifest,
+                            is_install,
+                            output_lines,
+                        ));
+                    }
+                } else if let Err(e) = fs::create_dir_all(skill_dir) {
+                    return Err(build_failure(
+                        env,
+                        &mode,
+                        id,
+                        Some(skill_dir),
+                        format!("failed to create skill dir {}: {e}", skill_dir.display()),
+                        &backups,
+                        &applied_steps,
+                        pending_after(),
+                        &mut manifest,
+                        is_install,
+                        output_lines,
+                    ));
+                }
+
+                let bak_rec = if snapshot.existed {
+                    match backups.backup_snapshot(snapshot, &format!("skill-{id}")) {
+                        Ok(r) => Some(r),
+                        Err(e) => {
+                            return Err(build_failure(
+                                env,
+                                &mode,
+                                id,
+                                Some(&snapshot.logical_path),
+                                format!("backup failed before skill copy: {e}"),
+                                &backups,
+                                &applied_steps,
+                                pending_after(),
+                                &mut manifest,
+                                is_install,
+                                output_lines,
+                            ));
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(ref mut hook) = before_write_hook {
+                    hook(&snapshot.logical_path);
+                }
+
+                let verified = match atomic_write_verified(snapshot, new_bytes, 0o644, |readback| {
+                    validate_written_bytes(readback, ValidationKind::Utf8Markdown)
+                }) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return Err(build_failure(
+                            env,
+                            &mode,
+                            id,
+                            Some(&snapshot.logical_path),
+                            e.to_string(),
+                            &backups,
+                            &applied_steps,
+                            pending_after(),
+                            &mut manifest,
+                            is_install,
+                            output_lines,
+                        ));
+                    }
+                };
+
+                let (restore_hint, bak_path) = if let Some(ref b) = bak_rec {
+                    (
+                        format!(
+                            "cp \"{}\" \"{}\"",
+                            b.backup_path,
+                            verified.real_target.display()
+                        ),
+                        Some(b.backup_path.clone()),
+                    )
+                } else {
+                    (
+                        format!("rm -f \"{}\"", verified.real_target.display()),
+                        None,
+                    )
+                };
+
+                output_lines.push(format!(
+                    "  copied     {} -> {}",
+                    src_path.display(),
+                    snapshot.logical_path.display()
+                ));
+                applied_steps.push(AppliedStep {
+                    step: id.clone(),
+                    action: if snapshot.existed {
+                        "update_skill_file".to_string()
+                    } else {
+                        "copy_skill_file".to_string()
+                    },
+                    path: snapshot.logical_path.to_string_lossy().into_owned(),
+                    real_target: Some(verified.real_target.to_string_lossy().into_owned()),
+                    backup_path: bak_path.clone(),
+                    restore_hint,
+                });
+
+                let prev_own = manifest
+                    .find_entry(id)
+                    .filter(|e| {
+                        manifest_entry_matches(e, EntryKind::CopiedFile, &snapshot.logical_path)
+                    })
+                    .map(|e| e.ownership);
+                let ownership = match prev_own {
+                    Some(EntryOwnership::Created) => EntryOwnership::Created,
+                    _ if !snapshot.existed => EntryOwnership::Created,
+                    _ => EntryOwnership::Modified,
+                };
+                manifest.upsert_entry(ManifestEntry {
+                    id: id.clone(),
+                    kind: EntryKind::CopiedFile,
+                    component: "skill".to_string(),
+                    path: snapshot.logical_path.to_string_lossy().into_owned(),
+                    target: Some(src_path.to_string_lossy().into_owned()),
+                    ownership,
+                    managed_section: None,
+                    content_sha256: Some(verified.new_sha256),
+                    section_sha256: None,
+                    preexisting: snapshot.existed,
+                    backup_path: bak_path,
+                    updated_at: now_rfc.clone(),
+                });
+            }
+
+            PlannedOp::RemoveSkillFile {
+                id,
+                cli_header,
+                skill_dir,
+                snapshot,
+                owned_and_unmodified,
+                preserve_reason,
+            } => {
+                ensure_header(
+                    cli_header,
+                    &mut current_header,
+                    &mut printed_patmat_command_header,
+                    &mut output_lines,
+                );
+                if !*owned_and_unmodified {
+                    let reason = preserve_reason
+                        .as_deref()
+                        .unwrap_or("was modified by user since install; left unchanged");
+                    output_lines.push(format!(
+                        "  skipped    {} {reason}",
+                        snapshot.logical_path.display()
+                    ));
+                    continue;
+                }
+                if let Err(e) = verify_no_concurrent_change(snapshot) {
+                    return Err(build_failure(
+                        env,
+                        &mode,
+                        id,
+                        Some(&snapshot.logical_path),
+                        e.to_string(),
+                        &backups,
+                        &applied_steps,
+                        pending_after(),
+                        &mut manifest,
+                        is_install,
+                        output_lines,
+                    ));
+                }
+                let bak_rec = match backups.backup_snapshot(snapshot, &format!("skill-{id}")) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return Err(build_failure(
+                            env,
+                            &mode,
+                            id,
+                            Some(&snapshot.logical_path),
+                            format!("backup failed before skill removal: {e}"),
+                            &backups,
+                            &applied_steps,
+                            pending_after(),
+                            &mut manifest,
+                            is_install,
+                            output_lines,
+                        ));
+                    }
+                };
+                if let Some(ref mut hook) = before_write_hook {
+                    hook(&snapshot.logical_path);
+                }
+                if let Err(e) = verify_no_concurrent_change(snapshot) {
+                    return Err(build_failure(
+                        env,
+                        &mode,
+                        id,
+                        Some(&snapshot.logical_path),
+                        e.to_string(),
+                        &backups,
+                        &applied_steps,
+                        pending_after(),
+                        &mut manifest,
+                        is_install,
+                        output_lines,
+                    ));
+                }
+                if let Err(e) = fs::remove_file(&snapshot.logical_path) {
+                    return Err(build_failure(
+                        env,
+                        &mode,
+                        id,
+                        Some(&snapshot.logical_path),
+                        format!(
+                            "failed to remove {}: {e}",
+                            snapshot.logical_path.display()
+                        ),
+                        &backups,
+                        &applied_steps,
+                        pending_after(),
+                        &mut manifest,
+                        is_install,
+                        output_lines,
+                    ));
+                }
+                output_lines.push(format!("  removed    {}", snapshot.logical_path.display()));
+                applied_steps.push(AppliedStep {
+                    step: id.clone(),
+                    action: "remove_skill_file".to_string(),
+                    path: snapshot.logical_path.to_string_lossy().into_owned(),
+                    real_target: Some(snapshot.real_target.to_string_lossy().into_owned()),
+                    backup_path: Some(bak_rec.backup_path.clone()),
+                    restore_hint: format!(
+                        "cp \"{}\" \"{}\"",
+                        bak_rec.backup_path,
+                        snapshot.logical_path.display()
+                    ),
+                });
+                manifest.remove_entry(id);
+                if skill_dir.ends_with(".agents/skills/pat-mat") {
+                    manifest.remove_entry("skill:codex");
+                    manifest.remove_entry("skill:agy");
+                }
+                if skill_dir.is_dir()
+                    && fs::read_dir(skill_dir)
+                        .map(|mut rd| rd.next().is_none())
+                        .unwrap_or(false)
+                {
+                    let _ = fs::remove_dir(skill_dir);
+                }
+            }
+
+            PlannedOp::InstallWindowsLoginItem {
+                id,
+                unit_path,
+                install_root,
+                executable_path,
+                action,
+            } => {
+                ensure_header(
+                    &Some("Windows login startup item".to_string()),
+                    &mut current_header,
+                    &mut printed_patmat_command_header,
+                    &mut output_lines,
+                );
+                match action {
+                    WindowsLoginItemInstallOp::WriteEnabled {
+                        expected_prev_sha256,
+                        adopted_legacy,
+                    } => {
+                        if let Some(exp_sha) = expected_prev_sha256 {
+                            let cur_sha = fs::read(unit_path)
+                                .ok()
+                                .map(|b| crate::install::config::sha256_hex(&b));
+                            if cur_sha.as_deref() != Some(exp_sha.as_str()) {
+                                let reason = format!(
+                                    "{} changed concurrently before Windows login item update; preserved unchanged",
+                                    unit_path.display()
+                                );
+                                output_lines.push(format!("  preserved  {reason}"));
+                                preserved_left_in_place.push(windows_login_item_left_in_place(
+                                    unit_path,
+                                    reason.clone(),
+                                ));
+                                exec_plan.plan.conflicts.push(ConflictItem {
+                                    component: "service".to_string(),
+                                    kind: "user_modified_login_item".to_string(),
+                                    severity: "warn".to_string(),
+                                    path: Some(unit_path.to_string_lossy().into_owned()),
+                                    actual_source: Some(unit_path.to_string_lossy().into_owned()),
+                                    actual_version: None,
+                                    expected_source: Some(executable_path.clone()),
+                                    expected_version: Some(VERSION.to_string()),
+                                    message: reason,
+                                    next_step: Some(format!(
+                                        "Inspect {} or remove it and rerun `patmat install`.",
+                                        unit_path.display()
+                                    )),
+                                });
+                                continue;
+                            }
+                        }
+                        if let Some(ref mut hook) = before_write_hook {
+                            hook(unit_path);
+                        }
+                        match patmat::service_windows::install_windows_login_item(
+                            unit_path,
+                            install_root,
+                            executable_path,
+                            true,
+                        ) {
+                            Ok(install_res) => {
+                                output_lines.push(format!(
+                                    "  autostart  registered Windows per-user login item {} (install_id={})",
+                                    install_res.unit_path.display(),
+                                    install_res.install_id
+                                ));
+                                applied_steps.push(AppliedStep {
+                                    step: id.clone(),
+                                    action: if install_res.created_new {
+                                        "create_windows_login_item".to_string()
+                                    } else {
+                                        "update_windows_login_item".to_string()
+                                    },
+                                    path: install_res.unit_path.to_string_lossy().into_owned(),
+                                    real_target: Some(executable_path.clone()),
+                                    backup_path: None,
+                                    restore_hint: format!(
+                                        "del /f /q \"{}\"",
+                                        install_res.unit_path.display()
+                                    ),
+                                });
+                                let prev_own = manifest
+                                    .find_entry(id)
+                                    .filter(|e| {
+                                        manifest_entry_matches(
+                                            e,
+                                            EntryKind::ServiceUnit,
+                                            unit_path,
+                                        )
+                                    })
+                                    .map(|e| e.ownership);
+                                let ownership = match prev_own {
+                                    Some(EntryOwnership::Created) => EntryOwnership::Created,
+                                    _ if install_res.created_new || *adopted_legacy => {
+                                        EntryOwnership::Created
+                                    }
+                                    _ => EntryOwnership::Modified,
+                                };
+                                manifest.upsert_entry(ManifestEntry {
+                                    id: id.clone(),
+                                    kind: EntryKind::ServiceUnit,
+                                    component: "service".to_string(),
+                                    path: install_res.unit_path.to_string_lossy().into_owned(),
+                                    target: Some(executable_path.clone()),
+                                    ownership,
+                                    managed_section: None,
+                                    content_sha256: Some(install_res.content_sha256),
+                                    section_sha256: None,
+                                    preexisting: false,
+                                    backup_path: None,
+                                    updated_at: now_rfc.clone(),
+                                });
+                            }
+                            Err(err) => {
+                                return Err(build_failure(
+                                    env,
+                                    &mode,
+                                    id,
+                                    Some(unit_path),
+                                    format!(
+                                        "failed to register Windows login startup item: {}",
+                                        err.message
+                                    ),
+                                    &backups,
+                                    &applied_steps,
+                                    pending_after(),
+                                    &mut manifest,
+                                    is_install,
+                                    output_lines,
+                                ));
+                            }
+                        }
+                    }
+                    WindowsLoginItemInstallOp::RemoveOwnedDisabled {
+                        recorded_sha256,
+                        expected_executable,
+                    } => {
+                        match patmat::service_windows::uninstall_windows_login_item_selective(
+                            unit_path,
+                            install_root,
+                            expected_executable,
+                            recorded_sha256.as_deref(),
+                        ) {
+                            Ok(
+                                patmat::service_windows::WindowsLoginItemRemovalDecision::RemoveOwned {
+                                    ..
+                                },
+                            ) => {
+                                output_lines.push(format!(
+                                    "  disabled   removed owned Windows per-user login item {} (--no-login-autostart)",
+                                    unit_path.display()
+                                ));
+                                applied_steps.push(AppliedStep {
+                                    step: id.clone(),
+                                    action: "remove_windows_login_item".to_string(),
+                                    path: unit_path.to_string_lossy().into_owned(),
+                                    real_target: None,
+                                    backup_path: None,
+                                    restore_hint:
+                                        "Re-run `patmat install` without `--no-login-autostart` to recreate the login item."
+                                            .to_string(),
+                                });
+                                manifest.remove_entry(id);
+                                maybe_cleanup_windows_hkcu_run_value(
+                                    install_root,
+                                    expected_executable,
+                                    &mut exec_plan.plan.conflicts,
+                                    &mut output_lines,
+                                );
+                            }
+                            Ok(
+                                patmat::service_windows::WindowsLoginItemRemovalDecision::NotPresent,
+                            ) => {
+                                manifest.remove_entry(id);
+                                output_lines.push(
+                                    "  ready      Windows login auto-start disabled (--no-login-autostart)"
+                                        .to_string(),
+                                );
+                            }
+                            Ok(
+                                patmat::service_windows::WindowsLoginItemRemovalDecision::PreserveForeignOrModified {
+                                    reason,
+                                },
+                            ) => {
+                                output_lines.push(format!("  preserved  {reason}"));
+                                preserved_left_in_place.push(windows_login_item_left_in_place(
+                                    unit_path,
+                                    reason.clone(),
+                                ));
+                                exec_plan.plan.conflicts.push(ConflictItem {
+                                    component: "service".to_string(),
+                                    kind: "user_modified_login_item".to_string(),
+                                    severity: "warn".to_string(),
+                                    path: Some(unit_path.to_string_lossy().into_owned()),
+                                    actual_source: Some(unit_path.to_string_lossy().into_owned()),
+                                    actual_version: None,
+                                    expected_source: Some(
+                                        expected_executable.to_string_lossy().into_owned(),
+                                    ),
+                                    expected_version: Some(VERSION.to_string()),
+                                    message: reason,
+                                    next_step: Some(format!(
+                                        "Inspect {} or remove it manually to disable login auto-start.",
+                                        unit_path.display()
+                                    )),
+                                });
+                            }
+                            Err(err) => {
+                                return Err(build_failure(
+                                    env,
+                                    &mode,
+                                    id,
+                                    Some(unit_path),
+                                    format!(
+                                        "failed to remove Windows login startup item under --no-login-autostart: {}",
+                                        err.message
+                                    ),
+                                    &backups,
+                                    &applied_steps,
+                                    pending_after(),
+                                    &mut manifest,
+                                    is_install,
+                                    output_lines,
+                                ));
+                            }
+                        }
+                    }
+                    WindowsLoginItemInstallOp::Preserve { reason } => {
+                        output_lines.push(format!("  preserved  {reason}"));
+                        preserved_left_in_place.push(windows_login_item_left_in_place(
+                            unit_path,
+                            reason.clone(),
+                        ));
+                    }
+                    WindowsLoginItemInstallOp::NoopDisabled => {
+                        manifest.remove_entry(id);
+                        output_lines.push(
+                            "  ready      Windows login auto-start disabled (--no-login-autostart)"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+
+            PlannedOp::UninstallWindowsLoginItem {
+                id,
+                unit_path,
+                install_root,
+                expected_executable,
+                recorded_sha256,
+                remove_file,
+                preserve_reason,
+            } => {
+                ensure_header(
+                    &Some("Windows login startup item".to_string()),
+                    &mut current_header,
+                    &mut printed_patmat_command_header,
+                    &mut output_lines,
+                );
+                if *remove_file {
+                    match patmat::service_windows::uninstall_windows_login_item_selective(
+                        unit_path,
+                        install_root,
+                        expected_executable,
+                        recorded_sha256.as_deref(),
+                    ) {
+                        Ok(
+                            patmat::service_windows::WindowsLoginItemRemovalDecision::RemoveOwned {
+                                ..
+                            },
+                        ) => {
+                            output_lines.push(format!(
+                                "  removed    Windows per-user login startup item {}",
+                                unit_path.display()
+                            ));
+                            applied_steps.push(AppliedStep {
+                                step: id.clone(),
+                                action: "remove_windows_login_item".to_string(),
+                                path: unit_path.to_string_lossy().into_owned(),
+                                real_target: None,
+                                backup_path: None,
+                                restore_hint: "Re-run `patmat install` to recreate the login item."
+                                    .to_string(),
+                            });
+                            manifest.remove_entry(id);
+                        }
+                        Ok(patmat::service_windows::WindowsLoginItemRemovalDecision::NotPresent) => {
+                            manifest.remove_entry(id);
+                        }
+                        Ok(
+                            patmat::service_windows::WindowsLoginItemRemovalDecision::PreserveForeignOrModified {
+                                reason,
+                            },
+                        ) => {
+                            output_lines.push(format!("  preserved  {reason}"));
+                            preserved_left_in_place
+                                .push(windows_login_item_left_in_place(unit_path, reason));
+                        }
+                        Err(err) => {
+                            return Err(build_failure(
+                                env,
+                                &mode,
+                                id,
+                                Some(unit_path),
+                                format!(
+                                    "failed to remove Windows login startup item: {}",
+                                    err.message
+                                ),
+                                &backups,
+                                &applied_steps,
+                                pending_after(),
+                                &mut manifest,
+                                is_install,
+                                output_lines,
+                            ));
+                        }
+                    }
+                } else if let Some(reason) = preserve_reason {
+                    output_lines.push(format!("  preserved  {reason}"));
+                    preserved_left_in_place
+                        .push(windows_login_item_left_in_place(unit_path, reason.clone()));
+                }
+                maybe_cleanup_windows_hkcu_run_value(
+                    install_root,
+                    expected_executable,
+                    &mut exec_plan.plan.conflicts,
+                    &mut output_lines,
+                );
+            }
+
             #[cfg(target_os = "linux")]
             PlannedOp::InstallLinuxSystemdUnit {
                 unit_path,
@@ -2720,23 +3298,15 @@ pub fn apply_execution_plan(
 
                 for (step_id, target_path) in targets {
                     match remove_personal_path_safely(target_path) {
-                        Ok(Some(was_symlink)) => {
+                        Ok(PersonalPathRemovalOutcome::UnlinkedSymlink) => {
                             let path_str = target_path.to_string_lossy().into_owned();
                             purged_paths.push(path_str.clone());
-                            if was_symlink {
-                                output_lines.push(format!(
-                                    "  unlinked   {path_str} (symlink removed; dotfiles target preserved)"
-                                ));
-                            } else {
-                                output_lines.push(format!("  purged     {path_str}"));
-                            }
+                            output_lines.push(format!(
+                                "  unlinked   {path_str} (symlink removed; dotfiles target preserved)"
+                            ));
                             applied_steps.push(AppliedStep {
                                 step: step_id.to_string(),
-                                action: if was_symlink {
-                                    "unlink_personal_symlink".to_string()
-                                } else {
-                                    "purge_personal_data".to_string()
-                                },
+                                action: "unlink_personal_symlink".to_string(),
                                 path: path_str,
                                 real_target: None,
                                 backup_path: None,
@@ -2745,7 +3315,54 @@ pub fn apply_execution_plan(
                                         .to_string(),
                             });
                         }
-                        Ok(None) => {
+                        Ok(PersonalPathRemovalOutcome::Purged) => {
+                            let path_str = target_path.to_string_lossy().into_owned();
+                            purged_paths.push(path_str.clone());
+                            output_lines.push(format!("  purged     {path_str}"));
+                            applied_steps.push(AppliedStep {
+                                step: step_id.to_string(),
+                                action: "purge_personal_data".to_string(),
+                                path: path_str,
+                                real_target: None,
+                                backup_path: None,
+                                restore_hint:
+                                    "personal data was explicitly purged via --purge-data"
+                                        .to_string(),
+                            });
+                        }
+                        Ok(PersonalPathRemovalOutcome::PreservedUnknownReparsePoint { reason }) => {
+                            let path_str = target_path.to_string_lossy().into_owned();
+                            output_lines.push(format!("  preserved  {path_str} ({reason})"));
+                            exec_plan.plan.conflicts.push(ConflictItem {
+                                component: "personal_data".to_string(),
+                                kind: "unknown_reparse_point_preserved".to_string(),
+                                severity: "warn".to_string(),
+                                path: Some(path_str.clone()),
+                                actual_source: Some(path_str.clone()),
+                                actual_version: None,
+                                expected_source: None,
+                                expected_version: None,
+                                message: reason.clone(),
+                                next_step: Some(format!(
+                                    "Inspect the Windows reparse point at {path_str} and remove it manually if intended."
+                                )),
+                            });
+                            preserved_left_in_place.push(LeftInPlaceEntry {
+                                category: "unknown_reparse_point".to_string(),
+                                label: "Unknown Windows reparse point (preserved)".to_string(),
+                                path: path_str.clone(),
+                                present: true,
+                                completeness: None,
+                                count: Some(1),
+                                summary: reason,
+                                items: vec![path_str],
+                                next_step: Some(
+                                    "Inspect the reparse point manually; patmat never follows or recursively deletes unknown reparse points."
+                                        .to_string(),
+                                ),
+                            });
+                        }
+                        Ok(PersonalPathRemovalOutcome::Absent) => {
                             output_lines.push(format!(
                                 "  absent     {} (nothing to purge)",
                                 target_path.display()
@@ -2921,7 +3538,7 @@ pub fn apply_execution_plan(
         }
     }
 
-    let left_in_place = if is_install {
+    let mut left_in_place = if is_install {
         Vec::new()
     } else if purge_data {
         // Reuse the pre-deletion planned report so symlinked state dirs and pre-purge
@@ -2931,14 +3548,29 @@ pub fn apply_execution_plan(
         // Re-read strictly read-only after apply so newly created install backups are reflected.
         inspect_personal_data_for_uninstall(env).entries
     };
+    for extra in preserved_left_in_place {
+        if !left_in_place
+            .iter()
+            .any(|e| e.category == extra.category && e.path == extra.path)
+        {
+            left_in_place.push(extra);
+        }
+    }
     exec_plan.plan.left_in_place = left_in_place.clone();
 
     if is_install {
         output_lines.push(String::new());
-        output_lines.push(
-            "Done. Start or restart an agent inside herdr or the Herdr app and it will post its card on its own; run patmat doctor inside an agent at any time for a checkup."
-                .to_string(),
-        );
+        if !env.has_herdr && !env.has_hc {
+            output_lines.push(
+                "Done (base installation only). Neither herdr nor the Herdr app (hc) was found on PATH, so agent collaboration is not ready yet; install a host from https://herdr.dev, then rerun patmat install and patmat doctor."
+                    .to_string(),
+            );
+        } else {
+            output_lines.push(
+                "Done. Start or restart an agent inside herdr or the Herdr app and it will post its card on its own; run patmat doctor inside an agent at any time for a checkup."
+                    .to_string(),
+            );
+        }
     } else {
         output_lines.push(String::new());
         output_lines.extend(render_left_in_place_lines(&left_in_place, purge_data));
@@ -3076,25 +3708,250 @@ fn verify_purge_preconditions(
     Ok(())
 }
 
-/// Remove a personal data path safely without ever following symlinks to external dotfiles targets.
-/// Returns `Ok(None)` when absent, `Ok(Some(true))` when a symlink was unlinked, or
-/// `Ok(Some(false))` when a regular file or directory tree was removed.
-fn remove_personal_path_safely(path: &Path) -> Result<Option<bool>, std::io::Error> {
+fn is_windows_reparse_point_meta(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Remove a symlink safely across Unix and Windows (where directory symlinks require `remove_dir`
+/// while file symlinks require `remove_file`). Never follows or deletes unknown reparse points.
+fn remove_symlink_path(link_path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::remove_file(link_path)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{FileTypeExt, MetadataExt};
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+        let meta = fs::symlink_metadata(link_path)?;
+        let ft = meta.file_type();
+        if ft.is_symlink_dir() {
+            fs::remove_dir(link_path)
+        } else if ft.is_symlink_file() {
+            fs::remove_file(link_path)
+        } else if ft.is_symlink() {
+            if (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                fs::remove_dir(link_path)
+            } else {
+                fs::remove_file(link_path)
+            }
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "refusing to unlink non-symlink or unknown reparse point {}",
+                    link_path.display()
+                ),
+            ))
+        }
+    }
+}
+
+fn maybe_cleanup_windows_hkcu_run_value(
+    install_root: &Path,
+    expected_executable: &Path,
+    conflicts: &mut Vec<ConflictItem>,
+    output_lines: &mut Vec<String>,
+) {
+    #[cfg(windows)]
+    {
+        let in_isolated_test = {
+            #[cfg(feature = "test-support")]
+            {
+                std::env::var("PATMAT_TEST_MODE").as_deref() == Ok("1")
+            }
+            #[cfg(not(feature = "test-support"))]
+            {
+                false
+            }
+        };
+        if in_isolated_test {
+            return;
+        }
+        let value_name = patmat::service_windows::windows_hkcu_run_value_name(install_root);
+        match patmat::service_windows::cleanup_owned_hkcu_run_value(
+            install_root,
+            expected_executable,
+        ) {
+            Ok(patmat::service_windows::WindowsHkcuRunDecision::RemoveOwned) => {
+                output_lines.push(format!("  removed    HKCU Run value {value_name}"));
+            }
+            Ok(patmat::service_windows::WindowsHkcuRunDecision::Preserve { .. }) => {}
+            Err(err) => {
+                let reg_path = format!(
+                    "HKCU\\{}\\{value_name}",
+                    patmat::service_windows::WINDOWS_HKCU_RUN_SUBKEY
+                );
+                conflicts.push(ConflictItem {
+                    component: "service:windows_login_item".to_string(),
+                    kind: "hkcu_run_cleanup_failed".to_string(),
+                    severity: "warn".to_string(),
+                    path: Some(reg_path.clone()),
+                    actual_source: Some(reg_path.clone()),
+                    actual_version: None,
+                    expected_source: Some(expected_executable.to_string_lossy().into_owned()),
+                    expected_version: None,
+                    message: format!(
+                        "failed to clean up owned HKCU Run registry value '{value_name}': {}",
+                        err.message
+                    ),
+                    next_step: Some(format!(
+                        "Inspect {reg_path} in Registry Editor and remove it manually if it still references this installation."
+                    )),
+                });
+                output_lines.push(format!(
+                    "  warning    HKCU Run cleanup failed for {value_name}: {}",
+                    err.message
+                ));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (install_root, expected_executable, conflicts, output_lines);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PersonalPathRemovalOutcome {
+    Absent,
+    UnlinkedSymlink,
+    Purged,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    PreservedUnknownReparsePoint { reason: String },
+}
+
+#[cfg(windows)]
+fn remove_dir_tree_preserving_unknown_reparse_windows(dir: &Path) -> std::io::Result<bool> {
+    use std::os::windows::fs::{FileTypeExt, MetadataExt};
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+
+    let mut preserved_unknown = false;
+    for entry_res in fs::read_dir(dir)? {
+        let entry = entry_res?;
+        let child = entry.path();
+        let meta = match fs::symlink_metadata(&child) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let ft = meta.file_type();
+        let attrs = meta.file_attributes();
+        let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+
+        if ft.is_symlink_dir() {
+            fs::remove_dir(&child)?;
+        } else if ft.is_symlink_file() {
+            fs::remove_file(&child)?;
+        } else if ft.is_symlink() {
+            if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                fs::remove_dir(&child)?;
+            } else {
+                fs::remove_file(&child)?;
+            }
+        } else if is_reparse {
+            // Unknown reparse point (junction, mount point, cloud filter, etc.): preserve and
+            // NEVER follow into an external directory!
+            preserved_unknown = true;
+        } else if ft.is_dir() {
+            if remove_dir_tree_preserving_unknown_reparse_windows(&child)? {
+                preserved_unknown = true;
+            }
+        } else {
+            fs::remove_file(&child)?;
+        }
+    }
+
+    if !preserved_unknown {
+        fs::remove_dir(dir)?;
+    }
+    Ok(preserved_unknown)
+}
+
+/// Remove a personal data path safely without ever following symlinks or unknown reparse points to
+/// external targets.
+fn remove_personal_path_safely(path: &Path) -> Result<PersonalPathRemovalOutcome, std::io::Error> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PersonalPathRemovalOutcome::Absent);
+        }
         Err(e) => return Err(e),
     };
-    if meta.file_type().is_symlink() {
+
+    #[cfg(unix)]
+    {
+        if meta.file_type().is_symlink() {
+            fs::remove_file(path)?;
+            return Ok(PersonalPathRemovalOutcome::UnlinkedSymlink);
+        }
+        if meta.file_type().is_dir() {
+            fs::remove_dir_all(path)?;
+            return Ok(PersonalPathRemovalOutcome::Purged);
+        }
         fs::remove_file(path)?;
-        return Ok(Some(true));
+        Ok(PersonalPathRemovalOutcome::Purged)
     }
-    if meta.file_type().is_dir() {
-        fs::remove_dir_all(path)?;
-        return Ok(Some(false));
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{FileTypeExt, MetadataExt};
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+
+        let ft = meta.file_type();
+        let attrs = meta.file_attributes();
+        let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+
+        if ft.is_symlink_dir() {
+            fs::remove_dir(path)?;
+            return Ok(PersonalPathRemovalOutcome::UnlinkedSymlink);
+        }
+        if ft.is_symlink_file() {
+            fs::remove_file(path)?;
+            return Ok(PersonalPathRemovalOutcome::UnlinkedSymlink);
+        }
+        if ft.is_symlink() {
+            if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                fs::remove_dir(path)?;
+            } else {
+                fs::remove_file(path)?;
+            }
+            return Ok(PersonalPathRemovalOutcome::UnlinkedSymlink);
+        }
+        if is_reparse {
+            return Ok(PersonalPathRemovalOutcome::PreservedUnknownReparsePoint {
+                reason: format!(
+                    "{} is an unknown Windows reparse point (junction/mount point); preserved without following external target",
+                    path.display()
+                ),
+            });
+        }
+        if ft.is_dir() {
+            if remove_dir_tree_preserving_unknown_reparse_windows(path)? {
+                return Ok(PersonalPathRemovalOutcome::PreservedUnknownReparsePoint {
+                    reason: format!(
+                        "{} contains an unknown Windows reparse point; preserved without following external target",
+                        path.display()
+                    ),
+                });
+            }
+            return Ok(PersonalPathRemovalOutcome::Purged);
+        }
+        fs::remove_file(path)?;
+        Ok(PersonalPathRemovalOutcome::Purged)
     }
-    fs::remove_file(path)?;
-    Ok(Some(false))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3200,6 +4057,21 @@ fn describe_op(op: &PlannedOp) -> String {
         }
         PlannedOp::UninstallMacosLaunchdService { id, unit_path, .. } => {
             format!("{id} (uninstall launchd plist {})", unit_path.display())
+        }
+        PlannedOp::CopySkillFile { id, snapshot, .. } => {
+            format!("{id} (copy skill {})", snapshot.logical_path.display())
+        }
+        PlannedOp::RemoveSkillFile { id, snapshot, .. } => {
+            format!("{id} (remove skill {})", snapshot.logical_path.display())
+        }
+        PlannedOp::InstallWindowsLoginItem { id, unit_path, .. } => {
+            format!("{id} (install Windows login item {})", unit_path.display())
+        }
+        PlannedOp::UninstallWindowsLoginItem { id, unit_path, .. } => {
+            format!(
+                "{id} (uninstall Windows login item {})",
+                unit_path.display()
+            )
         }
         #[cfg(target_os = "linux")]
         PlannedOp::InstallLinuxSystemdUnit { unit_path, .. } => {
@@ -3566,5 +4438,403 @@ mod tests {
         assert!(failure.recovery.error.contains("backup failed"));
         assert_eq!(fs::read_to_string(&main_js).unwrap(), main_before);
         assert_eq!(fs::read_to_string(&mod_json).unwrap(), mod_before);
+    }
+
+    #[test]
+    fn windows_login_item_manifest_ownership_upgrade_disable_and_uninstall_preservation() {
+        use crate::install::manifest::{InstallManifest, LoadedManifest};
+        use crate::install::plan::{
+            OperationPlan, plan_windows_login_item_install, plan_windows_login_item_uninstall,
+        };
+
+        let dir = TempDir::new().unwrap();
+        let (env, home) = make_test_env(dir.path());
+        let startup_dir = home.join("Startup");
+        let unit_path = startup_dir.join("patmat-daemon.cmd");
+        let exe_path = env.repo_root.join("bin/patmat-rs.exe");
+
+        let make_exec_plan = |mode: &str, existing_manifest: Option<InstallManifest>| {
+            let plan = OperationPlan {
+                mode: mode.to_string(),
+                dry_run: false,
+                purge_data: false,
+                preview_level: "full".to_string(),
+                patmat_version: VERSION.to_string(),
+                repo_root: env.repo_root.to_string_lossy().into_owned(),
+                shim_path: env.shim_path.to_string_lossy().into_owned(),
+                git_commit: None,
+                git_ref: None,
+                pinned_ref: None,
+                manifest_path: InstallManifest::manifest_path(&env.install_state_dir)
+                    .to_string_lossy()
+                    .into_owned(),
+                backup_root: env
+                    .install_state_dir
+                    .join("backups/install")
+                    .to_string_lossy()
+                    .into_owned(),
+                items: Vec::new(),
+                restarts: Vec::new(),
+                conflicts: Vec::new(),
+                parse_errors: Vec::new(),
+                incomplete_checks: Vec::new(),
+                left_in_place: Vec::new(),
+                service_plan: None,
+                desktop_clients: Vec::new(),
+                uninstall_impact: None,
+                queue_resume_gate: None,
+            };
+            ExecutionPlan {
+                plan,
+                existing_manifest,
+                ops: Vec::new(),
+                found_any_cli: true,
+                sidebar_changed: false,
+            }
+        };
+
+        // 1. Fresh install creates `patmat-daemon.cmd` and records `service:windows_login_item`
+        //    with `EntryKind::ServiceUnit` and `content_sha256` BEFORE saving manifest.
+        let mut p1 = make_exec_plan("install", None);
+        plan_windows_login_item_install(
+            &unit_path,
+            &env.repo_root,
+            &exe_path,
+            true,
+            LoadedManifest::Absent,
+            &mut p1.plan,
+            &mut p1.ops,
+        );
+        assert!(!p1.plan.has_blocking_errors());
+        let r1 = apply_execution_plan(&env, p1, None).unwrap();
+        assert!(r1.manifest_path.is_some());
+        assert!(unit_path.is_file());
+        let m1 = InstallManifest::load_readonly(&env.install_state_dir)
+            .unwrap()
+            .unwrap();
+        let entry1 = m1
+            .find_entry("service:windows_login_item")
+            .expect("manifest must record service:windows_login_item before save");
+        assert_eq!(entry1.kind, EntryKind::ServiceUnit);
+        assert_eq!(entry1.ownership, EntryOwnership::Created);
+        assert_eq!(
+            entry1.target.as_deref(),
+            Some(exe_path.to_string_lossy().as_ref())
+        );
+        let sha1 = entry1
+            .content_sha256
+            .clone()
+            .expect("manifest entry must record content_sha256");
+
+        // 2. User edits `patmat-daemon.cmd`: upgrade MUST preserve edits and report `left_in_place`!
+        let modified_body = format!("{}REM user edit\r\n", fs::read_to_string(&unit_path).unwrap());
+        fs::write(&unit_path, &modified_body).unwrap();
+        let mut p_upg = make_exec_plan("install", Some(m1.clone()));
+        plan_windows_login_item_install(
+            &unit_path,
+            &env.repo_root,
+            &exe_path,
+            true,
+            LoadedManifest::Present(&m1),
+            &mut p_upg.plan,
+            &mut p_upg.ops,
+        );
+        assert!(
+            p_upg
+                .plan
+                .left_in_place
+                .iter()
+                .any(|e| e.category == "service_login_item")
+        );
+        let r_upg = apply_execution_plan(&env, p_upg, None).unwrap();
+        assert_eq!(fs::read_to_string(&unit_path).unwrap(), modified_body);
+        assert!(
+            r_upg
+                .left_in_place
+                .iter()
+                .any(|e| e.category == "service_login_item")
+        );
+        let m_after_upg = InstallManifest::load_readonly(&env.install_state_dir)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            m_after_upg
+                .find_entry("service:windows_login_item")
+                .and_then(|e| e.content_sha256.as_deref()),
+            Some(sha1.as_str()),
+            "upgrade preserving user edits must keep original manifest digest"
+        );
+
+        // 3. Uninstall while user-edited MUST preserve `.cmd` and surface `left_in_place`!
+        let mut p_un_mod = make_exec_plan("uninstall", Some(m_after_upg.clone()));
+        plan_windows_login_item_uninstall(
+            &unit_path,
+            &env.repo_root,
+            &exe_path,
+            LoadedManifest::Present(&m_after_upg),
+            &mut p_un_mod.plan,
+            &mut p_un_mod.ops,
+        );
+        let r_un_mod = apply_execution_plan(&env, p_un_mod, None).unwrap();
+        assert_eq!(fs::read_to_string(&unit_path).unwrap(), modified_body);
+        assert!(
+            r_un_mod
+                .left_in_place
+                .iter()
+                .any(|e| e.category == "service_login_item")
+        );
+
+        // 4. Restore unmodified managed `.cmd` -> `--no-login-autostart` actively removes it and
+        //    clears `service:windows_login_item` from manifest!
+        let canonical = patmat::service_windows::render_windows_login_item_cmd(
+            &env.repo_root,
+            &exe_path.to_string_lossy(),
+            true,
+        )
+        .unwrap();
+        fs::write(&unit_path, &canonical).unwrap();
+        let mut p_dis = make_exec_plan("install", Some(m_after_upg.clone()));
+        plan_windows_login_item_install(
+            &unit_path,
+            &env.repo_root,
+            &exe_path,
+            false,
+            LoadedManifest::Present(&m_after_upg),
+            &mut p_dis.plan,
+            &mut p_dis.ops,
+        );
+        let r_dis = apply_execution_plan(&env, p_dis, None).unwrap();
+        assert!(!unit_path.exists(), "--no-login-autostart must remove unmodified owned item");
+        assert!(r_dis.left_in_place.is_empty());
+        let m_after_dis = InstallManifest::load_readonly(&env.install_state_dir)
+            .unwrap()
+            .unwrap();
+        assert!(m_after_dis.find_entry("service:windows_login_item").is_none());
+
+        // 5. Re-enable -> clean uninstall removes `.cmd` and removes manifest entry.
+        let mut p_re = make_exec_plan("install", Some(m_after_dis.clone()));
+        plan_windows_login_item_install(
+            &unit_path,
+            &env.repo_root,
+            &exe_path,
+            true,
+            LoadedManifest::Present(&m_after_dis),
+            &mut p_re.plan,
+            &mut p_re.ops,
+        );
+        apply_execution_plan(&env, p_re, None).unwrap();
+        assert!(unit_path.is_file());
+        let m_re = InstallManifest::load_readonly(&env.install_state_dir)
+            .unwrap()
+            .unwrap();
+        let mut p_un = make_exec_plan("uninstall", Some(m_re.clone()));
+        plan_windows_login_item_uninstall(
+            &unit_path,
+            &env.repo_root,
+            &exe_path,
+            LoadedManifest::Present(&m_re),
+            &mut p_un.plan,
+            &mut p_un.ops,
+        );
+        apply_execution_plan(&env, p_un, None).unwrap();
+        assert!(!unit_path.exists());
+        let m_un = InstallManifest::load_readonly(&env.install_state_dir)
+            .unwrap()
+            .unwrap();
+        assert!(m_un.find_entry("service:windows_login_item").is_none());
+
+        // 6. Symlinked target MUST be refused fail-closed on install.
+        let outside = dir.path().join("outside.cmd");
+        fs::write(&outside, "echo outside\n").unwrap();
+        symlink(&outside, &unit_path).unwrap();
+        let mut p_sym = make_exec_plan("install", Some(m_un.clone()));
+        plan_windows_login_item_install(
+            &unit_path,
+            &env.repo_root,
+            &exe_path,
+            true,
+            LoadedManifest::Present(&m_un),
+            &mut p_sym.plan,
+            &mut p_sym.ops,
+        );
+        assert!(
+            p_sym.plan.has_blocking_errors(),
+            "symlinked Windows startup item must be refused fail-closed"
+        );
+    }
+
+    #[test]
+    fn windows_symlink_free_skill_copy_install_preserves_user_files_and_uninstalls_cleanly() {
+        use crate::install::manifest::{InstallManifest, LoadedManifest};
+        use crate::install::plan::{
+            OperationPlan, plan_skill_copy_install, plan_skill_copy_uninstall,
+        };
+
+        let dir = TempDir::new().unwrap();
+        let (env, home) = make_test_env(dir.path());
+        // Add an extra unrelated file inside repo_root to prove whole repo is NEVER copied.
+        fs::write(env.repo_root.join("README_SHOULD_NOT_COPY.md"), "repo only\n").unwrap();
+
+        let claude_skill_dir = home.join(".claude/skills/pat-mat");
+        let shared_skill_dir = home.join(".agents/skills/pat-mat");
+        let existing_user_dir = home.join(".grok/skills/pat-mat");
+        fs::create_dir_all(&existing_user_dir).unwrap();
+        fs::write(existing_user_dir.join("SKILL.md"), "# user custom skill\n").unwrap();
+
+        let make_exec_plan = |mode: &str, existing_manifest: Option<InstallManifest>| {
+            let plan = OperationPlan {
+                mode: mode.to_string(),
+                dry_run: false,
+                purge_data: false,
+                preview_level: "full".to_string(),
+                patmat_version: VERSION.to_string(),
+                repo_root: env.repo_root.to_string_lossy().into_owned(),
+                shim_path: env.shim_path.to_string_lossy().into_owned(),
+                git_commit: None,
+                git_ref: None,
+                pinned_ref: None,
+                manifest_path: InstallManifest::manifest_path(&env.install_state_dir)
+                    .to_string_lossy()
+                    .into_owned(),
+                backup_root: env
+                    .install_state_dir
+                    .join("backups/install")
+                    .to_string_lossy()
+                    .into_owned(),
+                items: Vec::new(),
+                restarts: Vec::new(),
+                conflicts: Vec::new(),
+                parse_errors: Vec::new(),
+                incomplete_checks: Vec::new(),
+                left_in_place: Vec::new(),
+                service_plan: None,
+                desktop_clients: Vec::new(),
+                uninstall_impact: None,
+                queue_resume_gate: None,
+            };
+            ExecutionPlan {
+                plan,
+                existing_manifest,
+                ops: Vec::new(),
+                found_any_cli: true,
+                sidebar_changed: false,
+            }
+        };
+
+        // 1. Install copies ONLY SKILL.md (no symlinks, no repo copy), shares `.agents/skills/pat-mat`
+        //    idempotently across codex & agy, and preserves pre-existing grok user skill!
+        let mut p1 = make_exec_plan("install", None);
+        plan_skill_copy_install(
+            "skill:claude",
+            Some("claude".into()),
+            &claude_skill_dir,
+            &env.repo_root,
+            false,
+            LoadedManifest::Absent,
+            &mut p1.plan,
+            &mut p1.ops,
+        );
+        plan_skill_copy_install(
+            "skill:codex",
+            Some("codex".into()),
+            &shared_skill_dir,
+            &env.repo_root,
+            true,
+            LoadedManifest::Absent,
+            &mut p1.plan,
+            &mut p1.ops,
+        );
+        plan_skill_copy_install(
+            "skill:agy",
+            Some("agy".into()),
+            &shared_skill_dir,
+            &env.repo_root,
+            true,
+            LoadedManifest::Absent,
+            &mut p1.plan,
+            &mut p1.ops,
+        );
+        plan_skill_copy_install(
+            "skill:grok",
+            Some("grok".into()),
+            &existing_user_dir,
+            &env.repo_root,
+            false,
+            LoadedManifest::Absent,
+            &mut p1.plan,
+            &mut p1.ops,
+        );
+        assert!(!p1.plan.has_blocking_errors());
+        apply_execution_plan(&env, p1, None).unwrap();
+
+        assert!(claude_skill_dir.join("SKILL.md").is_file());
+        assert!(
+            !fs::symlink_metadata(&claude_skill_dir)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!claude_skill_dir.join("README_SHOULD_NOT_COPY.md").exists());
+        assert!(shared_skill_dir.join("SKILL.md").is_file());
+        assert_eq!(
+            fs::read_to_string(existing_user_dir.join("SKILL.md")).unwrap(),
+            "# user custom skill\n",
+            "existing user SKILL.md must never be overwritten"
+        );
+
+        let m1 = InstallManifest::load_readonly(&env.install_state_dir)
+            .unwrap()
+            .unwrap();
+        for id in ["skill:claude", "skill:codex", "skill:agy"] {
+            let e = m1.find_entry(id).unwrap();
+            assert_eq!(e.kind, EntryKind::CopiedFile);
+            assert!(e.content_sha256.is_some());
+        }
+
+        // 2. Edit claude's copied SKILL.md -> uninstall preserves claude's edited copy & grok's
+        //    user file while removing unmodified shared `.agents/skills/pat-mat` cleanly!
+        fs::write(claude_skill_dir.join("SKILL.md"), "# edited by user\n").unwrap();
+        let mut pu = make_exec_plan("uninstall", Some(m1.clone()));
+        plan_skill_copy_uninstall(
+            "skill:claude",
+            Some("claude".into()),
+            &claude_skill_dir,
+            false,
+            LoadedManifest::Present(&m1),
+            &mut pu.plan,
+            &mut pu.ops,
+        );
+        plan_skill_copy_uninstall(
+            "skill:codex",
+            Some("codex".into()),
+            &shared_skill_dir,
+            true,
+            LoadedManifest::Present(&m1),
+            &mut pu.plan,
+            &mut pu.ops,
+        );
+        plan_skill_copy_uninstall(
+            "skill:grok",
+            Some("grok".into()),
+            &existing_user_dir,
+            false,
+            LoadedManifest::Present(&m1),
+            &mut pu.plan,
+            &mut pu.ops,
+        );
+        apply_execution_plan(&env, pu, None).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(claude_skill_dir.join("SKILL.md")).unwrap(),
+            "# edited by user\n"
+        );
+        assert_eq!(
+            fs::read_to_string(existing_user_dir.join("SKILL.md")).unwrap(),
+            "# user custom skill\n"
+        );
+        assert!(
+            !shared_skill_dir.exists(),
+            "unmodified managed SKILL.md and empty skill dir must be cleanly removed"
+        );
     }
 }

@@ -790,9 +790,35 @@ fn issue47_doctor_no_start_reports_manual_stop_login_item_last_error_and_queue_g
     assert_eq!(gate_chk["wakes_service"], false);
 
     // 4. Replace degraded unit with policy-compliant preview -> login_autostart turns `pass`!
+    //    On Linux systemd, `WantedBy=default.target` alone without a `default.target.wants`
+    //    symlink must first report `login_autostart_disabled`, then turn `pass` once enabled.
     let valid_unit = patmat_core::service::ServiceUnitPolicy::default()
         .render_unit_preview(platform, "/tmp/patmat-rs");
     fs::write(&unit_path, valid_unit).unwrap();
+    if platform.service_manager_kind() == patmat_core::service::ServiceManagerKind::SystemdUser {
+        let out_no_wants = sb
+            .cmd(&["doctor", "--no-start", "--json"])
+            .env("PATMAT_SERVICE_DIR", &service_dir)
+            .output()
+            .unwrap();
+        let doc_no_wants: Value = serde_json::from_slice(&out_no_wants.stdout).unwrap();
+        let login_no_wants = doc_no_wants["data"]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["layer"] == "daemon" && c["component"] == "login_autostart")
+            .unwrap();
+        assert_eq!(login_no_wants["status"], "warn");
+        assert_eq!(login_no_wants["code"], "login_autostart_disabled");
+
+        let wants_dir = service_dir.join("default.target.wants");
+        fs::create_dir_all(&wants_dir).unwrap();
+        std::os::unix::fs::symlink(
+            format!("../{}", unit_fname.to_string_lossy()),
+            wants_dir.join(unit_fname),
+        )
+        .unwrap();
+    }
     let out2 = sb
         .cmd(&["doctor", "--no-start", "--json"])
         .env("PATMAT_SERVICE_DIR", &service_dir)

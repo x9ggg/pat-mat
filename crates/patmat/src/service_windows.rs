@@ -15,8 +15,10 @@
 //!   belong to THIS exact installation and unmodified by the user; foreign or user-edited startup
 //!   entries are preserved untouched.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::ids::hex;
@@ -27,7 +29,24 @@ use patmat_core::service::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::sys_windows::normalize_windows_key_path;
+use crate::sys_windows::{normalize_windows_key_path, windows_user_dirs_from_env};
+
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
 
 /// Ownership marker written at the top of every patmat-managed Windows login startup `.cmd`.
 pub const WINDOWS_LOGIN_ITEM_MARKER: &str = "REM patmat-managed-login-item: v1";
@@ -59,17 +78,7 @@ pub fn windows_hkcu_run_value_name(install_root: &Path) -> String {
 
 /// Reject batch-file control/injection metacharacters in paths embedded into `patmat-daemon.cmd`.
 pub fn validate_windows_cmd_path(path: &str) -> Result<(), String> {
-    if path.trim().is_empty() {
-        return Err("Windows executable or install path must not be empty".to_string());
-    }
-    const FORBIDDEN: &[char] = &['\r', '\n', '\0', '"', '&', '|', '<', '>', '^', '%', '!'];
-    if let Some(ch) = path.chars().find(|c| FORBIDDEN.contains(c)) {
-        return Err(format!(
-            "refusing unsafe character {:?} in Windows startup launcher path '{path}'",
-            ch
-        ));
-    }
-    Ok(())
+    patmat_core::service::validate_windows_cmd_path(path)
 }
 
 /// Render a deterministic, credential-free Windows Startup folder `.cmd` launcher tagged with
@@ -231,7 +240,7 @@ pub fn probe_windows_login_item_readonly(unit_path: &Path) -> LoginAutostartStat
         }
     };
 
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    if is_symlink_or_reparse_point(&meta) || !meta.file_type().is_file() {
         return LoginAutostartStatus {
             platform: TargetPlatform::WindowsX64,
             manager: ServiceManagerKind::WindowsLoginItem,
@@ -240,7 +249,7 @@ pub fn probe_windows_login_item_readonly(unit_path: &Path) -> LoginAutostartStat
             unit_path: Some(unit_str),
             restart_on_failure_only: false,
             summary: format!(
-                "Windows login startup item {} is a symlink or non-regular file",
+                "Windows login startup item {} is a symlink, reparse point, or non-regular file",
                 unit_path.display()
             ),
             next_step: Some(format!(
@@ -361,6 +370,238 @@ fn sha256_bytes_hex(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
 }
 
+/// Return `true` ONLY when `raw` matches a known canonical `patmat-daemon.cmd` template generated
+/// for `expected_install_root` and `expected_executable` byte-for-byte (used when migrating or
+/// cleaning up a historical installation whose manifest predates `content_sha256` tracking).
+pub fn matches_known_windows_login_item_template(
+    raw: &str,
+    expected_install_root: &Path,
+    expected_executable: &Path,
+) -> bool {
+    let parsed = parse_windows_login_item(raw);
+    if !parsed.managed {
+        return false;
+    }
+    let expected_id = compute_windows_install_id(expected_install_root);
+    if parsed.install_id.as_deref() != Some(expected_id.as_str()) {
+        return false;
+    }
+    let (Some(found_root), Some(found_exe)) =
+        (parsed.install_root.as_deref(), parsed.executable.as_deref())
+    else {
+        return false;
+    };
+    if normalize_windows_key_path(Path::new(found_root))
+        != normalize_windows_key_path(expected_install_root)
+    {
+        return false;
+    }
+    if normalize_windows_key_path(Path::new(found_exe))
+        != normalize_windows_key_path(expected_executable)
+    {
+        return false;
+    }
+
+    let expected_exe_str = expected_executable.to_string_lossy();
+    let candidate_pairs = [
+        (Path::new(found_root), found_exe),
+        (expected_install_root, expected_exe_str.as_ref()),
+    ];
+    for (root, exe) in candidate_pairs {
+        for enabled in [true, false] {
+            if let Ok(canonical) = render_windows_login_item_cmd(root, exe, enabled) {
+                if raw == canonical {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Decision for installing, upgrading, or disabling a Windows login startup item
+/// (`patmat-daemon.cmd`) while preserving user-modified or foreign-owned items.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum WindowsLoginItemInstallDecision {
+    CreateNew,
+    NoopAbsentDisabled,
+    UpdateOrDisableOwned {
+        install_id: String,
+        current_sha256: String,
+        adopted_legacy: bool,
+    },
+    Preserve {
+        reason: String,
+    },
+    RefuseUnsafe {
+        reason: String,
+    },
+}
+
+/// Evaluate whether `unit_path` can be created, upgraded, disabled, preserved, or refused during
+/// `patmat install [--no-login-autostart]`.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_windows_login_item_install(
+    unit_path: &Path,
+    expected_install_root: &Path,
+    expected_executable: &Path,
+    recorded_target: Option<&Path>,
+    recorded_sha256: Option<&str>,
+    allow_legacy_template_adoption: bool,
+    is_preexisting_or_corrupt: bool,
+    enable_login_autostart: bool,
+) -> WindowsLoginItemInstallDecision {
+    if let Some(parent) = unit_path.parent() {
+        match fs::symlink_metadata(parent) {
+            Ok(pmeta) => {
+                if is_symlink_or_reparse_point(&pmeta) || !pmeta.file_type().is_dir() {
+                    return WindowsLoginItemInstallDecision::RefuseUnsafe {
+                        reason: format!(
+                            "Windows Startup directory {} is a symlink, reparse point, or non-directory (refusing modification)",
+                            parent.display()
+                        ),
+                    };
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return WindowsLoginItemInstallDecision::RefuseUnsafe {
+                    reason: format!(
+                        "cannot inspect Windows Startup directory {}: {e}",
+                        parent.display()
+                    ),
+                };
+            }
+        }
+    }
+
+    let meta = match fs::symlink_metadata(unit_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return if enable_login_autostart {
+                WindowsLoginItemInstallDecision::CreateNew
+            } else {
+                WindowsLoginItemInstallDecision::NoopAbsentDisabled
+            };
+        }
+        Err(e) => {
+            return WindowsLoginItemInstallDecision::RefuseUnsafe {
+                reason: format!("cannot inspect {}: {e}", unit_path.display()),
+            };
+        }
+    };
+
+    if is_symlink_or_reparse_point(&meta) || !meta.file_type().is_file() {
+        return WindowsLoginItemInstallDecision::RefuseUnsafe {
+            reason: format!(
+                "{} is a symlink, reparse point, or non-regular file (refusing modification)",
+                unit_path.display()
+            ),
+        };
+    }
+
+    if is_preexisting_or_corrupt {
+        return WindowsLoginItemInstallDecision::Preserve {
+            reason: format!(
+                "{} is marked preexisting or ownership manifest is unreadable; preserved unchanged",
+                unit_path.display()
+            ),
+        };
+    }
+
+    let bytes = match fs::read(unit_path) {
+        Ok(b) => b,
+        Err(e) => {
+            return WindowsLoginItemInstallDecision::RefuseUnsafe {
+                reason: format!("cannot read {}: {e}", unit_path.display()),
+            };
+        }
+    };
+    let actual_sha = sha256_bytes_hex(&bytes);
+    let Ok(raw) = std::str::from_utf8(&bytes) else {
+        return WindowsLoginItemInstallDecision::Preserve {
+            reason: format!(
+                "{} is not valid UTF-8 (preserved as unmanaged user file)",
+                unit_path.display()
+            ),
+        };
+    };
+
+    let parsed = parse_windows_login_item(raw);
+    let expected_id = compute_windows_install_id(expected_install_root);
+    if !parsed.managed {
+        return WindowsLoginItemInstallDecision::Preserve {
+            reason: format!(
+                "{} lacks patmat installation ownership header (preserved unchanged)",
+                unit_path.display()
+            ),
+        };
+    }
+    if parsed.install_id.as_deref() != Some(expected_id.as_str()) {
+        return WindowsLoginItemInstallDecision::Preserve {
+            reason: format!(
+                "{} belongs to a different patmat installation (found id={}, expected id={expected_id}; preserved unchanged)",
+                unit_path.display(),
+                parsed.install_id.as_deref().unwrap_or("none")
+            ),
+        };
+    }
+
+    let target_to_match = recorded_target.unwrap_or(expected_executable);
+    let Some(ref found_exe) = parsed.executable else {
+        return WindowsLoginItemInstallDecision::Preserve {
+            reason: format!(
+                "{} is missing executable ownership tag; preserved unchanged",
+                unit_path.display()
+            ),
+        };
+    };
+    if normalize_windows_key_path(Path::new(found_exe))
+        != normalize_windows_key_path(target_to_match)
+    {
+        return WindowsLoginItemInstallDecision::Preserve {
+            reason: format!(
+                "{} points to a different executable ({found_exe}); preserved unchanged",
+                unit_path.display()
+            ),
+        };
+    }
+
+    if let Some(expected_sha) = recorded_sha256 {
+        if actual_sha == expected_sha {
+            return WindowsLoginItemInstallDecision::UpdateOrDisableOwned {
+                install_id: expected_id,
+                current_sha256: actual_sha,
+                adopted_legacy: false,
+            };
+        }
+        return WindowsLoginItemInstallDecision::Preserve {
+            reason: format!(
+                "{} was modified after installation (SHA-256 mismatch); preserved unchanged",
+                unit_path.display()
+            ),
+        };
+    }
+
+    if allow_legacy_template_adoption
+        && matches_known_windows_login_item_template(raw, expected_install_root, target_to_match)
+    {
+        return WindowsLoginItemInstallDecision::UpdateOrDisableOwned {
+            install_id: expected_id,
+            current_sha256: actual_sha,
+            adopted_legacy: true,
+        };
+    }
+
+    WindowsLoginItemInstallDecision::Preserve {
+        reason: format!(
+            "{} has no recorded SHA-256 digest and does not match a known canonical patmat template; preserved unchanged",
+            unit_path.display()
+        ),
+    }
+}
+
 /// Evaluate whether `unit_path` belongs exclusively to THIS installation and is unmodified so
 /// uninstall removes ONLY its own login startup item (never foreign installs or user edits).
 pub fn evaluate_windows_login_item_removal(
@@ -369,6 +610,18 @@ pub fn evaluate_windows_login_item_removal(
     expected_executable: &Path,
     recorded_sha256: Option<&str>,
 ) -> WindowsLoginItemRemovalDecision {
+    if let Some(parent) = unit_path.parent() {
+        if let Ok(pmeta) = fs::symlink_metadata(parent) {
+            if is_symlink_or_reparse_point(&pmeta) || !pmeta.file_type().is_dir() {
+                return WindowsLoginItemRemovalDecision::PreserveForeignOrModified {
+                    reason: format!(
+                        "Windows Startup directory {} is a symlink, reparse point, or non-directory (refusing removal)",
+                        parent.display()
+                    ),
+                };
+            }
+        }
+    }
     let meta = match fs::symlink_metadata(unit_path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -380,10 +633,10 @@ pub fn evaluate_windows_login_item_removal(
             };
         }
     };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    if is_symlink_or_reparse_point(&meta) || !meta.file_type().is_file() {
         return WindowsLoginItemRemovalDecision::PreserveForeignOrModified {
             reason: format!(
-                "{} is a symlink or non-regular file (refusing removal)",
+                "{} is a symlink, reparse point, or non-regular file (refusing removal)",
                 unit_path.display()
             ),
         };
@@ -453,6 +706,17 @@ pub fn evaluate_windows_login_item_removal(
                 ),
             };
         }
+    } else if !matches_known_windows_login_item_template(
+        raw,
+        expected_install_root,
+        expected_executable,
+    ) {
+        return WindowsLoginItemRemovalDecision::PreserveForeignOrModified {
+            reason: format!(
+                "{} has no recorded SHA-256 digest and does not match a known canonical patmat template; preserved unchanged",
+                unit_path.display()
+            ),
+        };
     }
 
     WindowsLoginItemRemovalDecision::RemoveOwned {
@@ -532,16 +796,90 @@ pub fn build_windows_service_install_plan(
     }
 }
 
-/// Resolve the Windows Startup folder unit path (`patmat-daemon.cmd`), honoring an isolated
-/// `service_dir_override` for tests.
-pub fn resolve_windows_login_unit_path(
+/// Resolve the Windows Startup folder unit path (`patmat-daemon.cmd`) consistently with `%APPDATA%`
+/// (or an explicit `service_dir_override` for isolated tests).
+pub fn resolve_windows_login_unit_path_with_appdata(
     home: &Path,
+    appdata: Option<&str>,
     service_dir_override: Option<&Path>,
 ) -> PathBuf {
     if let Some(dir) = service_dir_override {
         return dir.join(WINDOWS_STARTUP_LAUNCHER_FILENAME);
     }
+    let home_str = home.to_string_lossy();
+    if let Some(dirs) = windows_user_dirs_from_env(Some(home_str.as_ref()), appdata, None) {
+        return dirs.startup_dir.join(WINDOWS_STARTUP_LAUNCHER_FILENAME);
+    }
     home.join(TargetPlatform::WindowsX64.default_service_unit_rel_path())
+}
+
+/// Resolve the Windows Startup folder unit path (`patmat-daemon.cmd`), honoring an isolated
+/// `service_dir_override` for tests and `%APPDATA%` on Windows when `home` matches the active
+/// `%USERPROFILE%`.
+pub fn resolve_windows_login_unit_path(
+    home: &Path,
+    service_dir_override: Option<&Path>,
+) -> PathBuf {
+    #[cfg(windows)]
+    let appdata = {
+        let userprofile = std::env::var("USERPROFILE")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let matches_active_profile = match userprofile {
+            Some(ref up) => {
+                normalize_windows_key_path(home) == normalize_windows_key_path(Path::new(up))
+            }
+            None => true,
+        };
+        if matches_active_profile {
+            std::env::var("APPDATA")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        } else {
+            None
+        }
+    };
+    #[cfg(not(windows))]
+    let appdata: Option<String> = None;
+
+    resolve_windows_login_unit_path_with_appdata(home, appdata.as_deref(), service_dir_override)
+}
+
+#[cfg(windows)]
+fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::rename(src, dst)
 }
 
 /// Outcome of installing or updating a Windows login startup item atomically.
@@ -553,8 +891,8 @@ pub struct InstalledWindowsLoginItem {
     pub created_new: bool,
 }
 
-/// Atomically write the owned Windows login startup `.cmd` file, refusing symlinks at target and
-/// refusing to overwrite a foreign installation's or user-modified startup item without ownership.
+/// Atomically write the owned Windows login startup `.cmd` file, refusing symlinks/reparse points
+/// at both parent and target and refusing to overwrite a foreign installation's startup item.
 pub fn install_windows_login_item(
     unit_path: &Path,
     install_root: &Path,
@@ -565,14 +903,44 @@ pub fn install_windows_login_item(
         render_windows_login_item_cmd(install_root, executable_path, enable_login_autostart)
             .map_err(|msg| PatmatError::new(ErrorCode::InstallFailed, msg).with_stage("install"))?;
 
-    let mut created_new = true;
-    match fs::symlink_metadata(unit_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    let parent = unit_path.parent().ok_or_else(|| {
+        PatmatError::new(
+            ErrorCode::InstallFailed,
+            format!("no parent directory for {}", unit_path.display()),
+        )
+        .with_stage("install")
+    })?;
+    match fs::symlink_metadata(parent) {
+        Ok(pmeta) => {
+            if is_symlink_or_reparse_point(&pmeta) || !pmeta.file_type().is_dir() {
                 return Err(PatmatError::new(
                     ErrorCode::InstallFailed,
                     format!(
-                        "refusing to overwrite symlink or non-regular Windows startup entry {}",
+                        "refusing symlink, reparse point, or non-directory Startup dir {}",
+                        parent.display()
+                    ),
+                )
+                .with_stage("install"));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(PatmatError::new(
+                ErrorCode::InstallFailed,
+                format!("cannot inspect Startup dir {}: {e}", parent.display()),
+            )
+            .with_stage("install"));
+        }
+    }
+
+    let mut created_new = true;
+    match fs::symlink_metadata(unit_path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse_point(&meta) || !meta.file_type().is_file() {
+                return Err(PatmatError::new(
+                    ErrorCode::InstallFailed,
+                    format!(
+                        "refusing to overwrite symlink, reparse point, or non-regular Windows startup entry {}",
                         unit_path.display()
                     ),
                 )
@@ -603,13 +971,6 @@ pub fn install_windows_login_item(
         }
     }
 
-    let parent = unit_path.parent().ok_or_else(|| {
-        PatmatError::new(
-            ErrorCode::InstallFailed,
-            format!("no parent directory for {}", unit_path.display()),
-        )
-        .with_stage("install")
-    })?;
     fs::create_dir_all(parent).map_err(|e| {
         PatmatError::new(
             ErrorCode::InstallFailed,
@@ -621,49 +982,52 @@ pub fn install_windows_login_item(
         .with_stage("install")
     })?;
 
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(
-        ".{WINDOWS_STARTUP_LAUNCHER_FILENAME}.tmp.{}",
-        std::process::id()
+        ".{WINDOWS_STARTUP_LAUNCHER_FILENAME}.tmp.{}.{seq}",
+        std::process::id(),
     ));
-    fs::write(&tmp_path, content.as_bytes()).map_err(|e| {
-        PatmatError::new(
+    let mut tmp_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| {
+            PatmatError::new(
+                ErrorCode::InstallFailed,
+                format!(
+                    "failed to create temp startup item {}: {e}",
+                    tmp_path.display()
+                ),
+            )
+            .with_stage("install")
+        })?;
+    if let Err(e) = tmp_file
+        .write_all(content.as_bytes())
+        .and_then(|()| tmp_file.sync_all())
+    {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(PatmatError::new(
             ErrorCode::InstallFailed,
             format!(
                 "failed to write temp startup item {}: {e}",
                 tmp_path.display()
             ),
         )
-        .with_stage("install")
-    })?;
-    if let Err(e) = fs::rename(&tmp_path, unit_path) {
-        // Windows `MoveFile` may fail if target exists; fall back to replace after validating non-symlink.
-        #[cfg(windows)]
-        {
-            let _ = fs::remove_file(unit_path);
-            if let Err(e2) = fs::rename(&tmp_path, unit_path) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(PatmatError::new(
-                    ErrorCode::InstallFailed,
-                    format!(
-                        "failed to install startup item {}: {e2}",
-                        unit_path.display()
-                    ),
-                )
-                .with_stage("install"));
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(PatmatError::new(
-                ErrorCode::InstallFailed,
-                format!(
-                    "failed to rename temp startup item into {}: {e}",
-                    unit_path.display()
-                ),
-            )
-            .with_stage("install"));
-        }
+        .with_stage("install"));
+    }
+    drop(tmp_file);
+
+    if let Err(e) = replace_file_atomic(&tmp_path, unit_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(PatmatError::new(
+            ErrorCode::InstallFailed,
+            format!(
+                "failed to atomically replace startup item {} (existing file preserved): {e}",
+                unit_path.display()
+            ),
+        )
+        .with_stage("install"));
     }
 
     Ok(InstalledWindowsLoginItem {
@@ -715,7 +1079,7 @@ pub fn cleanup_owned_hkcu_run_value(
 
     use crate::sys_windows::to_wide_null;
 
-    const HKEY_CURRENT_USER: *mut c_void = 0x8000_0001usize as *mut c_void;
+    const HKEY_CURRENT_USER: *mut c_void = 0x8000_0001u32 as i32 as isize as *mut c_void;
     const KEY_READ: u32 = 0x0002_0019;
     const KEY_SET_VALUE: u32 = 0x0002;
     const REG_SZ: u32 = 1;
@@ -985,5 +1349,158 @@ mod tests {
             ),
             WindowsHkcuRunDecision::Preserve { .. }
         ));
+    }
+
+    #[test]
+    fn windows_login_item_install_and_legacy_template_decisions_enforce_ownership_and_digest() {
+        let dir = TempDir::new().unwrap();
+        let startup_dir = dir.path().join("Startup");
+        let unit_path = startup_dir.join(WINDOWS_STARTUP_LAUNCHER_FILENAME);
+        let root_a = Path::new(r"C:\Users\Alice\pat-mat");
+        let exe_a = Path::new(r"C:\Users\Alice\pat-mat\bin\patmat-rs.exe");
+        let root_b = Path::new(r"C:\Users\Alice\pat-mat-other");
+        let exe_b = Path::new(r"C:\Users\Alice\pat-mat-other\bin\patmat-rs.exe");
+
+        // Absent + enabled -> CreateNew; absent + disabled -> NoopAbsentDisabled.
+        assert_eq!(
+            evaluate_windows_login_item_install(&unit_path, root_a, exe_a, None, None, true, false, true),
+            WindowsLoginItemInstallDecision::CreateNew
+        );
+        assert_eq!(
+            evaluate_windows_login_item_install(&unit_path, root_a, exe_a, None, None, true, false, false),
+            WindowsLoginItemInstallDecision::NoopAbsentDisabled
+        );
+
+        // Install canonical template -> matches recorded digest on upgrade/disable AND legacy
+        // exact-template check when no digest is recorded.
+        let installed =
+            install_windows_login_item(&unit_path, root_a, &exe_a.to_string_lossy(), true).unwrap();
+        assert!(matches!(
+            evaluate_windows_login_item_install(
+                &unit_path,
+                root_a,
+                exe_a,
+                Some(exe_a),
+                Some(&installed.content_sha256),
+                false,
+                false,
+                true,
+            ),
+            WindowsLoginItemInstallDecision::UpdateOrDisableOwned {
+                adopted_legacy: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            evaluate_windows_login_item_install(
+                &unit_path,
+                root_a,
+                exe_a,
+                None,
+                None,
+                true,
+                false,
+                false,
+            ),
+            WindowsLoginItemInstallDecision::UpdateOrDisableOwned {
+                adopted_legacy: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            evaluate_windows_login_item_removal(&unit_path, root_a, exe_a, None),
+            WindowsLoginItemRemovalDecision::RemoveOwned { .. }
+        ));
+
+        // User-edited file MUST be preserved BOTH with recorded digest AND without recorded digest
+        // (legacy template check fails once user appends any line!).
+        let orig = fs::read_to_string(&unit_path).unwrap();
+        fs::write(&unit_path, format!("{orig}REM user custom line\r\n")).unwrap();
+        assert!(matches!(
+            evaluate_windows_login_item_install(
+                &unit_path,
+                root_a,
+                exe_a,
+                Some(exe_a),
+                Some(&installed.content_sha256),
+                false,
+                false,
+                true,
+            ),
+            WindowsLoginItemInstallDecision::Preserve { .. }
+        ));
+        assert!(matches!(
+            evaluate_windows_login_item_install(
+                &unit_path,
+                root_a,
+                exe_a,
+                None,
+                None,
+                true,
+                false,
+                true,
+            ),
+            WindowsLoginItemInstallDecision::Preserve { .. }
+        ));
+        assert!(matches!(
+            evaluate_windows_login_item_removal(&unit_path, root_a, exe_a, None),
+            WindowsLoginItemRemovalDecision::PreserveForeignOrModified { .. }
+        ));
+
+        // Foreign install MUST be preserved.
+        assert!(matches!(
+            evaluate_windows_login_item_install(&unit_path, root_b, exe_b, None, None, true, false, true),
+            WindowsLoginItemInstallDecision::Preserve { .. }
+        ));
+
+        // Symlinked target MUST be refused.
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("other.cmd");
+            fs::write(&target, "echo hi\n").unwrap();
+            let sym = dir.path().join("sym-patmat-daemon.cmd");
+            std::os::unix::fs::symlink(&target, &sym).unwrap();
+            assert!(matches!(
+                evaluate_windows_login_item_install(&sym, root_a, exe_a, None, None, true, false, true),
+                WindowsLoginItemInstallDecision::RefuseUnsafe { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn windows_startup_path_honors_appdata_and_hkcu_sign_extension_is_exact() {
+        let home = Path::new("/tmp/win-home");
+        let custom_appdata = "/tmp/custom-roaming";
+        let resolved =
+            resolve_windows_login_unit_path_with_appdata(home, Some(custom_appdata), None);
+        assert_eq!(
+            resolved,
+            PathBuf::from(custom_appdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+                .join("Startup")
+                .join(WINDOWS_STARTUP_LAUNCHER_FILENAME)
+        );
+        let fallback = resolve_windows_login_unit_path_with_appdata(home, None, None);
+        assert_eq!(
+            fallback,
+            home.join("AppData")
+                .join("Roaming")
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+                .join("Startup")
+                .join(WINDOWS_STARTUP_LAUNCHER_FILENAME)
+        );
+
+        // Verify Win64 HKEY_CURRENT_USER sign extension expression matches 0xFFFF_FFFF_8000_0001.
+        let sign_extended = (0x8000_0001u32 as i32 as isize) as usize;
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(sign_extended, 0xFFFF_FFFF_8000_0001usize);
+        #[cfg(target_pointer_width = "32")]
+        assert_eq!(sign_extended, 0x8000_0001usize);
     }
 }

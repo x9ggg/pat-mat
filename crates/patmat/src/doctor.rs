@@ -41,10 +41,11 @@ use crate::install::config::{
     inspect_agy_allows_patmat, inspect_codex_mcp, inspect_herdr_sidebar, inspect_pointer,
     sha256_hex,
 };
-use crate::install::manifest::InstallManifest;
+use crate::install::manifest::{EntryKind, InstallManifest};
 use crate::install::plan::{
-    is_executable_file, read_git_state_readonly, read_version_for_source_path,
-    resolve_git_ref_readonly, resolve_install_state_dir_from_process,
+    find_repo_binary_for_platform, is_executable_file, read_git_state_readonly,
+    read_shim_version_from_file, read_version_for_source_path, resolve_git_ref_readonly,
+    resolve_home_dir_from_env, resolve_install_state_dir_from_process, resolve_shim_and_repo_root,
 };
 use crate::paths::RuntimePaths;
 use crate::service::{
@@ -97,8 +98,9 @@ pub fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
     let mut checks = Vec::new();
 
     let path_env = std::env::var("PATH").unwrap_or_default();
-    let home = std::env::var("HOME").unwrap_or_default();
-    let home_path = PathBuf::from(&home);
+    let home_path = resolve_home_dir_from_env(cfg!(windows), |k| std::env::var(k).ok())
+        .unwrap_or_default();
+    let home = home_path.to_string_lossy().into_owned();
     let paths_res = RuntimePaths::resolve();
     let test_mode = paths_res.as_ref().is_ok_and(|p| p.test_mode);
     let test_mode_requested = std::env::var("PATMAT_TEST_MODE").as_deref() == Ok("1");
@@ -320,12 +322,22 @@ fn check_install_layer(
     // patmat on PATH + source/version/duplicate/degradation detection (Q29, Issue #32 AC3)
     let patmat_hits = find_all_on_path(path_env, "patmat");
     if patmat_hits.is_empty() {
-        let next = match shim_path {
-            Some(s) => format!(
-                "Run \"{}\" install and add ~/.local/bin to PATH.",
-                s.display()
-            ),
-            None => "Run patmat install and add ~/.local/bin to PATH.".to_string(),
+        let next = if cfg!(windows) {
+            match shim_path {
+                Some(s) => format!(
+                    "Run \"{}\" install and add its bin directory to user PATH (or rerun install.ps1).",
+                    s.display()
+                ),
+                None => "Run install.ps1 or add the patmat bin directory to user PATH.".to_string(),
+            }
+        } else {
+            match shim_path {
+                Some(s) => format!(
+                    "Run \"{}\" install and add ~/.local/bin to PATH.",
+                    s.display()
+                ),
+                None => "Run patmat install and add ~/.local/bin to PATH.".to_string(),
+            }
         };
         checks.push(
             DoctorCheck::new(
@@ -381,10 +393,13 @@ fn check_install_layer(
             }
             checks.push(chk);
         } else {
+            let is_launcher_parent =
+                |p: &Path| p.ends_with("scripts") || p.ends_with("bin");
             let source_conflict = expected_shim_canon.as_ref().is_some_and(|exp| {
-                exp != first_canon && first_canon.parent().is_some_and(|p| p.ends_with("scripts"))
+                exp != first_canon && first_canon.parent().is_some_and(is_launcher_parent)
             });
-            let local_bin_not_symlink = *first_hit == home.join(".local/bin/patmat")
+            let local_bin_not_symlink = !cfg!(windows)
+                && *first_hit == home.join(".local/bin/patmat")
                 && fs::symlink_metadata(first_hit)
                     .map(|m| !m.file_type().is_symlink())
                     .unwrap_or(false);
@@ -394,12 +409,9 @@ fn check_install_layer(
                 .is_none()
                 && first_canon
                     .parent()
-                    .filter(|p| p.ends_with("scripts"))
+                    .filter(|p| is_launcher_parent(p))
                     .and_then(Path::parent)
-                    .is_some_and(|r| {
-                        !is_executable_file(&r.join("bin/patmat-rs"))
-                            && !is_executable_file(&r.join("target/release/patmat-rs"))
-                    });
+                    .is_some_and(|r| find_repo_binary_for_platform(r, cfg!(windows)).is_none());
 
             let mut chk = if source_conflict {
                 let exp = expected_shim_canon.as_ref().unwrap();
@@ -433,19 +445,26 @@ fn check_install_layer(
                 .with_reason("not_a_symlink")
                 .with_next_step("Remove the standalone copy and rerun patmat install.")
             } else if companion_bin_missing {
+                let expected_bin_label = if cfg!(windows) {
+                    "bin\\patmat-rs.exe or target\\release\\patmat-rs.exe"
+                } else {
+                    "bin/patmat-rs or target/release/patmat-rs"
+                };
                 DoctorCheck::new(
                     DoctorLayer::Install,
                     "path",
                     CheckStatus::Warn,
                     format!(
-                        "patmat on PATH ({} -> {}) is missing its release binary target/release/patmat-rs.",
+                        "patmat on PATH ({} -> {}) is missing its runtime binary ({expected_bin_label}).",
                         first_hit.display(),
                         first_canon.display()
                     ),
                 )
                 .with_code("binary_degraded")
                 .with_reason("companion_binary_missing")
-                .with_next_step("Run patmat install to build target/release/patmat-rs.")
+                .with_next_step(format!(
+                    "Run patmat install (or reinstall the release bundle) to provide {expected_bin_label}."
+                ))
             } else {
                 let ver_suffix = first_ver
                     .as_deref()
@@ -486,7 +505,7 @@ fn check_install_layer(
                 "jq is not installed.",
             )
             .with_code("missing_dependency")
-            .with_next_step("Install jq (e.g. brew install jq)."),
+            .with_next_step(jq_install_hint_for_os(std::env::consts::OS)),
         );
     }
 
@@ -979,63 +998,128 @@ fn check_install_layer(
                 );
             } else if let Some(ref exp_root) = expected_root_canon {
                 if &canon_dir != exp_root {
-                    let points_to_other_repo = canon_dir.join("scripts/patmat").is_file();
-                    let (code, reason, msg) = if points_to_other_repo {
-                        (
-                            "skill_source_conflict",
-                            "points_to_other_checkout",
-                            format!(
-                                "{}'s skill ({}) points to another pat-mat checkout {} ({}), expected {}",
-                                cli.bin,
-                                skill_dir.display(),
-                                canon_dir.display(),
-                                skill_ver.as_deref().unwrap_or("unknown"),
-                                exp_root.display()
-                            ),
-                        )
-                    } else if !is_symlink {
-                        (
-                            "skill_degraded",
-                            "copied_non_symlink",
-                            format!(
-                                "{}'s skill ({}) is a standalone directory copy instead of a symlink to {}",
-                                cli.bin,
-                                skill_dir.display(),
-                                exp_root.display()
-                            ),
-                        )
+                    let managed_copied_skill = !is_symlink
+                        && (cfg!(windows)
+                            || manifest.is_some_and(|m| {
+                                let skill_ids: &[&str] = if skill_dir
+                                    == home.join(".agents/skills/pat-mat")
+                                {
+                                    &["skill:codex", "skill:agy"]
+                                } else {
+                                    &[]
+                                };
+                                let own_id = format!("skill:{}", cli.bin);
+                                let check_entry = |id: &str| {
+                                    m.find_entry(id).is_some_and(|e| {
+                                        e.kind == EntryKind::CopiedFile
+                                            && crate::install::manifest::logical_paths_match(
+                                                Path::new(&e.path),
+                                                &skill_file,
+                                            )
+                                    })
+                                };
+                                check_entry(&own_id) || skill_ids.iter().any(|id| check_entry(id))
+                            }));
+                    if managed_copied_skill {
+                        let expected_skill = exp_root.join("SKILL.md");
+                        if files_identical(&expected_skill, &skill_file) {
+                            checks.push(
+                                DoctorCheck::new(
+                                    DoctorLayer::Install,
+                                    format!("skill_{}", cli.bin),
+                                    CheckStatus::Pass,
+                                    format!(
+                                        "{} can read the skill (managed copy {})",
+                                        cli.bin,
+                                        skill_file.display()
+                                    ),
+                                )
+                                .with_path(skill_file.to_string_lossy().into_owned())
+                                .with_target(expected_skill.to_string_lossy().into_owned())
+                                .with_version(VERSION),
+                            );
+                        } else {
+                            checks.push(
+                                DoctorCheck::new(
+                                    DoctorLayer::Install,
+                                    format!("skill_{}", cli.bin),
+                                    CheckStatus::Warn,
+                                    format!(
+                                        "{}'s managed skill copy ({}) differs from {}",
+                                        cli.bin,
+                                        skill_file.display(),
+                                        expected_skill.display()
+                                    ),
+                                )
+                                .with_code("skill_outdated")
+                                .with_reason("copied_skill_differs")
+                                .with_path(skill_file.to_string_lossy().into_owned())
+                                .with_target(expected_skill.to_string_lossy().into_owned())
+                                .with_next_step(
+                                    "Review local edits or rerun patmat install to refresh the managed SKILL.md copy.",
+                                ),
+                            );
+                        }
                     } else {
-                        (
-                            "skill_source_conflict",
-                            "points_to_other_directory",
-                            format!(
-                                "{}'s skill ({}) points to {}, expected {}",
-                                cli.bin,
-                                skill_dir.display(),
-                                canon_dir.display(),
-                                exp_root.display()
-                            ),
+                        let points_to_other_repo = canon_dir.join("scripts/patmat").is_file()
+                            || canon_dir.join("bin/patmat.cmd").is_file();
+                        let (code, reason, msg) = if points_to_other_repo {
+                            (
+                                "skill_source_conflict",
+                                "points_to_other_checkout",
+                                format!(
+                                    "{}'s skill ({}) points to another pat-mat checkout {} ({}), expected {}",
+                                    cli.bin,
+                                    skill_dir.display(),
+                                    canon_dir.display(),
+                                    skill_ver.as_deref().unwrap_or("unknown"),
+                                    exp_root.display()
+                                ),
+                            )
+                        } else if !is_symlink {
+                            (
+                                "skill_degraded",
+                                "copied_non_symlink",
+                                format!(
+                                    "{}'s skill ({}) is a standalone directory copy instead of a symlink to {}",
+                                    cli.bin,
+                                    skill_dir.display(),
+                                    exp_root.display()
+                                ),
+                            )
+                        } else {
+                            (
+                                "skill_source_conflict",
+                                "points_to_other_directory",
+                                format!(
+                                    "{}'s skill ({}) points to {}, expected {}",
+                                    cli.bin,
+                                    skill_dir.display(),
+                                    canon_dir.display(),
+                                    exp_root.display()
+                                ),
+                            )
+                        };
+                        let mut chk = DoctorCheck::new(
+                            DoctorLayer::Install,
+                            format!("skill_{}", cli.bin),
+                            CheckStatus::Warn,
+                            msg,
                         )
-                    };
-                    let mut chk = DoctorCheck::new(
-                        DoctorLayer::Install,
-                        format!("skill_{}", cli.bin),
-                        CheckStatus::Warn,
-                        msg,
-                    )
-                    .with_code(code)
-                    .with_reason(reason)
-                    .with_path(skill_dir.to_string_lossy().into_owned())
-                    .with_target(canon_dir.to_string_lossy().into_owned())
-                    .with_next_step(format!(
-                        "Repoint {} to {} (or rerun patmat install after removing the old link).",
-                        skill_dir.display(),
-                        exp_root.display()
-                    ));
-                    if let Some(v) = skill_ver {
-                        chk = chk.with_version(v);
+                        .with_code(code)
+                        .with_reason(reason)
+                        .with_path(skill_dir.to_string_lossy().into_owned())
+                        .with_target(canon_dir.to_string_lossy().into_owned())
+                        .with_next_step(format!(
+                            "Repoint {} to {} (or rerun patmat install after removing the old link).",
+                            skill_dir.display(),
+                            exp_root.display()
+                        ));
+                        if let Some(v) = skill_ver {
+                            chk = chk.with_version(v);
+                        }
+                        checks.push(chk);
                     }
-                    checks.push(chk);
                 } else {
                     let ver_suffix = skill_ver
                         .as_deref()
@@ -2691,43 +2775,23 @@ fn check_management_layer(
     }
 }
 
+fn jq_install_hint_for_os(os: &str) -> &'static str {
+    match os {
+        "macos" => "Install jq (e.g. brew install jq).",
+        "windows" => "Install jq (e.g. winget install jqlang.jq or choco install jq).",
+        _ => "Install jq via your package manager (e.g. sudo apt install jq or sudo dnf install jq).",
+    }
+}
+
 fn resolve_shim_and_root() -> (Option<PathBuf>, Option<PathBuf>) {
-    if let Ok(shim) = std::env::var("PATMAT_SHIM_PATH") {
-        if !shim.is_empty() {
-            let p = PathBuf::from(shim);
-            let root = p.parent().and_then(Path::parent).map(Path::to_path_buf);
-            return (Some(p), root);
-        }
+    match resolve_shim_and_repo_root() {
+        Some((shim, root)) => (Some(shim), Some(root)),
+        None => (None, None),
     }
-    if let Ok(exe) = std::env::current_exe() {
-        let mut cur = exe.parent();
-        while let Some(dir) = cur {
-            if dir.join("SKILL.md").is_file() && dir.join("scripts/patmat").is_file() {
-                return (Some(dir.join("scripts/patmat")), Some(dir.to_path_buf()));
-            }
-            cur = dir.parent();
-        }
-    }
-    (None, None)
 }
 
 fn read_shim_version(shim: &Path) -> Option<String> {
-    let content = fs::read_to_string(shim).ok()?;
-    for line in content.lines().take(30) {
-        if let Some(rest) = line.strip_prefix("VERSION=") {
-            let v = rest
-                .split('#')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .trim_matches('"')
-                .trim_matches('\'');
-            if !v.is_empty() {
-                return Some(v.to_string());
-            }
-        }
-    }
-    None
+    read_shim_version_from_file(shim)
 }
 
 fn find_cli_binary(exec_env: &HostExecEnv, path_env: &str, cli: &str) -> Option<PathBuf> {
@@ -3002,5 +3066,14 @@ mod tests {
         let isolated_env =
             HostExecEnv::resolve(&path_env, Some(fake_home.to_str().unwrap()), None, false);
         assert_eq!(find_cli_binary(&isolated_env, &path_env, "kimi"), None);
+    }
+
+    #[test]
+    fn jq_install_hint_is_platform_appropriate() {
+        assert!(jq_install_hint_for_os("macos").contains("brew install jq"));
+        assert!(jq_install_hint_for_os("windows").contains("winget install jqlang.jq"));
+        assert!(!jq_install_hint_for_os("windows").contains("brew"));
+        assert!(jq_install_hint_for_os("linux").contains("apt install jq"));
+        assert!(!jq_install_hint_for_os("linux").contains("brew"));
     }
 }
