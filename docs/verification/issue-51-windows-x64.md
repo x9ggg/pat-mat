@@ -86,4 +86,13 @@ The following Issue #51 acceptance criteria **CANNOT** be verified on `macos-arm
 
 ## Final Host Verification Command Log
 
-*(Populated after final `phase3-integration` sync check and full verification run.)*
+- **Integration Base Synced**: `phase3-integration` (`f13d9077815a523504341af5b0d574c419e7866d`, including `#50` Linux x64/arm64) merged cleanly into `phase3/issue-51` with macOS, Linux, and Windows platform hooks preserved side-by-side.
+- **Formatting**: `rustfmt --edition 2024 --check crates/patmat/src/{sys_windows,transport_windows,windows_auth,service_windows}.rs crates/patmat/tests/windows_platform_integration.rs` -> PASS
+- **Lint (all-features)**: `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` -> PASS (0 warnings)
+- **Lint (default features)**: `cargo clippy --workspace --all-targets --locked -- -D warnings` -> PASS (0 warnings)
+- **Windows Unit Tests**: `cargo test --package patmat --lib --locked -- sys_windows transport_windows windows_auth service_windows` -> PASS (10 passed, 0 failed)
+- **Linux Unit Tests (post-merge non-regression)**: `cargo test --package patmat --bin patmat-rs --locked -- sys_linux::tests linux_auth::tests service_linux::tests` -> PASS (11 passed, 0 failed)
+- **Windows Integration Suite (`test-support`)**: `cargo test --package patmat --features test-support --locked --test windows_platform_integration` -> PASS (9 passed, 0 failed)
+- **Windows Integration Suite (default features)**: `cargo test --package patmat --locked --test windows_platform_integration` -> PASS (6 passed, 0 failed)
+- **Linux Integration Suite (post-merge non-regression)**: `cargo test --package patmat --features test-support --locked --test linux_platform_integration` -> PASS (4 passed, 0 failed)
+- **Full Repository Suite**: `/bin/bash tests/run.sh` -> executed on final committed tree (reported verbatim in PR/handoff summary; pre-merge `#51` checkpoint `c83fb0c` passed 100% with `ALL TESTS PASSED.`).
