@@ -5,6 +5,7 @@ use std::fs::{self, File};
 #[cfg(unix)]
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::net::TcpStream;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 #[cfg(unix)]
@@ -12,6 +13,7 @@ use std::os::unix::io::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use patmat_core::error::{ErrorCode, PatmatError};
@@ -466,7 +468,19 @@ pub fn is_peer_disconnected(fd: RawIpcHandle) -> bool {
                 libc::MSG_PEEK | libc::MSG_DONTWAIT,
             )
         };
-        return n == 0;
+        if n == 0 {
+            return true;
+        }
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            return matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::NotConnected
+            );
+        }
     }
     false
 }
@@ -474,6 +488,20 @@ pub fn is_peer_disconnected(fd: RawIpcHandle) -> bool {
 #[cfg(windows)]
 pub fn is_peer_disconnected(handle: RawIpcHandle) -> bool {
     patmat::transport_windows::is_raw_pipe_handle_disconnected(handle)
+}
+
+/// Non-blocking disconnect check for a connected loopback TCP stream.
+///
+/// On Windows this uses Winsock readiness + non-blocking peek (`WSAPoll` + `recv(MSG_PEEK)`)
+/// and NEVER casts a Winsock `SOCKET` to a Named Pipe `HANDLE` for `PeekNamedPipe`.
+#[cfg(unix)]
+pub fn is_tcp_stream_disconnected(stream: &TcpStream) -> bool {
+    is_peer_disconnected(stream.as_raw_fd())
+}
+
+#[cfg(windows)]
+pub fn is_tcp_stream_disconnected(stream: &TcpStream) -> bool {
+    patmat::transport_windows::is_windows_tcp_disconnected(stream)
 }
 
 /// Non-blocking check returning `true` iff `lease_path` is a private `0600` same-UID regular
@@ -524,8 +552,11 @@ pub fn is_relay_lease_held(lease_path: &Path, _expected_uid: u32) -> bool {
 /// all release daemon waiter slots immediately upon client exit or cancellation (Issue #48).
 #[derive(Clone, Debug)]
 pub enum PeerDisconnectProbe {
-    /// Connected local stream handle (Unix domain socket / loopback TCP FD, or Windows Named Pipe handle).
+    /// Connected local IPC stream handle (Unix domain socket FD, or Windows Named Pipe handle).
     SocketFd(RawIpcHandle),
+    /// Connected loopback TCP stream probed via socket readiness/non-blocking peek
+    /// (on Windows, uses Winsock directly and never casts a `SOCKET` to a Named Pipe `HANDLE`).
+    TcpStream(Arc<TcpStream>),
     /// Private file-relay requester lock lease file + expiry deadline.
     RelayLease {
         lease_path: PathBuf,
@@ -538,6 +569,7 @@ impl PeerDisconnectProbe {
     pub fn is_disconnected(&self, paths: &crate::paths::RuntimePaths) -> bool {
         match self {
             PeerDisconnectProbe::SocketFd(fd) => is_peer_disconnected(*fd),
+            PeerDisconnectProbe::TcpStream(stream) => is_tcp_stream_disconnected(stream),
             PeerDisconnectProbe::RelayLease {
                 lease_path,
                 expected_uid,
@@ -551,11 +583,12 @@ impl PeerDisconnectProbe {
         }
     }
 
-    /// Return the underlying stream handle when this probe is a connected direct socket (`None` on relay).
+    /// Return the underlying stream handle when this probe is a connected direct IPC socket
+    /// (`None` on loopback TCP and private file-relay).
     pub fn raw_socket_fd(&self) -> Option<RawIpcHandle> {
         match self {
             PeerDisconnectProbe::SocketFd(fd) => Some(*fd),
-            PeerDisconnectProbe::RelayLease { .. } => None,
+            PeerDisconnectProbe::TcpStream(_) | PeerDisconnectProbe::RelayLease { .. } => None,
         }
     }
 }
@@ -574,9 +607,16 @@ pub fn is_write_fd_closed(fd: RawIpcHandle) -> bool {
     rc > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
 }
 
+/// Non-blocking probe checking whether a Windows write-end pipe handle (such as redirected
+/// `stdout`) has transitioned to a closing/disconnected state.
+///
+/// Does NOT call `PeekNamedPipe` (which requires `GENERIC_READ` on the pipe handle). Delegates
+/// to the isolated `NtQueryInformationFile(FilePipeLocalInformation)` check and falls back
+/// conservatively to `false` when the handle is not a pipe or lacks `FILE_READ_ATTRIBUTES`
+/// (in which case real sink write failures drive cancellation).
 #[cfg(windows)]
-pub fn is_write_fd_closed(_fd: RawIpcHandle) -> bool {
-    false
+pub fn is_write_fd_closed(handle: RawIpcHandle) -> bool {
+    patmat::transport_windows::is_windows_write_pipe_handle_closed(handle)
 }
 
 #[cfg(test)]
@@ -640,6 +680,51 @@ mod tests {
         assert!(wait_until(Duration::from_secs(1), || {
             is_write_fd_closed(wfd.as_raw_fd())
         }));
+    }
+
+    #[test]
+    fn tcp_stream_disconnect_probe_distinguishes_idle_readable_and_eof() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+
+        let probe = PeerDisconnectProbe::TcpStream(Arc::new(server));
+        assert!(
+            probe.raw_socket_fd().is_none(),
+            "loopback TCP probe must not expose a direct IPC socket handle"
+        );
+        // 1. Open idle socket (no data yet) -> not disconnected.
+        let PeerDisconnectProbe::TcpStream(ref srv_arc) = probe else {
+            unreachable!();
+        };
+        assert!(!is_tcp_stream_disconnected(srv_arc));
+
+        // 2. Peer writes unread bytes while staying connected -> still not disconnected!
+        client.write_all(b"x").unwrap();
+        client.flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(
+            !is_tcp_stream_disconnected(srv_arc),
+            "buffered readable bytes must not be misclassified as disconnect"
+        );
+
+        // Drain the buffered byte so the subsequent close tests clean EOF on an empty buffer.
+        let mut drain = [0u8; 1];
+        std::io::Read::read_exact(&mut (&**srv_arc), &mut drain).unwrap();
+        assert_eq!(drain, *b"x");
+        assert!(!is_tcp_stream_disconnected(srv_arc));
+
+        // 3. Clean peer close -> detected as disconnected!
+        drop(client);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while !is_tcp_stream_disconnected(srv_arc) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            is_tcp_stream_disconnected(srv_arc),
+            "clean TCP peer close must be detected as disconnected"
+        );
     }
 
     #[test]

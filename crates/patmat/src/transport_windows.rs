@@ -163,6 +163,175 @@ pub enum WindowsPipePoll {
     Timeout,
 }
 
+/// Win32 Named Pipe / Winsock / NT error & state constants shared by cross-platform classifiers
+/// and native Windows FFI.
+pub const WIN32_ERROR_BROKEN_PIPE: i32 = 109;
+pub const WIN32_ERROR_NO_DATA: i32 = 232;
+pub const WIN32_ERROR_PIPE_NOT_CONNECTED: i32 = 233;
+pub const WIN32_ERROR_OPERATION_ABORTED: i32 = 995;
+
+pub const WSAPOLL_POLLERR: i16 = 0x0001;
+pub const WSAPOLL_POLLHUP: i16 = 0x0002;
+pub const WSAPOLL_POLLNVAL: i16 = 0x0004;
+pub const WSAPOLL_POLLRDNORM: i16 = 0x0100;
+
+pub const WSAEWOULDBLOCK: i32 = 10035;
+pub const WSAENOTSOCK: i32 = 10038;
+pub const WSAEMSGSIZE: i32 = 10040;
+pub const WSAENETRESET: i32 = 10052;
+pub const WSAECONNABORTED: i32 = 10053;
+pub const WSAECONNRESET: i32 = 10054;
+pub const WSAENOTCONN: i32 = 10057;
+pub const WSAESHUTDOWN: i32 = 10058;
+
+pub const NT_STATUS_SUCCESS: i32 = 0;
+pub const NT_STATUS_PIPE_DISCONNECTED: i32 = 0xC000_00B0u32 as i32;
+pub const NT_STATUS_PIPE_CLOSING: i32 = 0xC000_00B1u32 as i32;
+pub const NT_STATUS_PIPE_BROKEN: i32 = 0xC000_014Bu32 as i32;
+pub const FILE_PIPE_DISCONNECTED_STATE: u32 = 1;
+pub const FILE_PIPE_LISTENING_STATE: u32 = 2;
+pub const FILE_PIPE_CONNECTED_STATE: u32 = 3;
+pub const FILE_PIPE_CLOSING_STATE: u32 = 4;
+
+/// Non-blocking peer state observed on a connected TCP stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TcpPeerState {
+    /// Connection is open and no unread bytes are currently queued (`WouldBlock` / poll timeout 0).
+    NoData,
+    /// Connection is open and unread bytes are queued (`recv(MSG_PEEK) > 0`).
+    ReadableBytes,
+    /// Peer performed a clean orderly close / EOF (`recv(MSG_PEEK) == 0` or `POLLHUP`).
+    CleanEof,
+    /// Peer aborted or reset the connection (`WSAECONNRESET`, `POLLERR`, `POLLNVAL`, etc.).
+    ConnectionReset,
+}
+
+impl TcpPeerState {
+    pub fn is_disconnected(self) -> bool {
+        matches!(self, Self::CleanEof | Self::ConnectionReset)
+    }
+}
+
+fn is_wsa_disconnect_error(code: i32) -> bool {
+    matches!(
+        code,
+        WSAECONNRESET
+            | WSAECONNABORTED
+            | WSAENETRESET
+            | WSAENOTCONN
+            | WSAESHUTDOWN
+            | WSAENOTSOCK
+    )
+}
+
+/// Pure classifier for Windows `WSAPoll(POLLRDNORM, 0)` + conditional `recv(..., MSG_PEEK)`
+/// results, explicitly distinguishing would-block / no-data vs readable bytes vs clean EOF vs
+/// connection reset without mutating socket blocking mode or ever calling `PeekNamedPipe`.
+pub fn classify_windows_tcp_poll_and_peek(
+    poll_rc: i32,
+    revents: i16,
+    poll_wsa_err: Option<i32>,
+    peek_rc: Option<i32>,
+    peek_wsa_err: Option<i32>,
+) -> TcpPeerState {
+    if poll_rc == 0 {
+        return TcpPeerState::NoData;
+    }
+    if poll_rc < 0 {
+        return if poll_wsa_err.is_some_and(is_wsa_disconnect_error) {
+            TcpPeerState::ConnectionReset
+        } else {
+            TcpPeerState::NoData
+        };
+    }
+    if (revents & (WSAPOLL_POLLERR | WSAPOLL_POLLNVAL)) != 0 {
+        return TcpPeerState::ConnectionReset;
+    }
+    let has_hup = (revents & WSAPOLL_POLLHUP) != 0;
+    let has_rdnorm = (revents & WSAPOLL_POLLRDNORM) != 0;
+    if !has_hup && !has_rdnorm {
+        return TcpPeerState::NoData;
+    }
+    match peek_rc {
+        Some(n) if n > 0 => TcpPeerState::ReadableBytes,
+        Some(0) => TcpPeerState::CleanEof,
+        Some(_) => match peek_wsa_err {
+            Some(WSAEMSGSIZE) => TcpPeerState::ReadableBytes,
+            Some(WSAEWOULDBLOCK) => {
+                if has_hup {
+                    TcpPeerState::CleanEof
+                } else {
+                    TcpPeerState::NoData
+                }
+            }
+            Some(code) if is_wsa_disconnect_error(code) => TcpPeerState::ConnectionReset,
+            _ => {
+                if has_hup {
+                    TcpPeerState::CleanEof
+                } else {
+                    TcpPeerState::NoData
+                }
+            }
+        },
+        None => {
+            if has_hup {
+                TcpPeerState::CleanEof
+            } else {
+                TcpPeerState::NoData
+            }
+        }
+    }
+}
+
+/// Pure classifier for `NtQueryInformationFile(FilePipeLocalInformation)` on a Windows pipe
+/// write-end (such as redirected `stdout`), avoiding `PeekNamedPipe` (which requires
+/// `GENERIC_READ`). Unknown/access-denied statuses fall back conservatively to `false` so
+/// stdin-EOF with open-stdout pipes are never falsely cancelled.
+pub fn classify_windows_write_pipe_query(nt_status: i32, named_pipe_state: u32) -> bool {
+    if nt_status == NT_STATUS_SUCCESS {
+        return matches!(
+            named_pipe_state,
+            FILE_PIPE_DISCONNECTED_STATE | FILE_PIPE_CLOSING_STATE
+        );
+    }
+    matches!(
+        nt_status,
+        NT_STATUS_PIPE_DISCONNECTED | NT_STATUS_PIPE_CLOSING | NT_STATUS_PIPE_BROKEN
+    )
+}
+
+/// Map a Win32 Named Pipe read completion error (`ReadFile` or overlapped `GetOverlappedResult`)
+/// to a Rust `std::io::Result<usize>`. Explicit pipe close maps to clean EOF (`Ok(0)`).
+pub fn map_windows_pipe_read_error(err: std::io::Error) -> std::io::Result<usize> {
+    match err.raw_os_error() {
+        Some(WIN32_ERROR_BROKEN_PIPE) | Some(WIN32_ERROR_PIPE_NOT_CONNECTED) => Ok(0),
+        Some(WIN32_ERROR_OPERATION_ABORTED) => Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "Windows Named Pipe read cancelled",
+        )),
+        _ => Err(err),
+    }
+}
+
+/// Map a Win32 Named Pipe write completion error (`WriteFile` or overlapped `GetOverlappedResult`)
+/// to a Rust `std::io::Result<usize>`. Explicit pipe close MUST return `ErrorKind::BrokenPipe`
+/// (NEVER `Ok(0)`).
+pub fn map_windows_pipe_write_error(err: std::io::Error) -> std::io::Result<usize> {
+    match err.raw_os_error() {
+        Some(WIN32_ERROR_BROKEN_PIPE)
+        | Some(WIN32_ERROR_PIPE_NOT_CONNECTED)
+        | Some(WIN32_ERROR_NO_DATA) => Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "Windows Named Pipe peer closed",
+        )),
+        Some(WIN32_ERROR_OPERATION_ABORTED) => Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "Windows Named Pipe write cancelled",
+        )),
+        _ => Err(err),
+    }
+}
+
 // =============================================================================
 // Native Win32 Overlapped Named Pipe implementation (`#[cfg(windows)]`)
 // =============================================================================
@@ -173,7 +342,8 @@ mod native {
     use std::ffi::c_void;
     use std::fs;
     use std::io::{self, Read, Write};
-    use std::net::Shutdown;
+    use std::net::{Shutdown, TcpStream};
+    use std::os::windows::io::AsRawSocket;
     use std::path::PathBuf;
     use std::ptr;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -202,19 +372,19 @@ mod native {
     const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
 
     const ERROR_FILE_NOT_FOUND: i32 = 2;
-    const ERROR_BROKEN_PIPE: i32 = 109;
     const ERROR_PIPE_BUSY: i32 = 231;
-    const ERROR_NO_DATA: i32 = 232;
-    const ERROR_PIPE_NOT_CONNECTED: i32 = 233;
     const ERROR_MORE_DATA: i32 = 234;
     const ERROR_PIPE_CONNECTED: i32 = 535;
-    const ERROR_OPERATION_ABORTED: i32 = 995;
     const ERROR_IO_PENDING: i32 = 997;
 
     const WAIT_OBJECT_0: u32 = 0x0000_0000;
     const WAIT_TIMEOUT: u32 = 0x0000_0102;
     const INFINITE: u32 = 0xFFFF_FFFF;
     const PIPE_BUF_SIZE: u32 = 64 * 1024;
+    const FILE_TYPE_PIPE: u32 = 0x0003;
+    const FILE_PIPE_LOCAL_INFORMATION_CLASS: u32 = 24;
+    const MSG_PEEK: i32 = 0x0002;
+    const SOCKET_ERROR: i32 = -1;
 
     #[repr(C)]
     struct Overlapped {
@@ -223,6 +393,54 @@ mod native {
         offset: u32,
         offset_high: u32,
         h_event: *mut c_void,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct WsaPollFd {
+        fd: usize,
+        events: i16,
+        revents: i16,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct IoStatusBlock {
+        status_or_pointer: usize,
+        information: usize,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct FilePipeLocalInformation {
+        named_pipe_type: u32,
+        named_pipe_configuration: u32,
+        maximum_instances: u32,
+        current_instances: u32,
+        inbound_quota: u32,
+        read_data_available: u32,
+        outbound_quota: u32,
+        write_quota_available: u32,
+        named_pipe_state: u32,
+        named_pipe_end: u32,
+    }
+
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn WSAPoll(fd_array: *mut WsaPollFd, fds: u32, timeout: i32) -> i32;
+        fn recv(s: usize, buf: *mut u8, len: i32, flags: i32) -> i32;
+        fn WSAGetLastError() -> i32;
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationFile(
+            file_handle: *mut c_void,
+            io_status_block: *mut IoStatusBlock,
+            file_information: *mut c_void,
+            length: u32,
+            file_information_class: u32,
+        ) -> i32;
     }
 
     #[link(name = "kernel32")]
@@ -277,6 +495,7 @@ mod native {
             lp_total_bytes_avail: *mut u32,
             lp_bytes_left_this_message: *mut u32,
         ) -> i32;
+        fn GetFileType(h_file: *mut c_void) -> u32;
         fn GetOverlappedResult(
             h_file: *mut c_void,
             lp_overlapped: *mut Overlapped,
@@ -457,7 +676,9 @@ mod native {
             }
             matches!(
                 io::Error::last_os_error().raw_os_error(),
-                Some(ERROR_BROKEN_PIPE) | Some(ERROR_PIPE_NOT_CONNECTED) | Some(ERROR_NO_DATA)
+                Some(WIN32_ERROR_BROKEN_PIPE)
+                    | Some(WIN32_ERROR_PIPE_NOT_CONNECTED)
+                    | Some(WIN32_ERROR_NO_DATA)
             )
         }
 
@@ -483,9 +704,9 @@ mod native {
                     let code = io::Error::last_os_error().raw_os_error();
                     if matches!(
                         code,
-                        Some(ERROR_BROKEN_PIPE)
-                            | Some(ERROR_PIPE_NOT_CONNECTED)
-                            | Some(ERROR_NO_DATA)
+                        Some(WIN32_ERROR_BROKEN_PIPE)
+                            | Some(WIN32_ERROR_PIPE_NOT_CONNECTED)
+                            | Some(WIN32_ERROR_NO_DATA)
                     ) {
                         return WindowsPipePoll::Disconnected;
                     }
@@ -502,7 +723,8 @@ mod native {
         }
     }
 
-    /// Non-blocking disconnect check from a raw pipe handle token (`PeerDisconnectProbe`).
+    /// Non-blocking disconnect check from a raw pipe handle token (`PeerDisconnectProbe::SocketFd`).
+    /// Strictly for Named Pipe handles with read access — NEVER pass a Winsock `SOCKET` here.
     pub fn is_raw_pipe_handle_disconnected(handle_token: usize) -> bool {
         if handle_token == 0 {
             return false;
@@ -527,8 +749,98 @@ mod native {
         }
         matches!(
             io::Error::last_os_error().raw_os_error(),
-            Some(ERROR_BROKEN_PIPE) | Some(ERROR_PIPE_NOT_CONNECTED) | Some(ERROR_NO_DATA)
+            Some(WIN32_ERROR_BROKEN_PIPE)
+                | Some(WIN32_ERROR_PIPE_NOT_CONNECTED)
+                | Some(WIN32_ERROR_NO_DATA)
         )
+    }
+
+    /// Non-blocking Winsock TCP peer state probe (`WSAPoll(POLLRDNORM, 0)` + conditional
+    /// `recv(..., MSG_PEEK)`). Never mutates socket blocking mode and never casts a `SOCKET`
+    /// to a Named Pipe `HANDLE` for `PeekNamedPipe`.
+    pub fn probe_windows_tcp_peer_state(stream: &TcpStream) -> TcpPeerState {
+        let sock = stream.as_raw_socket() as usize;
+        // Note: Winsock `WSAPoll` forbids `POLLERR`/`POLLHUP`/`POLLNVAL` in input `events`
+        // (`WSAEINVAL`) and reports them automatically in `revents`.
+        let mut pfd = WsaPollFd {
+            fd: sock,
+            events: WSAPOLL_POLLRDNORM,
+            revents: 0,
+        };
+        let poll_rc = unsafe { WSAPoll(&raw mut pfd, 1, 0) };
+        let poll_err = if poll_rc == SOCKET_ERROR {
+            Some(unsafe { WSAGetLastError() })
+        } else {
+            None
+        };
+        let needs_peek = poll_rc > 0
+            && (pfd.revents & (WSAPOLL_POLLERR | WSAPOLL_POLLNVAL)) == 0
+            && (pfd.revents & (WSAPOLL_POLLRDNORM | WSAPOLL_POLLHUP)) != 0;
+        let (peek_rc, peek_err) = if needs_peek {
+            let mut byte = [0u8; 1];
+            let rc = unsafe { recv(sock, byte.as_mut_ptr(), 1, MSG_PEEK) };
+            let err = if rc == SOCKET_ERROR {
+                Some(unsafe { WSAGetLastError() })
+            } else {
+                None
+            };
+            (Some(rc), err)
+        } else {
+            (None, None)
+        };
+        classify_windows_tcp_poll_and_peek(poll_rc, pfd.revents, poll_err, peek_rc, peek_err)
+    }
+
+    /// Convenience boolean wrapper over [`probe_windows_tcp_peer_state`] for `PeerDisconnectProbe`.
+    pub fn is_windows_tcp_disconnected(stream: &TcpStream) -> bool {
+        probe_windows_tcp_peer_state(stream).is_disconnected()
+    }
+
+    /// Isolated best-effort Windows pipe write-end closure check (e.g. redirected `stdout`).
+    ///
+    /// Does NOT call `PeekNamedPipe` (which requires `GENERIC_READ` and fails with
+    /// `ERROR_ACCESS_DENIED` on write-only stdout pipe handles) and does NOT perform a 0-byte
+    /// `WriteFile` (which could inject spurious EOF into a live reader). Instead, inspects
+    /// `FilePipeLocalInformation` via `NtQueryInformationFile` when `GetFileType == FILE_TYPE_PIPE`.
+    /// If the handle is not a pipe or lacks `FILE_READ_ATTRIBUTES`, returns `false` conservatively
+    /// so live stdin-EOF/open-stdout pipes are preserved and real sink write failures drive cancel.
+    pub fn is_windows_write_pipe_handle_closed(handle_token: usize) -> bool {
+        if handle_token == 0 {
+            return false;
+        }
+        let h = handle_token as *mut c_void;
+        if h == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        if unsafe { GetFileType(h) } != FILE_TYPE_PIPE {
+            return false;
+        }
+        let mut iosb = IoStatusBlock {
+            status_or_pointer: 0,
+            information: 0,
+        };
+        let mut info = FilePipeLocalInformation {
+            named_pipe_type: 0,
+            named_pipe_configuration: 0,
+            maximum_instances: 0,
+            current_instances: 0,
+            inbound_quota: 0,
+            read_data_available: 0,
+            outbound_quota: 0,
+            write_quota_available: 0,
+            named_pipe_state: 0,
+            named_pipe_end: 0,
+        };
+        let status = unsafe {
+            NtQueryInformationFile(
+                h,
+                &raw mut iosb,
+                (&raw mut info).cast::<c_void>(),
+                std::mem::size_of::<FilePipeLocalInformation>() as u32,
+                FILE_PIPE_LOCAL_INFORMATION_CLASS,
+            )
+        };
+        classify_windows_write_pipe_query(status, info.named_pipe_state)
     }
 
     fn wait_overlapped(
@@ -572,17 +884,9 @@ mod native {
             GetOverlappedResult(pipe_handle, ov as *mut Overlapped, &raw mut transferred, 1)
         } == 0
         {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(ERROR_BROKEN_PIPE) {
-                return Ok(0);
-            }
-            if err.raw_os_error() == Some(ERROR_OPERATION_ABORTED) {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "Windows Named Pipe I/O cancelled",
-                ));
-            }
-            return Err(err);
+            // Return the real Win32 I/O error so Read maps explicit pipe close to EOF (`Ok(0)`)
+            // while Write returns `ErrorKind::BrokenPipe` instead of swallowing it as `Ok(0)`.
+            return Err(io::Error::last_os_error());
         }
         Ok(transferred)
     }
@@ -620,21 +924,16 @@ mod native {
             }
             let err = io::Error::last_os_error();
             match err.raw_os_error() {
-                Some(ERROR_IO_PENDING) => {
-                    let n = wait_overlapped(
-                        self.inner.handle.0,
-                        &mut ov,
-                        self.inner.read_timeout_ms.load(Ordering::SeqCst),
-                    )?;
-                    Ok(n as usize)
-                }
+                Some(ERROR_IO_PENDING) => match wait_overlapped(
+                    self.inner.handle.0,
+                    &mut ov,
+                    self.inner.read_timeout_ms.load(Ordering::SeqCst),
+                ) {
+                    Ok(n) => Ok(n as usize),
+                    Err(wait_err) => map_windows_pipe_read_error(wait_err),
+                },
                 Some(ERROR_MORE_DATA) => Ok(read_now as usize),
-                Some(ERROR_BROKEN_PIPE) | Some(ERROR_PIPE_NOT_CONNECTED) => Ok(0),
-                Some(ERROR_OPERATION_ABORTED) => Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "pipe read cancelled",
-                )),
-                _ => Err(err),
+                _ => map_windows_pipe_read_error(err),
             }
         }
     }
@@ -672,21 +971,15 @@ mod native {
             }
             let err = io::Error::last_os_error();
             match err.raw_os_error() {
-                Some(ERROR_IO_PENDING) => {
-                    let n = wait_overlapped(
-                        self.inner.handle.0,
-                        &mut ov,
-                        self.inner.write_timeout_ms.load(Ordering::SeqCst),
-                    )?;
-                    Ok(n as usize)
-                }
-                Some(ERROR_BROKEN_PIPE) | Some(ERROR_PIPE_NOT_CONNECTED) | Some(ERROR_NO_DATA) => {
-                    Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "pipe peer closed",
-                    ))
-                }
-                _ => Err(err),
+                Some(ERROR_IO_PENDING) => match wait_overlapped(
+                    self.inner.handle.0,
+                    &mut ov,
+                    self.inner.write_timeout_ms.load(Ordering::SeqCst),
+                ) {
+                    Ok(n) => Ok(n as usize),
+                    Err(wait_err) => map_windows_pipe_write_error(wait_err),
+                },
+                _ => map_windows_pipe_write_error(err),
             }
         }
 
@@ -961,11 +1254,167 @@ mod native {
 }
 
 #[cfg(windows)]
-pub use native::{WindowsIpcListener, WindowsIpcStream, is_raw_pipe_handle_disconnected};
+pub use native::{
+    WindowsIpcListener, WindowsIpcStream, is_raw_pipe_handle_disconnected,
+    is_windows_tcp_disconnected, is_windows_write_pipe_handle_closed,
+    probe_windows_tcp_peer_state,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_pipe_overlapped_error_mapping_distinguishes_read_eof_from_write_broken_pipe() {
+        let broken_read =
+            map_windows_pipe_read_error(std::io::Error::from_raw_os_error(WIN32_ERROR_BROKEN_PIPE));
+        assert_eq!(broken_read.unwrap(), 0, "read broken pipe must map to EOF");
+
+        let not_conn_read = map_windows_pipe_read_error(std::io::Error::from_raw_os_error(
+            WIN32_ERROR_PIPE_NOT_CONNECTED,
+        ));
+        assert_eq!(not_conn_read.unwrap(), 0);
+
+        let aborted_read = map_windows_pipe_read_error(std::io::Error::from_raw_os_error(
+            WIN32_ERROR_OPERATION_ABORTED,
+        ))
+        .unwrap_err();
+        assert_eq!(aborted_read.kind(), std::io::ErrorKind::Interrupted);
+
+        for code in [
+            WIN32_ERROR_BROKEN_PIPE,
+            WIN32_ERROR_PIPE_NOT_CONNECTED,
+            WIN32_ERROR_NO_DATA,
+        ] {
+            let write_err =
+                map_windows_pipe_write_error(std::io::Error::from_raw_os_error(code)).unwrap_err();
+            assert_eq!(
+                write_err.kind(),
+                std::io::ErrorKind::BrokenPipe,
+                "write Win32 error {code} must map to BrokenPipe, never Ok(0)"
+            );
+        }
+
+        let aborted_write = map_windows_pipe_write_error(std::io::Error::from_raw_os_error(
+            WIN32_ERROR_OPERATION_ABORTED,
+        ))
+        .unwrap_err();
+        assert_eq!(aborted_write.kind(), std::io::ErrorKind::Interrupted);
+
+        let timeout_err = map_windows_pipe_write_error(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timed out",
+        ))
+        .unwrap_err();
+        assert_eq!(timeout_err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn windows_tcp_poll_and_peek_classifier_distinguishes_all_peer_states() {
+        // 1. Would-block / no unread data yet -> NoData (not disconnected).
+        let no_data = classify_windows_tcp_poll_and_peek(0, 0, None, None, None);
+        assert_eq!(no_data, TcpPeerState::NoData);
+        assert!(!no_data.is_disconnected());
+
+        let would_block = classify_windows_tcp_poll_and_peek(
+            1,
+            WSAPOLL_POLLRDNORM,
+            None,
+            Some(-1),
+            Some(WSAEWOULDBLOCK),
+        );
+        assert_eq!(would_block, TcpPeerState::NoData);
+        assert!(!would_block.is_disconnected());
+
+        // 2. Readable bytes buffered -> ReadableBytes (not disconnected).
+        let readable =
+            classify_windows_tcp_poll_and_peek(1, WSAPOLL_POLLRDNORM, None, Some(1), None);
+        assert_eq!(readable, TcpPeerState::ReadableBytes);
+        assert!(!readable.is_disconnected());
+
+        let readable_msgsize = classify_windows_tcp_poll_and_peek(
+            1,
+            WSAPOLL_POLLRDNORM,
+            None,
+            Some(-1),
+            Some(WSAEMSGSIZE),
+        );
+        assert_eq!(readable_msgsize, TcpPeerState::ReadableBytes);
+        assert!(!readable_msgsize.is_disconnected());
+
+        // 3. Clean peer FIN / EOF -> CleanEof (disconnected).
+        let eof_rdnorm =
+            classify_windows_tcp_poll_and_peek(1, WSAPOLL_POLLRDNORM, None, Some(0), None);
+        assert_eq!(eof_rdnorm, TcpPeerState::CleanEof);
+        assert!(eof_rdnorm.is_disconnected());
+
+        let eof_hup = classify_windows_tcp_poll_and_peek(1, WSAPOLL_POLLHUP, None, Some(0), None);
+        assert_eq!(eof_hup, TcpPeerState::CleanEof);
+        assert!(eof_hup.is_disconnected());
+
+        // 4. Abrupt peer RST / error -> ConnectionReset (disconnected).
+        let rst_poll = classify_windows_tcp_poll_and_peek(1, WSAPOLL_POLLERR, None, None, None);
+        assert_eq!(rst_poll, TcpPeerState::ConnectionReset);
+        assert!(rst_poll.is_disconnected());
+
+        let rst_nval = classify_windows_tcp_poll_and_peek(1, WSAPOLL_POLLNVAL, None, None, None);
+        assert_eq!(rst_nval, TcpPeerState::ConnectionReset);
+        assert!(rst_nval.is_disconnected());
+
+        let rst_peek = classify_windows_tcp_poll_and_peek(
+            1,
+            WSAPOLL_POLLRDNORM,
+            None,
+            Some(-1),
+            Some(WSAECONNRESET),
+        );
+        assert_eq!(rst_peek, TcpPeerState::ConnectionReset);
+        assert!(rst_peek.is_disconnected());
+
+        let aborted_peek = classify_windows_tcp_poll_and_peek(
+            1,
+            WSAPOLL_POLLHUP,
+            None,
+            Some(-1),
+            Some(WSAECONNABORTED),
+        );
+        assert_eq!(aborted_peek, TcpPeerState::ConnectionReset);
+        assert!(aborted_peek.is_disconnected());
+
+        let bad_sock_poll =
+            classify_windows_tcp_poll_and_peek(-1, 0, Some(WSAENOTSOCK), None, None);
+        assert_eq!(bad_sock_poll, TcpPeerState::ConnectionReset);
+        assert!(bad_sock_poll.is_disconnected());
+    }
+
+    #[test]
+    fn windows_write_pipe_query_classifier_handles_open_closed_and_fallback_states() {
+        assert!(!classify_windows_write_pipe_query(
+            NT_STATUS_SUCCESS,
+            FILE_PIPE_CONNECTED_STATE
+        ));
+        assert!(!classify_windows_write_pipe_query(
+            NT_STATUS_SUCCESS,
+            FILE_PIPE_LISTENING_STATE
+        ));
+        assert!(classify_windows_write_pipe_query(
+            NT_STATUS_SUCCESS,
+            FILE_PIPE_CLOSING_STATE
+        ));
+        assert!(classify_windows_write_pipe_query(
+            NT_STATUS_SUCCESS,
+            FILE_PIPE_DISCONNECTED_STATE
+        ));
+        assert!(classify_windows_write_pipe_query(NT_STATUS_PIPE_BROKEN, 0));
+        assert!(classify_windows_write_pipe_query(NT_STATUS_PIPE_CLOSING, 0));
+        assert!(classify_windows_write_pipe_query(
+            NT_STATUS_PIPE_DISCONNECTED,
+            0
+        ));
+        // Access denied / unknown NTSTATUS must fail safe (`false`) so open-stdout pipes aren't killed.
+        let status_access_denied = 0xC000_0022u32 as i32;
+        assert!(!classify_windows_write_pipe_query(status_access_denied, 0));
+    }
 
     #[test]
     fn pipe_security_config_rejects_remote_pipes_and_foreign_sids() {

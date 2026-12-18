@@ -2608,3 +2608,463 @@ fn issue48_relay_requester_exit_cancel_and_timeout_cleanup_while_tasks_continue(
         "Late answer after MCP cancel"
     );
 }
+
+fn parse_http_status_and_body(raw: &[u8]) -> (u16, String, Value) {
+    let text = String::from_utf8_lossy(raw).into_owned();
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .map_or((text.as_str(), ""), |(h, b)| (h, b));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let json = serde_json::from_str(body).unwrap_or(Value::Null);
+    (status, text, json)
+}
+
+fn build_http_rpc_request(
+    addr: &str,
+    token: &str,
+    body: &str,
+    content_length_override: Option<usize>,
+) -> String {
+    let cl = content_length_override.unwrap_or(body.len());
+    format!(
+        "POST /rpc HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {cl}\r\nConnection: close\r\n\r\n{body}"
+    )
+}
+
+fn wait_for_daemon_waiters(
+    sb: &Sandbox,
+    expected: u64,
+    timeout: std::time::Duration,
+) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        let out = sb.cmd(&["daemon", "status", "--json"]).output().unwrap();
+        if out.status.success() {
+            if let Ok(st) = serde_json::from_slice::<Value>(&out.stdout) {
+                if st["data"]["active_waiters"].as_u64() == Some(expected) {
+                    return true;
+                }
+            }
+        }
+        thread::sleep(std::time::Duration::from_millis(30));
+    }
+    false
+}
+
+#[test]
+fn fix16_http_absolute_read_deadline_blocks_slowloris_without_truncating_long_poll() {
+    use std::io::Read;
+    use std::net::TcpStream;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let sb = Sandbox::new();
+    install_issue48_rich_mock_herdr(&sb);
+    seed_issue48_herdr_roster(&sb);
+    relay_http::write_config_toml(
+        &sb.state_dir,
+        "[network]\nenabled = true\nlisten = \"127.0.0.1:0\"\n",
+    );
+    assert!(
+        sb.cmd(&["daemon", "start", "--json"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let runtime_dir = sb.socket_path.parent().unwrap();
+    let addr = fs::read_to_string(runtime_dir.join("loopback.addr"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let token = fs::read_to_string(runtime_dir.join("loopback.token"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let origin = format!("http://{addr}");
+    let bearer = format!("Bearer {token}");
+
+    let p1_direct = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+    let p2_direct = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")];
+
+    // Submit an unanswered ask so we can verify legitimate `get_result(wait_seconds)` long-polling
+    // over loopback HTTP survives past `HTTP_REQUEST_READ_DEADLINE` (5s).
+    let ask_out = run_with_optional_stdin(
+        &sb,
+        &["ask", "db", "-s", "Fix16LongPoll", "--json"],
+        &p1_direct,
+        Some("Answer after 5.6s"),
+    );
+    assert!(ask_out.status.success());
+    let ask_id = serde_json::from_slice::<Value>(&ask_out.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Run slowloris headers, slowloris body, and legitimate 9s long-poll concurrently (~6s total).
+    let addr_h = addr.clone();
+    let slow_head_t = thread::spawn(move || {
+        let mut writer = TcpStream::connect(&addr_h).unwrap();
+        let mut reader = writer.try_clone().unwrap();
+        reader.set_read_timeout(Some(Duration::from_secs(12))).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_r = Arc::clone(&done);
+        let t0 = Instant::now();
+        let r_handle = thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = reader.read_to_end(&mut buf);
+            done_r.store(true, Ordering::SeqCst);
+            (buf, t0.elapsed())
+        });
+        let trickle = format!(
+            "POST /rpc HTTP/1.1\r\nHost: {addr_h}\r\nX-Slowloris: {}",
+            "a".repeat(64)
+        );
+        for &b in trickle.as_bytes() {
+            if done.load(Ordering::SeqCst) || writer.write_all(&[b]).is_err() {
+                break;
+            }
+            let _ = writer.flush();
+            thread::sleep(Duration::from_millis(350));
+        }
+        let (raw, elapsed) = r_handle.join().unwrap();
+        (parse_http_status_and_body(&raw), elapsed)
+    });
+
+    let addr_b = addr.clone();
+    let token_b = token.clone();
+    let slow_body_t = thread::spawn(move || {
+        let mut writer = TcpStream::connect(&addr_b).unwrap();
+        let mut reader = writer.try_clone().unwrap();
+        reader.set_read_timeout(Some(Duration::from_secs(12))).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_r = Arc::clone(&done);
+        let t0 = Instant::now();
+        let r_handle = thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = reader.read_to_end(&mut buf);
+            done_r.store(true, Ordering::SeqCst);
+            (buf, t0.elapsed())
+        });
+        let head = build_http_rpc_request(&addr_b, &token_b, "", Some(200));
+        writer.write_all(head.as_bytes()).unwrap();
+        let _ = writer.flush();
+        for _ in 0..200 {
+            if done.load(Ordering::SeqCst) || writer.write_all(b"{").is_err() {
+                break;
+            }
+            let _ = writer.flush();
+            thread::sleep(Duration::from_millis(350));
+        }
+        let (raw, elapsed) = r_handle.join().unwrap();
+        (parse_http_status_and_body(&raw), elapsed)
+    });
+
+    let addr_p = addr.clone();
+    let token_p = token.clone();
+    let ask_id_p = ask_id.clone();
+    let long_poll_t = thread::spawn(move || {
+        let body = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "get_result",
+            "params": {
+                "operation_id": null,
+                "caller": {
+                    "host": "herdr",
+                    "pane_id": "w1:p1",
+                    "socket_path": null,
+                    "hc_terminal_socket": null,
+                    "hc_scope": null,
+                    "thread_id": null,
+                    "cwd": null,
+                    "pid": null
+                },
+                "args": {
+                    "id": ask_id_p,
+                    "wait_seconds": 9
+                }
+            }
+        }))
+        .unwrap();
+        let req = build_http_rpc_request(&addr_p, &token_p, &body, None);
+        let mut stream = TcpStream::connect(&addr_p).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        stream.write_all(req.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut raw = Vec::new();
+        let _ = stream.read_to_end(&mut raw);
+        parse_http_status_and_body(&raw)
+    });
+
+    assert!(
+        wait_for_daemon_waiters(&sb, 1, Duration::from_secs(5)),
+        "HTTP get_result(wait_seconds=9) must register active_waiters == 1"
+    );
+
+    // Wait past `HTTP_REQUEST_READ_DEADLINE` (5s) before replying so we prove long-polling is NOT
+    // truncated by the request read deadline.
+    thread::sleep(Duration::from_millis(5_600));
+    let mid_st: Value = serde_json::from_slice(
+        &sb.cmd(&["daemon", "status", "--json"]).output().unwrap().stdout,
+    )
+    .unwrap();
+    assert_eq!(
+        mid_st["data"]["active_waiters"], 1,
+        "legitimate HTTP long-poll must remain active past 5s request read deadline: {mid_st}"
+    );
+
+    let rep = run_with_optional_stdin(
+        &sb,
+        &["reply", &ask_id, "--json"],
+        &p2_direct,
+        Some("Long-poll survived absolute read deadline!"),
+    );
+    assert!(rep.status.success());
+
+    let ((sh_status, sh_raw, _), sh_elapsed) = slow_head_t.join().unwrap();
+    assert_eq!(
+        sh_status, 408,
+        "slowloris headers must be rejected with HTTP 408, got: {sh_raw}"
+    );
+    assert!(
+        sh_elapsed < Duration::from_secs(9),
+        "slowloris headers must terminate near 5s deadline, took {sh_elapsed:?}"
+    );
+
+    let ((sb_status, sb_raw, _), sb_elapsed) = slow_body_t.join().unwrap();
+    assert_eq!(
+        sb_status, 408,
+        "slowloris body must be rejected with HTTP 408, got: {sb_raw}"
+    );
+    assert!(
+        sb_elapsed < Duration::from_secs(9),
+        "slowloris body must terminate near 5s deadline, took {sb_elapsed:?}"
+    );
+
+    let (lp_status, lp_raw, lp_json) = long_poll_t.join().unwrap();
+    assert_eq!(
+        lp_status, 200,
+        "legitimate get_result(wait_seconds=9) over HTTP must succeed after 5.6s, got: {lp_raw}"
+    );
+    assert_eq!(lp_json["result"]["answer"], "answered");
+    assert_eq!(
+        lp_json["result"]["reply"]["body"],
+        "Long-poll survived absolute read deadline!"
+    );
+    assert!(wait_for_daemon_waiters(&sb, 0, Duration::from_secs(3)));
+
+    // Confirm normal HTTP requests still succeed cleanly afterwards.
+    let who_body = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": 100,
+        "method": "who",
+        "params": {
+            "operation_id": null,
+            "caller": {
+                "host": "herdr",
+                "pane_id": "w1:p1",
+                "socket_path": null,
+                "hc_terminal_socket": null,
+                "hc_scope": null,
+                "thread_id": null,
+                "cwd": null,
+                "pid": null
+            },
+            "args": { "query": [], "scope": "all", "orphans": false }
+        }
+    }))
+    .unwrap();
+    let (who_status, who_json) = relay_http::http_rpc_call(
+        &addr,
+        "POST",
+        "/rpc",
+        Some(&addr),
+        Some(&origin),
+        Some(&bearer),
+        Some("application/json"),
+        &who_body,
+        None,
+    );
+    assert_eq!(who_status, 200, "post-slowloris HTTP who failed: {who_json}");
+}
+
+#[test]
+fn fix16_http_16_cap_isolates_capacity_while_direct_ipc_succeeds() {
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let sb = Sandbox::new();
+    install_issue48_rich_mock_herdr(&sb);
+    seed_issue48_herdr_roster(&sb);
+    relay_http::write_config_toml(
+        &sb.state_dir,
+        "[network]\nenabled = true\nlisten = \"127.0.0.1:0\"\n",
+    );
+    assert!(
+        sb.cmd(&["daemon", "start", "--json"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let runtime_dir = sb.socket_path.parent().unwrap();
+    let addr = fs::read_to_string(runtime_dir.join("loopback.addr"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let token = fs::read_to_string(runtime_dir.join("loopback.token"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let origin = format!("http://{addr}");
+    let bearer = format!("Bearer {token}");
+
+    let p1_direct = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+    let ask_out = run_with_optional_stdin(
+        &sb,
+        &["ask", "db", "-s", "Fix16HttpCap", "--json"],
+        &p1_direct,
+        Some("Hold 16 HTTP wait connections"),
+    );
+    assert!(ask_out.status.success());
+    let ask_id = serde_json::from_slice::<Value>(&ask_out.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let wait_body = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "get_result",
+        "params": {
+            "operation_id": null,
+            "caller": {
+                "host": "herdr",
+                "pane_id": "w1:p1",
+                "socket_path": null,
+                "hc_terminal_socket": null,
+                "hc_scope": null,
+                "thread_id": null,
+                "cwd": null,
+                "pid": null
+            },
+            "args": {
+                "id": ask_id,
+                "wait_seconds": 30
+            }
+        }
+    }))
+    .unwrap();
+    let wait_req = build_http_rpc_request(&addr, &token, &wait_body, None);
+
+    // 1. Saturate all 16 loopback HTTP connection slots with active long-polling requests.
+    let mut held_streams = Vec::with_capacity(16);
+    for _ in 0..16 {
+        let mut s = TcpStream::connect(&addr).unwrap();
+        s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(wait_req.as_bytes()).unwrap();
+        s.flush().unwrap();
+        held_streams.push(s);
+    }
+    assert!(
+        wait_for_daemon_waiters(&sb, 16, Duration::from_secs(8)),
+        "expected all 16 HTTP wait connections to become active"
+    );
+
+    // 2. The 17th loopback HTTP connection MUST be rejected with HTTP 503 (`busy`).
+    let who_body = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": 17,
+        "method": "who",
+        "params": {
+            "operation_id": null,
+            "caller": {
+                "host": "herdr",
+                "pane_id": "w1:p1",
+                "socket_path": null,
+                "hc_terminal_socket": null,
+                "hc_scope": null,
+                "thread_id": null,
+                "cwd": null,
+                "pid": null
+            },
+            "args": { "query": [], "scope": "all", "orphans": false }
+        }
+    }))
+    .unwrap();
+    let (st_17, json_17) = relay_http::http_rpc_call(
+        &addr,
+        "POST",
+        "/rpc",
+        Some(&addr),
+        Some(&origin),
+        Some(&bearer),
+        Some("application/json"),
+        &who_body,
+        None,
+    );
+    assert_eq!(
+        st_17, 503,
+        "17th HTTP connection beyond cap 16 must return 503 Service Unavailable: {json_17}"
+    );
+    assert_eq!(json_17["error"]["data"]["code"], "busy");
+
+    // 3. While all 16 HTTP slots remain saturated, direct local IPC MUST still succeed cleanly
+    //    (direct IPC retains >= 48 slots out of the global 64 ceiling).
+    let ipc_who = run_with_optional_stdin(&sb, &["who", "--json"], &p1_direct, None);
+    assert!(
+        ipc_who.status.success(),
+        "direct IPC `who` must succeed while HTTP 16-cap is saturated: stderr={}",
+        String::from_utf8_lossy(&ipc_who.stderr)
+    );
+    let ipc_me = run_with_optional_stdin(&sb, &["me", "--json"], &p1_direct, None);
+    assert!(
+        ipc_me.status.success(),
+        "direct IPC `me` must succeed while HTTP 16-cap is saturated: stderr={}",
+        String::from_utf8_lossy(&ipc_me.stderr)
+    );
+    let ipc_status = sb.cmd(&["daemon", "status", "--json"]).output().unwrap();
+    assert!(ipc_status.status.success());
+
+    // 4. Close all 16 HTTP client streams -> disconnect probe releases waiters and RAII permits
+    //    release both HTTP & global connection counters so fresh HTTP requests succeed again!
+    drop(held_streams);
+    assert!(
+        wait_for_daemon_waiters(&sb, 0, Duration::from_secs(8)),
+        "closing all 16 HTTP sockets must release active_waiters promptly via PeerDisconnectProbe::TcpStream"
+    );
+
+    // Briefly retry until worker threads finish dropping HttpConnectionPermit after waiter release.
+    let mut recovered = false;
+    for _ in 0..40 {
+        let (st_after, _) = relay_http::http_rpc_call(
+            &addr,
+            "POST",
+            "/rpc",
+            Some(&addr),
+            Some(&origin),
+            Some(&bearer),
+            Some("application/json"),
+            &who_body,
+            None,
+        );
+        if st_after == 200 {
+            recovered = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        recovered,
+        "HTTP requests must recover to 200 OK after saturated connections disconnect and drop RAII permits"
+    );
+}
