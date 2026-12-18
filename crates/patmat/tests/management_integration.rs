@@ -5436,13 +5436,41 @@ fn phase3_issue35_ac2_shared_auth_legacy_upgrade_and_ambiguous_provenance() {
     assert_eq!(upg_doc["data"]["management_scope"], "full");
     assert!(upg_doc["data"]["disconnected_connections"].as_u64().unwrap() >= 2);
 
-    // Pre-upgrade MCP process MUST now fail closed on both `tools/list` and direct `tools/call`.
+    // Pre-upgrade MCP process MUST now fail closed on BOTH 1st AND subsequent `tools/list` /
+    // direct `tools/call` calls — NEVER clearing `mgmt_session`, reconnecting, or escalating to
+    // the 13 upgraded tools (Issue #35 AC2; Spec Review Blocker #1 regression).
     assert_eq!(claude_mcp_pre.tools_list(3)["result"]["tools"], json!([]));
-    let stale_call = claude_mcp_pre.call_tool(4, "list_agents", json!({}), None);
-    assert_eq!(stale_call["result"]["isError"], true);
+    let stale_call_1 = claude_mcp_pre.call_tool(4, "list_agents", json!({}), None);
+    assert_eq!(stale_call_1["result"]["isError"], true);
     assert_eq!(
-        stale_call["result"]["structuredContent"]["error"]["code"],
+        stale_call_1["result"]["structuredContent"]["error"]["code"],
         "credential_revoked"
+    );
+    // 2nd `tools/list` MUST still expose `[]` (NOT 13 upgraded tools!).
+    assert_eq!(
+        claude_mcp_pre.tools_list(5)["result"]["tools"],
+        json!([]),
+        "pre-upgrade MCP must NEVER reconnect or expose upgraded tools on 2nd tools/list"
+    );
+    // 2nd `tools/call` on legacy tool MUST still be rejected (`credential_revoked`).
+    let stale_call_2 = claude_mcp_pre.call_tool(6, "list_agents", json!({}), None);
+    assert_eq!(stale_call_2["result"]["isError"], true);
+    assert_eq!(
+        stale_call_2["result"]["structuredContent"]["error"]["code"],
+        "credential_revoked",
+        "pre-upgrade MCP must stay rejected on 2nd tools/call: {stale_call_2}"
+    );
+    // 2nd `tools/call` attempting an upgraded Phase 3 tool MUST still be rejected (`-32602`).
+    claude_mcp_pre.send_raw(&json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": { "name": "send_message", "arguments": { "to": "herdr/alpha/web@w1:p1", "body": "escalate" } }
+    }));
+    let stale_p3_call = claude_mcp_pre.recv();
+    assert_eq!(
+        stale_p3_call["error"]["code"], -32602,
+        "pre-upgrade MCP must NEVER escalate to upgraded Phase 3 tools: {stale_p3_call}"
     );
     claude_mcp_pre.close_and_wait();
 
@@ -5731,7 +5759,7 @@ fn phase3_issue35_ac2_shared_auth_legacy_upgrade_and_ambiguous_provenance() {
     // Swap deepseek's origin chain to claude's chain -> origin mismatch fails closed!
     sb.set_mock_chains(&[
         ("claude-desktop", claude_chain.clone()),
-        ("deepseek-desktop", claude_chain),
+        ("deepseek-desktop", claude_chain.clone()),
     ]);
     let bad_origin = ipc_ds.call(
         "manage_authorize",
@@ -5747,8 +5775,11 @@ fn phase3_issue35_ac2_shared_auth_legacy_upgrade_and_ambiguous_provenance() {
         "auth_denied"
     );
 
-    // Restore valid chain, then revoke `deepseek-desktop` -> `credential_revoked`.
-    sb.set_mock_chains(&[("deepseek-desktop", deepseek_chain)]);
+    // Restore valid chains, then revoke `deepseek-desktop` -> `credential_revoked`.
+    sb.set_mock_chains(&[
+        ("claude-desktop", claude_chain.clone()),
+        ("deepseek-desktop", deepseek_chain),
+    ]);
     let rev = sb.revoke_desktop("deepseek-desktop");
     assert!(rev.status.success());
     let after_rev = ipc_ds.call(
@@ -5777,6 +5808,65 @@ fn phase3_issue35_ac2_shared_auth_legacy_upgrade_and_ambiguous_provenance() {
         after_rev_check.error.unwrap().data.unwrap()["code"],
         "credential_revoked"
     );
+
+    // Also verify `manage revoke` + `manage pair` (re-pair) while an MCP process stays open NEVER
+    // silently reconnects on 1st OR 2nd calls (Spec Review Blocker #1 regression).
+    {
+        let mut mcp_rev_re = sb.spawn_manage_mcp("claude-desktop", &[]);
+        let _ = mcp_rev_re.initialize();
+        assert_eq!(
+            mcp_rev_re.tools_list(10)["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .len(),
+            13
+        );
+        let rev_out = sb.run_cmd(&["manage", "revoke", "claude-desktop", "--json"], &[], None);
+        assert!(rev_out.status.success());
+        // 1st `tools/list` & `tools/call` after revoke fail closed.
+        assert_eq!(mcp_rev_re.tools_list(11)["result"]["tools"], json!([]));
+        let rev_call_1 = mcp_rev_re.call_tool(12, "list_agents", json!({}), None);
+        assert_eq!(rev_call_1["result"]["isError"], true);
+        let rev_code_1 = rev_call_1["result"]["structuredContent"]["error"]["code"]
+            .as_str()
+            .unwrap();
+        assert!(
+            matches!(rev_code_1, "credential_revoked" | "auth_denied"),
+            "revoked MCP 1st tools/call must fail closed: {rev_call_1}"
+        );
+        // Re-pair + re-upgrade `claude-desktop` while `mcp_rev_re` is STILL open!
+        let re_pair = sb.run_cmd(
+            &[
+                "manage",
+                "pair",
+                "claude-desktop",
+                "--app",
+                claude_app.to_str().unwrap(),
+                "--json",
+            ],
+            &[],
+            None,
+        );
+        assert!(re_pair.status.success());
+        let re_upg = sb.run_cmd(&["manage", "upgrade", "claude-desktop", "--json"], &[], None);
+        assert!(re_upg.status.success());
+        // Already-open revoked MCP process MUST STILL return `[]` and reject 2nd calls!
+        assert_eq!(
+            mcp_rev_re.tools_list(13)["result"]["tools"],
+            json!([]),
+            "already-open revoked MCP must NEVER reconnect after re-pair"
+        );
+        let rev_call_2 = mcp_rev_re.call_tool(14, "list_agents", json!({}), None);
+        assert_eq!(rev_call_2["result"]["isError"], true);
+        let rev_code_2 = rev_call_2["result"]["structuredContent"]["error"]["code"]
+            .as_str()
+            .unwrap();
+        assert!(
+            matches!(rev_code_2, "credential_revoked" | "auth_denied"),
+            "already-open revoked MCP must reject 2nd tools/call after re-pair: {rev_call_2}"
+        );
+        mcp_rev_re.close_and_wait();
+    }
 }
 
 #[test]
@@ -6062,6 +6152,167 @@ fn phase3_issue35_ac3_cli_session_binding_clock_polling_and_non_inheritance() {
     assert_eq!(sub_st["data"]["active"], false);
     assert_eq!(sub_st["data"]["binding_available"], false);
     assert_eq!(sub_st["data"]["status_reason"], "subagent_forbidden");
+
+    // 10. Regression for Spec Review Blocker #3 (D3):
+    //     - Real `hc` sub-agents store `incarnation_kind = "process"` (`<pid>:<start_us>`) or
+    //       `"terminal"` (`<pid>:<created_ms>`). Even when the sub-agent strips ALL `HC_*` env
+    //       vars (`unset HC_TERMINAL_ID HC_TERMINAL_SOCKET HC_SCOPE`), BOTH `CliSessionStart`
+    //       AND `ManagementAuth::CliSession` MUST reject it with `not_authorized`!
+    //     - Partial / tampered host env hints (e.g. `HERDR_ENV=1` without `HERDR_PANE_ID`,
+    //       `HC_TERMINAL_SOCKET` without `HC_TERMINAL_ID`, or bogus `HC_TERMINAL_ID`) MUST fail
+    //       closed (`auth_denied`) in Step 2 instead of failing open (`Ok(None)`).
+    {
+        // Step 2 fail-closed checks on `shell_c` (ordinary non-subagent PTY shell):
+        for (label, env_prefix) in [
+            ("stripped HERDR_PANE_ID", "HERDR_ENV=1"),
+            ("stripped HC_TERMINAL_ID with HC_TERMINAL_SOCKET", "HC_TERMINAL_SOCKET=/tmp/fake.sock"),
+            ("bogus HC_TERMINAL_ID", "HC_TERMINAL_ID=t_nonexistent_999"),
+        ] {
+            let (rc_fc, out_fc, _) = shell_c.run_sh(&format!(
+                "{env_prefix} \"$PATMAT_BIN\" manage session start --json"
+            ));
+            assert_ne!(
+                rc_fc, 0,
+                "Step 2 MUST fail closed for {label}, got rc=0 stdout={out_fc}"
+            );
+            let fc_doc: Value = serde_json::from_str(&out_fc).unwrap();
+            assert_eq!(
+                fc_doc["error"]["code"], "auth_denied",
+                "Step 2 expected auth_denied for {label}, got {fc_doc}"
+            );
+        }
+
+        // First open a valid CLI session on a dedicated PTY shell (`shell_hc_sub`), then seed
+        // an active `hc` sub-agent whose `incarnation_kind = "process"` matches `shell_hc_sub`'s
+        // live PID (simulating an `hc` sub-agent that stripped all `HC_*` env vars)!
+        let pty_hc_sub = PtyPair::open();
+        let mut shell_hc_sub = pty_hc_sub.spawn_shell(&sb, &[]);
+        let (rc_pre, out_pre, err_pre) =
+            shell_hc_sub.run_sh("\"$PATMAT_BIN\" manage session start --json");
+        assert_eq!(
+            rc_pre, 0,
+            "pre-seed session start failed: stdout={out_pre} stderr={err_pre}"
+        );
+        let pre_sid = serde_json::from_str::<Value>(&out_pre).unwrap()["data"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Seed `hc` session + parent + `process`-incarnation sub-agent with `shell_hc_sub.pid()`.
+        let hc_sub_pid = shell_hc_sub.pid();
+        {
+            let mut store = patmat_store::Store::open(&sb.state_dir, 2_600_000).unwrap();
+            let hc_sess = store
+                .upsert_workspace_session(
+                    patmat_core::identity::HostKind::Hc,
+                    "app",
+                    "hc://default",
+                    "hc-gen-d3",
+                    2_600_000,
+                    || [0xd3; 16],
+                )
+                .unwrap();
+            let hc_parent = store
+                .reconcile_instance(
+                    &hc_sess.session_id,
+                    "t_parent_d3",
+                    "claude",
+                    &patmat_core::identity::Incarnation {
+                        kind: "process".into(),
+                        value: "99991:1700000000000000".into(),
+                        source: "hc:program_pid".into(),
+                    },
+                    Some("hc-lead"),
+                    2_600_000,
+                    || [0xd4; 16],
+                )
+                .unwrap();
+            let hc_child = store
+                .reconcile_instance(
+                    &hc_sess.session_id,
+                    "t_child_d3",
+                    "codex",
+                    &patmat_core::identity::Incarnation {
+                        kind: "process".into(),
+                        value: format!("{hc_sub_pid}:1700000000000000"),
+                        source: "hc:agent_ancestry_pid".into(),
+                    },
+                    Some("hc-sub"),
+                    2_600_000,
+                    || [0xd5; 16],
+                )
+                .unwrap();
+            drop(store);
+            seed_spawn_relation_in_store(
+                &sb.state_dir,
+                &hc_sess.session_id,
+                &hc_parent.instance_id,
+                &hc_child.instance_id,
+                2_600_000,
+            );
+        }
+
+        // With ALL `HC_*` env vars completely unset:
+        // (a) `CliSessionStart` MUST reject with `not_authorized`!
+        let (rc_hc_start, out_hc_start, _) = shell_hc_sub.run_sh(
+            "unset HC_TERMINAL_ID HC_TERMINAL_SOCKET HC_SCOPE; \"$PATMAT_BIN\" manage session start --json",
+        );
+        assert_ne!(
+            rc_hc_start, 0,
+            "env-stripped hc sub-agent (kind=process) MUST NOT start CLI session: {out_hc_start}"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&out_hc_start).unwrap()["error"]["code"],
+            "not_authorized",
+            "expected not_authorized for env-stripped hc sub-agent: {out_hc_start}"
+        );
+
+        // (b) `CliSessionStatus` MUST report `subagent_forbidden`!
+        let (rc_hc_st, out_hc_st, _) = shell_hc_sub.run_sh(
+            "unset HC_TERMINAL_ID HC_TERMINAL_SOCKET HC_SCOPE; \"$PATMAT_BIN\" manage session status --json",
+        );
+        assert_eq!(rc_hc_st, 0);
+        let hc_st_doc: Value = serde_json::from_str(&out_hc_st).unwrap();
+        assert_eq!(hc_st_doc["data"]["active"], false);
+        assert_eq!(hc_st_doc["data"]["status_reason"], "subagent_forbidden");
+
+        // (c) With per-op auth denied, attempting to reuse the pre-existing `CliSession`
+        //     (`pre_sid`) from this env-stripped `hc` sub-agent MUST fail closed!
+        sb.set_auth_policy(json!({ "mode": "deny" }));
+        let (rc_hc_deny, out_hc_deny, _) = shell_hc_sub.run_sh(
+            "unset HC_TERMINAL_ID HC_TERMINAL_SOCKET HC_SCOPE; \"$PATMAT_BIN\" manage who --json",
+        );
+        assert_ne!(
+            rc_hc_deny, 0,
+            "env-stripped hc sub-agent MUST NOT reuse existing CLI session {pre_sid}: {out_hc_deny}"
+        );
+
+        // (d) Also verify `incarnation_kind = "terminal"` (`<pid>:<created_ms>`) is rejected!
+        {
+            let store = patmat_store::Store::open(&sb.state_dir, 2_600_010).unwrap();
+            store
+                .connection()
+                .execute(
+                    "UPDATE instances SET incarnation_kind = 'terminal', incarnation_value = ?1 WHERE pane_id = 't_child_d3'",
+                    [format!("{hc_sub_pid}:1700000000000")],
+                )
+                .unwrap();
+        }
+        sb.set_auth_policy(json!({ "mode": "approve" }));
+        let (rc_hc_term, out_hc_term, _) = shell_hc_sub.run_sh(
+            "unset HC_TERMINAL_ID HC_TERMINAL_SOCKET HC_SCOPE; \"$PATMAT_BIN\" manage session start --json",
+        );
+        assert_ne!(
+            rc_hc_term, 0,
+            "env-stripped hc sub-agent (kind=terminal) MUST NOT start CLI session: {out_hc_term}"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&out_hc_term).unwrap()["error"]["code"],
+            "not_authorized"
+        );
+
+        shell_hc_sub.exit_and_wait();
+    }
 
     shell_c.exit_and_wait();
 }

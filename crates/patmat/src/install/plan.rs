@@ -237,20 +237,7 @@ fn is_real_user_home_or_ancestor(norm: &Path) -> bool {
 
 #[cfg(all(feature = "test-support", unix))]
 fn real_user_home_from_passwd(uid: u32) -> Option<PathBuf> {
-    use std::ffi::OsStr;
-    use std::os::unix::ffi::OsStrExt;
-    unsafe {
-        let pw = libc::getpwuid(uid as libc::uid_t);
-        if pw.is_null() || (*pw).pw_dir.is_null() {
-            return None;
-        }
-        let cstr = std::ffi::CStr::from_ptr((*pw).pw_dir);
-        let bytes = cstr.to_bytes();
-        if bytes.is_empty() {
-            return None;
-        }
-        Some(PathBuf::from(OsStr::from_bytes(bytes)))
-    }
+    crate::paths::passwd_home_dir_for_uid(uid)
 }
 
 /// Resolved environment snapshot for install/uninstall planning & execution.

@@ -5871,10 +5871,23 @@ impl Store {
               )";
 
         // Tombstone expired open asks for 7 additional days before deleting expired asks (Q10).
-        const ACTIVE_OR_PAUSED_QUEUE_IDS_SQL: &str = "SELECT message_id FROM delivery_queue
-            WHERE state IN ('queued', 'sending', 'delivery_unknown')
-            UNION
-            SELECT paused_item_id FROM target_queue_states WHERE paused_item_id IS NOT NULL";
+        // For schema v5+, ONLY pin `delivery_unknown` rows whose `delivery_resolutions` row is
+        // still `'pending'` (or missing); resolved `delivery_unknown` rows (`auto_confirmed_received`,
+        // `human_confirm_received`, `human_abandoned`, `human_redispatched`) MUST expire and prune
+        // cleanly once past retention TTL (`docs/privacy-and-retention.md` §3; Standards #8).
+        let active_or_paused_queue_ids_sql = if self.schema_version >= 5 {
+            "SELECT dq.message_id FROM delivery_queue dq
+             LEFT JOIN delivery_resolutions dr ON dr.message_id = dq.message_id
+             WHERE dq.state IN ('queued', 'sending')
+                OR (dq.state = 'delivery_unknown' AND (dr.message_id IS NULL OR dr.resolution_state = 'pending'))
+             UNION
+             SELECT paused_item_id FROM target_queue_states WHERE paused_item_id IS NOT NULL"
+        } else {
+            "SELECT message_id FROM delivery_queue
+             WHERE state IN ('queued', 'sending', 'delivery_unknown')
+             UNION
+             SELECT paused_item_id FROM target_queue_states WHERE paused_item_id IS NOT NULL"
+        };
 
         let tombstone_sql = if self.schema_version >= 3 {
             format!(
@@ -5885,7 +5898,7 @@ impl Store {
                  WHERE a.expires_at <= ?1
                    AND r.ask_id IS NULL
                    AND a.id NOT IN ({LIVE_PROTECTED_MANAGED_ASK_IDS_SQL})
-                   AND a.id NOT IN ({ACTIVE_OR_PAUSED_QUEUE_IDS_SQL})"
+                   AND a.id NOT IN ({active_or_paused_queue_ids_sql})"
             )
         } else if self.schema_version >= 2 {
             format!(
@@ -5919,7 +5932,7 @@ impl Store {
             format!(
                 "SELECT id FROM asks WHERE expires_at <= ?1
                  AND id NOT IN ({LIVE_PROTECTED_MANAGED_ASK_IDS_SQL})
-                 AND id NOT IN ({ACTIVE_OR_PAUSED_QUEUE_IDS_SQL})"
+                 AND id NOT IN ({active_or_paused_queue_ids_sql})"
             )
         } else if self.schema_version >= 2 {
             format!(
@@ -5929,7 +5942,7 @@ impl Store {
             "SELECT id FROM asks WHERE expires_at <= ?1".to_string()
         };
         let expiring_notices_subquery = if self.schema_version >= 3 {
-            format!("SELECT id FROM notices WHERE expires_at <= ?1 AND id NOT IN ({ACTIVE_OR_PAUSED_QUEUE_IDS_SQL})")
+            format!("SELECT id FROM notices WHERE expires_at <= ?1 AND id NOT IN ({active_or_paused_queue_ids_sql})")
         } else {
             "SELECT id FROM notices WHERE expires_at <= ?1".to_string()
         };
@@ -6013,32 +6026,79 @@ impl Store {
         }
 
         if self.schema_version >= 5 {
-            // Delete resolved `delivery_resolutions` rows referencing expiring terminal queue rows
-            // BEFORE deleting `delivery_queue` to satisfy strict FK order (`PRAGMA foreign_key_check == 0`).
-            tx.execute(
-                &format!(
-                    "DELETE FROM delivery_resolutions
-                     WHERE resolution_state != 'pending'
-                       AND message_id IN (
-                           SELECT message_id FROM delivery_queue
-                           WHERE state NOT IN ('queued', 'sending', 'delivery_unknown')
-                             AND message_id NOT IN (
-                                 SELECT paused_item_id FROM target_queue_states WHERE paused_item_id IS NOT NULL
-                             )
-                             AND (
-                                 message_id IN ({expiring_asks_subquery})
-                                 OR message_id IN ({expiring_notices_subquery})
-                             )
+            // Collect resolved expiring `delivery_resolutions` message_ids FIRST and delete BOTH
+            // `delivery_resolutions` and their `delivery_queue` rows in strict FK order BEFORE
+            // subsequent `expiring_asks_subquery` / `expiring_notices_subquery` deletes execute
+            // (so deleting `delivery_resolutions` never causes `dr.message_id IS NULL` to re-pin
+            // resolved `delivery_unknown` rows!).
+            let resolved_expiring_ids: Vec<String> = {
+                let sql = format!(
+                    "SELECT dr.message_id
+                     FROM delivery_resolutions dr
+                     JOIN delivery_queue dq ON dq.message_id = dr.message_id
+                     WHERE dr.resolution_state != 'pending'
+                       AND dq.state NOT IN ('queued', 'sending')
+                       AND dq.message_id NOT IN (
+                           SELECT paused_item_id FROM target_queue_states WHERE paused_item_id IS NOT NULL
+                       )
+                       AND (
+                           dq.message_id IN ({expiring_asks_subquery})
+                           OR dq.message_id IN ({expiring_notices_subquery})
                        )"
-                ),
-                params![now_ms],
-            )
-            .map_err(|e| {
-                store_err(
-                    ErrorCode::StoreFailure,
-                    format!("cleanup delivery_resolutions: {e}"),
-                )
-            })?;
+                );
+                let mut stmt = tx.prepare(&sql).map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("prepare resolved delivery_resolutions cleanup: {e}"),
+                    )
+                })?;
+                let rows = stmt
+                    .query_map(params![now_ms], |row| row.get::<_, String>(0))
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("query resolved delivery_resolutions cleanup: {e}"),
+                        )
+                    })?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("read resolved delivery_resolutions cleanup: {e}"),
+                    )
+                })?
+            };
+            if !resolved_expiring_ids.is_empty() {
+                let mut del_res = tx
+                    .prepare("DELETE FROM delivery_resolutions WHERE message_id = ?1")
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("prepare delete delivery_resolutions: {e}"),
+                        )
+                    })?;
+                let mut del_dq = tx
+                    .prepare("DELETE FROM delivery_queue WHERE message_id = ?1")
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("prepare delete resolved delivery_queue: {e}"),
+                        )
+                    })?;
+                for msg_id in &resolved_expiring_ids {
+                    del_res.execute(params![msg_id]).map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("cleanup delivery_resolutions: {e}"),
+                        )
+                    })?;
+                    del_dq.execute(params![msg_id]).map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("cleanup resolved delivery_queue: {e}"),
+                        )
+                    })?;
+                }
+            }
         }
 
         if self.schema_version >= 3 {
@@ -6612,6 +6672,7 @@ fn inspect_personal_data_readonly_with_wal_meta(
         }
     };
     let _ = conn.pragma_update(None, "query_only", "ON");
+    let _ = conn.pragma_update(None, "temp_store", "MEMORY");
 
     let user_ver: Result<i64, _> = conn.pragma_query_value(None, "user_version", |row| row.get(0));
     match user_ver {
@@ -13421,5 +13482,350 @@ mod tests {
         );
         assert!(!clean_shm.exists());
         fs::remove_dir(&clean_wal).unwrap();
+    }
+
+    /// Regression test for Standards #8 (D6):
+    /// Resolved `delivery_unknown` rows (`delivery_resolutions.resolution_state != 'pending'`)
+    /// MUST be pruned past retention TTL alongside their `delivery_resolutions`, `delivery_queue`,
+    /// `asks`, `notices`, `deliveries`, `operations`, and ended `instances` rows (with
+    /// `PRAGMA foreign_key_check == 0`), while `pending` `delivery_unknown` rows stay pinned!
+    #[test]
+    fn cleanup_prunes_resolved_delivery_unknown_while_pinning_pending_delivery_unknown() {
+        use patmat_core::queue::{QueueMessageKind, QueueOriginClass, ResolveDeliveryAction};
+
+        let dir = TempDir::new().unwrap();
+        let t0 = 1_700_000_000_000i64;
+        let day = 24 * 60 * 60 * 1000i64;
+        let mut store = Store::open(dir.path(), t0).unwrap();
+
+        let sess = store
+            .upsert_workspace_session(
+                HostKind::Herdr,
+                "ret-d6",
+                "/tmp/ret-d6.sock",
+                "g1",
+                t0,
+                || [0x61; 16],
+            )
+            .unwrap();
+        let sender = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p1",
+                "codex",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "sender-d6".into(),
+                    source: "herdr".into(),
+                },
+                Some("sender"),
+                t0,
+                || [0x62; 16],
+            )
+            .unwrap();
+        let target_resolved = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p2",
+                "claude",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "resolved-target-d6".into(),
+                    source: "herdr".into(),
+                },
+                Some("resolved-target"),
+                t0,
+                || [0x63; 16],
+            )
+            .unwrap();
+        let target_pending = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p3",
+                "claude",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "pending-target-d6".into(),
+                    source: "herdr".into(),
+                },
+                Some("pending-target"),
+                t0,
+                || [0x64; 16],
+            )
+            .unwrap();
+
+        let admit_unknown_ask = |store: &mut Store,
+                                 op_id: &str,
+                                 target: &InstanceRecord,
+                                 rand_byte: u8,
+                                 now: i64|
+         -> String {
+            let ask = NewAskParams {
+                operation_id: op_id,
+                principal_id: &sender.instance_id,
+                canonical_args: op_id.as_bytes(),
+                from_type: "agent",
+                from_id: &sender.instance_id,
+                from_connection_id: None,
+                from_conversation_id: None,
+                from_address: "sender@w1:p1",
+                from_session_id: Some(&sess.session_id),
+                from_pane_id: Some("w1:p1"),
+                to_instance_id: &target.instance_id,
+                to_session_id: &sess.session_id,
+                to_pane_id: &target.pane_id,
+                to_address: target.current_name.as_deref().unwrap_or(&target.pane_id),
+                subject: "d6",
+                subject_source: SubjectSource::Explicit,
+                body: "check unknown retention",
+                id_prefix: "ask",
+                now_ms: now,
+            };
+            let qmeta = QueueEnqueueMeta {
+                message_kind: QueueMessageKind::Ask,
+                origin_class: QueueOriginClass::Peer,
+                from_type: "agent",
+                from_id: &sender.instance_id,
+                auth_scope: &format!("peer:{}", sender.instance_id),
+                auth_connection_id: None,
+                auth_conversation_id: None,
+                target_host: HostKind::Herdr,
+                target_session_id: &sess.session_id,
+                target_instance_id: &target.instance_id,
+                target_pane_id: &target.pane_id,
+                target_address: target.current_name.as_deref().unwrap_or(&target.pane_id),
+                target_display: target.current_name.as_deref().unwrap_or(&target.pane_id),
+                subject: Some("d6"),
+            };
+            let ask_id = match store
+                .admit_ask_with_meta_and_queue(
+                    &ask,
+                    Some(&qmeta),
+                    None,
+                    || Ok([rand_byte; 16]),
+                    |id| Ok((format!("mk-{id}"), format!("env-{id}"))),
+                )
+                .unwrap()
+            {
+                AskAdmission::Admitted { ask_id } => ask_id,
+                other => panic!("expected admitted ask, got {other:?}"),
+            };
+            let claimed = match store
+                .claim_next_delivery_batch(&target.instance_id, Some(&ask_id), now + 1)
+                .unwrap()
+            {
+                QueueBatchClaimResult::Claimed { items, .. } => items,
+                other => panic!("expected claimed batch, got {other:?}"),
+            };
+            store
+                .finish_queue_batch_unknown_and_pause_target(
+                    &claimed,
+                    ExecutionState::Unknown,
+                    Some("ack_lost"),
+                    "ack lost",
+                    &[r#"{"receipt":false}"#.to_string()],
+                    &[None],
+                    false,
+                    now + 2,
+                )
+                .unwrap();
+            ask_id
+        };
+
+        // 1. Create a resolved `delivery_unknown` ask AND a resolved `delivery_unknown` notice on
+        //    `target_resolved`, plus a PENDING `delivery_unknown` ask on `target_pending`.
+        let resolved_ask_op = "op_d6000000000000000000000000000001";
+        let resolved_ask_id = admit_unknown_ask(&mut store, resolved_ask_op, &target_resolved, 0x71, t0 + 10);
+
+        let resolved_notice_op = "op_d6000000000000000000000000000002";
+        let resolved_notice_id = match store
+            .admit_notice_with_queue(
+                resolved_notice_op,
+                &sender.instance_id,
+                resolved_notice_op.as_bytes(),
+                &sender.instance_id,
+                &target_resolved.instance_id,
+                "ntc",
+                t0 + 20,
+                &QueueEnqueueMeta {
+                    message_kind: QueueMessageKind::Tell,
+                    origin_class: QueueOriginClass::Peer,
+                    from_type: "agent",
+                    from_id: &sender.instance_id,
+                    auth_scope: &format!("peer:{}", sender.instance_id),
+                    auth_connection_id: None,
+                    auth_conversation_id: None,
+                    target_host: HostKind::Herdr,
+                    target_session_id: &sess.session_id,
+                    target_instance_id: &target_resolved.instance_id,
+                    target_pane_id: &target_resolved.pane_id,
+                    target_address: "resolved-target",
+                    target_display: "resolved-target",
+                    subject: None,
+                },
+                || Ok([0x72; 16]),
+                |id| Ok((format!("mk-{id}"), format!("env-{id}"))),
+            )
+            .unwrap()
+        {
+            NoticeAdmission::Admitted { message_id } => message_id,
+            other => panic!("expected admitted notice, got {other:?}"),
+        };
+
+        let inconcl_report = patmat_core::queue::evaluate_auto_verification(
+            &patmat_core::queue::AutoVerificationInput {
+                original_instance_verified: true,
+                ..Default::default()
+            },
+        );
+
+        // Resolve the first unknown ask via human abandon so the notice can be claimed and
+        // pushed into `delivery_unknown` too, then resolve the notice as well!
+        store
+            .resolve_delivery_human(
+                &ResolveDeliveryParams {
+                    operation_id: "op_d6_res_ask",
+                    principal_id: "mgr:cli:501",
+                    canonical_args: b"res-ask",
+                    selector: CancelSelector::MessageId(&resolved_ask_id),
+                    action: ResolveDeliveryAction::Abandon,
+                    confirm_not_received: false,
+                    user_confirmed: true,
+                    note: Some("abandoned after verification"),
+                    auto_report: &inconcl_report,
+                    desktop_check: None,
+                    now_ms: t0 + 30,
+                },
+                || Ok([0x74; 16]),
+            )
+            .unwrap();
+        let claimed_notice = match store
+            .claim_next_delivery_batch(&target_resolved.instance_id, Some(&resolved_notice_id), t0 + 31)
+            .unwrap()
+        {
+            QueueBatchClaimResult::Claimed { items, .. } => items,
+            other => panic!("expected claimed notice batch, got {other:?}"),
+        };
+        store
+            .finish_queue_batch_unknown_and_pause_target(
+                &claimed_notice,
+                ExecutionState::Unknown,
+                Some("ack_lost"),
+                "ack lost notice",
+                &[r#"{"receipt":false}"#.to_string()],
+                &[None],
+                false,
+                t0 + 32,
+            )
+            .unwrap();
+        store
+            .resolve_delivery_human(
+                &ResolveDeliveryParams {
+                    operation_id: "op_d6_res_notice",
+                    principal_id: "mgr:cli:501",
+                    canonical_args: b"res-notice",
+                    selector: CancelSelector::MessageId(&resolved_notice_id),
+                    action: ResolveDeliveryAction::ConfirmReceived,
+                    confirm_not_received: false,
+                    user_confirmed: true,
+                    note: Some("confirmed received"),
+                    auto_report: &inconcl_report,
+                    desktop_check: None,
+                    now_ms: t0 + 35,
+                },
+                || Ok([0x75; 16]),
+            )
+            .unwrap();
+
+        let pending_ask_op = "op_d6000000000000000000000000000003";
+        let pending_ask_id = admit_unknown_ask(&mut store, pending_ask_op, &target_pending, 0x73, t0 + 40);
+
+        // Confirm `delivery_queue.state` is STILL `'delivery_unknown'` on the resolved rows
+        // (matching #42's intentional audit invariant).
+        assert_eq!(
+            store.get_queue_item(&resolved_ask_id).unwrap().unwrap().state,
+            patmat_core::queue::QueueItemState::DeliveryUnknown
+        );
+        assert_eq!(
+            store.get_queue_item(&resolved_notice_id).unwrap().unwrap().state,
+            patmat_core::queue::QueueItemState::DeliveryUnknown
+        );
+
+        // End `target_resolved` and `target_pending` at `t0 + 100`.
+        store
+            .conn
+            .execute(
+                "UPDATE instances SET ended_at = ?1 WHERE instance_id IN (?2, ?3)",
+                params![t0 + 100, &target_resolved.instance_id, &target_pending.instance_id],
+            )
+            .unwrap();
+
+        // Advance well past all retention windows (open ask 90d, notice 7d, ended instance 30d) ->
+        // first pass deletes resolved asks/notices/delivery_queue/delivery_resolutions/target_resolved
+        // and bumps detaching operations for the 7d tombstone window; second pass 8 days later
+        // deletes the detached operations as well!
+        let t_past_ttl = t0 + 95 * day;
+        store.run_cleanup(t_past_ttl).unwrap();
+        let t_past_tombstone = t_past_ttl + 8 * day;
+        store.run_cleanup(t_past_tombstone).unwrap();
+
+        // PRAGMA foreign_key_check MUST return 0 violations!
+        let fk_violations: usize = store
+            .conn
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .query_map([], |_r| Ok(()))
+            .unwrap()
+            .count();
+        assert_eq!(fk_violations, 0, "PRAGMA foreign_key_check must be clean");
+
+        // Resolved `delivery_unknown` ask, notice, resolutions, queue rows, ended instance, and
+        // operations MUST all be pruned!
+        assert!(store.get_delivery_resolution(&resolved_ask_id).unwrap().is_none());
+        assert!(store.get_delivery_resolution(&resolved_notice_id).unwrap().is_none());
+        assert!(store.get_queue_item(&resolved_ask_id).unwrap().is_none());
+        assert!(store.get_queue_item(&resolved_notice_id).unwrap().is_none());
+        assert!(store.get_ask_record(&resolved_ask_id).unwrap().is_none());
+        let notice_count: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM notices WHERE id = ?1",
+                params![&resolved_notice_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(notice_count, 0, "resolved delivery_unknown notice must be pruned");
+        assert!(
+            store.get_instance(&target_resolved.instance_id).unwrap().is_none(),
+            "ended instance whose delivery_unknown rows were all resolved must be pruned"
+        );
+        let resolved_ops_left: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM operations WHERE operation_id IN (?1, ?2)",
+                params![resolved_ask_op, resolved_notice_op],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            resolved_ops_left, 0,
+            "operations for pruned resolved delivery_unknown rows must expire after tombstone window"
+        );
+
+        // Meanwhile, PENDING `delivery_unknown` ask + resolution + queue row + target_pending +
+        // operation MUST ALL stay pinned!
+        assert!(store.get_delivery_resolution(&pending_ask_id).unwrap().is_some());
+        assert!(store.get_queue_item(&pending_ask_id).unwrap().is_some());
+        assert!(store.get_ask_record(&pending_ask_id).unwrap().is_some());
+        assert!(store.get_instance(&target_pending.instance_id).unwrap().is_some());
+        let pending_op_left: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM operations WHERE operation_id = ?1",
+                params![pending_ask_op],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending_op_left, 1, "pending delivery_unknown operation must stay pinned");
     }
 }

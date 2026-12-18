@@ -2218,6 +2218,115 @@ fn ac5_cli_mid_launch_close_same_name_impostor_isolation_and_yes_bypass_rejectio
     assert!(real_reply.status.success());
 }
 
+/// Regression test for Spec Review Blocker #4 (D4):
+/// `patmat manage start --prompt ... --wait <N>` MUST succeed under per-operation CLI auth
+/// (without an active continuous CLI management session), reusing the bound `"start"` `CliGrant`
+/// for the single bounded `get_result` wait on the admitted initial `ask_id` instead of failing
+/// with `auth_denied` ("management authorization grant was already consumed").
+#[test]
+fn issue36_manage_start_prompt_wait_succeeds_under_per_op_cli_auth() {
+    let sb = Issue36Sandbox::new(false);
+
+    // Ensure daemon is up and NO continuous CLI management session exists.
+    let who = sb.run_cli(&["manage", "who", "--json"], &[], None);
+    assert!(
+        who.status.success(),
+        "initial manage who failed: {}",
+        String::from_utf8_lossy(&who.stderr)
+    );
+
+    // Spawn `patmat manage start --prompt ... --wait 8 --json` using strictly per-op CLI auth
+    // (non-TTY piped stdio, no `manage session start`).
+    let mut cmd = sb.base_cmd();
+    cmd.args([
+        "manage",
+        "start",
+        "--host",
+        "herdr",
+        "--session",
+        "main",
+        "--cwd",
+        &sb.project_alpha.display().to_string(),
+        "claude",
+        "--full-name",
+        "wait-start-main",
+        "--prompt",
+        "Answer this first prompt under per-op CLI auth",
+        "--wait",
+        "8",
+        "--json",
+    ])
+    .stdin(Stdio::null());
+    let wait_thread = thread::spawn(move || cmd.output().unwrap());
+
+    // Wait for the newly started Main Agent to receive its first prompt envelope on `herdr`,
+    // extract the admitted `ask_id` and `pane_id`, and commit an explicit reply from that pane.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut delivered_ask: Option<(String, String)> = None;
+    while Instant::now() < deadline {
+        for v in sb.read_jsonl("deliveries.jsonl") {
+            let text = v["text"].as_str().unwrap_or("");
+            if text.contains("Answer this first prompt under per-op CLI auth") {
+                if let Some(start_idx) = text
+                    .find("mgr-")
+                    .or_else(|| text.find("ask-"))
+                    .or_else(|| text.find("ask_"))
+                {
+                    let rest = &text[start_idx..];
+                    let id_len = rest
+                        .bytes()
+                        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+                        .count();
+                    let ask_id = rest[..id_len].to_string();
+                    let pane_id = v["pane"].as_str().unwrap_or("").to_string();
+                    if !ask_id.is_empty() && !pane_id.is_empty() {
+                        delivered_ask = Some((ask_id, pane_id));
+                        break;
+                    }
+                }
+            }
+        }
+        if delivered_ask.is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    let (ask_id, pane_id) =
+        delivered_ask.expect("first prompt envelope must be delivered to started Main Agent");
+
+    let agent_env = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", pane_id.as_str()),
+        ("HERDR_SOCKET_PATH", sb.herdr_main_sock.as_str()),
+    ];
+    let rep = sb.run_cli(
+        &["reply", &ask_id, "--json"],
+        &agent_env,
+        Some("PER_OP_START_WAIT_REPLY_OK"),
+    );
+    assert!(
+        rep.status.success(),
+        "reply to start --prompt ask failed: {}",
+        String::from_utf8_lossy(&rep.stderr)
+    );
+
+    let wait_out = wait_thread.join().unwrap();
+    assert!(
+        wait_out.status.success(),
+        "manage start --prompt --wait under per-op CLI auth MUST succeed (not auth_denied): stdout={} stderr={}",
+        String::from_utf8_lossy(&wait_out.stdout),
+        String::from_utf8_lossy(&wait_out.stderr)
+    );
+    let wait_doc: Value = serde_json::from_slice(&wait_out.stdout).unwrap();
+    assert_eq!(wait_doc["ok"], true);
+    assert_eq!(wait_doc["data"]["id"], ask_id);
+    assert_eq!(wait_doc["data"]["answer"], "answered");
+    assert_eq!(
+        wait_doc["data"]["reply"]["body"],
+        "PER_OP_START_WAIT_REPLY_OK"
+    );
+}
+
 // Keep HashMap import clean if not directly used in assertions above.
 #[allow(dead_code)]
 fn _keep_hashmap_type_used(_m: HashMap<String, String>) {}

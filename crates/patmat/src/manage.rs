@@ -3245,30 +3245,47 @@ pub struct DesktopMcpAuthState {
     pub provenance_ambiguous: bool,
 }
 
-/// Side-effect-free live daemon authorization re-check for `tools/list` on management MCP
-/// (rulings Q22 L2072 & L2093, P0-B, Phase 3 #35): fails closed immediately if the credential
-/// file was removed or rotated, if the client or connection was revoked/disconnected, or if
-/// desktop launch-chain provenance is no longer valid — without creating a connection row or
-/// waking hosts. Returns the live granted [`ManagementScope`] when authorized.
-pub fn desktop_mcp_auth_state(session: &DesktopMcpSession) -> Option<DesktopMcpAuthState> {
-    let paths = RuntimePaths::resolve().ok()?;
-    let fresh_cred = read_credential_file(&paths, &session.client_id).ok()?;
+/// Side-effect-free live daemon authorization re-check returning the exact [`PatmatError`] on
+/// failure (`auth_denied` when the local credential file was removed/rotated/tampered or live
+/// provenance failed; `credential_revoked` when the pairing/connection was upgraded, revoked, or
+/// disconnected on the daemon).
+pub fn desktop_mcp_check_auth_state(
+    session: &DesktopMcpSession,
+) -> Result<DesktopMcpAuthState, PatmatError> {
+    let paths = RuntimePaths::resolve()?;
+    let fresh_cred = read_credential_file(&paths, &session.client_id)?;
     if fresh_cred != session.credential {
-        return None;
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "desktop client {} credential was rotated on disk; restart the desktop client to re-establish a verified session.",
+                session.client_id
+            ),
+        )
+        .with_stage("auth"));
     }
-    let mut client = DaemonClient::connect_existing(&paths, ClientKind::ManageMcp).ok()?;
+    let mut client = DaemonClient::connect_existing(&paths, ClientKind::ManageMcp)?;
     let params = ManageAuthorizeParams::DesktopCheck {
         client_id: session.client_id.clone(),
         credential: session.credential.clone(),
         connection_id: session.connection_id.clone(),
     };
-    let res: ManageAuthorizeResult = client
-        .call_with_timeout("manage_authorize", &params, MANAGE_ADMIN_IPC_TIMEOUT)
-        .ok()?;
-    Some(DesktopMcpAuthState {
+    let res: ManageAuthorizeResult =
+        client.call_with_timeout("manage_authorize", &params, MANAGE_ADMIN_IPC_TIMEOUT)?;
+    Ok(DesktopMcpAuthState {
         management_scope: res.management_scope,
         provenance_ambiguous: res.provenance_ambiguous,
     })
+}
+
+/// Side-effect-free live daemon authorization re-check for `tools/list` on management MCP
+/// (rulings Q22 L2072 & L2093, P0-B, Phase 3 #35): fails closed immediately if the credential
+/// file was removed or rotated, if the client or connection was revoked/disconnected, or if
+/// desktop launch-chain provenance is no longer valid — without creating a connection row or
+/// waking hosts. Returns the live granted [`ManagementScope`] when authorized.
+#[allow(dead_code)]
+pub fn desktop_mcp_auth_state(session: &DesktopMcpSession) -> Option<DesktopMcpAuthState> {
+    desktop_mcp_check_auth_state(session).ok()
 }
 
 /// Side-effect-free boolean wrapper around [`desktop_mcp_auth_state`].
@@ -4041,13 +4058,59 @@ fn authorize_cli_on_connection(
 /// local user authentication when no valid bound session exists (Issue #35 AC3; ADR 0005).
 ///
 /// NEVER called for `pair`, `upgrade`, or `revoke` (those always require independent local auth).
+/// Collect host caller claims for CLI management session binding (`CliSessionStart`,
+/// `CliSessionStatus`, `ManagementAuth::CliSession`), preserving partial host env hints
+/// (e.g. `HERDR_ENV=1` without `HERDR_PANE_ID`, or `HC_TERMINAL_SOCKET`/`HC_SCOPE` after
+/// unsetting `HC_TERMINAL_ID`) so the daemon can fail closed instead of treating a stripped host
+/// environment as an outside-host standalone terminal (Issue #35 AC3; Spec Review Blocker #3).
+fn collect_manage_cli_caller_claims() -> Option<patmat_core::identity::CallerClaims> {
+    if let Ok(claims) = crate::cli::collect_caller_claims(None) {
+        return Some(claims);
+    }
+    let non_empty = |k: &str| {
+        std::env::var(k)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let cwd = std::env::current_dir()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    let pid = Some(std::process::id());
+    if non_empty("HERDR_ENV").is_some() || non_empty("HERDR_PANE_ID").is_some() {
+        return Some(patmat_core::identity::CallerClaims {
+            host: Some(patmat_core::identity::HostKind::Herdr),
+            pane_id: non_empty("HERDR_PANE_ID"),
+            socket_path: non_empty("HERDR_SOCKET_PATH"),
+            cwd,
+            pid,
+            ..patmat_core::identity::CallerClaims::default()
+        });
+    }
+    if non_empty("HC_TERMINAL_ID").is_some()
+        || non_empty("HC_TERMINAL_SOCKET").is_some()
+        || non_empty("HC_SCOPE").is_some()
+    {
+        return Some(patmat_core::identity::CallerClaims {
+            host: Some(patmat_core::identity::HostKind::Hc),
+            pane_id: non_empty("HC_TERMINAL_ID"),
+            hc_terminal_socket: non_empty("HC_TERMINAL_SOCKET"),
+            hc_scope: non_empty("HC_SCOPE"),
+            cwd,
+            pid,
+            ..patmat_core::identity::CallerClaims::default()
+        });
+    }
+    None
+}
+
 fn authorize_cli_or_session(
     client: &mut DaemonClient,
     operation: ManageCliOperation,
     passive: bool,
 ) -> Result<(ManagementAuth, Option<String>), PatmatError> {
     let tty_path = probe_client_tty();
-    let caller = crate::cli::collect_caller_claims(None).ok();
+    let caller = collect_manage_cli_caller_claims();
     let status_params = ManageAuthorizeParams::CliSessionStatus {
         tty_path,
         caller: caller.clone(),
@@ -7102,7 +7165,7 @@ fn run_manage_session(args: &[String]) -> i32 {
         }
     };
     let tty_path = probe_client_tty();
-    let caller = crate::cli::collect_caller_claims(None).ok();
+    let caller = collect_manage_cli_caller_claims();
     let (params, timeout) = match sub {
         "start" => (
             ManageAuthorizeParams::CliSessionStart { tty_path, caller },
