@@ -15,7 +15,9 @@
 use crate::sys::{LocalIpcListener, LocalIpcStream};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs;
+#[cfg(unix)]
+use std::fs::{DirBuilder, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -1988,7 +1990,7 @@ impl DshManager {
                     state.paths.uid,
                 )
                 .map_err(|e| e.with_host(req.host.as_str()))?;
-                provision_readonly_credential_profile(dsh_home_path)
+                provision_readonly_credential_profile(dsh_home_path, state.paths.uid)
                     .map_err(|e| e.with_host(req.host.as_str()))?;
                 ("existing_account_readonly".to_string(), Some(secret), true)
             } else {
@@ -2954,7 +2956,7 @@ impl DshManager {
                         state.paths.uid,
                     )
                     .map_err(|e| e.with_host(session.host.as_str()))?;
-                    provision_readonly_credential_profile(&dsh_home_path)
+                    provision_readonly_credential_profile(&dsh_home_path, state.paths.uid)
                         .map_err(|e| e.with_host(session.host.as_str()))?;
                     (Some(secret), true)
                 } else {
@@ -2969,7 +2971,7 @@ impl DshManager {
                 let secret =
                     extract_readonly_account_credentials(Some(home), None, state.paths.uid)
                         .map_err(|e| e.with_host(session.host.as_str()))?;
-                provision_readonly_credential_profile(&dsh_home_path)
+                provision_readonly_credential_profile(&dsh_home_path, state.paths.uid)
                     .map_err(|e| e.with_host(session.host.as_str()))?;
                 (Some(secret), true)
             } else {
@@ -6889,64 +6891,77 @@ fn probe_hc_core_id_fresh(
     .with_host("hc"))
 }
 
+/// Build a `dsh`-stage filesystem error, attaching `host` only when one is known (the
+/// terminal-hosted `dsh-bridge` has no daemon-side host binding).
+fn dsh_fs_error(
+    code: ErrorCode,
+    message: impl Into<String>,
+    host: Option<HostKind>,
+) -> PatmatError {
+    attach_optional_host(PatmatError::new(code, message).with_stage("dsh"), host)
+}
+
+fn attach_optional_host(err: PatmatError, host: Option<HostKind>) -> PatmatError {
+    match host {
+        Some(h) => err.with_host(h.as_str()),
+        None => err,
+    }
+}
+
 fn validate_private_non_symlink_dir_metadata(
     path: &Path,
     meta: &fs::Metadata,
     label: &str,
-    host: HostKind,
+    host: Option<HostKind>,
     expected_uid: u32,
 ) -> Result<(), PatmatError> {
     if meta.file_type().is_symlink() {
-        return Err(PatmatError::new(
+        return Err(dsh_fs_error(
             ErrorCode::AuthDenied,
             format!(
                 "{label} must not be or traverse a symlink: {}",
                 path.display()
             ),
-        )
-        .with_stage("dsh")
-        .with_host(host.as_str()));
+            host,
+        ));
     }
     if !meta.file_type().is_dir() {
-        return Err(PatmatError::new(
+        return Err(dsh_fs_error(
             ErrorCode::InvalidArgument,
             format!("{label} path is not a directory: {}", path.display()),
-        )
-        .with_stage("dsh")
-        .with_host(host.as_str()));
+            host,
+        ));
     }
     #[cfg(unix)]
     {
         if meta.uid() != expected_uid {
-            return Err(PatmatError::new(
+            return Err(dsh_fs_error(
                 ErrorCode::AuthDenied,
                 format!(
                     "{label} directory {} is owned by uid {}, expected {expected_uid}",
                     path.display(),
                     meta.uid()
                 ),
-            )
-            .with_stage("dsh")
-            .with_host(host.as_str()));
+                host,
+            ));
         }
         let mode = meta.permissions().mode() & 0o777;
         if (mode & 0o077) != 0 {
-            return Err(PatmatError::new(
+            return Err(dsh_fs_error(
                 ErrorCode::AuthDenied,
                 format!(
                     "{label} directory {} has insecure permissions (mode {mode:04o}); owner-only 0700 required",
                     path.display()
                 ),
-            )
-            .with_stage("dsh")
-            .with_host(host.as_str()));
+                host,
+            ));
         }
     }
     #[cfg(windows)]
     {
         let _ = expected_uid;
         patmat::sys_windows::verify_owner_only_path(path, "dsh")
-            .map_err(|e| e.with_host(host.as_str()))?;
+            .map_err(|e| attach_optional_host(e, host))?;
     }
     Ok(())
 }
@@ -6955,37 +6970,34 @@ fn verify_no_ancestor_symlink(
     existing: &Path,
     requested: &Path,
     label: &str,
-    host: HostKind,
+    host: Option<HostKind>,
 ) -> Result<(), PatmatError> {
     let expected = auth::normalize_system_prefix_path(existing).ok_or_else(|| {
-        PatmatError::new(
+        dsh_fs_error(
             ErrorCode::AuthDenied,
             format!(
                 "{label} must not contain '..' path traversal: {}",
                 requested.display()
             ),
+            host,
         )
-        .with_stage("dsh")
-        .with_host(host.as_str())
     })?;
     let canon = fs::canonicalize(existing).map_err(|e| {
-        PatmatError::new(
+        dsh_fs_error(
             ErrorCode::AuthDenied,
             format!("cannot canonicalize {label} ({}): {e}", existing.display()),
+            host,
         )
-        .with_stage("dsh")
-        .with_host(host.as_str())
     })?;
     if canon != expected {
-        return Err(PatmatError::new(
+        return Err(dsh_fs_error(
             ErrorCode::AuthDenied,
             format!(
                 "{label} must not be or traverse a symlink: {}",
                 requested.display()
             ),
-        )
-        .with_stage("dsh")
-        .with_host(host.as_str()));
+            host,
+        ));
     }
     Ok(())
 }
@@ -6993,136 +7005,760 @@ fn verify_no_ancestor_symlink(
 /// Create or verify a private (`0700`) non-symlink directory owned by `expected_uid`, rejecting
 /// any live or dangling symlink at the target or along any ancestor (including existing
 /// intermediate symlink ancestors), rejecting insecure permissions or wrong ownership without
-/// auto-`chmod`, and propagating all `DirBuilder::create` errors (F3 + S2).
+/// auto-`chmod` of pre-existing directories, and propagating every creation / permission error
+/// (F3 + S2 + FIX-28). Missing components are created one at a time (never a recursive
+/// `create_dir_all`), protected on a no-follow handle, and on any failure ONLY the components
+/// newly created by this call whose identity still matches are rolled back.
 pub(crate) fn ensure_private_non_symlink_dir(
     path: &Path,
     label: &str,
     host: HostKind,
     expected_uid: u32,
 ) -> Result<(), PatmatError> {
+    let mut ops = native_private_fs(Some(host), expected_uid);
+    ops.ensure_private_dir_layer(path, label).map(|_| ())
+}
+
+// =============================================================================
+// FIX-28: fail-closed private directory layers, managed plugin artifacts, and identity-matched
+// rollback shared by the Daemon-side launch paths and the terminal-hosted `dsh-bridge`.
+// =============================================================================
+
+/// Kind of filesystem object newly created by [`PrivateFsOps`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrivateObjectKind {
+    Directory,
+    RegularFile,
+}
+
+/// Stable kernel identity pinned right after creation so rollback NEVER removes a pre-existing
+/// or swapped object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrivateObjectId {
+    #[cfg(unix)]
+    Unix { dev: u64, ino: u64 },
+    #[cfg(windows)]
+    Windows(patmat_core::windows_file_identity::WindowsFileIdentity),
+}
+
+/// A filesystem object newly created by this process (eligible for identity-matched rollback).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CreatedPrivateObject {
+    path: PathBuf,
+    kind: PrivateObjectKind,
+    id: PrivateObjectId,
+}
+
+/// Cross-platform seam for every private filesystem mutation performed before a `dsh` child
+/// process may be spawned (Unix: no-follow handles + `fchmod`; Windows: FIX-21
+/// `patmat::sys_windows` handle-bound owner-only DACL entrypoints).
+trait PrivateFsOps {
+    /// Ensure `path` is an owner-only, non-symlink private directory. Returns the components newly
+    /// created by this call (top-down). On error, every component created by this call has already
+    /// been rolled back (identity-matched) and nothing pre-existing was modified.
+    fn ensure_private_dir_layer(
+        &mut self,
+        path: &Path,
+        label: &str,
+    ) -> Result<Vec<CreatedPrivateObject>, PatmatError>;
+
+    /// Exclusively create a brand-new owner-only file holding exactly `content`, or accept an
+    /// already-present owner-only regular file whose content is byte-identical (a managed artifact
+    /// from an earlier provisioning). NEVER removes, truncates, or overwrites any pre-existing
+    /// object. Returns `Some` only when the file was newly created by this call.
+    fn write_managed_private_file(
+        &mut self,
+        path: &Path,
+        content: &[u8],
+    ) -> Result<Option<CreatedPrivateObject>, PatmatError>;
+
+    /// Remove `obj` strictly when the object currently at its path still has the pinned identity
+    /// and kind (directories only when empty). Returns `true` when removed.
+    fn remove_if_identity_matches(&mut self, obj: &CreatedPrivateObject) -> bool;
+}
+
+/// Roll back newly created objects in reverse creation order (identity-matched only).
+fn rollback_created_private_objects<O: PrivateFsOps>(
+    ops: &mut O,
+    created: Vec<CreatedPrivateObject>,
+) {
+    for obj in created.into_iter().rev() {
+        let _ = ops.remove_if_identity_matches(&obj);
+    }
+}
+
+/// Result of the read-only pre-creation probe of one private directory layer.
+enum PrivateDirLayerProbe {
+    /// The leaf already exists and passed full type/owner/permission/symlink verification.
+    Existing,
+    /// The leaf is missing; these components (top-down) must be created.
+    Missing(Vec<PathBuf>),
+}
+
+fn probe_private_dir_layer(
+    path: &Path,
+    label: &str,
+    host: Option<HostKind>,
+    expected_uid: u32,
+) -> Result<PrivateDirLayerProbe, PatmatError> {
     if !path.is_absolute() {
-        return Err(PatmatError::new(
+        return Err(dsh_fs_error(
             ErrorCode::InvalidArgument,
             format!("{label} must be an absolute path: {}", path.display()),
-        )
-        .with_stage("dsh")
-        .with_host(host.as_str()));
+            host,
+        ));
     }
     if auth::normalize_system_prefix_path(path).is_none() {
-        return Err(PatmatError::new(
+        return Err(dsh_fs_error(
             ErrorCode::AuthDenied,
             format!(
                 "{label} must not contain '..' path traversal: {}",
                 path.display()
             ),
-        )
-        .with_stage("dsh")
-        .with_host(host.as_str()));
+            host,
+        ));
     }
 
+    let symlink_err = || {
+        dsh_fs_error(
+            ErrorCode::AuthDenied,
+            format!(
+                "{label} must not be or traverse a symlink: {}",
+                path.display()
+            ),
+            host,
+        )
+    };
+    let mut missing: Vec<PathBuf> = Vec::new();
     let mut cur = path;
     loop {
         match fs::symlink_metadata(cur) {
             Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(symlink_err());
+                }
+                verify_no_ancestor_symlink(cur, path, label, host)?;
                 if cur == path {
-                    if meta.file_type().is_symlink() {
-                        return Err(PatmatError::new(
-                            ErrorCode::AuthDenied,
-                            format!(
-                                "{label} must not be or traverse a symlink: {}",
-                                path.display()
-                            ),
-                        )
-                        .with_stage("dsh")
-                        .with_host(host.as_str()));
-                    }
-                    verify_no_ancestor_symlink(cur, path, label, host)?;
-                    return validate_private_non_symlink_dir_metadata(
+                    validate_private_non_symlink_dir_metadata(
                         path,
                         &meta,
                         label,
                         host,
                         expected_uid,
-                    );
+                    )?;
+                    return Ok(PrivateDirLayerProbe::Existing);
                 }
-                if meta.file_type().is_symlink() {
-                    return Err(PatmatError::new(
-                        ErrorCode::AuthDenied,
-                        format!(
-                            "{label} must not be or traverse a symlink: {}",
-                            path.display()
-                        ),
-                    )
-                    .with_stage("dsh")
-                    .with_host(host.as_str()));
-                }
-                verify_no_ancestor_symlink(cur, path, label, host)?;
                 if !meta.file_type().is_dir() {
-                    return Err(PatmatError::new(
+                    return Err(dsh_fs_error(
                         ErrorCode::InvalidArgument,
                         format!("{label} path is not a directory: {}", cur.display()),
-                    )
-                    .with_stage("dsh")
-                    .with_host(host.as_str()));
+                        host,
+                    ));
                 }
                 break;
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                missing.push(cur.to_path_buf());
                 let Some(parent) = cur.parent() else {
-                    return Err(PatmatError::new(
+                    return Err(dsh_fs_error(
                         ErrorCode::AuthDenied,
                         format!(
                             "{label} has no verifiable parent directory: {}",
                             path.display()
                         ),
-                    )
-                    .with_stage("dsh")
-                    .with_host(host.as_str()));
+                        host,
+                    ));
                 };
                 cur = parent;
             }
             Err(e) => {
-                return Err(PatmatError::new(
+                return Err(dsh_fs_error(
                     ErrorCode::AuthDenied,
                     format!("cannot inspect {label} ({}): {e}", cur.display()),
-                )
-                .with_stage("dsh")
-                .with_host(host.as_str()));
+                    host,
+                ));
             }
         }
     }
+    missing.reverse();
+    Ok(PrivateDirLayerProbe::Missing(missing))
+}
 
-    let mut db = DirBuilder::new();
-    db.recursive(true);
-    #[cfg(unix)]
-    db.mode(0o700);
-    db.create(path).map_err(|e| {
-        PatmatError::new(
-            ErrorCode::IpcError,
-            format!(
-                "failed to create isolated {label} directory {}: {e}",
-                path.display()
-            ),
-        )
-        .with_stage("dsh")
-        .with_host(host.as_str())
-    })?;
-    #[cfg(windows)]
-    let _ = patmat::sys_windows::apply_owner_only_dacl(path);
-
+fn post_validate_private_dir_layer(
+    path: &Path,
+    label: &str,
+    host: Option<HostKind>,
+    expected_uid: u32,
+) -> Result<(), PatmatError> {
     let post_meta = fs::symlink_metadata(path).map_err(|e| {
-        PatmatError::new(
+        dsh_fs_error(
             ErrorCode::AuthDenied,
             format!(
                 "cannot verify created {label} directory {}: {e}",
                 path.display()
             ),
+            host,
         )
-        .with_stage("dsh")
-        .with_host(host.as_str())
     })?;
     verify_no_ancestor_symlink(path, path, label, host)?;
     validate_private_non_symlink_dir_metadata(path, &post_meta, label, host, expected_uid)
+}
+
+fn refuse_unmanaged_object(path: &Path, why: &str, host: Option<HostKind>) -> PatmatError {
+    dsh_fs_error(
+        ErrorCode::AuthDenied,
+        format!(
+            "refusing to overwrite pre-existing unmanaged object at {} ({why}); it was preserved untouched",
+            path.display()
+        ),
+        host,
+    )
+}
+
+/// Raw Unix filesystem primitives used by [`UnixPrivateFs`] (fault-injection seam for tests).
+#[cfg(unix)]
+trait UnixFsPrims {
+    /// Non-recursive `mkdir(path, 0700)`.
+    fn mkdir_private(&mut self, path: &Path) -> io::Result<()>;
+    /// `open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`.
+    fn open_dir_no_follow(&mut self, path: &Path) -> io::Result<fs::File>;
+    /// Handle-bound `fchmod(file, mode)`.
+    fn set_mode(&mut self, file: &fs::File, path: &Path, mode: u32) -> io::Result<()>;
+    /// `open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)`.
+    fn create_file_exclusive(&mut self, path: &Path) -> io::Result<fs::File>;
+    /// Write `content` fully and `fsync`.
+    fn write_all(&mut self, file: &mut fs::File, path: &Path, content: &[u8]) -> io::Result<()>;
+}
+
+#[cfg(unix)]
+struct RealUnixFsPrims;
+
+#[cfg(unix)]
+impl UnixFsPrims for RealUnixFsPrims {
+    fn mkdir_private(&mut self, path: &Path) -> io::Result<()> {
+        let mut db = DirBuilder::new();
+        db.mode(0o700);
+        db.create(path)
+    }
+
+    fn open_dir_no_follow(&mut self, path: &Path) -> io::Result<fs::File> {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+    }
+
+    fn set_mode(&mut self, file: &fs::File, _path: &Path, mode: u32) -> io::Result<()> {
+        file.set_permissions(fs::Permissions::from_mode(mode))
+    }
+
+    fn create_file_exclusive(&mut self, path: &Path) -> io::Result<fs::File> {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+    }
+
+    fn write_all(&mut self, file: &mut fs::File, _path: &Path, content: &[u8]) -> io::Result<()> {
+        file.write_all(content)?;
+        file.sync_all()
+    }
+}
+
+#[cfg(unix)]
+fn unix_object_id(meta: &fs::Metadata) -> PrivateObjectId {
+    PrivateObjectId::Unix {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    }
+}
+
+/// Unix [`PrivateFsOps`]: top-down `mkdir(0700)` + no-follow handle `fstat`/`fchmod`
+/// verification, `O_EXCL | O_NOFOLLOW` managed files, and `(dev, ino)`-matched rollback.
+#[cfg(unix)]
+struct UnixPrivateFs<P: UnixFsPrims> {
+    prims: P,
+    host: Option<HostKind>,
+    expected_uid: u32,
+}
+
+#[cfg(unix)]
+impl<P: UnixFsPrims> UnixPrivateFs<P> {
+    fn create_one_private_dir(
+        &mut self,
+        dir: &Path,
+        label: &str,
+        created: &mut Vec<CreatedPrivateObject>,
+    ) -> Result<(), PatmatError> {
+        match self.prims.mkdir_private(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                // Concurrently created by another actor: verify it exactly like any pre-existing
+                // layer and NEVER record it as ours (so it is never rolled back).
+                let meta = fs::symlink_metadata(dir).map_err(|e| {
+                    dsh_fs_error(
+                        ErrorCode::AuthDenied,
+                        format!("cannot inspect {label} directory {}: {e}", dir.display()),
+                        self.host,
+                    )
+                })?;
+                return validate_private_non_symlink_dir_metadata(
+                    dir,
+                    &meta,
+                    label,
+                    self.host,
+                    self.expected_uid,
+                );
+            }
+            Err(e) => {
+                return Err(dsh_fs_error(
+                    ErrorCode::IpcError,
+                    format!(
+                        "failed to create isolated {label} directory {}: {e}",
+                        dir.display()
+                    ),
+                    self.host,
+                ));
+            }
+        }
+        let meta = fs::symlink_metadata(dir).map_err(|e| {
+            dsh_fs_error(
+                ErrorCode::AuthDenied,
+                format!(
+                    "cannot verify created {label} directory {}: {e}",
+                    dir.display()
+                ),
+                self.host,
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(dsh_fs_error(
+                ErrorCode::AuthDenied,
+                format!(
+                    "newly created {label} directory {} was replaced by a non-directory",
+                    dir.display()
+                ),
+                self.host,
+            ));
+        }
+        let id = unix_object_id(&meta);
+        created.push(CreatedPrivateObject {
+            path: dir.to_path_buf(),
+            kind: PrivateObjectKind::Directory,
+            id,
+        });
+        self.protect_new_dir(dir, id, label)
+    }
+
+    fn protect_new_dir(
+        &mut self,
+        dir: &Path,
+        id: PrivateObjectId,
+        label: &str,
+    ) -> Result<(), PatmatError> {
+        let handle = self.prims.open_dir_no_follow(dir).map_err(|e| {
+            dsh_fs_error(
+                ErrorCode::AuthDenied,
+                format!(
+                    "cannot open newly created {label} directory {} without following symlinks: {e}",
+                    dir.display()
+                ),
+                self.host,
+            )
+        })?;
+        let host = self.host;
+        let inspect = |handle: &fs::File| {
+            handle.metadata().map_err(|e| {
+                dsh_fs_error(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "cannot inspect newly created {label} directory {}: {e}",
+                        dir.display()
+                    ),
+                    host,
+                )
+            })
+        };
+        if unix_object_id(&inspect(&handle)?) != id {
+            return Err(dsh_fs_error(
+                ErrorCode::AuthDenied,
+                format!(
+                    "newly created {label} directory {} changed identity before protection",
+                    dir.display()
+                ),
+                self.host,
+            ));
+        }
+        self.prims.set_mode(&handle, dir, 0o700).map_err(|e| {
+            dsh_fs_error(
+                ErrorCode::IpcError,
+                format!(
+                    "failed to set owner-only 0700 permissions on isolated {label} directory {}: {e}",
+                    dir.display()
+                ),
+                self.host,
+            )
+        })?;
+        let meta = inspect(&handle)?;
+        validate_private_non_symlink_dir_metadata(dir, &meta, label, self.host, self.expected_uid)
+    }
+
+    fn finish_new_managed_file(
+        &mut self,
+        file: &mut fs::File,
+        path: &Path,
+        content: &[u8],
+        created_meta: &fs::Metadata,
+    ) -> Result<(), PatmatError> {
+        if !created_meta.file_type().is_file() || created_meta.uid() != self.expected_uid {
+            return Err(dsh_fs_error(
+                ErrorCode::AuthDenied,
+                format!(
+                    "newly created private file {} is not a regular file owned by the current user",
+                    path.display()
+                ),
+                self.host,
+            ));
+        }
+        self.prims.set_mode(file, path, 0o600).map_err(|e| {
+            dsh_fs_error(
+                ErrorCode::IpcError,
+                format!(
+                    "failed to set owner-only 0600 permissions on private file {}: {e}",
+                    path.display()
+                ),
+                self.host,
+            )
+        })?;
+        self.prims.write_all(file, path, content).map_err(|e| {
+            dsh_fs_error(
+                ErrorCode::InternalError,
+                format!("failed writing private file {}: {e}", path.display()),
+                self.host,
+            )
+        })?;
+        let post = file.metadata().map_err(|e| {
+            dsh_fs_error(
+                ErrorCode::AuthDenied,
+                format!("cannot verify private file {}: {e}", path.display()),
+                self.host,
+            )
+        })?;
+        if (post.permissions().mode() & 0o077) != 0 || post.len() != content.len() as u64 {
+            return Err(dsh_fs_error(
+                ErrorCode::AuthDenied,
+                format!(
+                    "private file {} failed post-write owner-only/size verification",
+                    path.display()
+                ),
+                self.host,
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Verify a pre-existing object at a managed artifact path WITHOUT modifying it: it is accepted
+/// only when it is an owner-only regular non-symlink file owned by `expected_uid` whose content is
+/// byte-identical to `content`; anything else is refused and preserved untouched.
+#[cfg(unix)]
+fn verify_existing_managed_file_unix(
+    path: &Path,
+    content: &[u8],
+    expected_uid: u32,
+    host: Option<HostKind>,
+) -> Result<(), PatmatError> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY)
+        .open(path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                refuse_unmanaged_object(path, "symlink", host)
+            } else {
+                refuse_unmanaged_object(
+                    path,
+                    &format!("cannot open without following symlinks: {e}"),
+                    host,
+                )
+            }
+        })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| refuse_unmanaged_object(path, &format!("cannot inspect: {e}"), host))?;
+    if !meta.file_type().is_file() {
+        return Err(refuse_unmanaged_object(path, "not a regular file", host));
+    }
+    if meta.uid() != expected_uid {
+        return Err(refuse_unmanaged_object(
+            path,
+            "not owned by the current user",
+            host,
+        ));
+    }
+    if (meta.permissions().mode() & 0o077) != 0 {
+        return Err(refuse_unmanaged_object(
+            path,
+            "permissions are not owner-only",
+            host,
+        ));
+    }
+    let mismatch =
+        || refuse_unmanaged_object(path, "content differs from the managed artifact", host);
+    if meta.len() != content.len() as u64 {
+        return Err(mismatch());
+    }
+    let mut existing = Vec::with_capacity(content.len());
+    (&mut file)
+        .take(content.len() as u64 + 1)
+        .read_to_end(&mut existing)
+        .map_err(|e| refuse_unmanaged_object(path, &format!("cannot read: {e}"), host))?;
+    if existing != content {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn remove_created_object_unix(obj: &CreatedPrivateObject) -> bool {
+    let Ok(meta) = fs::symlink_metadata(&obj.path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || unix_object_id(&meta) != obj.id {
+        return false;
+    }
+    match obj.kind {
+        PrivateObjectKind::Directory if meta.file_type().is_dir() => {
+            fs::remove_dir(&obj.path).is_ok()
+        }
+        PrivateObjectKind::RegularFile if meta.file_type().is_file() => {
+            fs::remove_file(&obj.path).is_ok()
+        }
+        _ => false,
+    }
+}
+
+#[cfg(unix)]
+impl<P: UnixFsPrims> PrivateFsOps for UnixPrivateFs<P> {
+    fn ensure_private_dir_layer(
+        &mut self,
+        path: &Path,
+        label: &str,
+    ) -> Result<Vec<CreatedPrivateObject>, PatmatError> {
+        let missing = match probe_private_dir_layer(path, label, self.host, self.expected_uid)? {
+            PrivateDirLayerProbe::Existing => return Ok(Vec::new()),
+            PrivateDirLayerProbe::Missing(missing) => missing,
+        };
+        let mut created = Vec::new();
+        for dir in &missing {
+            if let Err(err) = self.create_one_private_dir(dir, label, &mut created) {
+                rollback_created_private_objects(self, created);
+                return Err(err);
+            }
+        }
+        if let Err(err) = post_validate_private_dir_layer(path, label, self.host, self.expected_uid)
+        {
+            rollback_created_private_objects(self, created);
+            return Err(err);
+        }
+        Ok(created)
+    }
+
+    fn write_managed_private_file(
+        &mut self,
+        path: &Path,
+        content: &[u8],
+    ) -> Result<Option<CreatedPrivateObject>, PatmatError> {
+        let mut file = match self.prims.create_file_exclusive(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                verify_existing_managed_file_unix(path, content, self.expected_uid, self.host)?;
+                return Ok(None);
+            }
+            Err(e) => {
+                return Err(dsh_fs_error(
+                    ErrorCode::InternalError,
+                    format!("failed creating private file {}: {e}", path.display()),
+                    self.host,
+                ));
+            }
+        };
+        // Identity is pinned from the freshly created handle; if even that fails the object can
+        // not be proven ours, so it is left in place (fail-closed, never a blind unlink).
+        let created_meta = file.metadata().map_err(|e| {
+            dsh_fs_error(
+                ErrorCode::InternalError,
+                format!(
+                    "cannot inspect newly created private file {}: {e}",
+                    path.display()
+                ),
+                self.host,
+            )
+        })?;
+        let created = CreatedPrivateObject {
+            path: path.to_path_buf(),
+            kind: PrivateObjectKind::RegularFile,
+            id: unix_object_id(&created_meta),
+        };
+        if let Err(err) = self.finish_new_managed_file(&mut file, path, content, &created_meta) {
+            drop(file);
+            let _ = self.remove_if_identity_matches(&created);
+            return Err(err);
+        }
+        Ok(Some(created))
+    }
+
+    fn remove_if_identity_matches(&mut self, obj: &CreatedPrivateObject) -> bool {
+        remove_created_object_unix(obj)
+    }
+}
+
+/// Windows [`PrivateFsOps`] built strictly on the FIX-21 `patmat::sys_windows` handle-bound
+/// owner-only entrypoints and `patmat_core::windows_file_identity` identity-pinned deletes.
+#[cfg(windows)]
+struct WindowsPrivateFs {
+    host: Option<HostKind>,
+    expected_uid: u32,
+}
+
+#[cfg(windows)]
+impl PrivateFsOps for WindowsPrivateFs {
+    fn ensure_private_dir_layer(
+        &mut self,
+        path: &Path,
+        label: &str,
+    ) -> Result<Vec<CreatedPrivateObject>, PatmatError> {
+        let missing = match probe_private_dir_layer(path, label, self.host, self.expected_uid)? {
+            PrivateDirLayerProbe::Existing => return Ok(Vec::new()),
+            PrivateDirLayerProbe::Missing(missing) => missing,
+        };
+        // Per-component owner-only `SECURITY_ATTRIBUTES` creation + handle-bound DACL/identity
+        // verification with internal identity-matched rollback (never `create_dir_all`).
+        if let Err(mut err) = patmat::sys_windows::ensure_private_dir_tree_windows(path, "dsh") {
+            err.message = format!(
+                "failed to create isolated {label} directory {}: {}",
+                path.display(),
+                err.message
+            );
+            return Err(attach_optional_host(err, self.host));
+        }
+        let mut created = Vec::new();
+        for dir in &missing {
+            match patmat_core::windows_file_identity::inspect_dir_identity(dir) {
+                Ok(inspected) => created.push(CreatedPrivateObject {
+                    path: dir.clone(),
+                    kind: PrivateObjectKind::Directory,
+                    id: PrivateObjectId::Windows(inspected.identity),
+                }),
+                Err(err) => {
+                    rollback_created_private_objects(self, created);
+                    return Err(dsh_fs_error(
+                        ErrorCode::AuthDenied,
+                        format!(
+                            "cannot pin identity of newly created {label} directory {}: {err}",
+                            dir.display()
+                        ),
+                        self.host,
+                    ));
+                }
+            }
+        }
+        if let Err(err) = post_validate_private_dir_layer(path, label, self.host, self.expected_uid)
+        {
+            rollback_created_private_objects(self, created);
+            return Err(err);
+        }
+        Ok(created)
+    }
+
+    fn write_managed_private_file(
+        &mut self,
+        path: &Path,
+        content: &[u8],
+    ) -> Result<Option<CreatedPrivateObject>, PatmatError> {
+        let probe_limit = (content.len() as u64).saturating_add(1);
+        match patmat::sys_windows::read_existing_private_file_bounded_windows(
+            path,
+            probe_limit,
+            "dsh",
+        ) {
+            Ok(Some((existing, _))) => {
+                if existing.as_slice() == content {
+                    return Ok(None);
+                }
+                return Err(refuse_unmanaged_object(
+                    path,
+                    "content differs from the managed artifact",
+                    self.host,
+                ));
+            }
+            Ok(None) => {}
+            Err(err) => return Err(refuse_unmanaged_object(path, &err.message, self.host)),
+        }
+        // `CREATE_NEW` + owner-only DACL verified on the handle before any byte is written;
+        // a racing object makes creation fail instead of being overwritten.
+        let inspected =
+            patmat::sys_windows::write_private_file_exclusive_windows(path, content, true, "dsh")
+                .map_err(|mut err| {
+                err.message = format!(
+                    "failed creating private file {}: {}",
+                    path.display(),
+                    err.message
+                );
+                attach_optional_host(err, self.host)
+            })?;
+        Ok(Some(CreatedPrivateObject {
+            path: path.to_path_buf(),
+            kind: PrivateObjectKind::RegularFile,
+            id: PrivateObjectId::Windows(inspected.identity),
+        }))
+    }
+
+    fn remove_if_identity_matches(&mut self, obj: &CreatedPrivateObject) -> bool {
+        let PrivateObjectId::Windows(id) = obj.id;
+        match obj.kind {
+            PrivateObjectKind::Directory => matches!(
+                patmat_core::windows_file_identity::remove_empty_dir_if_identity_matches(
+                    &obj.path, id
+                ),
+                Ok(true)
+            ),
+            PrivateObjectKind::RegularFile => matches!(
+                patmat_core::windows_file_identity::remove_regular_file_if_identity_matches(
+                    &obj.path,
+                    Some(id)
+                ),
+                Ok(true)
+            ),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn native_private_fs(host: Option<HostKind>, expected_uid: u32) -> UnixPrivateFs<RealUnixFsPrims> {
+    UnixPrivateFs {
+        prims: RealUnixFsPrims,
+        host,
+        expected_uid,
+    }
+}
+
+#[cfg(windows)]
+fn native_private_fs(host: Option<HostKind>, expected_uid: u32) -> WindowsPrivateFs {
+    WindowsPrivateFs { host, expected_uid }
+}
+
+fn current_private_fs_uid() -> u32 {
+    #[cfg(unix)]
+    {
+        unsafe { libc::geteuid() }
+    }
+    #[cfg(windows)]
+    {
+        patmat::sys_windows::effective_uid()
+    }
 }
 
 /// Create a fresh ephemeral `dsh` attach-token secret file fail-closed before writing the token.
@@ -7787,6 +8423,13 @@ fn sh_quote(s: &str) -> String {
 /// `dsh --profile acp`, hands exclusive ACP stdio to the Daemon over the authenticated private
 /// Unix socket, and exits IMMEDIATELY when `dsh` exits or the socket closes (zero linger!).
 pub fn run_dsh_bridge_cli(args: &[String]) -> i32 {
+    let mut fs_ops = native_private_fs(None, current_private_fs_uid());
+    run_dsh_bridge_cli_with_ops(args, &mut fs_ops)
+}
+
+/// [`run_dsh_bridge_cli`] with an injectable private filesystem seam (FIX-28): every isolated
+/// directory layer is prepared and verified fail-closed BEFORE any child process is spawned.
+fn run_dsh_bridge_cli_with_ops<O: PrivateFsOps>(args: &[String], fs_ops: &mut O) -> i32 {
     #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
@@ -7953,39 +8596,35 @@ pub fn run_dsh_bridge_cli(args: &[String]) -> i32 {
         return 1;
     }
 
-    // Ensure isolated HOME and isolated TMPDIR exist with strict `0700` permissions.
-    let isolated_tmp = Path::new(&dsh_home).join("tmp");
-    {
-        let mut db = DirBuilder::new();
-        db.recursive(true);
-        #[cfg(unix)]
-        db.mode(0o700);
-        let _ = db.create(&isolated_home);
-        let _ = db.create(&isolated_tmp);
-        #[cfg(windows)]
-        {
-            let _ = patmat::sys_windows::apply_owner_only_dacl(Path::new(&isolated_home));
-            let _ = patmat::sys_windows::apply_owner_only_dacl(&isolated_tmp);
+    // FIX-28: ensure EVERY isolated layer (`DSH_HOME`, isolated `HOME`, isolated `TMPDIR`, plus
+    // the isolated `AppData` root / `Roaming` / `Local` on Windows) exists as an owner-only
+    // private directory BEFORE spawning anything. Creation / permission / DACL errors are NEVER
+    // ignored: fail closed with a sanitized error and roll back ONLY newly created layers.
+    let layers = dsh_bridge_private_dir_layers(&dsh_home, &isolated_home, cfg!(windows));
+    if let Err(err) = prepare_dsh_bridge_private_dirs(fs_ops, &layers) {
+        let mut secrets: Vec<&str> = vec![token.as_str()];
+        if let Some(key) = deepseek_api_key.as_ref() {
+            secrets.push(key.as_str());
         }
+        if let Some(creds) = account_credentials.as_ref() {
+            secrets.push(creds.as_str());
+        }
+        let msg = sanitize_dsh_bridge_error(&err, &secrets);
+        drop(secrets);
+        drop(account_credentials.take());
+        drop(deepseek_api_key.take());
+        eprintln!("patmat dsh-bridge: {msg}");
+        let _ = writeln!(writer, "{}", json!({ "error": msg }));
+        let _ = writer.flush();
+        return 1;
     }
+    let isolated_tmp = Path::new(&dsh_home).join("tmp");
 
     // 3. Spawn `dsh --profile acp` with strictly allowlisted argv, `env_clear()` + explicit
     //    environment allowlist (Codex ruling #184 §1.1), isolated `DSH_HOME`/`HOME`/`TMPDIR`
     //    (plus isolated `USERPROFILE`/`TEMP`/`TMP`/`APPDATA`/`LOCALAPPDATA` and minimal system
     //    allowlist on Windows), and optional private inherited pipe FD for in-memory read-only
     //    account credentials.
-    #[cfg(windows)]
-    {
-        let (isolated_appdata_root, isolated_appdata, isolated_localappdata) =
-            dsh_bridge_isolated_appdata_dirs(&isolated_home);
-        let mut db = DirBuilder::new();
-        db.recursive(true);
-        let _ = db.create(&isolated_appdata);
-        let _ = db.create(&isolated_localappdata);
-        let _ = patmat::sys_windows::apply_owner_only_dacl(&isolated_appdata_root);
-        let _ = patmat::sys_windows::apply_owner_only_dacl(&isolated_appdata);
-        let _ = patmat::sys_windows::apply_owner_only_dacl(&isolated_localappdata);
-    }
     let mut cmd = Command::new(&dsh_bin);
     cmd.args(["--profile", "acp"]);
     cmd.current_dir(&cwd_str);
@@ -8256,6 +8895,59 @@ fn dsh_bridge_isolated_appdata_dirs(isolated_home: &str) -> (PathBuf, PathBuf, P
     (root, roaming, local)
 }
 
+/// Every isolated private directory layer the bridge hands to `dsh`, parents before children.
+fn dsh_bridge_private_dir_layers(
+    dsh_home: &str,
+    isolated_home: &str,
+    is_windows: bool,
+) -> Vec<(PathBuf, &'static str)> {
+    let mut layers = vec![
+        (PathBuf::from(dsh_home), "dsh_home"),
+        (PathBuf::from(isolated_home), "isolated_home"),
+        (Path::new(dsh_home).join("tmp"), "isolated_tmp"),
+    ];
+    if is_windows {
+        let (root, roaming, local) = dsh_bridge_isolated_appdata_dirs(isolated_home);
+        layers.push((root, "isolated_appdata_root"));
+        layers.push((roaming, "isolated_appdata"));
+        layers.push((local, "isolated_localappdata"));
+    }
+    layers
+}
+
+/// Ensure all bridge layers in order; on the first failure roll back (identity-matched, reverse
+/// order) ONLY the directories newly created by this call and return the error.
+fn prepare_dsh_bridge_private_dirs<O: PrivateFsOps>(
+    ops: &mut O,
+    layers: &[(PathBuf, &'static str)],
+) -> Result<Vec<CreatedPrivateObject>, PatmatError> {
+    let mut created = Vec::new();
+    for (path, label) in layers {
+        match ops.ensure_private_dir_layer(path, label) {
+            Ok(objs) => created.extend(objs),
+            Err(err) => {
+                rollback_created_private_objects(ops, created);
+                return Err(err);
+            }
+        }
+    }
+    Ok(created)
+}
+
+/// Render a bridge preparation error with every known secret (attach token, API key, account
+/// credential payload) redacted as defense-in-depth.
+fn sanitize_dsh_bridge_error(err: &PatmatError, secrets: &[&str]) -> String {
+    let mut msg = format!(
+        "isolated private directory preparation failed ({}): {}",
+        err.code.as_str(),
+        err.message
+    );
+    for secret in secrets.iter().filter(|s| !s.trim().is_empty()) {
+        msg = msg.replace(secret, "<redacted>");
+    }
+    msg
+}
+
 fn build_dsh_bridge_child_env<F>(
     allowed_path: Option<&std::ffi::OsStr>,
     isolated_home: &str,
@@ -8488,68 +9180,250 @@ const READONLY_PROFILE_PATCH_YML: &str = r#"- id: credentials
       name: ./patmat-readonly-credentials.mjs
 "#;
 
+/// Managed zero-secret artifacts of the ephemeral `$DSH_HOME/profiles/acp/` overlay.
+const READONLY_PROFILE_ARTIFACTS: [(&str, &str); 2] = [
+    (
+        "patmat-readonly-credentials.mjs",
+        READONLY_CREDENTIAL_PLUGIN_MJS,
+    ),
+    ("cordis.patch.yml", READONLY_PROFILE_PATCH_YML),
+];
+
 /// Provision the ephemeral `$DSH_HOME/profiles/acp/` overlay (`0700` dirs, `0600` files, ZERO
 /// secrets written to disk) so `dsh --profile acp` mounts `PatmatReadonlyCredentialProvider`
 /// instead of `dsh-credentials-local` and enforces official DeepSeek origins.
-pub fn provision_readonly_credential_profile(dsh_home: &Path) -> Result<(), PatmatError> {
+///
+/// FIX-28: every directory layer and BOTH plugin files are prepared and verified before this
+/// returns (and therefore before any host terminal / `dsh` child process is launched). Pre-existing
+/// unmanaged objects are refused and preserved untouched (no unconditional `remove_file`), and on
+/// any failure ONLY objects newly created by this call are rolled back (identity-matched).
+pub fn provision_readonly_credential_profile(
+    dsh_home: &Path,
+    expected_uid: u32,
+) -> Result<(), PatmatError> {
+    let mut ops = native_private_fs(None, expected_uid);
+    provision_readonly_credential_profile_with_ops(&mut ops, dsh_home).map(|_| ())
+}
+
+fn provision_readonly_credential_profile_with_ops<O: PrivateFsOps>(
+    ops: &mut O,
+    dsh_home: &Path,
+) -> Result<Vec<CreatedPrivateObject>, PatmatError> {
+    let mut created = Vec::new();
+    match stage_readonly_credential_profile(ops, dsh_home, &mut created) {
+        Ok(()) => Ok(created),
+        Err(err) => {
+            rollback_created_private_objects(ops, created);
+            Err(err)
+        }
+    }
+}
+
+fn stage_readonly_credential_profile<O: PrivateFsOps>(
+    ops: &mut O,
+    dsh_home: &Path,
+    created: &mut Vec<CreatedPrivateObject>,
+) -> Result<(), PatmatError> {
     let profiles_dir = dsh_home.join("profiles");
     let acp_dir = profiles_dir.join("acp");
-    let mut db = DirBuilder::new();
-    db.recursive(true);
-    #[cfg(unix)]
-    db.mode(0o700);
-    db.create(&acp_dir).map_err(|e| {
-        PatmatError::new(
-            ErrorCode::InternalError,
-            format!("failed creating isolated ACP profile dir: {e}"),
-        )
-        .with_stage("dsh")
-    })?;
-    #[cfg(unix)]
-    {
-        let _ = fs::set_permissions(&profiles_dir, fs::Permissions::from_mode(0o700));
-        let _ = fs::set_permissions(&acp_dir, fs::Permissions::from_mode(0o700));
+    created.extend(ops.ensure_private_dir_layer(&profiles_dir, "dsh_profiles")?);
+    created.extend(ops.ensure_private_dir_layer(&acp_dir, "dsh_acp_profile")?);
+    for (name, content) in READONLY_PROFILE_ARTIFACTS {
+        if let Some(obj) =
+            ops.write_managed_private_file(&acp_dir.join(name), content.as_bytes())?
+        {
+            created.push(obj);
+        }
     }
-    #[cfg(windows)]
-    {
-        let _ = patmat::sys_windows::apply_owner_only_dacl(&profiles_dir);
-        let _ = patmat::sys_windows::apply_owner_only_dacl(&acp_dir);
-    }
-
-    write_private_no_follow(
-        &acp_dir.join("patmat-readonly-credentials.mjs"),
-        READONLY_CREDENTIAL_PLUGIN_MJS.as_bytes(),
-    )?;
-    write_private_no_follow(
-        &acp_dir.join("cordis.patch.yml"),
-        READONLY_PROFILE_PATCH_YML.as_bytes(),
-    )?;
     Ok(())
 }
 
-fn write_private_no_follow(path: &Path, content: &[u8]) -> Result<(), PatmatError> {
-    let _ = fs::remove_file(path);
-    let mut opts = OpenOptions::new();
-    opts.create_new(true).write(true);
-    #[cfg(unix)]
-    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    let mut f = opts.open(path).map_err(|e| {
-        PatmatError::new(
-            ErrorCode::InternalError,
-            format!("failed creating private file {}: {e}", path.display()),
+/// Facts about the credential source captured from the OPENED reading handle (never from a
+/// separate path probe), so the permission/type/reparse decision is bound to the exact object
+/// that is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CredentialSourceHandleFacts {
+    is_regular_file: bool,
+    is_symlink_or_reparse: bool,
+    owner_matches: bool,
+    owner_only: bool,
+    unix_mode: Option<u32>,
+    len: u64,
+}
+
+/// Fail-closed decision on handle-bound credential source facts. ANY probe / metadata / DACL
+/// error is a rejection (never `unwrap_or(false)`). Returns the verified length.
+fn verify_credential_source_handle_facts(
+    probe: io::Result<CredentialSourceHandleFacts>,
+) -> Result<u64, PatmatError> {
+    let deny = |msg: String| PatmatError::new(ErrorCode::AuthDenied, msg).with_stage("dsh");
+    let facts = probe.map_err(|_| {
+        deny(
+            "failed to inspect existing dsh credentials file metadata on the opened handle (fail-closed)"
+                .to_string(),
         )
-        .with_stage("dsh")
     })?;
-    #[cfg(windows)]
-    let _ = patmat::sys_windows::apply_owner_only_dacl(path);
-    f.write_all(content).map_err(|e| {
-        PatmatError::new(
-            ErrorCode::InternalError,
-            format!("failed writing private file {}: {e}", path.display()),
+    if facts.is_symlink_or_reparse {
+        return Err(deny(
+            "existing dsh credentials file must not be a symlink or reparse point".to_string(),
+        ));
+    }
+    if !facts.is_regular_file {
+        return Err(deny(
+            "existing dsh credentials source must be a regular file".to_string(),
+        ));
+    }
+    if !facts.owner_matches {
+        return Err(deny(
+            "existing dsh credentials file is not owned by the current user".to_string(),
+        ));
+    }
+    if !facts.owner_only {
+        return Err(deny(match facts.unix_mode {
+            Some(mode) => format!(
+                "existing dsh credentials file has insecure permissions (mode {mode:04o}); owner-only 0600 required"
+            ),
+            None => {
+                "existing dsh credentials file has an insecure (non owner-only) DACL".to_string()
+            }
+        }));
+    }
+    if facts.len > MAX_CREDENTIALS_FILE_BYTES {
+        return Err(deny(
+            "existing dsh credentials file exceeds bounded size limit".to_string(),
+        ));
+    }
+    Ok(facts.len)
+}
+
+/// Open the credential source relative to a no-follow handle on its verified parent directory
+/// (`openat(O_NOFOLLOW | O_NONBLOCK)`), eliminating path-check-to-open TOCTOU.
+#[cfg(unix)]
+fn open_credential_source_no_follow(
+    cred_path: &Path,
+    parent: &Path,
+    parent_meta: &fs::Metadata,
+    expected_uid: u32,
+) -> Result<fs::File, PatmatError> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    let deny = |msg: &str| PatmatError::new(ErrorCode::AuthDenied, msg).with_stage("dsh");
+    let Some(name) = cred_path.file_name() else {
+        return Err(deny("dsh credentials source path has no file name"));
+    };
+    let parent_dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(parent)
+        .map_err(|_| {
+            deny(
+                "existing dsh credentials parent path must be a real directory (symlinks rejected)",
+            )
+        })?;
+    let opened_parent = parent_dir
+        .metadata()
+        .map_err(|_| deny("failed to inspect existing dsh credentials directory handle"))?;
+    if !opened_parent.file_type().is_dir()
+        || opened_parent.dev() != parent_meta.dev()
+        || opened_parent.ino() != parent_meta.ino()
+    {
+        return Err(deny(
+            "existing dsh credentials directory changed identity during verification",
+        ));
+    }
+    if opened_parent.uid() != expected_uid {
+        return Err(deny(
+            "existing dsh credentials directory is not owned by the current user",
+        ));
+    }
+    let c_name = std::ffi::CString::new(name.as_bytes())
+        .map_err(|_| deny("dsh credentials source file name must not contain NUL bytes"))?;
+    // SAFETY: `parent_dir` is a live directory descriptor and `c_name` a valid NUL-terminated C
+    // string for the duration of the call; no mode argument is needed without `O_CREAT`.
+    let fd = unsafe {
+        libc::openat(
+            parent_dir.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY,
         )
-        .with_stage("dsh")
-    })?;
-    Ok(())
+    };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        return Err(deny(if err.raw_os_error() == Some(libc::ELOOP) {
+            "existing dsh credentials file must not be a symlink"
+        } else {
+            "existing dsh credentials file is missing or unreadable"
+        }));
+    }
+    // SAFETY: `fd` is a freshly opened descriptor exclusively owned by the returned `File`.
+    Ok(unsafe { fs::File::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn credential_source_handle_facts(
+    file: &fs::File,
+    _cred_path: &Path,
+    expected_uid: u32,
+) -> io::Result<CredentialSourceHandleFacts> {
+    let meta = file.metadata()?;
+    let mode = meta.permissions().mode() & 0o777;
+    Ok(CredentialSourceHandleFacts {
+        is_regular_file: meta.file_type().is_file(),
+        is_symlink_or_reparse: meta.file_type().is_symlink(),
+        owner_matches: meta.uid() == expected_uid,
+        owner_only: (mode & 0o077) == 0,
+        unix_mode: Some(mode),
+        len: meta.len(),
+    })
+}
+
+/// Open the credential source with FIX-21 handle-bound non-reparse / regular-file / identity /
+/// owner-only DACL verification (`open_existing_private_file_windows`).
+#[cfg(windows)]
+fn open_credential_source_no_follow(
+    cred_path: &Path,
+    parent: &Path,
+    _parent_meta: &fs::Metadata,
+    _expected_uid: u32,
+) -> Result<fs::File, PatmatError> {
+    patmat::sys_windows::verify_owner_only_path(parent, "dsh")?;
+    match patmat::sys_windows::open_existing_private_file_windows(cred_path, "dsh") {
+        Ok(Some(verified)) => Ok(verified.file),
+        Ok(None) => Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            "existing dsh credentials file is missing or unreadable",
+        )
+        .with_stage("dsh")),
+        Err(err) => Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "existing dsh credentials file failed handle-bound reparse/owner-only verification: {}",
+                err.message
+            ),
+        )
+        .with_stage("dsh")),
+    }
+}
+
+#[cfg(windows)]
+fn credential_source_handle_facts(
+    file: &fs::File,
+    cred_path: &Path,
+    _expected_uid: u32,
+) -> io::Result<CredentialSourceHandleFacts> {
+    let inspected =
+        patmat::sys_windows::verify_owner_only_file_handle_windows(file, cred_path, "dsh")
+            .map_err(|err| io::Error::other(err.message))?;
+    Ok(CredentialSourceHandleFacts {
+        is_regular_file: inspected.kind
+            == patmat_core::windows_file_identity::WindowsObjectKind::RegularFile,
+        is_symlink_or_reparse: false,
+        owner_matches: true,
+        owner_only: true,
+        unix_mode: None,
+        len: inspected.file_size,
+    })
 }
 
 /// Trusted local read-only credential adapter (Codex ruling #184 §1.1):
@@ -8557,6 +9431,11 @@ fn write_private_no_follow(path: &Path, content: &[u8]) -> Result<(), PatmatErro
 /// UID, owner-only permissions (`0600`), regular file, and zero symlinks, and extracts ONLY
 /// `deepseek-account-platform/default` (official issuer `https://platform.deepseek.com`) plus
 /// optional `deepseek-account-platform/device` into a [`ZeroizingSecret`] JSON payload.
+///
+/// FIX-28: every permission/type/reparse decision is made on the OPENED reading handle (Unix:
+/// `openat(O_NOFOLLOW)` under a no-follow parent handle + `fstat`; Windows: FIX-21
+/// `open_existing_private_file_windows` + `verify_owner_only_file_handle_windows`), and every
+/// probe error fails closed.
 ///
 /// NEVER writes, migrates, copies, or exposes `refs` / API keys / other records.
 pub fn extract_readonly_account_credentials(
@@ -8615,86 +9494,17 @@ pub fn extract_readonly_account_credentials(
         )
         .with_stage("dsh"));
     }
-    #[cfg(windows)]
-    {
-        let _ = expected_uid;
-        patmat::sys_windows::verify_owner_only_path(parent, "dsh")?;
-    }
 
-    // Open target file refusing symlinks / reparse points.
-    #[cfg(windows)]
-    if patmat::sys_windows::is_reparse_point(&cred_path).unwrap_or(false) {
-        return Err(PatmatError::new(
-            ErrorCode::AuthDenied,
-            "existing dsh credentials file must not be a symlink or reparse point",
-        )
-        .with_stage("dsh"));
-    }
-    let mut read_opts = OpenOptions::new();
-    read_opts.read(true);
-    #[cfg(unix)]
-    read_opts.custom_flags(libc::O_NOFOLLOW);
-    let file = read_opts.open(&cred_path).map_err(|e| {
-        #[cfg(unix)]
-        let reason = if e.raw_os_error() == Some(libc::ELOOP) {
-            "existing dsh credentials file must not be a symlink"
-        } else {
-            "existing dsh credentials file is missing or unreadable"
-        };
-        #[cfg(not(unix))]
-        let reason = {
-            let _ = e;
-            "existing dsh credentials file is missing or unreadable"
-        };
-        PatmatError::new(ErrorCode::AuthDenied, reason).with_stage("dsh")
-    })?;
-
-    let meta = file.metadata().map_err(|_| {
-        PatmatError::new(
-            ErrorCode::AuthDenied,
-            "failed to inspect existing dsh credentials file metadata",
-        )
-        .with_stage("dsh")
-    })?;
-    if !meta.is_file() {
-        return Err(PatmatError::new(
-            ErrorCode::AuthDenied,
-            "existing dsh credentials source must be a regular file",
-        )
-        .with_stage("dsh"));
-    }
-    #[cfg(unix)]
-    {
-        if meta.uid() != expected_uid {
-            return Err(PatmatError::new(
-                ErrorCode::AuthDenied,
-                "existing dsh credentials file is not owned by the current user",
-            )
-            .with_stage("dsh"));
-        }
-        let mode = meta.permissions().mode() & 0o777;
-        if (mode & 0o077) != 0 {
-            return Err(PatmatError::new(
-                ErrorCode::AuthDenied,
-                format!(
-                    "existing dsh credentials file has insecure permissions (mode {mode:04o}); owner-only 0600 required"
-                ),
-            )
-            .with_stage("dsh"));
-        }
-    }
-    #[cfg(windows)]
-    patmat::sys_windows::verify_owner_only_path(&cred_path, "dsh")?;
-    if meta.len() > MAX_CREDENTIALS_FILE_BYTES {
-        return Err(PatmatError::new(
-            ErrorCode::AuthDenied,
-            "existing dsh credentials file exceeds bounded size limit",
-        )
-        .with_stage("dsh"));
-    }
+    // Open the target refusing symlinks / reparse points, then decide on the opened handle.
+    let file = open_credential_source_no_follow(&cred_path, parent, &parent_meta, expected_uid)?;
+    let verified_len = verify_credential_source_handle_facts(credential_source_handle_facts(
+        &file,
+        &cred_path,
+        expected_uid,
+    ))?;
 
     let mut raw_bytes =
-        Vec::with_capacity((meta.len() as usize).min(MAX_CREDENTIALS_FILE_BYTES as usize));
+        Vec::with_capacity((verified_len as usize).min(MAX_CREDENTIALS_FILE_BYTES as usize));
     file.take(MAX_CREDENTIALS_FILE_BYTES + 1)
         .read_to_end(&mut raw_bytes)
         .map_err(|_| {
@@ -12131,6 +12941,618 @@ if __name__ == "__main__":
         assert_eq!(fx.prompts_for("ask_fix27_reject"), 1);
         fx.finish();
     }
+    // -----------------------------------------------------------------------------------------
+    // FIX-28: fail-closed private directory layers, managed plugin artifacts, identity-matched
+    // rollback, zero child processes on failure, and handle-bound credential source reads.
+    // -----------------------------------------------------------------------------------------
+
+    const FIX28_TOKEN: &str = "fix28-attach-token-SECRET-0123456789";
+    const FIX28_API_KEY: &str = "sk-fix28-api-key-SECRET-abcdef";
+
+    /// Fault-injecting Unix primitives: delegate to the real syscalls except at chosen paths.
+    #[derive(Default)]
+    struct Fix28FaultyPrims {
+        fail_mkdir_at: Option<PathBuf>,
+        fail_set_mode_at: Option<PathBuf>,
+        fail_create_file_at: Option<PathBuf>,
+        fail_write_at: Option<PathBuf>,
+        fault_text: String,
+    }
+
+    impl Fix28FaultyPrims {
+        fn fault(&self) -> io::Error {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("injected fault {}", self.fault_text),
+            )
+        }
+    }
+
+    impl UnixFsPrims for Fix28FaultyPrims {
+        fn mkdir_private(&mut self, path: &Path) -> io::Result<()> {
+            if self.fail_mkdir_at.as_deref() == Some(path) {
+                return Err(self.fault());
+            }
+            RealUnixFsPrims.mkdir_private(path)
+        }
+
+        fn open_dir_no_follow(&mut self, path: &Path) -> io::Result<fs::File> {
+            RealUnixFsPrims.open_dir_no_follow(path)
+        }
+
+        fn set_mode(&mut self, file: &fs::File, path: &Path, mode: u32) -> io::Result<()> {
+            if self.fail_set_mode_at.as_deref() == Some(path) {
+                return Err(self.fault());
+            }
+            RealUnixFsPrims.set_mode(file, path, mode)
+        }
+
+        fn create_file_exclusive(&mut self, path: &Path) -> io::Result<fs::File> {
+            if self.fail_create_file_at.as_deref() == Some(path) {
+                return Err(self.fault());
+            }
+            RealUnixFsPrims.create_file_exclusive(path)
+        }
+
+        fn write_all(
+            &mut self,
+            file: &mut fs::File,
+            path: &Path,
+            content: &[u8],
+        ) -> io::Result<()> {
+            if self.fail_write_at.as_deref() == Some(path) {
+                // Simulate a torn write: half the bytes land, then the device fails.
+                file.write_all(&content[..content.len() / 2])?;
+                return Err(self.fault());
+            }
+            RealUnixFsPrims.write_all(file, path, content)
+        }
+    }
+
+    fn fix28_uid() -> u32 {
+        unsafe { libc::geteuid() }
+    }
+
+    fn fix28_faulty_fs(prims: Fix28FaultyPrims) -> UnixPrivateFs<Fix28FaultyPrims> {
+        UnixPrivateFs {
+            prims,
+            host: None,
+            expected_uid: fix28_uid(),
+        }
+    }
+
+    fn fix28_private_tempdir() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        tmp
+    }
+
+    fn fix28_private_dir(path: &Path) -> PathBuf {
+        let mut db = DirBuilder::new();
+        db.recursive(true).mode(0o700);
+        db.create(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        path.to_path_buf()
+    }
+
+    fn fix28_mode(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn fix28_unix_dir_layer_creation_failure_fails_closed_and_rolls_back_only_new_parents() {
+        let tmp = fix28_private_tempdir();
+        let base = fix28_private_dir(&tmp.path().join("pre_existing"));
+        let keep = base.join("keep.txt");
+        fs::write(&keep, "KEEP").unwrap();
+        let leaf = base.join("a").join("b").join("c");
+
+        let mut ops = fix28_faulty_fs(Fix28FaultyPrims {
+            fail_mkdir_at: Some(leaf.clone()),
+            ..Default::default()
+        });
+        let err = ops
+            .ensure_private_dir_layer(&leaf, "isolated_home")
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::IpcError);
+        assert!(
+            err.message
+                .contains("failed to create isolated isolated_home directory"),
+            "{err:?}"
+        );
+        assert!(
+            !base.join("a").exists(),
+            "newly created parents must be rolled back"
+        );
+        assert!(base.is_dir(), "pre-existing ancestor must be preserved");
+        assert_eq!(fs::read_to_string(&keep).unwrap(), "KEEP");
+    }
+
+    #[test]
+    fn fix28_unix_dir_layer_chmod_failure_is_never_ignored_and_rolls_back() {
+        let tmp = fix28_private_tempdir();
+        let parent = tmp.path().join("x");
+        let leaf = parent.join("y");
+        for fail_at in [leaf.clone(), parent.clone()] {
+            let mut ops = fix28_faulty_fs(Fix28FaultyPrims {
+                fail_set_mode_at: Some(fail_at.clone()),
+                ..Default::default()
+            });
+            let err = ops
+                .ensure_private_dir_layer(&leaf, "isolated_tmp")
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::IpcError, "{err:?}");
+            assert!(err.message.contains("owner-only 0700"), "{err:?}");
+            assert!(
+                !parent.exists(),
+                "chmod failure at {} must roll back every newly created component",
+                fail_at.display()
+            );
+        }
+
+        // Control: real primitives create every component as an exact 0700 directory.
+        let mut ops = native_private_fs(None, fix28_uid());
+        let created = ops.ensure_private_dir_layer(&leaf, "isolated_tmp").unwrap();
+        assert_eq!(
+            created.iter().map(|c| c.path.clone()).collect::<Vec<_>>(),
+            vec![parent.clone(), leaf.clone()]
+        );
+        assert_eq!(fix28_mode(&parent), 0o700);
+        assert_eq!(fix28_mode(&leaf), 0o700);
+        assert!(
+            ops.ensure_private_dir_layer(&leaf, "isolated_tmp")
+                .unwrap()
+                .is_empty(),
+            "an existing verified layer must not be recorded as newly created"
+        );
+    }
+
+    #[test]
+    fn fix28_rollback_never_removes_swapped_or_pre_existing_objects() {
+        let tmp = fix28_private_tempdir();
+        let mut ops = native_private_fs(None, fix28_uid());
+
+        // 1. Matching identity -> removed.
+        let fresh = tmp.path().join("fresh");
+        let created = ops.ensure_private_dir_layer(&fresh, "dsh_home").unwrap();
+        assert_eq!(created.len(), 1);
+        rollback_created_private_objects(&mut ops, created);
+        assert!(!fresh.exists());
+
+        // 2. Swapped for a different directory (distinct inode) -> preserved.
+        let layer = tmp.path().join("layer");
+        let created = ops.ensure_private_dir_layer(&layer, "dsh_home").unwrap();
+        let replacement = fix28_private_dir(&tmp.path().join("replacement"));
+        fs::remove_dir(&layer).unwrap();
+        fs::rename(&replacement, &layer).unwrap();
+        rollback_created_private_objects(&mut ops, created);
+        assert!(layer.is_dir(), "swapped directory must never be removed");
+
+        // 3. Swapped for a regular file / symlink -> preserved.
+        let file_obj = tmp.path().join("file_obj");
+        let created = ops.ensure_private_dir_layer(&file_obj, "dsh_home").unwrap();
+        fs::remove_dir(&file_obj).unwrap();
+        fs::write(&file_obj, "user data").unwrap();
+        rollback_created_private_objects(&mut ops, created);
+        assert_eq!(fs::read_to_string(&file_obj).unwrap(), "user data");
+    }
+
+    /// Run the real `dsh-bridge` CLI against a fake Daemon attach socket. Returns the exit code
+    /// and the first line the bridge sent after the launch ack (`{"error":..}` or child info).
+    fn fix28_run_bridge<O: PrivateFsOps>(
+        tmp: &Path,
+        dsh_home: &Path,
+        iso_home: &Path,
+        ops: &mut O,
+    ) -> (i32, String, bool) {
+        let sock = tmp.join("attach.sock");
+        let tok = tmp.join("attach.tok");
+        let marker = tmp.join("dsh-spawned.marker");
+        let dsh_bin = tmp.join("fake-dsh");
+        fs::write(
+            &dsh_bin,
+            format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&dsh_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&tok, FIX28_TOKEN).unwrap();
+        fs::set_permissions(&tok, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let _ = fs::remove_file(&sock);
+        let listener = LocalIpcListener::bind(&sock).unwrap();
+        let ack = json!({
+            "ok": true,
+            "dsh_bin": dsh_bin,
+            "dsh_home": dsh_home,
+            "isolated_home": iso_home,
+            "deepseek_api_key": FIX28_API_KEY,
+            "path": "/usr/bin:/bin",
+        });
+        let daemon = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut hello = String::new();
+            reader.read_line(&mut hello).unwrap();
+            assert!(hello.contains(FIX28_TOKEN));
+            writeln!(writer, "{ack}").unwrap();
+            writer.flush().unwrap();
+            let mut reply = String::new();
+            let _ = reader.read_line(&mut reply);
+            reply
+        });
+        let args: Vec<String> = vec![
+            "--attach-socket".into(),
+            sock.to_string_lossy().into_owned(),
+            "--token-file".into(),
+            tok.to_string_lossy().into_owned(),
+            "--cwd".into(),
+            tmp.to_string_lossy().into_owned(),
+        ];
+        let code = run_dsh_bridge_cli_with_ops(&args, ops);
+        let reply = daemon.join().unwrap();
+        (code, reply, marker.exists())
+    }
+
+    #[test]
+    fn fix28_bridge_per_layer_failure_fails_closed_zero_child_and_no_secret_leak() {
+        // Positive control: all layers are created private and the child IS spawned.
+        {
+            let tmp = fix28_private_tempdir();
+            let dsh_home = tmp.path().join("dh");
+            let iso = dsh_home.join("isolated_home");
+            let mut ops = native_private_fs(None, fix28_uid());
+            let (_code, reply, _) = fix28_run_bridge(tmp.path(), &dsh_home, &iso, &mut ops);
+            assert!(reply.contains("dsh_pid"), "control must spawn dsh: {reply}");
+            for d in [&dsh_home, &iso, &dsh_home.join("tmp")] {
+                assert_eq!(fix28_mode(d), 0o700, "{}", d.display());
+            }
+        }
+
+        for (label, fault) in [
+            ("dsh_home", "mkdir"),
+            ("dsh_home", "chmod"),
+            ("isolated_home", "mkdir"),
+            ("isolated_home", "chmod"),
+            ("isolated_tmp", "mkdir"),
+            ("isolated_tmp", "chmod"),
+        ] {
+            let tmp = fix28_private_tempdir();
+            let dsh_home = tmp.path().join("dh");
+            let iso = dsh_home.join("isolated_home");
+            let target = match label {
+                "dsh_home" => dsh_home.clone(),
+                "isolated_home" => iso.clone(),
+                _ => dsh_home.join("tmp"),
+            };
+            let mut prims = Fix28FaultyPrims {
+                fault_text: format!("leak={FIX28_API_KEY} token={FIX28_TOKEN}"),
+                ..Default::default()
+            };
+            if fault == "mkdir" {
+                prims.fail_mkdir_at = Some(target);
+            } else {
+                prims.fail_set_mode_at = Some(target);
+            }
+            let mut ops = fix28_faulty_fs(prims);
+            let (code, reply, spawned) = fix28_run_bridge(tmp.path(), &dsh_home, &iso, &mut ops);
+            let ctx = format!("{label}/{fault}: {reply}");
+            assert_eq!(code, 1, "{ctx}");
+            assert!(reply.contains("\"error\""), "{ctx}");
+            assert!(reply.contains(label), "{ctx}");
+            assert!(!reply.contains("dsh_pid"), "zero child process: {ctx}");
+            assert!(!spawned, "zero child process: {ctx}");
+            assert!(
+                !reply.contains(FIX28_API_KEY) && !reply.contains(FIX28_TOKEN),
+                "secrets must be redacted: {ctx}"
+            );
+            assert!(reply.contains("<redacted>"), "{ctx}");
+            assert!(
+                !dsh_home.exists(),
+                "every newly created layer must be rolled back: {ctx}"
+            );
+        }
+    }
+
+    #[test]
+    fn fix28_bridge_preexisting_non_directory_layer_is_preserved_and_fails_closed() {
+        let tmp = fix28_private_tempdir();
+        let dsh_home = fix28_private_dir(&tmp.path().join("dh"));
+        let iso = dsh_home.join("isolated_home");
+        let tmp_layer = dsh_home.join("tmp");
+        fs::write(&tmp_layer, "user data").unwrap();
+
+        let mut ops = native_private_fs(None, fix28_uid());
+        let (code, reply, spawned) = fix28_run_bridge(tmp.path(), &dsh_home, &iso, &mut ops);
+        assert_eq!(code, 1);
+        assert!(reply.contains("isolated_tmp"), "{reply}");
+        assert!(!spawned && !reply.contains("dsh_pid"), "{reply}");
+        assert_eq!(fs::read_to_string(&tmp_layer).unwrap(), "user data");
+        assert!(
+            !iso.exists(),
+            "newly created isolated_home must be rolled back"
+        );
+        assert!(dsh_home.is_dir(), "pre-existing DSH_HOME must be preserved");
+
+        // Broad pre-existing layer permissions are rejected WITHOUT auto-chmod.
+        fs::remove_file(&tmp_layer).unwrap();
+        fs::create_dir(&tmp_layer).unwrap();
+        fs::set_permissions(&tmp_layer, fs::Permissions::from_mode(0o755)).unwrap();
+        let (code, reply, spawned) = fix28_run_bridge(tmp.path(), &dsh_home, &iso, &mut ops);
+        assert_eq!(code, 1);
+        assert!(reply.contains("insecure permissions"), "{reply}");
+        assert!(!spawned && !reply.contains("dsh_pid"), "{reply}");
+        assert_eq!(fix28_mode(&tmp_layer), 0o755);
+    }
+
+    #[test]
+    fn fix28_profile_provisioning_creates_private_artifacts_and_reuses_identical_ones() {
+        let tmp = fix28_private_tempdir();
+        let dsh_home = fix28_private_dir(&tmp.path().join("dh"));
+        let acp = dsh_home.join("profiles").join("acp");
+        provision_readonly_credential_profile(&dsh_home, fix28_uid()).unwrap();
+        assert_eq!(fix28_mode(&dsh_home.join("profiles")), 0o700);
+        assert_eq!(fix28_mode(&acp), 0o700);
+        for (name, content) in READONLY_PROFILE_ARTIFACTS {
+            let p = acp.join(name);
+            assert_eq!(fix28_mode(&p), 0o600, "{name}");
+            assert_eq!(fs::read_to_string(&p).unwrap(), content, "{name}");
+        }
+
+        // Re-provisioning keeps the identical managed artifacts in place (no remove/overwrite).
+        let ino_before = fs::symlink_metadata(acp.join("cordis.patch.yml"))
+            .unwrap()
+            .ino();
+        provision_readonly_credential_profile(&dsh_home, fix28_uid()).unwrap();
+        let ino_after = fs::symlink_metadata(acp.join("cordis.patch.yml"))
+            .unwrap()
+            .ino();
+        assert_eq!(ino_before, ino_after);
+    }
+
+    #[test]
+    fn fix28_profile_refuses_and_preserves_preexisting_unmanaged_objects() {
+        let mjs = "patmat-readonly-credentials.mjs";
+        let patch = "cordis.patch.yml";
+
+        // (a) First artifact path holds a different user file.
+        {
+            let tmp = fix28_private_tempdir();
+            let dsh_home = fix28_private_dir(&tmp.path().join("dh"));
+            let acp = fix28_private_dir(&dsh_home.join("profiles").join("acp"));
+            fs::write(acp.join(mjs), "export default 'user plugin';\n").unwrap();
+            fs::set_permissions(acp.join(mjs), fs::Permissions::from_mode(0o600)).unwrap();
+            let err = provision_readonly_credential_profile(&dsh_home, fix28_uid()).unwrap_err();
+            assert_eq!(err.code, ErrorCode::AuthDenied);
+            assert!(err.message.contains("preserved untouched"), "{err:?}");
+            assert_eq!(
+                fs::read_to_string(acp.join(mjs)).unwrap(),
+                "export default 'user plugin';\n"
+            );
+            assert!(
+                !acp.join(patch).exists(),
+                "second artifact must never be written"
+            );
+        }
+
+        // (b) Second artifact path is a symlink: refused, link + victim preserved, first rolled back.
+        {
+            let tmp = fix28_private_tempdir();
+            let dsh_home = fix28_private_dir(&tmp.path().join("dh"));
+            let acp = fix28_private_dir(&dsh_home.join("profiles").join("acp"));
+            let victim = tmp.path().join("victim.yml");
+            fs::write(&victim, "KEEP_VICTIM").unwrap();
+            std::os::unix::fs::symlink(&victim, acp.join(patch)).unwrap();
+            let err = provision_readonly_credential_profile(&dsh_home, fix28_uid()).unwrap_err();
+            assert_eq!(err.code, ErrorCode::AuthDenied);
+            assert!(err.message.contains("symlink"), "{err:?}");
+            assert!(
+                fs::symlink_metadata(acp.join(patch))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "KEEP_VICTIM");
+            assert!(
+                !acp.join(mjs).exists(),
+                "managed first artifact must be rolled back"
+            );
+            assert!(acp.is_dir(), "pre-existing profile dir must be preserved");
+        }
+
+        // (c) Identical content but broad permissions: refused WITHOUT chmod.
+        {
+            let tmp = fix28_private_tempdir();
+            let dsh_home = fix28_private_dir(&tmp.path().join("dh"));
+            let acp = fix28_private_dir(&dsh_home.join("profiles").join("acp"));
+            fs::write(acp.join(mjs), READONLY_CREDENTIAL_PLUGIN_MJS).unwrap();
+            fs::set_permissions(acp.join(mjs), fs::Permissions::from_mode(0o644)).unwrap();
+            let err = provision_readonly_credential_profile(&dsh_home, fix28_uid()).unwrap_err();
+            assert!(err.message.contains("not owner-only"), "{err:?}");
+            assert_eq!(fix28_mode(&acp.join(mjs)), 0o644);
+        }
+
+        // (d) Second artifact path is a directory with user content: refused and preserved.
+        {
+            let tmp = fix28_private_tempdir();
+            let dsh_home = fix28_private_dir(&tmp.path().join("dh"));
+            let acp = fix28_private_dir(&dsh_home.join("profiles").join("acp"));
+            let user_dir = fix28_private_dir(&acp.join(patch));
+            fs::write(user_dir.join("notes"), "n").unwrap();
+            let err = provision_readonly_credential_profile(&dsh_home, fix28_uid()).unwrap_err();
+            assert!(err.message.contains("not a regular file"), "{err:?}");
+            assert_eq!(fs::read_to_string(user_dir.join("notes")).unwrap(), "n");
+            assert!(!acp.join(mjs).exists());
+        }
+    }
+
+    #[test]
+    fn fix28_second_plugin_failure_rolls_back_first_managed_file_and_new_dirs() {
+        for fault in ["create", "chmod", "write"] {
+            let tmp = fix28_private_tempdir();
+            let dsh_home = fix28_private_dir(&tmp.path().join("dh"));
+            let acp = dsh_home.join("profiles").join("acp");
+            let second = acp.join("cordis.patch.yml");
+            let mut prims = Fix28FaultyPrims::default();
+            match fault {
+                "create" => prims.fail_create_file_at = Some(second.clone()),
+                "chmod" => prims.fail_set_mode_at = Some(second.clone()),
+                _ => prims.fail_write_at = Some(second.clone()),
+            }
+            let mut ops = fix28_faulty_fs(prims);
+            let err = provision_readonly_credential_profile_with_ops(&mut ops, &dsh_home)
+                .expect_err(fault);
+            assert!(err.message.contains("cordis.patch.yml"), "{fault}: {err:?}");
+            assert!(
+                !acp.join("patmat-readonly-credentials.mjs").exists(),
+                "{fault}"
+            );
+            assert!(!second.exists(), "{fault}");
+            assert!(
+                !dsh_home.join("profiles").exists(),
+                "{fault}: newly created profile dirs must be rolled back"
+            );
+            assert!(dsh_home.is_dir(), "{fault}: DSH_HOME must be preserved");
+        }
+
+        // Pre-existing profile dirs + unrelated user file are preserved on failure.
+        let tmp = fix28_private_tempdir();
+        let dsh_home = fix28_private_dir(&tmp.path().join("dh"));
+        let acp = fix28_private_dir(&dsh_home.join("profiles").join("acp"));
+        fs::write(acp.join("user-notes.txt"), "KEEP").unwrap();
+        let mut ops = fix28_faulty_fs(Fix28FaultyPrims {
+            fail_write_at: Some(acp.join("cordis.patch.yml")),
+            ..Default::default()
+        });
+        assert!(provision_readonly_credential_profile_with_ops(&mut ops, &dsh_home).is_err());
+        assert!(acp.is_dir());
+        assert_eq!(
+            fs::read_to_string(acp.join("user-notes.txt")).unwrap(),
+            "KEEP"
+        );
+        assert!(!acp.join("patmat-readonly-credentials.mjs").exists());
+        assert!(!acp.join("cordis.patch.yml").exists());
+    }
+
+    #[test]
+    fn fix28_launch_with_unmanaged_plugin_object_fails_closed_before_any_host_command() {
+        let h = MockHerdrDshHarness::new();
+        let mut state = h.build_daemon_state("d_fix28");
+        // Log EVERY herdr invocation so "zero child process" covers probes, not only `pane run`.
+        let herdr_log = h.mock_state.join("fix28_herdr_calls.log");
+        let wrapper = h.tmp.path().join("bin").join("herdr-fix28-wrapper");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+                herdr_log.display(),
+                h.herdr_bin.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        state.exec_env.herdr_bin = Some(wrapper);
+
+        let secret_token = "dsh_mock_fix28_secret_token_value";
+        let cred_dir = fix28_private_dir(&h.tmp.path().join("cred_src"));
+        let cred = cred_dir.join(".credentials.yaml");
+        fs::write(
+            &cred,
+            format!(
+                "version: 1\nrecords:\n  deepseek-account-platform/default:\n    kind: grant\n    payload:\n      version: 1\n      token: {secret_token}\n      issuer: https://platform.deepseek.com\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&cred, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut req = h.herdr_launch_request(None, None, "w1:p10", "fix28dsh");
+        req.use_existing_auth = true;
+        req.existing_auth_source_override = Some(cred.to_string_lossy().into_owned());
+        let acp = fix28_private_dir(&Path::new(&req.dsh_home).join("profiles").join("acp"));
+        let user_patch = acp.join("cordis.patch.yml");
+        fs::write(&user_patch, "user: keep-me\n").unwrap();
+        fs::set_permissions(&user_patch, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let err = state.dsh.launch_and_bind(&state, req).unwrap_err();
+        assert_eq!(err.code, ErrorCode::AuthDenied, "{err:?}");
+        assert!(err.message.contains("preserved untouched"), "{err:?}");
+        let wire = serde_json::to_string(&err).unwrap();
+        assert!(!wire.contains(secret_token) && !format!("{err:?}").contains(secret_token));
+        assert_eq!(h.pane_run_count(), 0, "zero host spawn");
+        assert_eq!(h.hc_invocation_count(), 0);
+        assert!(
+            fs::read_to_string(&herdr_log)
+                .unwrap_or_default()
+                .trim()
+                .is_empty(),
+            "zero herdr child processes before plugin preparation succeeds"
+        );
+        assert_eq!(fs::read_to_string(&user_patch).unwrap(), "user: keep-me\n");
+        assert!(!acp.join("patmat-readonly-credentials.mjs").exists());
+        assert_eq!(state.dsh.pending_dsh_reservations(), 0);
+        assert_eq!(state.dsh.known_dsh_instance_count(), 0);
+    }
+
+    #[test]
+    fn fix28_credential_source_handle_bound_rejects_fifo_dir_symlink_parent_and_broad_perms() {
+        let uid = fix28_uid();
+        let tmp = fix28_private_tempdir();
+        let home = tmp.path().to_string_lossy().into_owned();
+        let dsh_dir = fix28_private_dir(&tmp.path().join(".dsh"));
+        let creds = dsh_dir.join(".credentials.yaml");
+        let yaml = "version: 1\nrecords:\n  deepseek-account-platform/default:\n    kind: grant\n    payload:\n      version: 1\n      token: dsh_mock_fix28_tok\n      issuer: https://platform.deepseek.com\n";
+
+        // 1. FIFO: the open never blocks (O_NONBLOCK) and the handle-bound type check rejects it.
+        let c_path = std::ffi::CString::new(creds.to_string_lossy().into_owned()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let err = extract_readonly_account_credentials(Some(&home), None, uid).unwrap_err();
+        assert_eq!(err.code, ErrorCode::AuthDenied);
+        assert!(err.message.contains("regular file"), "{err:?}");
+        fs::remove_file(&creds).unwrap();
+
+        // 2. Directory at the credential path.
+        fs::create_dir(&creds).unwrap();
+        let err = extract_readonly_account_credentials(Some(&home), None, uid).unwrap_err();
+        assert!(err.message.contains("regular file"), "{err:?}");
+        fs::remove_dir(&creds).unwrap();
+
+        // 3. Broad permissions decided on the opened handle.
+        fs::write(&creds, yaml).unwrap();
+        fs::set_permissions(&creds, fs::Permissions::from_mode(0o640)).unwrap();
+        let err = extract_readonly_account_credentials(Some(&home), None, uid).unwrap_err();
+        assert!(err.message.contains("0640"), "{err:?}");
+        assert!(!err.message.contains("dsh_mock_fix28_tok"));
+
+        // 4. Wrong expected owner on the handle-bound parent / file.
+        fs::set_permissions(&creds, fs::Permissions::from_mode(0o600)).unwrap();
+        let err = extract_readonly_account_credentials(Some(&home), None, uid.wrapping_add(1))
+            .unwrap_err();
+        assert!(err.message.contains("not owned"), "{err:?}");
+
+        // 5. Control: valid owner-only regular file is read through the verified handle.
+        let ok = extract_readonly_account_credentials(Some(&home), None, uid).unwrap();
+        assert!(ok.as_str().contains("dsh_mock_fix28_tok"));
+
+        // 6. Symlinked credential file and symlinked parent directory are both rejected.
+        let real = tmp.path().join("real.yaml");
+        fs::write(&real, yaml).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::remove_file(&creds).unwrap();
+        std::os::unix::fs::symlink(&real, &creds).unwrap();
+        let err = extract_readonly_account_credentials(Some(&home), None, uid).unwrap_err();
+        assert!(err.message.contains("symlink"), "{err:?}");
+
+        let home2 = fix28_private_dir(&tmp.path().join("home2"));
+        std::os::unix::fs::symlink(&dsh_dir, home2.join(".dsh")).unwrap();
+        let err = extract_readonly_account_credentials(Some(&home2.to_string_lossy()), None, uid)
+            .unwrap_err();
+        assert!(err.message.contains("symlinks rejected"), "{err:?}");
+
+        // 7. Missing credential file fails closed.
+        fs::remove_file(&creds).unwrap();
+        let err = extract_readonly_account_credentials(Some(&home), None, uid).unwrap_err();
+        assert!(err.message.contains("missing or unreadable"), "{err:?}");
+    }
 }
 
 #[cfg(test)]
@@ -12441,5 +13863,157 @@ mod dsh_bridge_platform_env_and_auth_tests {
             assert_eq!(err.code, ErrorCode::IpcError);
             let _ = fs::remove_dir(&junction);
         }
+    }
+
+    #[test]
+    fn fix28_credential_source_handle_facts_fail_closed_on_probe_error_reparse_and_broad_acl() {
+        let ok = CredentialSourceHandleFacts {
+            is_regular_file: true,
+            is_symlink_or_reparse: false,
+            owner_matches: true,
+            owner_only: true,
+            unix_mode: Some(0o600),
+            len: 42,
+        };
+        assert_eq!(verify_credential_source_handle_facts(Ok(ok)).unwrap(), 42);
+
+        // Any probe / metadata / DACL error fails closed (never `unwrap_or(false)`).
+        let err = verify_credential_source_handle_facts(Err(io::Error::other(
+            "GetSecurityInfo failed secret=sk-never-echo",
+        )))
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::AuthDenied);
+        assert!(err.message.contains("fail-closed"), "{err:?}");
+        assert!(!err.message.contains("sk-never-echo"));
+
+        let cases: [(CredentialSourceHandleFacts, &str); 6] = [
+            (
+                CredentialSourceHandleFacts {
+                    is_symlink_or_reparse: true,
+                    ..ok
+                },
+                "reparse point",
+            ),
+            (
+                CredentialSourceHandleFacts {
+                    is_regular_file: false,
+                    ..ok
+                },
+                "regular file",
+            ),
+            (
+                CredentialSourceHandleFacts {
+                    owner_matches: false,
+                    ..ok
+                },
+                "not owned",
+            ),
+            (
+                CredentialSourceHandleFacts {
+                    owner_only: false,
+                    unix_mode: Some(0o644),
+                    ..ok
+                },
+                "0644",
+            ),
+            (
+                CredentialSourceHandleFacts {
+                    owner_only: false,
+                    unix_mode: None,
+                    ..ok
+                },
+                "DACL",
+            ),
+            (
+                CredentialSourceHandleFacts {
+                    len: MAX_CREDENTIALS_FILE_BYTES + 1,
+                    ..ok
+                },
+                "bounded size",
+            ),
+        ];
+        for (facts, needle) in cases {
+            let err = verify_credential_source_handle_facts(Ok(facts)).unwrap_err();
+            assert_eq!(err.code, ErrorCode::AuthDenied);
+            assert!(err.message.contains(needle), "{needle}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn fix28_bridge_private_dir_layers_cover_every_isolated_layer_per_platform() {
+        let unix = dsh_bridge_private_dir_layers("/iso/dsh", "/iso/home", false);
+        assert_eq!(
+            unix,
+            vec![
+                (PathBuf::from("/iso/dsh"), "dsh_home"),
+                (PathBuf::from("/iso/home"), "isolated_home"),
+                (Path::new("/iso/dsh").join("tmp"), "isolated_tmp"),
+            ]
+        );
+
+        let (root, roaming, local) = dsh_bridge_isolated_appdata_dirs(r"D:\iso\home");
+        let win = dsh_bridge_private_dir_layers(r"D:\iso\dsh", r"D:\iso\home", true);
+        assert_eq!(
+            win,
+            vec![
+                (PathBuf::from(r"D:\iso\dsh"), "dsh_home"),
+                (PathBuf::from(r"D:\iso\home"), "isolated_home"),
+                (Path::new(r"D:\iso\dsh").join("tmp"), "isolated_tmp"),
+                (root, "isolated_appdata_root"),
+                (roaming, "isolated_appdata"),
+                (local, "isolated_localappdata"),
+            ],
+            "Windows must harden AppData root before Roaming/Local children"
+        );
+    }
+
+    #[test]
+    fn fix28_sanitize_dsh_bridge_error_redacts_every_secret() {
+        let err = PatmatError::new(
+            ErrorCode::IpcError,
+            "failed to create isolated isolated_tmp directory /x: denied tok-AAA key=sk-BBB {\"records\":1}",
+        );
+        let msg = sanitize_dsh_bridge_error(&err, &["tok-AAA", "sk-BBB", "{\"records\":1}", ""]);
+        assert!(msg.contains("isolated_tmp"));
+        assert!(!msg.contains("tok-AAA") && !msg.contains("sk-BBB") && !msg.contains("records"));
+        assert_eq!(msg.matches("<redacted>").count(), 3);
+    }
+
+    /// Native Windows coverage of the FIX-21 handle-bound entrypoints used by FIX-28.
+    #[cfg(windows)]
+    #[test]
+    fn fix28_windows_private_fs_layers_managed_files_and_identity_rollback() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut ops = native_private_fs(None, current_private_fs_uid());
+        let root = tmp.path().join("dh");
+        let leaf = root.join("profiles");
+        let created = ops.ensure_private_dir_layer(&leaf, "dsh_profiles").unwrap();
+        assert_eq!(created.len(), 2);
+        patmat::sys_windows::verify_owner_only_path(&leaf, "dsh").unwrap();
+        assert!(
+            ops.ensure_private_dir_layer(&leaf, "dsh_profiles")
+                .unwrap()
+                .is_empty()
+        );
+
+        let file = leaf.join("cordis.patch.yml");
+        let obj = ops
+            .write_managed_private_file(&file, b"managed")
+            .unwrap()
+            .expect("newly created managed file");
+        assert!(
+            ops.write_managed_private_file(&file, b"managed")
+                .unwrap()
+                .is_none()
+        );
+        let err = ops
+            .write_managed_private_file(&file, b"different")
+            .unwrap_err();
+        assert!(err.message.contains("preserved untouched"), "{err:?}");
+        assert_eq!(fs::read(&file).unwrap(), b"managed");
+
+        assert!(ops.remove_if_identity_matches(&obj));
+        rollback_created_private_objects(&mut ops, created);
+        assert!(!root.exists());
     }
 }
