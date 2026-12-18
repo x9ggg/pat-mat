@@ -435,8 +435,20 @@ fn inspect_client_config(
     match &plan.isolation {
         ConfigIsolation::DesktopDedicated { .. } => {
             let entry_path = if client_id == claude::CLIENT_ID {
-                ctx.home_dir
-                    .join("Library/Application Support/Claude/claude_desktop_config.json")
+                #[cfg(windows)]
+                {
+                    let appdata = std::env::var("APPDATA")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| ctx.home_dir.join("AppData").join("Roaming"));
+                    appdata.join("Claude").join("claude_desktop_config.json")
+                }
+                #[cfg(not(windows))]
+                {
+                    ctx.home_dir
+                        .join("Library/Application Support/Claude/claude_desktop_config.json")
+                }
             } else {
                 ctx.home_dir.join(format!("{client_id}.json"))
             };
@@ -515,7 +527,11 @@ fn inspect_client_config(
                 .get(client_id)
                 .cloned()
                 .unwrap_or_else(|| {
-                    if *safe_to_suggest_shared_write {
+                    #[cfg(windows)]
+                    let default_safe = false;
+                    #[cfg(not(windows))]
+                    let default_safe = *safe_to_suggest_shared_write;
+                    if default_safe {
                         IsolationProofResult::Proven {
                             detail: format!(
                                 "launch-chain provenance isolates {client_id} from shared `{shared_cli_name}` CLI (shared CLI fails closed)"
@@ -884,7 +900,7 @@ pub fn format_desktop_plan_text(report: &DesktopPlanReport) -> String {
     lines.join("\n")
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;

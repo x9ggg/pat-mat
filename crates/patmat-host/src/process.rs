@@ -210,14 +210,36 @@ pub fn resolve_cli_binary_in_dirs(dirs: &[String], kind: &str) -> Option<PathBuf
 }
 
 fn find_in_single_dir(dir: &str, name: &str) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let candidate = Path::new(dir).join(name);
-    if let Ok(meta) = std::fs::metadata(&candidate) {
-        if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
-            return Some(candidate);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let candidate = Path::new(dir).join(name);
+        if let Ok(meta) = std::fs::metadata(&candidate) {
+            if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
+                return Some(candidate);
+            }
         }
+        None
     }
-    None
+    #[cfg(windows)]
+    {
+        let base = Path::new(dir);
+        let direct = base.join(name);
+        if let Ok(meta) = std::fs::metadata(&direct) {
+            if meta.is_file() {
+                return Some(direct);
+            }
+        }
+        for ext in [".exe", ".cmd", ".bat"] {
+            let cand = base.join(format!("{name}{ext}"));
+            if let Ok(meta) = std::fs::metadata(&cand) {
+                if meta.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+        None
+    }
 }
 
 fn find_in_dirs(dirs: &[String], name: &str) -> Option<PathBuf> {
@@ -329,7 +351,11 @@ pub fn run_host_command_checked(
     cmd.stderr(Stdio::piped());
 
     let mut child = cmd.spawn().map_err(|e| {
-        let err = if e.raw_os_error() == Some(libc::E2BIG) {
+        #[cfg(unix)]
+        let is_arg_too_large = e.raw_os_error() == Some(libc::E2BIG);
+        #[cfg(not(unix))]
+        let is_arg_too_large = e.raw_os_error() == Some(206); // ERROR_FILENAME_EXCED_RANGE
+        let err = if is_arg_too_large {
             PatmatError::new(
                 ErrorCode::MessageTooLarge,
                 "host command rejected by OS argument-size limit",
@@ -450,6 +476,105 @@ pub fn process_start_time_and_ppid(pid: i32) -> Option<(u64, i32)> {
     Some((start_us, ppid))
 }
 
+#[cfg(windows)]
+pub fn process_start_time_and_ppid(pid: i32) -> Option<(u64, i32)> {
+    use std::ffi::c_void;
+
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
+    const INVALID_HANDLE: *mut c_void = (-1isize) as *mut c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn CloseHandle(h: *mut c_void) -> i32;
+        fn GetProcessTimes(
+            h: *mut c_void,
+            create: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut c_void;
+        fn Process32FirstW(snap: *mut c_void, pe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(snap: *mut c_void, pe: *mut ProcessEntry32W) -> i32;
+    }
+
+    if pid <= 0 {
+        return None;
+    }
+    let pid_u32 = pid as u32;
+    let proc_h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid_u32) };
+    if proc_h.is_null() || proc_h == INVALID_HANDLE {
+        return None;
+    }
+    let mut create_ft = FileTime { low: 0, high: 0 };
+    let mut exit_ft = create_ft;
+    let mut kernel_ft = create_ft;
+    let mut user_ft = create_ft;
+    let ok = unsafe {
+        GetProcessTimes(
+            proc_h,
+            &raw mut create_ft,
+            &raw mut exit_ft,
+            &raw mut kernel_ft,
+            &raw mut user_ft,
+        )
+    };
+    unsafe {
+        CloseHandle(proc_h);
+    }
+    if ok == 0 {
+        return None;
+    }
+    let ft_100ns = ((create_ft.high as u64) << 32) | (create_ft.low as u64);
+    let start_us = ft_100ns.saturating_sub(WINDOWS_TO_UNIX_EPOCH_100NS) / 10;
+
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap.is_null() || snap == INVALID_HANDLE {
+        return None;
+    }
+    let mut entry: ProcessEntry32W = unsafe { std::mem::zeroed() };
+    entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+    let mut ppid_opt = None;
+    if unsafe { Process32FirstW(snap, &raw mut entry) } != 0 {
+        loop {
+            if entry.th32_process_id == pid_u32 {
+                ppid_opt = Some(entry.th32_parent_process_id as i32);
+                break;
+            }
+            if unsafe { Process32NextW(snap, &raw mut entry) } == 0 {
+                break;
+            }
+        }
+    }
+    unsafe {
+        CloseHandle(snap);
+    }
+    ppid_opt.map(|ppid| (start_us, ppid))
+}
+
 #[cfg(target_os = "linux")]
 pub fn process_start_time_and_ppid(pid: i32) -> Option<(u64, i32)> {
     if pid <= 0 {
@@ -477,7 +602,7 @@ pub fn process_start_time_and_ppid(pid: i32) -> Option<(u64, i32)> {
     Some((start_us.max(1), ppid))
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn process_start_time_and_ppid(_pid: i32) -> Option<(u64, i32)> {
     None
 }
@@ -502,12 +627,14 @@ pub fn normalize_socket_path(path: &str) -> String {
 /// Compute a corroborated endpoint generation string from device+inode of a socket path, or fall
 /// back to a deterministic label when no socket file exists (e.g. mock CLI tests).
 pub fn endpoint_generation(socket_path: &str) -> String {
-    use std::os::unix::fs::MetadataExt;
-    if let Ok(meta) = std::fs::metadata(socket_path) {
-        format!("sock:{}:{}", meta.dev(), meta.ino())
-    } else {
-        format!("logical:{socket_path}")
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::metadata(socket_path) {
+            return format!("sock:{}:{}", meta.dev(), meta.ino());
+        }
     }
+    format!("logical:{socket_path}")
 }
 
 /// Check whether `ancestor_pid` appears in the parent chain of `pid` (bounded depth).
@@ -605,6 +732,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn kimi_executable_probe_covers_prod_dirs_aliases_precedence_and_test_isolation() {
         use std::os::unix::fs::{PermissionsExt, symlink};
@@ -728,6 +856,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn host_command_error_reports_structured_timeout_without_message_scraping() {
         let env = HostExecEnv {

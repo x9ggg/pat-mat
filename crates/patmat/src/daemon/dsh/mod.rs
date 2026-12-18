@@ -20,8 +20,8 @@ pub mod bridge;
 pub mod lifecycle;
 
 use std::fmt;
-use std::os::unix::io::RawFd;
 use std::sync::Arc;
+use crate::sys::RawIpcHandle;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -1160,7 +1160,7 @@ pub fn handle_selftest_dsh_rpc(
     state: &DaemonState,
     client_kind: ClientKind,
     peer: PeerCreds,
-    peer_fd: RawFd,
+    peer_fd: RawIpcHandle,
     params: Value,
 ) -> Result<Value, RpcError> {
     if client_kind != ClientKind::Selftest {
@@ -1690,7 +1690,7 @@ fn handle_dsh_get_result_readonly(
     pane_id: &str,
     ask_id: &str,
     wait_seconds: u64,
-    peer_fd: RawFd,
+    peer_fd: RawIpcHandle,
 ) -> Result<Value, RpcError> {
     validate_opaque_id(ask_id).map_err(|e| RpcError::application(&e))?;
     let (_sess, binding) =
@@ -2033,7 +2033,7 @@ fn handle_selftest_observe_pending_wait(
     state: &DaemonState,
     run_id: &str,
     peer: PeerCreds,
-    peer_fd: RawFd,
+    peer_fd: RawIpcHandle,
     ask_id: &str,
     wait_seconds: u64,
     attributed_receipt_verified: bool,
@@ -2203,7 +2203,7 @@ fn handle_selftest_observe_pending_wait(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::paths::RuntimePaths;

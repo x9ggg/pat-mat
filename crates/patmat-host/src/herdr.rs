@@ -3061,6 +3061,7 @@ mod tests {
         assert_eq!(agy_ok.incarnation.unwrap().value, "uuid-a1");
     }
 
+    #[cfg(unix)]
     #[test]
     fn mf06_herdr_dismiss_fails_closed_when_tab_id_missing_or_panes_mismatch() {
         use std::os::unix::fs::PermissionsExt;
@@ -3223,6 +3224,7 @@ mod tests {
         assert_eq!(err.delivery, Some(DeliveryCertainty::Failed));
     }
 
+    #[cfg(unix)]
     #[test]
     fn p1_herdr_multi_session_same_pane_without_socket_refuses_to_guess() {
         use std::os::unix::fs::PermissionsExt;
@@ -3466,6 +3468,7 @@ esac
         assert!(herdr_codex_spawn_terminal_incarnation(&unlisted).is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn herdr_normalizes_error_status_and_supports_read_screen_and_interrupt() {
         use std::os::unix::fs::PermissionsExt;
@@ -3568,6 +3571,7 @@ esac
         assert!(logged.contains("agent send-keys w1:p9 ctrl+c"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn q14_stage3a_positional_initial_prompt_materializes_verified_codex_session() {
         use std::os::unix::fs::PermissionsExt;
@@ -3724,10 +3728,12 @@ esac
 
         // 2. Spawning `kimi` with no model args passes `--kind kimi` with ZERO hardcoded `--model`
         //    or approval-bypass flags.
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let mock_herdr = dir.path().join("herdr");
-        let log_file = dir.path().join("herdr.log");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let mock_herdr = dir.path().join("herdr");
+            let log_file = dir.path().join("herdr.log");
         let sock = dir.path().join("herdr.sock");
         std::fs::write(&sock, "").unwrap();
         let script = format!(
@@ -3814,8 +3820,10 @@ printf '{{"result":{{"ok":true}}}}\n'
         assert!(!start_line.contains("-m"));
         assert!(!start_line.contains("--yolo"));
         assert!(!start_line.contains("--auto"));
+        }
     }
 
+    #[cfg(unix)]
     #[test]
     fn herdr_project_progress_writes_clears_and_rejects_screen_text() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -4010,6 +4018,7 @@ esac
         assert!(logged.contains("agent send-keys w1:p9 esc"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn herdr_steer_four_states_and_interrupt_turn_evidence() {
         use std::os::unix::fs::PermissionsExt;
@@ -4119,6 +4128,7 @@ esac
         assert_eq!(intr.key.as_deref(), Some("ctrl+c"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn x4_herdr_error_passthrough_never_leaks_screen_canary_in_steer_deliver_or_classify() {
         use std::os::unix::fs::PermissionsExt;

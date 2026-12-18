@@ -485,7 +485,33 @@ pub fn validate_launcher_content(
         if !content.contains("patmat-rs.exe") {
             return Err("Windows launcher does not invoke patmat-rs.exe".to_string());
         }
-        return Ok(());
+        if !content.contains("patmat-capability: zero-write-dry-run-v1") {
+            return Err(
+                "Windows launcher missing required capability marker 'patmat-capability: zero-write-dry-run-v1'"
+                    .to_string(),
+            );
+        }
+        let found_ver = content.lines().take(30).find_map(|raw_line| {
+            let line = raw_line.trim();
+            let stripped = line
+                .strip_prefix("set ")
+                .or_else(|| line.strip_prefix("SET "))
+                .unwrap_or(line)
+                .trim()
+                .trim_matches('"');
+            let rest = stripped
+                .strip_prefix("PATMAT_VERSION=")
+                .or_else(|| stripped.strip_prefix("VERSION="))?;
+            let v = rest.trim().trim_matches('"').trim_matches('\'');
+            (!v.is_empty()).then_some(v)
+        });
+        return match found_ver {
+            Some(v) if v == norm_ver => Ok(()),
+            Some(v) => Err(format!(
+                "Windows launcher VERSION={v} does not match bundle version {norm_ver}"
+            )),
+            None => Err("Windows launcher missing VERSION= declaration".to_string()),
+        };
     }
 
     if !content.starts_with("#!/usr/bin/env bash") && !content.starts_with("#!/bin/bash") {

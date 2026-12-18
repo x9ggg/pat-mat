@@ -16,8 +16,9 @@
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
+use crate::sys::{LocalIpcListener, LocalIpcStream};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout};
 use std::sync::{Arc, Condvar, Mutex};
@@ -169,7 +170,7 @@ struct WireReattachSnapshot {
 }
 
 struct ActiveDaemonConn {
-    writer: BufWriter<UnixStream>,
+    writer: BufWriter<LocalIpcStream>,
 }
 
 struct BridgeInner {
@@ -204,7 +205,7 @@ struct BridgeInner {
 }
 
 impl BridgeInner {
-    fn new(meta: BridgeInitialMetadata, dsh_pid: u32, initial_writer: UnixStream) -> Self {
+    fn new(meta: BridgeInitialMetadata, dsh_pid: u32, initial_writer: LocalIpcStream) -> Self {
         let initial_gen = meta.daemon_generation;
         BridgeInner {
             daemon_generation: initial_gen,
@@ -409,8 +410,8 @@ impl BridgeState {
 /// authorized `shutdown` control frame arrives.
 pub fn run_detached_bridge_loop(
     reattach_socket: &Path,
-    initial_reader: BufReader<UnixStream>,
-    initial_writer: UnixStream,
+    initial_reader: BufReader<LocalIpcStream>,
+    initial_writer: LocalIpcStream,
     mut child: Child,
     child_stdin: Option<ChildStdin>,
     child_stdout: Option<ChildStdout>,
@@ -422,7 +423,7 @@ pub fn run_detached_bridge_loop(
             let _ = fs::remove_file(reattach_socket);
         }
     }
-    let listener = match UnixListener::bind(reattach_socket) {
+    let listener = match LocalIpcListener::bind(reattach_socket) {
         Ok(l) => l,
         Err(e) => {
             eprintln!(
@@ -433,6 +434,7 @@ pub fn run_detached_bridge_loop(
             return 1;
         }
     };
+    #[cfg(unix)]
     if fs::set_permissions(reattach_socket, fs::Permissions::from_mode(0o600)).is_err() {
         let _ = fs::remove_file(reattach_socket);
         kill_and_reap_child(&mut child);
@@ -526,7 +528,7 @@ pub fn run_detached_bridge_loop(
 
 fn daemon_to_dsh_pump(
     state: Arc<BridgeState>,
-    mut reader: BufReader<UnixStream>,
+    mut reader: BufReader<LocalIpcStream>,
     conn_generation: u64,
 ) {
     let mut line = Vec::new();
@@ -1010,7 +1012,7 @@ fn observe_dsh_inbound_frame(g: &mut BridgeInner, val: &Value) {
 
 fn handle_reattach_socket_connection(
     state: Arc<BridgeState>,
-    stream: UnixStream,
+    stream: LocalIpcStream,
     expected_uid: u32,
 ) {
     if verify_peer_credentials(&stream, expected_uid).is_err() {
@@ -1124,16 +1126,32 @@ fn handle_reattach_socket_connection(
 // Daemon-side client helpers for probing, reattaching, and shutting down bridges
 // ---------------------------------------------------------------------------
 
-/// Verify a detached bridge socket is a regular same-UID `0600` non-symlink Unix socket.
+/// Verify a detached bridge socket is a regular same-UID `0600` non-symlink Unix socket (or
+/// owner-only Named Pipe endpoint on Windows).
 pub fn verify_bridge_socket_safe(path: &Path, expected_uid: u32) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || meta.uid() != expected_uid {
-        return false;
+    #[cfg(unix)]
+    {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || meta.uid() != expected_uid {
+            return false;
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        (mode & 0o077) == 0
     }
-    let mode = meta.permissions().mode() & 0o777;
-    (mode & 0o077) == 0
+    #[cfg(windows)]
+    {
+        let _ = expected_uid;
+        path.parent()
+            .map(|p| patmat::sys_windows::verify_owner_only_path(p, "reattach").is_ok())
+            .unwrap_or(true)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, expected_uid);
+        true
+    }
 }
 
 /// Send a strictly read-only `{"op":"probe"}` to a detached `dsh-bridge` socket.
@@ -1151,7 +1169,7 @@ pub fn probe_detached_bridge(
         )
         .with_stage("reattach"));
     }
-    let stream = UnixStream::connect(reattach_socket).map_err(|e| {
+    let stream = LocalIpcStream::connect(reattach_socket).map_err(|e| {
         PatmatError::new(
             ErrorCode::IpcError,
             format!("failed to connect to detached bridge socket: {e}"),
@@ -1190,7 +1208,7 @@ pub fn probe_detached_bridge(
 pub type ReattachedBridgeIo = (
     Box<dyn Read + Send>,
     Box<dyn Write + Send>,
-    UnixStream,
+    LocalIpcStream,
     BridgeReattachResponse,
 );
 
@@ -1212,7 +1230,7 @@ pub fn reattach_detached_bridge(
         )
         .with_stage("reattach"));
     }
-    let stream = UnixStream::connect(reattach_socket).map_err(|e| {
+    let stream = LocalIpcStream::connect(reattach_socket).map_err(|e| {
         PatmatError::new(
             ErrorCode::IpcError,
             format!("failed to connect to detached bridge socket: {e}"),
@@ -1349,7 +1367,7 @@ pub fn shutdown_detached_bridge(
     if !verify_bridge_socket_safe(reattach_socket, expected_uid) {
         return Ok(());
     }
-    let Ok(stream) = UnixStream::connect(reattach_socket) else {
+    let Ok(stream) = LocalIpcStream::connect(reattach_socket) else {
         return Ok(());
     };
     if verify_peer_credentials(&stream, expected_uid).is_err() {
@@ -1413,9 +1431,10 @@ fn kill_and_reap_child(child: &mut Child) {
     let _ = child.wait();
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::os::unix::net::UnixStream;
     use std::process::{Command, Stdio};
 
     use patmat_core::dsh_transcript::{DshMatchOutcome, match_dsh_acp_turn_from_bytes};

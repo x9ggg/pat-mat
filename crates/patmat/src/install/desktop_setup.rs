@@ -72,7 +72,8 @@ const FORBIDDEN_CREDENTIAL_MARKERS: &[&str] = &[
     "authorization",
 ];
 
-/// Candidate macOS `.app` bundle names for each of the 4 desktop management clients.
+/// Candidate desktop app bundle/executable paths for each of the 4 desktop management clients.
+#[cfg(not(windows))]
 pub fn desktop_app_bundle_candidates(client_id: &str) -> &'static [&'static str] {
     match client_id {
         CLAUDE_CLIENT_ID => &["Claude.app"],
@@ -85,7 +86,33 @@ pub fn desktop_app_bundle_candidates(client_id: &str) -> &'static [&'static str]
     }
 }
 
-/// Strictly read-only detection of an installed macOS `.app` bundle for `client_id`.
+#[cfg(windows)]
+pub fn desktop_app_bundle_candidates(client_id: &str) -> &'static [&'static str] {
+    match client_id {
+        CLAUDE_CLIENT_ID => &[
+            "AnthropicClaude\\claude.exe",
+            "Programs\\Claude\\Claude.exe",
+            "Claude\\Claude.exe",
+        ],
+        AGY_CLIENT_ID => &[
+            "Programs\\Antigravity\\Antigravity.exe",
+            "Antigravity\\Antigravity.exe",
+        ],
+        CODEX_CLIENT_ID => &[
+            "Programs\\Codex\\Codex.exe",
+            "Programs\\ChatGPT\\ChatGPT.exe",
+            "Codex\\Codex.exe",
+        ],
+        DEEPSEEK_CLIENT_ID => &[
+            "Programs\\DeepSeek Harness\\DeepSeek Harness.exe",
+            "Programs\\DeepSeek\\DeepSeek.exe",
+            "DeepSeek\\DeepSeek.exe",
+        ],
+        _ => &[],
+    }
+}
+
+/// Strictly read-only detection of an installed desktop app for `client_id`.
 pub fn probe_desktop_app_readonly(
     client_id: &str,
     home: &Path,
@@ -119,10 +146,30 @@ pub fn probe_desktop_app_readonly(
                 }
             }
         }
+        #[cfg(windows)]
+        search_roots.push(home.join("AppData").join("Local"));
+        #[cfg(not(windows))]
         search_roots.push(home.join("Applications"));
     } else {
-        search_roots.push(home.join("Applications"));
-        search_roots.push(PathBuf::from("/Applications"));
+        #[cfg(windows)]
+        {
+            if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                if !local.trim().is_empty() {
+                    search_roots.push(PathBuf::from(local));
+                }
+            }
+            search_roots.push(home.join("AppData").join("Local"));
+            if let Ok(pf) = std::env::var("ProgramFiles") {
+                if !pf.trim().is_empty() {
+                    search_roots.push(PathBuf::from(pf));
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            search_roots.push(home.join("Applications"));
+            search_roots.push(PathBuf::from("/Applications"));
+        }
     }
 
     for root in search_roots {
@@ -734,12 +781,28 @@ pub fn build_desktop_client_plans(
             .as_deref()
             .unwrap_or("<absolute-app-bundle-path>");
 
+        #[cfg(windows)]
+        let win_appdata = std::env::var("APPDATA")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| env.home.join("AppData").join("Roaming"));
+
         let (config_strategy, config_path, shared_cli_isolation_proven, config_step) = match &reg
             .isolation
         {
             ConfigIsolation::DesktopDedicated {
                 default_config_path,
             } => {
+                #[cfg(windows)]
+                let effective_path = patmat::windows_auth::windows_desktop_config_path(
+                    client_id,
+                    &env.home,
+                    &win_appdata,
+                )
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| default_config_path.clone());
+                #[cfg(not(windows))]
                 let effective_path = if cfg!(target_os = "linux") && client_id == CLAUDE_CLIENT_ID {
                     "~/.config/Claude/claude_desktop_config.json".to_string()
                 } else {
@@ -766,9 +829,19 @@ pub fn build_desktop_client_plans(
                 shared_cli_name,
                 safe_to_suggest_shared_write,
             } => {
-                // On Linux, native desktop launch-chain provenance is not yet proven; keep
-                // shared-CLI auto-merge blocked fail-closed until isolation is proven (#50 AC3).
-                let proven = if cfg!(target_os = "linux") {
+                #[cfg(windows)]
+                let effective_shared_path = patmat::windows_auth::windows_desktop_config_path(
+                    client_id,
+                    &env.home,
+                    &win_appdata,
+                )
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| shared_config_path.clone());
+                #[cfg(not(windows))]
+                let effective_shared_path = shared_config_path.clone();
+                // On Linux (#50 AC3) and Windows (#51 AC3), native desktop launch-chain provenance
+                // is not yet proven; keep shared-CLI auto-merge blocked fail-closed until proven.
+                let proven = if cfg!(any(target_os = "linux", windows)) {
                     false
                 } else {
                     match iso_overrides.get(client_id) {
@@ -778,7 +851,7 @@ pub fn build_desktop_client_plans(
                 };
                 (
                     DesktopConfigStrategy::RequireCliIsolationProofBeforeMerge,
-                    Some(shared_config_path.clone()),
+                    Some(effective_shared_path.clone()),
                     Some(proven),
                     DesktopSetupStep {
                         step: "verify_cli_isolation_before_merge".to_string(),
@@ -788,7 +861,7 @@ pub fn build_desktop_client_plans(
                             "blocked_needs_isolation_proof".to_string()
                         },
                         summary: format!(
-                            "Config {shared_config_path} is shared with `{shared_cli_name}` CLI; proves ordinary CLI cannot escalate before backing up and merging `patmat-manage` (zero credentials)"
+                            "Config {effective_shared_path} is shared with `{shared_cli_name}` CLI; proves ordinary CLI cannot escalate before backing up and merging `patmat-manage` (zero credentials)"
                         ),
                         command_hint: Some(format!(
                             "patmat install --desktop {client_id} (pairs, runs live ordinary-CLI isolation proof, then backs up & merges)"

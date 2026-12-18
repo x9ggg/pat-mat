@@ -1,0 +1,123 @@
+name: Windows x64
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain (x86_64-pc-windows-msvc)
+        run: |
+          rustup toolchain install stable --target x86_64-pc-windows-msvc --component rustfmt --component clippy
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Lint PowerShell scripts and JSON
+        run: |
+          $scripts = @("install.ps1", "scripts/package-windows-bundle.ps1")
+          foreach ($s in $scripts) {
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $s).Path, [ref]$null, [ref]$errors) | Out-Null
+            if ($errors -and $errors.Count -gt 0) {
+              throw "PowerShell syntax error in ${s}: $($errors | Out-String)"
+            }
+          }
+          Get-Content -Raw mods/patmat/mod.json | ConvertFrom-Json | Out-Null
+
+      - name: Rust format and Windows clippy checks
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --lib --bins --locked -- -D warnings
+          cargo clippy --package patmat --test windows_platform_integration --features test-support --locked -- -D warnings
+
+      - name: Run Windows Rust unit tests
+        run: cargo test --workspace --lib --bins --locked
+
+      - name: Run Windows platform integration tests
+        run: cargo test --package patmat --features test-support --locked --test windows_platform_integration
+
+      - name: Build Windows x64 release binary (x86_64-pc-windows-msvc)
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc --package patmat --bin patmat-rs
+
+      - name: Package and 6-point verify standalone Windows x64 release bundle
+        run: |
+          pwsh -NoProfile -File scripts/package-windows-bundle.ps1 `
+            -Version 0.1.0 `
+            -BinaryPath target/x86_64-pc-windows-msvc/release/patmat-rs.exe `
+            -OutDir dist
+
+      - name: Smoke-test install.ps1 dry-run and isolated temp-user bundle install/upgrade/uninstall
+        run: |
+          $dryJson = pwsh -NoProfile -File install.ps1 -DryRun -Json
+          $parsed = $dryJson | ConvertFrom-Json
+          if (-not $parsed.ok -or $parsed.data.target -ne "windows-x64") {
+            throw "install.ps1 -DryRun -Json check failed: $dryJson"
+          }
+
+          $isoRoot = Join-Path $env:RUNNER_TEMP ("patmat-iso-" + [Guid]::NewGuid().ToString("N"))
+          $isoHome = Join-Path $isoRoot "user"
+          $isoAppData = Join-Path $isoHome "AppData\Roaming"
+          $isoLocalAppData = Join-Path $isoHome "AppData\Local"
+          $isoInstallDir = Join-Path $isoHome "pat-mat"
+          New-Item -ItemType Directory -Path $isoAppData, $isoLocalAppData -Force | Out-Null
+
+          $env:USERPROFILE = $isoHome
+          $env:APPDATA = $isoAppData
+          $env:LOCALAPPDATA = $isoLocalAppData
+          $env:PATMAT_HOME = $isoInstallDir
+
+          # Install from verified local release bundle in isolated user profile.
+          pwsh -NoProfile -File install.ps1 -ReleaseBaseUrl (Resolve-Path dist).Path -InstallDir $isoInstallDir -SkipPathUpdate
+
+          # Verify installed launcher, version, and passive zero-wake status/doctor.
+          $verOut = & (Join-Path $isoInstallDir "bin\patmat.cmd") version
+          if ($LASTEXITCODE -ne 0 -or -not ($verOut -match "0\.1\.0")) {
+            throw "installed patmat.cmd version failed: $verOut"
+          }
+          & (Join-Path $isoInstallDir "bin\patmat.cmd") daemon status --json | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "daemon status failed with exit $LASTEXITCODE" }
+          & (Join-Path $isoInstallDir "bin\patmat.cmd") doctor --no-start --json | Out-Null
+
+          # Verify startup item created & upgrade preserves user config, then selective uninstall removes owned item.
+          $startupItem = Join-Path $isoAppData "Microsoft\Windows\Start Menu\Programs\Startup\patmat-daemon.cmd"
+          if (-not (Test-Path -LiteralPath $startupItem -PathType Leaf)) {
+            throw "expected Windows login startup item at $startupItem"
+          }
+          $cfgDir = Join-Path $isoAppData "patmat"
+          New-Item -ItemType Directory -Path $cfgDir -Force | Out-Null
+          Set-Content -LiteralPath (Join-Path $cfgDir "config.toml") -Value "# user-preserved-setting`n" -NoNewline
+
+          # Upgrade in place and confirm user config preserved.
+          pwsh -NoProfile -File install.ps1 -ReleaseBaseUrl (Resolve-Path dist).Path -InstallDir $isoInstallDir -SkipPathUpdate
+          $cfgAfter = Get-Content -LiteralPath (Join-Path $cfgDir "config.toml") -Raw
+          if (-not $cfgAfter.Contains("user-preserved-setting")) {
+            throw "upgrade did not preserve user config.toml"
+          }
+
+          # Selective uninstall preserves personal data and removes owned startup item.
+          & (Join-Path $isoInstallDir "bin\patmat.cmd") uninstall --json | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "uninstall failed with exit $LASTEXITCODE" }
+          if (Test-Path -LiteralPath $startupItem) {
+            throw "owned Windows startup item was not removed on uninstall"
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $cfgDir "config.toml"))) {
+            throw "personal config.toml should be preserved on normal uninstall"
+          }
+
+      - name: Upload Windows x64 release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: patmat-windows-x64-bundle
+          path: |
+            dist/patmat-*-windows-x64.zip
+            dist/SHA256SUMS
+          retention-days: 7

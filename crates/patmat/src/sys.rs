@@ -1,10 +1,15 @@
 //! Unix socket peer credential verification (`getpeereid` + `LOCAL_PEERPID` on macOS),
 //! `flock` wrapper, CSPRNG helper, and redacted structured logging (rulings Q5, Q7, Q10).
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
+#[cfg(unix)]
+use std::fs::OpenOptions;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,7 +19,33 @@ use patmat_core::ids::hex;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-/// Verified kernel-reported peer credentials for a connected Unix socket.
+#[cfg(unix)]
+pub type LocalIpcStream = UnixStream;
+#[cfg(unix)]
+pub type LocalIpcListener = std::os::unix::net::UnixListener;
+#[cfg(unix)]
+pub type RawIpcHandle = std::os::unix::io::RawFd;
+
+#[cfg(windows)]
+pub type LocalIpcStream = patmat::transport_windows::WindowsIpcStream;
+#[cfg(windows)]
+pub type LocalIpcListener = patmat::transport_windows::WindowsIpcListener;
+#[cfg(windows)]
+pub type RawIpcHandle = usize;
+
+/// Extract a cross-platform raw IPC handle token for disconnect probes.
+pub fn ipc_stream_raw_handle(stream: &LocalIpcStream) -> RawIpcHandle {
+    #[cfg(unix)]
+    {
+        stream.as_raw_fd()
+    }
+    #[cfg(windows)]
+    {
+        stream.raw_handle_token()
+    }
+}
+
+/// Verified kernel-reported peer credentials for a connected local IPC stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PeerCreds {
     pub uid: u32,
@@ -22,9 +53,9 @@ pub struct PeerCreds {
     pub pid: Option<u32>,
 }
 
-/// Obtain peer UID/GID (and PID on macOS/Linux) from the kernel and require `peer_uid == expected_uid`.
+/// Obtain peer UID/GID/PID from the kernel (macOS/Linux/Windows) and require `peer_uid == expected_uid`.
 pub fn verify_peer_credentials(
-    stream: &UnixStream,
+    stream: &LocalIpcStream,
     expected_uid: u32,
 ) -> Result<PeerCreds, PatmatError> {
     let creds = get_peer_creds(stream)?;
@@ -51,6 +82,16 @@ pub fn verify_peer_credentials(
         }
         Ok(creds)
     }
+}
+
+#[cfg(windows)]
+pub fn get_peer_creds(stream: &LocalIpcStream) -> Result<PeerCreds, PatmatError> {
+    let verified = stream.verify_peer()?;
+    Ok(PeerCreds {
+        uid: verified.uid,
+        gid: verified.uid,
+        pid: Some(verified.pid),
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -91,7 +132,7 @@ pub fn get_peer_creds(stream: &UnixStream) -> Result<PeerCreds, PatmatError> {
     })
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn get_peer_creds(stream: &UnixStream) -> Result<PeerCreds, PatmatError> {
     let fd = stream.as_raw_fd();
     let expected_len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
@@ -135,11 +176,33 @@ pub fn get_peer_creds(stream: &UnixStream) -> Result<PeerCreds, PatmatError> {
     })
 }
 
-/// Exclusive `flock` guard. Never unlinks the permanent lock file on drop (rulings Q7).
+/// Exclusive file lock guard (`flock` on Unix, `LockFileEx` on Windows). Never unlinks the
+/// permanent lock file on drop (rulings Q7).
+#[cfg(unix)]
 pub struct FlockGuard {
     _file: File,
 }
 
+#[cfg(windows)]
+pub struct FlockGuard {
+    _inner: patmat::sys_windows::WindowsFileLockGuard,
+}
+
+#[cfg(windows)]
+impl FlockGuard {
+    pub fn try_lock_exclusive(file: File) -> Result<Option<Self>, PatmatError> {
+        Ok(patmat::sys_windows::WindowsFileLockGuard::try_lock_exclusive(file)?
+            .map(|inner| Self { _inner: inner }))
+    }
+
+    pub fn lock_exclusive_blocking(file: File) -> Result<Self, PatmatError> {
+        Ok(Self {
+            _inner: patmat::sys_windows::WindowsFileLockGuard::lock_exclusive_blocking(file)?,
+        })
+    }
+}
+
+#[cfg(unix)]
 impl FlockGuard {
     pub fn try_lock_exclusive(file: File) -> Result<Option<Self>, PatmatError> {
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
@@ -227,6 +290,7 @@ pub fn random_16() -> [u8; 16] {
 /// Close all inherited file descriptors `>= 3` right after `exec` in the daemon process so a
 /// resident daemon never holds a caller's pipe write-end (e.g. from shell command substitution or
 /// concurrent `Command::output()`) open past client exit.
+#[cfg(unix)]
 pub fn close_inherited_fds() {
     let fd_dirs = ["/dev/fd", "/proc/self/fd"];
     for dir in fd_dirs {
@@ -265,6 +329,11 @@ pub fn close_inherited_fds() {
             libc::close(fd);
         }
     }
+}
+
+#[cfg(windows)]
+pub fn close_inherited_fds() {
+    // Windows handles are non-inheritable unless explicitly marked `bInheritHandle = TRUE`.
 }
 
 /// Current UTC Unix milliseconds.
@@ -341,6 +410,7 @@ pub fn append_redacted_log(log_path: &Path, rotate_managed: bool, entry: &Redact
         "duration_ms": entry.duration_ms,
         "byte_count": entry.byte_count,
     });
+    #[cfg(unix)]
     if let Ok(mut f) = OpenOptions::new()
         .create(true)
         .append(true)
@@ -349,6 +419,12 @@ pub fn append_redacted_log(log_path: &Path, rotate_managed: bool, entry: &Redact
         .open(log_path)
     {
         let _ = fs::set_permissions(log_path, fs::Permissions::from_mode(0o600));
+        let _ = writeln!(f, "{line}");
+    }
+    #[cfg(windows)]
+    if let Ok(mut f) =
+        patmat::sys_windows::open_private_file_windows(log_path, false, true, true, false, true)
+    {
         let _ = writeln!(f, "{line}");
     }
 }
@@ -365,8 +441,9 @@ fn rotate_logs(base: &Path) {
     }
 }
 
-/// Non-blocking probe checking whether the peer of a Unix stream socket has closed/disconnected.
-pub fn is_peer_disconnected(fd: libc::c_int) -> bool {
+/// Non-blocking probe checking whether the peer of a local IPC stream has closed/disconnected.
+#[cfg(unix)]
+pub fn is_peer_disconnected(fd: RawIpcHandle) -> bool {
     let mut pfd = libc::pollfd {
         fd,
         events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
@@ -394,11 +471,14 @@ pub fn is_peer_disconnected(fd: libc::c_int) -> bool {
     false
 }
 
+#[cfg(windows)]
+pub fn is_peer_disconnected(handle: RawIpcHandle) -> bool {
+    patmat::transport_windows::is_raw_pipe_handle_disconnected(handle)
+}
+
 /// Non-blocking check returning `true` iff `lease_path` is a private `0600` same-UID regular
-/// non-symlink file currently exclusively `flock`-locked by a live requester process (Issue #48).
-///
-/// The OS kernel automatically releases `flock` when the requester exits, cancels, or is `SIGKILL`ed,
-/// so a non-blocking `LOCK_EX | LOCK_NB` acquisition succeeding immediately proves the requester is gone.
+/// non-symlink file currently exclusively locked by a live requester process (Issue #48).
+#[cfg(unix)]
 pub fn is_relay_lease_held(lease_path: &Path, expected_uid: u32) -> bool {
     let Ok(meta) = fs::symlink_metadata(lease_path) else {
         return false;
@@ -426,14 +506,27 @@ pub fn is_relay_lease_held(lease_path: &Path, expected_uid: u32) -> bool {
     std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK)
 }
 
+#[cfg(windows)]
+pub fn is_relay_lease_held(lease_path: &Path, _expected_uid: u32) -> bool {
+    if patmat::sys_windows::verify_owner_only_path(lease_path, "relay").is_err() {
+        return false;
+    }
+    let Ok(file) = patmat::sys_windows::open_private_file_windows(
+        lease_path, true, true, false, false, false,
+    ) else {
+        return false;
+    };
+    matches!(FlockGuard::try_lock_exclusive(file), Ok(None))
+}
+
 /// Transport-agnostic requester disconnect / expiry probe passed into waiting daemon handlers
 /// (`get_result --wait`, pending `spawn` wait) so Direct IPC, Loopback HTTP, and Private File-Relay
 /// all release daemon waiter slots immediately upon client exit or cancellation (Issue #48).
 #[derive(Clone, Debug)]
 pub enum PeerDisconnectProbe {
-    /// Connected stream socket (Unix domain socket or loopback TCP socket).
-    SocketFd(libc::c_int),
-    /// Private file-relay requester `flock` lease file + expiry deadline.
+    /// Connected local stream handle (Unix domain socket / loopback TCP FD, or Windows Named Pipe handle).
+    SocketFd(RawIpcHandle),
+    /// Private file-relay requester lock lease file + expiry deadline.
     RelayLease {
         lease_path: PathBuf,
         expected_uid: u32,
@@ -458,8 +551,8 @@ impl PeerDisconnectProbe {
         }
     }
 
-    /// Return the underlying socket FD when this probe is a connected direct socket (`None` on relay).
-    pub fn raw_socket_fd(&self) -> Option<libc::c_int> {
+    /// Return the underlying stream handle when this probe is a connected direct socket (`None` on relay).
+    pub fn raw_socket_fd(&self) -> Option<RawIpcHandle> {
         match self {
             PeerDisconnectProbe::SocketFd(fd) => Some(*fd),
             PeerDisconnectProbe::RelayLease { .. } => None,
@@ -469,7 +562,8 @@ impl PeerDisconnectProbe {
 
 /// Non-blocking probe checking whether a write-end pipe/socket fd (e.g. `STDOUT_FILENO`) has no
 /// remaining reader (`POLLHUP` / `POLLERR` / `POLLNVAL`).
-pub fn is_write_fd_closed(fd: libc::c_int) -> bool {
+#[cfg(unix)]
+pub fn is_write_fd_closed(fd: RawIpcHandle) -> bool {
     let mut pfd = libc::pollfd {
         fd,
         // macOS requires POLLOUT in `events` to report POLLHUP on a pipe write-end.
@@ -480,14 +574,24 @@ pub fn is_write_fd_closed(fd: libc::c_int) -> bool {
     rc > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
 }
 
+#[cfg(windows)]
+pub fn is_write_fd_closed(_fd: RawIpcHandle) -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::io::{FromRawFd, OwnedFd};
+    #[cfg(unix)]
     use std::os::unix::net::UnixStream;
+    #[cfg(unix)]
     use std::thread;
+    #[cfg(unix)]
     use std::time::{Duration, Instant};
 
+    #[cfg(unix)]
     fn set_cloexec(fd: libc::c_int) {
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
         assert_ne!(flags, -1, "fcntl(F_GETFD) failed");
@@ -498,6 +602,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
@@ -511,6 +616,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn peer_disconnect_and_pipe_close_probes_detect_eof() {
         let (a, b) = UnixStream::pair().unwrap();

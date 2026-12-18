@@ -10,10 +10,12 @@
 //!   (`bootout` + `disable`), uninstall (`bootout` + ownership-checked plist removal), status
 //!   (`print`), start (`kickstart`), stop (`SIGTERM` clean exit), and single-instance restart.
 
+#[cfg(unix)]
 use std::ffi::OsStr;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
-#[cfg(any(target_os = "macos", feature = "test-support"))]
+#[cfg(all(unix, any(target_os = "macos", feature = "test-support")))]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "macos", feature = "test-support"))]
@@ -225,7 +227,11 @@ impl SandboxLaunchctlRunner {
             return None;
         }
         let meta = fs::metadata(&path).ok()?;
-        if !meta.file_type().is_file() || (meta.permissions().mode() & 0o111) == 0 {
+        #[cfg(unix)]
+        let exec = meta.file_type().is_file() && (meta.permissions().mode() & 0o111) != 0;
+        #[cfg(not(unix))]
+        let exec = meta.file_type().is_file();
+        if !exec {
             return None;
         }
         Some(Self { bin: path })
@@ -272,6 +278,7 @@ impl LaunchctlRunner for NoopLaunchctlRunner {
     }
 }
 
+#[cfg(unix)]
 fn passwd_home_dir(uid: u32) -> Option<PathBuf> {
     unsafe {
         let pw = libc::getpwuid(uid as libc::uid_t);
@@ -285,6 +292,11 @@ fn passwd_home_dir(uid: u32) -> Option<PathBuf> {
         }
         Some(PathBuf::from(OsStr::from_bytes(bytes)))
     }
+}
+
+#[cfg(not(unix))]
+fn passwd_home_dir(_uid: u32) -> Option<PathBuf> {
+    None
 }
 
 /// True ONLY when `plist_path` targets the real OS user's `~/Library/LaunchAgents/` directory
@@ -894,6 +906,7 @@ mod tests {
         let rt_dir = dir.path().join("rt");
         let svc_dir = dir.path().join("state/service");
         fs::create_dir_all(&svc_dir).unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
 
         let paths = RuntimePaths {

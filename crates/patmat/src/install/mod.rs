@@ -17,8 +17,8 @@ pub mod plan;
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::os::unix::fs::{OpenOptionsExt, symlink};
-use std::os::unix::io::AsRawFd;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -754,6 +754,127 @@ fn run_install_or_uninstall(mode: &str, args: &[String]) -> i32 {
 
     match apply_execution_plan(&env, exec_plan, None) {
         Ok(mut res) => {
+            #[cfg(windows)]
+            {
+                let exe_path = env
+                    .binary_path
+                    .as_deref()
+                    .unwrap_or(env.shim_path.as_path());
+                let svc_dir_override = {
+                    #[cfg(feature = "test-support")]
+                    {
+                        if std::env::var("PATMAT_TEST_MODE").as_deref() == Ok("1") {
+                            std::env::var("PATMAT_SERVICE_DIR")
+                                .ok()
+                                .filter(|s| !s.trim().is_empty())
+                                .map(PathBuf::from)
+                        } else {
+                            None
+                        }
+                    }
+                    #[cfg(not(feature = "test-support"))]
+                    {
+                        None::<PathBuf>
+                    }
+                };
+                let unit_path = patmat::service_windows::resolve_windows_login_unit_path(
+                    &env.home,
+                    svc_dir_override.as_deref(),
+                );
+                if mode == "install" && parsed.include_login_autostart {
+                    let exe_str = exe_path.to_string_lossy();
+                    match patmat::service_windows::install_windows_login_item(
+                        &unit_path,
+                        &env.repo_root,
+                        &exe_str,
+                        true,
+                    ) {
+                        Ok(install_res) => {
+                            res.output_lines.push(format!(
+                                "  autostart  registered Windows per-user login item {} (install_id={})",
+                                install_res.unit_path.display(),
+                                install_res.install_id
+                            ));
+                            res.applied_steps.push(AppliedStep {
+                                step: "service:windows_login_item".to_string(),
+                                action: "write_windows_login_item".to_string(),
+                                path: install_res.unit_path.to_string_lossy().into_owned(),
+                                real_target: Some(exe_path.to_string_lossy().into_owned()),
+                                backup_path: None,
+                                restore_hint: format!(
+                                    "del /f /q \"{}\"",
+                                    install_res.unit_path.display()
+                                ),
+                            });
+                        }
+                        Err(err) => {
+                            res.warnings.push(format!(
+                                "failed to register Windows login startup item at {}: {}",
+                                unit_path.display(),
+                                err.message
+                            ));
+                        }
+                    }
+                } else if mode == "uninstall" {
+                    match patmat::service_windows::uninstall_windows_login_item_selective(
+                        &unit_path,
+                        &env.repo_root,
+                        exe_path,
+                        None,
+                    ) {
+                        Ok(patmat::service_windows::WindowsLoginItemRemovalDecision::RemoveOwned { .. }) => {
+                            res.output_lines.push(format!(
+                                "  removed    Windows per-user login startup item {}",
+                                unit_path.display()
+                            ));
+                            res.applied_steps.push(AppliedStep {
+                                step: "service:windows_login_item".to_string(),
+                                action: "remove_windows_login_item".to_string(),
+                                path: unit_path.to_string_lossy().into_owned(),
+                                real_target: None,
+                                backup_path: None,
+                                restore_hint: "Re-run `patmat install` to recreate the login item."
+                                    .to_string(),
+                            });
+                        }
+                        Ok(patmat::service_windows::WindowsLoginItemRemovalDecision::NotPresent) => {}
+                        Ok(
+                            patmat::service_windows::WindowsLoginItemRemovalDecision::PreserveForeignOrModified {
+                                reason,
+                            },
+                        ) => {
+                            res.left_in_place.push(LeftInPlaceEntry {
+                                id: "service:windows_login_item".to_string(),
+                                path: unit_path.to_string_lossy().into_owned(),
+                                reason,
+                            });
+                        }
+                        Err(err) => {
+                            res.warnings.push(format!(
+                                "could not inspect Windows login startup item at {}: {}",
+                                unit_path.display(),
+                                err.message
+                            ));
+                        }
+                    }
+                    let in_isolated_test = {
+                        #[cfg(feature = "test-support")]
+                        {
+                            std::env::var("PATMAT_TEST_MODE").as_deref() == Ok("1")
+                        }
+                        #[cfg(not(feature = "test-support"))]
+                        {
+                            false
+                        }
+                    };
+                    if !in_isolated_test {
+                        let _ = patmat::service_windows::cleanup_owned_hkcu_run_value(
+                            &env.repo_root,
+                            exe_path,
+                        );
+                    }
+                }
+            }
             if mode == "install" && parsed.pause_old_queue {
                 let state_dir_regular = fs::symlink_metadata(&env.patmat_state_dir)
                     .map(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
@@ -1174,7 +1295,7 @@ pub fn apply_execution_plan(
                         ));
                     }
                 }
-                if let Err(e) = symlink(target, link_path) {
+                if let Err(e) = create_install_symlink(target, link_path) {
                     return Err(build_failure(
                         env,
                         &mode,
@@ -2904,26 +3025,33 @@ fn verify_purge_preconditions(
                         .to_string(),
                 ));
             }
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&lock_path)
-                .map_err(|e| {
-                    (
-                        "personal:daemon_lock",
-                        Some(lock_path.clone()),
-                        format!(
-                            "cannot open daemon.lock to verify daemon is stopped ({e}); fix permissions or stop the daemon before running `patmat uninstall --purge-data`"
-                        ),
-                    )
-                })?;
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            if rc != 0 {
-                let err = std::io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::EWOULDBLOCK)
-                    || err.raw_os_error() == Some(libc::EAGAIN)
-                {
+            let mut lock_opts = OpenOptions::new();
+            lock_opts.read(true).write(true);
+            #[cfg(unix)]
+            lock_opts.custom_flags(libc::O_NOFOLLOW);
+            #[cfg(windows)]
+            if patmat::sys_windows::is_reparse_point(&lock_path).unwrap_or(false) {
+                return Err((
+                    "personal:daemon_lock",
+                    Some(lock_path),
+                    "daemon.lock is a reparse point; refusing `patmat uninstall --purge-data` fail-closed"
+                        .to_string(),
+                ));
+            }
+            let file = lock_opts.open(&lock_path).map_err(|e| {
+                (
+                    "personal:daemon_lock",
+                    Some(lock_path.clone()),
+                    format!(
+                        "cannot open daemon.lock to verify daemon is stopped ({e}); fix permissions or stop the daemon before running `patmat uninstall --purge-data`"
+                    ),
+                )
+            })?;
+            match crate::sys::FlockGuard::try_lock_exclusive(file) {
+                Ok(Some(_guard)) => {
+                    // Acquired exclusively -> daemon is not running; drop guard immediately.
+                }
+                Ok(None) => {
                     return Err((
                         "personal:daemon_running",
                         Some(lock_path),
@@ -2931,16 +3059,16 @@ fn verify_purge_preconditions(
                             .to_string(),
                     ));
                 }
-                return Err((
-                    "personal:daemon_lock",
-                    Some(lock_path),
-                    format!(
-                        "cannot lock daemon.lock to verify daemon is stopped ({err}); refusing `patmat uninstall --purge-data` fail-closed"
-                    ),
-                ));
-            }
-            unsafe {
-                libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+                Err(err) => {
+                    return Err((
+                        "personal:daemon_lock",
+                        Some(lock_path),
+                        format!(
+                            "cannot lock daemon.lock to verify daemon is stopped ({}); refusing `patmat uninstall --purge-data` fail-closed",
+                            err.message
+                        ),
+                    ));
+                }
             }
         }
     }
@@ -3119,11 +3247,26 @@ fn run_path_cmd(env: &InstallEnv, prog: &str, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-#[cfg(test)]
+fn create_install_symlink(target: &Path, link_path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link_path)
+    }
+    #[cfg(windows)]
+    {
+        if target.is_dir() {
+            std::os::windows::fs::symlink_dir(target, link_path)
+        } else {
+            std::os::windows::fs::symlink_file(target, link_path)
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::plan::plan_uninstall;
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::PathBuf;
     use tempfile::TempDir;
 

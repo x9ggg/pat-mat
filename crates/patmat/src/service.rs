@@ -5,8 +5,12 @@
 //! Platform-specific OS registration (`launchctl`, `systemctl --user`, Windows Run/Startup) is
 //! implemented by #49, #50, and #51 against [`ServiceManagerBackend`].
 
+#[cfg(unix)]
 use std::fs::{self, OpenOptions};
+#[cfg(not(unix))]
+use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -42,12 +46,18 @@ pub fn read_private_json_readonly<T: DeserializeOwned>(
     if !meta.file_type().is_file() {
         return Err(format!("{} is not a regular file", path.display()));
     }
+    #[cfg(unix)]
     if meta.uid() != expected_uid {
         return Err(format!(
             "{} is owned by uid {}, expected {expected_uid}",
             path.display(),
             meta.uid()
         ));
+    }
+    #[cfg(windows)]
+    {
+        let _ = expected_uid;
+        patmat::sys_windows::verify_owner_only_path(path, "daemon").map_err(|e| e.message)?;
     }
     if meta.len() > MAX_STATE_JSON_BYTES {
         return Err(format!(
@@ -86,6 +96,7 @@ pub fn write_private_json_atomic<T: Serialize>(
             )
             .with_stage("daemon"));
         }
+        #[cfg(unix)]
         if meta.uid() != expected_uid {
             return Err(PatmatError::new(
                 ErrorCode::AuthDenied,
@@ -93,6 +104,8 @@ pub fn write_private_json_atomic<T: Serialize>(
             )
             .with_stage("daemon"));
         }
+        #[cfg(windows)]
+        patmat::sys_windows::verify_owner_only_path(path, "daemon")?;
     }
 
     let mut bytes = serde_json::to_vec_pretty(value).map_err(|e| {
@@ -111,6 +124,7 @@ pub fn write_private_json_atomic<T: Serialize>(
         crate::sys::now_utc_ms()
     );
     let tmp_path = parent.join(tmp_name);
+    #[cfg(unix)]
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -124,6 +138,17 @@ pub fn write_private_json_atomic<T: Serialize>(
             )
             .with_stage("daemon")
         })?;
+    #[cfg(windows)]
+    let mut f = patmat::sys_windows::open_private_file_windows(
+        &tmp_path, false, true, false, true, false,
+    )
+    .map_err(|e| {
+        PatmatError::new(
+            ErrorCode::DaemonUnavailable,
+            format!("failed to create temp file {}: {e}", tmp_path.display()),
+        )
+        .with_stage("daemon")
+    })?;
     if let Err(e) = f.write_all(&bytes).and_then(|()| f.sync_all()) {
         let _ = fs::remove_file(&tmp_path);
         return Err(PatmatError::new(
@@ -133,7 +158,12 @@ pub fn write_private_json_atomic<T: Serialize>(
         .with_stage("daemon"));
     }
     drop(f);
+    #[cfg(unix)]
     let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    #[cfg(windows)]
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
     if let Err(e) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(PatmatError::new(
@@ -289,20 +319,34 @@ pub fn current_login_session_id(#[allow(unused_variables)] test_mode: bool) -> O
         }
     }
 
+    #[cfg(windows)]
+    {
+        if let Some(id) = patmat::sys_windows::current_logon_session_id() {
+            return Some(id);
+        }
+    }
+
     None
 }
 
-/// Check whether a process with `pid` currently exists (`kill(pid, 0)`).
+/// Check whether a process with `pid` currently exists.
 pub fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    if rc == 0 {
-        return true;
+    #[cfg(unix)]
+    {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc == 0 {
+            return true;
+        }
+        let err = std::io::Error::last_os_error();
+        err.raw_os_error() == Some(libc::EPERM)
     }
-    let err = std::io::Error::last_os_error();
-    err.raw_os_error() == Some(libc::EPERM)
+    #[cfg(windows)]
+    {
+        patmat::sys_windows::is_pid_alive_windows(pid)
+    }
 }
 
 /// Strictly read-only passive inspection of the per-user login auto-start unit file.
@@ -467,35 +511,27 @@ pub fn probe_login_autostart_readonly(paths: &RuntimePaths) -> LoginAutostartSta
             }
         }
         ServiceManagerKind::SystemdUser => {
-            crate::service_linux::inspect_systemd_unit_readonly(&unit_path, platform)
+            #[cfg(unix)]
+            {
+                crate::service_linux::inspect_systemd_unit_readonly(&unit_path, platform)
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (unit_path, unit_str);
+                LoginAutostartStatus {
+                    platform,
+                    manager,
+                    state: LoginItemState::NotInstalled,
+                    enabled: false,
+                    unit_path: None,
+                    restart_on_failure_only: true,
+                    summary: "systemd user service is not applicable on this platform".to_string(),
+                    next_step: None,
+                }
+            }
         }
         ServiceManagerKind::WindowsLoginItem => {
-            let enabled = raw.contains("--login-autostart");
-            LoginAutostartStatus {
-                platform,
-                manager,
-                state: if enabled {
-                    LoginItemState::Enabled
-                } else {
-                    LoginItemState::Degraded
-                },
-                enabled,
-                unit_path: Some(unit_str),
-                restart_on_failure_only: true,
-                summary: if enabled {
-                    format!(
-                        "Windows login startup item present ({})",
-                        unit_path.display()
-                    )
-                } else {
-                    format!(
-                        "Windows login startup item {} missing --login-autostart",
-                        unit_path.display()
-                    )
-                },
-                next_step: (!enabled)
-                    .then(|| "Reinstall login item via `patmat install`.".to_string()),
-            }
+            patmat::service_windows::probe_windows_login_item_readonly(&unit_path)
         }
     }
 }
@@ -512,7 +548,15 @@ pub fn read_last_daemon_error_readonly(
 
     let log_path = paths.log_dir.join("daemon.log");
     let meta = fs::symlink_metadata(&log_path).ok()?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.uid() != paths.uid {
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    if meta.uid() != paths.uid {
+        return None;
+    }
+    #[cfg(windows)]
+    if patmat::sys_windows::verify_owner_only_path(&log_path, "daemon").is_err() {
         return None;
     }
     let mut file = fs::File::open(&log_path).ok()?;
@@ -657,6 +701,19 @@ impl ServiceManagerBackend for GenericServiceManager {
         service_dir_override: Option<&Path>,
         enable_login_autostart: bool,
     ) -> ServiceInstallPlan {
+        if self.platform == TargetPlatform::WindowsX64 {
+            let install_root = Path::new(executable_path)
+                .parent()
+                .and_then(Path::parent)
+                .unwrap_or_else(|| Path::new(executable_path));
+            return patmat::service_windows::build_windows_service_install_plan(
+                install_root,
+                executable_path,
+                home,
+                service_dir_override,
+                enable_login_autostart,
+            );
+        }
         let unit = self.unit_path(home, service_dir_override);
         let policy = ServiceUnitPolicy {
             run_at_login: enable_login_autostart,
@@ -686,7 +743,7 @@ impl ServiceManagerBackend for GenericServiceManager {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use patmat_core::service::{DaemonStartMode, DaemonStopReason, ServiceRunState};

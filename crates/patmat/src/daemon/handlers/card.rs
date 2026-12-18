@@ -1396,7 +1396,7 @@ fn replay_card_outcome(
     ))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::fs;

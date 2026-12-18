@@ -10,6 +10,7 @@
 //!   [`ContinuityGap`] outcomes without ever silently recreating or redispatching work.
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -71,7 +72,7 @@ impl ExecutionReattachVerifier for DefaultLocalReattachVerifier {
                 match desc.reattach_socket.as_deref() {
                     Some(sock) => {
                         let safe = verify_reattach_socket_safe(Path::new(sock), self.expected_uid);
-                        let reachable = safe && std::os::unix::net::UnixStream::connect(sock).is_ok();
+                        let reachable = safe && crate::sys::LocalIpcStream::connect(Path::new(sock)).is_ok();
                         (safe, reachable)
                     }
                     None => (false, false),
@@ -109,14 +110,22 @@ impl ExecutionReattachVerifier for DefaultLocalReattachVerifier {
 }
 
 fn verify_reattach_socket_safe(path: &Path, expected_uid: u32) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || meta.uid() != expected_uid {
-        return false;
+    #[cfg(unix)]
+    {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || meta.uid() != expected_uid {
+            return false;
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        (mode & 0o077) == 0
     }
-    let mode = meta.permissions().mode() & 0o777;
-    (mode & 0o077) == 0
+    #[cfg(windows)]
+    {
+        let _ = expected_uid;
+        patmat::sys_windows::verify_owner_only_path(path, "daemon").is_ok()
+    }
 }
 
 /// Persisted registry for cross-service-switch execution handles (`state_dir/exec-handles/`).
@@ -290,6 +299,7 @@ mod tests {
         let state_dir = dir.path().join("state");
         let rt_dir = dir.path().join("rt");
         fs::create_dir_all(&state_dir).unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
         RuntimePaths {
             daemon_lock: state_dir.join("daemon.lock"),

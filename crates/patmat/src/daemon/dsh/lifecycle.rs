@@ -16,9 +16,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
+use crate::sys::{LocalIpcListener, LocalIpcStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1864,7 +1866,7 @@ impl DshManager {
         let attach_token = hex(&random_16());
 
         let _ = fs::remove_file(&attach_sock);
-        let listener = UnixListener::bind(&attach_sock).map_err(|e| {
+        let listener = LocalIpcListener::bind(&attach_sock).map_err(|e| {
             PatmatError::new(
                 ErrorCode::IpcError,
                 format!(
@@ -1875,6 +1877,7 @@ impl DshManager {
             .with_stage("dsh")
             .with_host(req.host.as_str())
         })?;
+        #[cfg(unix)]
         let _ = fs::set_permissions(&attach_sock, fs::Permissions::from_mode(0o600));
         let _ = listener.set_nonblocking(true);
 
@@ -1889,11 +1892,11 @@ impl DshManager {
         let _cleanup = EphemeralCleanup(attach_sock.clone(), token_file.clone());
 
         {
-            let mut f = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
+            let mut opts = OpenOptions::new();
+            opts.create_new(true).write(true);
+            #[cfg(unix)]
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            let mut f = opts
                 .open(&token_file)
                 .map_err(|e| {
                     PatmatError::new(
@@ -1902,6 +1905,8 @@ impl DshManager {
                     )
                     .with_stage("dsh")
                 })?;
+            #[cfg(windows)]
+            let _ = patmat::sys_windows::apply_owner_only_dacl(&token_file);
             f.write_all(attach_token.as_bytes()).map_err(|e| {
                 PatmatError::new(
                     ErrorCode::IpcError,
@@ -2435,7 +2440,7 @@ impl DshManager {
         // to the long-lived ACP client! Wrap the writer side so dropping it on `AcpClient::close`
         // issues `shutdown(Shutdown::Both)` to deliver immediate EOF to `dsh-bridge` even while
         // the reader thread still holds a cloned FD of the same Unix socket.
-        struct ShutdownOnDropUnixStream(UnixStream);
+        struct ShutdownOnDropUnixStream(LocalIpcStream);
         impl Write for ShutdownOnDropUnixStream {
             fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
                 self.0.write(buf)
@@ -2842,7 +2847,7 @@ impl DshManager {
         let attach_token = hex(&random_16());
 
         let _ = fs::remove_file(&attach_sock);
-        let listener = UnixListener::bind(&attach_sock).map_err(|e| {
+        let listener = LocalIpcListener::bind(&attach_sock).map_err(|e| {
             PatmatError::new(
                 ErrorCode::IpcError,
                 format!(
@@ -2853,6 +2858,7 @@ impl DshManager {
             .with_stage(stage)
             .with_host(session.host.as_str())
         })?;
+        #[cfg(unix)]
         let _ = fs::set_permissions(&attach_sock, fs::Permissions::from_mode(0o600));
         let _ = listener.set_nonblocking(true);
 
@@ -2866,11 +2872,11 @@ impl DshManager {
         let _cleanup = EphemeralCleanup(attach_sock.clone(), token_file.clone());
 
         {
-            let mut f = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
+            let mut opts = OpenOptions::new();
+            opts.create_new(true).write(true);
+            #[cfg(unix)]
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            let mut f = opts
                 .open(&token_file)
                 .map_err(|e| {
                     PatmatError::new(
@@ -2879,6 +2885,8 @@ impl DshManager {
                     )
                     .with_stage(stage)
                 })?;
+            #[cfg(windows)]
+            let _ = patmat::sys_windows::apply_owner_only_dacl(&token_file);
             f.write_all(attach_token.as_bytes()).map_err(|e| {
                 PatmatError::new(
                     ErrorCode::IpcError,
@@ -3328,7 +3336,7 @@ impl DshManager {
                 .with_stage(stage)
             })?;
 
-        struct FormalShutdownStream(UnixStream);
+        struct FormalShutdownStream(LocalIpcStream);
         impl Write for FormalShutdownStream {
             fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
                 self.0.write(buf)
@@ -5843,7 +5851,10 @@ pub(crate) fn verify_socket_incarnation(
                     detail: Some(format!("host socket path replaced by symlink ({endpoint})")),
                 });
             }
+            #[cfg(unix)]
             let live_sock_gen = format!("sock:{}:{}", meta.dev(), meta.ino());
+            #[cfg(not(unix))]
+            let live_sock_gen = patmat_host::process::endpoint_generation(endpoint);
             if live_sock_gen != expected_sock {
                 return Some(HcCoreProbeResult {
                     observation: HcCoreObservation::Replaced,
@@ -5936,11 +5947,22 @@ pub(crate) fn observe_process_identity(
             ProcessIdentityObservation::ReplacedOrReused
         };
     }
-    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    if rc == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-        ProcessIdentityObservation::ConfirmedExited
-    } else {
-        ProcessIdentityObservation::Unverified
+    #[cfg(unix)]
+    {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            ProcessIdentityObservation::ConfirmedExited
+        } else {
+            ProcessIdentityObservation::Unverified
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if !crate::service::is_pid_alive(pid) {
+            ProcessIdentityObservation::ConfirmedExited
+        } else {
+            ProcessIdentityObservation::Unverified
+        }
     }
 }
 
@@ -6546,29 +6568,38 @@ fn validate_private_non_symlink_dir_metadata(
         .with_stage("dsh")
         .with_host(host.as_str()));
     }
-    if meta.uid() != expected_uid {
-        return Err(PatmatError::new(
-            ErrorCode::AuthDenied,
-            format!(
-                "{label} directory {} is owned by uid {}, expected {expected_uid}",
-                path.display(),
-                meta.uid()
-            ),
-        )
-        .with_stage("dsh")
-        .with_host(host.as_str()));
+    #[cfg(unix)]
+    {
+        if meta.uid() != expected_uid {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!(
+                    "{label} directory {} is owned by uid {}, expected {expected_uid}",
+                    path.display(),
+                    meta.uid()
+                ),
+            )
+            .with_stage("dsh")
+            .with_host(host.as_str()));
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!(
+                    "{label} directory {} has insecure permissions (mode {mode:04o}); owner-only 0700 required",
+                    path.display()
+                ),
+            )
+            .with_stage("dsh")
+            .with_host(host.as_str()));
+        }
     }
-    let mode = meta.permissions().mode() & 0o777;
-    if (mode & 0o077) != 0 {
-        return Err(PatmatError::new(
-            ErrorCode::AuthDenied,
-            format!(
-                "{label} directory {} has insecure permissions (mode {mode:04o}); owner-only 0700 required",
-                path.display()
-            ),
-        )
-        .with_stage("dsh")
-        .with_host(host.as_str()));
+    #[cfg(windows)]
+    {
+        let _ = expected_uid;
+        patmat::sys_windows::verify_owner_only_path(path, "dsh")
+            .map_err(|e| e.with_host(host.as_str()))?;
     }
     Ok(())
 }
@@ -6715,7 +6746,9 @@ pub(crate) fn ensure_private_non_symlink_dir(
     }
 
     let mut db = DirBuilder::new();
-    db.recursive(true).mode(0o700);
+    db.recursive(true);
+    #[cfg(unix)]
+    db.mode(0o700);
     db.create(path).map_err(|e| {
         PatmatError::new(
             ErrorCode::IpcError,
@@ -6727,6 +6760,8 @@ pub(crate) fn ensure_private_non_symlink_dir(
         .with_stage("dsh")
         .with_host(host.as_str())
     })?;
+    #[cfg(windows)]
+    let _ = patmat::sys_windows::apply_owner_only_dacl(path);
 
     let post_meta = fs::symlink_metadata(path).map_err(|e| {
         PatmatError::new(
@@ -7305,11 +7340,24 @@ pub fn probe_host_terminal(
 }
 
 fn resolve_dsh_binary(path_env: &str) -> Result<PathBuf, PatmatError> {
-    for dir in path_env.split(':').filter(|s| !s.is_empty()) {
-        let cand = Path::new(dir).join("dsh");
-        if let Ok(meta) = fs::metadata(&cand) {
-            if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
-                return Ok(cand);
+    for dir in std::env::split_paths(path_env) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        #[cfg(windows)]
+        let names = ["dsh.exe", "dsh.cmd", "dsh.bat", "dsh"];
+        #[cfg(not(windows))]
+        let names = ["dsh"];
+        for name in names {
+            let cand = dir.join(name);
+            if let Ok(meta) = fs::metadata(&cand) {
+                #[cfg(unix)]
+                let exec = meta.is_file() && (meta.permissions().mode() & 0o111) != 0;
+                #[cfg(not(unix))]
+                let exec = meta.is_file();
+                if exec {
+                    return Ok(cand);
+                }
             }
         }
     }
@@ -7345,6 +7393,7 @@ fn sh_quote(s: &str) -> String {
 /// `dsh --profile acp`, hands exclusive ACP stdio to the Daemon over the authenticated private
 /// Unix socket, and exits IMMEDIATELY when `dsh` exits or the socket closes (zero linger!).
 pub fn run_dsh_bridge_cli(args: &[String]) -> i32 {
+    #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
@@ -7404,7 +7453,7 @@ pub fn run_dsh_bridge_cli(args: &[String]) -> i32 {
         }
     };
 
-    let stream = match UnixStream::connect(&sock_path) {
+    let stream = match LocalIpcStream::connect(&sock_path) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("patmat dsh-bridge: failed to connect to daemon attach socket: {e}");
@@ -7513,9 +7562,16 @@ pub fn run_dsh_bridge_cli(args: &[String]) -> i32 {
     let isolated_tmp = Path::new(&dsh_home).join("tmp");
     {
         let mut db = DirBuilder::new();
-        db.recursive(true).mode(0o700);
+        db.recursive(true);
+        #[cfg(unix)]
+        db.mode(0o700);
         let _ = db.create(&isolated_home);
         let _ = db.create(&isolated_tmp);
+        #[cfg(windows)]
+        {
+            let _ = patmat::sys_windows::apply_owner_only_dacl(Path::new(&isolated_home));
+            let _ = patmat::sys_windows::apply_owner_only_dacl(&isolated_tmp);
+        }
     }
 
     // 3. Spawn `dsh --profile acp` with strictly allowlisted argv, `env_clear()` + explicit
@@ -7543,10 +7599,12 @@ pub fn run_dsh_bridge_cli(args: &[String]) -> i32 {
         cmd.env(k, v);
     }
 
+    #[cfg(unix)]
     let mut cred_pipe_read_fd: Option<i32> = None;
     if let Some(ref key) = deepseek_api_key {
         cmd.env("DEEPSEEK_API_KEY", key.as_str());
     } else if let Some(ref creds) = account_credentials {
+        #[cfg(unix)]
         match create_credential_pipe(creds.as_bytes()) {
             Ok(read_fd) => {
                 cred_pipe_read_fd = Some(read_fd);
@@ -7586,6 +7644,17 @@ pub fn run_dsh_bridge_cli(args: &[String]) -> i32 {
                 return 1;
             }
         }
+        #[cfg(not(unix))]
+        {
+            let _ = creds;
+            let _ = writeln!(
+                writer,
+                "{}",
+                json!({ "error": "in-memory POSIX credential pipe is unavailable on Windows" })
+            );
+            let _ = writer.flush();
+            return 1;
+        }
     }
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -7593,6 +7662,7 @@ pub fn run_dsh_bridge_cli(args: &[String]) -> i32 {
 
     let spawn_res = cmd.spawn();
     // Always close parent's copy of the credential pipe read FD and zeroize secrets immediately!
+    #[cfg(unix)]
     if let Some(rfd) = cred_pipe_read_fd {
         unsafe {
             libc::close(rfd);
@@ -7754,6 +7824,7 @@ fn kill_and_reap(child: &mut Child) {
 
 /// Create an anonymous POSIX pipe (`FD_CLOEXEC` on both ends), write `payload` into it, close the
 /// write end immediately so the child observes EOF after draining, and return `read_fd`.
+#[cfg(unix)]
 fn create_credential_pipe(payload: &[u8]) -> Result<i32, String> {
     if payload.is_empty() || payload.len() > MAX_CRED_PIPE_BYTES {
         return Err(format!(
@@ -7929,7 +8000,9 @@ pub fn provision_readonly_credential_profile(dsh_home: &Path) -> Result<(), Patm
     let profiles_dir = dsh_home.join("profiles");
     let acp_dir = profiles_dir.join("acp");
     let mut db = DirBuilder::new();
-    db.recursive(true).mode(0o700);
+    db.recursive(true);
+    #[cfg(unix)]
+    db.mode(0o700);
     db.create(&acp_dir).map_err(|e| {
         PatmatError::new(
             ErrorCode::InternalError,
@@ -7937,8 +8010,16 @@ pub fn provision_readonly_credential_profile(dsh_home: &Path) -> Result<(), Patm
         )
         .with_stage("dsh")
     })?;
-    let _ = fs::set_permissions(&profiles_dir, fs::Permissions::from_mode(0o700));
-    let _ = fs::set_permissions(&acp_dir, fs::Permissions::from_mode(0o700));
+    #[cfg(unix)]
+    {
+        let _ = fs::set_permissions(&profiles_dir, fs::Permissions::from_mode(0o700));
+        let _ = fs::set_permissions(&acp_dir, fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(windows)]
+    {
+        let _ = patmat::sys_windows::apply_owner_only_dacl(&profiles_dir);
+        let _ = patmat::sys_windows::apply_owner_only_dacl(&acp_dir);
+    }
 
     write_private_no_follow(
         &acp_dir.join("patmat-readonly-credentials.mjs"),
@@ -7953,11 +8034,11 @@ pub fn provision_readonly_credential_profile(dsh_home: &Path) -> Result<(), Patm
 
 fn write_private_no_follow(path: &Path, content: &[u8]) -> Result<(), PatmatError> {
     let _ = fs::remove_file(path);
-    let mut f = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    let mut f = opts
         .open(path)
         .map_err(|e| {
             PatmatError::new(
@@ -7966,6 +8047,8 @@ fn write_private_no_follow(path: &Path, content: &[u8]) -> Result<(), PatmatErro
             )
             .with_stage("dsh")
         })?;
+    #[cfg(windows)]
+    let _ = patmat::sys_windows::apply_owner_only_dacl(path);
     f.write_all(content).map_err(|e| {
         PatmatError::new(
             ErrorCode::InternalError,
@@ -8031,6 +8114,7 @@ pub fn extract_readonly_account_credentials(
         )
         .with_stage("dsh"));
     }
+    #[cfg(unix)]
     if parent_meta.uid() != expected_uid {
         return Err(PatmatError::new(
             ErrorCode::AuthDenied,
@@ -8038,20 +8122,39 @@ pub fn extract_readonly_account_credentials(
         )
         .with_stage("dsh"));
     }
+    #[cfg(windows)]
+    {
+        let _ = expected_uid;
+        patmat::sys_windows::verify_owner_only_path(parent, "dsh")?;
+    }
 
-    // Open target file with `O_NOFOLLOW` so symlinks are atomically rejected.
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&cred_path)
-        .map_err(|e| {
-            let reason = if e.raw_os_error() == Some(libc::ELOOP) {
-                "existing dsh credentials file must not be a symlink"
-            } else {
-                "existing dsh credentials file is missing or unreadable"
-            };
-            PatmatError::new(ErrorCode::AuthDenied, reason).with_stage("dsh")
-        })?;
+    // Open target file refusing symlinks / reparse points.
+    #[cfg(windows)]
+    if patmat::sys_windows::is_reparse_point(&cred_path).unwrap_or(false) {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            "existing dsh credentials file must not be a symlink or reparse point",
+        )
+        .with_stage("dsh"));
+    }
+    let mut read_opts = OpenOptions::new();
+    read_opts.read(true);
+    #[cfg(unix)]
+    read_opts.custom_flags(libc::O_NOFOLLOW);
+    let file = read_opts.open(&cred_path).map_err(|e| {
+        #[cfg(unix)]
+        let reason = if e.raw_os_error() == Some(libc::ELOOP) {
+            "existing dsh credentials file must not be a symlink"
+        } else {
+            "existing dsh credentials file is missing or unreadable"
+        };
+        #[cfg(not(unix))]
+        let reason = {
+            let _ = e;
+            "existing dsh credentials file is missing or unreadable"
+        };
+        PatmatError::new(ErrorCode::AuthDenied, reason).with_stage("dsh")
+    })?;
 
     let meta = file.metadata().map_err(|_| {
         PatmatError::new(
@@ -8067,23 +8170,28 @@ pub fn extract_readonly_account_credentials(
         )
         .with_stage("dsh"));
     }
-    if meta.uid() != expected_uid {
-        return Err(PatmatError::new(
-            ErrorCode::AuthDenied,
-            "existing dsh credentials file is not owned by the current user",
-        )
-        .with_stage("dsh"));
+    #[cfg(unix)]
+    {
+        if meta.uid() != expected_uid {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                "existing dsh credentials file is not owned by the current user",
+            )
+            .with_stage("dsh"));
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!(
+                    "existing dsh credentials file has insecure permissions (mode {mode:04o}); owner-only 0600 required"
+                ),
+            )
+            .with_stage("dsh"));
+        }
     }
-    let mode = meta.permissions().mode() & 0o777;
-    if (mode & 0o077) != 0 {
-        return Err(PatmatError::new(
-            ErrorCode::AuthDenied,
-            format!(
-                "existing dsh credentials file has insecure permissions (mode {mode:04o}); owner-only 0600 required"
-            ),
-        )
-        .with_stage("dsh"));
-    }
+    #[cfg(windows)]
+    patmat::sys_windows::verify_owner_only_path(&cred_path, "dsh")?;
     if meta.len() > MAX_CREDENTIALS_FILE_BYTES {
         return Err(PatmatError::new(
             ErrorCode::AuthDenied,
@@ -8527,7 +8635,7 @@ fn unquote_yaml_scalar(s: &str) -> String {
     trimmed.to_string()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) mod tests {
     use super::*;
     use crate::daemon::dsh::auth::MAX_KNOWN_DSH_INSTANCES;

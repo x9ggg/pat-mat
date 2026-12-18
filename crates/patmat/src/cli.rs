@@ -111,14 +111,16 @@ impl ResultOutputMode {
 
 static CLI_INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unix)]
 extern "C" fn handle_cli_sigint(_sig: libc::c_int) {
     CLI_INTERRUPTED.store(true, Ordering::SeqCst);
 }
 
-/// Install a `SIGINT` handler WITHOUT `SA_RESTART` so blocking IPC reads wake immediately on
+/// Install a `SIGINT` / Ctrl-C handler so blocking IPC reads wake immediately on
 /// Ctrl-C and exit with code 130 (rulings Q16, Q20).
 fn install_cli_wait_sigint() {
     CLI_INTERRUPTED.store(false, Ordering::SeqCst);
+    #[cfg(unix)]
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
         sa.sa_sigaction = handle_cli_sigint as *const () as usize;
@@ -126,6 +128,8 @@ fn install_cli_wait_sigint() {
         sa.sa_flags = 0; // Explicitly omit SA_RESTART so read() returns EINTR immediately.
         libc::sigaction(libc::SIGINT, &raw const sa, std::ptr::null_mut());
     }
+    #[cfg(windows)]
+    patmat::sys_windows::install_ctrl_c_handler(&CLI_INTERRUPTED);
 }
 
 fn cli_interrupted() -> bool {
@@ -1173,7 +1177,11 @@ fn parse_cli_spawn(
 
 fn read_optional_spawn_stdin() -> Result<Option<String>, PatmatError> {
     // TTY defaults to start-only: never block waiting on interactive terminal stdin (#27 AC2).
-    if unsafe { libc::isatty(libc::STDIN_FILENO) == 1 } {
+    #[cfg(unix)]
+    let is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) == 1 };
+    #[cfg(windows)]
+    let is_tty = patmat::sys_windows::stdin_is_console_tty();
+    if is_tty {
         return Ok(None);
     }
     let mut raw_bytes = Vec::new();
@@ -2653,7 +2661,11 @@ pub(crate) fn parse_wait_seconds_str(flag: &str, raw: &str) -> Result<u64, Patma
 }
 
 fn read_cli_stdin_body(cmd: &str) -> Result<String, PatmatError> {
-    if unsafe { libc::isatty(libc::STDIN_FILENO) == 1 } {
+    #[cfg(unix)]
+    let is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) == 1 };
+    #[cfg(windows)]
+    let is_tty = patmat::sys_windows::stdin_is_console_tty();
+    if is_tty {
         return Err(PatmatError::new(
             ErrorCode::Usage,
             format!(

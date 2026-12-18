@@ -12,9 +12,10 @@ pub mod state;
 
 use std::fs;
 use std::io::{BufReader, BufWriter, Read};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -90,8 +91,8 @@ use crate::daemon::state::{DaemonState, MAX_IPC_CONNECTIONS};
 use crate::paths::{RuntimePaths, open_private_lock_file, set_private_umask};
 use crate::service::{QueueResumeGateStore, ServiceStateStore, current_login_session_id};
 use crate::sys::{
-    FlockGuard, RedactedLogEntry, append_redacted_log, close_inherited_fds, now_utc_ms, random_16,
-    verify_peer_credentials,
+    FlockGuard, LocalIpcListener, LocalIpcStream, RedactedLogEntry, append_redacted_log,
+    close_inherited_fds, ipc_stream_raw_handle, now_utc_ms, random_16, verify_peer_credentials,
 };
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -121,10 +122,12 @@ enum DesktopControlPoll {
     Timeout,
 }
 
+#[cfg(unix)]
 fn poll_desktop_control_wait(
-    fd: std::os::unix::io::RawFd,
+    stream: &LocalIpcStream,
     timeout: Duration,
 ) -> DesktopControlPoll {
+    let fd = stream.as_raw_fd();
     let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
     let mut pfd = libc::pollfd {
         fd,
@@ -153,14 +156,30 @@ fn poll_desktop_control_wait(
     }
 }
 
+#[cfg(windows)]
+fn poll_desktop_control_wait(
+    stream: &LocalIpcStream,
+    timeout: Duration,
+) -> DesktopControlPoll {
+    match stream.poll_readable(timeout) {
+        patmat::transport_windows::WindowsPipePoll::Readable => DesktopControlPoll::Readable,
+        patmat::transport_windows::WindowsPipePoll::Disconnected => {
+            DesktopControlPoll::Disconnected
+        }
+        patmat::transport_windows::WindowsPipePoll::Timeout => DesktopControlPoll::Timeout,
+    }
+}
+
 static SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unix)]
 extern "C" fn handle_term_signal(_sig: libc::c_int) {
     SIGNAL_STOP.store(true, Ordering::SeqCst);
 }
 
 fn install_signal_handlers() {
     SIGNAL_STOP.store(false, Ordering::SeqCst);
+    #[cfg(unix)]
     unsafe {
         libc::signal(
             libc::SIGTERM,
@@ -172,6 +191,8 @@ fn install_signal_handlers() {
         );
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
+    #[cfg(windows)]
+    patmat::sys_windows::install_ctrl_c_handler(&SIGNAL_STOP);
 }
 
 /// Startup options for `patmat daemon run` (foreground debug, login auto-start, on-demand,
@@ -401,7 +422,7 @@ pub fn run_foreground_with_options(opts: DaemonRunOptions) -> Result<(), PatmatE
     //    and confirming no listener answers (rulings Q7).
     paths.verify_socket_path_safe()?;
     if paths.socket_path.exists() {
-        match UnixStream::connect(&paths.socket_path) {
+        match LocalIpcStream::connect(&paths.socket_path) {
             Ok(_) => {
                 // Live listener despite lock — never unlink!
                 return Err(PatmatError::new(
@@ -564,15 +585,17 @@ pub fn run_foreground_with_options(opts: DaemonRunOptions) -> Result<(), PatmatE
         }
     };
 
-    // 5. Bind listener socket with mode 0600 (rulings Q6, Q9 step 8).
-    let bind_res: Result<UnixListener, PatmatError> = (|| {
-        let listener = UnixListener::bind(&paths.socket_path).map_err(|e| {
+    // 5. Bind listener socket/pipe with owner-only permissions (rulings Q6, Q9 step 8).
+    let bind_res: Result<LocalIpcListener, PatmatError> = (|| {
+        #[allow(unused_mut)]
+        let mut listener = LocalIpcListener::bind(&paths.socket_path).map_err(|e| {
             PatmatError::new(
                 ErrorCode::DaemonUnavailable,
                 format!("failed to bind {}: {e}", paths.socket_path.display()),
             )
             .with_stage("daemon")
         })?;
+        #[cfg(unix)]
         fs::set_permissions(&paths.socket_path, fs::Permissions::from_mode(0o600)).map_err(
             |e| {
                 let _ = fs::remove_file(&paths.socket_path);
@@ -593,7 +616,8 @@ pub fn run_foreground_with_options(opts: DaemonRunOptions) -> Result<(), PatmatE
         })?;
         Ok(listener)
     })();
-    let listener = match bind_res {
+    #[allow(unused_mut)]
+    let mut listener = match bind_res {
         Ok(l) => l,
         Err(err) => {
             state.request_stop_with_reason(DaemonStopReason::CrashOrUnclean);
@@ -806,7 +830,11 @@ impl Drop for ConnGuard {
     }
 }
 
-fn handle_connection(state: Arc<DaemonState>, stream: UnixStream, daemon_log: &std::path::Path) {
+fn handle_connection(
+    state: Arc<DaemonState>,
+    stream: LocalIpcStream,
+    daemon_log: &std::path::Path,
+) {
     let ipc_conn_id = state.next_ipc_conn_id.fetch_add(1, Ordering::Relaxed);
     let _guard = ConnGuard {
         state: Arc::clone(&state),
@@ -956,7 +984,7 @@ fn handle_connection(state: Arc<DaemonState>, stream: UnixStream, daemon_log: &s
                 if state.is_stopping() {
                     return;
                 }
-                match poll_desktop_control_wait(reader.get_ref().as_raw_fd(), poll_slice) {
+                match poll_desktop_control_wait(reader.get_ref(), poll_slice) {
                     DesktopControlPoll::Readable => break,
                     DesktopControlPoll::Disconnected => return,
                     DesktopControlPoll::Timeout => continue,
@@ -994,7 +1022,7 @@ fn handle_connection(state: Arc<DaemonState>, stream: UnixStream, daemon_log: &s
         let method_name = req.method.clone();
         let is_dsh_launch = method_name == "selftest"
             && req.params.get("action").and_then(serde_json::Value::as_str) == Some("dsh_launch");
-        let peer_fd = reader.get_ref().as_raw_fd();
+        let peer_fd = ipc_stream_raw_handle(reader.get_ref());
         let resp = handlers::dispatch(
             &state,
             hello_params.client_kind,
@@ -1058,7 +1086,7 @@ fn handle_connection(state: Arc<DaemonState>, stream: UnixStream, daemon_log: &s
     }
 }
 
-fn send_response(writer: &mut BufWriter<UnixStream>, resp: &RpcResponse) -> bool {
+fn send_response(writer: &mut BufWriter<LocalIpcStream>, resp: &RpcResponse) -> bool {
     let Ok(bytes) = serde_json::to_vec(resp) else {
         return false;
     };
