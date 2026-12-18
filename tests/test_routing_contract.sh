@@ -136,9 +136,28 @@ ask_from() {
   REPLY_TO=$(sed -n 's/.*(to=\([^,]*\), re=.*/\1/p' <<<"$text")
 }
 
+# set_pane_status <pane> <status>: update simulated host agent status (FIX-10.7 input-protection sync tests).
+set_pane_status() {
+  local pane=$1 status=$2 tmp="$TEST_SANDBOX/pane-status.tmp"
+  if [ "$HOST" = herdr ]; then
+    jq --arg p "$pane" --arg s "$status" \
+      '.result.agents |= map(if .pane_id == $p then .agent_status = $s else . end)' \
+      "$MOCK_STATE/agents.json" >"$tmp"
+    mv "$tmp" "$MOCK_STATE/agents.json"
+  else
+    jq --arg p "$pane" --arg s "$status" \
+      '.result.terminals |= map(if .address == $p then .status.state = $s else . end)' \
+      "$MOCK_STATE/terminals.json" >"$tmp"
+    mv "$tmp" "$MOCK_STATE/terminals.json"
+  fi
+}
+
 # reply_from <cli|mcp> <pane> <replier> <expected landing pane>: answer ASK_ID at REPLY_TO.
 reply_from() {
   local entry=$1 pane=$2 replier=$3 landing=$4 n
+  # FIX-10.7: requester finishes its turn (`idle` + empty input) before reply arrives so
+  # synchronous reply notification delivers immediately.
+  set_pane_status "$landing" "idle"
   n=$(deliveries)
   via "$entry" "$pane" reply "$REPLY_TO" "$ASK_ID" <<<"reply via $entry"
   assert_eq 0 "$RC" "reply via $entry failed: $OUT" || return 1
@@ -193,6 +212,7 @@ check_round_trips() {
   local id_cli id_mcp n
   ask_from cli "$ASKER_PANE" "$PEER" "$ASKER" "$ASKER_PANE" "$PEER_PANE" || return 1
   id_cli=$ASK_ID
+  set_pane_status "$ASKER_PANE" "idle"
   host_env "$PEER_PANE"
   n=$(deliveries)
   OUT=$(env "${ENV_ARGS[@]}" "$PATMAT" reply "$id_cli" <<<'id-only cli answer' 2>&1) || fail "ID-only CLI reply failed: $OUT"
@@ -202,6 +222,7 @@ check_round_trips() {
 
   ask_from mcp "$ASKER_PANE" "$PEER" "$ASKER" "$ASKER_PANE" "$PEER_PANE" || return 1
   id_mcp=$ASK_ID
+  set_pane_status "$ASKER_PANE" "idle"
   host_env "$PEER_PANE"
   n=$(deliveries)
   mcp_result "$(mcp_request reply "$(jq -cn --arg re "$id_mcp" '{re: $re, body: "refused via mcp", refuse: true}')" | env "${ENV_ARGS[@]}" "$PATMAT" mcp)"
@@ -274,8 +295,10 @@ check_no_misdelivery() {
   assert_contains "$OUT" "Queued ask " "ask via mcp to blocked $PEER must report queued"
   assert_contains "$OUT" "queue_ahead" "ask via mcp to blocked $PEER must report queue_ahead"
   assert_eq "$n" "$(deliveries)" "blocked $PEER via mcp must receive zero deliveries"
-  # Q18: when the original requester is blocked at notification time, reply STILL commits durably
-  # (exit 0) with a warning and delivers ZERO prompts into the blocked pane!
+  # Q18: when the original requester is idle (passes FIX-10 pre-send protection) and the host
+  # rejects prompt delivery (`prompt_mode=blocked` / `send_mode=blocked`), reply STILL commits
+  # durably (exit 0) with a warning and delivers ZERO prompts into the blocked pane!
+  set_pane_status "$ASKER_PANE" "idle"
   n=$(deliveries)
   via cli "$PEER_PANE" reply "$ASKER@$ASKER_PANE" "$recorded_id" <<<"saved while asker blocked"
   assert_eq 0 "$RC" "reply with blocked requester must still commit durably (Q18): $OUT"

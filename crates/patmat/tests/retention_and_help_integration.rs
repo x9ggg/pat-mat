@@ -1361,8 +1361,40 @@ fn uninstall_dry_run_preserves_uncheckpointed_wal_shm_and_strips_token_suffix_in
         }
 
         let out = sb_cred.run(&["uninstall", "--dry-run", "--json"], &[]);
-        assert!(out.status.success());
         let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        if corrupt_db {
+            // FIX-05: a corrupt `state.sqlite3` yields an incomplete active-work inventory, so
+            // default `uninstall --dry-run` pauses fail-closed (exit 1) while still reporting
+            // `active_management_pairings` credential fallback items; `--continue-with-active-work`
+            // acknowledges the incomplete inventory and exits 0 with identical `left_in_place`.
+            assert_eq!(out.status.code(), Some(1));
+            assert_eq!(doc["ok"], false);
+            assert!(
+                doc["data"]["incomplete_checks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|ic| ic["check"] == "active_work_inventory"),
+                "corrupt DB dry-run must report incomplete active_work_inventory: {doc}"
+            );
+            let cont = sb_cred.run(
+                &[
+                    "uninstall",
+                    "--dry-run",
+                    "--continue-with-active-work",
+                    "--json",
+                ],
+                &[],
+            );
+            assert!(cont.status.success());
+            let cont_doc: Value = serde_json::from_slice(&cont.stdout).unwrap();
+            assert_eq!(
+                cont_doc["data"]["left_in_place"], doc["data"]["left_in_place"],
+                "corrupt DB dry-run left_in_place must match under --continue-with-active-work"
+            );
+        } else {
+            assert!(out.status.success());
+        }
         let pairing = doc["data"]["left_in_place"]
             .as_array()
             .unwrap()
@@ -1829,7 +1861,9 @@ fn uninstall_dry_run_and_apply_consistency_matrix_across_db_wal_cred_and_symlink
         );
     }
 
-    // 2. Corrupt DB (zero byte/mtime mutation + Unavailable in both default & --purge-data dry-run/apply).
+    // 2. Corrupt DB (zero byte/mtime mutation; FIX-05 fails closed by default on incomplete
+    //    inventory, and succeeds with identical Unavailable left_in_place under
+    //    --continue-with-active-work across both default & --purge-data dry-run/apply).
     {
         let sb = RetentionSandbox::new();
         sb.install_mock_tools();
@@ -1837,7 +1871,33 @@ fn uninstall_dry_run_and_apply_consistency_matrix_across_db_wal_cred_and_symlink
         fs::write(&db_path, b"corrupt-not-sqlite").unwrap();
         let before_db = stat_file(&db_path);
 
-        let dry_out = sb.run(&["uninstall", "--dry-run", "--json"], &[]);
+        let default_dry = sb.run(&["uninstall", "--dry-run", "--json"], &[]);
+        assert_eq!(default_dry.status.code(), Some(1));
+        let default_dry_doc: Value = serde_json::from_slice(&default_dry.stdout).unwrap();
+        assert_eq!(
+            default_dry_doc["data"]["uninstall_impact"]["pause_enforced"],
+            true
+        );
+        assert!(
+            default_dry_doc["data"]["incomplete_checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|ic| ic["check"] == "active_work_inventory")
+        );
+        let default_apply = sb.run(&["uninstall", "--json"], &[]);
+        assert_eq!(default_apply.status.code(), Some(1));
+        assert_eq!(before_db, stat_file(&db_path));
+
+        let dry_out = sb.run(
+            &[
+                "uninstall",
+                "--dry-run",
+                "--continue-with-active-work",
+                "--json",
+            ],
+            &[],
+        );
         assert!(dry_out.status.success());
         let dry_doc: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
         let dry_pairings = find_left(&dry_doc, "active_management_pairings").unwrap();
@@ -1849,11 +1909,15 @@ fn uninstall_dry_run_and_apply_consistency_matrix_across_db_wal_cred_and_symlink
                 .unwrap()
                 .contains("no active pairings found")
         );
+        assert_eq!(
+            find_left(&default_dry_doc, "active_management_pairings").unwrap(),
+            dry_pairings
+        );
         assert_eq!(before_db, stat_file(&db_path));
         assert!(!sb.state_dir.join("state.sqlite3-wal").exists());
         assert!(!sb.state_dir.join("state.sqlite3-shm").exists());
 
-        let apply_out = sb.run(&["uninstall", "--json"], &[]);
+        let apply_out = sb.run(&["uninstall", "--continue-with-active-work", "--json"], &[]);
         assert!(apply_out.status.success());
         let apply_doc: Value = serde_json::from_slice(&apply_out.stdout).unwrap();
         assert_eq!(
@@ -1862,7 +1926,16 @@ fn uninstall_dry_run_and_apply_consistency_matrix_across_db_wal_cred_and_symlink
         );
         assert_eq!(before_db, stat_file(&db_path));
 
-        let purge_dry_out = sb.run(&["uninstall", "--purge-data", "--dry-run", "--json"], &[]);
+        let purge_dry_out = sb.run(
+            &[
+                "uninstall",
+                "--purge-data",
+                "--dry-run",
+                "--continue-with-active-work",
+                "--json",
+            ],
+            &[],
+        );
         assert!(purge_dry_out.status.success());
         let purge_dry_doc: Value = serde_json::from_slice(&purge_dry_out.stdout).unwrap();
         let dry_desktop = find_left(&purge_dry_doc, "desktop_app_configs").unwrap();
@@ -1871,7 +1944,15 @@ fn uninstall_dry_run_and_apply_consistency_matrix_across_db_wal_cred_and_symlink
         assert_no_count(&dry_desktop, "corrupt DB purge dry-run");
         assert_eq!(before_db, stat_file(&db_path));
 
-        let purge_apply_out = sb.run(&["uninstall", "--purge-data", "--json"], &[]);
+        let purge_apply_out = sb.run(
+            &[
+                "uninstall",
+                "--purge-data",
+                "--continue-with-active-work",
+                "--json",
+            ],
+            &[],
+        );
         assert!(purge_apply_out.status.success());
         let purge_apply_doc: Value = serde_json::from_slice(&purge_apply_out.stdout).unwrap();
         assert_eq!(
@@ -1881,7 +1962,9 @@ fn uninstall_dry_run_and_apply_consistency_matrix_across_db_wal_cred_and_symlink
         assert!(!sb.state_dir.exists());
     }
 
-    // 3. Symlink DB (refused, target untouched, Unavailable across default & --purge-data dry-run/apply).
+    // 3. Symlink DB (refused, target untouched; FIX-05 fails closed by default on incomplete
+    //    inventory, and preserves Unavailable across default & --purge-data dry-run/apply under
+    //    --continue-with-active-work).
     {
         let sb = RetentionSandbox::new();
         sb.install_mock_tools();
@@ -1890,7 +1973,26 @@ fn uninstall_dry_run_and_apply_consistency_matrix_across_db_wal_cred_and_symlink
         symlink(&ext_db, sb.state_dir.join("state.sqlite3")).unwrap();
         let before_ext = stat_file(&ext_db);
 
-        let dry_out = sb.run(&["uninstall", "--dry-run", "--json"], &[]);
+        let default_dry = sb.run(&["uninstall", "--dry-run", "--json"], &[]);
+        assert_eq!(default_dry.status.code(), Some(1));
+        let default_dry_doc: Value = serde_json::from_slice(&default_dry.stdout).unwrap();
+        assert_eq!(
+            default_dry_doc["data"]["uninstall_impact"]["pause_enforced"],
+            true
+        );
+        let default_apply = sb.run(&["uninstall", "--json"], &[]);
+        assert_eq!(default_apply.status.code(), Some(1));
+        assert_eq!(before_ext, stat_file(&ext_db));
+
+        let dry_out = sb.run(
+            &[
+                "uninstall",
+                "--dry-run",
+                "--continue-with-active-work",
+                "--json",
+            ],
+            &[],
+        );
         assert!(dry_out.status.success());
         let dry_doc: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
         let dry_pairings = find_left(&dry_doc, "active_management_pairings").unwrap();
@@ -1902,11 +2004,15 @@ fn uninstall_dry_run_and_apply_consistency_matrix_across_db_wal_cred_and_symlink
                 .unwrap()
                 .contains("symlink")
         );
+        assert_eq!(
+            find_left(&default_dry_doc, "active_management_pairings").unwrap(),
+            dry_pairings
+        );
         assert_eq!(before_ext, stat_file(&ext_db));
         assert!(!sb.state_dir.join("state.sqlite3-wal").exists());
         assert!(!sb.state_dir.join("state.sqlite3-shm").exists());
 
-        let apply_out = sb.run(&["uninstall", "--json"], &[]);
+        let apply_out = sb.run(&["uninstall", "--continue-with-active-work", "--json"], &[]);
         assert!(apply_out.status.success());
         let apply_doc: Value = serde_json::from_slice(&apply_out.stdout).unwrap();
         assert_eq!(
@@ -1915,7 +2021,16 @@ fn uninstall_dry_run_and_apply_consistency_matrix_across_db_wal_cred_and_symlink
         );
         assert_eq!(before_ext, stat_file(&ext_db));
 
-        let purge_dry_out = sb.run(&["uninstall", "--purge-data", "--dry-run", "--json"], &[]);
+        let purge_dry_out = sb.run(
+            &[
+                "uninstall",
+                "--purge-data",
+                "--dry-run",
+                "--continue-with-active-work",
+                "--json",
+            ],
+            &[],
+        );
         assert!(purge_dry_out.status.success());
         let purge_dry_doc: Value = serde_json::from_slice(&purge_dry_out.stdout).unwrap();
         let dry_desktop = find_left(&purge_dry_doc, "desktop_app_configs").unwrap();
@@ -1923,7 +2038,15 @@ fn uninstall_dry_run_and_apply_consistency_matrix_across_db_wal_cred_and_symlink
         assert_no_count(&dry_desktop, "symlink DB purge dry-run");
         assert_eq!(before_ext, stat_file(&ext_db));
 
-        let purge_apply_out = sb.run(&["uninstall", "--purge-data", "--json"], &[]);
+        let purge_apply_out = sb.run(
+            &[
+                "uninstall",
+                "--purge-data",
+                "--continue-with-active-work",
+                "--json",
+            ],
+            &[],
+        );
         assert!(purge_apply_out.status.success());
         let purge_apply_doc: Value = serde_json::from_slice(&purge_apply_out.stdout).unwrap();
         assert_eq!(
@@ -2107,7 +2230,9 @@ fn uninstall_dry_run_and_apply_consistency_matrix_across_db_wal_cred_and_symlink
     }
 
     // 6. Symlinked `-wal` sidecar degrades to Unavailable (NEVER Complete/MainDatabaseOnly or
-    //    falsely claiming uncheckpointed transactions) across dry-run & apply.
+    //    falsely claiming uncheckpointed transactions); FIX-05 fails closed by default on
+    //    incomplete inventory and succeeds identically across dry-run & apply under
+    //    --continue-with-active-work.
     {
         let sb = RetentionSandbox::new();
         sb.install_mock_tools();
@@ -2129,7 +2254,23 @@ fn uninstall_dry_run_and_apply_consistency_matrix_across_db_wal_cred_and_symlink
         let before_db = stat_file(&db_path);
         let before_ext_wal = stat_file(&ext_wal);
 
-        let dry_out = sb.run(&["uninstall", "--dry-run", "--json"], &[]);
+        let default_dry = sb.run(&["uninstall", "--dry-run", "--json"], &[]);
+        assert_eq!(default_dry.status.code(), Some(1));
+        let default_dry_doc: Value = serde_json::from_slice(&default_dry.stdout).unwrap();
+        assert_eq!(
+            default_dry_doc["data"]["uninstall_impact"]["pause_enforced"],
+            true
+        );
+
+        let dry_out = sb.run(
+            &[
+                "uninstall",
+                "--dry-run",
+                "--continue-with-active-work",
+                "--json",
+            ],
+            &[],
+        );
         assert!(dry_out.status.success());
         let dry_doc: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
         let dry_pairings = find_left(&dry_doc, "active_management_pairings").unwrap();
@@ -2141,18 +2282,39 @@ fn uninstall_dry_run_and_apply_consistency_matrix_across_db_wal_cred_and_symlink
                 .unwrap()
                 .contains("uncheckpointed")
         );
+        assert_eq!(
+            find_left(&default_dry_doc, "active_management_pairings").unwrap(),
+            dry_pairings
+        );
         assert_eq!(before_db, stat_file(&db_path));
         assert_eq!(before_ext_wal, stat_file(&ext_wal));
         assert!(!shm_path.exists());
 
-        let purge_dry_out = sb.run(&["uninstall", "--purge-data", "--dry-run", "--json"], &[]);
+        let purge_dry_out = sb.run(
+            &[
+                "uninstall",
+                "--purge-data",
+                "--dry-run",
+                "--continue-with-active-work",
+                "--json",
+            ],
+            &[],
+        );
         assert!(purge_dry_out.status.success());
         let purge_dry_doc: Value = serde_json::from_slice(&purge_dry_out.stdout).unwrap();
         let dry_desktop = find_left(&purge_dry_doc, "desktop_app_configs").unwrap();
         assert_eq!(dry_desktop["completeness"], "unavailable");
         assert_no_count(&dry_desktop, "symlink WAL purge dry-run");
 
-        let purge_apply_out = sb.run(&["uninstall", "--purge-data", "--json"], &[]);
+        let purge_apply_out = sb.run(
+            &[
+                "uninstall",
+                "--purge-data",
+                "--continue-with-active-work",
+                "--json",
+            ],
+            &[],
+        );
         assert!(purge_apply_out.status.success());
         let purge_apply_doc: Value = serde_json::from_slice(&purge_apply_out.stdout).unwrap();
         assert_eq!(

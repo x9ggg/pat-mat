@@ -19,6 +19,14 @@ seed_mcp_herdr() {
 EOF
 }
 
+set_mcp_herdr_status() {
+  local pane=$1 status=$2 tmp="$TEST_SANDBOX/mcp-agents.tmp"
+  jq --arg p "$pane" --arg s "$status" \
+    '.result.agents |= map(if .pane_id == $p then .agent_status = $s else . end)' \
+    "$MOCK_STATE/agents.json" >"$tmp"
+  mv "$tmp" "$MOCK_STATE/agents.json"
+}
+
 test_mcp_resilience_and_protocol() {
   seed_mcp_herdr
   local out
@@ -213,6 +221,9 @@ test_mcp_and_cli_result_query_and_wait() {
   ask_id=$(jq -r '.result.structuredContent.data.id' <<<"$ask_out")
   [ -n "$ask_id" ] && [ "$ask_id" != "null" ] || fail "expected ask id from MCP ask"
 
+  # FIX-10.7: transition requester `web@w1:p1` to idle with empty input before reply arrives so
+  # synchronous notification delivery succeeds immediately.
+  set_mcp_herdr_status "w1:p1" "idle"
   rep_out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p2 \
     "$PATMAT" reply "$ask_id" <<<'Index verified.')
   assert_contains "$rep_out" "Delivered reply $ask_id"
@@ -274,6 +285,8 @@ EOF
   ask_id=$(jq -r '.result.structuredContent.data.id' <<<"$ask_out")
   [ -n "$ask_id" ] && [ "$ask_id" != "null" ] || fail "expected ask id from restricted MCP relay ask"
 
+  # FIX-10.7: requester `web@w1:p1` transitions to idle before reply arrives over relay.
+  set_mcp_herdr_status "w1:p1" "idle"
   rep_out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p2 \
     PATMAT_TEST_RESTRICT_DIRECT_IPC=1 "$PATMAT" reply "$ask_id" <<<"Reply_$sentinel")
   assert_contains "$rep_out" "Delivered reply $ask_id"

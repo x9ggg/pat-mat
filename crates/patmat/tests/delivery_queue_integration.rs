@@ -2006,10 +2006,14 @@ fn issue41_merged_peer_batch_multi_peer_out_of_order_replies_and_failure_isolati
             .contains("REFUSED_OPS_C1")
     );
 
-    // 3. Make `web` (`w1:p1`) `blocked` so notifying `web` for `ask_a1` fails -> reply STILL
-    //    persists durably (exit 0 + Q18 warning) AND never hides `api`'s subsequent reply!
-    sb.set_herdr_agent_status("w1:p1", "blocked");
+    // 3. Inject a real host prompt refusal (`prompt_mode_w1:p1 = blocked`) while `web` (`w1:p1`)
+    //    is idle so notifying `web` for `ask_a1` fails -> reply STILL persists durably (exit 0 +
+    //    Q18 warning) AND never hides `api`'s subsequent reply! (Under FIX-10, pre-send
+    //    `agent_status=blocked` defers durably as `pending`; real host refusal at send time yields
+    //    `failed`.)
+    fs::write(sb.mock_state.join("prompt_mode_w1:p1"), "blocked").unwrap();
     let rep_a1 = sb.run_with_stdin(&["reply", &ask_a1_id, "--json"], &db_env, "ANSWER_WEB_A1");
+    let _ = fs::remove_file(sb.mock_state.join("prompt_mode_w1:p1"));
     assert_eq!(rep_a1.status.code(), Some(0));
     let rep_a1_j: Value = serde_json::from_slice(&rep_a1.stdout).unwrap();
     assert_eq!(rep_a1_j["data"]["answer"], "answered");
