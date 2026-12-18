@@ -17,13 +17,11 @@
 //!   sessions, `daemon_stop`, and `selftest`).
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-#[cfg(unix)]
-use std::os::unix::io::AsRawFd;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -47,7 +45,13 @@ use crate::sys::{
 
 const HTTP_POLL_INTERVAL: Duration = Duration::from_millis(15);
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(2);
+const HTTP_REQUEST_READ_DEADLINE: Duration = Duration::from_secs(5);
 const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const HTTP_REJECT_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Independent ceiling on concurrent loopback HTTP connections so saturated/slow HTTP traffic
+/// always leaves at least `MAX_IPC_CONNECTIONS - MAX_HTTP_CONNECTIONS` (48) slots free for direct
+/// local IPC.
+const MAX_HTTP_CONNECTIONS: usize = 16;
 
 struct LoopbackHttpInner {
     state: Arc<DaemonState>,
@@ -55,6 +59,7 @@ struct LoopbackHttpInner {
     bound_addr: SocketAddr,
     bearer_token: String,
     daemon_log: PathBuf,
+    active_http_connections: AtomicUsize,
 }
 
 /// Active loopback-only HTTP network entry handle. Joined and cleaned up on daemon shutdown.
@@ -149,6 +154,7 @@ pub fn start_loopback_http_server(
         bound_addr,
         bearer_token,
         daemon_log,
+        active_http_connections: AtomicUsize::new(0),
     });
 
     let loop_inner = Arc::clone(&inner);
@@ -171,6 +177,129 @@ pub fn start_loopback_http_server(
     }))
 }
 
+fn try_acquire_slot(counter: &AtomicUsize, cap: usize) -> bool {
+    let mut cur = counter.load(Ordering::SeqCst);
+    loop {
+        if cur >= cap {
+            return false;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+fn acquire_http_and_global_slots(
+    http: &AtomicUsize,
+    http_cap: usize,
+    global: &AtomicUsize,
+    global_cap: usize,
+) -> bool {
+    // Enforce independent HTTP cap (16) first so saturated HTTP traffic never consumes the
+    // 48+ direct IPC slots reserved inside the global 64-connection ceiling.
+    if !try_acquire_slot(http, http_cap) {
+        return false;
+    }
+    if !try_acquire_slot(global, global_cap) {
+        http.fetch_sub(1, Ordering::SeqCst);
+        return false;
+    }
+    true
+}
+
+struct HttpConnectionPermit {
+    http_counter: Arc<LoopbackHttpInner>,
+}
+
+impl HttpConnectionPermit {
+    fn try_acquire(inner: &Arc<LoopbackHttpInner>) -> Option<Self> {
+        if !acquire_http_and_global_slots(
+            &inner.active_http_connections,
+            MAX_HTTP_CONNECTIONS,
+            &inner.state.active_connections,
+            MAX_IPC_CONNECTIONS,
+        ) {
+            return None;
+        }
+        Some(Self {
+            http_counter: Arc::clone(inner),
+        })
+    }
+}
+
+impl Drop for HttpConnectionPermit {
+    fn drop(&mut self) {
+        self.http_counter
+            .state
+            .active_connections
+            .fetch_sub(1, Ordering::SeqCst);
+        self.http_counter
+            .active_http_connections
+            .fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct DeadlineReader {
+    stream: TcpStream,
+    deadline: Instant,
+    io_timeout: Duration,
+}
+
+impl DeadlineReader {
+    fn new(stream: TcpStream, deadline: Instant, io_timeout: Duration) -> Self {
+        Self {
+            stream,
+            deadline,
+            io_timeout,
+        }
+    }
+
+    fn into_inner(self) -> TcpStream {
+        self.stream
+    }
+}
+
+impl Read for DeadlineReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "HTTP request read deadline exceeded",
+            ));
+        }
+        // Clamp minimum OS socket timeout to 1 ms so platforms that convert sub-millisecond
+        // durations to 0 (Windows Winsock `SO_RCVTIMEO`) never treat it as infinite.
+        let slice_timeout = remaining.min(self.io_timeout).max(Duration::from_millis(1));
+        self.stream.set_read_timeout(Some(slice_timeout))?;
+        match self.stream.read(buf) {
+            Ok(n) => Ok(n),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                Err(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    if Instant::now() >= self.deadline {
+                        "HTTP request read deadline exceeded"
+                    } else {
+                        "HTTP request read timed out"
+                    },
+                ))
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+fn finish_rejected_http_stream(stream: &mut TcpStream) {
+    // Send a clean TCP FIN for the error response and drain any already-queued client request
+    // bytes non-blocking so `close()` does not emit a TCP RST that truncates the 403/408/503 body.
+    let _ = stream.shutdown(Shutdown::Write);
+    if stream.set_nonblocking(true).is_ok() {
+        let mut drain = [0u8; 4096];
+        let _ = stream.read(&mut drain);
+    }
+}
+
 fn run_http_accept_loop(listener: TcpListener, inner: Arc<LoopbackHttpInner>) {
     while !inner.state.is_stopping() {
         match listener.accept() {
@@ -181,30 +310,32 @@ fn run_http_accept_loop(listener: TcpListener, inner: Arc<LoopbackHttpInner>) {
                         "non-loopback peer address rejected",
                     )
                     .with_stage("loopback_http");
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_write_timeout(Some(HTTP_REJECT_WRITE_TIMEOUT));
                     let _ = send_http_error(&mut stream, 403, "Forbidden", &err);
+                    finish_rejected_http_stream(&mut stream);
                     continue;
                 }
-                let prev = inner.state.active_connections.fetch_add(1, Ordering::SeqCst);
-                if prev >= MAX_IPC_CONNECTIONS {
-                    inner.state.active_connections.fetch_sub(1, Ordering::SeqCst);
+                let Some(permit) = HttpConnectionPermit::try_acquire(&inner) else {
                     let err = PatmatError::new(
                         ErrorCode::Busy,
-                        "daemon connection capacity exhausted; retry shortly",
+                        "daemon HTTP connection capacity exhausted; retry shortly",
                     )
                     .with_stage("loopback_http");
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_write_timeout(Some(HTTP_REJECT_WRITE_TIMEOUT));
                     let _ = send_http_error(&mut stream, 503, "Service Unavailable", &err);
+                    finish_rejected_http_stream(&mut stream);
                     continue;
-                }
+                };
                 let worker_inner = Arc::clone(&inner);
-                if thread::Builder::new()
+                // If thread spawn fails, the closure (and its owned `permit`) is dropped
+                // immediately, releasing both the HTTP and global connection counters.
+                let _ = thread::Builder::new()
                     .name("http-worker".into())
-                    .spawn(move || handle_http_connection(worker_inner, stream))
-                    .is_err()
-                {
-                    inner.state.active_connections.fetch_sub(1, Ordering::SeqCst);
-                }
+                    .spawn(move || handle_http_connection(worker_inner, stream, permit));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 thread::sleep(HTTP_POLL_INTERVAL);
             }
             Err(_) => {
@@ -214,38 +345,30 @@ fn run_http_accept_loop(listener: TcpListener, inner: Arc<LoopbackHttpInner>) {
     }
 }
 
-struct HttpWorkerGuard {
-    state: Arc<DaemonState>,
-}
-impl Drop for HttpWorkerGuard {
-    fn drop(&mut self) {
-        self.state.active_connections.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-fn handle_http_connection(inner: Arc<LoopbackHttpInner>, stream: TcpStream) {
-    let _guard = HttpWorkerGuard {
-        state: Arc::clone(&inner.state),
-    };
+fn handle_http_connection(
+    inner: Arc<LoopbackHttpInner>,
+    stream: TcpStream,
+    permit: HttpConnectionPermit,
+) {
+    let _permit = permit;
     let start = Instant::now();
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(HTTP_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(HTTP_WRITE_TIMEOUT));
 
     let Ok(mut writer) = stream.try_clone() else {
         return;
     };
-    #[cfg(unix)]
-    let stream_fd = stream.as_raw_fd();
-    #[cfg(windows)]
-    let stream_fd: crate::sys::RawIpcHandle = 0;
-    let mut reader = BufReader::new(stream);
+    let read_deadline = Instant::now() + HTTP_REQUEST_READ_DEADLINE;
+    let mut reader = BufReader::new(DeadlineReader::new(stream, read_deadline, HTTP_IO_TIMEOUT));
 
-    // 1. Read HTTP request line and headers with strict byte & line limits (blocks header floods).
+    // 1. Read HTTP request line and headers with strict byte, line, and absolute deadline limits.
     let (request_line, headers) = match read_bounded_http_head(&mut reader) {
         Ok(parsed) => parsed,
         Err((status, reason, err)) => {
             let _ = send_http_error(&mut writer, status, reason, &err);
+            if status == 408 {
+                finish_rejected_http_stream(&mut writer);
+            }
             log_http_outcome(&inner, "http_head", Some(err.code.as_str()), start, 0);
             return;
         }
@@ -447,16 +570,24 @@ fn handle_http_connection(inner: Arc<LoopbackHttpInner>, stream: TcpStream) {
     }
 
     let mut body = vec![0u8; content_len];
-    if reader.read_exact(&mut body).is_err() {
-        let err = PatmatError::new(
-            ErrorCode::IpcError,
-            "truncated or timed-out HTTP request body",
-        )
-        .with_stage("loopback_http");
-        let _ = send_http_error(&mut writer, 400, "Bad Request", &err);
+    if let Err(io_err) = reader.read_exact(&mut body) {
+        let (status, reason, msg) = if io_err.kind() == ErrorKind::TimedOut {
+            (408, "Request Timeout", "timed out reading HTTP request body")
+        } else {
+            (400, "Bad Request", "truncated HTTP request body")
+        };
+        let err = PatmatError::new(ErrorCode::IpcError, msg).with_stage("loopback_http");
+        let _ = send_http_error(&mut writer, status, reason, &err);
+        finish_rejected_http_stream(&mut writer);
         log_http_outcome(&inner, "http_body", Some(err.code.as_str()), start, 0);
         return;
     }
+
+    // Request head + body read completed within `HTTP_REQUEST_READ_DEADLINE`. Unwrap the raw
+    // `TcpStream` and clear the tight read slice timeout so legitimate `get_result(wait_seconds)`
+    // long-polling is NEVER truncated by the request read deadline.
+    let stream = reader.into_inner().into_inner();
+    let _ = stream.set_read_timeout(None);
 
     let rpc_req = match parse_request(&body) {
         Ok(r) => r,
@@ -486,7 +617,7 @@ fn handle_http_connection(inner: Arc<LoopbackHttpInner>, stream: TcpStream) {
     };
 
     let method_name = rpc_req.method.clone();
-    let disconnect = PeerDisconnectProbe::SocketFd(stream_fd);
+    let disconnect = PeerDisconnectProbe::TcpStream(Arc::new(stream));
     #[cfg(unix)]
     let gid = unsafe { libc::getegid() };
     #[cfg(not(unix))]
@@ -540,8 +671,15 @@ fn handle_http_connection(inner: Arc<LoopbackHttpInner>, stream: TcpStream) {
 type HttpHead = (String, Vec<(String, String)>);
 type HttpReject = (u16, &'static str, PatmatError);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LineReadError {
+    TooLarge,
+    TimedOut,
+    Io,
+}
+
 #[allow(clippy::result_large_err)]
-fn read_bounded_http_head(reader: &mut BufReader<TcpStream>) -> Result<HttpHead, HttpReject> {
+fn read_bounded_http_head(reader: &mut impl BufRead) -> Result<HttpHead, HttpReject> {
     let mut total_bytes = 0usize;
     let mut lines: Vec<String> = Vec::new();
     let mut buf = Vec::new();
@@ -549,28 +687,34 @@ fn read_bounded_http_head(reader: &mut BufReader<TcpStream>) -> Result<HttpHead,
     loop {
         buf.clear();
         let n = read_line_capped(reader, &mut buf, MAX_NETWORK_HEADER_BYTES - total_bytes)
-            .map_err(|too_large| {
-                if too_large {
-                    (
-                        431,
-                        "Request Header Fields Too Large",
-                        PatmatError::new(
-                            ErrorCode::MessageTooLarge,
-                            format!("HTTP headers exceed {MAX_NETWORK_HEADER_BYTES} bytes"),
-                        )
-                        .with_stage("loopback_http"),
+            .map_err(|err_kind| match err_kind {
+                LineReadError::TooLarge => (
+                    431,
+                    "Request Header Fields Too Large",
+                    PatmatError::new(
+                        ErrorCode::MessageTooLarge,
+                        format!("HTTP headers exceed {MAX_NETWORK_HEADER_BYTES} bytes"),
                     )
-                } else {
-                    (
-                        400,
-                        "Bad Request",
-                        PatmatError::new(
-                            ErrorCode::IpcError,
-                            "failed reading HTTP request headers",
-                        )
-                        .with_stage("loopback_http"),
+                    .with_stage("loopback_http"),
+                ),
+                LineReadError::TimedOut => (
+                    408,
+                    "Request Timeout",
+                    PatmatError::new(
+                        ErrorCode::IpcError,
+                        "timed out reading HTTP request headers",
                     )
-                }
+                    .with_stage("loopback_http"),
+                ),
+                LineReadError::Io => (
+                    400,
+                    "Bad Request",
+                    PatmatError::new(
+                        ErrorCode::IpcError,
+                        "failed reading HTTP request headers",
+                    )
+                    .with_stage("loopback_http"),
+                ),
             })?;
         if n == 0 {
             return Err((
@@ -634,18 +778,18 @@ fn read_bounded_http_head(reader: &mut BufReader<TcpStream>) -> Result<HttpHead,
 }
 
 /// Read a single LF-terminated line without exceeding `remaining_budget` bytes.
-/// Returns `Err(true)` when budget is exceeded, `Err(false)` on I/O error.
 fn read_line_capped(
     reader: &mut impl BufRead,
     out: &mut Vec<u8>,
     remaining_budget: usize,
-) -> Result<usize, bool> {
+) -> Result<usize, LineReadError> {
     let mut count = 0usize;
     loop {
         let avail = match reader.fill_buf() {
             Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return Err(false),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::TimedOut => return Err(LineReadError::TimedOut),
+            Err(_) => return Err(LineReadError::Io),
         };
         if avail.is_empty() {
             return Ok(count);
@@ -653,7 +797,7 @@ fn read_line_capped(
         if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
             let take = pos + 1;
             if count + take > remaining_budget {
-                return Err(true);
+                return Err(LineReadError::TooLarge);
             }
             out.extend_from_slice(&avail[..take]);
             reader.consume(take);
@@ -661,7 +805,7 @@ fn read_line_capped(
         }
         let n = avail.len();
         if count + n > remaining_budget {
-            return Err(true);
+            return Err(LineReadError::TooLarge);
         }
         out.extend_from_slice(avail);
         reader.consume(n);
@@ -690,8 +834,10 @@ fn send_http_rpc_response(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    writer.write_all(head.as_bytes())?;
-    writer.write_all(&body)?;
+    let mut frame = Vec::with_capacity(head.len() + body.len());
+    frame.extend_from_slice(head.as_bytes());
+    frame.extend_from_slice(&body);
+    writer.write_all(&frame)?;
     writer.flush()
 }
 
@@ -717,4 +863,121 @@ fn log_http_outcome(
             byte_count: Some(byte_count),
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn try_acquire_slot_enforces_http_and_global_bounds_cleanly() {
+        let http = AtomicUsize::new(0);
+        let global = AtomicUsize::new(0);
+
+        // Acquire all 16 HTTP slots -> leaves 48 direct IPC slots inside global 64.
+        for _ in 0..MAX_HTTP_CONNECTIONS {
+            assert!(try_acquire_slot(&http, MAX_HTTP_CONNECTIONS));
+            assert!(try_acquire_slot(&global, MAX_IPC_CONNECTIONS));
+        }
+        assert_eq!(http.load(Ordering::SeqCst), MAX_HTTP_CONNECTIONS);
+        assert_eq!(global.load(Ordering::SeqCst), MAX_HTTP_CONNECTIONS);
+        assert!(!try_acquire_slot(&http, MAX_HTTP_CONNECTIONS));
+        assert!(MAX_IPC_CONNECTIONS - global.load(Ordering::SeqCst) >= 48);
+
+        // Direct IPC can still claim all 48 remaining slots while HTTP is saturated.
+        for _ in 0..(MAX_IPC_CONNECTIONS - MAX_HTTP_CONNECTIONS) {
+            assert!(try_acquire_slot(&global, MAX_IPC_CONNECTIONS));
+        }
+        assert_eq!(global.load(Ordering::SeqCst), MAX_IPC_CONNECTIONS);
+        assert!(!try_acquire_slot(&global, MAX_IPC_CONNECTIONS));
+
+        // If global capacity is already full while HTTP has slots, HTTP acquisition rolls back.
+        let http2 = AtomicUsize::new(0);
+        let full_global = AtomicUsize::new(MAX_IPC_CONNECTIONS);
+        assert!(!acquire_http_and_global_slots(
+            &http2,
+            MAX_HTTP_CONNECTIONS,
+            &full_global,
+            MAX_IPC_CONNECTIONS
+        ));
+        assert_eq!(
+            http2.load(Ordering::SeqCst),
+            0,
+            "failed global acquisition must roll back HTTP slot count"
+        );
+    }
+
+    #[test]
+    fn deadline_reader_bounds_slowloris_headers_and_body_with_timed_out() {
+        // 1. Slowloris header trickle (1 byte every 60ms beats 120ms io_timeout, exceeds 220ms deadline).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_thread = thread::spawn(move || {
+            let mut client = TcpStream::connect(addr).unwrap();
+            for &b in b"POST /rpc HTTP/1.1\r\nHost: 127.0.0.1\r\n" {
+                if client.write_all(&[b]).is_err() {
+                    break;
+                }
+                let _ = client.flush();
+                thread::sleep(Duration::from_millis(60));
+            }
+        });
+        let (server, _) = listener.accept().unwrap();
+        let t0 = Instant::now();
+        let mut reader = BufReader::new(DeadlineReader::new(
+            server,
+            Instant::now() + Duration::from_millis(220),
+            Duration::from_millis(120),
+        ));
+        let (status, _, _) = read_bounded_http_head(&mut reader).unwrap_err();
+        let elapsed = t0.elapsed();
+        assert_eq!(status, 408, "slowloris header trickle must return HTTP 408");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "absolute deadline must bound slowloris headers promptly, took {elapsed:?}"
+        );
+        drop(reader);
+        let _ = client_thread.join();
+
+        // 2. Slowloris body trickle across headers + body sharing the same absolute deadline.
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let client_thread2 = thread::spawn(move || {
+            let mut client = TcpStream::connect(addr2).unwrap();
+            let head = b"POST /rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 32\r\n\r\n";
+            client.write_all(head).unwrap();
+            let _ = client.flush();
+            for _ in 0..32 {
+                if client.write_all(b"a").is_err() {
+                    break;
+                }
+                let _ = client.flush();
+                thread::sleep(Duration::from_millis(60));
+            }
+        });
+        let (server2, _) = listener2.accept().unwrap();
+        let t1 = Instant::now();
+        let mut reader2 = BufReader::new(DeadlineReader::new(
+            server2,
+            Instant::now() + Duration::from_millis(220),
+            Duration::from_millis(120),
+        ));
+        let (req_line, headers) = read_bounded_http_head(&mut reader2).unwrap();
+        assert_eq!(req_line, "POST /rpc HTTP/1.1");
+        assert!(headers.iter().any(|(k, v)| k == "content-length" && v == "32"));
+        let mut body = vec![0u8; 32];
+        let body_err = reader2.read_exact(&mut body).unwrap_err();
+        let elapsed2 = t1.elapsed();
+        assert_eq!(
+            body_err.kind(),
+            ErrorKind::TimedOut,
+            "slowloris body trickle must fail with TimedOut"
+        );
+        assert!(
+            elapsed2 < Duration::from_secs(2),
+            "absolute deadline must bound slowloris body promptly, took {elapsed2:?}"
+        );
+        drop(reader2);
+        let _ = client_thread2.join();
+    }
 }

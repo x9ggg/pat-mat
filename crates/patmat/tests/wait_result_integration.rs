@@ -2343,3 +2343,169 @@ fn issue40_wait_wakes_immediately_on_cancel_replace_and_tell_wait() {
     thread::sleep(Duration::from_millis(200));
     assert_eq!(sb.deliveries().len(), 0);
 }
+
+#[test]
+fn fix16_mcp_stdout_close_cancels_inflight_wait_while_stdin_eof_open_stdout_drains() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    seed_three_herdr_agents(&sb);
+    assert!(
+        sb.run_no_stdin(&["daemon", "start", "--json"], &[])
+            .status
+            .success()
+    );
+    let web_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+    let db_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")];
+
+    let ask1_out = sb.run_with_stdin(
+        &["ask", "db", "-s", "Fix16StdinEofDrain", "--json"],
+        &web_env,
+        "Drain with open stdout",
+    );
+    assert!(ask1_out.status.success());
+    let ask1_id = serde_json::from_slice::<Value>(&ask1_out.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let ask2_out = sb.run_with_stdin(
+        &["ask", "db", "-s", "Fix16StdoutClose", "--json"],
+        &web_env,
+        "Cancel waiter on broken stdout sink",
+    );
+    assert!(ask2_out.status.success());
+    let ask2_id = serde_json::from_slice::<Value>(&ask2_out.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Clean stdin EOF with stdout STILL open (like `printf '...' | patmat mcp`) MUST preserve
+    //    the in-flight wait and emit the answer once the reply arrives.
+    {
+        let mut mcp = sb
+            .cmd(&["mcp"])
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w1:p1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let mut stdin = mcp.stdin.take().unwrap();
+            writeln!(
+                stdin,
+                "{}",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "get_result",
+                        "arguments": { "id": ask1_id, "wait_seconds": 10 }
+                    }
+                })
+            )
+            .unwrap();
+            stdin.flush().unwrap();
+            // Drop stdin immediately (EOF) while keeping stdout open!
+        }
+
+        assert!(
+            sb.wait_for_waiters(1, Duration::from_secs(6)),
+            "piped stdin-EOF wait with open stdout must register waiter"
+        );
+        thread::sleep(Duration::from_millis(150));
+        assert!(
+            mcp.try_wait().unwrap().is_none(),
+            "MCP process must NOT exit before draining in-flight wait while stdout is still open"
+        );
+
+        assert!(
+            sb.run_with_stdin(&["reply", &ask1_id], &db_env, "Drained reply over open stdout")
+                .status
+                .success()
+        );
+        let out = mcp.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let resp: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(resp["id"], 1);
+        assert_eq!(resp["result"]["isError"], false);
+        assert_eq!(
+            resp["result"]["structuredContent"]["data"]["reply"]["body"],
+            "Drained reply over open stdout"
+        );
+        assert!(sb.wait_for_waiters(0, Duration::from_secs(4)));
+    }
+
+    // 2. Closed stdout pipe + real sink write failure MUST cancel in-flight waits immediately
+    //    without cancelling the underlying ask.
+    {
+        let mut mcp = sb
+            .cmd(&["mcp"])
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w1:p1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = mcp.stdin.take().unwrap();
+        let stdout = mcp.stdout.take().unwrap();
+
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_result",
+                    "arguments": { "id": ask2_id, "wait_seconds": 30 }
+                }
+            })
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        assert!(
+            sb.wait_for_waiters(1, Duration::from_secs(6)),
+            "expected active waiter before closing stdout"
+        );
+
+        // Close client's stdout read-end and send a `ping` to trigger a real `StdoutSink` write
+        // failure (BrokenPipe), which must cancel all in-flight waits immediately.
+        let t_close = Instant::now();
+        drop(stdout);
+        let _ = writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": 11, "method": "ping"}));
+        let _ = stdin.flush();
+        drop(stdin);
+
+        assert!(
+            sb.wait_for_waiters(0, Duration::from_secs(5)),
+            "broken MCP stdout sink must cancel in-flight wait and release daemon waiter promptly"
+        );
+        let status = mcp.wait().unwrap();
+        assert!(status.success());
+        assert!(
+            t_close.elapsed() < Duration::from_secs(6),
+            "MCP must exit promptly after stdout sink failure instead of waiting 30s, took {:?}",
+            t_close.elapsed()
+        );
+    }
+
+    // Underlying ask2 MUST remain open and accept a late reply cleanly!
+    assert!(
+        sb.run_with_stdin(&["reply", &ask2_id], &db_env, "Late reply after MCP stdout close")
+            .status
+            .success()
+    );
+    let q2 = sb.run_no_stdin(&["result", &ask2_id, "--json"], &web_env);
+    assert_eq!(q2.status.code(), Some(0));
+    let q2j: Value = serde_json::from_slice(&q2.stdout).unwrap();
+    assert_eq!(q2j["data"]["answer"], "answered");
+    assert_eq!(
+        q2j["data"]["reply"]["body"],
+        "Late reply after MCP stdout close"
+    );
+}

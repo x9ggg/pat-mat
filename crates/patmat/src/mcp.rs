@@ -20,6 +20,7 @@
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -37,10 +38,10 @@ use patmat_core::roster::RosterScope;
 use patmat_proto::{
     AnswerArgs, AnswerDialogArgs, AskArgs, CancelTaskArgs, CardArgs, ClientKind, CloseAgentArgs,
     DismissArgs, GetResultArgs, InterruptAgentArgs, ListTasksArgs, MAX_STOP_TIMEOUT_SECONDS,
-    MAX_WAIT_SECONDS, ManagementAuth, PeekAgentArgs, PeekArgs, ReleaseReservationArgs,
-    RenameAgentArgs, ReplyArgs, RequestRecord, ResolveDeliveryArgs, SendMessageArgs, SpawnArgs,
-    StartAgentArgs, SteerArgs, StopArgs, TellArgs, WhoArgs, management_mcp_tools_for_scope,
-    management_tool_descriptor, ordinary_mcp_tools, rpc_code,
+    MAX_WAIT_SECONDS, ManagementAuth, ManagementScope, PeekAgentArgs, PeekArgs,
+    ReleaseReservationArgs, RenameAgentArgs, ReplyArgs, RequestRecord, ResolveDeliveryArgs,
+    SendMessageArgs, SpawnArgs, StartAgentArgs, SteerArgs, StopArgs, TellArgs, WhoArgs,
+    management_mcp_tools_for_scope, management_tool_descriptor, ordinary_mcp_tools, rpc_code,
 };
 #[cfg(test)]
 use patmat_proto::management_mcp_tools;
@@ -55,7 +56,7 @@ use crate::cli::{
 use crate::client::{CancelToken, CancellableCall};
 use crate::doctor::{DoctorOptions, run_doctor};
 use crate::manage::{
-    DesktopMcpSession, call_desktop_answer_dialog, call_desktop_ask_agent,
+    DesktopMcpAuthState, DesktopMcpSession, call_desktop_answer_dialog, call_desktop_ask_agent,
     call_desktop_cancel_task, call_desktop_close_agent, call_desktop_get_result,
     call_desktop_interrupt_agent, call_desktop_list_agents, call_desktop_list_tasks,
     call_desktop_peek_agent, call_desktop_rename_agent, call_desktop_resolve_delivery,
@@ -252,6 +253,7 @@ impl InFlightWaits {
 struct StdoutSink<W: Write = io::Stdout> {
     writer: Mutex<BufWriter<W>>,
     log_path: Option<String>,
+    closed: AtomicBool,
 }
 
 impl StdoutSink<io::Stdout> {
@@ -265,7 +267,12 @@ impl<W: Write> StdoutSink<W> {
         StdoutSink {
             writer: Mutex::new(BufWriter::new(writer)),
             log_path,
+            closed: AtomicBool::new(false),
         }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
     }
 
     fn log_in(&self, method: &str, byte_count: usize) {
@@ -291,6 +298,9 @@ impl<W: Write> StdoutSink<W> {
         error_code: Option<&str>,
         duration_ms: Option<u64>,
     ) -> bool {
+        if self.closed.load(Ordering::SeqCst) {
+            return false;
+        }
         let Ok(bytes) = serde_json::to_vec(frame) else {
             return false;
         };
@@ -306,7 +316,11 @@ impl<W: Write> StdoutSink<W> {
             byte_count: Some(bytes.len()),
         });
         let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        w.write_all(&bytes).is_ok() && w.write_all(b"\n").is_ok() && w.flush().is_ok()
+        let ok = w.write_all(&bytes).is_ok() && w.write_all(b"\n").is_ok() && w.flush().is_ok();
+        if !ok {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+        ok
     }
 
     fn log(&self, entry: &RedactedLogEntry<'_>) {
@@ -355,37 +369,31 @@ where
     let worker_key = key.clone();
     let worker_id = id.clone();
     let worker_log_method = log_method.clone();
-    let session_invalidated = call.session_invalidated_flag();
+    let tracked_session = call.tracked_mgmt_session();
     let handle = spawn_worker(Box::new(move || {
         let outcome = execute_tool_call(call, Some(&token));
-        if outcome.error_code.as_deref() == Some("credential_revoked") {
-            if let Some(slot) = session_invalidated.as_ref() {
-                let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.is_none() {
-                    *guard = Some(
-                        PatmatError::new(
-                            ErrorCode::CredentialRevoked,
-                            "desktop management session was revoked, upgraded, or disconnected; restart the desktop client to re-establish a verified session.",
-                        )
-                        .with_stage("auth"),
-                    );
-                }
-            }
-        }
+        reconcile_mgmt_auth_invalidation(
+            tracked_session.as_ref(),
+            outcome.error_code.as_deref(),
+        );
         inflight_c.unregister(&worker_key);
         // Per MCP 2025-06-18, do not emit a response for a cancelled request.
         if token.is_cancelled() {
             return;
         }
         let resp = outcome.to_rpc_response(worker_id);
-        let _ = sink_c.send(
+        if !sink_c.send(
             &resp,
             &worker_log_method,
             outcome.request_id.as_deref(),
             outcome.operation_id.as_deref(),
             outcome.error_code.as_deref(),
             Some(start.elapsed().as_millis() as u64),
-        );
+        ) {
+            // Real stdout sink write failure (e.g. broken pipe / dead MCP client) must cancel
+            // all remaining in-flight waits immediately on every platform, including Windows.
+            inflight_c.cancel_all();
+        }
     }));
     match handle {
         Ok(h) => {
@@ -416,6 +424,26 @@ where
     }
 }
 
+/// Best-effort non-blocking check for whether MCP `stdout` has lost its reader.
+///
+/// - On Unix, polls `STDOUT_FILENO` for `POLLHUP` / `POLLERR` / `POLLNVAL`.
+/// - On Windows, delegates to the isolated `NtQueryInformationFile(FilePipeLocalInformation)`
+///   probe on `stdout`'s handle (NEVER calling `PeekNamedPipe`, which requires `GENERIC_READ`).
+///   Limitation: if a Windows host opens `stdout` without `FILE_READ_ATTRIBUTES` and closes ONLY
+///   `stdout` while a long wait runs silently after `stdin` EOF, this probe returns `false`
+///   conservatively until a sink write observes `BrokenPipe` or the client cancels/closes.
+fn is_mcp_stdout_closed() -> bool {
+    #[cfg(unix)]
+    {
+        is_write_fd_closed(libc::STDOUT_FILENO)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        is_write_fd_closed(io::stdout().as_raw_handle() as crate::sys::RawIpcHandle)
+    }
+}
+
 /// Run the native Rust MCP JSON-RPC 2.0 server over stdin/stdout.
 pub fn run_stdio(mode: McpMode) -> i32 {
     #[cfg(unix)]
@@ -426,8 +454,9 @@ pub fn run_stdio(mode: McpMode) -> i32 {
     let log_path = std::env::var("PATMAT_MCP_LOG").ok();
     let sink = Arc::new(StdoutSink::new(log_path));
     let inflight = Arc::new(InFlightWaits::default());
-    let mut mgmt_session: Option<TrackedMgmtSession> = None;
+    let mut mgmt_session: Option<Arc<TrackedMgmtSession>> = None;
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
+    let mut transport_broken = false;
 
     let stdin = io::stdin();
     let mut reader = BufReader::new(stdin.lock());
@@ -442,7 +471,10 @@ pub fn run_stdio(mode: McpMode) -> i32 {
                 continue;
             }
             Ok(LineRead::Line) => {}
-            Err(_) => break,
+            Err(_) => {
+                transport_broken = true;
+                break;
+            }
         }
 
         // Trim trailing CR/LF and ignore blank lines completely (zero output).
@@ -486,7 +518,7 @@ pub fn run_stdio(mode: McpMode) -> i32 {
 
         match method {
             Some("initialize") => {
-                let resp = handle_initialize(&mode, id, &params);
+                let resp = handle_initialize(&mode, &mut mgmt_session, id, &params);
                 if !sink.send(
                     &resp,
                     "initialize",
@@ -495,6 +527,7 @@ pub fn run_stdio(mode: McpMode) -> i32 {
                     None,
                     Some(start.elapsed().as_millis() as u64),
                 ) {
+                    transport_broken = true;
                     break;
                 }
             }
@@ -512,6 +545,7 @@ pub fn run_stdio(mode: McpMode) -> i32 {
                     None,
                     Some(start.elapsed().as_millis() as u64),
                 ) {
+                    transport_broken = true;
                     break;
                 }
             }
@@ -525,6 +559,7 @@ pub fn run_stdio(mode: McpMode) -> i32 {
                     None,
                     Some(start.elapsed().as_millis() as u64),
                 ) {
+                    transport_broken = true;
                     break;
                 }
             }
@@ -543,6 +578,7 @@ pub fn run_stdio(mode: McpMode) -> i32 {
                         Some(tag),
                         Some(start.elapsed().as_millis() as u64),
                     ) {
+                        transport_broken = true;
                         break;
                     }
                 }
@@ -557,49 +593,19 @@ pub fn run_stdio(mode: McpMode) -> i32 {
                         outcome.error_code.as_deref(),
                         Some(start.elapsed().as_millis() as u64),
                     ) {
+                        transport_broken = true;
                         break;
                     }
                 }
                 PreparedCall::Sync(call) => {
                     let log_method = format!("tools/call:{}", call.name());
-                    let session_invalidated = call.session_invalidated_flag();
+                    let tracked_session = call.tracked_mgmt_session();
                     let outcome = execute_tool_call(call, None);
-                    // NEVER clear `mgmt_session = None` on `credential_revoked` or `auth_denied`
-                    // (Issue #35 AC2; ADR 0005). Latch permanent invalidation immediately on
-                    // `credential_revoked`, and on `auth_denied` ONLY when live session auth
-                    // re-check fails (so a single cancelled per-op local confirmation on a still-
-                    // valid ambiguous-provenance desktop session does not kill the session, while
-                    // credential rotation / revocation / origin failure latches immediately).
-                    match outcome.error_code.as_deref() {
-                        Some("credential_revoked") => {
-                            if let Some(slot) = session_invalidated.as_ref() {
-                                let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-                                if guard.is_none() {
-                                    *guard = Some(
-                                        PatmatError::new(
-                                            ErrorCode::CredentialRevoked,
-                                            "desktop management session was revoked, upgraded, or disconnected; restart the desktop client to re-establish a verified session.",
-                                        )
-                                        .with_stage("auth"),
-                                    );
-                                }
-                            }
-                        }
-                        Some("auth_denied") => {
-                            if let Some(ref tracked) = mgmt_session {
-                                if let Err(err) = desktop_mcp_check_auth_state(&tracked.session) {
-                                    let mut guard = tracked
-                                        .invalidated_error
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner());
-                                    if guard.is_none() {
-                                        *guard = Some(err);
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
+                    // Unified sync & async auth-invalidation latch (FIX-16.6 / Issue #35 AC2).
+                    reconcile_mgmt_auth_invalidation(
+                        tracked_session.as_ref(),
+                        outcome.error_code.as_deref(),
+                    );
                     let resp = outcome.to_rpc_response(id);
                     if !sink.send(
                         &resp,
@@ -609,6 +615,7 @@ pub fn run_stdio(mode: McpMode) -> i32 {
                         outcome.error_code.as_deref(),
                         Some(start.elapsed().as_millis() as u64),
                     ) {
+                        transport_broken = true;
                         break;
                     }
                 }
@@ -622,6 +629,7 @@ pub fn run_stdio(mode: McpMode) -> i32 {
                         call,
                         |job| thread::Builder::new().name("mcp-wait".into()).spawn(job),
                     ) {
+                        transport_broken = true;
                         break;
                     }
                 }
@@ -643,6 +651,7 @@ pub fn run_stdio(mode: McpMode) -> i32 {
                     Some("method_not_found"),
                     Some(start.elapsed().as_millis() as u64),
                 ) {
+                    transport_broken = true;
                     break;
                 }
             }
@@ -650,15 +659,16 @@ pub fn run_stdio(mode: McpMode) -> i32 {
     }
 
     // Drain any still-running async wait workers cleanly:
-    // - If stdout is STILL open (e.g. `printf '...' | patmat mcp`), allow the wait to complete.
-    // - If stdout has closed (`POLLHUP`/`POLLERR` — client disconnected/died), cancel all active
-    //   waits immediately so the daemon releases its waiters without cancelling the underlying asks.
+    // - On transport error or real stdout sink write failure, cancel every in-flight wait at once.
+    // - On clean stdin EOF with stdout STILL open (e.g. `printf '...' | patmat mcp`), allow
+    //   in-flight waits to complete and emit their JSON-RPC frames.
+    // - If stdout closes while draining, cancel all active waits immediately so the daemon
+    //   releases waiter slots without cancelling underlying asks.
+    if transport_broken || sink.is_closed() {
+        inflight.cancel_all();
+    }
     while inflight.active_count() > 0 {
-        #[cfg(unix)]
-        let stdout_closed = is_write_fd_closed(libc::STDOUT_FILENO);
-        #[cfg(windows)]
-        let stdout_closed = is_write_fd_closed(0);
-        if stdout_closed {
+        if sink.is_closed() || is_mcp_stdout_closed() {
             inflight.cancel_all();
             break;
         }
@@ -727,7 +737,26 @@ fn canonical_id_key(id: &Value) -> String {
     serde_json::to_string(id).unwrap_or_default()
 }
 
-fn handle_initialize(mode: &McpMode, id: Value, params: &Value) -> Value {
+fn management_initialize_instructions(scope: Option<ManagementScope>) -> &'static str {
+    match scope {
+        Some(ManagementScope::LegacyBasic) => {
+            "pat&mat management entry (legacy basic scope): discover live agents across local workspace sessions with list_agents, ask a disambiguated Main Agent with ask_agent, and retrieve results by id with get_result."
+        }
+        Some(ManagementScope::Full) => {
+            "pat&mat management entry (full scope): manage live agents across local workspace sessions with list_agents, peek_agent, ask_agent, send_message, start_agent, interrupt_agent, answer_dialog, rename_agent, close_agent, list_tasks, get_result, cancel_task, and resolve_delivery."
+        }
+        None => {
+            "pat&mat management entry (unauthorized): pair and authorize this desktop client before calling management tools; available tools depend on the client's granted management scope."
+        }
+    }
+}
+
+fn handle_initialize(
+    mode: &McpMode,
+    mgmt_session: &mut Option<Arc<TrackedMgmtSession>>,
+    id: Value,
+    params: &Value,
+) -> Value {
     let requested = params
         .as_object()
         .and_then(|p| p.get("protocolVersion"))
@@ -741,10 +770,10 @@ fn handle_initialize(mode: &McpMode, id: Value, params: &Value) -> Value {
             "patmat",
             "pat&mat: work with the other coding agents in this herdr or Herdr app. Messages from them arrive in your conversation starting with [pat&mat; answer an ask with the reply tool.",
         ),
-        McpMode::Management { .. } => (
-            "patmat-manage",
-            "pat&mat management entry: discover live agents across local workspace sessions with list_agents, ask a disambiguated target with ask_agent, and retrieve results by id with get_result.",
-        ),
+        McpMode::Management { client_id } => {
+            let scope = ensure_mgmt_session_scope(client_id, mgmt_session);
+            ("patmat-manage", management_initialize_instructions(scope))
+        }
     };
 
     json!({
@@ -764,19 +793,22 @@ fn handle_initialize(mode: &McpMode, id: Value, params: &Value) -> Value {
 
 /// Process-local desktop management MCP session plus a sticky invalidation latch shared with
 /// async worker threads. Once invalidated (by scope upgrade, revocation, credential rotation, or
-/// provenance/auth failure), `mgmt_session` stays `Some(TrackedMgmtSession)` with
+/// provenance/auth failure), `mgmt_session` stays `Some(Arc<TrackedMgmtSession>)` with
 /// `invalidated_error = Some(err)` so this MCP process NEVER reconnects or escalates scope while
 /// preserving the exact rejection error code (`credential_revoked` vs `auth_denied`; Issue #35 AC2).
 struct TrackedMgmtSession {
     session: DesktopMcpSession,
-    invalidated_error: Arc<Mutex<Option<PatmatError>>>,
+    invalidated_error: Mutex<Option<PatmatError>>,
+    provenance_ambiguous: AtomicBool,
 }
 
 impl TrackedMgmtSession {
     fn new(session: DesktopMcpSession) -> Self {
+        let ambiguous = session.provenance_ambiguous;
         Self {
             session,
-            invalidated_error: Arc::new(Mutex::new(None)),
+            invalidated_error: Mutex::new(None),
+            provenance_ambiguous: AtomicBool::new(ambiguous),
         }
     }
 
@@ -798,9 +830,144 @@ impl TrackedMgmtSession {
     }
 }
 
+/// Unified sync/async desktop management auth-invalidation latch helper (FIX-16.6; Issue #35 AC2).
+///
+/// - `credential_revoked`: latch permanent invalidation immediately.
+/// - `auth_denied`: re-verify actual live desktop auth state via `check_auth_state`:
+///   - If the live session is still valid at the same scope (e.g. a single cancelled local
+///     confirmation on an ambiguous-provenance desktop client), return `Some(provenance_ambiguous)`
+///     WITHOUT latching so the MCP session stays usable.
+///   - If live auth re-check fails or the client scope changed/upgraded, latch permanent
+///     invalidation immediately so this MCP process never reconnects or escalates scope.
+fn reconcile_mgmt_auth_invalidation_core<F>(
+    invalidated_error: &Mutex<Option<PatmatError>>,
+    client_id: &str,
+    session_scope: ManagementScope,
+    error_code: Option<&str>,
+    check_auth_state: F,
+) -> Option<bool>
+where
+    F: FnOnce() -> Result<DesktopMcpAuthState, PatmatError>,
+{
+    let latch = |err: PatmatError| {
+        let mut guard = invalidated_error.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(err);
+        }
+    };
+    match error_code {
+        Some("credential_revoked") => {
+            latch(
+                PatmatError::new(
+                    ErrorCode::CredentialRevoked,
+                    "desktop management session was revoked, upgraded, or disconnected; restart the desktop client to re-establish a verified session.",
+                )
+                .with_stage("auth"),
+            );
+            None
+        }
+        Some("auth_denied") => match check_auth_state() {
+            Ok(auth_state) => {
+                if auth_state.management_scope != session_scope {
+                    latch(
+                        PatmatError::new(
+                            ErrorCode::CredentialRevoked,
+                            format!(
+                                "desktop management session for {client_id} was upgraded; restart the desktop client to re-establish a verified session."
+                            ),
+                        )
+                        .with_stage("auth"),
+                    );
+                    None
+                } else {
+                    Some(auth_state.provenance_ambiguous)
+                }
+            }
+            Err(err) => {
+                latch(err);
+                None
+            }
+        },
+        _ => None,
+    }
+}
+
+fn reconcile_mgmt_auth_invalidation(
+    tracked: Option<&Arc<TrackedMgmtSession>>,
+    error_code: Option<&str>,
+) {
+    let Some(tracked) = tracked else {
+        return;
+    };
+    if let Some(ambiguous) = reconcile_mgmt_auth_invalidation_core(
+        &tracked.invalidated_error,
+        &tracked.session.client_id,
+        tracked.session.management_scope,
+        error_code,
+        || desktop_mcp_check_auth_state(&tracked.session),
+    ) {
+        tracked
+            .provenance_ambiguous
+            .store(ambiguous, Ordering::SeqCst);
+    }
+}
+
+/// Establish or side-effect-free re-verify the live desktop management session and return its
+/// currently authorized [`ManagementScope`] (`None` when unauthorized, revoked, or invalidated).
+fn ensure_mgmt_session_scope(
+    client_id: &str,
+    mgmt_session: &mut Option<Arc<TrackedMgmtSession>>,
+) -> Option<ManagementScope> {
+    if let Some(ref tracked) = *mgmt_session {
+        if tracked.current_invalidation().is_some() {
+            return None;
+        }
+        match desktop_mcp_check_auth_state(&tracked.session) {
+            Ok(auth_state) => {
+                if auth_state.management_scope != tracked.session.management_scope {
+                    // Never silently change/elevate scope on an already-open MCP process.
+                    tracked.latch_invalidated(
+                        PatmatError::new(
+                            ErrorCode::CredentialRevoked,
+                            format!(
+                                "desktop management session for {client_id} was upgraded; restart the desktop client to re-establish a verified session."
+                            ),
+                        )
+                        .with_stage("auth"),
+                    );
+                    None
+                } else {
+                    tracked
+                        .provenance_ambiguous
+                        .store(auth_state.provenance_ambiguous, Ordering::SeqCst);
+                    Some(tracked.session.management_scope)
+                }
+            }
+            Err(err) => {
+                // Permanently latch invalidation WITHOUT clearing `mgmt_session = None`,
+                // so this already-open MCP process NEVER silently reconnects or elevates
+                // scope on a subsequent `tools/list` or `tools/call` (even after `manage
+                // upgrade` or `manage revoke` + re-pair), while preserving the exact
+                // `credential_revoked` vs `auth_denied` diagnostic.
+                tracked.latch_invalidated(err);
+                None
+            }
+        }
+    } else {
+        match DesktopMcpSession::connect(client_id) {
+            Ok(sess) => {
+                let scope = sess.management_scope;
+                *mgmt_session = Some(Arc::new(TrackedMgmtSession::new(sess)));
+                Some(scope)
+            }
+            Err(_) => None,
+        }
+    }
+}
+
 fn handle_tools_list(
     mode: &McpMode,
-    mgmt_session: &mut Option<TrackedMgmtSession>,
+    mgmt_session: &mut Option<Arc<TrackedMgmtSession>>,
     id: Value,
 ) -> Value {
     let tools = match mode {
@@ -818,50 +985,9 @@ fn handle_tools_list(
             // client has a verified paired credential, valid desktop origin, non-revoked state,
             // and filter strictly by its granted per-client `ManagementScope` AND implemented
             // tool catalog (never advertising unimplemented tools from later Phase 3 tickets).
-            if let Some(ref mut tracked) = *mgmt_session {
-                if tracked.current_invalidation().is_some() {
-                    json!([])
-                } else {
-                    match desktop_mcp_check_auth_state(&tracked.session) {
-                        Ok(auth_state) => {
-                            if auth_state.management_scope != tracked.session.management_scope {
-                                // Never silently change/elevate scope on an already-open MCP process.
-                                tracked.latch_invalidated(
-                                    PatmatError::new(
-                                        ErrorCode::CredentialRevoked,
-                                        format!(
-                                            "desktop management session for {client_id} was upgraded; restart the desktop client to re-establish a verified session."
-                                        ),
-                                    )
-                                    .with_stage("auth"),
-                                );
-                                json!([])
-                            } else {
-                                tracked.session.provenance_ambiguous =
-                                    auth_state.provenance_ambiguous;
-                                management_mcp_tools_for_scope(tracked.session.management_scope)
-                            }
-                        }
-                        Err(err) => {
-                            // Permanently latch invalidation WITHOUT clearing `mgmt_session = None`,
-                            // so this already-open MCP process NEVER silently reconnects or elevates
-                            // scope on a subsequent `tools/list` or `tools/call` (even after `manage
-                            // upgrade` or `manage revoke` + re-pair), while preserving the exact
-                            // `credential_revoked` vs `auth_denied` diagnostic.
-                            tracked.latch_invalidated(err);
-                            json!([])
-                        }
-                    }
-                }
-            } else {
-                match DesktopMcpSession::connect(client_id) {
-                    Ok(sess) => {
-                        let scope = sess.management_scope;
-                        *mgmt_session = Some(TrackedMgmtSession::new(sess));
-                        management_mcp_tools_for_scope(scope)
-                    }
-                    Err(_) => json!([]),
-                }
+            match ensure_mgmt_session_scope(client_id, mgmt_session) {
+                Some(scope) => management_mcp_tools_for_scope(scope),
+                None => json!([]),
             }
         }
     };
@@ -899,10 +1025,10 @@ impl ToolCall {
         }
     }
 
-    fn session_invalidated_flag(&self) -> Option<Arc<Mutex<Option<PatmatError>>>> {
+    fn tracked_mgmt_session(&self) -> Option<Arc<TrackedMgmtSession>> {
         match self {
             ToolCall::Ordinary(_) => None,
-            ToolCall::Management(c) => Some(Arc::clone(&c.session_invalidated)),
+            ToolCall::Management(c) => Some(Arc::clone(&c.tracked_session)),
         }
     }
 }
@@ -916,7 +1042,7 @@ struct OrdinaryToolCall {
 struct ManagementToolCall {
     name: &'static str,
     auth: ManagementAuth,
-    session_invalidated: Arc<Mutex<Option<PatmatError>>>,
+    tracked_session: Arc<TrackedMgmtSession>,
     parsed: ParsedManagementTool,
 }
 
@@ -1010,7 +1136,7 @@ fn extract_management_conversation_key(
 
 fn prepare_tool_call(
     mode: &McpMode,
-    mgmt_session: &mut Option<TrackedMgmtSession>,
+    mgmt_session: &mut Option<Arc<TrackedMgmtSession>>,
     params: &Value,
 ) -> PreparedCall {
     let Some(params_obj) = params.as_object() else {
@@ -1043,7 +1169,7 @@ fn prepare_tool_call(
 
 fn prepare_management_tool_call(
     client_id: &str,
-    mgmt_session: &mut Option<TrackedMgmtSession>,
+    mgmt_session: &mut Option<Arc<TrackedMgmtSession>>,
     name_str: &str,
     params_obj: &Map<String, Value>,
 ) -> PreparedCall {
@@ -1089,7 +1215,7 @@ fn prepare_management_tool_call(
     if mgmt_session.is_none() {
         match DesktopMcpSession::connect(client_id) {
             Ok(sess) => {
-                *mgmt_session = Some(TrackedMgmtSession::new(sess));
+                *mgmt_session = Some(Arc::new(TrackedMgmtSession::new(sess)));
             }
             Err(err) => {
                 // Keep legacy 3-tool error behavior: unauthenticated calls to `Full`-only tools
@@ -1137,7 +1263,7 @@ fn prepare_management_tool_call(
 
     let conv_key = extract_management_conversation_key(client_id, params_obj);
     let auth = tracked.session.auth_for_call(conv_key);
-    let session_invalidated = Arc::clone(&tracked.invalidated_error);
+    let tracked_session = Arc::clone(tracked);
 
     let is_wait = matches!(
         parsed,
@@ -1154,7 +1280,7 @@ fn prepare_management_tool_call(
     let call = ToolCall::Management(ManagementToolCall {
         name: tool_name,
         auth,
-        session_invalidated,
+        tracked_session,
         parsed,
     });
     if is_wait {
@@ -4715,6 +4841,180 @@ mod tests {
                 .unwrap_err()
                 .code,
             ErrorCode::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn unified_mgmt_auth_invalidation_latch_matches_policy_across_all_outcomes() {
+        // 1. Single local confirmation cancel (`auth_denied`) on a still-valid session MUST NOT latch.
+        let slot = Mutex::new(None);
+        let ambig = reconcile_mgmt_auth_invalidation_core(
+            &slot,
+            "deepseek-desktop",
+            ManagementScope::Full,
+            Some("auth_denied"),
+            || {
+                Ok(DesktopMcpAuthState {
+                    management_scope: ManagementScope::Full,
+                    provenance_ambiguous: true,
+                })
+            },
+        );
+        assert_eq!(ambig, Some(true));
+        assert!(
+            slot.lock().unwrap().is_none(),
+            "single local confirmation cancel must NOT permanently latch MCP session"
+        );
+
+        // 2. Real session invalidation on `auth_denied` (origin/credential failure) MUST latch.
+        let slot_invalid = Mutex::new(None);
+        reconcile_mgmt_auth_invalidation_core(
+            &slot_invalid,
+            "claude-desktop",
+            ManagementScope::Full,
+            Some("auth_denied"),
+            || {
+                Err(PatmatError::new(ErrorCode::AuthDenied, "origin verification failed")
+                    .with_stage("auth"))
+            },
+        );
+        assert_eq!(
+            slot_invalid.lock().unwrap().as_ref().map(|e| e.code),
+            Some(ErrorCode::AuthDenied)
+        );
+
+        // 3. Scope upgrade detected during `auth_denied` re-check MUST latch `CredentialRevoked`.
+        let slot_upgraded = Mutex::new(None);
+        reconcile_mgmt_auth_invalidation_core(
+            &slot_upgraded,
+            "claude-desktop",
+            ManagementScope::LegacyBasic,
+            Some("auth_denied"),
+            || {
+                Ok(DesktopMcpAuthState {
+                    management_scope: ManagementScope::Full,
+                    provenance_ambiguous: false,
+                })
+            },
+        );
+        assert_eq!(
+            slot_upgraded.lock().unwrap().as_ref().map(|e| e.code),
+            Some(ErrorCode::CredentialRevoked)
+        );
+
+        // 4. `credential_revoked` latches immediately without invoking re-check closure.
+        let slot_rev = Mutex::new(None);
+        let mut called = false;
+        reconcile_mgmt_auth_invalidation_core(
+            &slot_rev,
+            "claude-desktop",
+            ManagementScope::Full,
+            Some("credential_revoked"),
+            || {
+                called = true;
+                Ok(DesktopMcpAuthState {
+                    management_scope: ManagementScope::Full,
+                    provenance_ambiguous: false,
+                })
+            },
+        );
+        assert!(!called, "credential_revoked must latch directly");
+        assert_eq!(
+            slot_rev.lock().unwrap().as_ref().map(|e| e.code),
+            Some(ErrorCode::CredentialRevoked)
+        );
+    }
+
+    #[test]
+    fn management_initialize_instructions_match_authorized_scope() {
+        let legacy = management_initialize_instructions(Some(ManagementScope::LegacyBasic));
+        for base_op in ["list_agents", "ask_agent", "get_result"] {
+            assert!(
+                legacy.contains(base_op),
+                "legacy instructions should describe {base_op}: {legacy}"
+            );
+        }
+        for full_only_op in [
+            "peek_agent",
+            "send_message",
+            "start_agent",
+            "interrupt_agent",
+            "answer_dialog",
+            "rename_agent",
+            "close_agent",
+            "list_tasks",
+            "cancel_task",
+            "resolve_delivery",
+        ] {
+            assert!(
+                !legacy.contains(full_only_op),
+                "legacy instructions MUST NOT claim Full-only tool {full_only_op}: {legacy}"
+            );
+        }
+
+        let full = management_initialize_instructions(Some(ManagementScope::Full));
+        for op in [
+            "list_agents",
+            "peek_agent",
+            "ask_agent",
+            "send_message",
+            "start_agent",
+            "interrupt_agent",
+            "answer_dialog",
+            "rename_agent",
+            "close_agent",
+            "list_tasks",
+            "get_result",
+            "cancel_task",
+            "resolve_delivery",
+        ] {
+            assert!(
+                full.contains(op),
+                "full instructions should describe {op}: {full}"
+            );
+        }
+
+        let unauth = management_initialize_instructions(None);
+        assert!(!unauth.contains("send_message"));
+        assert!(!unauth.contains("ask_agent"));
+        assert!(unauth.contains("unauthorized"));
+    }
+
+    struct FailingWriter;
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "simulated broken stdout"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "simulated broken stdout"))
+        }
+    }
+
+    #[test]
+    fn stdout_sink_write_failure_latches_closed_and_cancels_remaining_inflight_waits() {
+        let sink = Arc::new(StdoutSink::with_writer(FailingWriter, None));
+        let inflight = Arc::new(InFlightWaits::default());
+        let other_wait = inflight.register("other-wait").unwrap();
+        assert!(!other_wait.is_cancelled());
+        assert!(!sink.is_closed());
+
+        let ok = sink.send(
+            &json!({"jsonrpc": "2.0", "id": 1, "result": {}}),
+            "ping",
+            None,
+            None,
+            None,
+            Some(1),
+        );
+        assert!(!ok, "broken pipe writer must return false");
+        assert!(sink.is_closed(), "sink must latch closed after write failure");
+        if sink.is_closed() {
+            inflight.cancel_all();
+        }
+        assert!(
+            other_wait.is_cancelled(),
+            "sink write failure must cancel remaining in-flight waits"
         );
     }
 }

@@ -13,6 +13,9 @@
 
 #![cfg(feature = "test-support")]
 
+#[path = "common/desktop.rs"]
+mod desktop_common;
+
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -930,4 +933,429 @@ fn no_prompt_spawn_daemon_unreachable_returns_structured_error_with_zero_host_fa
         !sb.mock_state.join("herdr.log").exists(),
         "unreachable daemon must perform ZERO direct host calls"
     );
+}
+
+#[test]
+fn fix16_mcp_auth_latch_consistency_and_scope_aware_initialize_instructions() {
+    use desktop_common::{
+        DesktopSandbox, mock_direct_launch_chain, mock_helper_launch_chain, mock_process_node,
+        mock_process_node_with_role, mock_signed_sig, mock_unsigned_sig,
+    };
+    use patmat::desktop::claude::{
+        CLIENT_ID as CLAUDE_CLIENT_ID, DISCLAIMER_HELPER_RELATIVE_PATH,
+        DISCLAIMER_HELPER_SIGNING_ID, EXPECTED_BUNDLE_ID as CLAUDE_BUNDLE_ID,
+        EXPECTED_TEAM_ID as CLAUDE_TEAM_ID,
+    };
+    use patmat::desktop::deepseek::{
+        CLIENT_ID as DEEPSEEK_CLIENT_ID, EXPECTED_BUNDLE_ID as DEEPSEEK_BUNDLE_ID,
+        EXPECTED_TEAM_ID as DEEPSEEK_TEAM_ID,
+    };
+    use patmat::desktop::{
+        PeerArgvContext, ProcessArgvRole, SigningPolicy, classify_process_argv_with_peer,
+    };
+
+    let sb = DesktopSandbox::new();
+    sb.seed_two_host_roster();
+    sb.approve_cli_auth();
+
+    let claude_app = sb.create_mock_app(
+        "Claude",
+        CLAUDE_BUNDLE_ID,
+        CLAUDE_TEAM_ID,
+        SigningPolicy::AppleGenericDeveloperId,
+    );
+    let deepseek_app = sb.create_mock_app(
+        "DeepSeek Harness",
+        DEEPSEEK_BUNDLE_ID,
+        DEEPSEEK_TEAM_ID,
+        SigningPolicy::AppleGenericDeveloperId,
+    );
+    let disclaimer_exe = claude_app.join(DISCLAIMER_HELPER_RELATIVE_PATH);
+    let peer_exe =
+        fs::canonicalize(sb.patmat_bin()).unwrap_or_else(|_| sb.patmat_bin());
+    let peer_ctx = PeerArgvContext {
+        canonical_peer_executable: &peer_exe,
+        trusted_patmat_executable: &peer_exe,
+    };
+    let disclaimer_str = disclaimer_exe.to_string_lossy().into_owned();
+    let peer_str = peer_exe.to_string_lossy().into_owned();
+    let disclaimer_role = classify_process_argv_with_peer(
+        &disclaimer_exe,
+        &[
+            &disclaimer_str,
+            "--pgroup",
+            "--",
+            &peer_str,
+            "mcp",
+            "--manage",
+            "--client",
+            CLAUDE_CLIENT_ID,
+        ],
+        Some(&peer_ctx),
+        |p| Some(p.to_path_buf()),
+    );
+    assert_eq!(disclaimer_role, Some(ProcessArgvRole::ClaudeDisclaimerMcp));
+    let disclaimer_sig = mock_signed_sig(
+        DISCLAIMER_HELPER_SIGNING_ID,
+        CLAUDE_TEAM_ID,
+        SigningPolicy::AppleGenericDeveloperId,
+        false,
+    );
+    let disclaimer_node = mock_process_node_with_role(
+        0,
+        0,
+        0,
+        disclaimer_exe,
+        true,
+        disclaimer_sig,
+        disclaimer_role,
+    );
+    let claude_valid_chain = mock_helper_launch_chain(
+        &claude_app,
+        CLAUDE_BUNDLE_ID,
+        CLAUDE_TEAM_ID,
+        vec![disclaimer_node],
+        &sb.patmat_bin(),
+    );
+    let deepseek_valid_chain = mock_direct_launch_chain(
+        &deepseek_app,
+        DEEPSEEK_BUNDLE_ID,
+        DEEPSEEK_TEAM_ID,
+        &sb.patmat_bin(),
+    );
+    sb.set_mock_chains(&[
+        (CLAUDE_CLIENT_ID, claude_valid_chain.clone()),
+        (DEEPSEEK_CLIENT_ID, deepseek_valid_chain.clone()),
+    ]);
+
+    // 1. Before pairing: `initialize` instructions MUST reflect unauthorized state and never claim
+    //    3 legacy or 13 full management tools.
+    {
+        let mut unauth_mcp = sb.spawn_manage_mcp(CLAUDE_CLIENT_ID, &[]);
+        let init = unauth_mcp.initialize();
+        let instr = init["result"]["instructions"]
+            .as_str()
+            .expect("instructions string");
+        assert!(
+            instr.contains("unauthorized"),
+            "unpaired initialize instructions should reflect unauthorized state: {instr}"
+        );
+        assert!(
+            !instr.contains("send_message") && !instr.contains("ask_agent"),
+            "unpaired initialize instructions must not advertise tool access: {instr}"
+        );
+        unauth_mcp.close_and_wait();
+    }
+
+    // 2. Pair both clients (default `legacy_basic` scope): `initialize` instructions MUST describe
+    //    ONLY the 3 legacy tools and MUST NOT claim all 13 Phase 3 operations.
+    assert!(sb.pair_desktop(CLAUDE_CLIENT_ID, &claude_app).status.success());
+    assert!(
+        sb.pair_desktop(DEEPSEEK_CLIENT_ID, &deepseek_app)
+            .status
+            .success()
+    );
+    {
+        let mut legacy_mcp = sb.spawn_manage_mcp(CLAUDE_CLIENT_ID, &[]);
+        let init = legacy_mcp.initialize();
+        let instr = init["result"]["instructions"]
+            .as_str()
+            .expect("legacy instructions string");
+        for base_op in ["list_agents", "ask_agent", "get_result"] {
+            assert!(
+                instr.contains(base_op),
+                "legacy initialize instructions must mention {base_op}: {instr}"
+            );
+        }
+        for full_only in [
+            "peek_agent",
+            "send_message",
+            "start_agent",
+            "interrupt_agent",
+            "answer_dialog",
+            "rename_agent",
+            "close_agent",
+            "list_tasks",
+            "cancel_task",
+            "resolve_delivery",
+        ] {
+            assert!(
+                !instr.contains(full_only),
+                "legacy initialize instructions MUST NOT claim Full-only tool {full_only}: {instr}"
+            );
+        }
+        let tools = legacy_mcp.tools_list(2)["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .len();
+        assert_eq!(tools, 3);
+        legacy_mcp.close_and_wait();
+    }
+
+    // 3. Upgrade both clients to `full` scope -> `initialize` instructions reflect all 13 ops.
+    assert!(
+        sb.run_cmd(&["manage", "upgrade", CLAUDE_CLIENT_ID, "--json"], &[], None)
+            .status
+            .success()
+    );
+    assert!(
+        sb.run_cmd(
+            &["manage", "upgrade", DEEPSEEK_CLIENT_ID, "--json"],
+            &[],
+            None
+        )
+        .status
+        .success()
+    );
+    {
+        let mut full_mcp = sb.spawn_manage_mcp(CLAUDE_CLIENT_ID, &[]);
+        let init = full_mcp.initialize();
+        let instr = init["result"]["instructions"]
+            .as_str()
+            .expect("full instructions string");
+        for op in [
+            "list_agents",
+            "peek_agent",
+            "ask_agent",
+            "send_message",
+            "start_agent",
+            "interrupt_agent",
+            "answer_dialog",
+            "rename_agent",
+            "close_agent",
+            "list_tasks",
+            "get_result",
+            "cancel_task",
+            "resolve_delivery",
+        ] {
+            assert!(
+                instr.contains(op),
+                "full-scope initialize instructions must include {op}: {instr}"
+            );
+        }
+        assert_eq!(
+            full_mcp.tools_list(2)["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .len(),
+            13
+        );
+        full_mcp.close_and_wait();
+    }
+
+    // 4. Single cancelled per-op local confirmation (`auth_denied` on ambiguous-provenance
+    //    `deepseek-desktop`) MUST NOT permanently kill the MCP session on EITHER sync OR async paths!
+    fs::write(
+        sb.state_dir().join("test_sensitive_auth_policy.json"),
+        serde_json::to_string(&json!({ "mode": "deny" })).unwrap(),
+    )
+    .unwrap();
+    {
+        let mut ds_mcp = sb.spawn_manage_mcp(DEEPSEEK_CLIENT_ID, &[]);
+        let _ = ds_mcp.initialize();
+        assert_eq!(
+            ds_mcp.tools_list(2)["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .len(),
+            13
+        );
+
+        // 4a. Sync sensitive call (`send_message` with wait_seconds=0) denied by local cancel ->
+        //     session MUST remain alive!
+        let sync_cancel = ds_mcp.call_tool(
+            3,
+            "send_message",
+            json!({
+                "to": "herdr/alpha/web@w1:p1",
+                "body": "sync cancel check",
+                "wait_seconds": 0
+            }),
+            None,
+        );
+        assert_eq!(sync_cancel["result"]["isError"], true);
+        assert_eq!(
+            sync_cancel["result"]["structuredContent"]["error"]["code"],
+            "auth_denied"
+        );
+        let after_sync = ds_mcp.call_tool(4, "list_agents", json!({}), None);
+        assert_eq!(
+            after_sync["result"]["isError"], false,
+            "single sync local confirmation cancel must NOT kill MCP session: {after_sync}"
+        );
+
+        // 4b. Async sensitive call (`send_message` with wait_seconds=5 -> PreparedCall::AsyncWait)
+        //     denied by local cancel -> session MUST remain alive!
+        let async_cancel = ds_mcp.call_tool(
+            5,
+            "send_message",
+            json!({
+                "to": "herdr/alpha/web@w1:p1",
+                "body": "async cancel check",
+                "wait_seconds": 5
+            }),
+            None,
+        );
+        assert_eq!(async_cancel["result"]["isError"], true);
+        assert_eq!(
+            async_cancel["result"]["structuredContent"]["error"]["code"],
+            "auth_denied"
+        );
+        let after_async = ds_mcp.call_tool(6, "list_agents", json!({}), None);
+        assert_eq!(
+            after_async["result"]["isError"], false,
+            "single async local confirmation cancel must NOT kill MCP session: {after_async}"
+        );
+        assert_eq!(
+            ds_mcp.tools_list(7)["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .len(),
+            13,
+            "tools/list must still expose 13 tools after single cancelled confirmation"
+        );
+
+        // 4c. Async `interrupt_agent` denied by local cancel -> session STILL remains alive!
+        let async_int_cancel = ds_mcp.call_tool(
+            8,
+            "interrupt_agent",
+            json!({ "to": "herdr/alpha/web@w1:p1" }),
+            None,
+        );
+        assert_eq!(async_int_cancel["result"]["isError"], true);
+        assert_eq!(
+            async_int_cancel["result"]["structuredContent"]["error"]["code"],
+            "auth_denied"
+        );
+        let after_int = ds_mcp.call_tool(9, "list_agents", json!({}), None);
+        assert_eq!(
+            after_int["result"]["isError"], false,
+            "cancelled async interrupt_agent must NOT kill MCP session: {after_int}"
+        );
+
+        ds_mcp.close_and_wait();
+    }
+
+    // 5. Real session invalidation on ASYNC `auth_denied` (origin chain fails while credential
+    //    file remains intact) MUST latch permanent invalidation just like the sync path — even if
+    //    the valid origin chain is subsequently restored while this MCP process remains open!
+    {
+        let mut async_latch_mcp = sb.spawn_manage_mcp(CLAUDE_CLIENT_ID, &[]);
+        let _ = async_latch_mcp.initialize();
+        assert_eq!(
+            async_latch_mcp.tools_list(2)["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .len(),
+            13
+        );
+
+        let unsigned_helper = mock_process_node(
+            0,
+            0,
+            0,
+            claude_app.join("Contents/Frameworks/Helper.app/Contents/MacOS/Helper"),
+            true,
+            mock_unsigned_sig(),
+        );
+        let bad_chain = mock_helper_launch_chain(
+            &claude_app,
+            CLAUDE_BUNDLE_ID,
+            CLAUDE_TEAM_ID,
+            vec![unsigned_helper],
+            &sb.patmat_bin(),
+        );
+        sb.set_mock_chains(&[
+            (CLAUDE_CLIENT_ID, bad_chain),
+            (DEEPSEEK_CLIENT_ID, deepseek_valid_chain.clone()),
+        ]);
+
+        // Async call (`send_message` with `wait_seconds: 5`) hits real `auth_denied` -> latches!
+        let async_denied = async_latch_mcp.call_tool(
+            3,
+            "send_message",
+            json!({
+                "to": "herdr/alpha/web@w1:p1",
+                "body": "should fail origin check and latch",
+                "wait_seconds": 5
+            }),
+            None,
+        );
+        assert_eq!(async_denied["result"]["isError"], true);
+        assert_eq!(
+            async_denied["result"]["structuredContent"]["error"]["code"],
+            "auth_denied"
+        );
+
+        // Restore valid launch chain while the SAME MCP process is STILL open!
+        sb.set_mock_chains(&[
+            (CLAUDE_CLIENT_ID, claude_valid_chain.clone()),
+            (DEEPSEEK_CLIENT_ID, deepseek_valid_chain.clone()),
+        ]);
+
+        // Because the async worker latched permanent invalidation on real `auth_denied`,
+        // `tools/list` MUST stay `[]` and subsequent `list_agents` MUST stay rejected!
+        assert_eq!(
+            async_latch_mcp.tools_list(4)["result"]["tools"],
+            json!([]),
+            "async auth_denied on truly invalid session must latch tools/list to [] even after origin is restored"
+        );
+        let after_restore = async_latch_mcp.call_tool(5, "list_agents", json!({}), None);
+        assert_eq!(after_restore["result"]["isError"], true);
+        assert_eq!(
+            after_restore["result"]["structuredContent"]["error"]["code"],
+            "auth_denied",
+            "async auth_denied latch must stay sticky after origin is restored: {after_restore}"
+        );
+        async_latch_mcp.close_and_wait();
+    }
+
+    // 6. Async `credential_revoked` latches permanently even after re-pair + re-upgrade.
+    {
+        let mut rev_mcp = sb.spawn_manage_mcp(CLAUDE_CLIENT_ID, &[]);
+        let _ = rev_mcp.initialize();
+        assert_eq!(
+            rev_mcp.tools_list(2)["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .len(),
+            13
+        );
+        assert!(sb.revoke_desktop(CLAUDE_CLIENT_ID).status.success());
+
+        let async_rev = rev_mcp.call_tool(
+            3,
+            "send_message",
+            json!({
+                "to": "herdr/alpha/web@w1:p1",
+                "body": "revoked async call",
+                "wait_seconds": 5
+            }),
+            None,
+        );
+        assert_eq!(async_rev["result"]["isError"], true);
+        assert_eq!(
+            async_rev["result"]["structuredContent"]["error"]["code"],
+            "credential_revoked"
+        );
+
+        assert!(sb.pair_desktop(CLAUDE_CLIENT_ID, &claude_app).status.success());
+        assert!(
+            sb.run_cmd(&["manage", "upgrade", CLAUDE_CLIENT_ID, "--json"], &[], None)
+                .status
+                .success()
+        );
+        assert_eq!(
+            rev_mcp.tools_list(4)["result"]["tools"],
+            json!([]),
+            "async credential_revoked must stay latched after re-pair + re-upgrade"
+        );
+        let after_repair = rev_mcp.call_tool(5, "list_agents", json!({}), None);
+        assert_eq!(after_repair["result"]["isError"], true);
+        assert_eq!(
+            after_repair["result"]["structuredContent"]["error"]["code"],
+            "credential_revoked"
+        );
+        rev_mcp.close_and_wait();
+    }
 }
