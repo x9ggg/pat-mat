@@ -4541,3 +4541,720 @@ fn fix10_uninstall_reinstall_notification_cutoff_gate_and_empty_cutoff_pass_thro
         assert_eq!(sb.deliveries_for_pane("w1:p4").len(), 0);
     }
 }
+
+// ----------------------------------------------------------------------------
+// FIX-29: three-state (`missing` / `loaded` / `load_failed`) queue-resume-gate diagnostics and
+// notification-aware `resume-queue` reporting, exercised through the real CLI.
+// ----------------------------------------------------------------------------
+
+fn fix29_gate_doc(fields: Value) -> String {
+    let mut doc = json!({
+        "schema_version": 1,
+        "paused": true,
+        "reason": "uninstall_preserved_data",
+        "paused_at_ms": 1_700_000_000_000_i64,
+        "requires_user_confirmation": true,
+        "unknown_deliveries_remain_isolated": true,
+        "pending_snapshot": {
+            "running_count": 0,
+            "queued_count": 0,
+            "delivery_unknown_count": 0,
+            "source": "fix29"
+        }
+    });
+    for (k, v) in fields.as_object().unwrap() {
+        doc[k] = v.clone();
+    }
+    doc.to_string()
+}
+
+fn fix29_write_gate(path: &Path, raw: &str, mode: u32) {
+    if fs::symlink_metadata(path).is_ok() {
+        fs::remove_file(path).unwrap();
+    }
+    fs::write(path, raw).unwrap();
+    fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+}
+
+fn fix29_out_text(out: &Output) -> (String, String) {
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Fix29Expect {
+    NotPaused(&'static str),
+    Paused,
+    LoadFailed(&'static str),
+}
+
+#[test]
+fn fix29_offline_three_state_gate_cli_diagnostics_zero_write_zero_daemon_start() {
+    let sb = Recovery46Sandbox::new();
+    let gate_path = sb.state_dir.join("queue-resume-gate.json");
+    let symlink_target = sb.state_dir.join("fix29-symlink-target.json");
+    let is_root = unsafe { libc::geteuid() } == 0;
+
+    type Setup = Box<dyn Fn(&Path)>;
+    let mut cases: Vec<(&str, Setup, Fix29Expect)> = vec![
+        (
+            "missing",
+            Box::new(|p: &Path| {
+                if fs::symlink_metadata(p).is_ok() {
+                    fs::remove_file(p).unwrap();
+                }
+            }),
+            Fix29Expect::NotPaused("missing"),
+        ),
+        (
+            "dual_zero",
+            Box::new(|p: &Path| {
+                fix29_write_gate(
+                    p,
+                    &fix29_gate_doc(json!({
+                        "max_paused_queue_seq": 0,
+                        "max_paused_notification_seq": 0,
+                        "pending_notification_count": 0
+                    })),
+                    0o600,
+                )
+            }),
+            Fix29Expect::NotPaused("loaded"),
+        ),
+        (
+            "one_sided_queue_nonzero",
+            Box::new(|p: &Path| {
+                fix29_write_gate(
+                    p,
+                    &fix29_gate_doc(json!({
+                        "max_paused_queue_seq": 7,
+                        "max_paused_notification_seq": 0,
+                        "pending_notification_count": 0
+                    })),
+                    0o600,
+                )
+            }),
+            Fix29Expect::Paused,
+        ),
+        (
+            "notification_only_pause",
+            Box::new(|p: &Path| {
+                fix29_write_gate(
+                    p,
+                    &fix29_gate_doc(json!({
+                        "max_paused_queue_seq": 0,
+                        "max_paused_notification_seq": 5,
+                        "pending_notification_count": 1
+                    })),
+                    0o600,
+                )
+            }),
+            Fix29Expect::Paused,
+        ),
+        (
+            "legacy_missing_notification_cutoff",
+            Box::new(|p: &Path| {
+                fix29_write_gate(
+                    p,
+                    &fix29_gate_doc(json!({ "max_paused_queue_seq": 0 })),
+                    0o600,
+                )
+            }),
+            Fix29Expect::Paused,
+        ),
+        (
+            "corrupt_json",
+            Box::new(|p: &Path| fix29_write_gate(p, "{corrupt json", 0o600)),
+            Fix29Expect::LoadFailed("invalid JSON"),
+        ),
+        (
+            "negative_queue_cutoff",
+            Box::new(|p: &Path| {
+                fix29_write_gate(
+                    p,
+                    &fix29_gate_doc(json!({
+                        "max_paused_queue_seq": -1,
+                        "max_paused_notification_seq": 0
+                    })),
+                    0o600,
+                )
+            }),
+            Fix29Expect::LoadFailed("non-negative"),
+        ),
+        (
+            "negative_notification_cutoff",
+            Box::new(|p: &Path| {
+                fix29_write_gate(
+                    p,
+                    &fix29_gate_doc(json!({
+                        "max_paused_queue_seq": 0,
+                        "max_paused_notification_seq": -3
+                    })),
+                    0o600,
+                )
+            }),
+            Fix29Expect::LoadFailed("non-negative"),
+        ),
+        (
+            "oversized",
+            Box::new(|p: &Path| fix29_write_gate(p, &"x".repeat(256 * 1024 + 64), 0o600)),
+            Fix29Expect::LoadFailed("exceeds max size"),
+        ),
+        (
+            "symlink",
+            Box::new({
+                let target = symlink_target.clone();
+                move |p: &Path| {
+                    fix29_write_gate(
+                        &target,
+                        &fix29_gate_doc(json!({
+                            "max_paused_queue_seq": 0,
+                            "max_paused_notification_seq": 0,
+                            "pending_notification_count": 0
+                        })),
+                        0o600,
+                    );
+                    if fs::symlink_metadata(p).is_ok() {
+                        fs::remove_file(p).unwrap();
+                    }
+                    std::os::unix::fs::symlink(&target, p).unwrap();
+                }
+            }),
+            Fix29Expect::LoadFailed("symlink"),
+        ),
+    ];
+    if !is_root {
+        cases.push((
+            "bad_permissions_unreadable",
+            Box::new(|p: &Path| {
+                fix29_write_gate(
+                    p,
+                    &fix29_gate_doc(json!({
+                        "max_paused_queue_seq": 0,
+                        "max_paused_notification_seq": 0,
+                        "pending_notification_count": 0
+                    })),
+                    0o000,
+                )
+            }),
+            Fix29Expect::LoadFailed("failed to read"),
+        ));
+    }
+
+    for (name, setup, expect) in &cases {
+        setup(&gate_path);
+        let before = snapshot_tree(&sb.state_dir);
+        let ctx = |what: &str, out: &Output| {
+            let (o, e) = fix29_out_text(out);
+            format!(
+                "[{name}] {what}: status={:?}\nstdout={o}\nstderr={e}",
+                out.status.code()
+            )
+        };
+        let (want_paused, want_state) = match expect {
+            Fix29Expect::NotPaused(state) => (false, *state),
+            Fix29Expect::Paused => (true, "loaded"),
+            Fix29Expect::LoadFailed(_) => (true, "load_failed"),
+        };
+
+        // 1. `daemon status --json` preserves the stopped exit-code convention (4) for every state.
+        let st = sb.run_cli(&["daemon", "status", "--json"], None);
+        assert_eq!(st.status.code(), Some(4), "{}", ctx("status --json", &st));
+        let st_doc = parse_json_stdout(&st);
+        assert_eq!(st_doc["data"]["state"], "stopped", "{}", ctx("status", &st));
+        assert_eq!(
+            st_doc["data"]["queue_paused_pending_confirm"],
+            want_paused,
+            "{}",
+            ctx("status paused", &st)
+        );
+        assert_eq!(
+            st_doc["data"]["queue_resume_gate_state"],
+            want_state,
+            "{}",
+            ctx("status gate state", &st)
+        );
+        let guidance = st_doc["data"]["repair_guidance"].to_string();
+        match expect {
+            Fix29Expect::LoadFailed(needle) => {
+                let gate_err = st_doc["data"]["queue_resume_gate_error"]
+                    .as_str()
+                    .unwrap_or_default();
+                assert!(gate_err.contains(needle), "{}", ctx("status error", &st));
+                assert!(
+                    guidance.contains("fail-closed") && guidance.contains("queue-resume-gate.json"),
+                    "{}",
+                    ctx("status remediation", &st)
+                );
+            }
+            Fix29Expect::Paused => {
+                assert!(st_doc["data"]["queue_resume_gate_error"].is_null());
+                assert!(guidance.contains("resume-queue --dry-run"));
+            }
+            Fix29Expect::NotPaused(_) => {
+                assert!(st_doc["data"]["queue_resume_gate_error"].is_null());
+                assert!(
+                    !guidance.contains("resume-queue"),
+                    "{}",
+                    ctx("status guidance", &st)
+                );
+            }
+        }
+
+        // 2. Human `daemon status`.
+        let st_txt = sb.run_cli(&["daemon", "status"], None);
+        assert_eq!(st_txt.status.code(), Some(4), "{}", ctx("status", &st_txt));
+        let (st_out, _) = fix29_out_text(&st_txt);
+        match expect {
+            Fix29Expect::LoadFailed(needle) => {
+                assert!(
+                    st_out.contains("queue resume gate: paused (fail-closed")
+                        && st_out.contains(needle),
+                    "{}",
+                    ctx("status text", &st_txt)
+                );
+            }
+            Fix29Expect::Paused => assert!(st_out.contains("queue resume gate: paused")),
+            Fix29Expect::NotPaused(_) => assert!(
+                !st_out.contains("queue resume gate"),
+                "{}",
+                ctx("status text", &st_txt)
+            ),
+        }
+
+        // 3. `resume-queue --dry-run --json` and bare `resume-queue --json` (offline).
+        for (label, args, bare) in [
+            (
+                "dry-run",
+                &["daemon", "resume-queue", "--dry-run", "--json"][..],
+                false,
+            ),
+            ("bare", &["daemon", "resume-queue", "--json"][..], true),
+        ] {
+            let out = sb.run_cli(args, None);
+            let (o, _) = fix29_out_text(&out);
+            let doc = parse_json_stdout(&out);
+            match expect {
+                Fix29Expect::LoadFailed(needle) => {
+                    assert_eq!(out.status.code(), Some(4), "{}", ctx(label, &out));
+                    assert_eq!(doc["ok"], false);
+                    assert_eq!(doc["error"]["code"], "daemon_unavailable");
+                    assert!(doc["error"]["message"].as_str().unwrap().contains(needle));
+                    assert!(
+                        doc["error"]["next_step"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("fail-closed")),
+                        "{}",
+                        ctx(label, &out)
+                    );
+                    assert_eq!(doc["data"]["paused"], true);
+                    assert_eq!(doc["data"]["eligibility"], "unknown");
+                    assert_eq!(doc["data"]["queue_resume_gate_state"], "load_failed");
+                    assert!(
+                        !o.contains("already_resumed"),
+                        "load_failed gate MUST NEVER emit already_resumed: {}",
+                        ctx(label, &out)
+                    );
+                    assert!(!o.contains("resumed_queued_count"));
+                }
+                Fix29Expect::Paused => {
+                    if bare {
+                        assert_eq!(out.status.code(), Some(2), "{}", ctx(label, &out));
+                        assert_eq!(doc["ok"], false);
+                        assert_eq!(doc["error"]["code"], "invalid_argument");
+                    } else {
+                        assert_eq!(out.status.code(), Some(0), "{}", ctx(label, &out));
+                        assert_eq!(doc["ok"], true);
+                    }
+                    assert_eq!(doc["data"]["already_resumed"], false);
+                    assert_eq!(doc["data"]["paused"], true);
+                    assert_eq!(doc["data"]["source"], "offline_readonly");
+                    assert_eq!(doc["data"]["eligibility"], "verified");
+                    assert_eq!(doc["data"]["historical_snapshot"]["available"], true);
+                    // No SQLite store exists: verified-absent DB -> truthful zero eligibility.
+                    assert_eq!(doc["data"]["live_eligibility"]["resumed_queued_count"], 0);
+                    assert_eq!(
+                        doc["data"]["live_eligibility"]["resumed_notification_count"],
+                        0
+                    );
+                    assert_eq!(doc["data"]["isolated_delivery_unknown"]["count"], 0);
+                }
+                Fix29Expect::NotPaused(state) => {
+                    assert_eq!(out.status.code(), Some(0), "{}", ctx(label, &out));
+                    assert_eq!(doc["ok"], true);
+                    assert_eq!(doc["data"]["already_resumed"], true);
+                    assert_eq!(doc["data"]["paused"], false);
+                    assert_eq!(doc["data"]["queue_resume_gate_state"], *state);
+                }
+            }
+        }
+
+        // 4. Human `resume-queue --dry-run` and bare `resume-queue`.
+        for args in [
+            &["daemon", "resume-queue", "--dry-run"][..],
+            &["daemon", "resume-queue"][..],
+        ] {
+            let out = sb.run_cli(args, None);
+            let (o, e) = fix29_out_text(&out);
+            match expect {
+                Fix29Expect::LoadFailed(needle) => {
+                    assert_eq!(out.status.code(), Some(4), "{}", ctx("text", &out));
+                    assert!(!o.contains("not paused"), "{}", ctx("text", &out));
+                    assert!(o.contains("eligibility unknown"), "{}", ctx("text", &out));
+                    assert!(
+                        e.contains("failed to load") && e.contains(needle),
+                        "{}",
+                        ctx("text", &out)
+                    );
+                }
+                Fix29Expect::Paused => {
+                    assert!(o.contains("historical snapshot (captured when gate was armed)"));
+                    assert!(o.contains("live eligibility (this run)"));
+                    assert!(o.contains("isolated delivery_unknown: 0"));
+                }
+                Fix29Expect::NotPaused(_) => {
+                    assert_eq!(out.status.code(), Some(0), "{}", ctx("text", &out));
+                    assert!(o.contains("Queue resume gate is not paused"));
+                }
+            }
+        }
+
+        // 5. Passive `doctor --no-start --json` reports the same three-state diagnosis.
+        let dr = sb.run_cli(&["doctor", "--no-start", "--json"], None);
+        let dr_doc = parse_json_stdout(&dr);
+        let gate_checks: Vec<&Value> = dr_doc["data"]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["component"] == "queue_resume_gate")
+            .collect();
+        match expect {
+            Fix29Expect::LoadFailed(needle) => {
+                assert_eq!(gate_checks.len(), 1, "{}", ctx("doctor", &dr));
+                assert_eq!(gate_checks[0]["status"], "fail");
+                assert_eq!(gate_checks[0]["code"], "queue_resume_gate_load_failed");
+                assert!(gate_checks[0]["message"].as_str().unwrap().contains(needle));
+                assert!(
+                    gate_checks[0]["next_step"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("fail-closed"))
+                );
+                assert_eq!(dr.status.code(), Some(1), "{}", ctx("doctor", &dr));
+            }
+            Fix29Expect::Paused => {
+                assert_eq!(gate_checks.len(), 1, "{}", ctx("doctor", &dr));
+                assert_eq!(gate_checks[0]["status"], "warn");
+                assert_eq!(gate_checks[0]["code"], "queue_paused_pending_confirm");
+            }
+            Fix29Expect::NotPaused(_) => {
+                assert!(gate_checks.is_empty(), "{}", ctx("doctor", &dr));
+            }
+        }
+
+        // 6. Zero writes and zero daemon start across every offline read-only command.
+        assert_eq!(
+            snapshot_tree(&sb.state_dir),
+            before,
+            "[{name}] offline status/resume-queue/doctor MUST perform zero writes"
+        );
+        assert!(
+            !sb.socket_path.exists(),
+            "[{name}] offline read-only commands MUST NOT start the daemon"
+        );
+        assert!(!sb.state_dir.join("state.sqlite3-shm").exists());
+    }
+
+    // 7. `--confirm` on a load-failed gate refuses BEFORE connecting/auto-starting the daemon.
+    fix29_write_gate(&gate_path, "{corrupt json", 0o600);
+    let before = snapshot_tree(&sb.state_dir);
+    let conf = sb.run_cli(&["daemon", "resume-queue", "--confirm", "--json"], None);
+    let (conf_out, _) = fix29_out_text(&conf);
+    assert_eq!(conf.status.code(), Some(4), "stdout={conf_out}");
+    let conf_doc = parse_json_stdout(&conf);
+    assert_eq!(conf_doc["ok"], false);
+    assert_eq!(conf_doc["data"]["queue_resume_gate_state"], "load_failed");
+    assert!(!conf_out.contains("already_resumed"));
+    assert!(
+        !sb.socket_path.exists(),
+        "confirm on corrupt gate MUST NOT start daemon"
+    );
+    assert_eq!(snapshot_tree(&sb.state_dir), before);
+}
+
+fn fix29_strip_source(mut doc: Value) -> Value {
+    if let Some(obj) = doc["data"].as_object_mut() {
+        obj.remove("source");
+    }
+    doc
+}
+
+#[test]
+fn fix29_online_offline_cli_consistency_notification_counts_persist_failure_and_duplicate_confirm()
+{
+    use patmat_store::Store;
+
+    let sb = Recovery46Sandbox::new();
+    sb.add_herdr_agent("w1:p2", "req-c", "claude", "idle", "req-c-sess", "tab-2");
+    sb.add_herdr_agent("w1:p3", "rep-c", "codex", "idle", "rep-c-sess", "tab-3");
+    sb.add_herdr_agent(
+        "w1:p4",
+        "busy-c",
+        "claude",
+        "working",
+        "busy-c-sess",
+        "tab-4",
+    );
+    assert!(sb.run_cli(&["install", "--json"], None).status.success());
+    sb.start_daemon();
+
+    // Old pending notification (req-c holds an unsent draft) + old queued ask to busy target.
+    let old_ask = parse_json_stdout(&sb.run_herdr(
+        "w1:p2",
+        &["ask", "rep-c", "-s", "Old pending notif", "--json"],
+        Some("Old ask before uninstall"),
+    ));
+    assert_eq!(old_ask["ok"], true, "old ask failed: {old_ask}");
+    let old_ask_id = old_ask["data"]["id"].as_str().unwrap().to_string();
+    sb.set_herdr_screen(
+        "w1:p2",
+        Some("› draft holding old notification pending\n  ? for shortcuts\n"),
+    );
+    let old_rep = parse_json_stdout(&sb.run_herdr(
+        "w1:p3",
+        &["reply", &old_ask_id, "--json"],
+        Some("Old reply deferred before uninstall"),
+    ));
+    assert_eq!(old_rep["data"]["notification"], "pending", "{old_rep}");
+    let queued = parse_json_stdout(&sb.run_herdr(
+        "w1:p3",
+        &["ask", "busy-c", "-s", "Queued before uninstall", "--json"],
+        Some("Old queued task"),
+    ));
+    assert_eq!(queued["data"]["delivery"], "queued", "{queued}");
+    let queued_id = queued["data"]["id"].as_str().unwrap().to_string();
+    let old_notif_seq: i64 = {
+        let ro = Store::open_readonly(&sb.state_dir).unwrap();
+        ro.connection()
+            .query_row(
+                "SELECT seq FROM notification_jobs WHERE task_id = ?1 AND notification_kind = 'success' AND revision_seq = 1",
+                [&old_ask_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+
+    let un_out = sb.run_cli(
+        &["uninstall", "--continue-with-active-work", "--json"],
+        None,
+    );
+    assert_eq!(
+        un_out.status.code(),
+        Some(0),
+        "{:?}",
+        fix29_out_text(&un_out)
+    );
+    assert!(sb.run_cli(&["install", "--json"], None).status.success());
+    sb.stop_daemon_gracefully();
+    assert_eq!(
+        sb.run_cli(&["daemon", "status", "--json"], None)
+            .status
+            .code(),
+        Some(4),
+        "daemon must be stopped before offline checks"
+    );
+
+    // ---- Offline (daemon stopped): strictly read-only preview + zero writes / zero start.
+    let before = snapshot_tree(&sb.state_dir);
+    let off_json_out = sb.run_cli(&["daemon", "resume-queue", "--dry-run", "--json"], None);
+    assert_eq!(
+        off_json_out.status.code(),
+        Some(0),
+        "{:?}",
+        fix29_out_text(&off_json_out)
+    );
+    let off_json = parse_json_stdout(&off_json_out);
+    let off_txt = sb.run_cli(&["daemon", "resume-queue", "--dry-run"], None);
+    assert_eq!(off_txt.status.code(), Some(0));
+    let off_bare = sb.run_cli(&["daemon", "resume-queue", "--json"], None);
+    assert_eq!(
+        off_bare.status.code(),
+        Some(2),
+        "{:?}",
+        fix29_out_text(&off_bare)
+    );
+    let off_status = sb.run_cli(&["daemon", "status", "--json"], None);
+    assert_eq!(off_status.status.code(), Some(4));
+    assert_eq!(
+        parse_json_stdout(&off_status)["data"]["queue_paused_pending_confirm"],
+        true
+    );
+    let _ = sb.run_cli(&["doctor", "--no-start", "--json"], None);
+    assert_eq!(
+        snapshot_tree(&sb.state_dir),
+        before,
+        "offline dry-run/bare/status/doctor MUST perform zero writes"
+    );
+    assert!(
+        !sb.socket_path.exists(),
+        "offline commands MUST NOT start daemon"
+    );
+    assert!(!sb.state_dir.join("state.sqlite3-shm").exists());
+
+    let d = &off_json["data"];
+    assert_eq!(d["source"], "offline_readonly");
+    assert_eq!(d["paused"], true);
+    assert_eq!(d["already_resumed"], false);
+    assert_eq!(d["queue_resume_gate_state"], "loaded");
+    assert_eq!(d["historical_snapshot"]["pending_notification_count"], 1);
+    assert_eq!(
+        d["historical_snapshot"]["max_paused_notification_seq"],
+        old_notif_seq
+    );
+    assert!(d["historical_snapshot"]["queued_count"].as_u64().unwrap() >= 1);
+    assert_eq!(d["live_eligibility"]["resumed_queued_count"], 1, "{d}");
+    assert_eq!(
+        d["live_eligibility"]["resumed_queued_ids"],
+        json!([queued_id])
+    );
+    assert_eq!(
+        d["live_eligibility"]["resumed_notification_count"], 1,
+        "{d}"
+    );
+    assert_eq!(
+        d["live_eligibility"]["resumed_notification_seqs"],
+        json!([old_notif_seq])
+    );
+    assert_eq!(d["resumed_notification_count"], 1);
+    assert_eq!(d["isolated_delivery_unknown"]["count"], 0);
+    let (off_txt_out, _) = fix29_out_text(&off_txt);
+    assert!(
+        off_txt_out.contains("eligible_notifications=1"),
+        "{off_txt_out}"
+    );
+    assert!(
+        off_txt_out.contains("pending_notifications=1"),
+        "{off_txt_out}"
+    );
+    assert!(
+        off_txt_out.contains(&format!("notification seqs   : {old_notif_seq}")),
+        "{off_txt_out}"
+    );
+
+    // ---- Online (daemon running): identical CLI JSON (minus `source`) and identical text.
+    sb.start_daemon();
+    thread::sleep(Duration::from_millis(250));
+    let on_json_out = sb.run_cli(&["daemon", "resume-queue", "--dry-run", "--json"], None);
+    assert_eq!(on_json_out.status.code(), Some(0));
+    let on_json = parse_json_stdout(&on_json_out);
+    assert_eq!(on_json["data"]["source"], "daemon");
+    assert_eq!(
+        fix29_strip_source(on_json.clone()),
+        fix29_strip_source(off_json.clone()),
+        "online vs offline resume-queue --dry-run --json MUST match"
+    );
+    let on_txt = sb.run_cli(&["daemon", "resume-queue", "--dry-run"], None);
+    assert_eq!(
+        fix29_out_text(&on_txt).0,
+        off_txt_out,
+        "online vs offline resume-queue --dry-run text MUST match"
+    );
+    let on_bare = sb.run_cli(&["daemon", "resume-queue", "--json"], None);
+    assert_eq!(on_bare.status.code(), Some(2));
+    assert_eq!(
+        fix29_strip_source(parse_json_stdout(&on_bare)),
+        fix29_strip_source(parse_json_stdout(&off_bare)),
+        "online vs offline bare resume-queue MUST match"
+    );
+
+    // ---- Confirm persistence failure: gate write fails -> non-zero, never already_resumed.
+    if unsafe { libc::geteuid() } != 0 {
+        fs::set_permissions(&sb.state_dir, Permissions::from_mode(0o500)).unwrap();
+        let fail = sb.run_cli(&["daemon", "resume-queue", "--confirm", "--json"], None);
+        fs::set_permissions(&sb.state_dir, Permissions::from_mode(0o700)).unwrap();
+        let (fail_out, fail_err) = fix29_out_text(&fail);
+        assert_ne!(
+            fail.status.code(),
+            Some(0),
+            "confirm MUST fail when the confirmed gate cannot be persisted: stdout={fail_out} stderr={fail_err}"
+        );
+        let fail_doc = parse_json_stdout(&fail);
+        assert_eq!(fail_doc["ok"], false);
+        let fail_next = fail_doc["error"]["next_step"].as_str().unwrap_or_default();
+        assert!(
+            fail_next.contains("could not be persisted") && !fail_next.contains("unreadable"),
+            "persist failure MUST get persistence remediation, not load remediation: {fail_out}"
+        );
+        assert!(!fail_out.contains("already_resumed"));
+        let st = parse_json_stdout(&sb.run_cli(&["daemon", "status", "--json"], None));
+        assert_eq!(
+            st["data"]["queue_paused_pending_confirm"], true,
+            "gate MUST stay paused after a failed confirm persist"
+        );
+        let gate: QueueResumeGateRecord = serde_json::from_str(
+            &fs::read_to_string(sb.state_dir.join("queue-resume-gate.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(gate.paused);
+    }
+
+    // ---- Successful confirm, then duplicate confirm (idempotent `already_resumed`).
+    let conf = sb.run_cli(&["daemon", "resume-queue", "--confirm", "--json"], None);
+    assert_eq!(conf.status.code(), Some(0), "{:?}", fix29_out_text(&conf));
+    let conf_doc = parse_json_stdout(&conf);
+    assert_eq!(conf_doc["data"]["confirmed"], true);
+    assert_eq!(conf_doc["data"]["already_resumed"], false);
+    assert_eq!(conf_doc["data"]["paused"], false);
+    assert_eq!(conf_doc["data"]["queue_resume_gate"]["paused"], false);
+    assert_eq!(
+        conf_doc["data"]["historical_snapshot"]["pending_notification_count"],
+        1
+    );
+    assert!(conf_doc["data"]["live_eligibility"].is_object());
+
+    let dup = sb.run_cli(&["daemon", "resume-queue", "--confirm", "--json"], None);
+    assert_eq!(dup.status.code(), Some(0));
+    let dup_doc = parse_json_stdout(&dup);
+    assert_eq!(dup_doc["data"]["already_resumed"], true);
+    assert_eq!(
+        dup_doc["data"]["live_eligibility"]["resumed_queued_count"],
+        0
+    );
+    assert_eq!(
+        dup_doc["data"]["live_eligibility"]["resumed_notification_count"],
+        0
+    );
+    let dup_txt = sb.run_cli(&["daemon", "resume-queue", "--confirm"], None);
+    assert_eq!(dup_txt.status.code(), Some(0));
+    assert!(
+        fix29_out_text(&dup_txt)
+            .0
+            .contains("Queue resume gate was already confirmed")
+    );
+
+    // ---- Online vs offline consistency for a load-failed gate.
+    sb.stop_daemon_gracefully();
+    let gate_path = sb.state_dir.join("queue-resume-gate.json");
+    fix29_write_gate(&gate_path, "{corrupt json", 0o600);
+    let off_fail = sb.run_cli(&["daemon", "resume-queue", "--dry-run", "--json"], None);
+    assert_eq!(off_fail.status.code(), Some(4));
+    let off_fail_doc = parse_json_stdout(&off_fail);
+    sb.start_daemon();
+    let on_fail = sb.run_cli(&["daemon", "resume-queue", "--dry-run", "--json"], None);
+    let (on_fail_out, _) = fix29_out_text(&on_fail);
+    assert_eq!(on_fail.status.code(), Some(4), "{on_fail_out}");
+    let on_fail_doc = parse_json_stdout(&on_fail);
+    assert_eq!(on_fail_doc["ok"], false);
+    assert_eq!(on_fail_doc["error"]["code"], off_fail_doc["error"]["code"]);
+    assert!(
+        on_fail_doc["error"]["next_step"]
+            .as_str()
+            .is_some_and(|s| s.contains("fail-closed")),
+        "{on_fail_out}"
+    );
+    assert!(!on_fail_out.contains("already_resumed"));
+    let on_status = parse_json_stdout(&sb.run_cli(&["daemon", "status", "--json"], None));
+    assert_eq!(on_status["data"]["queue_paused_pending_confirm"], true);
+    assert_eq!(on_status["data"]["queue_resume_gate_state"], "load_failed");
+}

@@ -4256,10 +4256,8 @@ fn run_daemon_status(args: &[String]) -> i32 {
             }
             let state_rec = ServiceStateStore::load_readonly(&paths).ok().flatten();
             let last_error = read_last_daemon_error_readonly(&paths, state_rec.as_ref());
-            let queue_gate = QueueResumeGateStore::load_readonly(&paths.state_dir, paths.uid)
-                .ok()
-                .flatten();
-            let queue_paused = queue_gate.as_ref().is_some_and(|g| g.paused);
+            let gate_state = QueueGateDiskState::load_readonly(&paths.state_dir, paths.uid);
+            let queue_paused = gate_state.is_paused();
             let preserved_handles = ExecutionReattachRegistry::count_surviving_readonly(&paths);
             let hosts =
                 probe_available_hosts_readonly(&path_env, home.as_deref(), !paths.test_mode);
@@ -4298,7 +4296,9 @@ fn run_daemon_status(args: &[String]) -> i32 {
                     repair_guidance.push(step.clone());
                 }
             }
-            if queue_paused {
+            if let Some(reason) = gate_state.load_error() {
+                repair_guidance.push(queue_gate_load_failed_remediation(&paths.state_dir, reason));
+            } else if queue_paused {
                 repair_guidance.push(
                     "Old queued work is paused pending explicit user confirmation after uninstall/reinstall. Inspect with `patmat daemon resume-queue --dry-run`, then confirm with `patmat daemon resume-queue --confirm` (delivery_unknown items still require `patmat manage resolve-delivery`)."
                         .to_string(),
@@ -4337,6 +4337,8 @@ fn run_daemon_status(args: &[String]) -> i32 {
                         "available_hosts": hosts,
                         "last_error": last_error,
                         "queue_paused_pending_confirm": queue_paused,
+                        "queue_resume_gate_state": gate_state.as_str(),
+                        "queue_resume_gate_error": gate_state.load_error(),
                         "preserved_exec_handles": preserved_handles,
                         "wake_operations": WAKE_OPERATIONS,
                         "passive_operations": PASSIVE_OPERATIONS,
@@ -4379,7 +4381,11 @@ fn run_daemon_status(args: &[String]) -> i32 {
                 if preserved_handles > 0 {
                     println!("  preserved execution handles: {preserved_handles}");
                 }
-                if queue_paused {
+                if let Some(reason) = gate_state.load_error() {
+                    println!(
+                        "  queue resume gate: paused (fail-closed; queue-resume-gate.json failed to load: {reason})"
+                    );
+                } else if queue_paused {
                     println!("  queue resume gate: paused (awaiting explicit user confirmation)");
                 }
                 if let Some(ref le) = last_error {
@@ -4414,7 +4420,12 @@ fn run_daemon_status(args: &[String]) -> i32 {
                     repair_guidance.push(step.clone());
                 }
             }
-            if st.queue_paused_pending_confirm == Some(true) {
+            // Passive read-only disk diagnosis so a corrupted gate surfaces its concrete error and
+            // remediation even while the daemon runs fail-closed.
+            let gate_state = QueueGateDiskState::load_readonly(&paths.state_dir, paths.uid);
+            if let Some(reason) = gate_state.load_error() {
+                repair_guidance.push(queue_gate_load_failed_remediation(&paths.state_dir, reason));
+            } else if st.queue_paused_pending_confirm == Some(true) {
                 repair_guidance.push(
                     "Old queued work is paused pending explicit user confirmation after uninstall/reinstall. Inspect with `patmat daemon resume-queue --dry-run`, then confirm with `patmat daemon resume-queue --confirm` (delivery_unknown items still require `patmat manage resolve-delivery`)."
                         .to_string(),
@@ -4447,6 +4458,11 @@ fn run_daemon_status(args: &[String]) -> i32 {
                             serde_json::to_value(le).unwrap_or(Value::Null),
                         );
                     }
+                    obj.insert("queue_resume_gate_state".into(), json!(gate_state.as_str()));
+                    obj.insert(
+                        "queue_resume_gate_error".into(),
+                        json!(gate_state.load_error()),
+                    );
                     obj.insert("wake_operations".into(), json!(WAKE_OPERATIONS));
                     obj.insert("passive_operations".into(), json!(PASSIVE_OPERATIONS));
                     obj.insert("repair_guidance".into(), json!(repair_guidance));
@@ -4492,7 +4508,11 @@ fn run_daemon_status(args: &[String]) -> i32 {
                 if let Some(n) = st.preserved_exec_handles.filter(|&n| n > 0) {
                     println!("  preserved execution handles: {n}");
                 }
-                if st.queue_paused_pending_confirm == Some(true) {
+                if let Some(reason) = gate_state.load_error() {
+                    println!(
+                        "  queue resume gate: paused (fail-closed; queue-resume-gate.json failed to load: {reason})"
+                    );
+                } else if st.queue_paused_pending_confirm == Some(true) {
                     println!("  queue resume gate: paused (awaiting explicit user confirmation)");
                 }
                 if let Some(ref le) = last_error {
@@ -4735,6 +4755,388 @@ fn run_daemon_restart(args: &[String]) -> i32 {
     }
 }
 
+/// Strictly read-only three-state view of `queue-resume-gate.json` shared by offline
+/// `patmat daemon status`, `patmat daemon resume-queue`, and `patmat doctor` (FIX-29).
+///
+/// - `Missing`: no gate file; old queued work is NOT paused.
+/// - `Loaded`: a valid gate; paused iff [`QueueResumeGateRecord::has_pending_old_work_to_confirm`]
+///   (a confirmed-empty `0/0` gate with zero captured work is NOT paused).
+/// - `LoadFailed`: corrupted / unreadable / wrong-owner / oversized / symlinked / negative-cutoff
+///   gate; reported as paused fail-closed with the concrete error and remediation guidance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum QueueGateDiskState {
+    Missing,
+    Loaded(patmat_core::service::QueueResumeGateRecord),
+    LoadFailed(String),
+}
+
+impl QueueGateDiskState {
+    pub(crate) fn load_readonly(state_dir: &std::path::Path, uid: u32) -> Self {
+        match QueueResumeGateStore::load_readonly(state_dir, uid) {
+            Ok(None) => Self::Missing,
+            Ok(Some(rec)) => Self::Loaded(rec),
+            Err(reason) => Self::LoadFailed(reason),
+        }
+    }
+
+    pub(crate) fn as_str(&self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Loaded(_) => "loaded",
+            Self::LoadFailed(_) => "load_failed",
+        }
+    }
+
+    pub(crate) fn record(&self) -> Option<&patmat_core::service::QueueResumeGateRecord> {
+        match self {
+            Self::Loaded(rec) => Some(rec),
+            Self::Missing | Self::LoadFailed(_) => None,
+        }
+    }
+
+    pub(crate) fn load_error(&self) -> Option<&str> {
+        match self {
+            Self::LoadFailed(reason) => Some(reason.as_str()),
+            Self::Missing | Self::Loaded(_) => None,
+        }
+    }
+
+    /// Effective pause state, matching the resident daemon's
+    /// `DaemonState::is_queue_paused_pending_confirm` (fail-closed on `LoadFailed`).
+    pub(crate) fn is_paused(&self) -> bool {
+        match self {
+            Self::Missing => false,
+            Self::Loaded(rec) => rec.has_pending_old_work_to_confirm(),
+            Self::LoadFailed(_) => true,
+        }
+    }
+
+    /// `(max_paused_queue_seq, paused_notification_cutoff)` used for the resume eligibility
+    /// preview, mirroring `daemon_resume_queue(confirm=false)`. `None` when the gate failed to
+    /// load (eligibility cannot be derived and MUST NOT be fabricated).
+    pub(crate) fn preview_cutoffs(&self) -> Option<(Option<i64>, Option<Option<i64>>)> {
+        match self {
+            Self::Missing => Some((Some(0), None)),
+            Self::Loaded(rec) if rec.has_pending_old_work_to_confirm() => {
+                Some((rec.max_paused_queue_seq, rec.paused_notification_cutoff()))
+            }
+            Self::Loaded(_) => Some((Some(0), None)),
+            Self::LoadFailed(_) => None,
+        }
+    }
+}
+
+/// Human remediation guidance for a `queue-resume-gate.json` that failed to load.
+pub(crate) fn queue_gate_load_failed_remediation(
+    state_dir: &std::path::Path,
+    reason: &str,
+) -> String {
+    let path = QueueResumeGateStore::path_in(state_dir);
+    let p = path.display();
+    let lower = reason.to_ascii_lowercase();
+    let fix = if lower.contains("symlink") || lower.contains("reparse") {
+        format!(
+            "{p} is a symlink/reparse point; replace it with the original regular owner-only (0600) file"
+        )
+    } else if lower.contains("owned by") || lower.contains("owner") {
+        format!("{p} is owned by another user; restore ownership to the current user (0600)")
+    } else if lower.contains("exceeds max size") {
+        format!("{p} exceeds the 256 KiB limit; restore a valid gate file from backup")
+    } else if lower.contains("cutoff") || lower.contains("non-negative") {
+        format!(
+            "{p} contains a negative sequence cutoff; restore a valid gate file (cutoffs must be >= 0) from backup"
+        )
+    } else if lower.contains("invalid json") || lower.contains("invalid utf-8") {
+        format!("{p} is corrupted (invalid JSON); restore a valid gate file from backup")
+    } else if lower.contains("not a regular file") {
+        format!("{p} is not a regular file; replace it with a regular owner-only (0600) file")
+    } else if lower.contains("permission denied")
+        || lower.contains("failed to read")
+        || lower.contains("cannot stat")
+    {
+        format!("{p} is unreadable; restore owner read/write permission (`chmod 600 {p}`)")
+    } else {
+        format!("inspect and repair {p}")
+    };
+    format!(
+        "{fix}. Old queued work and pending notifications stay paused (fail-closed) until the gate loads cleanly; then run `patmat daemon resume-queue --dry-run` and `patmat daemon resume-queue --confirm`. Removing the file instead lets ALL old queued work resume automatically on next daemon start."
+    )
+}
+
+fn queue_gate_load_failed_error(state_dir: &std::path::Path, reason: &str) -> PatmatError {
+    PatmatError::new(
+        ErrorCode::DaemonUnavailable,
+        format!("queue-resume-gate.json failed to load (fail-closed): {reason}"),
+    )
+    .with_stage("daemon")
+    .with_recovery(ErrorRecovery::NeedsUser)
+    .with_next_step(queue_gate_load_failed_remediation(state_dir, reason))
+}
+
+/// Attach gate remediation to a daemon-side `queue-resume-gate.json` error so online and offline
+/// `resume-queue` report the same guidance: load failures get load remediation, while a failed
+/// `--confirm` persist (temp-file create/write/rename) gets persistence remediation.
+fn with_queue_gate_remediation(
+    err: PatmatError,
+    state_dir: &std::path::Path,
+    confirming: bool,
+) -> PatmatError {
+    if err.next_step.is_some() || !err.message.contains("queue-resume-gate.json") {
+        return err;
+    }
+    let reason = err.message.clone();
+    if reason.contains("failed to load") || reason.contains("unreadable or corrupt") {
+        err.with_recovery(ErrorRecovery::NeedsUser)
+            .with_next_step(queue_gate_load_failed_remediation(state_dir, &reason))
+    } else if confirming {
+        err.with_recovery(ErrorRecovery::NeedsUser).with_next_step(format!(
+            "The confirmed queue-resume-gate.json could not be persisted, so the gate stays paused and nothing was resumed. Ensure {} is an owner-writable (0700) directory with free space, then rerun `patmat daemon resume-queue --confirm`.",
+            state_dir.display()
+        ))
+    } else {
+        err
+    }
+}
+
+fn fmt_cutoff(cutoff: Option<i64>) -> String {
+    cutoff.map_or_else(|| "none(fail-closed)".to_string(), |c| c.to_string())
+}
+
+fn fmt_seqs(seqs: &[i64]) -> String {
+    seqs.iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Historical gate snapshot captured when the gate was armed (never live eligibility).
+fn resume_queue_historical_snapshot(
+    gate: Option<&patmat_core::service::QueueResumeGateRecord>,
+) -> Value {
+    match gate {
+        None => json!({ "available": false }),
+        Some(g) => json!({
+            "available": true,
+            "reason": g.reason,
+            "paused_at_ms": g.paused_at_ms,
+            "source_version": g.source_version,
+            "running_count": g.pending_snapshot.running_count,
+            "queued_count": g.pending_snapshot.queued_count,
+            "delivery_unknown_count": g.pending_snapshot.delivery_unknown_count,
+            "pending_notification_count": g.pending_notification_count,
+            "max_paused_queue_seq": g.max_paused_queue_seq,
+            "max_paused_notification_seq": g.max_paused_notification_seq,
+            "snapshot_source": g.pending_snapshot.source,
+        }),
+    }
+}
+
+/// Live eligibility computed for this run (queue + notifications).
+fn resume_queue_live_eligibility(res: &patmat_proto::DaemonResumeQueueResult) -> Value {
+    json!({
+        "resumed_queued_count": res.resumed_queued_count,
+        "resumed_queued_ids": res.resumed_queued_ids,
+        "resumed_targets": res.resumed_targets,
+        "excluded_revoked_count": res.excluded_revoked_count,
+        "excluded_ended_count": res.excluded_ended_count,
+        "resumed_notification_count": res.resumed_notification_count,
+        "resumed_notification_seqs": res.resumed_notification_seqs,
+        "resumed_notification_targets": res.resumed_notification_targets,
+        "excluded_ended_notification_count": res.excluded_ended_notification_count,
+        "excluded_ended_notification_seqs": res.excluded_ended_notification_seqs,
+        "paused_target_notification_count": res.paused_target_notification_count,
+        "paused_target_notification_seqs": res.paused_target_notification_seqs,
+    })
+}
+
+/// Structured `resume-queue` JSON `data`: the typed IPC result (wire-compatible) plus explicit
+/// `historical_snapshot`, `live_eligibility`, and `isolated_delivery_unknown` sections.
+fn resume_queue_report_data(
+    res: &patmat_proto::DaemonResumeQueueResult,
+    source: &str,
+    paused: bool,
+) -> Value {
+    let mut data = serde_json::to_value(res).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = data.as_object_mut() {
+        obj.insert("source".into(), json!(source));
+        obj.insert("paused".into(), json!(paused));
+        obj.insert("eligibility".into(), json!("verified"));
+        obj.insert(
+            "queue_resume_gate_state".into(),
+            json!(if res.queue_resume_gate.is_some() {
+                "loaded"
+            } else {
+                "missing"
+            }),
+        );
+        obj.insert(
+            "historical_snapshot".into(),
+            resume_queue_historical_snapshot(res.queue_resume_gate.as_ref()),
+        );
+        obj.insert(
+            "live_eligibility".into(),
+            resume_queue_live_eligibility(res),
+        );
+        obj.insert(
+            "isolated_delivery_unknown".into(),
+            json!({
+                "count": res.isolated_delivery_unknown_count,
+                "ids": res.isolated_delivery_unknown_ids,
+                "remain_isolated": res.unknown_deliveries_remain_isolated,
+                "next_step": "patmat manage resolve-delivery",
+            }),
+        );
+    }
+    data
+}
+
+/// Human breakdown lines shared by online and offline `resume-queue` output.
+fn resume_queue_breakdown_lines(res: &patmat_proto::DaemonResumeQueueResult) -> Vec<String> {
+    let mut lines = Vec::new();
+    match res.queue_resume_gate.as_ref() {
+        Some(g) => lines.push(format!(
+            "  historical snapshot (captured when gate was armed): queued={} running={} delivery_unknown={} pending_notifications={} (queue_cutoff={}, notification_cutoff={})",
+            g.pending_snapshot.queued_count,
+            g.pending_snapshot.running_count,
+            g.pending_snapshot.delivery_unknown_count,
+            g.pending_notification_count
+                .map_or_else(|| "unknown".to_string(), |n| n.to_string()),
+            fmt_cutoff(g.max_paused_queue_seq),
+            fmt_cutoff(g.max_paused_notification_seq),
+        )),
+        None => lines.push(
+            "  historical snapshot: none (no queue-resume-gate.json)".to_string(),
+        ),
+    }
+    lines.push(format!(
+        "  live eligibility (this run): queued={} notifications={} targets={}",
+        res.resumed_queued_count,
+        res.resumed_notification_count,
+        res.resumed_targets.len()
+    ));
+    if !res.resumed_queued_ids.is_empty() {
+        lines.push(format!(
+            "    queued ids          : {}",
+            res.resumed_queued_ids.join(", ")
+        ));
+    }
+    if !res.resumed_notification_seqs.is_empty() {
+        lines.push(format!(
+            "    notification seqs   : {} (targets: {})",
+            fmt_seqs(&res.resumed_notification_seqs),
+            res.resumed_notification_targets.join(", ")
+        ));
+    }
+    lines.push(format!(
+        "    excluded            : revoked={} ended={} ended_notifications={}",
+        res.excluded_revoked_count, res.excluded_ended_count, res.excluded_ended_notification_count
+    ));
+    if !res.excluded_ended_notification_seqs.is_empty() {
+        lines.push(format!(
+            "    ended notif seqs    : {}",
+            fmt_seqs(&res.excluded_ended_notification_seqs)
+        ));
+    }
+    lines.push(format!(
+        "    paused-target notifications: {}{} (stay pending until the target is resolved)",
+        res.paused_target_notification_count,
+        if res.paused_target_notification_seqs.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", fmt_seqs(&res.paused_target_notification_seqs))
+        }
+    ));
+    lines.push(format!(
+        "  isolated delivery_unknown: {}{} (require `patmat manage resolve-delivery`)",
+        res.isolated_delivery_unknown_count,
+        if res.isolated_delivery_unknown_ids.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", res.isolated_delivery_unknown_ids.join(", "))
+        }
+    ));
+    lines
+}
+
+/// Offline resume preview built strictly read-only from the on-disk gate and a verified
+/// in-memory SQLite snapshot (FIX-22). Never fabricates zero items on an unverified snapshot.
+fn offline_resume_queue_preview(
+    paths: &RuntimePaths,
+    gate_state: &QueueGateDiskState,
+) -> Result<patmat_proto::DaemonResumeQueueResult, PatmatError> {
+    let Some((queue_cutoff, notif_cutoff)) = gate_state.preview_cutoffs() else {
+        return Err(queue_gate_load_failed_error(
+            &paths.state_dir,
+            gate_state.load_error().unwrap_or("unknown error"),
+        ));
+    };
+    let snap = patmat_store::recovery::preview_resume_eligibility_readonly(
+        &paths.state_dir,
+        queue_cutoff,
+        notif_cutoff,
+    )?;
+    let resumed_targets = snap.merged_eligible_target_ids();
+    let gate = gate_state.record().cloned();
+    let q = snap.queue;
+    let n = snap.notifications;
+    Ok(patmat_proto::DaemonResumeQueueResult {
+        confirmed: false,
+        already_resumed: !gate_state.is_paused(),
+        confirmed_at_ms: gate.as_ref().and_then(|g| g.confirmed_at_ms),
+        confirmed_by: gate.as_ref().and_then(|g| g.confirmed_by.clone()),
+        resumed_targets,
+        resumed_queued_count: q.eligible_queued_ids.len(),
+        resumed_queued_ids: q.eligible_queued_ids,
+        excluded_revoked_count: q.excluded_revoked_ids.len(),
+        excluded_ended_count: q.excluded_ended_ids.len(),
+        isolated_delivery_unknown_count: q.isolated_delivery_unknown_ids.len(),
+        isolated_delivery_unknown_ids: q.isolated_delivery_unknown_ids,
+        unknown_deliveries_remain_isolated: true,
+        resumed_notification_count: n.eligible_job_seqs.len(),
+        resumed_notification_seqs: n.eligible_job_seqs,
+        resumed_notification_targets: n.eligible_target_ids,
+        excluded_ended_notification_count: n.excluded_ended_job_seqs.len(),
+        excluded_ended_notification_seqs: n.excluded_ended_job_seqs,
+        paused_target_notification_count: n.paused_target_job_seqs.len(),
+        paused_target_notification_seqs: n.paused_target_job_seqs,
+        queue_resume_gate: gate,
+    })
+}
+
+/// Print a `resume-queue` failure where the gate is paused (or failed to load) but live
+/// eligibility could not be derived: NEVER emits `already_resumed` or fabricated zero counts.
+fn print_resume_queue_unknown_eligibility(
+    err: &PatmatError,
+    gate_state: &QueueGateDiskState,
+    source: &str,
+    as_json: bool,
+) {
+    let err = err.clone().normalized();
+    if as_json {
+        let doc = json!({
+            "ok": false,
+            "error": err,
+            "data": {
+                "source": source,
+                "paused": gate_state.is_paused(),
+                "eligibility": "unknown",
+                "queue_resume_gate_state": gate_state.as_str(),
+                "queue_resume_gate_error": gate_state.load_error(),
+                "historical_snapshot": resume_queue_historical_snapshot(gate_state.record()),
+            },
+            "warnings": [],
+        });
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+    } else {
+        println!(
+            "Queue resume gate: {} (paused={}, eligibility unknown; zero changes performed)",
+            gate_state.as_str(),
+            gate_state.is_paused()
+        );
+    }
+    eprintln!("{}", err.cli_text());
+}
+
 fn run_daemon_resume_queue(args: &[String]) -> i32 {
     let want_json = want_json_flag(args);
     let mut as_json = false;
@@ -4798,10 +5200,11 @@ fn run_daemon_resume_queue(args: &[String]) -> i32 {
 
     if !confirm {
         // Strictly zero-write, zero-wake preview path.
-        let preview = match DaemonClient::connect_existing(&paths, ClientKind::Doctor) {
+        let (preview, source) = match DaemonClient::connect_existing(&paths, ClientKind::Doctor) {
             Ok(mut client) => match client.daemon_resume_queue(false, None) {
-                Ok(res) => res,
+                Ok(res) => (res, "daemon"),
                 Err(err) => {
+                    let err = with_queue_gate_remediation(err, &paths.state_dir, false);
                     print_daemon_err(&err, as_json);
                     return err.exit_code;
                 }
@@ -4814,81 +5217,60 @@ fn run_daemon_resume_queue(args: &[String]) -> i32 {
                     print_daemon_err(&err, as_json);
                     return err.exit_code;
                 }
-                let gate = QueueResumeGateStore::load_readonly(&paths.state_dir, paths.uid)
-                    .ok()
-                    .flatten();
-                let is_paused = gate.as_ref().is_some_and(|g| g.paused);
-                let active = patmat_store::inspect_active_work_readonly(&paths.state_dir);
-                let queued_ids: Vec<String> = active
-                    .summary
-                    .items
-                    .iter()
-                    .filter(|i| i.category == patmat_core::service::UninstallWorkCategory::Queued)
-                    .map(|i| i.task_id.clone())
-                    .collect();
-                let unknown_ids: Vec<String> = active
-                    .summary
-                    .items
-                    .iter()
-                    .filter(|i| {
-                        i.category == patmat_core::service::UninstallWorkCategory::DeliveryUnknown
-                    })
-                    .map(|i| i.task_id.clone())
-                    .collect();
-                patmat_proto::DaemonResumeQueueResult {
-                    confirmed: false,
-                    already_resumed: !is_paused,
-                    confirmed_at_ms: gate.as_ref().and_then(|g| g.confirmed_at_ms),
-                    confirmed_by: gate.as_ref().and_then(|g| g.confirmed_by.clone()),
-                    resumed_targets: Vec::new(),
-                    resumed_queued_count: queued_ids.len(),
-                    resumed_queued_ids: queued_ids,
-                    excluded_revoked_count: 0,
-                    excluded_ended_count: 0,
-                    isolated_delivery_unknown_count: unknown_ids.len(),
-                    isolated_delivery_unknown_ids: unknown_ids,
-                    unknown_deliveries_remain_isolated: true,
-                    resumed_notification_count: 0,
-                    resumed_notification_seqs: Vec::new(),
-                    resumed_notification_targets: Vec::new(),
-                    excluded_ended_notification_count: 0,
-                    excluded_ended_notification_seqs: Vec::new(),
-                    paused_target_notification_count: 0,
-                    paused_target_notification_seqs: Vec::new(),
-                    queue_resume_gate: gate,
+                let gate_state = QueueGateDiskState::load_readonly(&paths.state_dir, paths.uid);
+                match offline_resume_queue_preview(&paths, &gate_state) {
+                    Ok(res) => (res, "offline_readonly"),
+                    Err(err) => {
+                        let err = if gate_state.load_error().is_none() && err.next_step.is_none() {
+                            err.with_next_step(
+                                "The offline SQLite snapshot could not be verified, so live eligibility is unknown (no items were counted). Retry when the store is quiescent, or start the daemon with `patmat daemon start` and rerun `patmat daemon resume-queue --dry-run`.",
+                            )
+                        } else {
+                            err
+                        };
+                        print_resume_queue_unknown_eligibility(
+                            &err,
+                            &gate_state,
+                            "offline_readonly",
+                            as_json,
+                        );
+                        return err.exit_code;
+                    }
                 }
             }
         };
 
+        let paused = !preview.already_resumed;
         if dry_run || preview.already_resumed {
             if as_json {
-                let doc = json!({ "ok": true, "data": preview, "warnings": [] });
+                let doc = json!({
+                    "ok": true,
+                    "data": resume_queue_report_data(&preview, source, paused),
+                    "warnings": [],
+                });
                 println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
-            } else if preview.already_resumed {
-                println!(
-                    "Queue resume gate is not paused (isolated delivery_unknown={}).",
-                    preview.isolated_delivery_unknown_count
-                );
             } else {
-                println!(
-                    "Queue resume gate preview (paused=true, zero changes performed): eligible_queued={}, isolated_delivery_unknown={}",
-                    preview.resumed_queued_count, preview.isolated_delivery_unknown_count
-                );
-                if !preview.resumed_queued_ids.is_empty() {
+                if preview.already_resumed {
                     println!(
-                        "  eligible queued : {}",
-                        preview.resumed_queued_ids.join(", ")
+                        "Queue resume gate is not paused (isolated delivery_unknown={}).",
+                        preview.isolated_delivery_unknown_count
+                    );
+                } else {
+                    println!(
+                        "Queue resume gate preview (paused=true, zero changes performed): eligible_queued={}, eligible_notifications={}, isolated_delivery_unknown={}",
+                        preview.resumed_queued_count,
+                        preview.resumed_notification_count,
+                        preview.isolated_delivery_unknown_count
                     );
                 }
-                if !preview.isolated_delivery_unknown_ids.is_empty() {
+                for line in resume_queue_breakdown_lines(&preview) {
+                    println!("{line}");
+                }
+                if !preview.already_resumed {
                     println!(
-                        "  isolated unknown: {} (require `patmat manage resolve-delivery`)",
-                        preview.isolated_delivery_unknown_ids.join(", ")
+                        "  next: Run `patmat daemon resume-queue --confirm` to resume eligible queued items and notifications."
                     );
                 }
-                println!(
-                    "  next            : Run `patmat daemon resume-queue --confirm` to resume eligible queued items."
-                );
             }
             return 0;
         }
@@ -4896,8 +5278,10 @@ fn run_daemon_resume_queue(args: &[String]) -> i32 {
         let err = PatmatError::new(
             ErrorCode::InvalidArgument,
             format!(
-                "old queued work is paused after uninstall/reinstall (eligible_queued={}, isolated_delivery_unknown={}); explicit `--confirm` is required to resume eligible pending items.",
-                preview.resumed_queued_count, preview.isolated_delivery_unknown_count
+                "old queued work is paused after uninstall/reinstall (eligible_queued={}, eligible_notifications={}, isolated_delivery_unknown={}); explicit `--confirm` is required to resume eligible pending items.",
+                preview.resumed_queued_count,
+                preview.resumed_notification_count,
+                preview.isolated_delivery_unknown_count
             ),
         )
         .with_stage("daemon")
@@ -4910,12 +5294,25 @@ fn run_daemon_resume_queue(args: &[String]) -> i32 {
             let doc = json!({
                 "ok": false,
                 "error": err,
-                "data": preview,
+                "data": resume_queue_report_data(&preview, source, paused),
                 "warnings": [],
             });
             println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+        } else {
+            for line in resume_queue_breakdown_lines(&preview) {
+                println!("{line}");
+            }
         }
         eprintln!("{}", err.cli_text());
+        return err.exit_code;
+    }
+
+    // Fail closed BEFORE connecting or auto-starting the daemon when the on-disk gate cannot be
+    // loaded: the daemon would refuse to confirm anyway, and starting it gains nothing.
+    let gate_state = QueueGateDiskState::load_readonly(&paths.state_dir, paths.uid);
+    if let Some(reason) = gate_state.load_error() {
+        let err = queue_gate_load_failed_error(&paths.state_dir, reason);
+        print_resume_queue_unknown_eligibility(&err, &gate_state, "offline_readonly", as_json);
         return err.exit_code;
     }
 
@@ -4930,26 +5327,38 @@ fn run_daemon_resume_queue(args: &[String]) -> i32 {
     match client.daemon_resume_queue(true, Some("cli:explicit_user_confirm".to_string())) {
         Ok(res) => {
             if as_json {
-                let doc = json!({ "ok": true, "data": res, "warnings": [] });
+                let doc = json!({
+                    "ok": true,
+                    "data": resume_queue_report_data(&res, "daemon", false),
+                    "warnings": [],
+                });
                 println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
-            } else if res.already_resumed {
-                println!(
-                    "Queue resume gate was already confirmed (isolated delivery_unknown={}).",
-                    res.isolated_delivery_unknown_count
-                );
             } else {
-                println!(
-                    "Confirmed queue resume: resumed {} eligible queued item(s) across {} target(s) (excluded revoked={}, ended={}; isolated delivery_unknown={} still require `patmat manage resolve-delivery`).",
-                    res.resumed_queued_count,
-                    res.resumed_targets.len(),
-                    res.excluded_revoked_count,
-                    res.excluded_ended_count,
-                    res.isolated_delivery_unknown_count
-                );
+                if res.already_resumed {
+                    println!(
+                        "Queue resume gate was already confirmed (isolated delivery_unknown={}).",
+                        res.isolated_delivery_unknown_count
+                    );
+                } else {
+                    println!(
+                        "Confirmed queue resume: resumed {} eligible queued item(s) and {} notification(s) across {} target(s) (excluded revoked={}, ended={}, ended_notifications={}; isolated delivery_unknown={} still require `patmat manage resolve-delivery`).",
+                        res.resumed_queued_count,
+                        res.resumed_notification_count,
+                        res.resumed_targets.len(),
+                        res.excluded_revoked_count,
+                        res.excluded_ended_count,
+                        res.excluded_ended_notification_count,
+                        res.isolated_delivery_unknown_count
+                    );
+                }
+                for line in resume_queue_breakdown_lines(&res) {
+                    println!("{line}");
+                }
             }
             0
         }
         Err(err) => {
+            let err = with_queue_gate_remediation(err, &paths.state_dir, true);
             print_daemon_err(&err, as_json);
             err.exit_code
         }
@@ -5488,11 +5897,21 @@ Inspect or explicitly confirm resuming eligible confirmed-unsent queued items pr
 uninstall/reinstall (`queue-resume-gate.json`).
 
 Options:
-  --dry-run   Zero-write, zero-wake preview of eligible queued items and isolated delivery_unknown items
-  --confirm   Explicitly confirm resuming ONLY eligible confirmed-unsent queued items (revoked/ended
-              items are excluded; delivery_unknown items STILL remain isolated for `patmat manage resolve-delivery`)
+  --dry-run   Zero-write, zero-wake preview of eligible queued items, gated notifications, and isolated
+              delivery_unknown items (works offline from a verified read-only SQLite snapshot)
+  --confirm   Explicitly confirm resuming ONLY eligible confirmed-unsent queued items and notifications
+              (revoked/ended items are excluded; delivery_unknown items STILL remain isolated for
+              `patmat manage resolve-delivery`)
   --json      Emit structured JSON output
-  -h, --help  Show this help message",
+  -h, --help  Show this help message
+
+Output separates the historical snapshot captured when the gate was armed from the live
+eligibility computed for this run and the isolated delivery_unknown items.
+
+Common failures:
+  exit 4 (daemon_unavailable) queue-resume-gate.json failed to load (corrupted, unreadable, symlinked,
+                              oversized, or negative cutoff); old work stays paused fail-closed
+  exit 10 (store_failure)     Offline SQLite snapshot could not be verified; eligibility is unknown",
 
         "version" => "\
 usage: patmat version [--help]
@@ -5509,7 +5928,188 @@ mod tests {
     use super::*;
     use patmat_core::envelope::SubjectSource;
     use patmat_core::identity::HostKind;
-    use patmat_proto::{AskFromInfo, AskToInfo};
+    use patmat_core::service::{QueuePauseReason, QueueResumeGateRecord, UninstallWorkSummary};
+    use patmat_proto::{AskFromInfo, AskToInfo, DaemonResumeQueueResult};
+
+    fn fix29_gate(
+        queue: Option<i64>,
+        notif: Option<i64>,
+        pending: Option<usize>,
+    ) -> QueueResumeGateRecord {
+        QueueResumeGateRecord::armed_with_cutoffs(
+            QueuePauseReason::UninstallPreservedData,
+            1_700_000_000_000,
+            None,
+            UninstallWorkSummary::default(),
+            queue,
+            notif,
+            pending,
+        )
+    }
+
+    #[test]
+    fn queue_gate_disk_state_three_state_pause_and_preview_cutoffs() {
+        let missing = QueueGateDiskState::Missing;
+        assert!(!missing.is_paused());
+        assert_eq!(missing.as_str(), "missing");
+        assert_eq!(missing.preview_cutoffs(), Some((Some(0), None)));
+
+        // Dual zero with no captured work: NOT paused.
+        let dual_zero = QueueGateDiskState::Loaded(fix29_gate(Some(0), Some(0), Some(0)));
+        assert!(!dual_zero.is_paused());
+        assert_eq!(dual_zero.preview_cutoffs(), Some((Some(0), None)));
+
+        // One-sided non-zero queue cutoff: paused with independent notification cutoff.
+        let queue_only = QueueGateDiskState::Loaded(fix29_gate(Some(7), Some(0), Some(0)));
+        assert!(queue_only.is_paused());
+        assert_eq!(queue_only.preview_cutoffs(), Some((Some(7), Some(Some(0)))));
+
+        // Notification-only pause.
+        let notif_only = QueueGateDiskState::Loaded(fix29_gate(Some(0), Some(5), Some(1)));
+        assert!(notif_only.is_paused());
+        assert_eq!(notif_only.preview_cutoffs(), Some((Some(0), Some(Some(5)))));
+
+        // Legacy gate without notification cutoff fails closed on notifications.
+        let legacy = QueueGateDiskState::Loaded(fix29_gate(Some(0), None, None));
+        assert!(legacy.is_paused());
+        assert_eq!(legacy.preview_cutoffs(), Some((Some(0), Some(None))));
+
+        // Confirmed (unpaused) gate.
+        let mut confirmed = fix29_gate(Some(9), Some(4), Some(2));
+        confirmed.confirm_resume(1, "test");
+        let confirmed = QueueGateDiskState::Loaded(confirmed);
+        assert!(!confirmed.is_paused());
+        assert_eq!(confirmed.preview_cutoffs(), Some((Some(0), None)));
+
+        // Load failure: paused fail-closed, no derivable cutoffs, concrete error kept.
+        let failed = QueueGateDiskState::LoadFailed("invalid JSON in gate".to_string());
+        assert!(failed.is_paused());
+        assert_eq!(failed.as_str(), "load_failed");
+        assert_eq!(failed.preview_cutoffs(), None);
+        assert_eq!(failed.load_error(), Some("invalid JSON in gate"));
+        assert!(failed.record().is_none());
+    }
+
+    #[test]
+    fn queue_gate_disk_state_load_readonly_never_swallows_errors() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        let uid = crate::paths::effective_uid();
+        assert_eq!(
+            QueueGateDiskState::load_readonly(dir, uid),
+            QueueGateDiskState::Missing
+        );
+        let gate = QueueResumeGateStore::path_in(dir);
+        std::fs::write(&gate, "{corrupt").unwrap();
+        let st = QueueGateDiskState::load_readonly(dir, uid);
+        assert!(st.is_paused());
+        assert!(st.load_error().unwrap().contains("invalid JSON"));
+        std::fs::write(
+            &gate,
+            serde_json::to_string(&fix29_gate(Some(0), Some(0), Some(0))).unwrap(),
+        )
+        .unwrap();
+        let st = QueueGateDiskState::load_readonly(dir, uid);
+        assert_eq!(st.as_str(), "loaded");
+        assert!(!st.is_paused());
+    }
+
+    #[test]
+    fn queue_gate_remediation_classifies_load_and_persist_failures() {
+        let dir = std::path::Path::new("/state");
+        for (reason, needle) in [
+            ("refusing symlinked state file x", "symlink"),
+            ("x is owned by uid 1, expected 2", "ownership"),
+            ("x exceeds max size (262144 bytes)", "256 KiB"),
+            (
+                "invalid JSON in x: sequence cutoff must be non-negative (>= 0), got -1",
+                "negative sequence cutoff",
+            ),
+            ("invalid JSON in x: key must be a string", "corrupted"),
+            ("failed to read x: Permission denied", "chmod 600"),
+        ] {
+            let text = queue_gate_load_failed_remediation(dir, reason);
+            assert!(text.contains(needle), "{reason} -> {text}");
+            assert!(text.contains("fail-closed"));
+        }
+
+        let load_err = PatmatError::new(
+            ErrorCode::DaemonUnavailable,
+            "queue-resume-gate.json failed to load (fail-closed): invalid JSON in x",
+        );
+        let out = with_queue_gate_remediation(load_err, dir, false);
+        assert!(out.next_step.unwrap().contains("corrupted"));
+
+        let persist_err = PatmatError::new(
+            ErrorCode::DaemonUnavailable,
+            "failed to create temp file /state/.queue-resume-gate.json.tmp.1: Permission denied",
+        );
+        let out = with_queue_gate_remediation(persist_err.clone(), dir, true);
+        let next = out.next_step.unwrap();
+        assert!(next.contains("could not be persisted") && !next.contains("unreadable"));
+        assert!(
+            with_queue_gate_remediation(persist_err, dir, false)
+                .next_step
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn resume_queue_report_separates_historical_live_and_isolated_sections() {
+        let res = DaemonResumeQueueResult {
+            confirmed: false,
+            already_resumed: false,
+            confirmed_at_ms: None,
+            confirmed_by: None,
+            resumed_targets: vec!["t1".into()],
+            resumed_queued_count: 1,
+            resumed_queued_ids: vec!["q1".into()],
+            excluded_revoked_count: 0,
+            excluded_ended_count: 0,
+            isolated_delivery_unknown_count: 1,
+            isolated_delivery_unknown_ids: vec!["u1".into()],
+            unknown_deliveries_remain_isolated: true,
+            resumed_notification_count: 2,
+            resumed_notification_seqs: vec![3, 4],
+            resumed_notification_targets: vec!["t1".into()],
+            excluded_ended_notification_count: 1,
+            excluded_ended_notification_seqs: vec![5],
+            paused_target_notification_count: 1,
+            paused_target_notification_seqs: vec![6],
+            queue_resume_gate: Some(fix29_gate(Some(10), Some(6), Some(4))),
+        };
+        let data = resume_queue_report_data(&res, "offline_readonly", true);
+        assert_eq!(data["source"], "offline_readonly");
+        assert_eq!(data["paused"], true);
+        assert_eq!(data["queue_resume_gate_state"], "loaded");
+        assert_eq!(data["historical_snapshot"]["pending_notification_count"], 4);
+        assert_eq!(data["historical_snapshot"]["max_paused_queue_seq"], 10);
+        assert_eq!(data["live_eligibility"]["resumed_notification_count"], 2);
+        assert_eq!(
+            data["live_eligibility"]["resumed_notification_seqs"],
+            json!([3, 4])
+        );
+        assert_eq!(
+            data["live_eligibility"]["excluded_ended_notification_seqs"],
+            json!([5])
+        );
+        assert_eq!(
+            data["live_eligibility"]["paused_target_notification_seqs"],
+            json!([6])
+        );
+        assert_eq!(data["isolated_delivery_unknown"]["ids"], json!(["u1"]));
+        // Wire-compatible typed fields are preserved at the top level.
+        assert_eq!(data["resumed_notification_count"], 2);
+        assert_eq!(data["already_resumed"], false);
+
+        let text = resume_queue_breakdown_lines(&res).join("\n");
+        assert!(text.contains("historical snapshot (captured when gate was armed): queued=0"));
+        assert!(text.contains("pending_notifications=4"));
+        assert!(text.contains("live eligibility (this run): queued=1 notifications=2 targets=1"));
+        assert!(text.contains("notification seqs   : 3, 4"));
+        assert!(text.contains("paused-target notifications: 1 [6]"));
+        assert!(text.contains("isolated delivery_unknown: 1 [u1]"));
+    }
 
     #[test]
     fn daemon_stop_wait_timeout_covers_full_q7_60s_drain_window() {

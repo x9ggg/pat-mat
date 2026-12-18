@@ -34,6 +34,7 @@ use patmat_core::service::{
 use patmat_host::process::HostExecEnv;
 use patmat_proto::{ClientKind, DoctorDaemonResult, DoctorParams, PROTO_VERSION};
 
+use crate::cli::{QueueGateDiskState, queue_gate_load_failed_remediation};
 use crate::client::DaemonClient;
 use crate::daemon::handlers::doctor::DoctorDaemonPayload;
 use crate::daemon::reattach::ExecutionReattachRegistry;
@@ -2348,19 +2349,43 @@ fn append_passive_service_checks(
         );
     }
 
-    let queue_gate = QueueResumeGateStore::load_readonly(&paths.state_dir, paths.uid)
-        .ok()
-        .flatten();
+    // Three-state (`Missing` / `Loaded` / `LoadFailed`) read-only gate diagnosis shared with
+    // `patmat daemon status` / `resume-queue` (FIX-29): never swallow load errors.
+    let gate_state = QueueGateDiskState::load_readonly(&paths.state_dir, paths.uid);
+    if let Some(reason) = gate_state.load_error() {
+        checks.push(
+            DoctorCheck::new(
+                DoctorLayer::Daemon,
+                "queue_resume_gate",
+                CheckStatus::Fail,
+                format!(
+                    "queue-resume-gate.json failed to load; old queued work and pending notifications stay paused (fail-closed): {reason}"
+                ),
+            )
+            .with_code("queue_resume_gate_load_failed")
+            .with_path(
+                QueueResumeGateStore::path_in(&paths.state_dir)
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+            .with_wakes_service(false)
+            .with_next_step(queue_gate_load_failed_remediation(&paths.state_dir, reason)),
+        );
+        return;
+    }
+    let queue_gate = gate_state.record();
     let paused = live_daemon
         .and_then(|d| d.queue_paused_pending_confirm)
-        .unwrap_or_else(|| queue_gate.as_ref().is_some_and(|g| g.paused));
+        .unwrap_or_else(|| gate_state.is_paused());
     if paused {
         let pending = queue_gate
-            .as_ref()
             .map(|g| {
                 format!(
-                    " (queued={}, delivery_unknown={})",
-                    g.pending_snapshot.queued_count, g.pending_snapshot.delivery_unknown_count
+                    " (queued={}, delivery_unknown={}, pending_notifications={})",
+                    g.pending_snapshot.queued_count,
+                    g.pending_snapshot.delivery_unknown_count,
+                    g.pending_notification_count
+                        .map_or_else(|| "unknown".to_string(), |n| n.to_string())
                 )
             })
             .unwrap_or_default();
