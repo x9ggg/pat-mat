@@ -18,7 +18,7 @@ pub mod plan;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -862,16 +862,22 @@ fn run_install_or_uninstall(mode: &str, args: &[String]) -> i32 {
                         )
                         .with_stage("install"),
                     ),
-                    Ok(m) if m.file_type().is_symlink() || !m.file_type().is_dir() => Some(
-                        PatmatError::new(
-                            ErrorCode::InstallFailed,
-                            format!(
-                                "refusing symlinked or non-directory state dir {} for --pause-old-queue",
-                                env.patmat_state_dir.display()
-                            ),
+                    Ok(m)
+                        if m.file_type().is_symlink()
+                            || !m.file_type().is_dir()
+                            || is_windows_reparse_point_meta(&m) =>
+                    {
+                        Some(
+                            PatmatError::new(
+                                ErrorCode::InstallFailed,
+                                format!(
+                                    "refusing symlinked, reparse-point, or non-directory state dir {} for --pause-old-queue",
+                                    env.patmat_state_dir.display()
+                                ),
+                            )
+                            .with_stage("install"),
                         )
-                        .with_stage("install"),
-                    ),
+                    }
                     Ok(_) => {
                         let (
                             fresh_summary,
@@ -3659,7 +3665,11 @@ pub fn apply_execution_plan(
         // never silently dispatches old queued work before explicit user confirmation.
         // Any gate persistence failure MUST fail uninstall cleanly (never silently report success).
         let state_dir_regular = fs::symlink_metadata(&env.patmat_state_dir)
-            .map(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+            .map(|m| {
+                !m.file_type().is_symlink()
+                    && m.file_type().is_dir()
+                    && !is_windows_reparse_point_meta(&m)
+            })
             .unwrap_or(false);
         let db_present = state_dir_regular
             && match fs::symlink_metadata(env.patmat_state_dir.join("state.sqlite3")) {
@@ -3857,10 +3867,489 @@ pub fn apply_execution_plan(
     })
 }
 
+type PurgePreconditionError = (&'static str, Option<PathBuf>, String);
+
+#[derive(Debug)]
+enum DaemonLockProbeError {
+    NotFound,
+    UnsafeObject(String),
+    ProbeFailed(String),
+    OpenFailed(String),
+}
+
+trait DaemonLockFsOps {
+    type DirToken;
+    type FileId: Copy + Eq + std::fmt::Debug;
+    type Handle;
+
+    fn verify_state_dir(
+        &self,
+        state_dir: &Path,
+    ) -> Result<Option<Self::DirToken>, PurgePreconditionError>;
+    fn inspect_existing_lock_file(
+        &self,
+        lock_path: &Path,
+    ) -> Result<Self::FileId, DaemonLockProbeError>;
+    fn open_existing_lock_rw_no_reparse(
+        &self,
+        lock_path: &Path,
+    ) -> Result<Self::Handle, DaemonLockProbeError>;
+    fn inspect_opened_lock_handle(
+        &self,
+        handle: &Self::Handle,
+    ) -> Result<Self::FileId, DaemonLockProbeError>;
+    fn reverify_state_dir(
+        &self,
+        state_dir: &Path,
+        token: &Self::DirToken,
+    ) -> Result<(), PurgePreconditionError>;
+}
+
+struct RealDaemonLockFsOps;
+
+#[cfg(unix)]
+impl DaemonLockFsOps for RealDaemonLockFsOps {
+    type DirToken = Option<(u64, u64)>;
+    type FileId = (u64, u64);
+    type Handle = fs::File;
+
+    fn verify_state_dir(
+        &self,
+        state_dir: &Path,
+    ) -> Result<Option<Self::DirToken>, PurgePreconditionError> {
+        match fs::symlink_metadata(state_dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err((
+                "personal:daemon_lock",
+                Some(state_dir.to_path_buf()),
+                format!(
+                    "cannot inspect patmat state directory ({e}); refusing `patmat uninstall --purge-data` fail-closed"
+                ),
+            )),
+            Ok(meta) if meta.file_type().is_symlink() => {
+                // Preserve Unix dotfiles symlink-unlink contract (`remove_personal_path_safely`
+                // unlinks only the symlink itself and never deletes the external target).
+                Ok(Some(None))
+            }
+            Ok(meta) if !meta.file_type().is_dir() => Err((
+                "personal:daemon_lock",
+                Some(state_dir.to_path_buf()),
+                "patmat state directory is not a directory; refusing `patmat uninstall --purge-data` fail-closed"
+                    .to_string(),
+            )),
+            Ok(meta) => Ok(Some(Some((meta.dev(), meta.ino())))),
+        }
+    }
+
+    fn inspect_existing_lock_file(
+        &self,
+        lock_path: &Path,
+    ) -> Result<Self::FileId, DaemonLockProbeError> {
+        let meta = fs::symlink_metadata(lock_path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                DaemonLockProbeError::NotFound
+            } else {
+                DaemonLockProbeError::ProbeFailed(e.to_string())
+            }
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(DaemonLockProbeError::UnsafeObject(
+                "daemon.lock is a symlink or non-regular file".to_string(),
+            ));
+        }
+        Ok((meta.dev(), meta.ino()))
+    }
+
+    fn open_existing_lock_rw_no_reparse(
+        &self,
+        lock_path: &Path,
+    ) -> Result<Self::Handle, DaemonLockProbeError> {
+        let mut lock_opts = OpenOptions::new();
+        lock_opts
+            .read(true)
+            .write(true)
+            .create(false)
+            .create_new(false)
+            .custom_flags(libc::O_NOFOLLOW);
+        lock_opts.open(lock_path).map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                DaemonLockProbeError::UnsafeObject(
+                    "daemon.lock became a symlink before open".to_string(),
+                )
+            } else if e.kind() == std::io::ErrorKind::NotFound {
+                DaemonLockProbeError::NotFound
+            } else {
+                DaemonLockProbeError::OpenFailed(e.to_string())
+            }
+        })
+    }
+
+    fn inspect_opened_lock_handle(
+        &self,
+        handle: &Self::Handle,
+    ) -> Result<Self::FileId, DaemonLockProbeError> {
+        let meta = handle
+            .metadata()
+            .map_err(|e| DaemonLockProbeError::ProbeFailed(e.to_string()))?;
+        if !meta.file_type().is_file() {
+            return Err(DaemonLockProbeError::UnsafeObject(
+                "opened daemon.lock handle is not a regular file".to_string(),
+            ));
+        }
+        Ok((meta.dev(), meta.ino()))
+    }
+
+    fn reverify_state_dir(
+        &self,
+        state_dir: &Path,
+        token: &Self::DirToken,
+    ) -> Result<(), PurgePreconditionError> {
+        let Some((expected_dev, expected_ino)) = token else {
+            return Ok(());
+        };
+        let meta = fs::symlink_metadata(state_dir).map_err(|e| {
+            (
+                "personal:daemon_lock",
+                Some(state_dir.to_path_buf()),
+                format!(
+                    "cannot re-verify patmat state directory ({e}); refusing `patmat uninstall --purge-data` fail-closed"
+                ),
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err((
+                "personal:daemon_lock",
+                Some(state_dir.to_path_buf()),
+                "patmat state directory became a symlink or non-directory during daemon.lock verification; refusing `patmat uninstall --purge-data` fail-closed"
+                    .to_string(),
+            ));
+        }
+        if (meta.dev(), meta.ino()) != (*expected_dev, *expected_ino) {
+            return Err((
+                "personal:daemon_lock",
+                Some(state_dir.to_path_buf()),
+                "patmat state directory identity changed during daemon.lock verification; refusing `patmat uninstall --purge-data` fail-closed"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl DaemonLockFsOps for RealDaemonLockFsOps {
+    type DirToken = Vec<(
+        PathBuf,
+        patmat_core::windows_file_identity::WindowsFileIdentity,
+    )>;
+    type FileId = patmat_core::windows_file_identity::WindowsFileIdentity;
+    type Handle = fs::File;
+
+    fn verify_state_dir(
+        &self,
+        state_dir: &Path,
+    ) -> Result<Option<Self::DirToken>, PurgePreconditionError> {
+        use patmat_core::windows_file_identity::{WindowsIdentityError, inspect_dir_identity};
+        use std::path::Component;
+
+        let abs = if state_dir.is_absolute() {
+            state_dir.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|e| {
+                    (
+                        "personal:daemon_lock",
+                        Some(state_dir.to_path_buf()),
+                        format!(
+                            "cannot resolve current directory while inspecting patmat state directory ({e}); refusing `patmat uninstall --purge-data` fail-closed"
+                        ),
+                    )
+                })?
+                .join(state_dir)
+        };
+
+        let mut cur = PathBuf::new();
+        let mut verified = Vec::new();
+        let mut saw_normal = false;
+
+        for comp in abs.components() {
+            match comp {
+                Component::Prefix(prefix) => cur.push(prefix.as_os_str()),
+                Component::RootDir => cur.push(comp.as_os_str()),
+                Component::CurDir => continue,
+                Component::ParentDir => {
+                    if !cur.pop() {
+                        return Err((
+                            "personal:daemon_lock",
+                            Some(state_dir.to_path_buf()),
+                            "patmat state directory path escapes filesystem root; refusing `patmat uninstall --purge-data` fail-closed"
+                                .to_string(),
+                        ));
+                    }
+                    verified.pop();
+                }
+                Component::Normal(seg) => {
+                    saw_normal = true;
+                    cur.push(seg);
+                    match inspect_dir_identity(&cur) {
+                        Ok(inspected) => verified.push((cur.clone(), inspected.identity)),
+                        Err(WindowsIdentityError::NotFound) => return Ok(None),
+                        Err(WindowsIdentityError::ReparsePoint) => {
+                            return Err((
+                                "personal:daemon_lock",
+                                Some(cur),
+                                "patmat state directory or ancestor is a symlink, junction, or reparse point; refusing `patmat uninstall --purge-data` fail-closed"
+                                    .to_string(),
+                            ));
+                        }
+                        Err(WindowsIdentityError::WrongObjectKind { .. }) => {
+                            return Err((
+                                "personal:daemon_lock",
+                                Some(cur),
+                                "patmat state directory or ancestor is not a regular directory; refusing `patmat uninstall --purge-data` fail-closed"
+                                    .to_string(),
+                            ));
+                        }
+                        Err(err) => {
+                            return Err((
+                                "personal:daemon_lock",
+                                Some(cur),
+                                format!(
+                                    "cannot inspect patmat state directory ({err}); refusing `patmat uninstall --purge-data` fail-closed"
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        if !saw_normal {
+            match inspect_dir_identity(&cur) {
+                Ok(inspected) => verified.push((cur, inspected.identity)),
+                Err(WindowsIdentityError::NotFound) => return Ok(None),
+                Err(WindowsIdentityError::ReparsePoint) => {
+                    return Err((
+                        "personal:daemon_lock",
+                        Some(state_dir.to_path_buf()),
+                        "patmat state directory is a symlink, junction, or reparse point; refusing `patmat uninstall --purge-data` fail-closed"
+                            .to_string(),
+                    ));
+                }
+                Err(err) => {
+                    return Err((
+                        "personal:daemon_lock",
+                        Some(state_dir.to_path_buf()),
+                        format!(
+                            "cannot inspect patmat state directory ({err}); refusing `patmat uninstall --purge-data` fail-closed"
+                        ),
+                    ));
+                }
+            }
+        }
+
+        Ok(Some(verified))
+    }
+
+    fn inspect_existing_lock_file(
+        &self,
+        lock_path: &Path,
+    ) -> Result<Self::FileId, DaemonLockProbeError> {
+        use patmat_core::windows_file_identity::{
+            WindowsIdentityError, inspect_regular_file_identity,
+        };
+        match inspect_regular_file_identity(lock_path) {
+            Ok(inspected) => Ok(inspected.identity),
+            Err(WindowsIdentityError::NotFound) => Err(DaemonLockProbeError::NotFound),
+            Err(WindowsIdentityError::ReparsePoint) => Err(DaemonLockProbeError::UnsafeObject(
+                "daemon.lock is a symlink, junction, or reparse point".to_string(),
+            )),
+            Err(WindowsIdentityError::WrongObjectKind { .. }) => {
+                Err(DaemonLockProbeError::UnsafeObject(
+                    "daemon.lock is not a regular disk file".to_string(),
+                ))
+            }
+            Err(err) => Err(DaemonLockProbeError::ProbeFailed(err.to_string())),
+        }
+    }
+
+    fn open_existing_lock_rw_no_reparse(
+        &self,
+        lock_path: &Path,
+    ) -> Result<Self::Handle, DaemonLockProbeError> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const WIN32_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let mut lock_opts = OpenOptions::new();
+        lock_opts
+            .read(true)
+            .write(true)
+            .create(false)
+            .create_new(false)
+            .share_mode(patmat_core::windows_file_identity::WIN32_FULL_SHARE_MODE)
+            .custom_flags(WIN32_FILE_FLAG_OPEN_REPARSE_POINT);
+        lock_opts.open(lock_path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                DaemonLockProbeError::NotFound
+            } else {
+                DaemonLockProbeError::OpenFailed(e.to_string())
+            }
+        })
+    }
+
+    fn inspect_opened_lock_handle(
+        &self,
+        handle: &Self::Handle,
+    ) -> Result<Self::FileId, DaemonLockProbeError> {
+        use patmat_core::windows_file_identity::{
+            WindowsIdentityError, inspect_file_handle_identity,
+        };
+        match inspect_file_handle_identity(handle) {
+            Ok(inspected) => Ok(inspected.identity),
+            Err(WindowsIdentityError::ReparsePoint) => Err(DaemonLockProbeError::UnsafeObject(
+                "daemon.lock became a symlink, junction, or reparse point before open".to_string(),
+            )),
+            Err(WindowsIdentityError::WrongObjectKind { .. }) => {
+                Err(DaemonLockProbeError::UnsafeObject(
+                    "opened daemon.lock handle is not a regular disk file".to_string(),
+                ))
+            }
+            Err(WindowsIdentityError::NotFound) => Err(DaemonLockProbeError::NotFound),
+            Err(err) => Err(DaemonLockProbeError::ProbeFailed(err.to_string())),
+        }
+    }
+
+    fn reverify_state_dir(
+        &self,
+        _state_dir: &Path,
+        token: &Self::DirToken,
+    ) -> Result<(), PurgePreconditionError> {
+        use patmat_core::windows_file_identity::verify_dir_identity;
+        for (dir, expected_id) in token {
+            if let Err(err) = verify_dir_identity(dir, *expected_id) {
+                return Err((
+                    "personal:daemon_lock",
+                    Some(dir.clone()),
+                    format!(
+                        "patmat state directory or ancestor changed before/during daemon.lock verification ({err}); refusing `patmat uninstall --purge-data` fail-closed"
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn open_existing_daemon_lock_with_ops<O: DaemonLockFsOps>(
+    state_dir: &Path,
+    lock_path: &Path,
+    ops: &O,
+) -> Result<Option<O::Handle>, PurgePreconditionError> {
+    let Some(dir_token) = ops.verify_state_dir(state_dir)? else {
+        return Ok(None);
+    };
+
+    let expected_id = match ops.inspect_existing_lock_file(lock_path) {
+        Ok(id) => id,
+        Err(DaemonLockProbeError::NotFound) => {
+            ops.reverify_state_dir(state_dir, &dir_token)?;
+            return Ok(None);
+        }
+        Err(DaemonLockProbeError::UnsafeObject(msg)) => {
+            return Err((
+                "personal:daemon_lock",
+                Some(lock_path.to_path_buf()),
+                format!("{msg}; refusing `patmat uninstall --purge-data` fail-closed"),
+            ));
+        }
+        Err(DaemonLockProbeError::ProbeFailed(msg)) => {
+            return Err((
+                "personal:daemon_lock",
+                Some(lock_path.to_path_buf()),
+                format!(
+                    "cannot inspect daemon.lock ({msg}); refusing `patmat uninstall --purge-data` fail-closed"
+                ),
+            ));
+        }
+        Err(DaemonLockProbeError::OpenFailed(msg)) => {
+            return Err((
+                "personal:daemon_lock",
+                Some(lock_path.to_path_buf()),
+                format!(
+                    "cannot open daemon.lock to verify daemon is stopped ({msg}); fix permissions or stop the daemon before running `patmat uninstall --purge-data`"
+                ),
+            ));
+        }
+    };
+
+    let handle = ops
+        .open_existing_lock_rw_no_reparse(lock_path)
+        .map_err(|err| match err {
+            DaemonLockProbeError::UnsafeObject(msg) => (
+                "personal:daemon_lock",
+                Some(lock_path.to_path_buf()),
+                format!("{msg}; refusing `patmat uninstall --purge-data` fail-closed"),
+            ),
+            DaemonLockProbeError::ProbeFailed(msg) => (
+                "personal:daemon_lock",
+                Some(lock_path.to_path_buf()),
+                format!(
+                    "cannot inspect daemon.lock ({msg}); refusing `patmat uninstall --purge-data` fail-closed"
+                ),
+            ),
+            DaemonLockProbeError::NotFound => (
+                "personal:daemon_lock",
+                Some(lock_path.to_path_buf()),
+                "daemon.lock disappeared concurrently before open; refusing `patmat uninstall --purge-data` fail-closed"
+                    .to_string(),
+            ),
+            DaemonLockProbeError::OpenFailed(msg) => (
+                "personal:daemon_lock",
+                Some(lock_path.to_path_buf()),
+                format!(
+                    "cannot open daemon.lock to verify daemon is stopped ({msg}); fix permissions or stop the daemon before running `patmat uninstall --purge-data`"
+                ),
+            ),
+        })?;
+
+    let opened_id = ops
+        .inspect_opened_lock_handle(&handle)
+        .map_err(|err| match err {
+            DaemonLockProbeError::UnsafeObject(msg) => (
+                "personal:daemon_lock",
+                Some(lock_path.to_path_buf()),
+                format!("{msg}; refusing `patmat uninstall --purge-data` fail-closed"),
+            ),
+            DaemonLockProbeError::ProbeFailed(msg) | DaemonLockProbeError::OpenFailed(msg) => (
+                "personal:daemon_lock",
+                Some(lock_path.to_path_buf()),
+                format!(
+                    "cannot verify opened daemon.lock handle ({msg}); refusing `patmat uninstall --purge-data` fail-closed"
+                ),
+            ),
+            DaemonLockProbeError::NotFound => (
+                "personal:daemon_lock",
+                Some(lock_path.to_path_buf()),
+                "opened daemon.lock handle is invalid; refusing `patmat uninstall --purge-data` fail-closed"
+                    .to_string(),
+            ),
+        })?;
+
+    if opened_id != expected_id {
+        return Err((
+            "personal:daemon_lock",
+            Some(lock_path.to_path_buf()),
+            format!(
+                "daemon.lock file identity changed before open (expected {expected_id:?}, opened {opened_id:?}); refusing `patmat uninstall --purge-data` fail-closed"
+            ),
+        ));
+    }
+
+    ops.reverify_state_dir(state_dir, &dir_token)?;
+    Ok(Some(handle))
+}
+
 /// Fail-closed pre-flight guard before purging personal data via `--purge-data`.
-fn verify_purge_preconditions(
-    env: &InstallEnv,
-) -> Result<(), (&'static str, Option<std::path::PathBuf>, String)> {
+fn verify_purge_preconditions(env: &InstallEnv) -> Result<(), PurgePreconditionError> {
     if let Some(ref raw) = env.ignored_install_state_dir_env {
         return Err((
             "personal:unsupported_env_override",
@@ -3892,70 +4381,30 @@ fn verify_purge_preconditions(
     }
 
     let lock_path = env.patmat_state_dir.join("daemon.lock");
-    match fs::symlink_metadata(&lock_path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err((
-                "personal:daemon_lock",
-                Some(lock_path),
-                format!(
-                    "cannot inspect daemon.lock ({e}); refusing `patmat uninstall --purge-data` fail-closed"
-                ),
-            ));
-        }
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    if let Some(file) =
+        open_existing_daemon_lock_with_ops(&env.patmat_state_dir, &lock_path, &RealDaemonLockFsOps)?
+    {
+        match crate::sys::FlockGuard::try_lock_exclusive(file) {
+            Ok(Some(_guard)) => {
+                // Acquired exclusively -> daemon is not running; drop guard immediately.
+            }
+            Ok(None) => {
                 return Err((
-                    "personal:daemon_lock",
+                    "personal:daemon_running",
                     Some(lock_path),
-                    "daemon.lock is a symlink or non-regular file; refusing `patmat uninstall --purge-data` fail-closed"
+                    "patmat daemon is currently running; stop it with `patmat daemon stop` before running `patmat uninstall --purge-data`"
                         .to_string(),
                 ));
             }
-            let mut lock_opts = OpenOptions::new();
-            lock_opts.read(true).write(true);
-            #[cfg(unix)]
-            lock_opts.custom_flags(libc::O_NOFOLLOW);
-            #[cfg(windows)]
-            if patmat::sys_windows::is_reparse_point(&lock_path).unwrap_or(false) {
+            Err(err) => {
                 return Err((
                     "personal:daemon_lock",
                     Some(lock_path),
-                    "daemon.lock is a reparse point; refusing `patmat uninstall --purge-data` fail-closed"
-                        .to_string(),
-                ));
-            }
-            let file = lock_opts.open(&lock_path).map_err(|e| {
-                (
-                    "personal:daemon_lock",
-                    Some(lock_path.clone()),
                     format!(
-                        "cannot open daemon.lock to verify daemon is stopped ({e}); fix permissions or stop the daemon before running `patmat uninstall --purge-data`"
+                        "cannot lock daemon.lock to verify daemon is stopped ({}); refusing `patmat uninstall --purge-data` fail-closed",
+                        err.message
                     ),
-                )
-            })?;
-            match crate::sys::FlockGuard::try_lock_exclusive(file) {
-                Ok(Some(_guard)) => {
-                    // Acquired exclusively -> daemon is not running; drop guard immediately.
-                }
-                Ok(None) => {
-                    return Err((
-                        "personal:daemon_running",
-                        Some(lock_path),
-                        "patmat daemon is currently running; stop it with `patmat daemon stop` before running `patmat uninstall --purge-data`"
-                            .to_string(),
-                    ));
-                }
-                Err(err) => {
-                    return Err((
-                        "personal:daemon_lock",
-                        Some(lock_path),
-                        format!(
-                            "cannot lock daemon.lock to verify daemon is stopped ({}); refusing `patmat uninstall --purge-data` fail-closed",
-                            err.message
-                        ),
-                    ));
-                }
+                ));
             }
         }
     }
@@ -5262,5 +5711,476 @@ mod tests {
                 .iter()
                 .any(|ic| ic.check == "active_work_inventory")
         );
+    }
+
+    #[test]
+    fn fix25_purge_daemon_lock_seam_enforces_fail_closed_probe_reparse_swap_and_no_create() {
+        use patmat_core::windows_file_identity::WindowsFileIdentity;
+        use std::cell::Cell;
+
+        struct MockDaemonLockOps {
+            dir_res: Result<Option<WindowsFileIdentity>, PurgePreconditionError>,
+            pre_res: Result<WindowsFileIdentity, DaemonLockProbeError>,
+            open_res: Result<(), DaemonLockProbeError>,
+            post_res: Result<WindowsFileIdentity, DaemonLockProbeError>,
+            reverify_dir_ok: bool,
+            open_calls: Cell<usize>,
+        }
+
+        impl MockDaemonLockOps {
+            fn clone_probe_err(err: &DaemonLockProbeError) -> DaemonLockProbeError {
+                match err {
+                    DaemonLockProbeError::NotFound => DaemonLockProbeError::NotFound,
+                    DaemonLockProbeError::UnsafeObject(m) => {
+                        DaemonLockProbeError::UnsafeObject(m.clone())
+                    }
+                    DaemonLockProbeError::ProbeFailed(m) => {
+                        DaemonLockProbeError::ProbeFailed(m.clone())
+                    }
+                    DaemonLockProbeError::OpenFailed(m) => {
+                        DaemonLockProbeError::OpenFailed(m.clone())
+                    }
+                }
+            }
+        }
+
+        impl DaemonLockFsOps for MockDaemonLockOps {
+            type DirToken = WindowsFileIdentity;
+            type FileId = WindowsFileIdentity;
+            type Handle = ();
+
+            fn verify_state_dir(
+                &self,
+                _state_dir: &Path,
+            ) -> Result<Option<Self::DirToken>, PurgePreconditionError> {
+                self.dir_res.clone()
+            }
+
+            fn inspect_existing_lock_file(
+                &self,
+                _lock_path: &Path,
+            ) -> Result<Self::FileId, DaemonLockProbeError> {
+                match &self.pre_res {
+                    Ok(id) => Ok(*id),
+                    Err(e) => Err(Self::clone_probe_err(e)),
+                }
+            }
+
+            fn open_existing_lock_rw_no_reparse(
+                &self,
+                _lock_path: &Path,
+            ) -> Result<Self::Handle, DaemonLockProbeError> {
+                self.open_calls.set(self.open_calls.get() + 1);
+                match &self.open_res {
+                    Ok(()) => Ok(()),
+                    Err(e) => Err(Self::clone_probe_err(e)),
+                }
+            }
+
+            fn inspect_opened_lock_handle(
+                &self,
+                _handle: &Self::Handle,
+            ) -> Result<Self::FileId, DaemonLockProbeError> {
+                match &self.post_res {
+                    Ok(id) => Ok(*id),
+                    Err(e) => Err(Self::clone_probe_err(e)),
+                }
+            }
+
+            fn reverify_state_dir(
+                &self,
+                state_dir: &Path,
+                _token: &Self::DirToken,
+            ) -> Result<(), PurgePreconditionError> {
+                if self.reverify_dir_ok {
+                    Ok(())
+                } else {
+                    Err((
+                        "personal:daemon_lock",
+                        Some(state_dir.to_path_buf()),
+                        "state dir swapped to junction during open".to_string(),
+                    ))
+                }
+            }
+        }
+
+        let state_dir = Path::new("/sandbox/state");
+        let lock_path = state_dir.join("daemon.lock");
+        let dir_id = WindowsFileIdentity::from_file_id_128(
+            0xABCD,
+            [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        )
+        .unwrap();
+        let lock_id_a = WindowsFileIdentity::from_file_id_128(
+            0xABCD,
+            [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        )
+        .unwrap();
+        let lock_id_hi_diff = WindowsFileIdentity::from_file_id_128(
+            0xABCD,
+            [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9],
+        )
+        .unwrap();
+
+        // 1. Missing daemon.lock -> Ok(None) and NEVER calls open (no create).
+        let ops_missing = MockDaemonLockOps {
+            dir_res: Ok(Some(dir_id)),
+            pre_res: Err(DaemonLockProbeError::NotFound),
+            open_res: Ok(()),
+            post_res: Ok(lock_id_a),
+            reverify_dir_ok: true,
+            open_calls: Cell::new(0),
+        };
+        assert_eq!(
+            open_existing_daemon_lock_with_ops(state_dir, &lock_path, &ops_missing).unwrap(),
+            None
+        );
+        assert_eq!(ops_missing.open_calls.get(), 0);
+
+        // 2. Probe error on pre-probe -> fail-closed, NEVER calls open.
+        let ops_probe_err = MockDaemonLockOps {
+            dir_res: Ok(Some(dir_id)),
+            pre_res: Err(DaemonLockProbeError::ProbeFailed(
+                "ERROR_ACCESS_DENIED".to_string(),
+            )),
+            open_res: Ok(()),
+            post_res: Ok(lock_id_a),
+            reverify_dir_ok: true,
+            open_calls: Cell::new(0),
+        };
+        let err =
+            open_existing_daemon_lock_with_ops(state_dir, &lock_path, &ops_probe_err).unwrap_err();
+        assert_eq!(err.0, "personal:daemon_lock");
+        assert_eq!(ops_probe_err.open_calls.get(), 0);
+
+        // 3. Junction / reparse point / symlink on pre-probe -> rejected, NEVER calls open.
+        let ops_reparse = MockDaemonLockOps {
+            dir_res: Ok(Some(dir_id)),
+            pre_res: Err(DaemonLockProbeError::UnsafeObject(
+                "daemon.lock is a symlink, junction, or reparse point".to_string(),
+            )),
+            open_res: Ok(()),
+            post_res: Ok(lock_id_a),
+            reverify_dir_ok: true,
+            open_calls: Cell::new(0),
+        };
+        let err =
+            open_existing_daemon_lock_with_ops(state_dir, &lock_path, &ops_reparse).unwrap_err();
+        assert_eq!(err.0, "personal:daemon_lock");
+        assert_eq!(ops_reparse.open_calls.get(), 0);
+
+        // 4. Junction / probe error on state_dir -> rejected, NEVER calls open.
+        let ops_dir_reparse = MockDaemonLockOps {
+            dir_res: Err((
+                "personal:daemon_lock",
+                Some(state_dir.to_path_buf()),
+                "state dir is a junction".to_string(),
+            )),
+            pre_res: Ok(lock_id_a),
+            open_res: Ok(()),
+            post_res: Ok(lock_id_a),
+            reverify_dir_ok: true,
+            open_calls: Cell::new(0),
+        };
+        assert!(
+            open_existing_daemon_lock_with_ops(state_dir, &lock_path, &ops_dir_reparse).is_err()
+        );
+        assert_eq!(ops_dir_reparse.open_calls.get(), 0);
+
+        // 5. Swap before open (128-bit high-word mismatch) -> rejected fail-closed.
+        let ops_swap = MockDaemonLockOps {
+            dir_res: Ok(Some(dir_id)),
+            pre_res: Ok(lock_id_a),
+            open_res: Ok(()),
+            post_res: Ok(lock_id_hi_diff),
+            reverify_dir_ok: true,
+            open_calls: Cell::new(0),
+        };
+        let err = open_existing_daemon_lock_with_ops(state_dir, &lock_path, &ops_swap).unwrap_err();
+        assert_eq!(err.0, "personal:daemon_lock");
+        assert!(err.2.contains("identity changed"));
+
+        // 6. Reparse point / probe error on opened handle -> rejected fail-closed.
+        let ops_post_reparse = MockDaemonLockOps {
+            dir_res: Ok(Some(dir_id)),
+            pre_res: Ok(lock_id_a),
+            open_res: Ok(()),
+            post_res: Err(DaemonLockProbeError::UnsafeObject(
+                "daemon.lock became a reparse point before open".to_string(),
+            )),
+            reverify_dir_ok: true,
+            open_calls: Cell::new(0),
+        };
+        assert!(
+            open_existing_daemon_lock_with_ops(state_dir, &lock_path, &ops_post_reparse).is_err()
+        );
+
+        // 7. Disappeared concurrently before open (open returns NotFound) -> rejected fail-closed.
+        let ops_vanished = MockDaemonLockOps {
+            dir_res: Ok(Some(dir_id)),
+            pre_res: Ok(lock_id_a),
+            open_res: Err(DaemonLockProbeError::NotFound),
+            post_res: Ok(lock_id_a),
+            reverify_dir_ok: true,
+            open_calls: Cell::new(0),
+        };
+        assert!(open_existing_daemon_lock_with_ops(state_dir, &lock_path, &ops_vanished).is_err());
+
+        // 8. State dir swapped during open -> rejected fail-closed.
+        let ops_dir_swap = MockDaemonLockOps {
+            dir_res: Ok(Some(dir_id)),
+            pre_res: Ok(lock_id_a),
+            open_res: Ok(()),
+            post_res: Ok(lock_id_a),
+            reverify_dir_ok: false,
+            open_calls: Cell::new(0),
+        };
+        assert!(open_existing_daemon_lock_with_ops(state_dir, &lock_path, &ops_dir_swap).is_err());
+
+        // 9. Exact matching identity -> succeeds and returns handle.
+        let ops_ok = MockDaemonLockOps {
+            dir_res: Ok(Some(dir_id)),
+            pre_res: Ok(lock_id_a),
+            open_res: Ok(()),
+            post_res: Ok(lock_id_a),
+            reverify_dir_ok: true,
+            open_calls: Cell::new(0),
+        };
+        assert_eq!(
+            open_existing_daemon_lock_with_ops(state_dir, &lock_path, &ops_ok).unwrap(),
+            Some(())
+        );
+        assert_eq!(ops_ok.open_calls.get(), 1);
+    }
+
+    #[test]
+    fn fix25_purge_data_rejects_unsafe_daemon_lock_and_preserves_external_sentinel_and_install() {
+        use crate::install::plan::OperationPlan;
+
+        let dir = TempDir::new().unwrap();
+        let (env, _home) = make_test_env(dir.path());
+        fs::create_dir_all(&env.patmat_config_dir).unwrap();
+        fs::create_dir_all(&env.patmat_state_dir).unwrap();
+        fs::write(env.patmat_config_dir.join("config.toml"), "keep = true\n").unwrap();
+        fs::write(env.patmat_state_dir.join("state.sqlite3"), b"keep-db").unwrap();
+
+        let external_dir = dir.path().join("external");
+        fs::create_dir_all(&external_dir).unwrap();
+        let external_sentinel = external_dir.join("sentinel.lock");
+        fs::write(&external_sentinel, "external-sentinel-intact").unwrap();
+
+        let make_purge_plan = || ExecutionPlan {
+            plan: OperationPlan {
+                mode: "uninstall".to_string(),
+                dry_run: false,
+                purge_data: true,
+                preview_level: "full".to_string(),
+                patmat_version: VERSION.to_string(),
+                repo_root: env.repo_root.to_string_lossy().into_owned(),
+                shim_path: env.shim_path.to_string_lossy().into_owned(),
+                git_commit: None,
+                git_ref: None,
+                pinned_ref: None,
+                manifest_path: InstallManifest::manifest_path(&env.install_state_dir)
+                    .to_string_lossy()
+                    .into_owned(),
+                backup_root: env
+                    .install_state_dir
+                    .join("backups/install")
+                    .to_string_lossy()
+                    .into_owned(),
+                items: Vec::new(),
+                restarts: Vec::new(),
+                conflicts: Vec::new(),
+                parse_errors: Vec::new(),
+                incomplete_checks: Vec::new(),
+                left_in_place: Vec::new(),
+                service_plan: None,
+                desktop_clients: Vec::new(),
+                uninstall_impact: None,
+                queue_resume_gate: None,
+            },
+            existing_manifest: None,
+            ops: vec![PlannedOp::PurgePersonalData {
+                config_dir: env.patmat_config_dir.clone(),
+                state_dir: env.patmat_state_dir.clone(),
+                install_state_dir: env.install_state_dir.clone(),
+            }],
+            found_any_cli: false,
+            sidebar_changed: false,
+        };
+
+        let lock_path = env.patmat_state_dir.join("daemon.lock");
+
+        // 1. Missing daemon.lock: verify_purge_preconditions passes AND never creates daemon.lock.
+        verify_purge_preconditions(&env).unwrap();
+        assert!(
+            !lock_path.exists(),
+            "verify_purge_preconditions must NEVER create a missing daemon.lock"
+        );
+
+        // 2. Non-regular directory at daemon.lock -> fails closed and leaves config/state/sentinel intact.
+        fs::create_dir(&lock_path).unwrap();
+        let fail_dir = apply_execution_plan(&env, make_purge_plan(), None).unwrap_err();
+        assert_eq!(fail_dir.recovery.failed_step, "personal:daemon_lock");
+        assert_eq!(
+            fs::read_to_string(env.patmat_config_dir.join("config.toml")).unwrap(),
+            "keep = true\n"
+        );
+        assert_eq!(
+            fs::read(env.patmat_state_dir.join("state.sqlite3")).unwrap(),
+            b"keep-db"
+        );
+        assert_eq!(
+            fs::read_to_string(&external_sentinel).unwrap(),
+            "external-sentinel-intact"
+        );
+        fs::remove_dir(&lock_path).unwrap();
+
+        // 3. Real Unix symlink + real swap-before-open tests.
+        #[cfg(unix)]
+        {
+            // 3a. Symlinked daemon.lock -> external sentinel -> fails closed, preserves everything.
+            symlink(&external_sentinel, &lock_path).unwrap();
+            let fail_sym = apply_execution_plan(&env, make_purge_plan(), None).unwrap_err();
+            assert_eq!(fail_sym.recovery.failed_step, "personal:daemon_lock");
+            assert_eq!(
+                fs::read_to_string(&external_sentinel).unwrap(),
+                "external-sentinel-intact"
+            );
+            assert_eq!(
+                fs::read_to_string(env.patmat_config_dir.join("config.toml")).unwrap(),
+                "keep = true\n"
+            );
+            assert_eq!(
+                fs::read(env.patmat_state_dir.join("state.sqlite3")).unwrap(),
+                b"keep-db"
+            );
+            fs::remove_file(&lock_path).unwrap();
+
+            // 3b. Real file swap before open (regular file -> different regular file).
+            fs::write(&lock_path, "v1").unwrap();
+            struct SwapBeforeOpenOps {
+                replace_with_symlink: Option<PathBuf>,
+            }
+            impl DaemonLockFsOps for SwapBeforeOpenOps {
+                type DirToken = <RealDaemonLockFsOps as DaemonLockFsOps>::DirToken;
+                type FileId = <RealDaemonLockFsOps as DaemonLockFsOps>::FileId;
+                type Handle = <RealDaemonLockFsOps as DaemonLockFsOps>::Handle;
+
+                fn verify_state_dir(
+                    &self,
+                    state_dir: &Path,
+                ) -> Result<Option<Self::DirToken>, PurgePreconditionError> {
+                    RealDaemonLockFsOps.verify_state_dir(state_dir)
+                }
+
+                fn inspect_existing_lock_file(
+                    &self,
+                    lock_path: &Path,
+                ) -> Result<Self::FileId, DaemonLockProbeError> {
+                    RealDaemonLockFsOps.inspect_existing_lock_file(lock_path)
+                }
+
+                fn open_existing_lock_rw_no_reparse(
+                    &self,
+                    lock_path: &Path,
+                ) -> Result<Self::Handle, DaemonLockProbeError> {
+                    let backup = lock_path.with_extension("old");
+                    fs::rename(lock_path, &backup).unwrap();
+                    if let Some(ref target) = self.replace_with_symlink {
+                        symlink(target, lock_path).unwrap();
+                    } else {
+                        fs::write(lock_path, "v2-swapped").unwrap();
+                    }
+                    RealDaemonLockFsOps.open_existing_lock_rw_no_reparse(lock_path)
+                }
+
+                fn inspect_opened_lock_handle(
+                    &self,
+                    handle: &Self::Handle,
+                ) -> Result<Self::FileId, DaemonLockProbeError> {
+                    RealDaemonLockFsOps.inspect_opened_lock_handle(handle)
+                }
+
+                fn reverify_state_dir(
+                    &self,
+                    state_dir: &Path,
+                    token: &Self::DirToken,
+                ) -> Result<(), PurgePreconditionError> {
+                    RealDaemonLockFsOps.reverify_state_dir(state_dir, token)
+                }
+            }
+
+            let err_file_swap = open_existing_daemon_lock_with_ops(
+                &env.patmat_state_dir,
+                &lock_path,
+                &SwapBeforeOpenOps {
+                    replace_with_symlink: None,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err_file_swap.0, "personal:daemon_lock");
+            assert!(err_file_swap.2.contains("identity changed"));
+            let _ = fs::remove_file(lock_path.with_extension("old"));
+
+            // 3c. Real symlink swap right before open -> O_NOFOLLOW catches ELOOP fail-closed.
+            let err_sym_swap = open_existing_daemon_lock_with_ops(
+                &env.patmat_state_dir,
+                &lock_path,
+                &SwapBeforeOpenOps {
+                    replace_with_symlink: Some(external_sentinel.clone()),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err_sym_swap.0, "personal:daemon_lock");
+            assert!(err_sym_swap.2.contains("symlink"));
+            assert_eq!(
+                fs::read_to_string(&external_sentinel).unwrap(),
+                "external-sentinel-intact"
+            );
+            let _ = fs::remove_file(lock_path.with_extension("old"));
+            let _ = fs::remove_file(&lock_path);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fix25_windows_native_purge_rejects_junction_daemon_lock_and_preserves_sentinel() {
+        let dir = TempDir::new().unwrap();
+        let (env, _home) = make_test_env(dir.path());
+        fs::create_dir_all(&env.patmat_config_dir).unwrap();
+        fs::create_dir_all(&env.patmat_state_dir).unwrap();
+        fs::write(env.patmat_config_dir.join("config.toml"), "keep = true\n").unwrap();
+
+        let victim_dir = dir.path().join("victim");
+        fs::create_dir_all(&victim_dir).unwrap();
+        let sentinel = victim_dir.join("sentinel.txt");
+        fs::write(&sentinel, "win-sentinel-intact").unwrap();
+
+        let lock_junction = env.patmat_state_dir.join("daemon.lock");
+        let status = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                lock_junction.to_str().unwrap(),
+                victim_dir.to_str().unwrap(),
+            ])
+            .status()
+            .expect("invoke mklink /J");
+        assert!(status.success(), "mklink /J failed");
+
+        let err = verify_purge_preconditions(&env).unwrap_err();
+        assert_eq!(err.0, "personal:daemon_lock");
+        assert_eq!(
+            fs::read_to_string(&sentinel).unwrap(),
+            "win-sentinel-intact"
+        );
+        assert_eq!(
+            fs::read_to_string(env.patmat_config_dir.join("config.toml")).unwrap(),
+            "keep = true\n"
+        );
+        let _ = fs::remove_dir(&lock_junction);
     }
 }
