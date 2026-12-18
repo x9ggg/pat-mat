@@ -483,7 +483,7 @@ pub enum DshReplyNotifyResult {
 }
 
 fn effective_reply_queue_limits(state: &DaemonState) -> (usize, Duration) {
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     if state.paths.test_mode {
         let cfg_path = state.paths.state_dir.join("test_dsh_notify_config.json");
         if let Ok(raw) = fs::read_to_string(&cfg_path) {
@@ -504,6 +504,98 @@ fn effective_reply_queue_limits(state: &DaemonState) -> (usize, Duration) {
     }
     let _ = state;
     (DEFAULT_REPLY_NOTIFY_QUEUE_CAP, DEFAULT_REPLY_NOTIFY_TTL)
+}
+
+/// Upper bound on SQLite `pending` rows scanned for the FIFO predecessor check (matches the
+/// `D/notifications.rs` per-target drain window).
+const FIFO_PREDECESSOR_SCAN_LIMIT: usize = 64;
+
+/// Wake the shared per-target `D/queue.rs` worker for the instance currently bound to `sess`
+/// (follows formal `rebind_instance_id` via `nudge_instance_id`). Callers MUST NOT hold
+/// `reply_queue`, `store`, or any gate lock.
+fn nudge_reply_queue_target(state: &DaemonState, sess: &ManagedDshSession) {
+    let inst_id = sess
+        .nudge_instance_id
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    state.queue.nudge_target(&inst_id);
+}
+
+/// SPEC-2 (FIX-27): `BlockedApproval` is a recoverable pre-claim defer, NEVER a terminal failure.
+///
+/// Releases ALL unclaimed RAM FIFO entries (their `queue_cap` occupancy and TTL clocks) back to
+/// durable SQLite `pending` WITHOUT writing SQLite, keeps `closed = false` and `in_progress_key`
+/// untouched, then nudges the shared per-target `D/queue.rs` worker. Clearing the whole FIFO (not
+/// just the head) keeps recovery in strict SQLite `seq ASC` order, and re-entry after approval
+/// gets a fresh `expires_at` so approval wait time never counts against the `Working` TTL.
+fn release_blocked_reply_queue_to_pending(state: &DaemonState, sess: &ManagedDshSession) {
+    {
+        let mut q = sess
+            .reply_queue
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        q.queue.clear();
+        sess.reply_queue.cv.notify_all();
+    }
+    nudge_reply_queue_target(state, sess);
+}
+
+/// True iff an older ungated SQLite `pending` notification for `target_instance_id` is NOT yet
+/// owned by this session's RAM FIFO, so delivering `job` now would overtake it (FIFO, FIX-27).
+///
+/// Snapshots `queue_resume_gate` BEFORE locking `store` and releases `store` BEFORE touching
+/// `reply_queue` (FIX-20 canonical lock order). Transient store errors never block delivery.
+fn has_unowned_pending_notification_predecessor(
+    state: &DaemonState,
+    sess: &ManagedDshSession,
+    target_instance_id: &str,
+    job: &NotificationJobRecord,
+) -> bool {
+    let notif_cutoff = crate::daemon::handlers::control::notification_cutoff_from_gate_state(
+        &state.queue_resume_gate_state(),
+    );
+    if matches!(notif_cutoff, Some(None)) {
+        return false;
+    }
+    let pending = {
+        let store = state.store();
+        store
+            .list_pending_notification_jobs_for_target(
+                target_instance_id,
+                notif_cutoff,
+                FIFO_PREDECESSOR_SCAN_LIMIT,
+            )
+            .unwrap_or_default()
+    };
+    let own_key = job.cas_key();
+    pending.iter().take_while(|p| p.seq < job.seq).any(|p| {
+        let key = p.cas_key();
+        key != own_key && !sess.reply_queue.contains_key(&key)
+    })
+}
+
+#[cfg(test)]
+type WorkerPreReserveHook = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(test)]
+fn worker_pre_reserve_hooks() -> &'static Mutex<HashMap<String, WorkerPreReserveHook>> {
+    static HOOKS: OnceLock<Mutex<HashMap<String, WorkerPreReserveHook>>> = OnceLock::new();
+    HOOKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Test-only one-shot hook fired by `run_reply_notification_worker` right before Step 5 slot
+/// reservation for `instance_id` (deterministic Idle-check -> reserve race injection).
+#[cfg(test)]
+fn run_worker_pre_reserve_hook_for_test(instance_id: &str) {
+    let hook = worker_pre_reserve_hooks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(instance_id);
+    if let Some(h) = hook {
+        h();
+    }
 }
 
 /// One live Daemon-held `dsh --profile acp` session bound to a verified host terminal.
@@ -4038,10 +4130,20 @@ impl DshManager {
         binding.incarnation = incarnation;
 
         let reply_queue = Arc::new(DshReplyQueue::new());
+        let nudge_instance_id = Arc::new(Mutex::new(binding.instance_id.clone()));
         {
+            // FIX-27: selftest sessions MUST also nudge `D/queue.rs` on every ACP state change so
+            // notifications deferred to SQLite `pending` (approval-blocked / queue-cap) recover
+            // once unblocked instead of stranding when the per-target worker already exited.
             let q_wake = Arc::clone(&reply_queue);
+            let weak_state = state.queue.daemon_handle();
+            let nudge_inst = Arc::clone(&nudge_instance_id);
             acp.add_state_listener(Arc::new(move || {
                 q_wake.notify_all();
+                if let Some(st) = weak_state.as_ref().and_then(Weak::upgrade) {
+                    let cur_id = nudge_inst.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    st.queue.nudge_target(&cur_id);
+                }
             }));
         }
         let published = binding.clone();
@@ -4056,7 +4158,7 @@ impl DshManager {
             core_id: core_id.clone(),
             owner_kind: ExecutionOwnerKind::EphemeralSelftest,
             handle_id: Mutex::new(None),
-            nudge_instance_id: Arc::new(Mutex::new(published.instance_id.clone())),
+            nudge_instance_id,
             reattach_socket: None,
             dsh_home: None,
             herdr_tab_id: None,
@@ -4359,6 +4461,16 @@ impl DshManager {
             };
         }
 
+        // FIX-27 FIFO: never overtake an older ungated SQLite `pending` notification (e.g. one
+        // deferred by `BlockedApproval` / `queue_cap`) that the RAM FIFO does not own yet; stay
+        // `pending` so `D/queue.rs` re-enters them strictly in `seq ASC` order.
+        if has_unowned_pending_notification_predecessor(state, &sess, &orig_inst.instance_id, job) {
+            return DshReplyNotifyResult::Deferred {
+                brief,
+                defer_reason: DeliveryDeferReason::QueueAhead,
+            };
+        }
+
         // Fast path: when FIFO queue is completely empty and idle, atomically reserve the ACP slot.
         if sess.reply_queue.is_empty_and_idle() {
             match sess.acp.try_reserve_prompt_slot(&binding.acp_session_id) {
@@ -4483,25 +4595,12 @@ impl DshManager {
                     };
                 }
                 Err(rej) if rej.code == ErrorCode::Blocked => {
-                    let mut store = state.store();
-                    let failed = store
-                        .fail_pending_notification_job(&cas_key, "blocked", now_utc_ms())
-                        .unwrap_or(false);
-                    if !failed
-                        && store
-                            .get_notification_job(&cas_key)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|j| {
-                                j.state == NotificationJobState::Skipped
-                                    && j.error_code.as_deref() == Some(SUPPRESSED_BY_INITIATOR_PULL)
-                            })
-                    {
-                        return DshReplyNotifyResult::Suppressed;
-                    }
-                    return DshReplyNotifyResult::NotDelivered {
-                        state: NotificationState::Failed,
-                        detail: Some(rej.message),
+                    // SPEC-2 (FIX-27): pre-claim `BlockedApproval` is recoverable. Write NOTHING
+                    // to SQLite (stays `pending`, 0 ACP prompts, never auto-approved); the caller
+                    // nudges / backs off the shared `D/queue.rs` worker until unblocked.
+                    return DshReplyNotifyResult::Deferred {
+                        brief,
+                        defer_reason: DeliveryDeferReason::TargetBlocked,
                     };
                 }
                 Err(rej) if rej.code == ErrorCode::StaleInstance => {
@@ -4517,6 +4616,15 @@ impl DshManager {
                     // Busy -> enqueue below!
                 }
             }
+        }
+
+        // SPEC-2 (FIX-27): never buffer into the RAM FIFO while approval-blocked (that would start
+        // a TTL clock and occupy `queue_cap` during a human wait). Stay SQLite `pending` instead.
+        if matches!(sess.acp.status(), AcpSessionState::BlockedApproval { .. }) {
+            return DshReplyNotifyResult::Deferred {
+                brief,
+                defer_reason: DeliveryDeferReason::TargetBlocked,
+            };
         }
 
         // Enqueue into bounded per-session FIFO async queue and return immediately (`pending`).
@@ -4578,19 +4686,12 @@ impl DshManager {
                 });
             }
             if q.queue.len() >= queue_cap {
+                // SPEC-2 (FIX-27): a full RAM FIFO is back-pressure, not failure. Keep SQLite
+                // `pending`; `D/queue.rs` backs off and the reply worker nudges on completion.
                 drop(q);
-                let mut store = state.store();
-                let _ = store.fail_pending_notification_job(
-                    &cas_key,
-                    "notification_queue_full",
-                    now_utc_ms(),
-                );
-                return DshReplyNotifyResult::NotDelivered {
-                    state: NotificationState::Failed,
-                    detail: Some(format!(
-                        "dsh ACP reply notification queue is full (cap={queue_cap}); requester can retrieve via patmat result {}.",
-                        cas_key.task_id
-                    )),
+                return DshReplyNotifyResult::Deferred {
+                    brief,
+                    defer_reason: DeliveryDeferReason::QueueAhead,
                 };
             }
             q.queue.push_back(item);
@@ -5157,6 +5258,16 @@ fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSe
 
                 if let Some(head) = q.queue.front() {
                     empty_since = None;
+                    // SPEC-2 (FIX-27): check `BlockedApproval` BEFORE TTL so a long human approval
+                    // wait (or the post-approval `Working` tail) never `notification_timeout`-kills
+                    // unclaimed notifications: release the whole RAM FIFO back to SQLite `pending`.
+                    if matches!(sess.acp.status(), AcpSessionState::BlockedApproval { .. }) {
+                        q.queue.clear();
+                        sess.reply_queue.cv.notify_all();
+                        drop(q);
+                        nudge_reply_queue_target(&state, &sess);
+                        break None;
+                    }
                     let now_inst = Instant::now();
                     if now_inst >= head.expires_at {
                         let expired = q.queue.pop_front().expect("front checked");
@@ -5237,26 +5348,11 @@ fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSe
             continue;
         }
 
-        // 3. Handle terminal ACP states (`BlockedApproval`, `Closed`) without unnecessary probes.
+        // 3. Handle ACP states without unnecessary probes: `Closed` is terminal, while
+        //    `BlockedApproval` is a recoverable pre-claim defer (SPEC-2 / FIX-27).
         match sess.acp.status() {
             AcpSessionState::BlockedApproval { .. } => {
-                let popped = {
-                    let mut q = sess
-                        .reply_queue
-                        .inner
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if q.queue.front().is_some_and(|h| h.cas_key == front.cas_key) {
-                        q.queue.pop_front()
-                    } else {
-                        None
-                    }
-                };
-                if let Some(item) = popped {
-                    let mut store = state.store();
-                    let _ =
-                        store.fail_pending_notification_job(&item.cas_key, "blocked", now_utc_ms());
-                }
+                release_blocked_reply_queue_to_pending(&state, &sess);
                 continue;
             }
             AcpSessionState::Closed { .. } => {
@@ -5335,6 +5431,9 @@ fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSe
             continue;
         }
 
+        #[cfg(test)]
+        run_worker_pre_reserve_hook_for_test(&binding.instance_id);
+
         // 5. Atomically reserve the ACP prompt slot (shared with selftest prompts — zero race!).
         let slot = match sess.acp.try_reserve_prompt_slot(&binding.acp_session_id) {
             Ok(s) => s,
@@ -5343,23 +5442,9 @@ fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSe
                 continue;
             }
             Err(rej) if rej.code == ErrorCode::Blocked => {
-                let popped = {
-                    let mut q = sess
-                        .reply_queue
-                        .inner
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if q.queue.front().is_some_and(|h| h.cas_key == front.cas_key) {
-                        q.queue.pop_front()
-                    } else {
-                        None
-                    }
-                };
-                if let Some(item) = popped {
-                    let mut store = state.store();
-                    let _ =
-                        store.fail_pending_notification_job(&item.cas_key, "blocked", now_utc_ms());
-                }
+                // SPEC-2 (FIX-27): Idle-check -> reserve race lost to `BlockedApproval`; no slot
+                // was reserved, so release RAM occupancy and keep SQLite `pending`.
+                release_blocked_reply_queue_to_pending(&state, &sess);
                 continue;
             }
             Err(rej) => {
@@ -5495,6 +5580,15 @@ fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSe
                 .unwrap_or_else(|e| e.into_inner());
             q.in_progress_key = None;
             sess.reply_queue.cv.notify_all();
+        }
+
+        // FIX-27: backfill SQLite `pending` overflow (`queue_cap`) / deferred rows immediately
+        // instead of waiting for the next `D/queue.rs` backoff tick (all locks released).
+        if crate::daemon::notifications::has_actionable_pending_notifications(
+            &state,
+            &binding.instance_id,
+        ) {
+            nudge_reply_queue_target(&state, &sess);
         }
     }
 }
@@ -10192,16 +10286,59 @@ records:
                 r#"#!/usr/bin/env python3
 import json
 import os
+import re
 import shlex
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 STATE = Path({mock_state:?})
 SOCK = {sock_str:?}
 DSH_BIN = {dsh_str:?}
+WRITE_LOCK = threading.Lock()
+PERM_EVENTS = {{}}
+PERM_OUTCOMES = {{}}
+
+def send_json(wf, obj):
+    with WRITE_LOCK:
+        wf.write(json.dumps(obj) + "\n")
+        wf.flush()
+
+def wait_gate(path, timeout=30.0):
+    if not path or path == "-":
+        return
+    dl = time.time() + timeout
+    while time.time() < dl and not os.path.exists(path):
+        time.sleep(0.01)
+
+def handle_mock_prompt(wf, req_id, sid, text):
+    # FIX-27 directives: MOCK_HOLD <gate> | MOCK_PERMISSION <pre_gate|-> <post_gate|-> |
+    # MOCK_REJECT (definite pre-execution -32602) | MOCK_UNKNOWN (ambiguous -32000).
+    if "MOCK_REJECT" in text:
+        send_json(wf, {{"jsonrpc": "2.0", "id": req_id, "error": {{"code": -32602, "message": "mock invalid params"}}}})
+        return
+    if "MOCK_UNKNOWN" in text:
+        send_json(wf, {{"jsonrpc": "2.0", "id": req_id, "error": {{"code": -32000, "message": "mock ambiguous failure"}}}})
+        return
+    send_json(wf, {{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid, "update": {{"sessionUpdate": "agent_thought_chunk", "content": {{"type": "text", "text": "working"}}}}}}}})
+    hold = re.search(r"MOCK_HOLD\s+(\S+)", text)
+    perm = re.search(r"MOCK_PERMISSION\s+(\S+)\s+(\S+)", text)
+    if hold:
+        wait_gate(hold.group(1))
+    elif perm:
+        wait_gate(perm.group(1))
+        perm_id = "perm-" + str(req_id)
+        ev = threading.Event()
+        PERM_EVENTS[perm_id] = ev
+        send_json(wf, {{"jsonrpc": "2.0", "id": perm_id, "method": "session/request_permission", "params": {{"sessionId": sid, "toolCall": {{"toolCallId": "tc-" + perm_id, "title": "Run mock tool"}}, "options": [{{"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"}}, {{"optionId": "reject-once", "name": "Reject", "kind": "reject_once"}}]}}}})
+        ev.wait(30.0)
+        with (STATE / "perm_outcomes.log").open("a") as f:
+            f.write(json.dumps(PERM_OUTCOMES.get(perm_id)) + "\n")
+        wait_gate(perm.group(2))
+    send_json(wf, {{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
 
 def safe_pane(p):
     return p.replace(":", "_").replace("/", "_")
@@ -10250,6 +10387,10 @@ def run_bridge(pane_id, attach_sock, token_file, mode):
             msg = json.loads(line)
             req_id = msg.get("id")
             method = msg.get("method", "")
+            if not method and req_id in PERM_EVENTS:
+                PERM_OUTCOMES[req_id] = msg.get("result")
+                PERM_EVENTS.pop(req_id).set()
+                continue
             if method == "initialize":
                 if mode == "fail_initialize":
                     wf.write(json.dumps({{"jsonrpc": "2.0", "id": req_id, "error": {{"code": -32000, "message": "mock initialize failure"}}}}) + "\n")
@@ -10267,8 +10408,12 @@ def run_bridge(pane_id, attach_sock, token_file, mode):
             elif method == "session/prompt":
                 with (STATE / "acp_prompts.log").open("a") as f:
                     f.write(json.dumps({{"pane_id": pane_id, "params": msg.get("params")}}) + "\n")
-                wf.write(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}}) + "\n")
-                wf.flush()
+                params = msg.get("params") or {{}}
+                text = "\n".join(b.get("text", "") for b in params.get("prompt", []) if b.get("type") == "text")
+                if "MOCK_" in text:
+                    threading.Thread(target=handle_mock_prompt, args=(wf, req_id, params.get("sessionId", ""), text), daemon=True).start()
+                    continue
+                send_json(wf, {{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
             elif method == "session/close":
                 wf.write(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}}) + "\n")
                 wf.flush()
@@ -10940,6 +11085,50 @@ if __name__ == "__main__":
                 thread::sleep(Duration::from_millis(15));
             }
         };
+        // FIX-27: selftest ACP state listeners now also nudge the shared `D/queue.rs` worker,
+        // which may (a) take RAM-FIFO ownership of a just-gated old job while a racing prompt
+        // holds the ACP slot, so a post-uninstall new job queues behind it, or (b) drain the
+        // freshly committed new job itself before this direct call (`AlreadyClaimed`). Either
+        // way the new job is delivered EXACTLY once and the gated old job is never claimed.
+        let assert_new_job_delivers_once =
+            |res: DshReplyNotifyResult, job: &NotificationJobRecord, task_id: &str| {
+                let label = match &res {
+                    DshReplyNotifyResult::Delivered { .. } => "delivered",
+                    DshReplyNotifyResult::Pending { .. } => "pending",
+                    DshReplyNotifyResult::Deferred { .. } => "deferred",
+                    DshReplyNotifyResult::Suppressed => "suppressed",
+                    DshReplyNotifyResult::NotDelivered { .. } => "not_delivered",
+                    DshReplyNotifyResult::AlreadyClaimed => "already_claimed",
+                };
+                assert!(
+                    matches!(
+                        res,
+                        DshReplyNotifyResult::Delivered { .. }
+                            | DshReplyNotifyResult::AlreadyClaimed
+                            | DshReplyNotifyResult::Pending {
+                                queued_in_reply_worker: true,
+                                ..
+                            }
+                    ),
+                    "post-uninstall new job {task_id} must deliver exactly once (got {label})"
+                );
+                wait_job_state(&job.cas_key(), NotificationJobState::Delivered);
+                assert_eq!(count_acp_prompts_for(task_id), 1);
+            };
+        // Let any listener-nudged `D/queue.rs` worker from a previous step exit first, so only
+        // the racing fast notification can act on a freshly enqueued old job.
+        let wait_queue_worker_quiescent = || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while state
+                .queue
+                .is_worker_active_for_test(&orig_inst.instance_id)
+                || !dsh_sess.reply_queue.is_empty_and_idle()
+                || dsh_sess.acp.status().roster_status() != "idle"
+            {
+                assert!(Instant::now() < deadline, "queue worker did not quiesce");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
 
         // =====================================================================
         // Ordering A: uninstall arms gate BEFORE fast notification runs
@@ -11027,6 +11216,7 @@ if __name__ == "__main__":
         // Ordering B1: fast notification passes precheck BEFORE uninstall arms gate,
         //              then uninstall wins `queue_gate_lock` before claim
         // =====================================================================
+        wait_queue_worker_quiescent();
         let job_old_b1 = enqueue_job("ask_fix20_old_b1");
         let gate_guard = state.queue_gate_lock.lock().unwrap();
         let (tx_b1, rx_b1) = mpsc::channel();
@@ -11099,8 +11289,7 @@ if __name__ == "__main__":
             &orig_inst.pane_id,
             make_envelope("ask_fix20_new_b1"),
         );
-        assert!(matches!(res_new_b1, DshReplyNotifyResult::Delivered { .. }));
-        assert_eq!(count_acp_prompts_for("ask_fix20_new_b1"), 1);
+        assert_new_job_delivers_once(res_new_b1, &job_new_b1, "ask_fix20_new_b1");
         assert_eq!(count_acp_prompts_for("ask_fix20_old_b1"), 0);
 
         handle_resume_queue(&state, json!({ "confirm": true }))
@@ -11113,6 +11302,7 @@ if __name__ == "__main__":
         //              and `handle_prepare_uninstall` across multiple rounds
         // =====================================================================
         for round in 0..8usize {
+            wait_queue_worker_quiescent();
             let old_id = format!("ask_fix20_race_old_{round}");
             let new_id = format!("ask_fix20_race_new_{round}");
             let job_old = enqueue_job(&old_id);
@@ -11186,8 +11376,7 @@ if __name__ == "__main__":
                 &orig_inst.pane_id,
                 make_envelope(&new_id),
             );
-            assert!(matches!(res_new, DshReplyNotifyResult::Delivered { .. }));
-            assert_eq!(count_acp_prompts_for(&new_id), 1);
+            assert_new_job_delivers_once(res_new, &job_new, &new_id);
 
             // Confirm resume MUST deliver any deferred `job_old` ONCE without missed wakeup.
             handle_resume_queue(&state, json!({ "confirm": true }))
@@ -11199,6 +11388,748 @@ if __name__ == "__main__":
 
         state.request_stop();
         state.dsh.shutdown_all(&state);
+    }
+
+    // =========================================================================
+    // FIX-27 (SPEC-2): pre-claim `BlockedApproval` / RAM `queue_cap` keep SQLite `pending`
+    // and recover via `D/queue.rs` backoff/nudge. Mock bridge directives (see harness):
+    // `MOCK_HOLD <gate>`, `MOCK_PERMISSION <pre_gate|-> <post_gate|->`, `MOCK_REJECT`,
+    // `MOCK_UNKNOWN`. All observation is read-only SQLite (never an initiator pull).
+    // =========================================================================
+
+    use crate::daemon::dsh::acp::AcpPermissionOutcome;
+    use crate::daemon::notifications::{NotificationDrainStep, NotificationOutcome};
+    use patmat_store::{
+        EnqueueNotificationJobParams, NotificationJobEnqueueOutcome, NotificationTaskKind,
+    };
+
+    const FIX27_WAIT: Duration = Duration::from_secs(8);
+
+    struct Fix27Fixture {
+        harness: MockHerdrDshHarness,
+        state: Arc<DaemonState>,
+        sess: Arc<ManagedDshSession>,
+        orig_inst: InstanceRecord,
+        orig_session: SessionRecord,
+    }
+
+    impl Fix27Fixture {
+        fn new(daemon_id: &str, attach_queue: bool, notify_cfg: Option<&str>) -> Self {
+            let harness = MockHerdrDshHarness::new();
+            if let Some(cfg) = notify_cfg {
+                fs::write(harness.state_dir.join("test_dsh_notify_config.json"), cfg).unwrap();
+            }
+            let state = Arc::new(harness.build_daemon_state(daemon_id));
+            if attach_queue {
+                state.queue.attach(Arc::downgrade(&state));
+            }
+            let summary = state
+                .dsh
+                .launch_and_bind(
+                    &state,
+                    harness.herdr_launch_request(None, None, "w1:p1", "dsh-fix27"),
+                )
+                .expect("launch and bind mock dsh");
+            let (orig_inst, orig_session) = {
+                let store = state.store();
+                let inst = store
+                    .get_instance(&summary.instance_id)
+                    .unwrap()
+                    .expect("dsh instance row");
+                let sess = store
+                    .get_session(&inst.session_id)
+                    .unwrap()
+                    .expect("dsh session row");
+                (inst, sess)
+            };
+            let sess = state
+                .dsh
+                .get_by_instance_id(&orig_inst.instance_id)
+                .expect("live managed dsh session");
+            Fix27Fixture {
+                harness,
+                state,
+                sess,
+                orig_inst,
+                orig_session,
+            }
+        }
+
+        fn gate(&self, name: &str) -> PathBuf {
+            self.harness.work_dir.join(name)
+        }
+
+        fn open_gate(&self, gate: &Path) {
+            fs::write(gate, "go").unwrap();
+        }
+
+        fn enqueue(
+            &self,
+            task_id: &str,
+            kind: NotificationKind,
+            revision_seq: i64,
+        ) -> NotificationJobRecord {
+            let payload = json!({
+                "target_address": "worker@w1:p99",
+                "target_kind": "claude",
+                "target_pane_id": "w1:p99",
+                "subject": format!("subject-{task_id}"),
+                "actual_outcome": "ask_exited",
+                "close_reason": "target_gone",
+            })
+            .to_string();
+            let is_closed = kind == NotificationKind::TargetClosed;
+            let mut store = self.state.store();
+            match store
+                .enqueue_notification_job(&EnqueueNotificationJobParams {
+                    task_id,
+                    task_kind: NotificationTaskKind::Ask,
+                    notification_kind: kind,
+                    revision_seq,
+                    target_instance_id: &self.orig_inst.instance_id,
+                    close_reason: is_closed.then_some("target_gone"),
+                    payload_json: is_closed.then_some(payload.as_str()),
+                    now_ms: now_utc_ms(),
+                })
+                .unwrap()
+            {
+                NotificationJobEnqueueOutcome::Enqueued(rec)
+                | NotificationJobEnqueueOutcome::AlreadyExists(rec) => rec,
+            }
+        }
+
+        fn job(&self, key: &NotificationJobCasKey) -> NotificationJobRecord {
+            self.state
+                .store()
+                .get_notification_job(key)
+                .unwrap()
+                .expect("notification job row")
+        }
+
+        fn wait_job_state(&self, key: &NotificationJobCasKey, expected: NotificationJobState) {
+            let deadline = Instant::now() + FIX27_WAIT;
+            loop {
+                let cur = self.job(key).state;
+                if cur == expected {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {key:?} -> {expected:?} (cur={cur:?})"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn wait_until(&self, what: &str, mut cond: impl FnMut() -> bool) {
+            let deadline = Instant::now() + FIX27_WAIT;
+            while !cond() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn wait_status(&self, roster: &str) {
+            self.wait_until(&format!("ACP status {roster}"), || {
+                self.sess.acp.status().roster_status() == roster
+            });
+        }
+
+        fn prompt_lines(&self) -> Vec<String> {
+            self.harness.acp_prompt_lines()
+        }
+
+        fn prompts_for(&self, marker: &str) -> usize {
+            self.prompt_lines()
+                .iter()
+                .filter(|l| l.contains(marker))
+                .count()
+        }
+
+        fn prompt_index(&self, marker: &str) -> Option<usize> {
+            self.prompt_lines().iter().position(|l| l.contains(marker))
+        }
+
+        fn perm_outcomes(&self) -> usize {
+            fs::read_to_string(self.harness.mock_state.join("perm_outcomes.log"))
+                .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+                .unwrap_or(0)
+        }
+
+        fn start_turn(&self, prompt: &str) {
+            let b = self.sess.snapshot_binding();
+            self.state
+                .dsh
+                .send_selftest_prompt(
+                    &self.state,
+                    b.host,
+                    &b.endpoint,
+                    &b.pane_id,
+                    prompt,
+                    false,
+                    Duration::from_secs(5),
+                )
+                .expect("selftest turn admitted");
+        }
+
+        fn notify(&self, job: &NotificationJobRecord, text: &str) -> DshReplyNotifyResult {
+            self.state.dsh.notify_or_enqueue_reply(
+                &self.state,
+                job,
+                &self.orig_session,
+                &self.orig_inst,
+                &self.orig_inst.pane_id,
+                Envelope {
+                    marker: format!("pm_fix27_{}", job.task_id),
+                    text: format!("[patmat notification] task={} {text}", job.task_id),
+                    seq_before: None,
+                    target_label: self.orig_inst.pane_id.clone(),
+                },
+            )
+        }
+
+        /// Simulates the HUMAN approving the pending ACP permission (the daemon never does).
+        fn approve(&self) {
+            let perm = self
+                .sess
+                .acp
+                .pending_permission()
+                .expect("pending ACP permission");
+            self.sess
+                .acp
+                .respond_permission(
+                    &perm.request_id,
+                    AcpPermissionOutcome::Selected {
+                        option_id: "allow-once".into(),
+                    },
+                )
+                .expect("respond permission");
+        }
+
+        fn finish(self) {
+            self.state.request_stop();
+            self.state.dsh.shutdown_all(&self.state);
+        }
+    }
+
+    fn is_deferred(res: &DshReplyNotifyResult, reason: DeliveryDeferReason) -> bool {
+        matches!(res, DshReplyNotifyResult::Deferred { defer_reason, .. } if *defer_reason == reason)
+    }
+
+    #[test]
+    fn fix27_first_encounter_blocked_stays_pending_zero_prompt_then_recovers() {
+        let fx = Fix27Fixture::new("d_fix27_first_blocked", true, None);
+        fx.start_turn("MOCK_PERMISSION - -");
+        fx.wait_status("blocked");
+
+        let job = fx.enqueue("ask_fix27_first_blocked", NotificationKind::TargetClosed, 1);
+        let key = job.cas_key();
+        // Direct DshManager path: fast-path `try_reserve_prompt_slot` -> `Blocked` -> defer.
+        assert!(is_deferred(
+            &fx.notify(&job, "direct"),
+            DeliveryDeferReason::TargetBlocked
+        ));
+        // Synchronous business-commit path: `Pending { TargetBlocked, dsh_owned: false }`.
+        match crate::daemon::notifications::attempt_deliver_notification_job(&fx.state, &key, None)
+        {
+            NotificationOutcome::Pending {
+                defer_reason: Some(DeliveryDeferReason::TargetBlocked),
+                dsh_owned: false,
+                ..
+            } => {}
+            _ => panic!("expected Pending(TargetBlocked) while approval-blocked"),
+        }
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(fx.job(&key).state, NotificationJobState::Pending);
+        assert_eq!(fx.prompts_for("ask_fix27_first_blocked"), 0);
+        assert_eq!(fx.sess.reply_queue.pending_count(), 0);
+        assert_eq!(fx.perm_outcomes(), 0, "daemon MUST NEVER auto-approve");
+
+        fx.approve();
+        fx.wait_job_state(&key, NotificationJobState::Delivered);
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(fx.prompts_for("ask_fix27_first_blocked"), 1);
+        fx.finish();
+    }
+
+    #[test]
+    fn fix27_enqueued_then_blocked_releases_ram_stays_pending_and_recovers() {
+        let fx = Fix27Fixture::new("d_fix27_enqueued_blocked", true, None);
+        let g1 = fx.gate("g_enq_blocked");
+        fx.start_turn(&format!("MOCK_PERMISSION {} -", g1.display()));
+        fx.wait_status("working");
+
+        let j1 = fx.enqueue("ask_fix27_enq_blk_a", NotificationKind::TargetClosed, 1);
+        let j2 = fx.enqueue("ask_fix27_enq_blk_b", NotificationKind::TargetClosed, 1);
+        for j in [&j1, &j2] {
+            match crate::daemon::notifications::attempt_deliver_notification_job(
+                &fx.state,
+                &j.cas_key(),
+                None,
+            ) {
+                NotificationOutcome::Pending {
+                    dsh_owned: true, ..
+                } => {}
+                _ => panic!("expected RAM FIFO enqueue while Working"),
+            }
+        }
+        assert_eq!(fx.sess.reply_queue.pending_count(), 2);
+
+        fx.open_gate(&g1);
+        fx.wait_status("blocked");
+        fx.wait_until("RAM FIFO released on BlockedApproval", || {
+            fx.sess.reply_queue.pending_count() == 0
+        });
+        thread::sleep(Duration::from_millis(250));
+        for j in [&j1, &j2] {
+            assert_eq!(fx.job(&j.cas_key()).state, NotificationJobState::Pending);
+        }
+        assert_eq!(fx.prompts_for("ask_fix27_enq_blk_"), 0);
+        assert_eq!(fx.perm_outcomes(), 0);
+
+        fx.approve();
+        fx.wait_job_state(&j1.cas_key(), NotificationJobState::Delivered);
+        fx.wait_job_state(&j2.cas_key(), NotificationJobState::Delivered);
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(fx.prompts_for("ask_fix27_enq_blk_a"), 1);
+        assert_eq!(fx.prompts_for("ask_fix27_enq_blk_b"), 1);
+        assert!(
+            fx.prompt_index("ask_fix27_enq_blk_a") < fx.prompt_index("ask_fix27_enq_blk_b"),
+            "recovery MUST preserve FIFO order"
+        );
+        fx.finish();
+    }
+
+    #[test]
+    fn fix27_reserved_slot_race_blocked_releases_slot_stays_pending_and_recovers() {
+        use std::sync::atomic::AtomicBool;
+
+        let fx = Fix27Fixture::new("d_fix27_slot_race", true, None);
+        let g1 = fx.gate("g_slot_race");
+        fx.start_turn(&format!("MOCK_HOLD {}", g1.display()));
+        fx.wait_status("working");
+
+        let job = fx.enqueue("ask_fix27_slot_race", NotificationKind::TargetClosed, 1);
+        let key = job.cas_key();
+        assert!(matches!(
+            fx.notify(&job, "race"),
+            DshReplyNotifyResult::Pending {
+                queued_in_reply_worker: true,
+                ..
+            }
+        ));
+
+        // Inject `BlockedApproval` between the worker's Step 3 Idle check and Step 5 reserve.
+        let fired = Arc::new(AtomicBool::new(false));
+        {
+            let st = Arc::clone(&fx.state);
+            let s = Arc::clone(&fx.sess);
+            let f = Arc::clone(&fired);
+            let b = fx.sess.snapshot_binding();
+            worker_pre_reserve_hooks().lock().unwrap().insert(
+                fx.orig_inst.instance_id.clone(),
+                Arc::new(move || {
+                    st.dsh
+                        .send_selftest_prompt(
+                            &st,
+                            b.host,
+                            &b.endpoint,
+                            &b.pane_id,
+                            "MOCK_PERMISSION - -",
+                            false,
+                            Duration::from_secs(5),
+                        )
+                        .expect("inject approval block");
+                    let dl = Instant::now() + Duration::from_secs(5);
+                    while s.acp.status().roster_status() != "blocked" && Instant::now() < dl {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    f.store(true, Ordering::SeqCst);
+                }),
+            );
+        }
+
+        fx.open_gate(&g1);
+        fx.wait_until("pre-reserve race hook fired", || {
+            fired.load(Ordering::SeqCst)
+        });
+        fx.wait_until("RAM slot released after reserve lost to Blocked", || {
+            fx.sess.reply_queue.pending_count() == 0
+        });
+        thread::sleep(Duration::from_millis(250));
+        assert_eq!(fx.sess.acp.status().roster_status(), "blocked");
+        assert_eq!(fx.job(&key).state, NotificationJobState::Pending);
+        assert_eq!(fx.prompts_for("ask_fix27_slot_race"), 0);
+        assert_eq!(fx.perm_outcomes(), 0);
+
+        fx.approve();
+        fx.wait_job_state(&key, NotificationJobState::Delivered);
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(fx.prompts_for("ask_fix27_slot_race"), 1);
+        fx.finish();
+    }
+
+    #[test]
+    fn fix27_queue_cap_one_two_notifications_recover_fifo_each_once() {
+        let fx = Fix27Fixture::new(
+            "d_fix27_queue_cap",
+            true,
+            Some(r#"{"queue_cap": 1, "ttl_ms": 15000}"#),
+        );
+        let g1 = fx.gate("g_queue_cap");
+        fx.start_turn(&format!("MOCK_HOLD {}", g1.display()));
+        fx.wait_status("working");
+
+        let j1 = fx.enqueue("ask_fix27_qcap_1", NotificationKind::TargetClosed, 1);
+        let j2 = fx.enqueue("ask_fix27_qcap_2", NotificationKind::TargetClosed, 1);
+        match crate::daemon::notifications::attempt_deliver_notification_job(
+            &fx.state,
+            &j1.cas_key(),
+            None,
+        ) {
+            NotificationOutcome::Pending {
+                dsh_owned: true, ..
+            } => {}
+            _ => panic!("1st notification must occupy the single RAM slot"),
+        }
+        match crate::daemon::notifications::attempt_deliver_notification_job(
+            &fx.state,
+            &j2.cas_key(),
+            None,
+        ) {
+            NotificationOutcome::Pending {
+                defer_reason: Some(DeliveryDeferReason::QueueAhead),
+                dsh_owned: false,
+                ..
+            } => {}
+            _ => panic!("2nd notification over queue_cap=1 must defer as QueueAhead (not fail)"),
+        }
+        assert_eq!(fx.sess.reply_queue.pending_count(), 1);
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(fx.job(&j1.cas_key()).state, NotificationJobState::Pending);
+        assert_eq!(fx.job(&j2.cas_key()).state, NotificationJobState::Pending);
+        assert_eq!(fx.sess.reply_queue.pending_count(), 1, "RAM stays bounded");
+
+        fx.open_gate(&g1);
+        fx.wait_job_state(&j1.cas_key(), NotificationJobState::Delivered);
+        fx.wait_job_state(&j2.cas_key(), NotificationJobState::Delivered);
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(fx.prompts_for("ask_fix27_qcap_1"), 1);
+        assert_eq!(fx.prompts_for("ask_fix27_qcap_2"), 1);
+        assert!(fx.prompt_index("ask_fix27_qcap_1") < fx.prompt_index("ask_fix27_qcap_2"));
+        fx.finish();
+    }
+
+    #[test]
+    fn fix27_newer_notification_never_overtakes_older_unowned_pending() {
+        // No `D/queue.rs` attach: deterministic manual drive of the FIFO predecessor check.
+        let fx = Fix27Fixture::new("d_fix27_fifo_pred", false, None);
+        let j_old = fx.enqueue("ask_fix27_pred_old", NotificationKind::TargetClosed, 1);
+        let j_new = fx.enqueue("ask_fix27_pred_new", NotificationKind::TargetClosed, 1);
+        assert!(j_old.seq < j_new.seq);
+
+        assert!(is_deferred(
+            &fx.notify(&j_new, "new"),
+            DeliveryDeferReason::QueueAhead
+        ));
+        assert_eq!(fx.prompts_for("ask_fix27_pred_new"), 0);
+        assert_eq!(
+            fx.job(&j_new.cas_key()).state,
+            NotificationJobState::Pending
+        );
+
+        assert!(matches!(
+            fx.notify(&j_old, "old"),
+            DshReplyNotifyResult::Delivered { .. }
+        ));
+        assert!(matches!(
+            fx.notify(&j_new, "new"),
+            DshReplyNotifyResult::Delivered { .. }
+        ));
+        assert_eq!(fx.prompts_for("ask_fix27_pred_old"), 1);
+        assert_eq!(fx.prompts_for("ask_fix27_pred_new"), 1);
+        assert!(fx.prompt_index("ask_fix27_pred_old") < fx.prompt_index("ask_fix27_pred_new"));
+        fx.finish();
+    }
+
+    #[test]
+    fn fix27_approval_wait_exceeding_ttl_not_killed_then_recovers() {
+        let fx = Fix27Fixture::new(
+            "d_fix27_ttl_approval",
+            true,
+            Some(r#"{"queue_cap": 4, "ttl_ms": 400}"#),
+        );
+        let g1 = fx.gate("g_ttl_pre");
+        let g2 = fx.gate("g_ttl_post");
+        fx.start_turn(&format!(
+            "MOCK_PERMISSION {} {}",
+            g1.display(),
+            g2.display()
+        ));
+        fx.wait_status("working");
+
+        let job = fx.enqueue("ask_fix27_ttl_approval", NotificationKind::TargetClosed, 1);
+        let key = job.cas_key();
+        assert!(matches!(
+            fx.notify(&job, "ttl"),
+            DshReplyNotifyResult::Pending {
+                queued_in_reply_worker: true,
+                ..
+            }
+        ));
+        // Burn most of the TTL while Working, then enter a long approval wait (> 3x TTL).
+        thread::sleep(Duration::from_millis(250));
+        fx.open_gate(&g1);
+        fx.wait_status("blocked");
+        thread::sleep(Duration::from_millis(1300));
+        let row = fx.job(&key);
+        assert_eq!(
+            row.state,
+            NotificationJobState::Pending,
+            "approval wait MUST NOT be TTL-killed (error_code={:?})",
+            row.error_code
+        );
+        assert_eq!(fx.prompts_for("ask_fix27_ttl_approval"), 0);
+
+        // Approval -> `Working` tail (tool continues): MUST NOT be instantly TTL-killed.
+        fx.approve();
+        fx.wait_status("working");
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(fx.job(&key).state, NotificationJobState::Pending);
+        fx.open_gate(&g2);
+        fx.wait_job_state(&key, NotificationJobState::Delivered);
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(fx.prompts_for("ask_fix27_ttl_approval"), 1);
+        fx.finish();
+    }
+
+    #[test]
+    fn fix27_normal_working_timeout_still_fails_with_notification_timeout() {
+        let fx = Fix27Fixture::new(
+            "d_fix27_working_ttl",
+            true,
+            Some(r#"{"queue_cap": 4, "ttl_ms": 200}"#),
+        );
+        let g1 = fx.gate("g_working_ttl");
+        fx.start_turn(&format!("MOCK_HOLD {}", g1.display()));
+        fx.wait_status("working");
+
+        let job = fx.enqueue("ask_fix27_working_ttl", NotificationKind::TargetClosed, 1);
+        let key = job.cas_key();
+        assert!(matches!(
+            fx.notify(&job, "working"),
+            DshReplyNotifyResult::Pending {
+                queued_in_reply_worker: true,
+                ..
+            }
+        ));
+        fx.wait_job_state(&key, NotificationJobState::Failed);
+        assert_eq!(
+            fx.job(&key).error_code.as_deref(),
+            Some("notification_timeout")
+        );
+        fx.open_gate(&g1);
+        fx.wait_status("idle");
+        thread::sleep(Duration::from_millis(400));
+        assert_eq!(fx.prompts_for("ask_fix27_working_ttl"), 0);
+        assert_eq!(fx.job(&key).state, NotificationJobState::Failed);
+        fx.finish();
+    }
+
+    #[test]
+    fn fix27_correction_supersedes_blocked_stale_generation_without_write_back() {
+        let fx = Fix27Fixture::new("d_fix27_correction", false, None);
+        let g1 = fx.gate("g_correction");
+        fx.start_turn(&format!("MOCK_PERMISSION {} -", g1.display()));
+        fx.wait_status("working");
+
+        let task = "ask_fix27_corr";
+        let gen_a = fx.enqueue(task, NotificationKind::Success, 1);
+        assert!(matches!(
+            fx.notify(&gen_a, "GEN_A_STALE"),
+            DshReplyNotifyResult::Pending {
+                queued_in_reply_worker: true,
+                ..
+            }
+        ));
+        // Correction commit supersedes generation A in SQLite and enqueues generation B.
+        assert!(
+            fx.state
+                .store()
+                .skip_pending_notification_job(
+                    &gen_a.cas_key(),
+                    "superseded_by_correction",
+                    now_utc_ms()
+                )
+                .unwrap()
+        );
+        let gen_b = fx.enqueue(task, NotificationKind::Correction, 2);
+        assert!(matches!(
+            fx.notify(&gen_b, "GEN_B_FRESH"),
+            DshReplyNotifyResult::Pending {
+                queued_in_reply_worker: true,
+                ..
+            }
+        ));
+        assert_eq!(fx.sess.reply_queue.pending_count(), 1, "stale A dropped");
+
+        fx.open_gate(&g1);
+        fx.wait_status("blocked");
+        fx.wait_until("RAM FIFO released", || {
+            fx.sess.reply_queue.pending_count() == 0
+        });
+        assert_eq!(
+            fx.job(&gen_b.cas_key()).state,
+            NotificationJobState::Pending
+        );
+        // A stale retry of generation A can neither claim nor write back: the durable path
+        // refuses it outright, and the raw defer path writes NOTHING to SQLite.
+        assert!(matches!(
+            crate::daemon::notifications::attempt_deliver_notification_job(
+                &fx.state,
+                &gen_a.cas_key(),
+                None
+            ),
+            NotificationOutcome::AlreadyClaimed
+        ));
+        assert!(is_deferred(
+            &fx.notify(&gen_a, "GEN_A_STALE"),
+            DeliveryDeferReason::TargetBlocked
+        ));
+        assert_eq!(
+            fx.job(&gen_a.cas_key()).error_code.as_deref(),
+            Some("superseded_by_correction")
+        );
+
+        fx.approve();
+        fx.wait_status("idle");
+        assert!(matches!(
+            fx.notify(&gen_a, "GEN_A_STALE"),
+            DshReplyNotifyResult::AlreadyClaimed
+        ));
+        assert!(matches!(
+            fx.notify(&gen_b, "GEN_B_FRESH"),
+            DshReplyNotifyResult::Delivered { .. }
+        ));
+        let a = fx.job(&gen_a.cas_key());
+        assert_eq!(a.state, NotificationJobState::Skipped);
+        assert_eq!(a.error_code.as_deref(), Some("superseded_by_correction"));
+        assert_eq!(
+            fx.job(&gen_b.cas_key()).state,
+            NotificationJobState::Delivered
+        );
+        assert_eq!(fx.prompts_for("GEN_A_STALE"), 0);
+        assert_eq!(fx.prompts_for("GEN_B_FRESH"), 1);
+        fx.finish();
+    }
+
+    #[test]
+    fn fix27_initiator_success_pull_suppresses_blocked_pending_notification() {
+        let fx = Fix27Fixture::new("d_fix27_suppress", false, None);
+        fx.start_turn("MOCK_PERMISSION - -");
+        fx.wait_status("blocked");
+
+        let job = fx.enqueue("ask_fix27_suppress", NotificationKind::Success, 1);
+        let key = job.cas_key();
+        assert!(is_deferred(
+            &fx.notify(&job, "SUPPRESS_ME"),
+            DeliveryDeferReason::TargetBlocked
+        ));
+        assert_eq!(fx.job(&key).state, NotificationJobState::Pending);
+        // Original initiator claims the success result while the notification is still unsent.
+        assert!(
+            fx.state
+                .store()
+                .suppress_pending_success_notification_job("ask_fix27_suppress", 1, now_utc_ms())
+                .unwrap()
+        );
+
+        fx.approve();
+        fx.wait_status("idle");
+        assert!(matches!(
+            fx.notify(&job, "SUPPRESS_ME"),
+            DshReplyNotifyResult::Suppressed
+        ));
+        assert!(matches!(
+            crate::daemon::notifications::attempt_deliver_notification_job(&fx.state, &key, None),
+            NotificationOutcome::Suppressed
+        ));
+        let row = fx.job(&key);
+        assert_eq!(row.state, NotificationJobState::Skipped);
+        assert_eq!(
+            row.error_code.as_deref(),
+            Some(SUPPRESSED_BY_INITIATOR_PULL)
+        );
+        assert_eq!(fx.prompts_for("SUPPRESS_ME"), 0);
+        fx.finish();
+    }
+
+    #[test]
+    fn fix27_post_block_delivery_unknown_never_retried_and_rejection_fails() {
+        let fx = Fix27Fixture::new("d_fix27_unknown", false, None);
+        fx.start_turn("MOCK_PERMISSION - -");
+        fx.wait_status("blocked");
+
+        let j_unknown = fx.enqueue("ask_fix27_unknown", NotificationKind::TargetClosed, 1);
+        let j_reject = fx.enqueue("ask_fix27_reject", NotificationKind::TargetClosed, 1);
+        assert!(is_deferred(
+            &fx.notify(&j_unknown, "MOCK_UNKNOWN"),
+            DeliveryDeferReason::TargetBlocked
+        ));
+        assert!(matches!(
+            fx.notify(&j_reject, "MOCK_REJECT"),
+            DshReplyNotifyResult::Deferred { .. }
+        ));
+        assert_eq!(
+            fx.job(&j_unknown.cas_key()).state,
+            NotificationJobState::Pending
+        );
+        assert_eq!(
+            fx.job(&j_reject.cas_key()).state,
+            NotificationJobState::Pending
+        );
+
+        fx.approve();
+        fx.wait_status("idle");
+        // Dispatched with ambiguous outcome -> `unknown`, NEVER auto-retried.
+        assert!(matches!(
+            fx.notify(&j_unknown, "MOCK_UNKNOWN"),
+            DshReplyNotifyResult::NotDelivered {
+                state: NotificationState::Unknown,
+                ..
+            }
+        ));
+        // Attempted delivery explicitly rejected before execution -> `failed`.
+        assert!(matches!(
+            fx.notify(&j_reject, "MOCK_REJECT"),
+            DshReplyNotifyResult::NotDelivered {
+                state: NotificationState::Failed,
+                ..
+            }
+        ));
+        assert_eq!(
+            fx.job(&j_unknown.cas_key()).state,
+            NotificationJobState::Unknown
+        );
+        assert_eq!(
+            fx.job(&j_reject.cas_key()).state,
+            NotificationJobState::Failed
+        );
+        assert!(matches!(
+            fx.notify(&j_unknown, "MOCK_UNKNOWN"),
+            DshReplyNotifyResult::AlreadyClaimed
+        ));
+        assert!(matches!(
+            crate::daemon::notifications::drain_one_pending_notification_for_target(
+                &fx.state,
+                &fx.orig_inst.instance_id,
+            ),
+            NotificationDrainStep::NoWorkOrDshOwned
+        ));
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(fx.prompts_for("ask_fix27_unknown"), 1);
+        assert_eq!(fx.prompts_for("ask_fix27_reject"), 1);
+        fx.finish();
     }
 }
 

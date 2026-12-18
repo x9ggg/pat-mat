@@ -124,6 +124,25 @@ impl DeliveryQueueScheduler {
         *g = Some(state);
     }
 
+    /// Weak handle to the owning daemon (set by [`Self::attach`]) so long-lived callbacks (e.g.
+    /// `dsh` ACP state listeners) can call [`Self::nudge_target`] without a strong `Arc` cycle.
+    pub(crate) fn daemon_handle(&self) -> Option<Weak<DaemonState>> {
+        self.daemon
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Test-only: whether the per-target background worker for `target_instance_id` is running.
+    #[cfg(test)]
+    pub(crate) fn is_worker_active_for_test(&self, target_instance_id: &str) -> bool {
+        self.workers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(target_instance_id)
+            .is_some_and(|sig| sig.active.load(Ordering::SeqCst))
+    }
+
     /// Wake or spawn the independent background worker for `target_instance_id`.
     pub fn nudge_target(&self, target_instance_id: &str) {
         let state = {

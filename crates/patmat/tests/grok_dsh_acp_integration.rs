@@ -3592,3 +3592,223 @@ fn fix10_dsh_busy_reply_nonblocking_and_restart_recovers_pending_notification_wi
     );
     assert_eq!(sb.pane_write_count(), 0);
 }
+
+// ============================================================================
+// TEST 8: FIX-27 SPEC-2 — Approval-blocked formal `dsh` requester keeps the reply
+//         notification durably `pending` (0 ACP prompts, never `blocked`-failed, never
+//         TTL-killed) beyond `ttl_ms`, across a daemon restart, and recovers EXACTLY ONCE
+//         after the human approves — without re-running the original task.
+// ============================================================================
+
+#[test]
+fn fix27_formal_dsh_approval_blocked_reply_pending_beyond_ttl_survives_restart_and_recovers_once() {
+    let sb = FormalDshSandbox::new();
+    fs::write(
+        sb.state_dir.join("test_dsh_notify_config.json"),
+        r#"{"queue_cap": 1, "ttl_ms": 250}"#,
+    )
+    .unwrap();
+    sb.start_daemon();
+
+    // 1. Start formal `dsh` Main Agent `dsh-req` on `herdr/main`.
+    let started = parse_json_stdout(&sb.run_manage(
+        &[
+            "manage",
+            "start",
+            "--host",
+            "herdr",
+            "--session",
+            "main",
+            "--kind",
+            "dsh",
+            "--cwd",
+            sb.work.to_str().unwrap(),
+            "--full-name",
+            "dsh-req",
+            "--no-prompt",
+            "--json",
+        ],
+        None,
+    ));
+    assert_eq!(started["ok"], true, "start dsh-req failed: {started}");
+    let dsh_req_inst = started["data"]["instance_id"].as_str().unwrap().to_string();
+    let handle = sb
+        .exec_handle_files()
+        .into_iter()
+        .find(|(_, v)| v["instance_id"] == dsh_req_inst.as_str())
+        .map(|(_, v)| v)
+        .expect("exec-handle for dsh-req");
+    let orig_dsh_pid = handle["exec_pid"].as_u64().unwrap() as u32;
+
+    let prompts = || {
+        sb.acp_events()
+            .iter()
+            .filter(|e| e["event"] == "prompt_received")
+            .count()
+    };
+    let perm_outcomes = || -> Vec<Value> {
+        sb.acp_events()
+            .into_iter()
+            .filter(|e| e["event"] == "permission_outcome")
+            .collect()
+    };
+    // Read-only SQLite observation: NEVER an initiator pull (which would suppress `success`).
+    let notif_state = |ask_id: &str| -> Option<String> {
+        let ro = Store::open_readonly(&sb.state_dir).ok()?;
+        ro.connection()
+            .query_row(
+                "SELECT state FROM notification_jobs WHERE task_id = ?1 AND notification_kind = 'success' AND revision_seq = 1",
+                [ask_id],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+    };
+
+    // 2. `dsh-req` sends a real peer `ask` to `herdr-parent` via nested MCP `ask`.
+    let ask_trigger = parse_json_stdout(&sb.run_manage(
+        &["manage", "send", "dsh-req", "--json"],
+        Some("Patmat selftest S1 to=\"herdr-parent\" subject=\"fix27-blocked\" body=\"Ask from blocked dsh\""),
+    ));
+    assert_eq!(ask_trigger["ok"], true, "ask trigger failed: {ask_trigger}");
+    let ask_trigger_res = sb.wait_manage_result(ask_trigger["data"]["id"].as_str().unwrap());
+    assert_eq!(ask_trigger_res["data"]["answer"], "answered");
+    let peer_ask_id: String = {
+        let ro = Store::open_readonly(&sb.state_dir).unwrap();
+        ro.connection()
+            .query_row(
+                "SELECT id FROM asks WHERE from_id = ?1 ORDER BY created_at DESC LIMIT 1",
+                [&dsh_req_inst],
+                |r| r.get(0),
+            )
+            .expect("dsh-req must have created a persisted peer ask to herdr-parent")
+    };
+    assert_eq!(prompts(), 1);
+
+    // 3. Put `dsh-req` into an ACP approval block (NEVER auto-approved).
+    let perm_send = parse_json_stdout(&sb.run_manage(
+        &["manage", "send", "dsh-req", "--json"],
+        Some("DIRECTIVE:PERMISSION ANSWER=approved after long wait"),
+    ));
+    assert_eq!(perm_send["ok"], true, "permission send failed: {perm_send}");
+    let perm_task = perm_send["data"]["id"].as_str().unwrap().to_string();
+    let wait_blocked_prompt_id = || -> String {
+        let mut prompt_id = String::new();
+        wait_until(
+            Duration::from_secs(8),
+            "dsh-req enters ACP approval block",
+            || {
+                let pk = parse_json_stdout(
+                    &sb.run_manage(&["manage", "peek", "dsh-req", "--json"], None),
+                );
+                if pk["ok"] == true && pk["data"]["host_status"] == "blocked" {
+                    if let Some(pid) = pk["data"]["blocking"]["prompt_id"].as_str() {
+                        prompt_id = pid.to_string();
+                        return true;
+                    }
+                }
+                false
+            },
+        );
+        prompt_id
+    };
+    let _ = wait_blocked_prompt_id();
+    assert_eq!(prompts(), 2);
+
+    // 4. `herdr-parent` replies while `dsh-req` is approval-blocked -> `pending` (NOT `failed`).
+    let reply_t0 = Instant::now();
+    let rep_out = sb.run_herdr_parent(
+        &["reply", &peer_ask_id, "--json"],
+        Some("Reply while dsh-req awaits human approval"),
+    );
+    assert!(
+        rep_out.status.success(),
+        "herdr-parent reply failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&rep_out.stdout),
+        String::from_utf8_lossy(&rep_out.stderr)
+    );
+    assert!(reply_t0.elapsed() < Duration::from_secs(3));
+    let rep_doc = parse_json_stdout(&rep_out);
+    assert_eq!(
+        rep_doc["data"]["notification"], "pending",
+        "reply to approval-blocked dsh MUST stay pending (SPEC-2): {rep_doc}"
+    );
+
+    // 5. Approval wait far beyond `ttl_ms` (250ms): still `pending`, 0 extra prompts, 0 approvals.
+    thread::sleep(Duration::from_millis(1000));
+    assert_eq!(notif_state(&peer_ask_id).as_deref(), Some("pending"));
+    assert_eq!(
+        prompts(),
+        2,
+        "blocked requester MUST receive zero ACP prompts"
+    );
+    assert!(perm_outcomes().is_empty(), "daemon MUST NEVER auto-approve");
+
+    // 6. Daemon restart while still blocked: `dsh-req` survives, SQLite stays `pending`.
+    let stop_doc = sb.stop_daemon_gracefully();
+    assert_eq!(stop_doc["ok"], true, "daemon stop failed: {stop_doc}");
+    assert!(is_pid_alive(orig_dsh_pid), "dsh must survive daemon stop");
+    assert_eq!(notif_state(&peer_ask_id).as_deref(), Some("pending"));
+    sb.start_daemon();
+    let st_doc = parse_json_stdout(&sb.cmd(&["daemon", "status", "--json"]).output().unwrap());
+    let dsh_dec = st_doc["data"]["reattach_decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["instance_id"] == dsh_req_inst.as_str())
+        .cloned()
+        .unwrap_or_else(|| panic!("missing reattach decision for dsh-req: {st_doc}"));
+    assert_eq!(dsh_dec["outcome"], "reattached");
+    thread::sleep(Duration::from_millis(700));
+    assert_eq!(notif_state(&peer_ask_id).as_deref(), Some("pending"));
+    assert_eq!(prompts(), 2, "reattach MUST NOT re-run the blocked task");
+    assert!(perm_outcomes().is_empty());
+
+    // 7. Human approves via the authorized one-time `prompt_id` -> original task finishes ONCE
+    //    and the pending notification recovers EXACTLY ONCE.
+    let prompt_id = wait_blocked_prompt_id();
+    let ans = parse_json_stdout(&sb.run_manage(
+        &[
+            "manage",
+            "answer",
+            "dsh-req",
+            "--prompt-id",
+            &prompt_id,
+            "--choice",
+            "yes",
+            "--json",
+        ],
+        None,
+    ));
+    assert_eq!(ans["ok"], true, "manage answer failed: {ans}");
+    let perm_done = sb.wait_manage_result(&perm_task);
+    assert!(
+        perm_done["data"]["auto_result"]["body"]
+            .as_str()
+            .unwrap_or("")
+            .contains("approved after long wait"),
+        "perm_done={perm_done}"
+    );
+    wait_until(
+        Duration::from_secs(10),
+        "approval-blocked notification recovers to delivered",
+        || notif_state(&peer_ask_id).as_deref() == Some("delivered"),
+    );
+    thread::sleep(Duration::from_millis(300));
+    let final_peer_res =
+        parse_json_stdout(&sb.run_manage(&["manage", "result", &peer_ask_id, "--json"], None));
+    assert_eq!(final_peer_res["data"]["notification"], "delivered");
+    let evs = sb.acp_events();
+    assert_eq!(
+        prompts(),
+        3,
+        "expected EXACTLY 3 ACP prompts (ask + permission task + 1 recovered notification); events={evs:?}"
+    );
+    let outcomes = perm_outcomes();
+    assert_eq!(
+        outcomes.len(),
+        1,
+        "exactly one human approval: {outcomes:?}"
+    );
+    assert_eq!(outcomes[0]["outcome"], "allow-once");
+    assert_eq!(sb.pane_write_count(), 0);
+}

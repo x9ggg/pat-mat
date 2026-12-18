@@ -2714,11 +2714,12 @@ fn b3_b4_cross_scenario_idle_barrier_and_event2_negative_rejections() {
 }
 
 /// Regression for #205 §5 row 9 (queue edge cases) + row 4 (S2 target busy fail-fast):
-/// - Bounded queue full (`queue_cap=1`): 1st queued, 2nd fails with `notification_queue_full`, 1st still delivers once.
-/// - TTL timeout (`ttl_ms=200`): expires while requester stays busy (`failed` / `notification_timeout`), never delivered later.
-/// - Permission blocked: queued notification fails with `blocked`, zero auto-approval.
+/// - TTL timeout (`ttl_ms=250`): expires while requester stays `Working` (`failed` /
+///   `notification_timeout`), never delivered later (normal `Working` timeout contract).
+/// - Target busy on ask: queues immediately (`target_working`) and auto-delivers once idle.
 /// - Session close / replacement: queued notification skipped, NEVER delivered to replacement session.
-/// - Target busy on ask: returns `delivery=failed` (`acp_session_busy`) immediately without duplicate asks.
+/// - Queue-full and approval-blocked notifications are NOT failures under SPEC-2 (FIX-27); they
+///   stay SQLite `pending` (see `b1_queue_full_and_permission_blocked_edge_cases`).
 #[test]
 fn b1_queue_edge_cases_full_ttl_blocked_replacement_and_target_busy_fail_fast() {
     let sb = DshSandbox::new();
@@ -2968,12 +2969,15 @@ fn b1_queue_edge_cases_full_ttl_blocked_replacement_and_target_busy_fail_fast() 
     assert_eq!(sb.pane_write_count(), 0);
 }
 
-/// Regression for #205 §5 row 9 (exact bounded queue-full + permission-blocked notification edges):
+/// Regression for #205 §5 row 9 under SPEC-2 (FIX-27) bounded queue-full + approval-blocked edges:
 /// - With `queue_cap=1`, holding `dsh-a` busy while two held asks are released:
-///   - Reply 1 is queued (`notification=pending`) and delivers ONCE when `dsh-a` returns to idle.
-///   - Reply 2 hits full queue (`notification=failed`, never delivered even after `dsh-a` is idle).
-/// - When `dsh-a` is `BlockedApproval` (`DIRECTIVE:PERMISSION`), Reply 3 records `notification=failed`
-///   (`blocked`) with ZERO `allow-once` auto-approvals.
+///   - Reply 1 occupies the single RAM slot; Reply 2 over `queue_cap` stays SQLite
+///     `notification=pending` (back-pressure, NOT failure).
+///   - Once `dsh-a` is idle BOTH deliver exactly once, in FIFO order.
+/// - When `dsh-a` is `BlockedApproval` (`DIRECTIVE:PERMISSION`), Reply 3 stays
+///   `notification=pending` (NOT TTL-killed, 0 ACP prompts) with ZERO `allow-once` auto-approvals.
+///
+/// Observation uses read-only `dsh_get_result` (never an initiator pull that would suppress).
 #[test]
 fn b1_queue_full_and_permission_blocked_edge_cases() {
     let sb = DshSandbox::new();
@@ -3098,7 +3102,8 @@ fn b1_queue_full_and_permission_blocked_edge_cases() {
     );
     assert!(rel2.get("error").is_none(), "rel2 failed: {rel2}");
 
-    // Immediately verify: held_ids[0] is pending/queued and held_ids[1] failed due to full queue!
+    // Immediately verify: held_ids[1] over `queue_cap=1` stays `pending` (NOT failed) while
+    // held_ids[0] occupies the single bounded RAM slot.
     let gr2 = sb.rpc(
         "selftest",
         "selftest",
@@ -3113,31 +3118,57 @@ fn b1_queue_full_and_permission_blocked_edge_cases() {
     );
     assert_eq!(gr2["result"]["answer"], "answered");
     assert_eq!(
-        gr2["result"]["notification"], "failed",
-        "2nd notification exceeding queue_cap=1 MUST fail: {gr2}"
+        gr2["result"]["notification"], "pending",
+        "2nd notification exceeding queue_cap=1 MUST stay pending (SPEC-2): {gr2}"
+    );
+    let ev_busy = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({ "action": "dsh_events", "host": "herdr", "endpoint": sock, "pane_id": pane_a }),
+    );
+    assert_eq!(
+        ev_busy["result"]["pending_notifications"], 1,
+        "RAM FIFO MUST stay bounded by queue_cap=1: {ev_busy}"
     );
 
-    // Wait for `dsh-a` to finish SLOW 6000 and drain held_ids[0].
+    // Wait for `dsh-a` to finish SLOW 6000; BOTH notifications recover (SQLite overflow is
+    // backfilled via `D/queue.rs`), so poll read-only `dsh_get_result` rather than `wait_idle`
+    // (`pending_notifications` only counts the RAM FIFO).
+    let notif_of = |ask_id: &str| -> Value {
+        sb.rpc(
+            "selftest",
+            "selftest",
+            json!({
+                "action": "dsh_get_result",
+                "host": "herdr",
+                "endpoint": sock,
+                "pane_id": pane_a,
+                "ask_id": ask_id,
+                "wait_seconds": 0,
+            }),
+        )["result"]["notification"]
+            .clone()
+    };
+    let dl_q = Instant::now() + Duration::from_secs(25);
+    while Instant::now() < dl_q
+        && !(notif_of(&held_ids[0]) == "delivered" && notif_of(&held_ids[1]) == "delivered")
+    {
+        thread::sleep(Duration::from_millis(60));
+    }
+    assert_eq!(notif_of(&held_ids[0]), "delivered");
+    assert_eq!(notif_of(&held_ids[1]), "delivered");
     wait_idle(&pane_a);
-    let gr1 = sb.rpc(
-        "selftest",
-        "selftest",
-        json!({
-            "action": "dsh_get_result",
-            "host": "herdr",
-            "endpoint": sock,
-            "pane_id": pane_a,
-            "ask_id": held_ids[0],
-            "wait_seconds": 0,
-        }),
-    );
-    assert_eq!(gr1["result"]["notification"], "delivered");
     let ev_a = sb.rpc(
         "selftest",
         "selftest",
         json!({ "action": "dsh_events", "host": "herdr", "endpoint": sock, "pane_id": pane_a }),
     );
     let delivered = ev_a["result"]["delivered_prompts"].as_array().unwrap();
+    let pos_of = |marker: &str| {
+        delivered
+            .iter()
+            .position(|p| p.as_str().unwrap_or("").contains(marker))
+    };
     assert_eq!(
         delivered
             .iter()
@@ -3150,12 +3181,16 @@ fn b1_queue_full_and_permission_blocked_edge_cases() {
             .iter()
             .filter(|p| p.as_str().unwrap_or("").contains("PM1R-QFULL-2"))
             .count(),
-        0,
-        "dropped queue-full notification must NEVER be delivered later"
+        1,
+        "queue-full notification MUST recover and deliver exactly once"
+    );
+    assert!(
+        pos_of("PM1R-QFULL-1") < pos_of("PM1R-QFULL-2"),
+        "recovered notifications MUST keep FIFO order"
     );
 
     // 2. Permission-blocked requester: put `dsh-a` into `BlockedApproval`, release held_ids[2]
-    //    -> MUST record `notification=failed` with ZERO `allow-once`!
+    //    -> MUST stay `notification=pending` (0 ACP prompts, not TTL-killed) with ZERO `allow-once`!
     let perm = sb.rpc(
         "selftest",
         "selftest",
@@ -3210,8 +3245,29 @@ fn b1_queue_full_and_permission_blocked_edge_cases() {
     );
     assert_eq!(gr3["result"]["answer"], "answered");
     assert_eq!(
-        gr3["result"]["notification"], "failed",
-        "notification to BlockedApproval requester MUST fail: {gr3}"
+        gr3["result"]["notification"], "pending",
+        "notification to BlockedApproval requester MUST stay pending (SPEC-2): {gr3}"
+    );
+    // Prolonged approval wait: still `pending`, never delivered, never failed with `blocked`, and
+    // the RAM FIFO holds nothing while blocked.
+    thread::sleep(Duration::from_millis(1200));
+    assert_eq!(notif_of(&held_ids[2]), "pending");
+    let ev_blk = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({ "action": "dsh_events", "host": "herdr", "endpoint": sock, "pane_id": pane_a }),
+    );
+    assert_eq!(ev_blk["result"]["status"], "blocked");
+    assert_eq!(ev_blk["result"]["pending_notifications"], 0);
+    assert_eq!(
+        ev_blk["result"]["delivered_prompts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p.as_str().unwrap_or("").contains("PM1R-BLOCKED-3"))
+            .count(),
+        0,
+        "blocked requester MUST receive zero ACP prompts"
     );
     assert!(!sb.read_acp_log().contains("allow-once"));
     assert_eq!(sb.pane_write_count(), 0);
