@@ -159,7 +159,9 @@ impl ExecutionReattachDescriptor {
             return Err(format!("invalid handle_id '{}'", self.handle_id));
         }
         if self.instance_id.is_empty() || self.pane_id.is_empty() || self.agent_kind.is_empty() {
-            return Err("descriptor requires non-empty instance_id, pane_id, and agent_kind".into());
+            return Err(
+                "descriptor requires non-empty instance_id, pane_id, and agent_kind".into(),
+            );
         }
         if self.exec_pid == 0 {
             return Err("descriptor requires non-zero exec_pid".into());

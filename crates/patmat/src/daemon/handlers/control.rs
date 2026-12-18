@@ -62,8 +62,7 @@ pub fn handle_status(state: &DaemonState) -> Result<Value, RpcError> {
         relay_allowed_hosts,
         loopback_listen_addr,
     };
-    serde_json::to_value(res)
-        .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
+    serde_json::to_value(res).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
 }
 
 pub fn handle_stop(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
@@ -429,7 +428,9 @@ pub fn handle_resume_queue(state: &Arc<DaemonState>, params: Value) -> Result<Va
                     Err(disk_err) => {
                         let err = PatmatError::new(
                             ErrorCode::DaemonUnavailable,
-                            format!("queue-resume-gate.json failed to load (fail-closed): {disk_err}"),
+                            format!(
+                                "queue-resume-gate.json failed to load (fail-closed): {disk_err}"
+                            ),
                         )
                         .with_stage("daemon");
                         return Err(RpcError::application(&err));
@@ -447,8 +448,10 @@ pub fn handle_resume_queue(state: &Arc<DaemonState>, params: Value) -> Result<Va
                 .map_err(|e| RpcError::application(&e))?;
             (preview, notif_preview)
         };
-        let resumed_targets =
-            merge_target_ids(&preview.eligible_target_ids, &notif_preview.eligible_target_ids);
+        let resumed_targets = merge_target_ids(
+            &preview.eligible_target_ids,
+            &notif_preview.eligible_target_ids,
+        );
         let res = DaemonResumeQueueResult {
             confirmed: false,
             already_resumed: !is_paused,
@@ -882,7 +885,7 @@ mod tests {
 
     #[test]
     fn resume_queue_preview_and_confirm_respect_independent_notification_cutoff_and_isolate_paused_targets()
-    {
+     {
         let tmp = TempDir::new().unwrap();
         let state = make_control_test_state(&tmp);
         let now = now_utc_ms();
@@ -1018,12 +1021,10 @@ mod tests {
         assert!(!conf_typed.queue_resume_gate.unwrap().paused);
 
         // Disk AND RAM gates are now confirmed (`paused: false`).
-        let disk_after = QueueResumeGateStore::load_readonly(
-            &state.paths.state_dir,
-            state.paths.uid,
-        )
-        .unwrap()
-        .unwrap();
+        let disk_after =
+            QueueResumeGateStore::load_readonly(&state.paths.state_dir, state.paths.uid)
+                .unwrap()
+                .unwrap();
         assert!(!disk_after.paused);
         assert_eq!(
             notification_cutoff_from_gate_state(&state.queue_resume_gate_state()),
@@ -1203,7 +1204,10 @@ mod tests {
         let err = handle_resume_queue(&state, json!({ "confirm": true }));
         fs::set_permissions(&state.paths.state_dir, fs::Permissions::from_mode(0o700)).unwrap();
 
-        assert!(err.is_err(), "disk persist failure must fail resume confirm");
+        assert!(
+            err.is_err(),
+            "disk persist failure must fail resume confirm"
+        );
         assert!(
             state.is_queue_paused_pending_confirm(),
             "RAM gate MUST remain paused when disk confirmation fails"

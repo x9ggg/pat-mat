@@ -577,7 +577,10 @@ fn q14_first_session_init_stages_post_start_upgrade_and_ordinary_ask_still_fail_
     assert!(who.status.success());
     let st_out = sb.cmd(&["daemon", "status", "--json"]).output().unwrap();
     let st_doc: Value = serde_json::from_slice(&st_out.stdout).unwrap();
-    assert_eq!(st_doc["data"]["schema_version"], patmat_store::SCHEMA_VERSION);
+    assert_eq!(
+        st_doc["data"]["schema_version"],
+        patmat_store::SCHEMA_VERSION
+    );
     let caps = st_doc["data"]["capabilities"].as_array().unwrap();
     assert!(
         caps.iter().any(|c| c == capability::SPAWN_READINESS_V1),

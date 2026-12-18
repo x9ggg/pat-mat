@@ -477,9 +477,8 @@ fn inspect_client_config(
                     detail: "dedicated desktop-only MCP config file separate from terminal CLIs"
                         .to_string(),
                 });
-            let auto_write_allowed = isolation_proof.is_proven()
-                && parse_error.is_none()
-                && !plan_contains_credentials;
+            let auto_write_allowed =
+                isolation_proof.is_proven() && parse_error.is_none() && !plan_contains_credentials;
             DesktopConfigInspection {
                 isolation_kind: DesktopIsolationKind::DesktopDedicated,
                 entry_path: Some(entry_path.to_string_lossy().into_owned()),
@@ -503,38 +502,55 @@ fn inspect_client_config(
             safe_to_suggest_shared_write,
             ..
         } => {
-            let (entry_path, resolved, is_symlink, exists, registered, unrelated, config_creds, parse_error) =
-                if client_id == "antigravity-desktop" {
-                    match resolve_antigravity_config_target(&ctx.home_dir) {
-                        Ok(r) => {
-                            let (e, reg, un, creds, perr) =
-                                inspect_json_mcp_file(&r.resolved_target_path);
-                            (
-                                r.entry_path,
-                                r.resolved_target_path,
-                                r.entry_is_symlink,
-                                e,
-                                reg,
-                                un,
-                                creds,
-                                perr,
-                            )
-                        }
-                        Err(e) => {
-                            let p = ctx.home_dir.join(".gemini/antigravity/mcp_config.json");
-                            (p.clone(), p, false, false, false, Vec::new(), false, Some(e))
-                        }
+            let (
+                entry_path,
+                resolved,
+                is_symlink,
+                exists,
+                registered,
+                unrelated,
+                config_creds,
+                parse_error,
+            ) = if client_id == "antigravity-desktop" {
+                match resolve_antigravity_config_target(&ctx.home_dir) {
+                    Ok(r) => {
+                        let (e, reg, un, creds, perr) =
+                            inspect_json_mcp_file(&r.resolved_target_path);
+                        (
+                            r.entry_path,
+                            r.resolved_target_path,
+                            r.entry_is_symlink,
+                            e,
+                            reg,
+                            un,
+                            creds,
+                            perr,
+                        )
                     }
-                } else if client_id == codex::CODEX_CLIENT_ID {
-                    let entry = ctx.home_dir.join(".codex/config.toml");
-                    let (res, is_sym) = resolve_plain_or_symlink(&entry);
-                    let (e, reg, un, creds, perr) = inspect_codex_toml_file(&res);
-                    (entry, res, is_sym, e, reg, un, creds, perr)
-                } else {
-                    let entry = ctx.home_dir.join(format!("{client_id}.shared"));
-                    let (res, is_sym) = resolve_plain_or_symlink(&entry);
-                    (entry, res, is_sym, false, false, Vec::new(), false, None)
-                };
+                    Err(e) => {
+                        let p = ctx.home_dir.join(".gemini/antigravity/mcp_config.json");
+                        (
+                            p.clone(),
+                            p,
+                            false,
+                            false,
+                            false,
+                            Vec::new(),
+                            false,
+                            Some(e),
+                        )
+                    }
+                }
+            } else if client_id == codex::CODEX_CLIENT_ID {
+                let entry = ctx.home_dir.join(".codex/config.toml");
+                let (res, is_sym) = resolve_plain_or_symlink(&entry);
+                let (e, reg, un, creds, perr) = inspect_codex_toml_file(&res);
+                (entry, res, is_sym, e, reg, un, creds, perr)
+            } else {
+                let entry = ctx.home_dir.join(format!("{client_id}.shared"));
+                let (res, is_sym) = resolve_plain_or_symlink(&entry);
+                (entry, res, is_sym, false, false, Vec::new(), false, None)
+            };
 
             let static_proven = evaluate_shared_cli_static_isolation(
                 policy.supports_shared_cli_isolation,
@@ -808,9 +824,7 @@ pub fn build_desktop_plan_for_platform(
                 if let IsolationProofResult::Failed { reason }
                 | IsolationProofResult::Unproven { reason } = &config.isolation_proof
                 {
-                    next_steps.push(format!(
-                        "Shared CLI config auto-write blocked: {reason}"
-                    ));
+                    next_steps.push(format!("Shared CLI config auto-write blocked: {reason}"));
                 }
                 next_steps.push(registration_plan.reload_instructions.clone());
             }
@@ -973,7 +987,7 @@ mod tests {
 
     #[test]
     fn desktop_plan_covers_all_four_clients_and_distinguishes_isolation_modes_with_zero_credentials()
-    {
+     {
         let tmp = TempDir::new().unwrap();
         let home = tmp.path().join("home");
         let apps = tmp.path().join("Applications");
@@ -1055,7 +1069,10 @@ mod tests {
             .iter()
             .find(|c| c.client_id == "antigravity-desktop")
             .unwrap();
-        assert_eq!(ag.config.isolation_kind, DesktopIsolationKind::SharedWithCli);
+        assert_eq!(
+            ag.config.isolation_kind,
+            DesktopIsolationKind::SharedWithCli
+        );
         assert!(ag.config.entry_is_symlink);
         assert!(ag.config.registered_in_config);
         assert_eq!(ag.config.preserved_unrelated_entries, vec!["other-server"]);

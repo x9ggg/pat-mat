@@ -781,7 +781,9 @@ fn run_install_or_uninstall(mode: &str, args: &[String]) -> i32 {
                         });
                     }
                 }
-                QueueInventory::Complete { work: fresh_work, .. }
+                QueueInventory::Complete {
+                    work: fresh_work, ..
+                }
                 | QueueInventory::Absent { work: fresh_work } => {
                     if fresh_work.has_blocking_work() {
                         if let Some(ref mut ui) = exec_plan.plan.uninstall_impact {
@@ -2187,9 +2189,8 @@ pub fn apply_execution_plan(
                         preserve_reason.as_deref().unwrap_or("user-modified plist")
                     ));
                 } else {
-                    let mut bak_path_opt = manifest
-                        .find_entry(id)
-                        .and_then(|e| e.backup_path.clone());
+                    let mut bak_path_opt =
+                        manifest.find_entry(id).and_then(|e| e.backup_path.clone());
                     let new_sha = if *changed {
                         let bak_rec = if snapshot.existed {
                             match backups.backup_snapshot(snapshot, "com.patmat.daemon.plist") {
@@ -2271,7 +2272,11 @@ pub fn apply_execution_plan(
                         });
                         output_lines.push(format!(
                             "  {}  {} (RunAtLoad={}, KeepAlive.SuccessfulExit=false)",
-                            if snapshot.existed { "updated  " } else { "installed" },
+                            if snapshot.existed {
+                                "updated  "
+                            } else {
+                                "installed"
+                            },
                             unit_path.display(),
                             enable_login_autostart
                         ));
@@ -2464,9 +2469,9 @@ pub fn apply_execution_plan(
                     &mut output_lines,
                 );
                 if *preserve_user_modified {
-                    let msg = preserve_reason.as_deref().unwrap_or(
-                        "existing user skill file/directory preserved untouched",
-                    );
+                    let msg = preserve_reason
+                        .as_deref()
+                        .unwrap_or("existing user skill file/directory preserved untouched");
                     output_lines.push(format!("  skipped    {msg}"));
                     continue;
                 }
@@ -2488,12 +2493,7 @@ pub fn apply_execution_plan(
                                         p.preexisting,
                                         p.backup_path,
                                     ),
-                                    None => (
-                                        EntryOwnership::Preexisting,
-                                        None,
-                                        true,
-                                        None,
-                                    ),
+                                    None => (EntryOwnership::Preexisting, None, true, None),
                                 };
                                 manifest.upsert_entry(ManifestEntry {
                                     id: id.clone(),
@@ -2520,7 +2520,8 @@ pub fn apply_execution_plan(
                 // idempotently without tripping concurrent-change detection.
                 if *shared_skill_dir
                     && !snapshot.existed
-                    && fs::read(&snapshot.logical_path).ok().as_deref() == Some(new_bytes.as_slice())
+                    && fs::read(&snapshot.logical_path).ok().as_deref()
+                        == Some(new_bytes.as_slice())
                 {
                     let new_sha = crate::install::config::sha256_hex(new_bytes);
                     output_lines.push(format!("  ready      {}", snapshot.logical_path.display()));
@@ -2769,10 +2770,7 @@ pub fn apply_execution_plan(
                         &mode,
                         id,
                         Some(&snapshot.logical_path),
-                        format!(
-                            "failed to remove {}: {e}",
-                            snapshot.logical_path.display()
-                        ),
+                        format!("failed to remove {}: {e}", snapshot.logical_path.display()),
                         &backups,
                         &applied_steps,
                         pending_after(),
@@ -2891,11 +2889,7 @@ pub fn apply_execution_plan(
                                 let prev_own = manifest
                                     .find_entry(id)
                                     .filter(|e| {
-                                        manifest_entry_matches(
-                                            e,
-                                            EntryKind::ServiceUnit,
-                                            unit_path,
-                                        )
+                                        manifest_entry_matches(e, EntryKind::ServiceUnit, unit_path)
                                     })
                                     .map(|e| e.ownership);
                                 let ownership = match prev_own {
@@ -3036,10 +3030,8 @@ pub fn apply_execution_plan(
                     }
                     WindowsLoginItemInstallOp::Preserve { reason } => {
                         output_lines.push(format!("  preserved  {reason}"));
-                        preserved_left_in_place.push(windows_login_item_left_in_place(
-                            unit_path,
-                            reason.clone(),
-                        ));
+                        preserved_left_in_place
+                            .push(windows_login_item_left_in_place(unit_path, reason.clone()));
                     }
                     WindowsLoginItemInstallOp::NoopDisabled => {
                         manifest.remove_entry(id);
@@ -3724,42 +3716,38 @@ pub fn apply_execution_plan(
                 }
             }
             if !armed_via_daemon {
-                let (
-                    fresh_summary,
-                    fresh_cutoff,
-                    fresh_notif_cutoff,
-                    fresh_pending_notifications,
-                ) = match inspect_queue_inventory(env) {
-                    QueueInventory::Complete {
-                        work,
-                        cutoff,
-                        max_notification_seq,
-                        pending_notification_count,
-                    } => (
-                        work,
-                        Some(cutoff),
-                        max_notification_seq,
-                        Some(pending_notification_count),
-                    ),
-                    QueueInventory::Incomplete { work, reason } => {
-                        if !exec_plan
-                            .plan
-                            .incomplete_checks
-                            .iter()
-                            .any(|ic| ic.check == "active_work_inventory")
-                        {
-                            exec_plan.plan.incomplete_checks.push(IncompleteCheck {
-                                check: "active_work_inventory".to_string(),
-                                reason,
-                            });
+                let (fresh_summary, fresh_cutoff, fresh_notif_cutoff, fresh_pending_notifications) =
+                    match inspect_queue_inventory(env) {
+                        QueueInventory::Complete {
+                            work,
+                            cutoff,
+                            max_notification_seq,
+                            pending_notification_count,
+                        } => (
+                            work,
+                            Some(cutoff),
+                            max_notification_seq,
+                            Some(pending_notification_count),
+                        ),
+                        QueueInventory::Incomplete { work, reason } => {
+                            if !exec_plan
+                                .plan
+                                .incomplete_checks
+                                .iter()
+                                .any(|ic| ic.check == "active_work_inventory")
+                            {
+                                exec_plan.plan.incomplete_checks.push(IncompleteCheck {
+                                    check: "active_work_inventory".to_string(),
+                                    reason,
+                                });
+                            }
+                            // Incomplete snapshot: ONLY conservative full-pause gate
+                            // (`max_paused_queue_seq=None`, `max_paused_notification_seq=None`)
+                            // is safe — NEVER write an inferred/stale cutoff!
+                            (work, None, None, None)
                         }
-                        // Incomplete snapshot: ONLY conservative full-pause gate
-                        // (`max_paused_queue_seq=None`, `max_paused_notification_seq=None`)
-                        // is safe — NEVER write an inferred/stale cutoff!
-                        (work, None, None, None)
-                    }
-                    QueueInventory::Absent { work } => (work, None, None, None),
-                };
+                        QueueInventory::Absent { work } => (work, None, None, None),
+                    };
                 let work_snapshot = if fresh_summary.total_active() > 0 {
                     fresh_summary
                 } else {
@@ -4095,7 +4083,9 @@ enum PersonalPathRemovalOutcome {
     UnlinkedSymlink,
     Purged,
     #[cfg_attr(not(windows), allow(dead_code))]
-    PreservedUnknownReparsePoint { reason: String },
+    PreservedUnknownReparsePoint {
+        reason: String,
+    },
 }
 
 #[cfg(windows)]
@@ -4794,7 +4784,10 @@ mod tests {
             .expect("manifest entry must record content_sha256");
 
         // 2. User edits `patmat-daemon.cmd`: upgrade MUST preserve edits and report `left_in_place`!
-        let modified_body = format!("{}REM user edit\r\n", fs::read_to_string(&unit_path).unwrap());
+        let modified_body = format!(
+            "{}REM user edit\r\n",
+            fs::read_to_string(&unit_path).unwrap()
+        );
         fs::write(&unit_path, &modified_body).unwrap();
         let mut p_upg = make_exec_plan("install", Some(m1.clone()));
         plan_windows_login_item_install(
@@ -4871,12 +4864,19 @@ mod tests {
             &mut p_dis.ops,
         );
         let r_dis = apply_execution_plan(&env, p_dis, None).unwrap();
-        assert!(!unit_path.exists(), "--no-login-autostart must remove unmodified owned item");
+        assert!(
+            !unit_path.exists(),
+            "--no-login-autostart must remove unmodified owned item"
+        );
         assert!(r_dis.left_in_place.is_empty());
         let m_after_dis = InstallManifest::load_readonly(&env.install_state_dir)
             .unwrap()
             .unwrap();
-        assert!(m_after_dis.find_entry("service:windows_login_item").is_none());
+        assert!(
+            m_after_dis
+                .find_entry("service:windows_login_item")
+                .is_none()
+        );
 
         // 5. Re-enable -> clean uninstall removes `.cmd` and removes manifest entry.
         let mut p_re = make_exec_plan("install", Some(m_after_dis.clone()));
@@ -4940,7 +4940,11 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let (env, home) = make_test_env(dir.path());
         // Add an extra unrelated file inside repo_root to prove whole repo is NEVER copied.
-        fs::write(env.repo_root.join("README_SHOULD_NOT_COPY.md"), "repo only\n").unwrap();
+        fs::write(
+            env.repo_root.join("README_SHOULD_NOT_COPY.md"),
+            "repo only\n",
+        )
+        .unwrap();
 
         let claude_skill_dir = home.join(".claude/skills/pat-mat");
         let shared_skill_dir = home.join(".agents/skills/pat-mat");

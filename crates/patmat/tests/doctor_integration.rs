@@ -699,9 +699,7 @@ fn issue47_doctor_no_start_reports_manual_stop_login_item_last_error_and_queue_g
         patmat_core::service::ServiceManagerKind::Launchd => {
             "<plist><dict><key>Label</key><string>com.patmat.daemon</string><key>KeepAlive</key><true/></dict></plist>"
         }
-        patmat_core::service::ServiceManagerKind::SystemdUser => {
-            "[Service]\nRestart=always\n"
-        }
+        patmat_core::service::ServiceManagerKind::SystemdUser => "[Service]\nRestart=always\n",
         patmat_core::service::ServiceManagerKind::WindowsLoginItem => "@echo off\r\n",
     };
     fs::write(&unit_path, degraded_unit).unwrap();
@@ -747,8 +745,18 @@ fn issue47_doctor_no_start_reports_manual_stop_login_item_last_error_and_queue_g
         "doctor --no-start must remain strictly zero-wake"
     );
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(!doc["data"]["wake_operations"].as_array().unwrap().is_empty());
-    assert!(!doc["data"]["passive_operations"].as_array().unwrap().is_empty());
+    assert!(
+        !doc["data"]["wake_operations"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !doc["data"]["passive_operations"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     let checks = doc["data"]["checks"].as_array().unwrap();
     let daemon_chk = checks

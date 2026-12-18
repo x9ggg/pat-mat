@@ -19,9 +19,9 @@ pub mod binding;
 pub mod bridge;
 pub mod lifecycle;
 
+use crate::sys::RawIpcHandle;
 use std::fmt;
 use std::sync::Arc;
-use crate::sys::RawIpcHandle;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -37,9 +37,7 @@ use patmat_host::{
     HostAddress, HostAgent, HostInterruptOutcome, HostResult, InterruptEvidence, SteerEvidence,
     VerifiedInstance, WorkspaceSession,
 };
-use patmat_proto::{
-    ClientKind, GetResultResult, RpcError, SessionSummary, WhoResult, rpc_code,
-};
+use patmat_proto::{ClientKind, GetResultResult, RpcError, SessionSummary, WhoResult, rpc_code};
 use patmat_store::{InstanceRecord, NotificationJobRecord, SessionRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -259,14 +257,11 @@ pub fn notify_or_enqueue_reply_if_dsh(
     if !is_dsh {
         return None;
     }
-    Some(state.dsh.notify_or_enqueue_reply(
-        state,
-        job,
-        orig_session,
-        orig_inst,
-        req_pane,
-        envelope,
-    ))
+    Some(
+        state
+            .dsh
+            .notify_or_enqueue_reply(state, job, orig_session, orig_inst, req_pane, envelope),
+    )
 }
 
 /// If `target` is a bound `dsh` instance, apply the card patch inside `DshManager` without faking
@@ -528,7 +523,10 @@ pub fn respond_permission_acp(
         };
         return Err(PatmatError::new(
             code,
-            format!("dsh instance on {} has no active ACP session", target.pane_id),
+            format!(
+                "dsh instance on {} has no active ACP session",
+                target.pane_id
+            ),
         )
         .with_stage("answer")
         .with_host(target.session.host.as_str()));
@@ -565,7 +563,10 @@ pub fn respond_permission_acp(
     let outcome = map_choice_to_acp_permission(&perm, canonical_choice)?;
     sess.acp
         .respond_permission(&perm.request_id, outcome)
-        .map_err(|e| e.with_stage("answer").with_host(target.session.host.as_str()))
+        .map_err(|e| {
+            e.with_stage("answer")
+                .with_host(target.session.host.as_str())
+        })
 }
 
 /// Interrupt an active or blocked turn on a `dsh` instance strictly via ACP `session/cancel`
@@ -621,10 +622,13 @@ pub fn interrupt_turn_or_host(
             key: Some("acp:session/cancel".to_string()),
         }),
         AcpSessionState::Working | AcpSessionState::BlockedApproval { .. } => {
-            sess.acp
-                .cancel_turn(&binding.acp_session_id)
-                .map_err(|e| e.with_stage("interrupt").with_host(target.session.host.as_str()))?;
-            let after = sess.acp.wait_until_idle_or_closed(Duration::from_millis(50));
+            sess.acp.cancel_turn(&binding.acp_session_id).map_err(|e| {
+                e.with_stage("interrupt")
+                    .with_host(target.session.host.as_str())
+            })?;
+            let after = sess
+                .acp
+                .wait_until_idle_or_closed(Duration::from_millis(50));
             let outcome = match after {
                 AcpSessionState::Idle => HostInterruptOutcome::Stopped,
                 AcpSessionState::Closed { .. } => HostInterruptOutcome::Exited,
@@ -677,7 +681,10 @@ pub fn steer_or_host(
     if binding.instance_id != target.instance_id || binding.incarnation != target.incarnation {
         return Err(PatmatError::new(
             ErrorCode::StaleInstance,
-            format!("dsh instance on {} changed before ACP steer", target.pane_id),
+            format!(
+                "dsh instance on {} changed before ACP steer",
+                target.pane_id
+            ),
         )
         .with_stage("steer")
         .with_host(target.session.host.as_str()));

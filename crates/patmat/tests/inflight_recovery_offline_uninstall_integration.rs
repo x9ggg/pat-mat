@@ -242,8 +242,8 @@ impl Recovery46Sandbox {
         let acp_log = mock_state.join("acp_events.jsonl");
 
         // Fake `dsh` wrapper pointing to the real ACP peer fixture from #45.
-        let peer_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/dsh/fake_acp_peer.mjs");
+        let peer_script =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dsh/fake_acp_peer.mjs");
         assert!(
             peer_script.is_file(),
             "missing fake ACP peer fixture: {}",
@@ -770,10 +770,14 @@ process.stdout.write("{}\n");
             .stderr(Stdio::null());
         let child = c.spawn().unwrap();
         *self.daemon_child.borrow_mut() = Some(child);
-        wait_until(Duration::from_secs(6), "login-autostart daemon ready", || {
-            let st = self.run_cli(&["daemon", "status", "--json"], None);
-            st.status.success()
-        });
+        wait_until(
+            Duration::from_secs(6),
+            "login-autostart daemon ready",
+            || {
+                let st = self.run_cli(&["daemon", "status", "--json"], None);
+                st.status.success()
+            },
+        );
     }
 
     fn stop_daemon_gracefully(&self) {
@@ -969,9 +973,9 @@ process.stdout.write("{}\n");
     }
 
     fn write_codex_rollout(&self, sid: &str, lines: &[Value]) -> PathBuf {
-        let p = self
-            .codex_home
-            .join(format!("sessions/2026/12/18/rollout-2026-12-18T00-00-00-{sid}.jsonl"));
+        let p = self.codex_home.join(format!(
+            "sessions/2026/12/18/rollout-2026-12-18T00-00-00-{sid}.jsonl"
+        ));
         let mut content = String::new();
         for l in lines {
             content.push_str(&serde_json::to_string(l).unwrap());
@@ -982,10 +986,7 @@ process.stdout.write("{}\n");
     }
 
     fn append_codex_rollout(&self, path: &Path, lines: &[Value]) {
-        let mut f = fs::OpenOptions::new()
-            .append(true)
-            .open(path)
-            .unwrap();
+        let mut f = fs::OpenOptions::new().append(true).open(path).unwrap();
         for l in lines {
             writeln!(f, "{}", serde_json::to_string(l).unwrap()).unwrap();
         }
@@ -1135,7 +1136,10 @@ fn ac1_offline_execution_waiter_release_cross_entry_retrieval_and_suppression_no
     assert_eq!(send_sc["ok"], true, "send_message failed: {send_sc}");
     assert_eq!(send_sc["data"]["delivery"], "queued");
     let send_id = send_sc["data"]["id"].as_str().unwrap().to_string();
-    let send_op = send_sc["data"]["operation_id"].as_str().unwrap().to_string();
+    let send_op = send_sc["data"]["operation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let ask_sc = mcp_a.call_tool(
         "ask_agent",
@@ -1151,10 +1155,7 @@ fn ac1_offline_execution_waiter_release_cross_entry_retrieval_and_suppression_no
     let ask_op = ask_sc["data"]["operation_id"].as_str().unwrap().to_string();
 
     // 2. Bounded `--wait` timeout releases waiter resources ONLY (never cancels or revokes).
-    let timeout_sc = mcp_a.call_tool(
-        "get_result",
-        json!({ "id": ask_id, "wait_seconds": 1 }),
-    );
+    let timeout_sc = mcp_a.call_tool("get_result", json!({ "id": ask_id, "wait_seconds": 1 }));
     assert_eq!(timeout_sc["data"]["timed_out"], true);
     let st_after_timeout = parse_json_stdout(&sb.run_cli(&["daemon", "status", "--json"], None));
     assert_eq!(
@@ -1284,7 +1285,10 @@ fn ac1_offline_execution_waiter_release_cross_entry_retrieval_and_suppression_no
     // 6. Reconnect ORIGINAL entry (claude-desktop MCP) -> retrieve BOTH via original ID & op_id.
     let mut mcp_reconnected = sb.spawn_manage_mcp("claude-desktop");
     let got_send_orig = mcp_reconnected.call_tool("get_result", json!({ "id": send_id }));
-    assert_eq!(got_send_orig["ok"], true, "orig get_result send: {got_send_orig}");
+    assert_eq!(
+        got_send_orig["ok"], true,
+        "orig get_result send: {got_send_orig}"
+    );
     assert_eq!(
         got_send_orig["data"]["auto_result"]["body"],
         "OFFLINE_AUTO_RESULT_SAVED_BEFORE_RECONNECT"
@@ -1298,7 +1302,10 @@ fn ac1_offline_execution_waiter_release_cross_entry_retrieval_and_suppression_no
     );
 
     let got_ask_orig = mcp_reconnected.call_tool("get_result", json!({ "operation_id": ask_op }));
-    assert_eq!(got_ask_orig["ok"], true, "orig get_result ask: {got_ask_orig}");
+    assert_eq!(
+        got_ask_orig["ok"], true,
+        "orig get_result ask: {got_ask_orig}"
+    );
     assert_eq!(
         got_ask_orig["data"]["reply"]["body"],
         "OFFLINE_EXPLICIT_REPLY_SAVED_BEFORE_RECONNECT"
@@ -1354,7 +1361,8 @@ fn ac1_offline_execution_waiter_release_cross_entry_retrieval_and_suppression_no
     let peer_ask_id = peer_ask["data"]["id"].as_str().unwrap().to_string();
 
     // Bystander management query while still pending MUST NOT consume/suppress initiator's notification!
-    let bystander = parse_json_stdout(&sb.run_cli(&["manage", "result", &peer_ask_id, "--json"], None));
+    let bystander =
+        parse_json_stdout(&sb.run_cli(&["manage", "result", &peer_ask_id, "--json"], None));
     assert_eq!(bystander["data"]["answer"], "pending");
 
     let lead_notifs_before = sb.deliveries_for_pane("w1:p3").len();
@@ -1401,7 +1409,10 @@ fn ac1_offline_execution_waiter_release_cross_entry_retrieval_and_suppression_no
     assert!(peer_rep.status.success(), "peer reply failed");
     let wait_out = wait_handle.join().unwrap();
     let wait_doc = parse_json_stdout(&wait_out);
-    assert_eq!(wait_doc["data"]["reply"]["body"], "PEER_ANSWER_CLAIMED_BY_WAITER");
+    assert_eq!(
+        wait_doc["data"]["reply"]["body"],
+        "PEER_ANSWER_CLAIMED_BY_WAITER"
+    );
     assert_eq!(wait_doc["data"]["notification_suppressed"], true);
     assert_eq!(
         sb.deliveries_for_pane("w1:p3").len(),
@@ -1410,7 +1421,11 @@ fn ac1_offline_execution_waiter_release_cross_entry_retrieval_and_suppression_no
     );
 
     // Restart daemon gracefully AND via SIGKILL -> suppressed notification NEVER resurrects!
-    assert!(sb.run_cli(&["daemon", "restart", "--json"], None).status.success());
+    assert!(
+        sb.run_cli(&["daemon", "restart", "--json"], None)
+            .status
+            .success()
+    );
     thread::sleep(Duration::from_millis(200));
     sb.kill_daemon_sigkill();
     sb.start_daemon();
@@ -1430,13 +1445,62 @@ fn ac1_offline_execution_waiter_release_cross_entry_retrieval_and_suppression_no
 #[test]
 fn ac2_restart_upgrade_crash_recovery_detached_acp_and_unreachable_parent_exit_reopen() {
     let sb = Recovery46Sandbox::new();
-    sb.add_herdr_agent("w1:p1", "herdr-parent", "codex", "idle", "parent-codex-1", "tab-1");
-    sb.add_herdr_agent("w1:p2", "worker-fifo", "claude", "working", "fifo-sess-1", "tab-2");
-    sb.add_herdr_agent("w1:p3", "worker-inflight", "claude", "idle", "inflight-sess-1", "tab-3");
-    sb.add_herdr_agent("w1:p4", "worker-unk", "claude", "idle", "unk-sess-1", "tab-4");
-    sb.add_herdr_agent("w1:p5", "worker-unreach", "claude", "working", "unreach-sess-1", "tab-5");
-    sb.add_herdr_agent("w1:p6", "worker-reopen", "claude", "working", "reopen-old-1", "tab-6");
-    sb.add_herdr_agent("w1:p7", "colleague-indep", "claude", "idle", "indep-sess-1", "tab-7");
+    sb.add_herdr_agent(
+        "w1:p1",
+        "herdr-parent",
+        "codex",
+        "idle",
+        "parent-codex-1",
+        "tab-1",
+    );
+    sb.add_herdr_agent(
+        "w1:p2",
+        "worker-fifo",
+        "claude",
+        "working",
+        "fifo-sess-1",
+        "tab-2",
+    );
+    sb.add_herdr_agent(
+        "w1:p3",
+        "worker-inflight",
+        "claude",
+        "idle",
+        "inflight-sess-1",
+        "tab-3",
+    );
+    sb.add_herdr_agent(
+        "w1:p4",
+        "worker-unk",
+        "claude",
+        "idle",
+        "unk-sess-1",
+        "tab-4",
+    );
+    sb.add_herdr_agent(
+        "w1:p5",
+        "worker-unreach",
+        "claude",
+        "working",
+        "unreach-sess-1",
+        "tab-5",
+    );
+    sb.add_herdr_agent(
+        "w1:p6",
+        "worker-reopen",
+        "claude",
+        "working",
+        "reopen-old-1",
+        "tab-6",
+    );
+    sb.add_herdr_agent(
+        "w1:p7",
+        "colleague-indep",
+        "claude",
+        "idle",
+        "indep-sess-1",
+        "tab-7",
+    );
 
     sb.start_daemon();
     sb.setup_desktop_origin_and_pair_full("claude-desktop");
@@ -1488,7 +1552,12 @@ fn ac2_restart_upgrade_crash_recovery_detached_acp_and_unreachable_parent_exit_r
     // 2. Dispatch an in-flight delivered turn `INF1` on `worker-inflight` (MUST be observed only,
     //    NEVER re-dispatched on restart!).
     let inf1 = parse_json_stdout(&sb.run_cli(
-        &["manage", "ask", "herdr/main/worker-inflight@w1:p3", "--json"],
+        &[
+            "manage",
+            "ask",
+            "herdr/main/worker-inflight@w1:p3",
+            "--json",
+        ],
         Some("INFLIGHT_OBSERVE_ONLY"),
     ))["data"]["id"]
         .as_str()
@@ -1535,7 +1604,10 @@ fn ac2_restart_upgrade_crash_recovery_detached_acp_and_unreachable_parent_exit_r
         None,
     ));
     assert_eq!(dsh_main["ok"], true, "start dsh-main failed: {dsh_main}");
-    let dsh_main_inst = dsh_main["data"]["instance_id"].as_str().unwrap().to_string();
+    let dsh_main_inst = dsh_main["data"]["instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let dsh_main_addr = dsh_main["data"]["address"].as_str().unwrap().to_string();
 
     let dsh_sub = parse_json_stdout(&sb.run_herdr(
@@ -1556,10 +1628,7 @@ fn ac2_restart_upgrade_crash_recovery_detached_acp_and_unreachable_parent_exit_r
         .as_str()
         .unwrap()
         .to_string();
-    let dsh_sub_name = dsh_sub["data"]["full_name"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let dsh_sub_name = dsh_sub["data"]["full_name"].as_str().unwrap().to_string();
 
     let gate_main = sb.work_dir.join("gate-ac2-dsh-main");
     let gate_sub = sb.work_dir.join("gate-ac2-dsh-sub");
@@ -1570,7 +1639,10 @@ fn ac2_restart_upgrade_crash_recovery_detached_acp_and_unreachable_parent_exit_r
             gate_main.display()
         )),
     ));
-    assert_eq!(acp_main_doc["ok"], true, "manage send dsh-main failed: {acp_main_doc}");
+    assert_eq!(
+        acp_main_doc["ok"], true,
+        "manage send dsh-main failed: {acp_main_doc}"
+    );
     let acp_main_id = acp_main_doc["data"]["id"].as_str().unwrap().to_string();
     let acp_sub_doc = parse_json_stdout(&sb.run_herdr(
         "w1:p1",
@@ -1672,7 +1744,10 @@ fn ac2_restart_upgrade_crash_recovery_detached_acp_and_unreachable_parent_exit_r
         Some("BEHIND_UNKNOWN_MUST_STAY_PAUSED"),
     ));
     assert_eq!(q_behind_unk["data"]["delivery"], "queued");
-    assert_eq!(q_behind_unk["data"]["target_paused_reason"], "delivery_unknown");
+    assert_eq!(
+        q_behind_unk["data"]["target_paused_reason"],
+        "delivery_unknown"
+    );
     assert_eq!(sb.deliveries_for_pane("w1:p4").len(), 0);
 
     // 6d. Verify detached `dsh` Main Agent & `dsh` sub-agent reattached cleanly, recovered their
@@ -1685,9 +1760,15 @@ fn ac2_restart_upgrade_crash_recovery_detached_acp_and_unreachable_parent_exit_r
             .unwrap_or_else(|| panic!("missing reattach decision for {inst}: {decs:?}"))
     };
     assert_eq!(find_dec(&dsh_main_inst)["outcome"], "reattached");
-    assert_eq!(find_dec(&dsh_main_inst)["task_status"], "completed_while_detached");
+    assert_eq!(
+        find_dec(&dsh_main_inst)["task_status"],
+        "completed_while_detached"
+    );
     assert_eq!(find_dec(&dsh_sub_inst)["outcome"], "reattached");
-    assert_eq!(find_dec(&dsh_sub_inst)["task_status"], "completed_while_detached");
+    assert_eq!(
+        find_dec(&dsh_sub_inst)["task_status"],
+        "completed_while_detached"
+    );
 
     let res_dsh_main = parse_json_stdout(&sb.run_cli(
         &["manage", "result", &acp_main_id, "--wait", "5", "--json"],
@@ -1725,7 +1806,8 @@ fn ac2_restart_upgrade_crash_recovery_detached_acp_and_unreachable_parent_exit_r
         Duration::from_secs(5),
         "q_reopen terminated for replaced same-name instance",
         || {
-            let r = parse_json_stdout(&sb.run_cli(&["manage", "result", &q_reopen, "--json"], None));
+            let r =
+                parse_json_stdout(&sb.run_cli(&["manage", "result", &q_reopen, "--json"], None));
             r["data"]["queue_state"] == "ended_target_gone"
         },
     );
@@ -1749,7 +1831,11 @@ fn ac2_restart_upgrade_crash_recovery_detached_acp_and_unreachable_parent_exit_r
     assert!(is_pid_alive(dsh_sub_pid));
 
     sb.set_herdr_unreachable(true);
-    assert!(sb.run_cli(&["daemon", "restart", "--json"], None).status.success());
+    assert!(
+        sb.run_cli(&["daemon", "restart", "--json"], None)
+            .status
+            .success()
+    );
     thread::sleep(Duration::from_millis(250));
     let unreach_res =
         parse_json_stdout(&sb.run_cli(&["manage", "result", &q_unreach, "--json"], None));
@@ -1822,8 +1908,17 @@ fn ac2_restart_upgrade_crash_recovery_detached_acp_and_unreachable_parent_exit_r
 #[test]
 fn ac3_uninstall_impact_pause_wait_proceed_reinstall_autostart_and_explicit_resume() {
     let sb = Recovery46Sandbox::new();
-    sb.add_herdr_agent("w1:p2", "worker-run", "claude", "idle", "run-sess-1", "tab-2");
-    sb.add_herdr_agent("w1:p3", "worker-q", "claude", "working", "q-sess-1", "tab-3");
+    sb.add_herdr_agent(
+        "w1:p2",
+        "worker-run",
+        "claude",
+        "idle",
+        "run-sess-1",
+        "tab-2",
+    );
+    sb.add_herdr_agent(
+        "w1:p3", "worker-q", "claude", "working", "q-sess-1", "tab-3",
+    );
     sb.add_herdr_agent("w1:p4", "worker-u", "claude", "idle", "u-sess-1", "tab-4");
 
     // 1. Install normally and write personal config (`config.toml`) + long-term card.
@@ -1930,7 +2025,10 @@ fn ac3_uninstall_impact_pause_wait_proceed_reinstall_autostart_and_explicit_resu
             .unwrap();
         ch.wait_with_output().unwrap()
     });
-    let wait_un = sb.run_cli(&["uninstall", "--wait", "--wait-timeout", "5", "--json"], None);
+    let wait_un = sb.run_cli(
+        &["uninstall", "--wait", "--wait-timeout", "5", "--json"],
+        None,
+    );
     let rep_out = reply_thread.join().unwrap();
     assert!(rep_out.status.success());
     assert_eq!(
@@ -1944,7 +2042,11 @@ fn ac3_uninstall_impact_pause_wait_proceed_reinstall_autostart_and_explicit_resu
 
     // Clear the empty gate from that clean uninstall and reinstall for the full 3-category test!
     let _ = fs::remove_file(sb.state_dir.join("queue-resume-gate.json"));
-    assert!(sb.run_cli(&["daemon", "restart", "--json"], None).status.success());
+    assert!(
+        sb.run_cli(&["daemon", "restart", "--json"], None)
+            .status
+            .success()
+    );
     assert!(sb.run_cli(&["install", "--json"], None).status.success());
 
     // 3. Seed ALL THREE active work categories simultaneously:
@@ -2018,10 +2120,26 @@ fn ac3_uninstall_impact_pause_wait_proceed_reinstall_autostart_and_explicit_resu
     assert_eq!(work["queued_count"], 4, "work={work}");
     assert_eq!(work["delivery_unknown_count"], 1, "work={work}");
     let items = work["items"].as_array().unwrap();
-    assert!(items.iter().any(|i| i["task_id"] == r1 && i["category"] == "running"));
-    assert!(items.iter().any(|i| i["task_id"] == q1 && i["category"] == "queued"));
-    assert!(items.iter().any(|i| i["task_id"] == q2 && i["category"] == "queued"));
-    assert!(items.iter().any(|i| i["task_id"] == u1 && i["category"] == "delivery_unknown"));
+    assert!(
+        items
+            .iter()
+            .any(|i| i["task_id"] == r1 && i["category"] == "running")
+    );
+    assert!(
+        items
+            .iter()
+            .any(|i| i["task_id"] == q1 && i["category"] == "queued")
+    );
+    assert!(
+        items
+            .iter()
+            .any(|i| i["task_id"] == q2 && i["category"] == "queued")
+    );
+    assert!(
+        items
+            .iter()
+            .any(|i| i["task_id"] == u1 && i["category"] == "delivery_unknown")
+    );
     assert_eq!(before_home, snapshot_tree(&sb.home_dir));
     assert_eq!(before_config, snapshot_tree(&sb.config_dir));
     assert_eq!(
@@ -2076,7 +2194,10 @@ fn ac3_uninstall_impact_pause_wait_proceed_reinstall_autostart_and_explicit_resu
     let reinst = sb.run_cli(&["install", "--json"], None);
     assert_eq!(reinst.status.code(), Some(0));
     let reinst_doc = parse_json_stdout(&reinst);
-    assert_eq!(reinst_doc["data"]["plan"]["queue_resume_gate"]["paused"], true);
+    assert_eq!(
+        reinst_doc["data"]["plan"]["queue_resume_gate"]["paused"],
+        true
+    );
 
     // Revoke `codex-desktop` in SQLite before login auto-start (or right after) so `q_rev` is
     // ineligible when user confirms!
@@ -2121,10 +2242,8 @@ fn ac3_uninstall_impact_pause_wait_proceed_reinstall_autostart_and_explicit_resu
 
     // `resume-queue --dry-run` previews without delivering; `resume-queue` without `--confirm`
     // refuses to resume (exit 2) and delivers nothing!
-    let preview = parse_json_stdout(&sb.run_cli(
-        &["daemon", "resume-queue", "--dry-run", "--json"],
-        None,
-    ));
+    let preview =
+        parse_json_stdout(&sb.run_cli(&["daemon", "resume-queue", "--dry-run", "--json"], None));
     assert_eq!(preview["ok"], true);
     assert_eq!(preview["data"]["confirmed"], false);
     assert_eq!(preview["data"]["unknown_deliveries_remain_isolated"], true);
@@ -2146,7 +2265,10 @@ fn ac3_uninstall_impact_pause_wait_proceed_reinstall_autostart_and_explicit_resu
     let confirm_doc = parse_json_stdout(&confirm_out);
     assert_eq!(confirm_doc["data"]["confirmed"], true);
     assert_eq!(confirm_doc["data"]["already_resumed"], false);
-    assert_eq!(confirm_doc["data"]["unknown_deliveries_remain_isolated"], true);
+    assert_eq!(
+        confirm_doc["data"]["unknown_deliveries_remain_isolated"],
+        true
+    );
     let iso_ids: Vec<&str> = confirm_doc["data"]["isolated_delivery_unknown_ids"]
         .as_array()
         .unwrap()
@@ -2208,7 +2330,11 @@ fn ac3_uninstall_impact_pause_wait_proceed_reinstall_autostart_and_explicit_resu
     );
 
     // 8. Subsequent daemon restart AFTER confirmation stays unpaused (does NOT re-pause!).
-    assert!(sb.run_cli(&["daemon", "restart", "--json"], None).status.success());
+    assert!(
+        sb.run_cli(&["daemon", "restart", "--json"], None)
+            .status
+            .success()
+    );
     let st_after = parse_json_stdout(&sb.run_cli(&["daemon", "status", "--json"], None));
     assert_eq!(
         st_after["data"]["queue_paused_pending_confirm"], false,
@@ -2225,7 +2351,9 @@ fn ac3_uninstall_impact_pause_wait_proceed_reinstall_autostart_and_explicit_resu
 #[test]
 fn ac4_concurrent_enqueue_and_reconnect_during_stop_upgrade_uninstall_and_resume() {
     let sb = Recovery46Sandbox::new();
-    sb.add_herdr_agent("w1:p2", "target-a", "claude", "working", "a-sess-1", "tab-2");
+    sb.add_herdr_agent(
+        "w1:p2", "target-a", "claude", "working", "a-sess-1", "tab-2",
+    );
     sb.add_herdr_agent("w1:p3", "target-b", "claude", "idle", "b-sess-1", "tab-3");
     sb.add_herdr_agent("w1:p4", "target-c", "claude", "idle", "c-sess-1", "tab-4");
 
@@ -2377,8 +2505,14 @@ fn ac4_concurrent_enqueue_and_reconnect_during_stop_upgrade_uninstall_and_resume
         "1",
     )
     .unwrap();
-    let _ = fs::remove_file(sb.state_dir.join("test_paused_before_uninstall_apply.marker"));
-    let _ = fs::remove_file(sb.state_dir.join("test_pause_before_uninstall_apply.release"));
+    let _ = fs::remove_file(
+        sb.state_dir
+            .join("test_paused_before_uninstall_apply.marker"),
+    );
+    let _ = fs::remove_file(
+        sb.state_dir
+            .join("test_pause_before_uninstall_apply.release"),
+    );
 
     let (bin, p_env, home, codex_h, mstate, sdir, cdir, svdir, sock, xdg, apps) = spawn_cmd_base();
     let shim = repo_root().join("scripts/patmat");
@@ -2423,7 +2557,8 @@ fn ac4_concurrent_enqueue_and_reconnect_during_stop_upgrade_uninstall_and_resume
         .unwrap()
         .to_string();
     fs::write(
-        sb.state_dir.join("test_pause_before_uninstall_apply.release"),
+        sb.state_dir
+            .join("test_pause_before_uninstall_apply.release"),
         "go",
     )
     .unwrap();
@@ -2465,8 +2600,14 @@ fn ac4_concurrent_enqueue_and_reconnect_during_stop_upgrade_uninstall_and_resume
 
     // 2b. `patmat uninstall --continue-with-active-work`: enqueue `q_race_2` concurrently right
     //     before apply -> MUST be captured inside `queue-resume-gate.json` `max_paused_queue_seq`!
-    let _ = fs::remove_file(sb.state_dir.join("test_paused_before_uninstall_apply.marker"));
-    let _ = fs::remove_file(sb.state_dir.join("test_pause_before_uninstall_apply.release"));
+    let _ = fs::remove_file(
+        sb.state_dir
+            .join("test_paused_before_uninstall_apply.marker"),
+    );
+    let _ = fs::remove_file(
+        sb.state_dir
+            .join("test_pause_before_uninstall_apply.release"),
+    );
     fs::write(
         sb.state_dir.join("test_pause_before_uninstall_apply.flag"),
         "1",
@@ -2514,7 +2655,8 @@ fn ac4_concurrent_enqueue_and_reconnect_during_stop_upgrade_uninstall_and_resume
         .unwrap()
         .to_string();
     fs::write(
-        sb.state_dir.join("test_pause_before_uninstall_apply.release"),
+        sb.state_dir
+            .join("test_pause_before_uninstall_apply.release"),
         "go",
     )
     .unwrap();
@@ -2555,7 +2697,10 @@ fn ac4_concurrent_enqueue_and_reconnect_during_stop_upgrade_uninstall_and_resume
             .contains(&q_new_b)
     );
     // Confirm `target-a`'s old queue STILL did not leak!
-    assert_eq!(sb.deliveries_for_pane("w1:p2").len(), delivs_a_before_resume);
+    assert_eq!(
+        sb.deliveries_for_pane("w1:p2").len(),
+        delivs_a_before_resume
+    );
 
     // ------------------------------------------------------------------
     // Race 3: Concurrent duplicate `resume-queue --confirm` + concurrent enqueue
@@ -2649,8 +2794,14 @@ fn ac4_concurrent_enqueue_and_reconnect_during_stop_upgrade_uninstall_and_resume
 
     assert_eq!(r_doc_1["ok"], true, "resume 1 failed: {r_doc_1}");
     assert_eq!(r_doc_2["ok"], true, "resume 2 failed: {r_doc_2}");
-    assert_eq!(enq_a_doc["ok"], true, "concurrent enqueue A failed: {enq_a_doc}");
-    assert_eq!(tasks_doc["ok"], true, "concurrent list_tasks failed: {tasks_doc}");
+    assert_eq!(
+        enq_a_doc["ok"], true,
+        "concurrent enqueue A failed: {enq_a_doc}"
+    );
+    assert_eq!(
+        tasks_doc["ok"], true,
+        "concurrent list_tasks failed: {tasks_doc}"
+    );
     let q_new_a = enq_a_doc["data"]["id"].as_str().unwrap().to_string();
 
     // Exactly ONE confirmation performed the resume; the second was an idempotent `already_resumed`.
@@ -2683,7 +2834,10 @@ fn ac4_concurrent_enqueue_and_reconnect_during_stop_upgrade_uninstall_and_resume
     assert_eq!(sb.deliveries_for_pane("w1:p3").len(), 1);
     let u_iso_res = parse_json_stdout(&sb.run_cli(&["manage", "result", &u_iso, "--json"], None));
     assert_eq!(u_iso_res["data"]["delivery"], "unknown");
-    assert_eq!(u_iso_res["data"]["target_paused_reason"], "delivery_unknown");
+    assert_eq!(
+        u_iso_res["data"]["target_paused_reason"],
+        "delivery_unknown"
+    );
 }
 
 /// Regression test for Standards #9 (D7):
@@ -2768,7 +2922,12 @@ fn uninstall_dry_run_offline_nonempty_wal_performs_zero_writes_in_patmat_home_an
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint = 0;")
             .unwrap();
 
-        let admit = |store: &mut Store, op: &str, target: &patmat_store::InstanceRecord, b: u8, now: i64| -> String {
+        let admit = |store: &mut Store,
+                     op: &str,
+                     target: &patmat_store::InstanceRecord,
+                     b: u8,
+                     now: i64|
+         -> String {
             let ask = NewAskParams {
                 operation_id: op,
                 principal_id: "mgmt:claude-desktop",
@@ -2835,7 +2994,13 @@ fn uninstall_dry_run_offline_nonempty_wal_performs_zero_writes_in_patmat_home_an
             }
         };
 
-        let run_id = admit(&mut store, "op_d7000000000000000000000000000001", &target_a, 0x81, t0 + 10);
+        let run_id = admit(
+            &mut store,
+            "op_d7000000000000000000000000000001",
+            &target_a,
+            0x81,
+            t0 + 10,
+        );
         let claimed_run = match store
             .claim_next_delivery_batch(&target_a.instance_id, Some(&run_id), t0 + 11)
             .unwrap()
@@ -2855,9 +3020,21 @@ fn uninstall_dry_run_offline_nonempty_wal_performs_zero_writes_in_patmat_home_an
             )
             .unwrap();
 
-        let _queued_id = admit(&mut store, "op_d7000000000000000000000000000002", &target_a, 0x82, t0 + 20);
+        let _queued_id = admit(
+            &mut store,
+            "op_d7000000000000000000000000000002",
+            &target_a,
+            0x82,
+            t0 + 20,
+        );
 
-        let unk_id = admit(&mut store, "op_d7000000000000000000000000000003", &target_b, 0x83, t0 + 30);
+        let unk_id = admit(
+            &mut store,
+            "op_d7000000000000000000000000000003",
+            &target_b,
+            0x83,
+            t0 + 30,
+        );
         let claimed_unk = match store
             .claim_next_delivery_batch(&target_b.instance_id, Some(&unk_id), t0 + 31)
             .unwrap()
@@ -2912,7 +3089,10 @@ fn uninstall_dry_run_offline_nonempty_wal_performs_zero_writes_in_patmat_home_an
                 if m.file_type().is_dir() {
                     walk(&p, out);
                 } else if m.file_type().is_file() {
-                    out.insert(p.clone(), (m.len(), m.modified().unwrap(), fs::read(&p).unwrap()));
+                    out.insert(
+                        p.clone(),
+                        (m.len(), m.modified().unwrap(), fs::read(&p).unwrap()),
+                    );
                 }
             }
         }
@@ -2928,7 +3108,12 @@ fn uninstall_dry_run_offline_nonempty_wal_performs_zero_writes_in_patmat_home_an
     let before_state = snapshot_tree_with_bytes(&sb.state_dir);
     let before_config = snapshot_tree_with_bytes(&sb.config_dir);
     assert!(
-        sb.state_dir.join("state.sqlite3-wal").metadata().unwrap().len() > 0,
+        sb.state_dir
+            .join("state.sqlite3-wal")
+            .metadata()
+            .unwrap()
+            .len()
+            > 0,
         "offline WAL must be non-empty before uninstall --dry-run"
     );
 
@@ -2970,8 +3155,14 @@ fn uninstall_dry_run_offline_nonempty_wal_performs_zero_writes_in_patmat_home_an
     assert_eq!(doc["data"]["uninstall_impact"]["pause_enforced"], true);
     let work = &doc["data"]["uninstall_impact"]["work"];
     assert_eq!(work["source"], "readonly_store_wal_memory+exec_handles");
-    assert_eq!(work["running_count"], 1, "expected 1 running task from WAL: {doc}");
-    assert_eq!(work["queued_count"], 1, "expected 1 queued task from WAL: {doc}");
+    assert_eq!(
+        work["running_count"], 1,
+        "expected 1 running task from WAL: {doc}"
+    );
+    assert_eq!(
+        work["queued_count"], 1,
+        "expected 1 queued task from WAL: {doc}"
+    );
     assert_eq!(
         work["delivery_unknown_count"], 1,
         "expected 1 delivery_unknown task from WAL: {doc}"
@@ -2991,7 +3182,10 @@ fn uninstall_dry_run_offline_nonempty_wal_performs_zero_writes_in_patmat_home_an
     let doc_cont = parse_json_stdout(&out_cont);
     assert_eq!(doc_cont["ok"], true);
     let work_cont = &doc_cont["data"]["uninstall_impact"]["work"];
-    assert_eq!(work_cont["source"], "readonly_store_wal_memory+exec_handles");
+    assert_eq!(
+        work_cont["source"],
+        "readonly_store_wal_memory+exec_handles"
+    );
     assert_eq!(work_cont["running_count"], 1);
     assert_eq!(work_cont["queued_count"], 1);
     assert_eq!(work_cont["delivery_unknown_count"], 1);
@@ -3001,11 +3195,26 @@ fn uninstall_dry_run_offline_nonempty_wal_performs_zero_writes_in_patmat_home_an
     );
 
     // Strictly ZERO writes in PATMAT_HOME, PATMAT_STATE_DIR, PATMAT_CONFIG_DIR, AND TMPDIR!
-    assert_eq!(before_home, after_home, "PATMAT_HOME must have ZERO writes on --dry-run");
-    assert_eq!(before_state, after_state, "PATMAT_STATE_DIR must have ZERO writes on --dry-run");
-    assert_eq!(before_config, after_config, "PATMAT_CONFIG_DIR must have ZERO writes on --dry-run");
-    assert!(ro_tmp_entries.is_empty(), "TMPDIR must remain 100% empty on --dry-run");
-    assert_eq!(ro_tmp_mtime_before, ro_tmp_mtime_after, "TMPDIR mtime must not change");
+    assert_eq!(
+        before_home, after_home,
+        "PATMAT_HOME must have ZERO writes on --dry-run"
+    );
+    assert_eq!(
+        before_state, after_state,
+        "PATMAT_STATE_DIR must have ZERO writes on --dry-run"
+    );
+    assert_eq!(
+        before_config, after_config,
+        "PATMAT_CONFIG_DIR must have ZERO writes on --dry-run"
+    );
+    assert!(
+        ro_tmp_entries.is_empty(),
+        "TMPDIR must remain 100% empty on --dry-run"
+    );
+    assert_eq!(
+        ro_tmp_mtime_before, ro_tmp_mtime_after,
+        "TMPDIR mtime must not change"
+    );
     assert!(
         !sb.socket_path.exists(),
         "uninstall --dry-run must NEVER wake the stopped daemon"
@@ -3025,7 +3234,14 @@ fn fix05_empty_db_large_autoincrement_and_normal_restart_without_gate() {
 
     let sb = Recovery46Sandbox::new();
     sb.add_herdr_agent("w1:p2", "target-a", "claude", "idle", "a-empty-1", "tab-2");
-    sb.add_herdr_agent("w1:p3", "target-b", "claude", "working", "b-empty-1", "tab-3");
+    sb.add_herdr_agent(
+        "w1:p3",
+        "target-b",
+        "claude",
+        "working",
+        "b-empty-1",
+        "tab-3",
+    );
 
     // 1. Empty DB normal uninstall -> reinstall -> new ask delivers IMMEDIATELY without confirm!
     assert!(sb.run_cli(&["install", "--json"], None).status.success());
@@ -3066,7 +3282,10 @@ fn fix05_empty_db_large_autoincrement_and_normal_restart_without_gate() {
         &["manage", "ask", "herdr/main/target-a@w1:p2", "--json"],
         Some("EMPTY_DB_NEW_ASK_NO_CONFIRM"),
     ));
-    assert_eq!(ask_new["ok"], true, "new ask after empty uninstall failed: {ask_new}");
+    assert_eq!(
+        ask_new["ok"], true,
+        "new ask after empty uninstall failed: {ask_new}"
+    );
     let ask_new_id = ask_new["data"]["id"].as_str().unwrap().to_string();
     wait_until(
         Duration::from_secs(5),
@@ -3119,7 +3338,10 @@ fn fix05_empty_db_large_autoincrement_and_normal_restart_without_gate() {
         &["manage", "ask", "herdr/main/target-a@w1:p2", "--json"],
         Some("LARGE_AUTOINC_NEW_ASK"),
     ));
-    assert_eq!(ask_5001["ok"], true, "ask after emptied autoinc failed: {ask_5001}");
+    assert_eq!(
+        ask_5001["ok"], true,
+        "ask after emptied autoinc failed: {ask_5001}"
+    );
     let ask_5001_id = ask_5001["data"]["id"].as_str().unwrap().to_string();
     wait_until(
         Duration::from_secs(5),
@@ -3169,7 +3391,9 @@ fn fix05_empty_db_large_autoincrement_and_normal_restart_without_gate() {
 #[test]
 fn fix05_same_target_fifo_old_a_new_a_new_b_and_post_reinstall_unknown_isolation() {
     let sb = Recovery46Sandbox::new();
-    sb.add_herdr_agent("w1:p2", "target-a", "claude", "working", "a-fifo-1", "tab-2");
+    sb.add_herdr_agent(
+        "w1:p2", "target-a", "claude", "working", "a-fifo-1", "tab-2",
+    );
     sb.add_herdr_agent("w1:p3", "target-b", "claude", "idle", "b-fifo-1", "tab-3");
     sb.add_herdr_agent("w1:p4", "target-c", "claude", "idle", "c-fifo-1", "tab-4");
 
@@ -3268,10 +3492,8 @@ fn fix05_same_target_fifo_old_a_new_a_new_b_and_post_reinstall_unknown_isolation
     assert!(!q_behind_post_u.is_empty());
 
     // Preview lists ONLY old gated item (`old_a`), NEVER `new_a` or `new_b`!
-    let preview = parse_json_stdout(&sb.run_cli(
-        &["daemon", "resume-queue", "--dry-run", "--json"],
-        None,
-    ));
+    let preview =
+        parse_json_stdout(&sb.run_cli(&["daemon", "resume-queue", "--dry-run", "--json"], None));
     assert_eq!(preview["ok"], true);
     let preview_ids: Vec<&str> = preview["data"]["resumed_queued_ids"]
         .as_array()
@@ -3294,10 +3516,8 @@ fn fix05_same_target_fifo_old_a_new_a_new_b_and_post_reinstall_unknown_isolation
 
     // Confirm resumes Target A in STRICT FIFO order `[old_a, new_a]` while post-reinstall
     // `delivery_unknown` on Target C stays strictly isolated!
-    let confirm = parse_json_stdout(&sb.run_cli(
-        &["daemon", "resume-queue", "--confirm", "--json"],
-        None,
-    ));
+    let confirm =
+        parse_json_stdout(&sb.run_cli(&["daemon", "resume-queue", "--confirm", "--json"], None));
     assert_eq!(confirm["ok"], true, "confirm failed: {confirm}");
     let confirm_ids: Vec<&str> = confirm["data"]["resumed_queued_ids"]
         .as_array()
@@ -3419,9 +3639,15 @@ fn fix05_legacy_null_cutoff_corrupt_unreadable_oversized_gate_and_write_error_pr
         "corrupt gate must forbid all dispatch fail-closed"
     );
     let prev_corrupt = sb.run_cli(&["daemon", "resume-queue", "--dry-run", "--json"], None);
-    assert!(!prev_corrupt.status.success(), "preview must fail closed on corrupt gate");
+    assert!(
+        !prev_corrupt.status.success(),
+        "preview must fail closed on corrupt gate"
+    );
     let conf_corrupt = sb.run_cli(&["daemon", "resume-queue", "--confirm", "--json"], None);
-    assert!(!conf_corrupt.status.success(), "confirm must fail closed on corrupt gate");
+    assert!(
+        !conf_corrupt.status.success(),
+        "confirm must fail closed on corrupt gate"
+    );
     sb.stop_daemon_gracefully();
 
     // 3. Unreadable (`0000`) gate -> daemon starts FAIL-CLOSED (when non-root), blocks dispatch!
@@ -3684,7 +3910,10 @@ fn fix05_bidirectional_claim_vs_prepare_uninstall_race() {
             String::from_utf8_lossy(&un_paused.stdout)
         );
         let un_doc = parse_json_stdout(&un_paused);
-        assert_eq!(un_doc["data"]["uninstall_impact"]["work"]["running_count"], 1);
+        assert_eq!(
+            un_doc["data"]["uninstall_impact"]["work"]["running_count"],
+            1
+        );
         assert!(
             un_doc["data"]["uninstall_impact"]["work"]["items"]
                 .as_array()
@@ -3702,7 +3931,10 @@ fn fix05_bidirectional_claim_vs_prepare_uninstall_race() {
         fs::remove_file(&post_claim_gate).unwrap();
         let ask_out = ask_thread.join().unwrap();
         let ask_doc = parse_json_stdout(&ask_out);
-        assert_eq!(ask_doc["ok"], true, "claimed ask failed to complete: {ask_doc}");
+        assert_eq!(
+            ask_doc["ok"], true,
+            "claimed ask failed to complete: {ask_doc}"
+        );
         assert_eq!(sb.deliveries_for_pane("w1:p2").len(), 1);
     }
 }
@@ -3833,7 +4065,12 @@ fn fix05_incomplete_wal_truncated_and_overflow_block_uninstall_and_arm_conservat
         };
 
         // Seq 1: delivered and answered, then checkpointed into main DB (so main DB shows 0 active work).
-        let done_id = admit(&mut store, "op_f5000000000000000000000000000001", 0x93, t0 + 1);
+        let done_id = admit(
+            &mut store,
+            "op_f5000000000000000000000000000001",
+            0x93,
+            t0 + 1,
+        );
         let claimed = match store
             .claim_next_delivery_batch(&target.instance_id, Some(&done_id), t0 + 2)
             .unwrap()
@@ -3872,7 +4109,12 @@ fn fix05_incomplete_wal_truncated_and_overflow_block_uninstall_and_arm_conservat
             .unwrap();
 
         // Seq 2: WAL-only queued task (never checkpointed to main DB!).
-        let _wal_only_id = admit(&mut store, "op_f5000000000000000000000000000003", 0x94, t0 + 5);
+        let _wal_only_id = admit(
+            &mut store,
+            "op_f5000000000000000000000000000003",
+            0x94,
+            t0 + 5,
+        );
         let db_bytes = fs::read(&db_path).unwrap();
         let wal_bytes = fs::read(&wal_path).unwrap();
         assert!(!wal_bytes.is_empty());
@@ -3905,7 +4147,9 @@ fn fix05_incomplete_wal_truncated_and_overflow_block_uninstall_and_arm_conservat
             .as_array()
             .unwrap()
             .iter()
-            .any(|w| w.as_str().is_some_and(|s| s.contains("truncated SQLite WAL header"))),
+            .any(|w| w
+                .as_str()
+                .is_some_and(|s| s.contains("truncated SQLite WAL header"))),
         "dry-run warnings must surface truncated WAL: {dry_trunc_doc}"
     );
 
@@ -3965,7 +4209,9 @@ fn fix05_incomplete_wal_truncated_and_overflow_block_uninstall_and_arm_conservat
             .as_array()
             .unwrap()
             .iter()
-            .any(|w| w.as_str().is_some_and(|s| s.contains("exceeds in-memory snapshot limit"))),
+            .any(|w| w
+                .as_str()
+                .is_some_and(|s| s.contains("exceeds in-memory snapshot limit"))),
         "dry-run warnings must surface snapshot overflow: {dry_over_doc}"
     );
 
@@ -4045,7 +4291,10 @@ fn fix10_uninstall_reinstall_notification_cutoff_gate_and_empty_cutoff_pass_thro
         assert!(old_notif_seq >= 1);
 
         // Uninstall with `--continue-with-active-work` -> captures `max_paused_notification_seq = Some(old_notif_seq)`.
-        let un_out = sb.run_cli(&["uninstall", "--continue-with-active-work", "--json"], None);
+        let un_out = sb.run_cli(
+            &["uninstall", "--continue-with-active-work", "--json"],
+            None,
+        );
         assert_eq!(
             un_out.status.code(),
             Some(0),
@@ -4112,11 +4361,13 @@ fn fix10_uninstall_reinstall_notification_cutoff_gate_and_empty_cutoff_pass_thro
 
         // Preview `resume-queue --dry-run` (CLI + raw daemon IPC) shows gate paused with 1 gated
         // notification and sends 0 host prompts!
-        let preview = parse_json_stdout(&sb.run_cli(
-            &["daemon", "resume-queue", "--dry-run", "--json"],
-            None,
-        ));
-        assert_eq!(preview["ok"], true, "resume-queue --dry-run failed: {preview}");
+        let preview = parse_json_stdout(
+            &sb.run_cli(&["daemon", "resume-queue", "--dry-run", "--json"], None),
+        );
+        assert_eq!(
+            preview["ok"], true,
+            "resume-queue --dry-run failed: {preview}"
+        );
         assert_eq!(preview["data"]["confirmed"], false);
         assert_eq!(preview["data"]["queue_resume_gate"]["paused"], true);
         let ipc_preview: Value = {
@@ -4162,11 +4413,13 @@ fn fix10_uninstall_reinstall_notification_cutoff_gate_and_empty_cutoff_pass_thro
         );
 
         // Confirm `resume-queue --confirm` -> old notification drains and delivers EXACTLY ONCE!
-        let confirm = parse_json_stdout(&sb.run_cli(
-            &["daemon", "resume-queue", "--confirm", "--json"],
-            None,
-        ));
-        assert_eq!(confirm["ok"], true, "resume-queue --confirm failed: {confirm}");
+        let confirm = parse_json_stdout(
+            &sb.run_cli(&["daemon", "resume-queue", "--confirm", "--json"], None),
+        );
+        assert_eq!(
+            confirm["ok"], true,
+            "resume-queue --confirm failed: {confirm}"
+        );
         assert_eq!(confirm["data"]["confirmed"], true);
         assert_eq!(confirm["data"]["queue_resume_gate"]["paused"], false);
 
@@ -4203,7 +4456,14 @@ fn fix10_uninstall_reinstall_notification_cutoff_gate_and_empty_cutoff_pass_thro
         let sb = Recovery46Sandbox::new();
         sb.add_herdr_agent("w1:p2", "req-b", "claude", "idle", "req-b-sess", "tab-2");
         sb.add_herdr_agent("w1:p3", "rep-b", "codex", "idle", "rep-b-sess", "tab-3");
-        sb.add_herdr_agent("w1:p4", "busy-b", "claude", "working", "busy-b-sess", "tab-4");
+        sb.add_herdr_agent(
+            "w1:p4",
+            "busy-b",
+            "claude",
+            "working",
+            "busy-b-sess",
+            "tab-4",
+        );
         assert!(sb.run_cli(&["install", "--json"], None).status.success());
         sb.start_daemon();
 
@@ -4216,7 +4476,10 @@ fn fix10_uninstall_reinstall_notification_cutoff_gate_and_empty_cutoff_pass_thro
         assert_eq!(q_old["ok"], true, "queued ask failed: {q_old}");
         assert_eq!(q_old["data"]["delivery"], "queued");
 
-        let un_out = sb.run_cli(&["uninstall", "--continue-with-active-work", "--json"], None);
+        let un_out = sb.run_cli(
+            &["uninstall", "--continue-with-active-work", "--json"],
+            None,
+        );
         assert_eq!(un_out.status.code(), Some(0));
         let gate: QueueResumeGateRecord = serde_json::from_str(
             &fs::read_to_string(sb.state_dir.join("queue-resume-gate.json")).unwrap(),
@@ -4244,7 +4507,13 @@ fn fix10_uninstall_reinstall_notification_cutoff_gate_and_empty_cutoff_pass_thro
         // delivers immediately WITHOUT needing `resume-queue --confirm`!
         let fresh_ask = parse_json_stdout(&sb.run_herdr(
             "w1:p2",
-            &["ask", "rep-b", "-s", "Fresh after empty notif cutoff", "--json"],
+            &[
+                "ask",
+                "rep-b",
+                "-s",
+                "Fresh after empty notif cutoff",
+                "--json",
+            ],
             Some("Fresh ask"),
         ));
         assert_eq!(fresh_ask["ok"], true, "fresh ask failed: {fresh_ask}");
@@ -4262,7 +4531,9 @@ fn fix10_uninstall_reinstall_notification_cutoff_gate_and_empty_cutoff_pass_thro
         assert_eq!(
             sb.deliveries_for_pane("w1:p2")
                 .iter()
-                .filter(|d| d["text"].as_str().is_some_and(|t| t.contains(&fresh_ask_id)))
+                .filter(|d| d["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains(&fresh_ask_id)))
                 .count(),
             1
         );

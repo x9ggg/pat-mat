@@ -198,8 +198,15 @@ pub fn send_relay_envelope(
     timeout: Duration,
 ) -> RelayResponseEnvelope {
     let bytes = serde_json::to_vec(env).unwrap();
-    send_raw_relay_bytes(runtime_dir, &env.relay_id, &bytes, 0o600, with_lease, timeout)
-        .unwrap_or_else(|| panic!("timed out waiting for relay response to {}", env.relay_id))
+    send_raw_relay_bytes(
+        runtime_dir,
+        &env.relay_id,
+        &bytes,
+        0o600,
+        with_lease,
+        timeout,
+    )
+    .unwrap_or_else(|| panic!("timed out waiting for relay response to {}", env.relay_id))
 }
 
 pub fn relay_residue_files(runtime_dir: &Path) -> Vec<PathBuf> {
@@ -227,8 +234,8 @@ pub fn wait_relay_dirs_empty(runtime_dir: &Path, timeout: Duration) -> bool {
 }
 
 pub fn http_raw_exchange(addr: &str, raw_request: &[u8]) -> (u16, String, String) {
-    let mut stream = TcpStream::connect(addr)
-        .unwrap_or_else(|e| panic!("connect loopback HTTP {addr}: {e}"));
+    let mut stream =
+        TcpStream::connect(addr).unwrap_or_else(|e| panic!("connect loopback HTTP {addr}: {e}"));
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
@@ -279,7 +286,9 @@ pub fn http_rpc_call(
         req.push_str(&format!("Content-Type: {ct}\r\n"));
     }
     let cl = content_length_override.unwrap_or(body.len());
-    req.push_str(&format!("Content-Length: {cl}\r\nConnection: close\r\n\r\n"));
+    req.push_str(&format!(
+        "Content-Length: {cl}\r\nConnection: close\r\n\r\n"
+    ));
     req.push_str(body);
 
     let (status, _head, resp_body) = http_raw_exchange(addr, req.as_bytes());

@@ -1189,8 +1189,7 @@ pub fn handle_stop(
             kind: target_agent.kind.clone(),
             incarnation: child_incarnation.clone(),
         };
-        let intr_res =
-            crate::daemon::dsh::interrupt_turn_or_host(state, adapter, &child_verified);
+        let intr_res = crate::daemon::dsh::interrupt_turn_or_host(state, adapter, &child_verified);
 
         // Release `child_rec.instance_id` lock strictly BEFORE Stage 2 polling!
         drop(target_guard);

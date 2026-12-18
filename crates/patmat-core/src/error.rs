@@ -451,9 +451,9 @@ impl ErrorCode {
             ErrorCode::Interrupted => Some(
                 "The managed turn was interrupted before replying; send a new ask to start the next turn.",
             ),
-            ErrorCode::Cancelled => Some(
-                "The task was cancelled before host delivery began (confirmed not delivered).",
-            ),
+            ErrorCode::Cancelled => {
+                Some("The task was cancelled before host delivery began (confirmed not delivered).")
+            }
             ErrorCode::Replaced => Some(
                 "The original task was replaced before host delivery began; track the replacement ID instead.",
             ),

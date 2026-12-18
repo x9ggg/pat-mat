@@ -14,11 +14,11 @@
 //! - Exposes a private `0600` same-UID Unix socket accepting `probe`, `reattach` (enforcing strict
 //!   monotonic `daemon_generation` fencing and exact `acp_session_id` match), and `shutdown`.
 
+use crate::sys::{LocalIpcListener, LocalIpcStream};
 use std::fs;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use crate::sys::{LocalIpcListener, LocalIpcStream};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout};
 use std::sync::{Arc, Condvar, Mutex};
@@ -584,10 +584,8 @@ fn daemon_to_dsh_pump(
                                     val.get("role").and_then(Value::as_str).map(str::to_string);
                             }
                             if val.get("doing").is_some() {
-                                g.meta.doing = val
-                                    .get("doing")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_string);
+                                g.meta.doing =
+                                    val.get("doing").and_then(Value::as_str).map(str::to_string);
                             }
                         }
                         "shutdown" => {
@@ -832,8 +830,7 @@ fn observe_dsh_inbound_frame(g: &mut BridgeInner, val: &Value) {
                 g.blocked_while_detached = true;
             }
             let seq = g.next_turn_seq();
-            let line =
-                encode_dsh_permission_requested(seq, obs_now, &sid, cur_pid, &tool_call_id);
+            let line = encode_dsh_permission_requested(seq, obs_now, &sid, cur_pid, &tool_call_id);
             g.push_turn_event_bytes(&line);
         }
         (Some("session/update"), None) => {
@@ -905,8 +902,7 @@ fn observe_dsh_inbound_frame(g: &mut BridgeInner, val: &Value) {
                     let mut text_parts = Vec::new();
                     if let Some(items) = update.get("content").and_then(Value::as_array) {
                         for item in items {
-                            if let Some(t) = item.pointer("/content/text").and_then(Value::as_str)
-                            {
+                            if let Some(t) = item.pointer("/content/text").and_then(Value::as_str) {
                                 text_parts.push(t);
                             }
                         }
@@ -931,9 +927,7 @@ fn observe_dsh_inbound_frame(g: &mut BridgeInner, val: &Value) {
                     }
                     true
                 }
-                "subagent_spawned"
-                | "subagent_finished"
-                | "task_backgrounded"
+                "subagent_spawned" | "subagent_finished" | "task_backgrounded"
                 | "task_completed" => true,
                 _ => false,
             };
@@ -1099,7 +1093,9 @@ fn handle_reattach_socket_connection(
 
             // Switch stream to blocking long-lived mode and atomically swap active daemon writer.
             let _ = reader.get_ref().set_read_timeout(None);
-            let _ = writer.get_ref().set_write_timeout(Some(Duration::from_secs(5)));
+            let _ = writer
+                .get_ref()
+                .set_write_timeout(Some(Duration::from_secs(5)));
             if let Some(old) = g.active_daemon.take() {
                 let _ = old.writer.get_ref().shutdown(std::net::Shutdown::Both);
             }
@@ -1192,13 +1188,19 @@ pub fn probe_detached_bridge(
     writeln!(writer, "{{\"op\":\"probe\"}}")
         .and_then(|_| writer.flush())
         .map_err(|e| {
-            PatmatError::new(ErrorCode::IpcError, format!("bridge probe write failed: {e}"))
-                .with_stage("reattach")
+            PatmatError::new(
+                ErrorCode::IpcError,
+                format!("bridge probe write failed: {e}"),
+            )
+            .with_stage("reattach")
         })?;
     let mut line = String::new();
     reader.read_line(&mut line).map_err(|e| {
-        PatmatError::new(ErrorCode::IpcError, format!("bridge probe read failed: {e}"))
-            .with_stage("reattach")
+        PatmatError::new(
+            ErrorCode::IpcError,
+            format!("bridge probe read failed: {e}"),
+        )
+        .with_stage("reattach")
     })?;
     serde_json::from_str::<BridgeProbeResponse>(line.trim()).map_err(|e| {
         PatmatError::new(
@@ -1515,7 +1517,7 @@ rl.on('line', async (line) => {{
 
     #[test]
     fn detached_bridge_survives_daemon_disconnect_for_completed_and_blocked_turns_and_fences_stale_gen()
-    {
+     {
         let dir = TempDir::new().unwrap();
         let sock_path = dir.path().join("db-unit.sock");
         let gate1 = dir.path().join("gate1.go");
@@ -1563,7 +1565,9 @@ rl.on('line', async (line) => {{
             let _ = shutdown1.shutdown(std::net::Shutdown::Both);
         });
         acp1.initialize(Duration::from_secs(3)).unwrap();
-        let new_sess = acp1.new_session("/tmp", vec![], Duration::from_secs(3)).unwrap();
+        let new_sess = acp1
+            .new_session("/tmp", vec![], Duration::from_secs(3))
+            .unwrap();
         assert_eq!(new_sess.session_id, "acp_bridge_unit_01");
 
         let baseline1 = acp1.current_turn_events_offset();
@@ -1593,7 +1597,10 @@ rl.on('line', async (line) => {{
             thread::sleep(Duration::from_millis(25));
             probe1 = probe_detached_bridge(&sock_path, uid).unwrap();
         }
-        assert_eq!(probe1.task_status, DetachedTaskStatus::CompletedWhileDetached);
+        assert_eq!(
+            probe1.task_status,
+            DetachedTaskStatus::CompletedWhileDetached
+        );
         assert_eq!(probe1.acp_session_id, "acp_bridge_unit_01");
         assert_eq!(probe1.dsh_pid, dsh_pid);
         assert_eq!(probe1.active_turn, Some(1));

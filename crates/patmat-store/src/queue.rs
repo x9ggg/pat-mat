@@ -431,12 +431,7 @@ pub type DeliveryEvidenceRow = (String, Option<String>, Option<String>);
 
 /// Optional queue observability tuple attached to `PersistedAskRecord`:
 /// `(queue_state, defer_reason, last_attempt_at, target_paused_reason)`.
-pub(crate) type AskQueueSummary = (
-    Option<String>,
-    Option<String>,
-    Option<i64>,
-    Option<String>,
-);
+pub(crate) type AskQueueSummary = (Option<String>, Option<String>, Option<i64>, Option<String>);
 
 fn parse_host_kind(raw: &str) -> rusqlite::Result<HostKind> {
     match raw {
@@ -593,7 +588,9 @@ fn decode_resolution_row(row: &Row<'_>) -> rusqlite::Result<DeliveryResolutionRe
     let source_raw: Option<String> = row.get(8)?;
     let resolution_source = source_raw.as_deref().and_then(ResolutionSource::parse);
     let decision_raw: Option<String> = row.get(9)?;
-    let human_decision = decision_raw.as_deref().and_then(ResolveDeliveryAction::parse);
+    let human_decision = decision_raw
+        .as_deref()
+        .and_then(ResolveDeliveryAction::parse);
     let user_confirmed: i64 = row.get(13)?;
     let not_received_verified: i64 = row.get(14)?;
     Ok(DeliveryResolutionRecord {
@@ -629,9 +626,8 @@ pub(crate) fn load_delivery_resolution_in_conn(
     if schema_version < 5 {
         return Ok(None);
     }
-    let sql = format!(
-        "SELECT {SELECT_RESOLUTION_COLS} FROM delivery_resolutions WHERE message_id = ?1"
-    );
+    let sql =
+        format!("SELECT {SELECT_RESOLUTION_COLS} FROM delivery_resolutions WHERE message_id = ?1");
     conn.query_row(&sql, params![message_id], decode_resolution_row)
         .optional()
         .map_err(|e| {
@@ -923,7 +919,9 @@ pub(crate) fn reconcile_late_evidence_in_tx(
                 .map_err(|e| {
                     store_err(
                         ErrorCode::StoreFailure,
-                        format!("update redispatched resolution on late original evidence {ask_id}: {e}"),
+                        format!(
+                            "update redispatched resolution on late original evidence {ask_id}: {e}"
+                        ),
                     )
                 })?;
                 if let Some(ref retry_id) = res.redispatched_message_id {
@@ -1162,8 +1160,7 @@ pub(crate) fn check_subagent_busy_in_conn(
     child_instance_id: &str,
 ) -> Result<Option<SubagentBusyReason>, PatmatError> {
     if schema_version >= 3 {
-        if let Some(tqs) =
-            load_target_queue_state_in_conn(conn, schema_version, child_instance_id)?
+        if let Some(tqs) = load_target_queue_state_in_conn(conn, schema_version, child_instance_id)?
         {
             if let Some(paused_reason) = tqs.paused_reason {
                 return Ok(Some(SubagentBusyReason::TargetQueuePaused {
@@ -1201,7 +1198,8 @@ pub(crate) fn check_subagent_busy_in_conn(
                 )
             })?;
         if let Some((ask_id, turn, state_raw, initiator_type, initiator_id)) = open_turn {
-            let turn_state = ManagedTurnState::parse(&state_raw).unwrap_or(ManagedTurnState::Active);
+            let turn_state =
+                ManagedTurnState::parse(&state_raw).unwrap_or(ManagedTurnState::Active);
             return Ok(Some(SubagentBusyReason::OpenTurn {
                 ask_id,
                 turn,
@@ -1240,19 +1238,15 @@ pub(crate) fn check_subagent_busy_in_conn(
                  LIMIT 1"
             );
             let head: Option<(String, String, String, String, Option<String>)> = conn
-                .query_row(
-                    &sql,
-                    params![child_instance_id],
-                    |row| {
-                        Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                        ))
-                    },
-                )
+                .query_row(&sql, params![child_instance_id], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                })
                 .optional()
                 .map_err(|e| {
                     store_err(
@@ -1345,14 +1339,12 @@ pub(crate) fn terminate_queued_items_for_ended_target_in_tx(
              WHERE target_instance_id = ?1 AND state = 'queued'
              ORDER BY {order_by}"
         );
-        let mut stmt = tx
-            .prepare(&sql)
-            .map_err(|e| {
-                store_err(
-                    ErrorCode::StoreFailure,
-                    format!("select queued items for ended target {target_instance_id}: {e}"),
-                )
-            })?;
+        let mut stmt = tx.prepare(&sql).map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("select queued items for ended target {target_instance_id}: {e}"),
+            )
+        })?;
         let rows = stmt
             .query_map(params![target_instance_id], |row| {
                 Ok((
@@ -1652,19 +1644,10 @@ pub(crate) fn check_management_auth_active_in_tx(
 }
 
 pub(crate) enum QueueCancelMode<'a> {
-    Replaced {
-        new_message_id: &'a str,
-    },
-    CancelledByUser {
-        reason: &'a str,
-        actor_id: &'a str,
-    },
-    CancelledByRevocation {
-        client_id: &'a str,
-    },
-    CancelledByLateEvidence {
-        original_message_id: &'a str,
-    },
+    Replaced { new_message_id: &'a str },
+    CancelledByUser { reason: &'a str, actor_id: &'a str },
+    CancelledByRevocation { client_id: &'a str },
+    CancelledByLateEvidence { original_message_id: &'a str },
 }
 
 /// Atomically transition ONE `state = 'queued'` row to `replaced` or `cancelled`, updating
@@ -1682,115 +1665,113 @@ pub(crate) fn transition_queued_item_terminal_in_tx(
         return Ok(false);
     }
 
-    let (
-        new_state,
-        host_code,
-        last_error_message,
-        evidence_json,
-        op_err_code,
-        op_err_msg,
-    ) = match mode {
-        QueueCancelMode::Replaced { new_message_id } => {
-            let safe_new = sanitize_persisted_error_message(new_message_id);
-            let ev = serde_json::json!({
-                "receipt": false,
-                "queue_state": "replaced",
-                "error_code": "replaced",
-                "replaced_by": safe_new,
-            })
-            .to_string();
-            (
-                QueueItemState::Replaced.as_str(),
-                "replaced",
-                format!("replaced before delivery by {new_message_id}"),
-                ev,
-                ErrorCode::Replaced,
-                format!(
-                    "Queued {} {} to {} was replaced before delivery by {}; confirmed not delivered.",
-                    item.message_kind.as_str(),
-                    item.message_id,
-                    item.target_address,
-                    new_message_id,
-                ),
-            )
-        }
-        QueueCancelMode::CancelledByUser { reason, actor_id } => {
-            let safe_reason = sanitize_persisted_error_message(reason);
-            let safe_actor = sanitize_persisted_error_message(actor_id);
-            let ev = serde_json::json!({
-                "receipt": false,
-                "queue_state": "cancelled",
-                "error_code": "cancelled",
-                "cancel_reason": safe_reason,
-                "cancelled_by": safe_actor,
-            })
-            .to_string();
-            (
-                QueueItemState::Cancelled.as_str(),
-                "cancelled",
-                format!("cancelled before delivery ({reason})"),
-                ev,
-                ErrorCode::Cancelled,
-                format!(
-                    "Queued {} {} to {} was cancelled before delivery ({reason}); confirmed not delivered.",
-                    item.message_kind.as_str(),
-                    item.message_id,
-                    item.target_address,
-                ),
-            )
-        }
-        QueueCancelMode::CancelledByRevocation { client_id } => {
-            let safe_cid = sanitize_persisted_error_message(client_id);
-            let ev = serde_json::json!({
-                "receipt": false,
-                "queue_state": "cancelled",
-                "error_code": "credential_revoked",
-                "cancel_reason": "credential_revoked",
-                "revoked_client_id": safe_cid,
-            })
-            .to_string();
-            (
-                QueueItemState::Cancelled.as_str(),
-                "credential_revoked",
-                format!("cancelled before delivery: management authorization for {client_id} was revoked"),
-                ev,
-                ErrorCode::Cancelled,
-                format!(
-                    "Queued {} {} to {} was cancelled before delivery because management authorization for {client_id} was revoked; confirmed not delivered.",
-                    item.message_kind.as_str(),
-                    item.message_id,
-                    item.target_address,
-                ),
-            )
-        }
-        QueueCancelMode::CancelledByLateEvidence {
-            original_message_id,
-        } => {
-            let safe_orig = sanitize_persisted_error_message(original_message_id);
-            let ev = serde_json::json!({
-                "receipt": false,
-                "queue_state": "cancelled",
-                "error_code": "superseded_by_late_evidence",
-                "cancel_reason": "superseded_by_late_evidence",
-                "retry_of_message_id": safe_orig,
-            })
-            .to_string();
-            (
-                QueueItemState::Cancelled.as_str(),
-                "superseded_by_late_evidence",
-                format!("cancelled before delivery: original delivery {original_message_id} was confirmed by late evidence"),
-                ev,
-                ErrorCode::Cancelled,
-                format!(
-                    "Queued redispatch {} {} to {} was cancelled before delivery because original {} was confirmed received by late evidence; zero duplicate delivery.",
-                    item.message_kind.as_str(),
-                    item.message_id,
-                    item.target_address,
-                    original_message_id,
-                ),
-            )
-        }
-    };
+    let (new_state, host_code, last_error_message, evidence_json, op_err_code, op_err_msg) =
+        match mode {
+            QueueCancelMode::Replaced { new_message_id } => {
+                let safe_new = sanitize_persisted_error_message(new_message_id);
+                let ev = serde_json::json!({
+                    "receipt": false,
+                    "queue_state": "replaced",
+                    "error_code": "replaced",
+                    "replaced_by": safe_new,
+                })
+                .to_string();
+                (
+                    QueueItemState::Replaced.as_str(),
+                    "replaced",
+                    format!("replaced before delivery by {new_message_id}"),
+                    ev,
+                    ErrorCode::Replaced,
+                    format!(
+                        "Queued {} {} to {} was replaced before delivery by {}; confirmed not delivered.",
+                        item.message_kind.as_str(),
+                        item.message_id,
+                        item.target_address,
+                        new_message_id,
+                    ),
+                )
+            }
+            QueueCancelMode::CancelledByUser { reason, actor_id } => {
+                let safe_reason = sanitize_persisted_error_message(reason);
+                let safe_actor = sanitize_persisted_error_message(actor_id);
+                let ev = serde_json::json!({
+                    "receipt": false,
+                    "queue_state": "cancelled",
+                    "error_code": "cancelled",
+                    "cancel_reason": safe_reason,
+                    "cancelled_by": safe_actor,
+                })
+                .to_string();
+                (
+                    QueueItemState::Cancelled.as_str(),
+                    "cancelled",
+                    format!("cancelled before delivery ({reason})"),
+                    ev,
+                    ErrorCode::Cancelled,
+                    format!(
+                        "Queued {} {} to {} was cancelled before delivery ({reason}); confirmed not delivered.",
+                        item.message_kind.as_str(),
+                        item.message_id,
+                        item.target_address,
+                    ),
+                )
+            }
+            QueueCancelMode::CancelledByRevocation { client_id } => {
+                let safe_cid = sanitize_persisted_error_message(client_id);
+                let ev = serde_json::json!({
+                    "receipt": false,
+                    "queue_state": "cancelled",
+                    "error_code": "credential_revoked",
+                    "cancel_reason": "credential_revoked",
+                    "revoked_client_id": safe_cid,
+                })
+                .to_string();
+                (
+                    QueueItemState::Cancelled.as_str(),
+                    "credential_revoked",
+                    format!(
+                        "cancelled before delivery: management authorization for {client_id} was revoked"
+                    ),
+                    ev,
+                    ErrorCode::Cancelled,
+                    format!(
+                        "Queued {} {} to {} was cancelled before delivery because management authorization for {client_id} was revoked; confirmed not delivered.",
+                        item.message_kind.as_str(),
+                        item.message_id,
+                        item.target_address,
+                    ),
+                )
+            }
+            QueueCancelMode::CancelledByLateEvidence {
+                original_message_id,
+            } => {
+                let safe_orig = sanitize_persisted_error_message(original_message_id);
+                let ev = serde_json::json!({
+                    "receipt": false,
+                    "queue_state": "cancelled",
+                    "error_code": "superseded_by_late_evidence",
+                    "cancel_reason": "superseded_by_late_evidence",
+                    "retry_of_message_id": safe_orig,
+                })
+                .to_string();
+                (
+                    QueueItemState::Cancelled.as_str(),
+                    "superseded_by_late_evidence",
+                    format!(
+                        "cancelled before delivery: original delivery {original_message_id} was confirmed by late evidence"
+                    ),
+                    ev,
+                    ErrorCode::Cancelled,
+                    format!(
+                        "Queued redispatch {} {} to {} was cancelled before delivery because original {} was confirmed received by late evidence; zero duplicate delivery.",
+                        item.message_kind.as_str(),
+                        item.message_id,
+                        item.target_address,
+                        original_message_id,
+                    ),
+                )
+            }
+        };
 
     validate_persisted_evidence_json(&evidence_json)?;
     let clean_msg = sanitize_persisted_error_message(&last_error_message);
@@ -1820,7 +1801,10 @@ pub(crate) fn transition_queued_item_terminal_in_tx(
         .map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
-                format!("transition queued item {} to {new_state}: {e}", item.message_id),
+                format!(
+                    "transition queued item {} to {new_state}: {e}",
+                    item.message_id
+                ),
             )
         })?;
     if changed != 1 {
@@ -1836,7 +1820,10 @@ pub(crate) fn transition_queued_item_terminal_in_tx(
     .map_err(|e| {
         store_err(
             ErrorCode::StoreFailure,
-            format!("update delivery for {new_state} item {}: {e}", item.message_id),
+            format!(
+                "update delivery for {new_state} item {}: {e}",
+                item.message_id
+            ),
         )
     })?;
 
@@ -1860,7 +1847,10 @@ pub(crate) fn transition_queued_item_terminal_in_tx(
     .map_err(|e| {
         store_err(
             ErrorCode::StoreFailure,
-            format!("update operation for {new_state} item {}: {e}", item.message_id),
+            format!(
+                "update operation for {new_state} item {}: {e}",
+                item.message_id
+            ),
         )
     })?;
 
@@ -1973,7 +1963,8 @@ pub(crate) fn check_and_prepare_ordinary_slot_in_tx(
     let replace_requested = policy.replace || policy.replace_id.is_some();
 
     if let Some(explicit_id) = policy.replace_id {
-        if let Some(item) = load_queue_item_by_message_id_in_conn(tx, schema_version, explicit_id)? {
+        if let Some(item) = load_queue_item_by_message_id_in_conn(tx, schema_version, explicit_id)?
+        {
             if !is_ordinary_shared_slot_item(&item.from_type, item.origin_class, item.message_kind)
                 || item.from_id != from_instance_id
             {
@@ -2194,14 +2185,12 @@ pub(crate) fn cancel_queued_items_for_revoked_client_in_tx(
                 format!("prepare queued management items for revoke {client_id}: {e}"),
             )
         })?;
-        let rows = stmt
-            .query_map([], decode_queue_item_row)
-            .map_err(|e| {
-                store_err(
-                    ErrorCode::StoreFailure,
-                    format!("query queued management items for revoke {client_id}: {e}"),
-                )
-            })?;
+        let rows = stmt.query_map([], decode_queue_item_row).map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("query queued management items for revoke {client_id}: {e}"),
+            )
+        })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
@@ -2286,8 +2275,16 @@ fn classify_missing_or_legacy_for_cancel_in_tx(
                     ErrorCode::NotAuthorized,
                     format!(
                         "ordinary agent cannot {} {id}; you can only {} your own pending messages.",
-                        if is_replace_attempt { "replace" } else { "cancel" },
-                        if is_replace_attempt { "replace" } else { "cancel" },
+                        if is_replace_attempt {
+                            "replace"
+                        } else {
+                            "cancel"
+                        },
+                        if is_replace_attempt {
+                            "replace"
+                        } else {
+                            "cancel"
+                        },
                     ),
                 )
                 .with_stage("auth")
@@ -2305,7 +2302,12 @@ fn classify_missing_or_legacy_for_cancel_in_tx(
                 params![id],
                 |r| r.get(0),
             )
-            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("check ask reply {id}: {e}")))?;
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("check ask reply {id}: {e}"),
+                )
+            })?;
         let (_, turn_state, _) = turns::load_managed_turn_summary_in_conn(tx, schema_version, id)?;
         let is_parent_target = match authority {
             CancelAuthority::OrdinaryAgent { from_instance_id } => tx
@@ -2321,7 +2323,10 @@ fn classify_missing_or_legacy_for_cancel_in_tx(
             Some("sending") => (QueueItemState::Sending, SendClaimState::Claimed),
             Some("delivered") => (QueueItemState::Delivered, SendClaimState::Sent),
             Some("failed") => (QueueItemState::Failed, SendClaimState::ConfirmedNotSent),
-            _ => (QueueItemState::DeliveryUnknown, SendClaimState::UncertainSent),
+            _ => (
+                QueueItemState::DeliveryUnknown,
+                SendClaimState::UncertainSent,
+            ),
         };
         return Ok(classify_non_cancellable_state(&CancelRejectionContext {
             message_id: id,
@@ -2364,8 +2369,16 @@ fn classify_missing_or_legacy_for_cancel_in_tx(
                     ErrorCode::NotAuthorized,
                     format!(
                         "ordinary agent cannot {} {id}; you can only {} your own pending messages.",
-                        if is_replace_attempt { "replace" } else { "cancel" },
-                        if is_replace_attempt { "replace" } else { "cancel" },
+                        if is_replace_attempt {
+                            "replace"
+                        } else {
+                            "cancel"
+                        },
+                        if is_replace_attempt {
+                            "replace"
+                        } else {
+                            "cancel"
+                        },
                     ),
                 )
                 .with_stage("auth")
@@ -2376,7 +2389,10 @@ fn classify_missing_or_legacy_for_cancel_in_tx(
             Some("sending") => (QueueItemState::Sending, SendClaimState::Claimed),
             Some("delivered") => (QueueItemState::Delivered, SendClaimState::Sent),
             Some("failed") => (QueueItemState::Failed, SendClaimState::ConfirmedNotSent),
-            _ => (QueueItemState::DeliveryUnknown, SendClaimState::UncertainSent),
+            _ => (
+                QueueItemState::DeliveryUnknown,
+                SendClaimState::UncertainSent,
+            ),
         };
         return Ok(classify_non_cancellable_state(&CancelRejectionContext {
             message_id: id,
@@ -2401,14 +2417,18 @@ fn classify_missing_or_legacy_for_cancel_in_tx(
             params![id],
             |r| r.get(0),
         )
-        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("check tombstone {id}: {e}")))?;
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("check tombstone {id}: {e}"),
+            )
+        })?;
     if has_tombstone {
-        return Ok(PatmatError::new(
-            ErrorCode::RequestExpired,
-            format!("task {id} has expired."),
-        )
-        .with_stage("request")
-        .with_request_id(id));
+        return Ok(
+            PatmatError::new(ErrorCode::RequestExpired, format!("task {id} has expired."))
+                .with_stage("request")
+                .with_request_id(id),
+        );
     }
     if is_legacy_ask_id(id) {
         return Ok(PatmatError::new(
@@ -2601,7 +2621,9 @@ pub(crate) fn recover_queue_on_startup_in_tx(
                     )
                 })?;
             let rows = stmt
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+                .query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })
                 .map_err(|e| {
                     store_err(
                         ErrorCode::StoreFailure,
@@ -2685,14 +2707,12 @@ pub(crate) fn recover_queue_on_startup_in_tx(
                 format!("prepare queued management check on startup: {e}"),
             )
         })?;
-        let rows = stmt
-            .query_map([], decode_queue_item_row)
-            .map_err(|e| {
-                store_err(
-                    ErrorCode::StoreFailure,
-                    format!("query queued management check on startup: {e}"),
-                )
-            })?;
+        let rows = stmt.query_map([], decode_queue_item_row).map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("query queued management check on startup: {e}"),
+            )
+        })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
@@ -2910,14 +2930,12 @@ impl Store {
                     format!("prepare resumable queued targets: {e}"),
                 )
             })?;
-        let rows = stmt
-            .query_map([], |row| row.get(0))
-            .map_err(|e| {
-                store_err(
-                    ErrorCode::StoreFailure,
-                    format!("query resumable queued targets: {e}"),
-                )
-            })?;
+        let rows = stmt.query_map([], |row| row.get(0)).map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("query resumable queued targets: {e}"),
+            )
+        })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
@@ -3072,11 +3090,9 @@ impl Store {
              LIMIT 1"
         );
         let head_id: Option<String> = tx
-            .query_row(
-                &head_sql,
-                params![item.target_instance_id],
-                |row| row.get(0),
-            )
+            .query_row(&head_sql, params![item.target_instance_id], |row| {
+                row.get(0)
+            })
             .optional()
             .map_err(|e| {
                 store_err(
@@ -3167,8 +3183,7 @@ impl Store {
                         child_instance_id: item.target_instance_id.clone(),
                         parent_instance_id: parent_id,
                         turn: turn_no,
-                        state: ManagedTurnState::parse(&st_raw)
-                            .unwrap_or(ManagedTurnState::Active),
+                        state: ManagedTurnState::parse(&st_raw).unwrap_or(ManagedTurnState::Active),
                         terminal_outcome: None,
                         started_at: now_ms,
                         updated_at: now_ms,
@@ -3656,15 +3671,18 @@ impl Store {
                         child_instance_id: target_instance_id.to_string(),
                         parent_instance_id: parent_id,
                         turn: turn_no,
-                        state: ManagedTurnState::parse(&st_raw)
-                            .unwrap_or(ManagedTurnState::Active),
+                        state: ManagedTurnState::parse(&st_raw).unwrap_or(ManagedTurnState::Active),
                         terminal_outcome: None,
                         started_at: now_ms,
                         updated_at: now_ms,
                         closed_at: None,
                     });
                 }
-                None if matches!(head_kind, QueueMessageKind::Ask | QueueMessageKind::SendMessage) => {
+                None if matches!(
+                    head_kind,
+                    QueueMessageKind::Ask | QueueMessageKind::SendMessage
+                ) =>
+                {
                     let next_turn: i64 = tx
                         .query_row(
                             "SELECT COALESCE(MAX(turn), 0) + 1 FROM managed_turns WHERE child_instance_id = ?1",
@@ -3961,7 +3979,10 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| {
-                store_err(ErrorCode::StoreFailure, format!("defer_queue_batch tx: {e}"))
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("defer_queue_batch tx: {e}"),
+                )
             })?;
 
         let expected_state = if from_sending { "sending" } else { "queued" };
@@ -5235,7 +5256,12 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("cancel_queue_item tx: {e}")))?;
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("cancel_queue_item tx: {e}"),
+                )
+            })?;
 
         // 1. Re-verify desktop management pairing & connection atomically inside `BEGIN IMMEDIATE`.
         if let CancelAuthority::ManagementFull {
@@ -5357,7 +5383,12 @@ impl Store {
                         |r| r.get(0),
                     )
                     .unwrap_or(false);
-                (false, parent_target, "cancelled_by_sender", from_instance_id)
+                (
+                    false,
+                    parent_target,
+                    "cancelled_by_sender",
+                    from_instance_id,
+                )
             }
             CancelAuthority::ManagementFull { actor_id, .. } => {
                 (true, false, "cancelled_by_management", actor_id)
@@ -5588,7 +5619,8 @@ impl Store {
                 )
             })?;
 
-        let Some(item) = load_queue_item_by_message_id_in_conn(&tx, self.schema_version, message_id)?
+        let Some(item) =
+            load_queue_item_by_message_id_in_conn(&tx, self.schema_version, message_id)?
         else {
             return Ok(None);
         };
@@ -5597,41 +5629,42 @@ impl Store {
         }
 
         // Ensure a resolution row exists (backfill if upgraded from v4).
-        let existing = match load_delivery_resolution_in_conn(&tx, self.schema_version, message_id)? {
-            Some(r) => r,
-            None => {
-                let (hc, ev): (Option<String>, Option<String>) = tx
-                    .query_row(
-                        "SELECT host_code, evidence_json FROM deliveries WHERE message_id = ?1",
-                        params![message_id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()
-                    .map_err(|e| {
-                        store_err(
-                            ErrorCode::StoreFailure,
-                            format!("load delivery for auto-verify backfill {message_id}: {e}"),
+        let existing =
+            match load_delivery_resolution_in_conn(&tx, self.schema_version, message_id)? {
+                Some(r) => r,
+                None => {
+                    let (hc, ev): (Option<String>, Option<String>) = tx
+                        .query_row(
+                            "SELECT host_code, evidence_json FROM deliveries WHERE message_id = ?1",
+                            params![message_id],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
                         )
-                    })?
-                    .unwrap_or((None, None));
-                insert_pending_resolution_in_tx(
-                    &tx,
-                    self.schema_version,
-                    message_id,
-                    &item.target_instance_id,
-                    hc.as_deref(),
-                    ev.as_deref(),
-                    now_ms,
-                )?;
-                load_delivery_resolution_in_conn(&tx, self.schema_version, message_id)?
-                    .ok_or_else(|| {
-                        store_err(
-                            ErrorCode::StoreFailure,
-                            format!("missing backfilled delivery_resolution {message_id}"),
-                        )
-                    })?
-            }
-        };
+                        .optional()
+                        .map_err(|e| {
+                            store_err(
+                                ErrorCode::StoreFailure,
+                                format!("load delivery for auto-verify backfill {message_id}: {e}"),
+                            )
+                        })?
+                        .unwrap_or((None, None));
+                    insert_pending_resolution_in_tx(
+                        &tx,
+                        self.schema_version,
+                        message_id,
+                        &item.target_instance_id,
+                        hc.as_deref(),
+                        ev.as_deref(),
+                        now_ms,
+                    )?;
+                    load_delivery_resolution_in_conn(&tx, self.schema_version, message_id)?
+                        .ok_or_else(|| {
+                            store_err(
+                                ErrorCode::StoreFailure,
+                                format!("missing backfilled delivery_resolution {message_id}"),
+                            )
+                        })?
+                }
+            };
 
         let mut resolved_now = false;
         let mut target_unpaused = false;
@@ -6046,7 +6079,11 @@ impl Store {
 
         if confirmed_by_late_db || confirmed_by_live_auto {
             let (source, outcome_label, basis_str) = if let Some(ref rk) = db_reply_kind {
-                let lbl = if rk == "refusal" { "refused" } else { "answered" };
+                let lbl = if rk == "refusal" {
+                    "refused"
+                } else {
+                    "answered"
+                };
                 (ResolutionSource::LateEvidence, lbl, "reply_committed")
             } else if db_auto_kind.is_some() {
                 (
@@ -6284,11 +6321,13 @@ impl Store {
                 // while preserving original `from_id`, `asks` initiator, address, old evidence,
                 // `retry_of_message_id`, and `priority_seq`. Agent/parent messages keep their
                 // original origin & authority semantics untouched.
-                let (new_auth_scope, new_auth_connection_id, new_auth_conversation_id) =
-                    if item.origin_class == QueueOriginClass::Management {
-                        let auth = req.redispatch_authority;
-                        if auth.auth_scope.trim().is_empty() {
-                            return Err(PatmatError::new(
+                let (new_auth_scope, new_auth_connection_id, new_auth_conversation_id) = if item
+                    .origin_class
+                    == QueueOriginClass::Management
+                {
+                    let auth = req.redispatch_authority;
+                    if auth.auth_scope.trim().is_empty() {
+                        return Err(PatmatError::new(
                                 ErrorCode::AuthDenied,
                                 "management redispatch requires a verified current operator auth_scope.",
                             )
@@ -6297,14 +6336,14 @@ impl Store {
                             .with_target(&item.target_address)
                             .with_request_id(&item.message_id)
                             .normalized());
-                        }
-                        if let Some(chk) = req.desktop_check {
-                            let expected_scope = format_management_client_auth_scope(
-                                chk.client_id,
-                                chk.expected_paired_at,
-                            );
-                            if auth.auth_scope != expected_scope {
-                                return Err(PatmatError::new(
+                    }
+                    if let Some(chk) = req.desktop_check {
+                        let expected_scope = format_management_client_auth_scope(
+                            chk.client_id,
+                            chk.expected_paired_at,
+                        );
+                        if auth.auth_scope != expected_scope {
+                            return Err(PatmatError::new(
                                     ErrorCode::AuthDenied,
                                     "redispatch authority scope does not match verified desktop caller generation.",
                                 )
@@ -6313,12 +6352,12 @@ impl Store {
                                 .with_target(&item.target_address)
                                 .with_request_id(&item.message_id)
                                 .normalized());
-                            }
                         }
-                        if let Some(revoked_client_id) =
-                            check_management_auth_active_in_tx(&tx, auth.auth_scope)?
-                        {
-                            return Err(PatmatError::new(
+                    }
+                    if let Some(revoked_client_id) =
+                        check_management_auth_active_in_tx(&tx, auth.auth_scope)?
+                    {
+                        return Err(PatmatError::new(
                                 ErrorCode::CredentialRevoked,
                                 format!(
                                     "management authorization for {revoked_client_id} was revoked or superseded before redispatch; refusing redispatch."
@@ -6329,15 +6368,15 @@ impl Store {
                             .with_target(&item.target_address)
                             .with_request_id(&item.message_id)
                             .normalized());
-                        }
-                        (auth.auth_scope, auth.connection_id, auth.conversation_id)
-                    } else {
-                        (
-                            item.auth_scope.as_str(),
-                            item.auth_connection_id.as_deref(),
-                            item.auth_conversation_id.as_deref(),
-                        )
-                    };
+                    }
+                    (auth.auth_scope, auth.connection_id, auth.conversation_id)
+                } else {
+                    (
+                        item.auth_scope.as_str(),
+                        item.auth_connection_id.as_deref(),
+                        item.auth_conversation_id.as_deref(),
+                    )
+                };
 
                 // Verify target instance (and sub-agent spawn_relation if any) is STILL LIVE inside
                 // BEGIN IMMEDIATE so a confirmed-exited target NEVER receives a redispatch!
@@ -6518,7 +6557,10 @@ impl Store {
                         if copied != 1 {
                             return Err(store_err(
                                 ErrorCode::StoreFailure,
-                                format!("original ask {} missing during redispatch", item.message_id),
+                                format!(
+                                    "original ask {} missing during redispatch",
+                                    item.message_id
+                                ),
                             ));
                         }
                         tx.execute(
@@ -6707,9 +6749,11 @@ impl Store {
                     )
                 })?;
 
-                if let Some(new_item) =
-                    load_queue_item_by_message_id_in_conn(&tx, self.schema_version, &new_message_id)?
-                {
+                if let Some(new_item) = load_queue_item_by_message_id_in_conn(
+                    &tx,
+                    self.schema_version,
+                    &new_message_id,
+                )? {
                     redispatched_item = Some(Box::new(new_item));
                 }
             }
@@ -6767,9 +6811,7 @@ fn derive_redispatch_prefix(orig_id: &str, from_type: &str) -> String {
         return "mgr".to_string();
     }
     if let Some((prefix, suffix)) = orig_id.rsplit_once('-') {
-        if !prefix.is_empty()
-            && suffix.len() == 32
-            && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+        if !prefix.is_empty() && suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
         {
             return derive_message_prefix(Some(prefix), None, false);
         }
@@ -6945,7 +6987,12 @@ mod tests {
                 },
                 &meta,
                 || Ok([rand_byte; 16]),
-                |id| Ok((format!("[pat&mat ask {id}]"), format!("[pat&mat ask {id}]\n{body}"))),
+                |id| {
+                    Ok((
+                        format!("[pat&mat ask {id}]"),
+                        format!("[pat&mat ask {id}]\n{body}"),
+                    ))
+                },
             )
             .unwrap();
         match adm {
@@ -7110,7 +7157,12 @@ mod tests {
                 },
                 &meta,
                 || Ok([0x55; 16]),
-                |id| Ok((format!("[pat&mat ask {id}]"), format!("[pat&mat ask {id}]\nfail"))),
+                |id| {
+                    Ok((
+                        format!("[pat&mat ask {id}]"),
+                        format!("[pat&mat ask {id}]\nfail"),
+                    ))
+                },
             )
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::StoreFailure);
@@ -7175,7 +7227,12 @@ mod tests {
                 fx.t0 + 20,
                 &notice_meta,
                 || Ok([0x32; 16]),
-                |id| Ok((format!("[pat&mat tell {id}]"), format!("[pat&mat tell {id}]\nhi"))),
+                |id| {
+                    Ok((
+                        format!("[pat&mat tell {id}]"),
+                        format!("[pat&mat tell {id}]\nhi"),
+                    ))
+                },
             )
             .unwrap()
         {
@@ -7213,7 +7270,10 @@ mod tests {
         );
         let q_tell = fx.store.get_queue_item(&notice_id).unwrap().unwrap();
         assert_eq!(q_tell.state, QueueItemState::EndedTargetGone);
-        assert!(q_tell.rendered_envelope.is_empty(), "tell body cleared on termination");
+        assert!(
+            q_tell.rendered_envelope.is_empty(),
+            "tell body cleared on termination"
+        );
 
         // Reopened same-name instance has ZERO pending queued items!
         assert!(
@@ -7282,7 +7342,12 @@ mod tests {
                     },
                     &meta,
                     || Ok([byte; 16]),
-                    |id| Ok((format!("[pat&mat ask {id}]"), format!("[pat&mat ask {id}]\n{body}"))),
+                    |id| {
+                        Ok((
+                            format!("[pat&mat ask {id}]"),
+                            format!("[pat&mat ask {id}]\n{body}"),
+                        ))
+                    },
                 )
                 .unwrap()
             {
@@ -7309,7 +7374,11 @@ mod tests {
             .store
             .list_pending_queue_items_for_target(&child.instance_id)
             .unwrap();
-        assert_eq!(pending.len(), 2, "management messages must stay separate, never merged");
+        assert_eq!(
+            pending.len(),
+            2,
+            "management messages must stay separate, never merged"
+        );
         assert_eq!(pending[0].message_id, m1);
         assert_eq!(pending[1].message_id, m2);
 
@@ -7348,10 +7417,7 @@ mod tests {
         assert!(parent_err.message.contains("mgr:desktop"));
 
         // Claiming m1 atomically opens Turn 1 and delivers it.
-        let claim1 = fx
-            .store
-            .claim_queue_item_sending(&m1, fx.t0 + 30)
-            .unwrap();
+        let claim1 = fx.store.claim_queue_item_sending(&m1, fx.t0 + 30).unwrap();
         let (item1, turn1) = match claim1 {
             QueueClaimResult::Claimed {
                 item, opened_turn, ..
@@ -7396,10 +7462,7 @@ mod tests {
         fx.store
             .close_managed_turn(&m1, ManagedTurnOutcome::Answered, fx.t0 + 50)
             .unwrap();
-        let claim2 = fx
-            .store
-            .claim_queue_item_sending(&m2, fx.t0 + 55)
-            .unwrap();
+        let claim2 = fx.store.claim_queue_item_sending(&m2, fx.t0 + 55).unwrap();
         match claim2 {
             QueueClaimResult::Claimed { opened_turn, .. } => {
                 assert_eq!(opened_turn.expect("must open turn 2").turn, 2);
@@ -7515,11 +7578,19 @@ mod tests {
                 &m1_meta,
                 slot_default,
                 || Ok([0x41; 16]),
-                |id| Ok((format!("[pat&mat ask {id}]"), format!("[pat&mat ask {id}]\noriginal ask body"))),
+                |id| {
+                    Ok((
+                        format!("[pat&mat ask {id}]"),
+                        format!("[pat&mat ask {id}]\noriginal ask body"),
+                    ))
+                },
             )
             .unwrap()
         {
-            QueuedAskAdmission::Admitted { ask_id, replaced_id } => {
+            QueuedAskAdmission::Admitted {
+                ask_id,
+                replaced_id,
+            } => {
                 assert!(replaced_id.is_none());
                 ask_id
             }
@@ -7731,7 +7802,13 @@ mod tests {
                 |id| Ok((id.to_string(), "other".to_string())),
             )
             .unwrap();
-        assert!(matches!(a_other, QueuedAskAdmission::Admitted { replaced_id: None, .. }));
+        assert!(matches!(
+            a_other,
+            QueuedAskAdmission::Admitted {
+                replaced_id: None,
+                ..
+            }
+        ));
 
         let mgmt_meta = mk_ask_meta(
             "claude-desktop",
@@ -7771,7 +7848,10 @@ mod tests {
                 .unwrap();
             assert!(matches!(
                 mgmt_adm,
-                QueuedAskAdmission::Admitted { replaced_id: None, .. }
+                QueuedAskAdmission::Admitted {
+                    replaced_id: None,
+                    ..
+                }
             ));
         }
 
@@ -7922,7 +8002,8 @@ mod tests {
     }
 
     #[test]
-    fn issue40_revoke_cancels_only_auth_queued_items_disconnect_keeps_and_repair_never_resurrects() {
+    fn issue40_revoke_cancels_only_auth_queued_items_disconnect_keeps_and_repair_never_resurrects()
+    {
         let mut fx = setup_queue_fixture();
         let target_a = fx.target_a.clone();
         let sess_id = fx.sess.session_id.clone();
@@ -8012,8 +8093,10 @@ mod tests {
             }
         };
 
-        let scope_a = patmat_core::queue::format_management_client_auth_scope("client-a", fx.t0 + 100);
-        let scope_b = patmat_core::queue::format_management_client_auth_scope("client-b", fx.t0 + 100);
+        let scope_a =
+            patmat_core::queue::format_management_client_auth_scope("client-a", fx.t0 + 100);
+        let scope_b =
+            patmat_core::queue::format_management_client_auth_scope("client-b", fx.t0 + 100);
 
         let a_inflight = enqueue_mgmt(
             &mut fx.store,
@@ -8228,109 +8311,112 @@ mod tests {
         let target_a = fx.target_a.clone();
         let t0 = fx.t0;
 
-        let enqueue_peer_ask_real = |fx: &mut QueueFixture, op: &str, body: &str, b: u8, ts: i64| {
-            let meta = QueueEnqueueMeta {
-                message_kind: QueueMessageKind::Ask,
-                origin_class: QueueOriginClass::Peer,
-                from_type: "agent",
-                from_id: &fx.sender.instance_id,
-                auth_scope: "agent_instance:peer",
-                auth_connection_id: None,
-                auth_conversation_id: None,
-                target_host: HostKind::Herdr,
-                target_session_id: &fx.sess.session_id,
-                target_instance_id: &target_a.instance_id,
-                target_pane_id: &target_a.pane_id,
-                target_address: "db@w1:p2",
-                target_display: "db",
-                subject: Some("sub"),
-            };
-            match fx
-                .store
-                .admit_ask_with_queue(
-                    &NewAskParams {
-                        operation_id: op,
-                        principal_id: &fx.sender.instance_id,
-                        canonical_args: body.as_bytes(),
-                        from_type: "agent",
-                        from_id: &fx.sender.instance_id,
-                        from_connection_id: None,
-                        from_conversation_id: None,
-                        from_address: "lead@w1:p1",
-                        from_session_id: Some(&fx.sess.session_id),
-                        from_pane_id: Some("w1:p1"),
-                        to_instance_id: &target_a.instance_id,
-                        to_session_id: &fx.sess.session_id,
-                        to_pane_id: &target_a.pane_id,
-                        to_address: "db@w1:p2",
-                        subject: "sub",
-                        subject_source: SubjectSource::Explicit,
-                        body,
-                        id_prefix: "lead",
-                        now_ms: ts,
-                    },
-                    &meta,
-                    || Ok([b; 16]),
-                    |id| {
-                        let r = render_ask_envelope(
-                            id,
-                            "lead",
-                            "claude · ~/lead · w1:p1",
-                            "lead@w1:p1",
-                            "sub",
-                            SubjectSource::Explicit,
+        let enqueue_peer_ask_real =
+            |fx: &mut QueueFixture, op: &str, body: &str, b: u8, ts: i64| {
+                let meta = QueueEnqueueMeta {
+                    message_kind: QueueMessageKind::Ask,
+                    origin_class: QueueOriginClass::Peer,
+                    from_type: "agent",
+                    from_id: &fx.sender.instance_id,
+                    auth_scope: "agent_instance:peer",
+                    auth_connection_id: None,
+                    auth_conversation_id: None,
+                    target_host: HostKind::Herdr,
+                    target_session_id: &fx.sess.session_id,
+                    target_instance_id: &target_a.instance_id,
+                    target_pane_id: &target_a.pane_id,
+                    target_address: "db@w1:p2",
+                    target_display: "db",
+                    subject: Some("sub"),
+                };
+                match fx
+                    .store
+                    .admit_ask_with_queue(
+                        &NewAskParams {
+                            operation_id: op,
+                            principal_id: &fx.sender.instance_id,
+                            canonical_args: body.as_bytes(),
+                            from_type: "agent",
+                            from_id: &fx.sender.instance_id,
+                            from_connection_id: None,
+                            from_conversation_id: None,
+                            from_address: "lead@w1:p1",
+                            from_session_id: Some(&fx.sess.session_id),
+                            from_pane_id: Some("w1:p1"),
+                            to_instance_id: &target_a.instance_id,
+                            to_session_id: &fx.sess.session_id,
+                            to_pane_id: &target_a.pane_id,
+                            to_address: "db@w1:p2",
+                            subject: "sub",
+                            subject_source: SubjectSource::Explicit,
                             body,
-                        )?;
-                        Ok((r.marker, r.text))
-                    },
-                )
-                .unwrap()
-            {
-                AskAdmission::Admitted { ask_id } => ask_id,
-                _ => panic!("unexpected replay"),
-            }
-        };
-
-        let enqueue_peer_tell_real = |fx: &mut QueueFixture, op: &str, body: &str, b: u8, ts: i64| {
-            let meta = QueueEnqueueMeta {
-                message_kind: QueueMessageKind::Tell,
-                origin_class: QueueOriginClass::Peer,
-                from_type: "agent",
-                from_id: &fx.sender.instance_id,
-                auth_scope: "agent_instance:peer",
-                auth_connection_id: None,
-                auth_conversation_id: None,
-                target_host: HostKind::Herdr,
-                target_session_id: &fx.sess.session_id,
-                target_instance_id: &target_a.instance_id,
-                target_pane_id: &target_a.pane_id,
-                target_address: "db@w1:p2",
-                target_display: "db",
-                subject: None,
+                            id_prefix: "lead",
+                            now_ms: ts,
+                        },
+                        &meta,
+                        || Ok([b; 16]),
+                        |id| {
+                            let r = render_ask_envelope(
+                                id,
+                                "lead",
+                                "claude · ~/lead · w1:p1",
+                                "lead@w1:p1",
+                                "sub",
+                                SubjectSource::Explicit,
+                                body,
+                            )?;
+                            Ok((r.marker, r.text))
+                        },
+                    )
+                    .unwrap()
+                {
+                    AskAdmission::Admitted { ask_id } => ask_id,
+                    _ => panic!("unexpected replay"),
+                }
             };
-            match fx
-                .store
-                .admit_notice_with_queue(
-                    op,
-                    &fx.sender.instance_id,
-                    body.as_bytes(),
-                    &fx.sender.instance_id,
-                    &target_a.instance_id,
-                    "lead",
-                    ts,
-                    &meta,
-                    || Ok([b; 16]),
-                    |id| {
-                        let r = render_tell_envelope(id, "lead", "claude · ~/lead · w1:p1", body)?;
-                        Ok((r.marker, r.text))
-                    },
-                )
-                .unwrap()
-            {
-                NoticeAdmission::Admitted { message_id } => message_id,
-                _ => panic!("unexpected replay"),
-            }
-        };
+
+        let enqueue_peer_tell_real =
+            |fx: &mut QueueFixture, op: &str, body: &str, b: u8, ts: i64| {
+                let meta = QueueEnqueueMeta {
+                    message_kind: QueueMessageKind::Tell,
+                    origin_class: QueueOriginClass::Peer,
+                    from_type: "agent",
+                    from_id: &fx.sender.instance_id,
+                    auth_scope: "agent_instance:peer",
+                    auth_connection_id: None,
+                    auth_conversation_id: None,
+                    target_host: HostKind::Herdr,
+                    target_session_id: &fx.sess.session_id,
+                    target_instance_id: &target_a.instance_id,
+                    target_pane_id: &target_a.pane_id,
+                    target_address: "db@w1:p2",
+                    target_display: "db",
+                    subject: None,
+                };
+                match fx
+                    .store
+                    .admit_notice_with_queue(
+                        op,
+                        &fx.sender.instance_id,
+                        body.as_bytes(),
+                        &fx.sender.instance_id,
+                        &target_a.instance_id,
+                        "lead",
+                        ts,
+                        &meta,
+                        || Ok([b; 16]),
+                        |id| {
+                            let r =
+                                render_tell_envelope(id, "lead", "claude · ~/lead · w1:p1", body)?;
+                            Ok((r.marker, r.text))
+                        },
+                    )
+                    .unwrap()
+                {
+                    NoticeAdmission::Admitted { message_id } => message_id,
+                    _ => panic!("unexpected replay"),
+                }
+            };
 
         let enqueue_mgmt_real = |fx: &mut QueueFixture, op: &str, body: &str, b: u8, ts: i64| {
             let meta = QueueEnqueueMeta {
@@ -8472,12 +8558,34 @@ mod tests {
         assert!(payload1.contains("waited=7s"));
 
         // Send-claim ownership matches exact batch membership 1:1 in SQLite!
-        assert_eq!(fx.store.get_queue_item(&p1).unwrap().unwrap().state, QueueItemState::Sending);
-        assert_eq!(fx.store.get_queue_item(&p2).unwrap().unwrap().state, QueueItemState::Sending);
-        assert_eq!(fx.store.get_queue_item(&p_cancelled).unwrap().unwrap().state, QueueItemState::Cancelled);
-        assert_eq!(fx.store.get_queue_item(&m1).unwrap().unwrap().state, QueueItemState::Queued);
-        assert_eq!(fx.store.get_queue_item(&p3).unwrap().unwrap().state, QueueItemState::Queued);
-        assert_eq!(fx.store.get_queue_item(&p4).unwrap().unwrap().state, QueueItemState::Queued);
+        assert_eq!(
+            fx.store.get_queue_item(&p1).unwrap().unwrap().state,
+            QueueItemState::Sending
+        );
+        assert_eq!(
+            fx.store.get_queue_item(&p2).unwrap().unwrap().state,
+            QueueItemState::Sending
+        );
+        assert_eq!(
+            fx.store
+                .get_queue_item(&p_cancelled)
+                .unwrap()
+                .unwrap()
+                .state,
+            QueueItemState::Cancelled
+        );
+        assert_eq!(
+            fx.store.get_queue_item(&m1).unwrap().unwrap().state,
+            QueueItemState::Queued
+        );
+        assert_eq!(
+            fx.store.get_queue_item(&p3).unwrap().unwrap().state,
+            QueueItemState::Queued
+        );
+        assert_eq!(
+            fx.store.get_queue_item(&p4).unwrap().unwrap().state,
+            QueueItemState::Queued
+        );
 
         // Finalize Batch 1 delivered -> tell envelope cleared, both ops completed.
         fx.store
@@ -8494,10 +8602,16 @@ mod tests {
                 t0 + 10_100,
             )
             .unwrap();
-        assert_eq!(fx.store.get_queue_item(&p1).unwrap().unwrap().state, QueueItemState::Delivered);
+        assert_eq!(
+            fx.store.get_queue_item(&p1).unwrap().unwrap().state,
+            QueueItemState::Delivered
+        );
         let q_p2 = fx.store.get_queue_item(&p2).unwrap().unwrap();
         assert_eq!(q_p2.state, QueueItemState::Delivered);
-        assert!(q_p2.rendered_envelope.is_empty(), "tell body scrubbed after batch delivery");
+        assert!(
+            q_p2.rendered_envelope.is_empty(),
+            "tell body scrubbed after batch delivery"
+        );
 
         // Batch 2: management `m1` MUST be claimed strictly individually (never merged with p3/p4).
         let claim2 = fx
@@ -8518,7 +8632,10 @@ mod tests {
         assert_eq!(items2[0].message_id, m1);
         assert!(payload2.contains("MGMT_BOUNDARY"));
         assert!(!payload2.contains("[pat&mat batch"));
-        assert_eq!(fx.store.get_queue_item(&p3).unwrap().unwrap().state, QueueItemState::Queued);
+        assert_eq!(
+            fx.store.get_queue_item(&p3).unwrap().unwrap().state,
+            QueueItemState::Queued
+        );
 
         fx.store
             .finish_queue_batch_delivered(
@@ -8591,7 +8708,7 @@ mod tests {
 
     #[test]
     fn issue42_batch_claim_crash_recovery_preserves_batch_traceability_and_terminates_ended_targets()
-    {
+     {
         use patmat_core::envelope::render_ask_envelope;
         let mut fx = setup_queue_fixture();
         let target_a = fx.target_a.clone();
@@ -8661,8 +8778,20 @@ mod tests {
             }
         };
 
-        let a1 = enqueue_ask(&target_a, "db@w1:p2", "op_42000000000000000000000000000001", "M1", 0x11);
-        let a2 = enqueue_ask(&target_a, "db@w1:p2", "op_42000000000000000000000000000002", "M2", 0x12);
+        let a1 = enqueue_ask(
+            &target_a,
+            "db@w1:p2",
+            "op_42000000000000000000000000000001",
+            "M1",
+            0x11,
+        );
+        let a2 = enqueue_ask(
+            &target_a,
+            "db@w1:p2",
+            "op_42000000000000000000000000000002",
+            "M2",
+            0x12,
+        );
         let b_ended = enqueue_ask(
             &target_b,
             "api@w1:p3",
@@ -8825,9 +8954,9 @@ mod tests {
 
     #[test]
     fn issue42_resolve_delivery_priority_seq_ordering_separate_evidence_and_late_reply_race() {
+        use crate::CommitReplyParams;
         use patmat_core::envelope::render_ask_envelope;
         use patmat_core::evidence::ReplyKind;
-        use crate::CommitReplyParams;
 
         let mut fx = setup_queue_fixture();
         let target_a = fx.target_a.clone();
@@ -8897,12 +9026,13 @@ mod tests {
         };
 
         // Item 1 -> claimed & finishes `delivery_unknown` (pauses target_a).
-        let id1 = enqueue(&mut fx, "op_42000000000000000000000000000101", "STEP_1", 0x21);
-        let claimed1 = match fx
-            .store
-            .claim_queue_item_sending(&id1, t0 + 500)
-            .unwrap()
-        {
+        let id1 = enqueue(
+            &mut fx,
+            "op_42000000000000000000000000000101",
+            "STEP_1",
+            0x21,
+        );
+        let claimed1 = match fx.store.claim_queue_item_sending(&id1, t0 + 500).unwrap() {
             QueueClaimResult::Claimed { item, .. } => *item,
             other => panic!("expected claimed id1, got {other:?}"),
         };
@@ -8984,8 +9114,14 @@ mod tests {
                 ..
             } => {
                 assert!(target_unpaused);
-                assert_eq!(resolution.resolution_state, ResolutionState::HumanRedispatched);
-                assert_eq!(resolution.redispatched_message_id.as_deref(), Some(new_item.message_id.as_str()));
+                assert_eq!(
+                    resolution.resolution_state,
+                    ResolutionState::HumanRedispatched
+                );
+                assert_eq!(
+                    resolution.redispatched_message_id.as_deref(),
+                    Some(new_item.message_id.as_str())
+                );
                 assert_ne!(new_item.message_id, id1);
                 assert_eq!(new_item.retry_of_message_id.as_deref(), Some(id1.as_str()));
                 assert_eq!(new_item.priority_seq, Some(claimed1.seq));
@@ -9084,7 +9220,9 @@ mod tests {
         let (target_id, unk_id) = {
             let mut v4 = Store::open_with_migrations(dir.path(), t0, 4, v4_migrations).unwrap();
             let sess = v4
-                .upsert_workspace_session(HostKind::Herdr, "alpha", "/tmp/s", "g1", t0, || [0x11; 16])
+                .upsert_workspace_session(HostKind::Herdr, "alpha", "/tmp/s", "g1", t0, || {
+                    [0x11; 16]
+                })
                 .unwrap();
             let sender = v4
                 .reconcile_instance(
@@ -9198,7 +9336,10 @@ mod tests {
         assert_eq!(v5.schema_version(), SCHEMA_VERSION);
         let res = v5.get_delivery_resolution(&unk_id).unwrap().unwrap();
         assert_eq!(res.resolution_state, ResolutionState::Pending);
-        assert_eq!(res.original_host_code.as_deref(), Some("agent_prompt_stalled"));
+        assert_eq!(
+            res.original_host_code.as_deref(),
+            Some("agent_prompt_stalled")
+        );
 
         // Inject SQLite COMMIT fault on `resolve_delivery(redispatch)`: MUST roll back atomically!
         let inconclusive = AutoVerificationReport {
@@ -9270,7 +9411,9 @@ mod tests {
             .unwrap();
         let fk_violations: i64 = v5
             .connection()
-            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(fk_violations, 0);
     }
@@ -9292,20 +9435,48 @@ mod tests {
         let paired_b = t0 + 20;
 
         fx.store
-            .upsert_management_client("claude-desktop", "desktop", "Claude", "strong", &cred_a1, paired_a1)
+            .upsert_management_client(
+                "claude-desktop",
+                "desktop",
+                "Claude",
+                "strong",
+                &cred_a1,
+                paired_a1,
+            )
             .unwrap();
         fx.store
-            .upsert_management_client("deepseek-desktop", "desktop", "DeepSeek", "strong", &cred_b, paired_b)
+            .upsert_management_client(
+                "deepseek-desktop",
+                "desktop",
+                "DeepSeek",
+                "strong",
+                &cred_b,
+                paired_b,
+            )
             .unwrap();
         let conn_a1 = "c_11111111111111111111111111111111";
         let conv_a1 = "v_11111111111111111111111111111111";
         let conn_b1 = "c_22222222222222222222222222222222";
         let conv_b1 = "v_22222222222222222222222222222222";
         fx.store
-            .open_management_connection(conn_a1, "claude-desktop", Some(conv_a1), &cred_a1, paired_a1, t0 + 15)
+            .open_management_connection(
+                conn_a1,
+                "claude-desktop",
+                Some(conv_a1),
+                &cred_a1,
+                paired_a1,
+                t0 + 15,
+            )
             .unwrap();
         fx.store
-            .open_management_connection(conn_b1, "deepseek-desktop", Some(conv_b1), &cred_b, paired_b, t0 + 25)
+            .open_management_connection(
+                conn_b1,
+                "deepseek-desktop",
+                Some(conv_b1),
+                &cred_b,
+                paired_b,
+                t0 + 25,
+            )
             .unwrap();
 
         let scope_a1 = format_management_client_auth_scope("claude-desktop", paired_a1);
@@ -9413,7 +9584,12 @@ mod tests {
 
         // 1. Client A sends task -> delivery_unknown; dependent peer item queues behind it;
         //    then Client A is REVOKED.
-        let orig_1 = admit_mgmt_unknown(&mut fx.store, "op_11000000000000000000000000000001", 0x11, t0 + 100);
+        let orig_1 = admit_mgmt_unknown(
+            &mut fx.store,
+            "op_11000000000000000000000000000001",
+            0x11,
+            t0 + 100,
+        );
         let dep_id = match fx
             .store
             .admit_ask_with_queue(
@@ -9475,7 +9651,12 @@ mod tests {
         };
 
         fx.store
-            .revoke_management_client_with_queue_coordinated("claude-desktop", t0 + 150, || Ok(true), || {})
+            .revoke_management_client_with_queue_coordinated(
+                "claude-desktop",
+                t0 + 150,
+                || Ok(true),
+                || {},
+            )
             .unwrap();
 
         // Stale/revoked A authority MUST be rejected inside `resolve_delivery_human_inner()`!
@@ -9560,15 +9741,26 @@ mod tests {
         assert_eq!(retry_b.from_type, "management");
         assert_eq!(retry_b.from_id, "mgr:claude-desktop");
         assert_eq!(retry_b.target_address, "herdr/main/db@w1:p2");
-        assert_eq!(retry_b.retry_of_message_id.as_deref(), Some(orig_1.message_id.as_str()));
+        assert_eq!(
+            retry_b.retry_of_message_id.as_deref(),
+            Some(orig_1.message_id.as_str())
+        );
         assert_eq!(retry_b.priority_seq, Some(orig_1.seq));
 
         // Original ask initiator & old evidence preserved untouched; FIFO ahead of `dep_id`!
-        let retry_ask = fx.store.get_ask_record(&retry_b.message_id).unwrap().unwrap();
+        let retry_ask = fx
+            .store
+            .get_ask_record(&retry_b.message_id)
+            .unwrap()
+            .unwrap();
         assert_eq!(retry_ask.from_id, "mgr:claude-desktop");
         assert_eq!(retry_ask.from_connection_id.as_deref(), Some(conn_a1));
         assert_eq!(retry_ask.from_conversation_id.as_deref(), Some(conv_a1));
-        let (orig_d, _, orig_ev) = fx.store.get_delivery_evidence(&orig_1.message_id).unwrap().unwrap();
+        let (orig_d, _, orig_ev) = fx
+            .store
+            .get_delivery_evidence(&orig_1.message_id)
+            .unwrap()
+            .unwrap();
         assert_eq!(orig_d, "unknown");
         assert!(orig_ev.unwrap().contains(r#""error_code":"ack_lost_orig""#));
         let pending_ids: Vec<String> = fx
@@ -9578,7 +9770,10 @@ mod tests {
             .into_iter()
             .map(|i| i.message_id)
             .collect();
-        assert_eq!(pending_ids, vec![retry_b.message_id.clone(), dep_id.clone()]);
+        assert_eq!(
+            pending_ids,
+            vec![retry_b.message_id.clone(), dep_id.clone()]
+        );
 
         // Claiming `retry_b` SUCCEEDS (NOT auto-cancelled by A's revocation)!
         let claimed_b = match fx
@@ -9640,11 +9835,20 @@ mod tests {
         // Revoking B cancels B's queued redispatch (`CancelledByRevocation`)!
         let rev_b = fx
             .store
-            .revoke_management_client_with_queue_coordinated("deepseek-desktop", t0 + 210, || Ok(true), || {})
+            .revoke_management_client_with_queue_coordinated(
+                "deepseek-desktop",
+                t0 + 210,
+                || Ok(true),
+                || {},
+            )
             .unwrap();
         assert_eq!(rev_b.cancelled_task_ids, vec![retry_b2.message_id.clone()]);
         assert_eq!(
-            fx.store.get_queue_item(&retry_b2.message_id).unwrap().unwrap().state,
+            fx.store
+                .get_queue_item(&retry_b2.message_id)
+                .unwrap()
+                .unwrap()
+                .state,
             QueueItemState::Cancelled
         );
 
@@ -9677,10 +9881,24 @@ mod tests {
         let conn_a2 = "c_33333333333333333333333333333333";
         let conv_a2 = "v_33333333333333333333333333333333";
         fx.store
-            .upsert_management_client("claude-desktop", "desktop", "Claude", "strong", &cred_a2, paired_a2)
+            .upsert_management_client(
+                "claude-desktop",
+                "desktop",
+                "Claude",
+                "strong",
+                &cred_a2,
+                paired_a2,
+            )
             .unwrap();
         fx.store
-            .open_management_connection(conn_a2, "claude-desktop", Some(conv_a2), &cred_a2, paired_a2, t0 + 305)
+            .open_management_connection(
+                conn_a2,
+                "claude-desktop",
+                Some(conv_a2),
+                &cred_a2,
+                paired_a2,
+                t0 + 305,
+            )
             .unwrap();
         let scope_a2 = format_management_client_auth_scope("claude-desktop", paired_a2);
         let a2_check = DesktopAdmissionCheck {
@@ -9727,7 +9945,10 @@ mod tests {
         assert_eq!(retry_dep.origin_class, QueueOriginClass::Peer);
         assert_eq!(retry_dep.from_type, "agent");
         assert_eq!(retry_dep.from_id, sender.instance_id);
-        assert_eq!(retry_dep.auth_scope, format!("agent:{}", sender.instance_id));
+        assert_eq!(
+            retry_dep.auth_scope,
+            format!("agent:{}", sender.instance_id)
+        );
         // Finish `retry_dep` delivered so target is clean.
         let claimed_rdep = match fx
             .store
@@ -9852,10 +10073,24 @@ mod tests {
         let conn_a3 = "c_55555555555555555555555555555555";
         let conv_a3 = "v_55555555555555555555555555555555";
         fx.store
-            .upsert_management_client("claude-desktop", "desktop", "Claude", "strong", &cred_a3, paired_a3)
+            .upsert_management_client(
+                "claude-desktop",
+                "desktop",
+                "Claude",
+                "strong",
+                &cred_a3,
+                paired_a3,
+            )
             .unwrap();
         fx.store
-            .open_management_connection(conn_a3, "claude-desktop", Some(conv_a3), &cred_a3, paired_a3, t0 + 346)
+            .open_management_connection(
+                conn_a3,
+                "claude-desktop",
+                Some(conv_a3),
+                &cred_a3,
+                paired_a3,
+                t0 + 346,
+            )
             .unwrap();
         let scope_a3 = format_management_client_auth_scope("claude-desktop", paired_a3);
         let a3_check = DesktopAdmissionCheck {
@@ -9922,7 +10157,12 @@ mod tests {
             .unwrap();
         // Revoke A2, then CLI redispatches -> bound to `management_cli:mgr:cli:501` and claims cleanly!
         fx.store
-            .revoke_management_client_with_queue_coordinated("claude-desktop", t0 + 380, || Ok(true), || {})
+            .revoke_management_client_with_queue_coordinated(
+                "claude-desktop",
+                t0 + 380,
+                || Ok(true),
+                || {},
+            )
             .unwrap();
         let retry_cli = match fx
             .store
@@ -9962,7 +10202,11 @@ mod tests {
         assert_eq!(retry_cli.auth_scope, "management_cli:mgr:cli:501");
         assert!(matches!(
             fx.store
-                .claim_next_delivery_batch(&target_a.instance_id, Some(&retry_cli.message_id), t0 + 400)
+                .claim_next_delivery_batch(
+                    &target_a.instance_id,
+                    Some(&retry_cli.message_id),
+                    t0 + 400
+                )
                 .unwrap(),
             QueueBatchClaimResult::Claimed { .. }
         ));
@@ -9970,28 +10214,49 @@ mod tests {
 
     #[test]
     fn queue_fix09_pre_turn1_branch_b_atomic_claim_recovery_prefix_and_revocation() {
+        use crate::{NewAfterStartSeed, NewTaskMetaParams, PreTurn1FirstPromptClaim};
         use patmat_core::envelope::render_management_send_envelope;
         use patmat_core::identity::Incarnation;
         use patmat_core::results::{ResultMode, TaskKind};
-        use crate::{NewAfterStartSeed, NewTaskMetaParams, PreTurn1FirstPromptClaim};
 
         let dir = tempfile::tempdir().unwrap();
         let t0 = 1_798_000_000_000i64;
         let mut store = Store::open(dir.path(), t0).unwrap();
         let sess = store
-            .upsert_workspace_session(HostKind::Herdr, "main", "/tmp/herdr.sock", "gen-1", t0, || [0x01; 16])
+            .upsert_workspace_session(
+                HostKind::Herdr,
+                "main",
+                "/tmp/herdr.sock",
+                "gen-1",
+                t0,
+                || [0x01; 16],
+            )
             .unwrap();
 
         let cred_a1 = [0xC1u8; 32];
         let cred_a2 = [0xC2u8; 32];
         let paired_a1 = t0 + 10;
         store
-            .upsert_management_client("claude-desktop", "desktop", "Claude", "strong", &cred_a1, paired_a1)
+            .upsert_management_client(
+                "claude-desktop",
+                "desktop",
+                "Claude",
+                "strong",
+                &cred_a1,
+                paired_a1,
+            )
             .unwrap();
         let conn_1 = "c_91111111111111111111111111111111";
         let conv_1 = "v_91111111111111111111111111111111";
         store
-            .open_management_connection(conn_1, "claude-desktop", Some(conv_1), &cred_a1, paired_a1, t0 + 12)
+            .open_management_connection(
+                conn_1,
+                "claude-desktop",
+                Some(conv_1),
+                &cred_a1,
+                paired_a1,
+                t0 + 12,
+            )
             .unwrap();
 
         let term_inc = Incarnation {
@@ -10001,7 +10266,13 @@ mod tests {
         };
         let start_op_1 = "op_09000000000000000000000000000001";
         store
-            .reserve_operation(start_op_1, "mgr:claude-desktop", "start_agent", b"start-1", t0 + 15)
+            .reserve_operation(
+                start_op_1,
+                "mgr:claude-desktop",
+                "start_agent",
+                b"start-1",
+                t0 + 15,
+            )
             .unwrap();
         let inst = store
             .commit_started_main_agent(
@@ -10092,39 +10363,82 @@ mod tests {
 
         // 1. Revoked auth MUST be rejected with `CredentialRevoked` and zero queue/prefix mutations!
         store
-            .revoke_management_client_with_queue_coordinated("claude-desktop", t0 + 30, || Ok(true), || {})
+            .revoke_management_client_with_queue_coordinated(
+                "claude-desktop",
+                t0 + 30,
+                || Ok(true),
+                || {},
+            )
             .unwrap();
         let rev_err = store
             .admit_and_claim_pre_turn1_management_first_prompt(
-                &make_ask(&sess.session_id, conn_1, conv_1, "op_09000000000000000000000000000002", &inst.instance_id, t0 + 35),
+                &make_ask(
+                    &sess.session_id,
+                    conn_1,
+                    conv_1,
+                    "op_09000000000000000000000000000002",
+                    &inst.instance_id,
+                    t0 + 35,
+                ),
                 "send_message",
                 Some(start_op_1),
                 "codex",
                 &term_inc.kind,
                 &term_inc.value,
-                &make_meta(&sess.session_id, conn_1, conv_1, &scope_a1, &inst.instance_id),
+                &make_meta(
+                    &sess.session_id,
+                    conn_1,
+                    conv_1,
+                    &scope_a1,
+                    &inst.instance_id,
+                ),
                 Some(&task_meta),
                 || Ok([0x21; 16]),
                 |id, pref| {
                     let body = pref
                         .map(|p| format!("{p}\n\nbootstrap codex turn 1"))
                         .unwrap_or_else(|| "bootstrap codex turn 1".into());
-                    let r = render_management_send_envelope(id, "mgr:claude-desktop#c_1", "Turn1", SubjectSource::Explicit, &body)?;
+                    let r = render_management_send_envelope(
+                        id,
+                        "mgr:claude-desktop#c_1",
+                        "Turn1",
+                        SubjectSource::Explicit,
+                        &body,
+                    )?;
                     Ok((r.marker, r.text))
                 },
             )
             .unwrap_err();
         assert_eq!(rev_err.code, ErrorCode::CredentialRevoked);
-        assert!(store.get_pending_first_prompt_prefix(&inst.instance_id).unwrap().is_some());
+        assert!(
+            store
+                .get_pending_first_prompt_prefix(&inst.instance_id)
+                .unwrap()
+                .is_some()
+        );
 
         // 2. Re-pair client A (new gen) AND disconnect connection: disconnect != revocation!
         let paired_a2 = t0 + 40;
         store
-            .upsert_management_client("claude-desktop", "desktop", "Claude", "strong", &cred_a2, paired_a2)
+            .upsert_management_client(
+                "claude-desktop",
+                "desktop",
+                "Claude",
+                "strong",
+                &cred_a2,
+                paired_a2,
+            )
             .unwrap();
         let conn_2 = "c_92222222222222222222222222222222";
         store
-            .open_management_connection(conn_2, "claude-desktop", Some(conv_1), &cred_a2, paired_a2, t0 + 42)
+            .open_management_connection(
+                conn_2,
+                "claude-desktop",
+                Some(conv_1),
+                &cred_a2,
+                paired_a2,
+                t0 + 42,
+            )
             .unwrap();
         store.close_management_connection(conn_2, t0 + 43).unwrap();
         let scope_a2 = format_management_client_auth_scope("claude-desktop", paired_a2);
@@ -10132,46 +10446,89 @@ mod tests {
         // 3. Prefix render failure rolls back atomically: zero queue rows, prefix remains `pending`!
         let render_err = store
             .admit_and_claim_pre_turn1_management_first_prompt(
-                &make_ask(&sess.session_id, conn_1, conv_1, "op_09000000000000000000000000000003", &inst.instance_id, t0 + 45),
+                &make_ask(
+                    &sess.session_id,
+                    conn_1,
+                    conv_1,
+                    "op_09000000000000000000000000000003",
+                    &inst.instance_id,
+                    t0 + 45,
+                ),
                 "send_message",
                 Some(start_op_1),
                 "codex",
                 &term_inc.kind,
                 &term_inc.value,
-                &make_meta(&sess.session_id, conn_1, conv_1, &scope_a2, &inst.instance_id),
+                &make_meta(
+                    &sess.session_id,
+                    conn_1,
+                    conv_1,
+                    &scope_a2,
+                    &inst.instance_id,
+                ),
                 Some(&task_meta),
                 || Ok([0x22; 16]),
                 |_id, pref| {
                     assert!(pref.is_some());
-                    Err(PatmatError::new(ErrorCode::MessageTooLarge, "prefix too large"))
+                    Err(PatmatError::new(
+                        ErrorCode::MessageTooLarge,
+                        "prefix too large",
+                    ))
                 },
             )
             .unwrap_err();
         assert_eq!(render_err.code, ErrorCode::MessageTooLarge);
         assert_eq!(
-            store.list_pending_queue_items_for_target(&inst.instance_id).unwrap().len(),
+            store
+                .list_pending_queue_items_for_target(&inst.instance_id)
+                .unwrap()
+                .len(),
             0
         );
-        assert!(store.get_pending_first_prompt_prefix(&inst.instance_id).unwrap().is_some());
+        assert!(
+            store
+                .get_pending_first_prompt_prefix(&inst.instance_id)
+                .unwrap()
+                .is_some()
+        );
 
         // 4. Atomic admit+claim succeeds (despite client disconnect!), normal worker CANNOT steal it,
         //    and explicit host send failure resets `first_prompt_prefix` back to `pending`!
         let (claimed_fail, pref1) = match store
             .admit_and_claim_pre_turn1_management_first_prompt(
-                &make_ask(&sess.session_id, conn_1, conv_1, "op_09000000000000000000000000000004", &inst.instance_id, t0 + 50),
+                &make_ask(
+                    &sess.session_id,
+                    conn_1,
+                    conv_1,
+                    "op_09000000000000000000000000000004",
+                    &inst.instance_id,
+                    t0 + 50,
+                ),
                 "send_message",
                 Some(start_op_1),
                 "codex",
                 &term_inc.kind,
                 &term_inc.value,
-                &make_meta(&sess.session_id, conn_1, conv_1, &scope_a2, &inst.instance_id),
+                &make_meta(
+                    &sess.session_id,
+                    conn_1,
+                    conv_1,
+                    &scope_a2,
+                    &inst.instance_id,
+                ),
                 Some(&task_meta),
                 || Ok([0x23; 16]),
                 |id, pref| {
                     let body = pref
                         .map(|p| format!("{p}\n\nbootstrap codex turn 1"))
                         .unwrap_or_else(|| "bootstrap codex turn 1".into());
-                    let r = render_management_send_envelope(id, "mgr:claude-desktop#c_2", "Turn1", SubjectSource::Explicit, &body)?;
+                    let r = render_management_send_envelope(
+                        id,
+                        "mgr:claude-desktop#c_2",
+                        "Turn1",
+                        SubjectSource::Explicit,
+                        &body,
+                    )?;
                     Ok((r.marker, r.text))
                 },
             )
@@ -10209,27 +10566,51 @@ mod tests {
                 t0 + 55,
             )
             .unwrap();
-        assert!(store.get_pending_first_prompt_prefix(&inst.instance_id).unwrap().is_some());
+        assert!(
+            store
+                .get_pending_first_prompt_prefix(&inst.instance_id)
+                .unwrap()
+                .is_some()
+        );
 
         // 5. Lost receipt -> `finish_queue_item_unknown_and_pause_target` pauses target, marks
         //    prefix `unknown`, rejects another Branch B claim on paused target, preserves single
         //    `instance_id` on in-place upgrade, and `resolve_delivery` finds it by original ID!
         let (claimed_unk, pref2) = match store
             .admit_and_claim_pre_turn1_management_first_prompt(
-                &make_ask(&sess.session_id, conn_1, conv_1, "op_09000000000000000000000000000005", &inst.instance_id, t0 + 60),
+                &make_ask(
+                    &sess.session_id,
+                    conn_1,
+                    conv_1,
+                    "op_09000000000000000000000000000005",
+                    &inst.instance_id,
+                    t0 + 60,
+                ),
                 "send_message",
                 Some(start_op_1),
                 "codex",
                 &term_inc.kind,
                 &term_inc.value,
-                &make_meta(&sess.session_id, conn_1, conv_1, &scope_a2, &inst.instance_id),
+                &make_meta(
+                    &sess.session_id,
+                    conn_1,
+                    conv_1,
+                    &scope_a2,
+                    &inst.instance_id,
+                ),
                 Some(&task_meta),
                 || Ok([0x24; 16]),
                 |id, pref| {
                     let body = pref
                         .map(|p| format!("{p}\n\nbootstrap codex turn 1"))
                         .unwrap_or_else(|| "bootstrap codex turn 1".into());
-                    let r = render_management_send_envelope(id, "mgr:claude-desktop#c_2", "Turn1", SubjectSource::Explicit, &body)?;
+                    let r = render_management_send_envelope(
+                        id,
+                        "mgr:claude-desktop#c_2",
+                        "Turn1",
+                        SubjectSource::Explicit,
+                        &body,
+                    )?;
                     Ok((r.marker, r.text))
                 },
             )
@@ -10254,9 +10635,15 @@ mod tests {
                 t0 + 65,
             )
             .unwrap();
-        let tqs = store.get_target_queue_state(&inst.instance_id).unwrap().unwrap();
+        let tqs = store
+            .get_target_queue_state(&inst.instance_id)
+            .unwrap()
+            .unwrap();
         assert_eq!(tqs.paused_reason.as_deref(), Some("delivery_unknown"));
-        assert_eq!(tqs.paused_item_id.as_deref(), Some(claimed_unk.message_id.as_str()));
+        assert_eq!(
+            tqs.paused_item_id.as_deref(),
+            Some(claimed_unk.message_id.as_str())
+        );
         assert_eq!(
             store
                 .get_after_start_state(&inst.instance_id, AfterStartMode::FirstPromptPrefix)
@@ -10268,13 +10655,26 @@ mod tests {
         // Existing unknown pause MUST reject another Branch B claim!
         let paused_err = store
             .admit_and_claim_pre_turn1_management_first_prompt(
-                &make_ask(&sess.session_id, conn_1, conv_1, "op_09000000000000000000000000000006", &inst.instance_id, t0 + 70),
+                &make_ask(
+                    &sess.session_id,
+                    conn_1,
+                    conv_1,
+                    "op_09000000000000000000000000000006",
+                    &inst.instance_id,
+                    t0 + 70,
+                ),
                 "send_message",
                 None,
                 "codex",
                 &term_inc.kind,
                 &term_inc.value,
-                &make_meta(&sess.session_id, conn_1, conv_1, &scope_a2, &inst.instance_id),
+                &make_meta(
+                    &sess.session_id,
+                    conn_1,
+                    conv_1,
+                    &scope_a2,
+                    &inst.instance_id,
+                ),
                 Some(&task_meta),
                 || Ok([0x25; 16]),
                 |id, _| Ok((format!("[pat&mat {id}]"), "body".into())),
@@ -10360,7 +10760,13 @@ mod tests {
         };
         let start_op_2 = "op_09000000000000000000000000000008";
         store
-            .reserve_operation(start_op_2, "mgr:claude-desktop", "start_agent", b"start-2", t0 + 90)
+            .reserve_operation(
+                start_op_2,
+                "mgr:claude-desktop",
+                "start_agent",
+                b"start-2",
+                t0 + 90,
+            )
             .unwrap();
         let inst2 = store
             .commit_started_main_agent(
@@ -10384,12 +10790,25 @@ mod tests {
             target_pane_id: "w1:p11",
             target_address: "herdr/main/codex-crash@w1:p11",
             target_display: "codex-crash",
-            ..make_meta(&sess.session_id, conn_1, conv_1, &scope_a2, &inst2.instance_id)
+            ..make_meta(
+                &sess.session_id,
+                conn_1,
+                conv_1,
+                &scope_a2,
+                &inst2.instance_id,
+            )
         };
         let crash_ask = NewAskParams {
             to_pane_id: "w1:p11",
             to_address: "herdr/main/codex-crash@w1:p11",
-            ..make_ask(&sess.session_id, conn_1, conv_1, "op_09000000000000000000000000000009", &inst2.instance_id, t0 + 100)
+            ..make_ask(
+                &sess.session_id,
+                conn_1,
+                conv_1,
+                "op_09000000000000000000000000000009",
+                &inst2.instance_id,
+                t0 + 100,
+            )
         };
         let crash_item = match store
             .admit_and_claim_pre_turn1_management_first_prompt(
@@ -10406,7 +10825,13 @@ mod tests {
                     let body = pref
                         .map(|p| format!("{p}\n\ncrash test"))
                         .unwrap_or_else(|| "crash test".into());
-                    let r = render_management_send_envelope(id, "mgr:claude-desktop#c_2", "Turn1", SubjectSource::Explicit, &body)?;
+                    let r = render_management_send_envelope(
+                        id,
+                        "mgr:claude-desktop#c_2",
+                        "Turn1",
+                        SubjectSource::Explicit,
+                        &body,
+                    )?;
                     Ok((r.marker, r.text))
                 },
             )
@@ -10418,13 +10843,25 @@ mod tests {
         drop(store);
 
         let recovered = Store::open(dir.path(), t0 + 200).unwrap();
-        let q_rec = recovered.get_queue_item(&crash_item.message_id).unwrap().unwrap();
+        let q_rec = recovered
+            .get_queue_item(&crash_item.message_id)
+            .unwrap()
+            .unwrap();
         assert_eq!(q_rec.state, QueueItemState::DeliveryUnknown);
         assert_eq!(q_rec.claim_state, SendClaimState::UncertainSent);
-        assert_eq!(q_rec.last_error_code.as_deref(), Some("interrupted_during_send"));
-        let tqs2 = recovered.get_target_queue_state(&inst2.instance_id).unwrap().unwrap();
+        assert_eq!(
+            q_rec.last_error_code.as_deref(),
+            Some("interrupted_during_send")
+        );
+        let tqs2 = recovered
+            .get_target_queue_state(&inst2.instance_id)
+            .unwrap()
+            .unwrap();
         assert_eq!(tqs2.paused_reason.as_deref(), Some("delivery_unknown"));
-        assert_eq!(tqs2.paused_item_id.as_deref(), Some(crash_item.message_id.as_str()));
+        assert_eq!(
+            tqs2.paused_item_id.as_deref(),
+            Some(crash_item.message_id.as_str())
+        );
         assert_eq!(
             recovered
                 .get_delivery_resolution(&crash_item.message_id)
@@ -10443,7 +10880,9 @@ mod tests {
         );
         let start_op_rec = recovered.get_operation(start_op_2).unwrap().unwrap();
         assert_eq!(start_op_rec.state, "unknown");
-        assert_eq!(start_op_rec.request_id.as_deref(), Some(crash_item.message_id.as_str()));
+        assert_eq!(
+            start_op_rec.request_id.as_deref(),
+            Some(crash_item.message_id.as_str())
+        );
     }
 }
-

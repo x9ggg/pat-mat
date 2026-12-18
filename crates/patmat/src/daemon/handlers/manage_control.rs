@@ -21,7 +21,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use patmat_core::address::{ManagementCandidate, parse_management_target, resolve_management_target};
+use patmat_core::address::{
+    ManagementCandidate, parse_management_target, resolve_management_target,
+};
 use patmat_core::answer::{
     AnswerStatus, DialogAnalysis, analyze_blocking_dialog, normalize_structured_choice,
 };
@@ -175,8 +177,7 @@ fn resolve_management_live_target(
         .agents
         .into_iter()
         .find(|d| {
-            d.session_id == resolved.session_id
-                && d.host_agent.pane_id == resolved.ordinary.pane_id
+            d.session_id == resolved.session_id && d.host_agent.pane_id == resolved.ordinary.pane_id
         })
         .expect("resolved management candidate came from snapshot");
 
@@ -316,9 +317,7 @@ pub fn handle_peek_agent(
 
     let canonical_args = serde_json::to_vec(&parsed.args)
         .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
-    let expected_summary = sanitize_single_line(raw_to)
-        .ok()
-        .filter(|s| !s.is_empty());
+    let expected_summary = sanitize_single_line(raw_to).ok().filter(|s| !s.is_empty());
 
     // 1. Centralized management authorization FIRST (scope, revocation, ambiguous-origin confirm).
     let caller = authorize_management_operation(
@@ -586,100 +585,98 @@ pub fn handle_peek_agent(
         .is_some_and(|b| b.requires_human);
     let is_subagent = target.parent_instance_id.is_some();
 
-    let (
-        turn,
-        turn_state,
-        terminal_outcome,
-        turn_origin,
-        ask_id,
-        elapsed_ms,
-        waiting_on,
-        progress,
-    ) = if is_subagent {
-        let pre_mgmt_turn_open = {
-            let store = state.store();
-            store
-                .get_latest_managed_turn_for_child(&target.inst.instance_id)
-                .ok()
-                .flatten()
-                .is_some_and(|mt| {
-                    mt.state.is_open()
-                        && store
-                            .is_ask_management_initiated(&mt.ask_id)
-                            .unwrap_or(false)
-                })
-        };
-        let waiting_on_override = (requires_human
-            || (pre_mgmt_turn_open && extracted.blocking.is_some()))
-        .then_some(WaitingOn::User);
-        let prog = sync_subagent_progress_with_lock(
-            state,
-            adapter,
-            &target.disc.session,
-            &target.inst.instance_id,
-            &pane_id,
-            &live_status,
-            Some(screen.prompt_kind),
-            waiting_on_override,
-            Some(&target.disc.host_agent.raw),
-            sync_now,
-        );
-        let (t, ts, out, aid, el, wo) = match &prog {
-            Some(p) => (
-                (p.turn > 0).then_some(p.turn),
-                p.turn_state,
-                p.terminal_outcome,
-                p.ask_id.clone(),
-                p.elapsed_ms,
-                p.waiting_on,
-            ),
-            None => {
+    let (turn, turn_state, terminal_outcome, turn_origin, ask_id, elapsed_ms, waiting_on, progress) =
+        if is_subagent {
+            let pre_mgmt_turn_open = {
                 let store = state.store();
-                let latest = store
+                store
                     .get_latest_managed_turn_for_child(&target.inst.instance_id)
                     .ok()
-                    .flatten();
-                let t = latest.as_ref().map(|m| m.turn);
-                let ts = latest.as_ref().map(|m| m.state);
-                let out = latest.as_ref().and_then(|m| m.terminal_outcome);
-                let aid = latest.as_ref().map(|m| m.ask_id.clone());
-                let el = latest.as_ref().map(|m| {
-                    m.closed_at
-                        .unwrap_or(sync_now)
-                        .saturating_sub(m.started_at)
-                        .max(0)
-                });
-                let wo = waiting_on_override.unwrap_or_else(|| {
-                    derive_waiting_on(&live_status, ts, Some(screen.prompt_kind))
-                });
-                (t, ts, out, aid, el, wo)
-            }
-        };
-        let origin = aid.as_deref().and_then(|a| {
-            let store = state.store();
-            store.get_ask_origin_type(a).ok().flatten()
-        });
-        (t, ts, out, origin, aid, el, wo, prog)
-    } else {
-        let TargetTurnContext {
-            turn: t,
-            turn_state: ts,
-            terminal_outcome: out,
-            ask_id: aid,
-            turn_origin: origin,
-            elapsed_ms: el,
-        } = load_target_turn_context(state, &target.inst.instance_id, false, host_seq, sync_now);
-        let wo = if ts == Some(ManagedTurnState::Stopping) {
-            WaitingOn::Child
-        } else if extracted.blocking.is_some() || live_status == "blocked" {
-            WaitingOn::User
-        } else if live_status == "working" {
-            WaitingOn::Child
+                    .flatten()
+                    .is_some_and(|mt| {
+                        mt.state.is_open()
+                            && store
+                                .is_ask_management_initiated(&mt.ask_id)
+                                .unwrap_or(false)
+                    })
+            };
+            let waiting_on_override = (requires_human
+                || (pre_mgmt_turn_open && extracted.blocking.is_some()))
+            .then_some(WaitingOn::User);
+            let prog = sync_subagent_progress_with_lock(
+                state,
+                adapter,
+                &target.disc.session,
+                &target.inst.instance_id,
+                &pane_id,
+                &live_status,
+                Some(screen.prompt_kind),
+                waiting_on_override,
+                Some(&target.disc.host_agent.raw),
+                sync_now,
+            );
+            let (t, ts, out, aid, el, wo) = match &prog {
+                Some(p) => (
+                    (p.turn > 0).then_some(p.turn),
+                    p.turn_state,
+                    p.terminal_outcome,
+                    p.ask_id.clone(),
+                    p.elapsed_ms,
+                    p.waiting_on,
+                ),
+                None => {
+                    let store = state.store();
+                    let latest = store
+                        .get_latest_managed_turn_for_child(&target.inst.instance_id)
+                        .ok()
+                        .flatten();
+                    let t = latest.as_ref().map(|m| m.turn);
+                    let ts = latest.as_ref().map(|m| m.state);
+                    let out = latest.as_ref().and_then(|m| m.terminal_outcome);
+                    let aid = latest.as_ref().map(|m| m.ask_id.clone());
+                    let el = latest.as_ref().map(|m| {
+                        m.closed_at
+                            .unwrap_or(sync_now)
+                            .saturating_sub(m.started_at)
+                            .max(0)
+                    });
+                    let wo = waiting_on_override.unwrap_or_else(|| {
+                        derive_waiting_on(&live_status, ts, Some(screen.prompt_kind))
+                    });
+                    (t, ts, out, aid, el, wo)
+                }
+            };
+            let origin = aid.as_deref().and_then(|a| {
+                let store = state.store();
+                store.get_ask_origin_type(a).ok().flatten()
+            });
+            (t, ts, out, origin, aid, el, wo, prog)
         } else {
-            WaitingOn::None
+            let TargetTurnContext {
+                turn: t,
+                turn_state: ts,
+                terminal_outcome: out,
+                ask_id: aid,
+                turn_origin: origin,
+                elapsed_ms: el,
+            } = load_target_turn_context(
+                state,
+                &target.inst.instance_id,
+                false,
+                host_seq,
+                sync_now,
+            );
+            let wo = if ts == Some(ManagedTurnState::Stopping) {
+                WaitingOn::Child
+            } else if extracted.blocking.is_some() || live_status == "blocked" {
+                WaitingOn::User
+            } else if live_status == "working" {
+                WaitingOn::Child
+            } else {
+                WaitingOn::None
+            };
+            (t, ts, out, origin, aid, el, wo, None)
         };
-        (t, ts, out, origin, aid, el, wo, None)
-    };
 
     // 5. Issue RAM-only one-time `prompt_id` bound to THIS management caller + target + turn +
     //    prompt_generation + allowed_actions + TTL (ONLY when recognized, answerable, !requires_human,
@@ -1010,9 +1007,7 @@ pub fn handle_interrupt_agent(
 
     let canonical_args = serde_json::to_vec(&parsed.args)
         .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
-    let expected_summary = sanitize_single_line(raw_to)
-        .ok()
-        .filter(|s| !s.is_empty());
+    let expected_summary = sanitize_single_line(raw_to).ok().filter(|s| !s.is_empty());
 
     // 1. Centralized management authorization FIRST.
     let caller = authorize_management_operation(
@@ -1239,9 +1234,10 @@ fn handle_interrupt_subagent(
                                 )
                                 .unwrap_or_default()
                         };
-                        state
-                            .prompts
-                            .observe_unblocked(&target.inst.instance_id, daemon_now_ms(&state.paths));
+                        state.prompts.observe_unblocked(
+                            &target.inst.instance_id,
+                            daemon_now_ms(&state.paths),
+                        );
                         for id in archived {
                             state.waiters.notify_ask(&id);
                         }
@@ -1739,9 +1735,10 @@ fn handle_interrupt_subagent(
                 match fin {
                     ManagedTurnFinalizeResult::ClosedNow(mt) => {
                         let sync_now = now_utc_ms();
-                        state
-                            .prompts
-                            .observe_unblocked(&target.inst.instance_id, daemon_now_ms(&state.paths));
+                        state.prompts.observe_unblocked(
+                            &target.inst.instance_id,
+                            daemon_now_ms(&state.paths),
+                        );
                         let _ = sync_subagent_progress_under_lock(
                             state,
                             adapter,
@@ -1784,9 +1781,10 @@ fn handle_interrupt_subagent(
                     }
                     ManagedTurnFinalizeResult::AlreadyClosed(mt) => {
                         let sync_now = now_utc_ms();
-                        state
-                            .prompts
-                            .observe_unblocked(&target.inst.instance_id, daemon_now_ms(&state.paths));
+                        state.prompts.observe_unblocked(
+                            &target.inst.instance_id,
+                            daemon_now_ms(&state.paths),
+                        );
                         let _ = sync_subagent_progress_under_lock(
                             state,
                             adapter,
@@ -1940,9 +1938,10 @@ fn handle_interrupt_subagent(
                 if let Some(mt) = latest {
                     if mt.state == ManagedTurnState::Closed {
                         let sync_now = now_utc_ms();
-                        state
-                            .prompts
-                            .observe_unblocked(&target.inst.instance_id, daemon_now_ms(&state.paths));
+                        state.prompts.observe_unblocked(
+                            &target.inst.instance_id,
+                            daemon_now_ms(&state.paths),
+                        );
                         let _ = sync_subagent_progress_under_lock(
                             state,
                             adapter,
@@ -3137,7 +3136,9 @@ fn replay_manage_answer_outcome(
                     op_id
                 ),
                 lines: Vec::new(),
-                warnings: vec!["replayed idempotent answer_dialog operation; no keys re-sent.".into()],
+                warnings: vec![
+                    "replayed idempotent answer_dialog operation; no keys re-sent.".into(),
+                ],
                 error: err,
             };
             return serde_json::to_value(res)
@@ -3716,7 +3717,8 @@ pub fn handle_answer_dialog(
             }
         }
     } else {
-        let parsed_dialog = parsed_dialog_opt.expect("validate_and_consume guarantees parsed dialog");
+        let parsed_dialog =
+            parsed_dialog_opt.expect("validate_and_consume guarantees parsed dialog");
         let keys = match parsed_dialog.plan_keys_for_choice(&canonical_choice) {
             Ok(k) => k,
             Err(err) => {
@@ -3849,8 +3851,7 @@ pub fn handle_answer_dialog(
                     break;
                 }
                 Err(_) => {
-                    fail_cont =
-                        ManageUnknownContinuity::ConfirmedSame(Box::new(agent_probe));
+                    fail_cont = ManageUnknownContinuity::ConfirmedSame(Box::new(agent_probe));
                     break;
                 }
             }
@@ -4013,7 +4014,11 @@ pub fn handle_answer_dialog(
             DialogAnalysis::ParentAnswerable(parsed_next) => {
                 let fp_next = sha256_hex_bytes(&parsed_next.canonical_material);
                 (
-                    Some((parsed_next.prompt_kind, parsed_next.allowed_actions, fp_next)),
+                    Some((
+                        parsed_next.prompt_kind,
+                        parsed_next.allowed_actions,
+                        fp_next,
+                    )),
                     None,
                 )
             }

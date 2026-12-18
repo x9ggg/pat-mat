@@ -770,13 +770,7 @@ esac
         p
     }
 
-    fn append_codex_turn(
-        &self,
-        path: &Path,
-        turn_id: &str,
-        marker: &str,
-        final_answer: &str,
-    ) {
+    fn append_codex_turn(&self, path: &Path, turn_id: &str, marker: &str, final_answer: &str) {
         let mut f = OpenOptions::new()
             .create(true)
             .append(true)
@@ -982,7 +976,8 @@ fn claude_disclaimer_chain(app_path: &Path, patmat_bin: &Path) -> VerifiedChain 
         SigningPolicy::AppleGenericDeveloperId,
         false,
     );
-    let helper = desktop_common::mock_process_node_with_role(0, 0, 0, disclaimer_exe, true, sig, role);
+    let helper =
+        desktop_common::mock_process_node_with_role(0, 0, 0, disclaimer_exe, true, sig, role);
     desktop_common::mock_helper_launch_chain(
         &canonical_app,
         patmat::desktop::claude::EXPECTED_BUNDLE_ID,
@@ -1024,7 +1019,14 @@ fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
     pred()
 }
 
-fn make_herdr_agent(pane: &str, name: &str, kind: &str, status: &str, sid: &str, cwd: &Path) -> Value {
+fn make_herdr_agent(
+    pane: &str,
+    name: &str,
+    kind: &str,
+    status: &str,
+    sid: &str,
+    cwd: &Path,
+) -> Value {
     json!({
         "pane_id": pane,
         "name": name,
@@ -1068,11 +1070,46 @@ fn make_hc_terminal(addr: &str, name: &str, pid: u32, created_ms: i64, cwd: &Pat
 fn issue42_ac1_restart_recovery_invalidation_batch_traceability_unreachable_and_exit() {
     let sb = RecoverySandbox::new();
     sb.seed_herdr_agents(json!([
-        make_herdr_agent("w1:p1", "alice", "claude", "idle", "sess-alice", &sb.project_dir),
-        make_herdr_agent("w1:p2", "bob", "claude", "working", "sess-bob", &sb.project_dir),
-        make_herdr_agent("w1:p3", "carol", "claude", "idle", "sess-carol", &sb.project_dir),
-        make_herdr_agent("w1:p4", "dave", "claude", "idle", "sess-dave", &sb.project_dir),
-        make_herdr_agent("w1:p5", "charlie", "claude", "idle", "sess-charlie-v1", &sb.project_dir)
+        make_herdr_agent(
+            "w1:p1",
+            "alice",
+            "claude",
+            "idle",
+            "sess-alice",
+            &sb.project_dir
+        ),
+        make_herdr_agent(
+            "w1:p2",
+            "bob",
+            "claude",
+            "working",
+            "sess-bob",
+            &sb.project_dir
+        ),
+        make_herdr_agent(
+            "w1:p3",
+            "carol",
+            "claude",
+            "idle",
+            "sess-carol",
+            &sb.project_dir
+        ),
+        make_herdr_agent(
+            "w1:p4",
+            "dave",
+            "claude",
+            "idle",
+            "sess-dave",
+            &sb.project_dir
+        ),
+        make_herdr_agent(
+            "w1:p5",
+            "charlie",
+            "claude",
+            "idle",
+            "sess-charlie-v1",
+            &sb.project_dir
+        )
     ]));
     sb.pair_claude_and_deepseek("full", "full");
 
@@ -1091,7 +1128,11 @@ fn issue42_ac1_restart_recovery_invalidation_batch_traceability_unreachable_and_
             )
             .unwrap();
     }
-    let failed_admit = sb.run_herdr("w1:p1", &["ask", "bob", "--json"], Some("FAILED_ADMIT_BODY"));
+    let failed_admit = sb.run_herdr(
+        "w1:p1",
+        &["ask", "bob", "--json"],
+        Some("FAILED_ADMIT_BODY"),
+    );
     assert_eq!(
         failed_admit.status.code(),
         Some(10),
@@ -1106,7 +1147,10 @@ fn issue42_ac1_restart_recovery_invalidation_batch_traceability_unreachable_and_
             .connection()
             .query_row("SELECT COUNT(*) FROM delivery_queue", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(dq_n, 0, "failed enqueue must leave zero delivery_queue rows");
+        assert_eq!(
+            dq_n, 0,
+            "failed enqueue must leave zero delivery_queue rows"
+        );
         store
             .connection()
             .execute_batch("DROP TRIGGER fail_delivery_queue_insert;")
@@ -1118,7 +1162,11 @@ fn issue42_ac1_restart_recovery_invalidation_batch_traceability_unreachable_and_
     //    - `cancelled_tell` -> explicitly cancelled by sender
     //    - `revoked_mgmt` -> cancelled when `claude-desktop` is revoked
     //    - `survivor_tell` -> definitely-unsent peer item that will merge with `survivor_ask`
-    let ask1 = sb.run_herdr("w1:p1", &["ask", "bob", "--json"], Some("ORIG_REPLACED_BODY"));
+    let ask1 = sb.run_herdr(
+        "w1:p1",
+        &["ask", "bob", "--json"],
+        Some("ORIG_REPLACED_BODY"),
+    );
     assert_eq!(ask1.status.code(), Some(0));
     let orig_replaced = serde_json::from_slice::<Value>(&ask1.stdout).unwrap()["data"]["id"]
         .as_str()
@@ -1137,7 +1185,11 @@ fn issue42_ac1_restart_recovery_invalidation_batch_traceability_unreachable_and_
         .to_string();
     assert_ne!(orig_replaced, survivor_ask);
 
-    let t_cancel = sb.run_herdr("w1:p3", &["tell", "bob", "--json"], Some("CANCELLED_TELL_BODY"));
+    let t_cancel = sb.run_herdr(
+        "w1:p3",
+        &["tell", "bob", "--json"],
+        Some("CANCELLED_TELL_BODY"),
+    );
     assert_eq!(t_cancel.status.code(), Some(0));
     let cancelled_tell = serde_json::from_slice::<Value>(&t_cancel.stdout).unwrap()["data"]["id"]
         .as_str()
@@ -1165,7 +1217,11 @@ fn issue42_ac1_restart_recovery_invalidation_batch_traceability_unreachable_and_
     let rev = sb.run_manage(&["manage", "revoke", "claude-desktop", "--json"], None);
     assert!(rev.status.success());
 
-    let t_surv = sb.run_herdr("w1:p4", &["tell", "bob", "--json"], Some("SURVIVOR_TELL_BODY"));
+    let t_surv = sb.run_herdr(
+        "w1:p4",
+        &["tell", "bob", "--json"],
+        Some("SURVIVOR_TELL_BODY"),
+    );
     assert_eq!(t_surv.status.code(), Some(0));
     let survivor_tell = serde_json::from_slice::<Value>(&t_surv.stdout).unwrap()["data"]["id"]
         .as_str()
@@ -1186,7 +1242,11 @@ fn issue42_ac1_restart_recovery_invalidation_batch_traceability_unreachable_and_
             QueueItemState::Replaced
         );
         assert_eq!(
-            store.get_queue_item(&cancelled_tell).unwrap().unwrap().state,
+            store
+                .get_queue_item(&cancelled_tell)
+                .unwrap()
+                .unwrap()
+                .state,
             QueueItemState::Cancelled
         );
         assert_eq!(
@@ -1216,7 +1276,11 @@ fn issue42_ac1_restart_recovery_invalidation_batch_traceability_unreachable_and_
     );
     thread::sleep(Duration::from_millis(200));
     let bob_delivs = sb.herdr_deliveries_for("w1:p2");
-    assert_eq!(bob_delivs.len(), 1, "no resurrected items may deliver: {bob_delivs:?}");
+    assert_eq!(
+        bob_delivs.len(),
+        1,
+        "no resurrected items may deliver: {bob_delivs:?}"
+    );
     let merged_text = &bob_delivs[0];
     assert!(merged_text.contains("SURVIVOR_ASK_BODY"));
     assert!(merged_text.contains("SURVIVOR_TELL_BODY"));
@@ -1329,7 +1393,11 @@ fn issue42_ac1_restart_recovery_invalidation_batch_traceability_unreachable_and_
         ],
         None,
     );
-    assert!(r1.status.success(), "r1 stderr: {}", String::from_utf8_lossy(&r1.stderr));
+    assert!(
+        r1.status.success(),
+        "r1 stderr: {}",
+        String::from_utf8_lossy(&r1.stderr)
+    );
     let r1_j: Value = serde_json::from_slice(&r1.stdout).unwrap();
     assert_eq!(r1_j["data"]["target_unpaused"], false);
     assert_eq!(r1_j["data"]["remaining_paused_item_id"], bc2_id);
@@ -1353,7 +1421,11 @@ fn issue42_ac1_restart_recovery_invalidation_batch_traceability_unreachable_and_
     // 6. Transient unreachable across daemon restart MUST NOT mark `charlie` exited; delivers once
     //    reachable again (exact count == 1).
     fs::write(sb.mock_state.join("get_fail_w1:p5"), "1").unwrap();
-    let u_ask = sb.run_herdr("w1:p1", &["ask", "charlie", "--json"], Some("UNREACHABLE_RECOVER"));
+    let u_ask = sb.run_herdr(
+        "w1:p1",
+        &["ask", "charlie", "--json"],
+        Some("UNREACHABLE_RECOVER"),
+    );
     assert_eq!(u_ask.status.code(), Some(0));
     let u_id = serde_json::from_slice::<Value>(&u_ask.stdout).unwrap()["data"]["id"]
         .as_str()
@@ -1392,7 +1464,11 @@ fn issue42_ac1_restart_recovery_invalidation_batch_traceability_unreachable_and_
     // 7. Confirmed exit across restart + same-name reopened replacement (`sess-charlie-v2`):
     //    queued item MUST terminate as `ended_target_gone` and NEVER dispatch to `sess-charlie-v2`!
     sb.set_herdr_status("w1:p5", "working");
-    let e_ask = sb.run_herdr("w1:p1", &["ask", "charlie", "--json"], Some("MUST_NOT_HIT_V2"));
+    let e_ask = sb.run_herdr(
+        "w1:p1",
+        &["ask", "charlie", "--json"],
+        Some("MUST_NOT_HIT_V2"),
+    );
     assert_eq!(e_ask.status.code(), Some(0));
     let e_id = serde_json::from_slice::<Value>(&e_ask.stdout).unwrap()["data"]["id"]
         .as_str()
@@ -1402,11 +1478,46 @@ fn issue42_ac1_restart_recovery_invalidation_batch_traceability_unreachable_and_
     sb.stop_daemon();
     // Replace `charlie` (`w1:p5`) with same-name reopened incarnation `sess-charlie-v2` (idle).
     sb.seed_herdr_agents(json!([
-        make_herdr_agent("w1:p1", "alice", "claude", "idle", "sess-alice", &sb.project_dir),
-        make_herdr_agent("w1:p2", "bob", "claude", "idle", "sess-bob", &sb.project_dir),
-        make_herdr_agent("w1:p3", "carol", "claude", "idle", "sess-carol", &sb.project_dir),
-        make_herdr_agent("w1:p4", "dave", "claude", "idle", "sess-dave", &sb.project_dir),
-        make_herdr_agent("w1:p5", "charlie", "claude", "idle", "sess-charlie-v2", &sb.project_dir)
+        make_herdr_agent(
+            "w1:p1",
+            "alice",
+            "claude",
+            "idle",
+            "sess-alice",
+            &sb.project_dir
+        ),
+        make_herdr_agent(
+            "w1:p2",
+            "bob",
+            "claude",
+            "idle",
+            "sess-bob",
+            &sb.project_dir
+        ),
+        make_herdr_agent(
+            "w1:p3",
+            "carol",
+            "claude",
+            "idle",
+            "sess-carol",
+            &sb.project_dir
+        ),
+        make_herdr_agent(
+            "w1:p4",
+            "dave",
+            "claude",
+            "idle",
+            "sess-dave",
+            &sb.project_dir
+        ),
+        make_herdr_agent(
+            "w1:p5",
+            "charlie",
+            "claude",
+            "idle",
+            "sess-charlie-v2",
+            &sb.project_dir
+        )
     ]));
     sb.wake_daemon();
 
@@ -1446,11 +1557,46 @@ fn issue42_ac2_unknown_pause_isolation_auto_verify_screen_codex_and_wait_timeout
         sb.init_codex_rollout("rollout-codex-ac2.jsonl", CODEX_TARGET_SID, &sb.project_dir);
 
     sb.seed_herdr_agents(json!([
-        make_herdr_agent("w1:p1", "alice", "claude", "idle", "sess-alice", &sb.project_dir),
-        make_herdr_agent("w1:p2", "target_a", "claude", "idle", "sess-a", &sb.project_dir),
-        make_herdr_agent("w1:p3", "target_b", "claude", "idle", "sess-b", &sb.project_dir),
-        make_herdr_agent("w1:p4", "target_c", "claude", "idle", "sess-c", &sb.project_dir),
-        make_herdr_agent("w1:p5", "codex_w", "codex", "idle", CODEX_TARGET_SID, &sb.project_dir)
+        make_herdr_agent(
+            "w1:p1",
+            "alice",
+            "claude",
+            "idle",
+            "sess-alice",
+            &sb.project_dir
+        ),
+        make_herdr_agent(
+            "w1:p2",
+            "target_a",
+            "claude",
+            "idle",
+            "sess-a",
+            &sb.project_dir
+        ),
+        make_herdr_agent(
+            "w1:p3",
+            "target_b",
+            "claude",
+            "idle",
+            "sess-b",
+            &sb.project_dir
+        ),
+        make_herdr_agent(
+            "w1:p4",
+            "target_c",
+            "claude",
+            "idle",
+            "sess-c",
+            &sb.project_dir
+        ),
+        make_herdr_agent(
+            "w1:p5",
+            "codex_w",
+            "codex",
+            "idle",
+            CODEX_TARGET_SID,
+            &sb.project_dir
+        )
     ]));
     sb.seed_hc_terminals(json!([
         make_hc_terminal("t1", "hc_alice", 7101, 1_700_000_101_000, &sb.project_dir),
@@ -1466,7 +1612,11 @@ fn issue42_ac2_unknown_pause_isolation_auto_verify_screen_codex_and_wait_timeout
         "stalled_advance_draft_only",
     )
     .unwrap();
-    let unk_a = sb.run_herdr("w1:p1", &["ask", "target_a", "--json"], Some("DRAFT_ONLY_BODY"));
+    let unk_a = sb.run_herdr(
+        "w1:p1",
+        &["ask", "target_a", "--json"],
+        Some("DRAFT_ONLY_BODY"),
+    );
     assert_eq!(unk_a.status.code(), Some(7));
     let unk_a_id = serde_json::from_slice::<Value>(&unk_a.stdout).unwrap()["error"]["request_id"]
         .as_str()
@@ -1475,7 +1625,11 @@ fn issue42_ac2_unknown_pause_isolation_auto_verify_screen_codex_and_wait_timeout
     fs::remove_file(sb.mock_state.join("prompt_mode_w1:p2")).unwrap();
 
     // Subsequent item on `target_a` queues behind pause (ZERO extra host delivery!).
-    let q_after_a = sb.run_herdr("w1:p1", &["tell", "target_a", "--json"], Some("BEHIND_PAUSE_A"));
+    let q_after_a = sb.run_herdr(
+        "w1:p1",
+        &["tell", "target_a", "--json"],
+        Some("BEHIND_PAUSE_A"),
+    );
     assert_eq!(q_after_a.status.code(), Some(0));
     let q_after_a_id = serde_json::from_slice::<Value>(&q_after_a.stdout).unwrap()["data"]["id"]
         .as_str()
@@ -1565,7 +1719,11 @@ fn issue42_ac2_unknown_pause_isolation_auto_verify_screen_codex_and_wait_timeout
 
     let hc_wait = sb.run_hc("t1", &["result", &hc_unk_id, "--wait", "1", "--json"], None);
     assert_eq!(hc_wait.status.code(), Some(7));
-    let hc_q_wait = sb.run_hc("t1", &["result", &hc_after_id, "--wait", "1", "--json"], None);
+    let hc_q_wait = sb.run_hc(
+        "t1",
+        &["result", &hc_after_id, "--wait", "1", "--json"],
+        None,
+    );
     assert_eq!(hc_q_wait.status.code(), Some(8));
     let hcq_j: Value = serde_json::from_slice(&hc_q_wait.stdout).unwrap();
     assert_eq!(hcq_j["data"]["timed_out"], true);
@@ -1588,7 +1746,11 @@ fn issue42_ac2_unknown_pause_isolation_auto_verify_screen_codex_and_wait_timeout
         "stalled_advance_submitted",
     )
     .unwrap();
-    let auto_c = sb.run_herdr("w1:p1", &["ask", "target_c", "--json"], Some("AUTO_VERIFY_C"));
+    let auto_c = sb.run_herdr(
+        "w1:p1",
+        &["ask", "target_c", "--json"],
+        Some("AUTO_VERIFY_C"),
+    );
     assert_eq!(
         auto_c.status.code(),
         Some(0),
@@ -1631,7 +1793,11 @@ fn issue42_ac2_unknown_pause_isolation_auto_verify_screen_codex_and_wait_timeout
         assert_eq!(ev["receipt"], false);
     }
     fs::remove_file(sb.mock_state.join("prompt_mode_w1:p4")).unwrap();
-    let next_c = sb.run_herdr("w1:p1", &["tell", "target_c", "--json"], Some("NEXT_AFTER_AUTO_C"));
+    let next_c = sb.run_herdr(
+        "w1:p1",
+        &["tell", "target_c", "--json"],
+        Some("NEXT_AFTER_AUTO_C"),
+    );
     assert_eq!(next_c.status.code(), Some(0));
     assert_eq!(sb.herdr_deliveries_for("w1:p4").len(), 2);
 
@@ -1641,7 +1807,11 @@ fn issue42_ac2_unknown_pause_isolation_auto_verify_screen_codex_and_wait_timeout
     //    and restart daemon -> startup auto-verification matches Codex transcript, auto-confirms
     //    WITHOUT forging host receipt, unpauses `codex_w`, and delivers `after_codex`!
     fs::write(sb.mock_state.join("prompt_mode_w1:p5"), "stalled_advance").unwrap();
-    let cx_unk = sb.run_herdr("w1:p1", &["ask", "codex_w", "--json"], Some("CODEX_UNK_BODY"));
+    let cx_unk = sb.run_herdr(
+        "w1:p1",
+        &["ask", "codex_w", "--json"],
+        Some("CODEX_UNK_BODY"),
+    );
     assert_eq!(cx_unk.status.code(), Some(7));
     let cx_unk_id = serde_json::from_slice::<Value>(&cx_unk.stdout).unwrap()["error"]["request_id"]
         .as_str()
@@ -1649,7 +1819,11 @@ fn issue42_ac2_unknown_pause_isolation_auto_verify_screen_codex_and_wait_timeout
         .to_string();
     fs::remove_file(sb.mock_state.join("prompt_mode_w1:p5")).unwrap();
 
-    let after_cx = sb.run_herdr("w1:p1", &["tell", "codex_w", "--json"], Some("AFTER_CODEX_AUTO"));
+    let after_cx = sb.run_herdr(
+        "w1:p1",
+        &["tell", "codex_w", "--json"],
+        Some("AFTER_CODEX_AUTO"),
+    );
     assert_eq!(after_cx.status.code(), Some(0));
     let after_cx_id = serde_json::from_slice::<Value>(&after_cx.stdout).unwrap()["data"]["id"]
         .as_str()
@@ -1658,7 +1832,11 @@ fn issue42_ac2_unknown_pause_isolation_auto_verify_screen_codex_and_wait_timeout
 
     let cx_marker = {
         let store = Store::open_readonly(&sb.state_dir).unwrap();
-        store.get_queue_item(&cx_unk_id).unwrap().unwrap().input_marker
+        store
+            .get_queue_item(&cx_unk_id)
+            .unwrap()
+            .unwrap()
+            .input_marker
     };
     assert_eq!(sb.herdr_deliveries_for("w1:p5").len(), 1);
     sb.append_codex_turn(&codex_rollout, "turn_42_verified", &cx_marker, "CODEX_DONE");
@@ -1705,11 +1883,46 @@ fn issue42_ac2_unknown_pause_isolation_auto_verify_screen_codex_and_wait_timeout
 fn issue42_ac3_resolve_delivery_auth_boundaries_and_all_three_decisions() {
     let sb = RecoverySandbox::new();
     sb.seed_herdr_agents(json!([
-        make_herdr_agent("w1:p1", "alice", "claude", "idle", "sess-alice", &sb.project_dir),
-        make_herdr_agent("w1:p2", "target_a", "claude", "idle", "sess-a", &sb.project_dir),
-        make_herdr_agent("w1:p3", "target_b", "claude", "idle", "sess-b", &sb.project_dir),
-        make_herdr_agent("w1:p4", "target_c", "claude", "idle", "sess-c", &sb.project_dir),
-        make_herdr_agent("w1:p5", "target_d", "claude", "idle", "sess-d", &sb.project_dir)
+        make_herdr_agent(
+            "w1:p1",
+            "alice",
+            "claude",
+            "idle",
+            "sess-alice",
+            &sb.project_dir
+        ),
+        make_herdr_agent(
+            "w1:p2",
+            "target_a",
+            "claude",
+            "idle",
+            "sess-a",
+            &sb.project_dir
+        ),
+        make_herdr_agent(
+            "w1:p3",
+            "target_b",
+            "claude",
+            "idle",
+            "sess-b",
+            &sb.project_dir
+        ),
+        make_herdr_agent(
+            "w1:p4",
+            "target_c",
+            "claude",
+            "idle",
+            "sess-c",
+            &sb.project_dir
+        ),
+        make_herdr_agent(
+            "w1:p5",
+            "target_d",
+            "claude",
+            "idle",
+            "sess-d",
+            &sb.project_dir
+        )
     ]));
     // Enable private file-relay & loopback HTTP in isolated test config to verify both reject
     // `resolve_delivery` even when enabled!
@@ -1732,45 +1945,80 @@ fn issue42_ac3_resolve_delivery_auth_boundaries_and_all_three_decisions() {
 
     // Trigger `delivery_unknown` on `target_a`, `target_b`, `target_c`, `target_d`.
     for pane in ["w1:p2", "w1:p3", "w1:p4", "w1:p5"] {
-        fs::write(sb.mock_state.join(format!("prompt_mode_{pane}")), "stalled_advance").unwrap();
+        fs::write(
+            sb.mock_state.join(format!("prompt_mode_{pane}")),
+            "stalled_advance",
+        )
+        .unwrap();
     }
-    let ask_a = sb.run_herdr("w1:p1", &["ask", "target_a", "--json"], Some("BODY_CONFIRM_A"));
+    let ask_a = sb.run_herdr(
+        "w1:p1",
+        &["ask", "target_a", "--json"],
+        Some("BODY_CONFIRM_A"),
+    );
     assert_eq!(ask_a.status.code(), Some(7));
     let id_a = serde_json::from_slice::<Value>(&ask_a.stdout).unwrap()["error"]["request_id"]
         .as_str()
         .unwrap()
         .to_string();
 
-    let ask_b = sb.run_herdr("w1:p1", &["ask", "target_b", "--json"], Some("BODY_ABANDON_B"));
+    let ask_b = sb.run_herdr(
+        "w1:p1",
+        &["ask", "target_b", "--json"],
+        Some("BODY_ABANDON_B"),
+    );
     assert_eq!(ask_b.status.code(), Some(7));
     let id_b = serde_json::from_slice::<Value>(&ask_b.stdout).unwrap()["error"]["request_id"]
         .as_str()
         .unwrap()
         .to_string();
 
-    let ask_c = sb.run_herdr("w1:p1", &["ask", "target_c", "--json"], Some("BODY_REDISPATCH_C"));
+    let ask_c = sb.run_herdr(
+        "w1:p1",
+        &["ask", "target_c", "--json"],
+        Some("BODY_REDISPATCH_C"),
+    );
     assert_eq!(ask_c.status.code(), Some(7));
     let id_c = serde_json::from_slice::<Value>(&ask_c.stdout).unwrap()["error"]["request_id"]
         .as_str()
         .unwrap()
         .to_string();
 
-    let ask_d = sb.run_herdr("w1:p1", &["ask", "target_d", "--json"], Some("BODY_OP_SELECT_D"));
+    let ask_d = sb.run_herdr(
+        "w1:p1",
+        &["ask", "target_d", "--json"],
+        Some("BODY_OP_SELECT_D"),
+    );
     assert_eq!(ask_d.status.code(), Some(7));
     let ask_d_j: Value = serde_json::from_slice(&ask_d.stdout).unwrap();
     let id_d = ask_d_j["error"]["request_id"].as_str().unwrap().to_string();
-    let op_d = ask_d_j["error"]["operation_id"].as_str().unwrap().to_string();
+    let op_d = ask_d_j["error"]["operation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     for pane in ["w1:p2", "w1:p3", "w1:p4", "w1:p5"] {
         fs::remove_file(sb.mock_state.join(format!("prompt_mode_{pane}"))).unwrap();
     }
 
     // Queue dependent subsequent items behind each paused target!
-    let after_a = sb.run_herdr("w1:p1", &["tell", "target_a", "--json"], Some("AFTER_A_TELL"));
+    let after_a = sb.run_herdr(
+        "w1:p1",
+        &["tell", "target_a", "--json"],
+        Some("AFTER_A_TELL"),
+    );
     assert_eq!(after_a.status.code(), Some(0));
-    let after_b = sb.run_herdr("w1:p1", &["tell", "target_b", "--json"], Some("AFTER_B_TELL"));
+    let after_b = sb.run_herdr(
+        "w1:p1",
+        &["tell", "target_b", "--json"],
+        Some("AFTER_B_TELL"),
+    );
     assert_eq!(after_b.status.code(), Some(0));
-    let dep_c = sb.run_herdr("w1:p1", &["tell", "target_c", "--json"], Some("DEPENDENT_ITEM_AFTER_C"));
+    let dep_c = sb.run_herdr(
+        "w1:p1",
+        &["tell", "target_c", "--json"],
+        Some("DEPENDENT_ITEM_AFTER_C"),
+    );
     assert_eq!(dep_c.status.code(), Some(0));
     let dep_c_id = serde_json::from_slice::<Value>(&dep_c.stdout).unwrap()["data"]["id"]
         .as_str()
@@ -1846,12 +2094,8 @@ fn issue42_ac3_resolve_delivery_auth_boundaries_and_all_three_decisions() {
                 "args": { "id": id_a, "action": "abandon" }
             }),
         );
-        let resp = relay_http::send_relay_envelope(
-            &sb.state_dir,
-            &env,
-            false,
-            Duration::from_secs(3),
-        );
+        let resp =
+            relay_http::send_relay_envelope(&sb.state_dir, &env, false, Duration::from_secs(3));
         let code = resp.response["error"]["data"]["code"]
             .as_str()
             .unwrap_or("");
@@ -2016,7 +2260,10 @@ fn issue42_ac3_resolve_delivery_auth_boundaries_and_all_three_decisions() {
         conf_j["data"]["resolution"]["human_decision"],
         "confirm_received"
     );
-    assert_eq!(conf_j["data"]["resolution"]["decision_note"], "checked pane");
+    assert_eq!(
+        conf_j["data"]["resolution"]["decision_note"],
+        "checked pane"
+    );
     assert_eq!(conf_j["data"]["target_unpaused"], true);
     {
         let store = Store::open_readonly(&sb.state_dir).unwrap();
@@ -2194,19 +2441,72 @@ fn issue42_ac3_resolve_delivery_auth_boundaries_and_all_three_decisions() {
 fn issue42_ac4_concurrency_late_evidence_restart_and_post_recovery_safety() {
     let sb = RecoverySandbox::new();
     sb.seed_herdr_agents(json!([
-        make_herdr_agent("w1:p1", "alice", "claude", "idle", "sess-alice", &sb.project_dir),
-        make_herdr_agent("w1:p2", "conc_t", "claude", "idle", "sess-conc", &sb.project_dir),
-        make_herdr_agent("w1:p3", "race1_t", "claude", "idle", "sess-race1", &sb.project_dir),
-        make_herdr_agent("w1:p4", "race2_t", "claude", "idle", "sess-race2", &sb.project_dir),
-        make_herdr_agent("w1:p5", "restart_t", "claude", "idle", "sess-restart", &sb.project_dir),
-        make_herdr_agent("w1:p6", "prot_t", "claude", "idle", "sess-prot", &sb.project_dir),
-        make_herdr_agent("w1:p7", "inc_t", "claude", "idle", "sess-inc-v1", &sb.project_dir)
+        make_herdr_agent(
+            "w1:p1",
+            "alice",
+            "claude",
+            "idle",
+            "sess-alice",
+            &sb.project_dir
+        ),
+        make_herdr_agent(
+            "w1:p2",
+            "conc_t",
+            "claude",
+            "idle",
+            "sess-conc",
+            &sb.project_dir
+        ),
+        make_herdr_agent(
+            "w1:p3",
+            "race1_t",
+            "claude",
+            "idle",
+            "sess-race1",
+            &sb.project_dir
+        ),
+        make_herdr_agent(
+            "w1:p4",
+            "race2_t",
+            "claude",
+            "idle",
+            "sess-race2",
+            &sb.project_dir
+        ),
+        make_herdr_agent(
+            "w1:p5",
+            "restart_t",
+            "claude",
+            "idle",
+            "sess-restart",
+            &sb.project_dir
+        ),
+        make_herdr_agent(
+            "w1:p6",
+            "prot_t",
+            "claude",
+            "idle",
+            "sess-prot",
+            &sb.project_dir
+        ),
+        make_herdr_agent(
+            "w1:p7",
+            "inc_t",
+            "claude",
+            "idle",
+            "sess-inc-v1",
+            &sb.project_dir
+        )
     ]));
     sb.pair_claude_and_deepseek("full", "full");
 
     // Trigger `delivery_unknown` on all 6 target peers (`w1:p2`..`w1:p7`).
     for pane in ["w1:p2", "w1:p3", "w1:p4", "w1:p5", "w1:p6", "w1:p7"] {
-        fs::write(sb.mock_state.join(format!("prompt_mode_{pane}")), "stalled_advance").unwrap();
+        fs::write(
+            sb.mock_state.join(format!("prompt_mode_{pane}")),
+            "stalled_advance",
+        )
+        .unwrap();
     }
     let mk_unknown = |name: &str, body: &str| -> String {
         let out = sb.run_herdr("w1:p1", &["ask", name, "--json"], Some(body));
@@ -2354,7 +2654,11 @@ fn issue42_ac4_concurrency_late_evidence_restart_and_post_recovery_safety() {
             "resolve_delivery must hit pause hook before SQLite commit"
         );
 
-        let late_rep = sb.run_herdr("w1:p3", &["reply", &race1_id, "--json"], Some("LATE_REPLY_1"));
+        let late_rep = sb.run_herdr(
+            "w1:p3",
+            &["reply", &race1_id, "--json"],
+            Some("LATE_REPLY_1"),
+        );
         assert!(late_rep.status.success());
         fs::write(sb.state_dir.join("test_pause_resolve.release"), "1").unwrap();
 
@@ -2565,7 +2869,10 @@ fn issue42_ac4_concurrency_late_evidence_restart_and_post_recovery_safety() {
                 a["agent_session"]["value"] = json!("sess-inc-v2");
             }
         }
-        atomic_write(&path, serde_json::to_string_pretty(&doc).unwrap().as_bytes());
+        atomic_write(
+            &path,
+            serde_json::to_string_pretty(&doc).unwrap().as_bytes(),
+        );
 
         assert!(
             wait_until(Duration::from_secs(6), || {
@@ -2641,13 +2948,21 @@ fn issue42_ac4_concurrency_late_evidence_restart_and_post_recovery_safety() {
         assert_eq!(conf_t1_j["data"]["target_unpaused"], true);
 
         // Turn 1 is STILL open -> Turn 2 MUST be blocked (`child_working`, exit 11)!
-        let t2_blocked = sb.run_herdr("w1:p1", &["ask", "sub_r", "--json"], Some("SUB_TURN_2_EARLY"));
+        let t2_blocked = sb.run_herdr(
+            "w1:p1",
+            &["ask", "sub_r", "--json"],
+            Some("SUB_TURN_2_EARLY"),
+        );
         assert_eq!(t2_blocked.status.code(), Some(11));
         let t2_bj: Value = serde_json::from_slice(&t2_blocked.stdout).unwrap();
         assert_eq!(t2_bj["error"]["code"], "child_working");
 
         // Sub-agent replies to Turn 1 -> closes Turn 1 cleanly -> Turn 2 succeeds!
-        let rep_t1 = sb.run_herdr(&child_pane, &["reply", &t1_id, "--json"], Some("SUB_T1_DONE"));
+        let rep_t1 = sb.run_herdr(
+            &child_pane,
+            &["reply", &t1_id, "--json"],
+            Some("SUB_T1_DONE"),
+        );
         assert!(rep_t1.status.success());
         let t2_ok = sb.run_herdr("w1:p1", &["ask", "sub_r", "--json"], Some("SUB_TURN_2_OK"));
         assert_eq!(t2_ok.status.code(), Some(0));
@@ -2661,11 +2976,46 @@ fn issue42_ac4_concurrency_late_evidence_restart_and_post_recovery_safety() {
 fn fix11_redispatch_binds_current_operator_authority_across_revoke_repair_and_cli() {
     let sb = RecoverySandbox::new();
     sb.seed_herdr_agents(json!([
-        make_herdr_agent("w1:p1", "alice", "claude", "idle", "sess-alice", &sb.project_dir),
-        make_herdr_agent("w1:p2", "target_a", "claude", "idle", "sess-a", &sb.project_dir),
-        make_herdr_agent("w1:p3", "target_b", "claude", "idle", "sess-b", &sb.project_dir),
-        make_herdr_agent("w1:p4", "target_c", "claude", "idle", "sess-c", &sb.project_dir),
-        make_herdr_agent("w1:p5", "target_d", "claude", "idle", "sess-d", &sb.project_dir)
+        make_herdr_agent(
+            "w1:p1",
+            "alice",
+            "claude",
+            "idle",
+            "sess-alice",
+            &sb.project_dir
+        ),
+        make_herdr_agent(
+            "w1:p2",
+            "target_a",
+            "claude",
+            "idle",
+            "sess-a",
+            &sb.project_dir
+        ),
+        make_herdr_agent(
+            "w1:p3",
+            "target_b",
+            "claude",
+            "idle",
+            "sess-b",
+            &sb.project_dir
+        ),
+        make_herdr_agent(
+            "w1:p4",
+            "target_c",
+            "claude",
+            "idle",
+            "sess-c",
+            &sb.project_dir
+        ),
+        make_herdr_agent(
+            "w1:p5",
+            "target_d",
+            "claude",
+            "idle",
+            "sess-d",
+            &sb.project_dir
+        )
     ]));
     // Pair BOTH desktop clients with `full` scope (`claude-desktop` = A, `deepseek-desktop` = B).
     sb.pair_claude_and_deepseek("full", "full");
@@ -2681,14 +3031,24 @@ fn fix11_redispatch_binds_current_operator_authority_across_revoke_repair_and_cl
 
     // Trigger 4 management-origin `delivery_unknown` items from Client A (`claude-desktop`).
     for pane in ["w1:p2", "w1:p3", "w1:p4", "w1:p5"] {
-        fs::write(sb.mock_state.join(format!("prompt_mode_{pane}")), "stalled_advance").unwrap();
+        fs::write(
+            sb.mock_state.join(format!("prompt_mode_{pane}")),
+            "stalled_advance",
+        )
+        .unwrap();
     }
     let mut mcp_a1 = sb.spawn_manage_mcp("claude-desktop");
     let _ = mcp_a1.initialize();
     let send_unk = |mcp: &mut McpHandle, id: u64, to: &str, body: &str| -> String {
         let resp = mcp.call_tool(id, "send_message", json!({ "to": to, "body": body }));
-        assert_eq!(resp["result"]["isError"], true, "expected delivery_unknown, got {resp}");
-        assert_eq!(resp["result"]["structuredContent"]["error"]["code"], "delivery_unknown");
+        assert_eq!(
+            resp["result"]["isError"], true,
+            "expected delivery_unknown, got {resp}"
+        );
+        assert_eq!(
+            resp["result"]["structuredContent"]["error"]["code"],
+            "delivery_unknown"
+        );
         resp["result"]["structuredContent"]["error"]["request_id"]
             .as_str()
             .unwrap()
@@ -2724,7 +3084,10 @@ fn fix11_redispatch_binds_current_operator_authority_across_revoke_repair_and_cl
             "user_confirmed": true
         }),
     );
-    assert_ne!(res_a["result"]["isError"], true, "B redispatch of id_a failed: {res_a}");
+    assert_ne!(
+        res_a["result"]["isError"], true,
+        "B redispatch of id_a failed: {res_a}"
+    );
     let retry_a_id = res_a["result"]["structuredContent"]["data"]["resolution"]["redispatched_id"]
         .as_str()
         .unwrap()
@@ -2744,7 +3107,8 @@ fn fix11_redispatch_binds_current_operator_authority_across_revoke_repair_and_cl
         let q = store.get_queue_item(&retry_a_id).unwrap().unwrap();
         assert_eq!(q.state, QueueItemState::Delivered);
         assert!(
-            q.auth_scope.starts_with("management_client:deepseek-desktop:"),
+            q.auth_scope
+                .starts_with("management_client:deepseek-desktop:"),
             "expected B auth_scope, got {}",
             q.auth_scope
         );
@@ -2758,7 +3122,11 @@ fn fix11_redispatch_binds_current_operator_authority_across_revoke_repair_and_cl
     // Case 2: B redispatches `id_b` while `target_b` has unsent draft -> B is REVOKED
     //         before claim -> B's queued redispatch IS cancelled by B's revocation (0 sends)!
     // -------------------------------------------------------------------------
-    fs::write(sb.mock_state.join("screen_w1:p3"), "› user draft blocking send\n").unwrap();
+    fs::write(
+        sb.mock_state.join("screen_w1:p3"),
+        "› user draft blocking send\n",
+    )
+    .unwrap();
     let delivs_b_before = sb.herdr_deliveries_for("w1:p3").len();
     let res_b = mcp_b.call_tool(
         21,
@@ -2770,7 +3138,10 @@ fn fix11_redispatch_binds_current_operator_authority_across_revoke_repair_and_cl
             "user_confirmed": true
         }),
     );
-    assert_ne!(res_b["result"]["isError"], true, "B redispatch of id_b failed: {res_b}");
+    assert_ne!(
+        res_b["result"]["isError"], true,
+        "B redispatch of id_b failed: {res_b}"
+    );
     let retry_b_id = res_b["result"]["structuredContent"]["data"]["resolution"]["redispatched_id"]
         .as_str()
         .unwrap()
@@ -2818,9 +3189,10 @@ fn fix11_redispatch_binds_current_operator_authority_across_revoke_repair_and_cl
         None,
     );
     assert!(pair_a2.status.success(), "re-pair A failed: {:?}", pair_a2);
-    let new_paired_at = serde_json::from_slice::<Value>(&pair_a2.stdout).unwrap()["data"]["paired_at"]
-        .as_i64()
-        .unwrap();
+    let new_paired_at =
+        serde_json::from_slice::<Value>(&pair_a2.stdout).unwrap()["data"]["paired_at"]
+            .as_i64()
+            .unwrap();
     let expected_a2_scope = format!("management_client:claude-desktop:{new_paired_at}");
 
     let mut mcp_a2 = sb.spawn_manage_mcp("claude-desktop");
@@ -2836,7 +3208,10 @@ fn fix11_redispatch_binds_current_operator_authority_across_revoke_repair_and_cl
             "user_confirmed": true
         }),
     );
-    assert_ne!(res_c["result"]["isError"], true, "A2 new-gen redispatch failed: {res_c}");
+    assert_ne!(
+        res_c["result"]["isError"], true,
+        "A2 new-gen redispatch failed: {res_c}"
+    );
     let retry_c_id = res_c["result"]["structuredContent"]["data"]["resolution"]["redispatched_id"]
         .as_str()
         .unwrap()
@@ -2885,7 +3260,8 @@ fn fix11_redispatch_binds_current_operator_authority_across_revoke_repair_and_cl
         String::from_utf8_lossy(&res_d.stdout),
         String::from_utf8_lossy(&res_d.stderr)
     );
-    let retry_d_id = serde_json::from_slice::<Value>(&res_d.stdout).unwrap()["data"]["resolution"]["redispatched_id"]
+    let retry_d_id = serde_json::from_slice::<Value>(&res_d.stdout).unwrap()["data"]["resolution"]
+        ["redispatched_id"]
         .as_str()
         .unwrap()
         .to_string();

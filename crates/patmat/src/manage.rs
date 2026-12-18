@@ -10,10 +10,10 @@ use std::collections::HashSet;
 use std::ffi::CStr;
 #[cfg(target_os = "macos")]
 use std::ffi::CString;
-#[cfg(unix)]
-use std::fs::{self, OpenOptions};
 #[cfg(not(unix))]
 use std::fs;
+#[cfg(unix)]
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -337,19 +337,18 @@ fn write_private_synced_temp(
             .with_stage("auth")
         })?;
     #[cfg(windows)]
-    let mut file = patmat::sys_windows::open_private_file_windows(
-        &tmp_path, false, true, false, true, false,
-    )
-    .map_err(|e| {
-        PatmatError::new(
-            ErrorCode::StoreFailure,
-            format!(
-                "failed to create private credential file {}: {e}",
-                tmp_path.display()
-            ),
-        )
-        .with_stage("auth")
-    })?;
+    let mut file =
+        patmat::sys_windows::open_private_file_windows(&tmp_path, false, true, false, true, false)
+            .map_err(|e| {
+                PatmatError::new(
+                    ErrorCode::StoreFailure,
+                    format!(
+                        "failed to create private credential file {}: {e}",
+                        tmp_path.display()
+                    ),
+                )
+                .with_stage("auth")
+            })?;
     if let Err(e) = file.write_all(payload).and_then(|_| file.sync_all()) {
         let _ = fs::remove_file(&tmp_path);
         return Err(PatmatError::new(
@@ -516,16 +515,16 @@ impl PreparedCredentialFile {
                 &target, true, false, false, false, false,
             );
             let mut old_file = old_file_res.map_err(|e| {
-                    let _ = fs::remove_file(&tmp_path);
-                    PatmatError::new(
-                        ErrorCode::StoreFailure,
-                        format!(
-                            "cannot open existing credential file {} for backup: {e}",
-                            target.display()
-                        ),
-                    )
-                    .with_stage("auth")
-                })?;
+                let _ = fs::remove_file(&tmp_path);
+                PatmatError::new(
+                    ErrorCode::StoreFailure,
+                    format!(
+                        "cannot open existing credential file {} for backup: {e}",
+                        target.display()
+                    ),
+                )
+                .with_stage("auth")
+            })?;
             let mut old_bytes = Vec::new();
             if let Err(e) = old_file.read_to_end(&mut old_bytes) {
                 let _ = fs::remove_file(&tmp_path);
@@ -1334,16 +1333,15 @@ pub fn read_credential_file(paths: &RuntimePaths, client_id: &str) -> Result<Str
         .custom_flags(libc::O_NOFOLLOW)
         .open(&path);
     #[cfg(windows)]
-    let file_res = patmat::sys_windows::open_private_file_windows(
-        &path, true, false, false, false, false,
-    );
+    let file_res =
+        patmat::sys_windows::open_private_file_windows(&path, true, false, false, false, false);
     let mut file = file_res.map_err(|e| {
-            PatmatError::new(
-                ErrorCode::AuthDenied,
-                format!("cannot open credential file {}: {e}", path.display()),
-            )
-            .with_stage("auth")
-        })?;
+        PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!("cannot open credential file {}: {e}", path.display()),
+        )
+        .with_stage("auth")
+    })?;
     let mut raw = String::new();
     file.read_to_string(&mut raw).map_err(|e| {
         PatmatError::new(
@@ -2996,15 +2994,16 @@ fn capture_self_executable_snapshot() -> Result<SelfExecutableSnapshot, PatmatEr
     }
     #[cfg(windows)]
     {
-        let inspected =
-            patmat_core::windows_file_identity::inspect_regular_file_identity(&canonical_executable)
-                .map_err(|e| {
-                    PatmatError::new(
-                        ErrorCode::AuthDenied,
-                        format!("cannot verify daemon executable identity: {e}"),
-                    )
-                    .with_stage("auth")
-                })?;
+        let inspected = patmat_core::windows_file_identity::inspect_regular_file_identity(
+            &canonical_executable,
+        )
+        .map_err(|e| {
+            PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!("cannot verify daemon executable identity: {e}"),
+            )
+            .with_stage("auth")
+        })?;
         Ok(SelfExecutableSnapshot {
             canonical_executable,
             identity: inspected.identity,
@@ -9865,7 +9864,10 @@ mod windows_credential_removal_tests {
         assert!(!tok_path.exists());
         assert!(backup_path.exists());
         rem_rollback.try_restore().unwrap();
-        assert_eq!(read_credential_file(&paths, "claude-desktop").unwrap(), tok_hex);
+        assert_eq!(
+            read_credential_file(&paths, "claude-desktop").unwrap(),
+            tok_hex
+        );
         assert!(!backup_path.exists());
 
         // 2. Normal revoke -> commit cleans up staged backup cleanly.

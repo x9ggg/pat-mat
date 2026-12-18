@@ -4348,7 +4348,10 @@ fn seed_spawn_relation_in_store(
     now_ms: i64,
 ) {
     let store = patmat_store::Store::open(state_dir, now_ms).expect("open store");
-    let op_id = format!("op_seed_{}", &child_instance_id[2..child_instance_id.len().min(18)]);
+    let op_id = format!(
+        "op_seed_{}",
+        &child_instance_id[2..child_instance_id.len().min(18)]
+    );
     store
         .connection()
         .execute(
@@ -4906,7 +4909,12 @@ fn phase3_issue35_ac1_cross_session_discovery_reconnect_outage_and_peer_isolatio
     assert_eq!(sb.deliveries().last().unwrap()["socket"], sock_b);
 
     let to_alpha_inst = sb.run_with_stdin(
-        &["manage", "ask", &format!("instance:{alpha_db_id}"), "--json"],
+        &[
+            "manage",
+            "ask",
+            &format!("instance:{alpha_db_id}"),
+            "--json",
+        ],
         &[],
         "alpha instance only",
     );
@@ -4951,8 +4959,17 @@ fn phase3_issue35_ac1_cross_session_discovery_reconnect_outage_and_peer_isolatio
     assert!(outage_out.status.success());
     let outage: Value = serde_json::from_slice(&outage_out.stdout).unwrap();
     assert_eq!(outage["data"]["discovery_complete"], false);
-    assert_eq!(outage["data"]["unavailable_sessions"].as_array().unwrap().len(), 1);
-    assert_eq!(outage["data"]["unavailable_sessions"][0]["session_name"], "beta");
+    assert_eq!(
+        outage["data"]["unavailable_sessions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        outage["data"]["unavailable_sessions"][0]["session_name"],
+        "beta"
+    );
 
     let outage_sessions = outage["data"]["sessions"].as_array().unwrap();
     let out_alpha = outage_sessions
@@ -4963,10 +4980,7 @@ fn phase3_issue35_ac1_cross_session_discovery_reconnect_outage_and_peer_isolatio
         .iter()
         .find(|s| s["session_name"] == "beta")
         .unwrap();
-    let out_hc = outage_sessions
-        .iter()
-        .find(|s| s["host"] == "hc")
-        .unwrap();
+    let out_hc = outage_sessions.iter().find(|s| s["host"] == "hc").unwrap();
     assert_eq!(out_alpha["status"], "live");
     assert_eq!(out_alpha["agents"].as_array().unwrap().len(), 3);
     assert_eq!(out_hc["status"], "live");
@@ -4975,7 +4989,11 @@ fn phase3_issue35_ac1_cross_session_discovery_reconnect_outage_and_peer_isolatio
     assert_eq!(out_beta["agents"].as_array().unwrap().len(), 0);
     let last_known = out_beta["last_known_agents"].as_array().unwrap();
     assert_eq!(last_known.len(), 3);
-    assert!(last_known.iter().all(|a| a["reachability"] == "unreachable"));
+    assert!(
+        last_known
+            .iter()
+            .all(|a| a["reachability"] == "unreachable")
+    );
 
     // Verify directly in SQLite that none of beta's instances were marked ended during outage!
     {
@@ -5237,7 +5255,8 @@ fn phase3_claude_disclaimer_chain(
         patmat::desktop::SigningPolicy::AppleGenericDeveloperId,
         false,
     );
-    let helper = desktop_common::mock_process_node_with_role(0, 0, 0, disclaimer_exe, true, sig, role);
+    let helper =
+        desktop_common::mock_process_node_with_role(0, 0, 0, disclaimer_exe, true, sig, role);
     desktop_common::mock_helper_launch_chain(
         &canonical_app,
         patmat::desktop::claude::EXPECTED_BUNDLE_ID,
@@ -5297,12 +5316,10 @@ fn phase3_issue35_ac2_shared_auth_legacy_upgrade_and_ambiguous_provenance() {
     );
     let pair_claude: Value = serde_json::from_slice(&pair_claude_out.stdout).unwrap();
     assert_eq!(pair_claude["data"]["management_scope"], "legacy_basic");
-    let claude_cred = fs::read_to_string(
-        pair_claude["data"]["credential_path"].as_str().unwrap(),
-    )
-    .unwrap()
-    .trim()
-    .to_string();
+    let claude_cred = fs::read_to_string(pair_claude["data"]["credential_path"].as_str().unwrap())
+        .unwrap()
+        .trim()
+        .to_string();
 
     let pair_deepseek_out = sb.pair_desktop("deepseek-desktop", &deepseek_app);
     assert!(
@@ -5312,12 +5329,11 @@ fn phase3_issue35_ac2_shared_auth_legacy_upgrade_and_ambiguous_provenance() {
     );
     let pair_deepseek: Value = serde_json::from_slice(&pair_deepseek_out.stdout).unwrap();
     assert_eq!(pair_deepseek["data"]["management_scope"], "legacy_basic");
-    let deepseek_cred = fs::read_to_string(
-        pair_deepseek["data"]["credential_path"].as_str().unwrap(),
-    )
-    .unwrap()
-    .trim()
-    .to_string();
+    let deepseek_cred =
+        fs::read_to_string(pair_deepseek["data"]["credential_path"].as_str().unwrap())
+            .unwrap()
+            .trim()
+            .to_string();
 
     // Open a live MCP process + raw IPC session for `claude-desktop` under `legacy_basic`.
     let mut claude_mcp_pre = sb.spawn_manage_mcp("claude-desktop", &[]);
@@ -5339,7 +5355,10 @@ fn phase3_issue35_ac2_shared_auth_legacy_upgrade_and_ambiguous_provenance() {
             "credential": claude_cred,
         }),
     );
-    assert!(auth_pre.error.is_none(), "pre-upgrade auth failed: {auth_pre:?}");
+    assert!(
+        auth_pre.error.is_none(),
+        "pre-upgrade auth failed: {auth_pre:?}"
+    );
     let pre_res = auth_pre.result.unwrap();
     assert_eq!(pre_res["management_scope"], "legacy_basic");
     assert!(!pre_res["provenance_ambiguous"].as_bool().unwrap_or(false));
@@ -5362,7 +5381,10 @@ fn phase3_issue35_ac2_shared_auth_legacy_upgrade_and_ambiguous_provenance() {
                 "targets_subagent": false,
             }),
         );
-        assert!(r.error.is_none(), "legacy baseline op {ok_op} must pass: {r:?}");
+        assert!(
+            r.error.is_none(),
+            "legacy baseline op {ok_op} must pass: {r:?}"
+        );
     }
     // Legacy scope rejects ask_agent to sub-agent AND all newly added Phase 3 ops.
     let sub_chk = ipc_claude_pre.call(
@@ -5425,7 +5447,11 @@ fn phase3_issue35_ac2_shared_auth_legacy_upgrade_and_ambiguous_provenance() {
 
     // 2. Explicitly upgrade ONLY `claude-desktop`: pre-upgrade connections are disconnected &
     //    rejected, `deepseek-desktop` remains `legacy_basic`!
-    let upg_claude = sb.run_cmd(&["manage", "upgrade", "claude-desktop", "--json"], &[], None);
+    let upg_claude = sb.run_cmd(
+        &["manage", "upgrade", "claude-desktop", "--json"],
+        &[],
+        None,
+    );
     assert!(
         upg_claude.status.success(),
         "manage upgrade claude-desktop failed: {}",
@@ -5434,7 +5460,12 @@ fn phase3_issue35_ac2_shared_auth_legacy_upgrade_and_ambiguous_provenance() {
     let upg_doc: Value = serde_json::from_slice(&upg_claude.stdout).unwrap();
     assert_eq!(upg_doc["data"]["previous_scope"], "legacy_basic");
     assert_eq!(upg_doc["data"]["management_scope"], "full");
-    assert!(upg_doc["data"]["disconnected_connections"].as_u64().unwrap() >= 2);
+    assert!(
+        upg_doc["data"]["disconnected_connections"]
+            .as_u64()
+            .unwrap()
+            >= 2
+    );
 
     // Pre-upgrade MCP process MUST now fail closed on BOTH 1st AND subsequent `tools/list` /
     // direct `tools/call` calls — NEVER clearing `mgmt_session`, reconnecting, or escalating to
@@ -5456,8 +5487,7 @@ fn phase3_issue35_ac2_shared_auth_legacy_upgrade_and_ambiguous_provenance() {
     let stale_call_2 = claude_mcp_pre.call_tool(6, "list_agents", json!({}), None);
     assert_eq!(stale_call_2["result"]["isError"], true);
     assert_eq!(
-        stale_call_2["result"]["structuredContent"]["error"]["code"],
-        "credential_revoked",
+        stale_call_2["result"]["structuredContent"]["error"]["code"], "credential_revoked",
         "pre-upgrade MCP must stay rejected on 2nd tools/call: {stale_call_2}"
     );
     // 2nd `tools/call` attempting an upgraded Phase 3 tool MUST still be rejected (`-32602`).
@@ -5592,7 +5622,11 @@ fn phase3_issue35_ac2_shared_auth_legacy_upgrade_and_ambiguous_provenance() {
         .result
         .unwrap();
     assert_eq!(claude_post_auth_res["management_scope"], "full");
-    assert!(!claude_post_auth_res["provenance_ambiguous"].as_bool().unwrap_or(false));
+    assert!(
+        !claude_post_auth_res["provenance_ambiguous"]
+            .as_bool()
+            .unwrap_or(false)
+    );
     let claude_post_auth = json!({
         "kind": "desktop",
         "client_id": "claude-desktop",
@@ -5606,7 +5640,13 @@ fn phase3_issue35_ac2_shared_auth_legacy_upgrade_and_ambiguous_provenance() {
         serde_json::to_string(&json!({ "mode": "deny" })).unwrap(),
     )
     .unwrap();
-    for p3_op in ["close_agent", "send_message", "answer_dialog", "start_agent", "peek_agent"] {
+    for p3_op in [
+        "close_agent",
+        "send_message",
+        "answer_dialog",
+        "start_agent",
+        "peek_agent",
+    ] {
         let r = ipc_claude_post.call(
             "manage_authorize",
             json!({
@@ -5627,7 +5667,11 @@ fn phase3_issue35_ac2_shared_auth_legacy_upgrade_and_ambiguous_provenance() {
     //    - Baseline 3 ops (Main Agents only) still work with NO extra local confirmation.
     //    - Sensitive Phase 3 ops trigger independent local user confirmation; cancel (`deny`)
     //      rejects with `auth_denied` and causes ZERO side effects; `approve` succeeds!
-    let upg_ds = sb.run_cmd(&["manage", "upgrade", "deepseek-desktop", "--json"], &[], None);
+    let upg_ds = sb.run_cmd(
+        &["manage", "upgrade", "deepseek-desktop", "--json"],
+        &[],
+        None,
+    );
     assert!(upg_ds.status.success());
 
     let mut ipc_ds = RawIpc::connect(sb.socket_path(), ClientKind::ManageMcp);
@@ -5672,7 +5716,13 @@ fn phase3_issue35_ac2_shared_auth_legacy_upgrade_and_ambiguous_provenance() {
     // Cancel sensitive Phase 3 ops (`test_sensitive_auth_policy.json` = deny) -> `auth_denied` +
     // zero deliveries!
     let delivs_before_cancel = sb.deliveries().len();
-    for sens_op in ["close_agent", "answer_dialog", "send_message", "interrupt_agent", "start_agent"] {
+    for sens_op in [
+        "close_agent",
+        "answer_dialog",
+        "send_message",
+        "interrupt_agent",
+        "start_agent",
+    ] {
         let r = ipc_ds.call(
             "manage_authorize",
             json!({
@@ -5848,7 +5898,11 @@ fn phase3_issue35_ac2_shared_auth_legacy_upgrade_and_ambiguous_provenance() {
             None,
         );
         assert!(re_pair.status.success());
-        let re_upg = sb.run_cmd(&["manage", "upgrade", "claude-desktop", "--json"], &[], None);
+        let re_upg = sb.run_cmd(
+            &["manage", "upgrade", "claude-desktop", "--json"],
+            &[],
+            None,
+        );
         assert!(re_upg.status.success());
         // Already-open revoked MCP process MUST STILL return `[]` and reject 2nd calls!
         assert_eq!(
@@ -5910,7 +5964,10 @@ fn phase3_issue35_ac3_cli_session_binding_clock_polling_and_non_inheritance() {
     let no_tty_status_doc: Value = serde_json::from_slice(&no_tty_status.stdout).unwrap();
     assert_eq!(no_tty_status_doc["data"]["active"], false);
     assert_eq!(no_tty_status_doc["data"]["binding_available"], false);
-    assert_eq!(no_tty_status_doc["data"]["status_reason"], "binding_unavailable");
+    assert_eq!(
+        no_tty_status_doc["data"]["status_reason"],
+        "binding_unavailable"
+    );
 
     let no_tty_who = run_detached(&["manage", "who", "--json"]);
     assert!(
@@ -5928,7 +5985,10 @@ fn phase3_issue35_ac3_cli_session_binding_clock_polling_and_non_inheritance() {
     let mut shell_a = pty_a.spawn_shell(&sb, &[]);
 
     let (rc, out, err) = shell_a.run_sh("\"$PATMAT_BIN\" manage session start --json");
-    assert_eq!(rc, 0, "session start in PTY A failed: stdout={out} stderr={err}");
+    assert_eq!(
+        rc, 0,
+        "session start in PTY A failed: stdout={out} stderr={err}"
+    );
     let start_doc: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(start_doc["data"]["active"], true);
     assert_eq!(start_doc["data"]["bound_pid"], shell_a.pid());
@@ -5942,7 +6002,10 @@ fn phase3_issue35_ac3_cli_session_binding_clock_polling_and_non_inheritance() {
     assert_eq!(start_doc["data"]["created_at_ms"], 1_000_000);
     assert_eq!(start_doc["data"]["last_activity_ms"], 1_000_000);
     assert_eq!(start_doc["data"]["idle_timeout_ms"], 900_000);
-    let session_id = start_doc["data"]["session_id"].as_str().unwrap().to_string();
+    let session_id = start_doc["data"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // Flip per-operation auth policy to `deny`: any operation that tries to fall back to Touch ID
     // will now FAIL with `auth_denied`, proving bound-session reuse vs non-inheritance!
@@ -5950,7 +6013,10 @@ fn phase3_issue35_ac3_cli_session_binding_clock_polling_and_non_inheritance() {
 
     // 2. Same invoking CLI instance (Shell A) reuses its bound session seamlessly.
     let (rc, out, err) = shell_a.run_sh("\"$PATMAT_BIN\" manage who --json");
-    assert_eq!(rc, 0, "same shell must reuse bound CLI session: stdout={out} stderr={err}");
+    assert_eq!(
+        rc, 0,
+        "same shell must reuse bound CLI session: stdout={out} stderr={err}"
+    );
     let who_a: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(who_a["ok"], true);
 
@@ -5967,7 +6033,10 @@ fn phase3_issue35_ac3_cli_session_binding_clock_polling_and_non_inheritance() {
     let pty_b = PtyPair::open();
     let mut shell_b = pty_b.spawn_shell(&sb, &[("PATMAT_MANAGE_SESSION", session_id.as_str())]);
     let (rc, out, _err) = shell_b.run_sh("\"$PATMAT_BIN\" manage who --json");
-    assert_ne!(rc, 0, "copied env in PTY B MUST NOT inherit CLI session: {out}");
+    assert_ne!(
+        rc, 0,
+        "copied env in PTY B MUST NOT inherit CLI session: {out}"
+    );
     let copy_doc: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(copy_doc["error"]["code"], "auth_denied");
     shell_b.exit_and_wait();
@@ -6027,7 +6096,10 @@ fn phase3_issue35_ac3_cli_session_binding_clock_polling_and_non_inheritance() {
     //    `who --poll`, `connections --poll`) MUST NOT extend idle timer; 15m idle expires session!
     set_test_clock(&sb.state_dir, 1_600_000); // +10m
     let (rc, out, err) = shell_a.run_sh("\"$PATMAT_BIN\" manage who --json");
-    assert_eq!(rc, 0, "active who at +10m failed: stdout={out} stderr={err}");
+    assert_eq!(
+        rc, 0,
+        "active who at +10m failed: stdout={out} stderr={err}"
+    );
 
     set_test_clock(&sb.state_dir, 1_600_000 + 14 * 60 * 1000); // +14m after last active op
     let (rc, out, _) = shell_a.run_sh("\"$PATMAT_BIN\" manage session status --json");
@@ -6038,9 +6110,15 @@ fn phase3_issue35_ac3_cli_session_binding_clock_polling_and_non_inheritance() {
     assert_eq!(st_14m["data"]["idle_remaining_ms"], 60_000);
 
     let (rc, out, err) = shell_a.run_sh("\"$PATMAT_BIN\" manage who --poll --json");
-    assert_eq!(rc, 0, "passive who --poll failed: stdout={out} stderr={err}");
+    assert_eq!(
+        rc, 0,
+        "passive who --poll failed: stdout={out} stderr={err}"
+    );
     let (rc, out, err) = shell_a.run_sh("\"$PATMAT_BIN\" manage connections --poll --json");
-    assert_eq!(rc, 0, "passive connections --poll failed: stdout={out} stderr={err}");
+    assert_eq!(
+        rc, 0,
+        "passive connections --poll failed: stdout={out} stderr={err}"
+    );
 
     let (rc, out, _) = shell_a.run_sh("\"$PATMAT_BIN\" manage session status --json");
     assert_eq!(rc, 0);
@@ -6106,7 +6184,10 @@ fn phase3_issue35_ac3_cli_session_binding_clock_polling_and_non_inheritance() {
     assert_eq!(reopen_st["data"]["bound_tty"], old_tty);
 
     let (rc, out, _) = shell_c.run_sh("\"$PATMAT_BIN\" manage who --json");
-    assert_ne!(rc, 0, "reopened shell on same TTY MUST NOT inherit session: {out}");
+    assert_ne!(
+        rc, 0,
+        "reopened shell on same TTY MUST NOT inherit session: {out}"
+    );
     assert_eq!(
         serde_json::from_str::<Value>(&out).unwrap()["error"]["code"],
         "auth_denied"
@@ -6138,7 +6219,10 @@ fn phase3_issue35_ac3_cli_session_binding_clock_polling_and_non_inheritance() {
         "HERDR_ENV=1 HERDR_PANE_ID=w1:p2 HERDR_SOCKET_PATH='{}' \"$PATMAT_BIN\" manage session start --json",
         sock_a
     ));
-    assert_ne!(rc_sub, 0, "sub-agent must not open CLI management session: {out_sub}");
+    assert_ne!(
+        rc_sub, 0,
+        "sub-agent must not open CLI management session: {out_sub}"
+    );
     assert_eq!(
         serde_json::from_str::<Value>(&out_sub).unwrap()["error"]["code"],
         "not_authorized"
@@ -6165,7 +6249,10 @@ fn phase3_issue35_ac3_cli_session_binding_clock_polling_and_non_inheritance() {
         // Step 2 fail-closed checks on `shell_c` (ordinary non-subagent PTY shell):
         for (label, env_prefix) in [
             ("stripped HERDR_PANE_ID", "HERDR_ENV=1"),
-            ("stripped HC_TERMINAL_ID with HC_TERMINAL_SOCKET", "HC_TERMINAL_SOCKET=/tmp/fake.sock"),
+            (
+                "stripped HC_TERMINAL_ID with HC_TERMINAL_SOCKET",
+                "HC_TERMINAL_SOCKET=/tmp/fake.sock",
+            ),
             ("bogus HC_TERMINAL_ID", "HC_TERMINAL_ID=t_nonexistent_999"),
         ] {
             let (rc_fc, out_fc, _) = shell_c.run_sh(&format!(
@@ -6597,7 +6684,12 @@ fn phase3_issue35_ac4_four_desktop_clients_plan_isolation_and_zero_credentials()
     }
 
     // Strictly read-only: every config file and symlink must remain byte-for-byte untouched.
-    assert!(fs::symlink_metadata(&agy_entry_link).unwrap().file_type().is_symlink());
+    assert!(
+        fs::symlink_metadata(&agy_entry_link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
     assert_eq!(fs::read_to_string(&agy_real_target).unwrap(), agy_orig);
     assert_eq!(fs::read_to_string(&codex_cfg).unwrap(), codex_orig);
     assert_eq!(fs::read_to_string(&claude_cfg).unwrap(), claude_orig);
@@ -6751,12 +6843,8 @@ fn issue48_all_management_capabilities_and_sessions_forbidden_via_relay_loopback
                 now + 30_000,
                 params.clone(),
             );
-            let resp = relay_http::send_relay_envelope(
-                &sb.state_dir,
-                &env,
-                false,
-                Duration::from_secs(3),
-            );
+            let resp =
+                relay_http::send_relay_envelope(&sb.state_dir, &env, false, Duration::from_secs(3));
             let code = resp.response["error"]["data"]["code"]
                 .as_str()
                 .unwrap_or("");
@@ -6785,12 +6873,8 @@ fn issue48_all_management_capabilities_and_sessions_forbidden_via_relay_loopback
             now + 30_000,
             op_check_params.clone(),
         );
-        let op_resp = relay_http::send_relay_envelope(
-            &sb.state_dir,
-            &op_env,
-            false,
-            Duration::from_secs(3),
-        );
+        let op_resp =
+            relay_http::send_relay_envelope(&sb.state_dir, &op_env, false, Duration::from_secs(3));
         assert_eq!(
             op_resp.response["error"]["data"]["code"], "not_authorized",
             "manage_authorize OperationCheck({cap}) MUST be denied via relay: {op_resp:?}"
@@ -7032,7 +7116,10 @@ fn issue48_all_management_capabilities_and_sessions_forbidden_via_relay_loopback
         false,
         Duration::from_secs(3),
     );
-    assert_eq!(spoof_resp.response["error"]["data"]["code"], "not_authorized");
+    assert_eq!(
+        spoof_resp.response["error"]["data"]["code"],
+        "not_authorized"
+    );
 }
 
 #[test]
@@ -7045,7 +7132,11 @@ fn issue48_loopback_http_security_bind_origin_token_size_and_shared_auth() {
             &sb.state_dir,
             &format!("[network]\nenabled = true\nlisten = \"{bad_listen}\"\n"),
         );
-        assert!(sb.run_no_stdin(&["daemon", "start", "--json"], &[]).status.success());
+        assert!(
+            sb.run_no_stdin(&["daemon", "start", "--json"], &[])
+                .status
+                .success()
+        );
         let st = sb.daemon_status();
         assert!(
             st["data"]["loopback_listen_addr"].is_null(),
@@ -7065,23 +7156,38 @@ fn issue48_loopback_http_security_bind_origin_token_size_and_shared_auth() {
         &sb.state_dir,
         "[network]\nenabled = true\nlisten = \"127.0.0.1:0\"\nmax_body_bytes = 2048\n",
     );
-    assert!(sb.run_no_stdin(&["daemon", "start", "--json"], &[]).status.success());
+    assert!(
+        sb.run_no_stdin(&["daemon", "start", "--json"], &[])
+            .status
+            .success()
+    );
 
     let runtime_dir = sb.socket_path.parent().unwrap();
     let token_path = runtime_dir.join("loopback.token");
     let addr_path = runtime_dir.join("loopback.addr");
     assert_eq!(
-        fs::symlink_metadata(&token_path).unwrap().permissions().mode() & 0o777,
+        fs::symlink_metadata(&token_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
         0o600
     );
     assert_eq!(
-        fs::symlink_metadata(&addr_path).unwrap().permissions().mode() & 0o777,
+        fs::symlink_metadata(&addr_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
         0o600
     );
     let token = fs::read_to_string(&token_path).unwrap().trim().to_string();
     assert_eq!(token.len(), 64);
     let addr = fs::read_to_string(&addr_path).unwrap().trim().to_string();
-    assert!(addr.starts_with("127.0.0.1:"), "expected loopback addr, got {addr}");
+    assert!(
+        addr.starts_with("127.0.0.1:"),
+        "expected loopback addr, got {addr}"
+    );
     let st = sb.daemon_status();
     assert_eq!(st["data"]["loopback_listen_addr"], addr);
 
@@ -7155,7 +7261,10 @@ fn issue48_loopback_http_security_bind_origin_token_size_and_shared_auth() {
         &forged_caller_body,
         None,
     );
-    assert_eq!(forged_status, 403, "forged caller on loopback must fail: {forged_json}");
+    assert_eq!(
+        forged_status, 403,
+        "forged caller on loopback must fail: {forged_json}"
+    );
     assert_eq!(forged_json["error"]["data"]["code"], "identity_unverified");
 
     // 2c. Missing or wrong bearer token -> 401; token in query string -> rejected!
@@ -7251,7 +7360,10 @@ fn issue48_loopback_http_security_bind_origin_token_size_and_shared_auth() {
         "{}",
         Some(4096),
     );
-    assert_eq!(st_big, 413, "oversized Content-Length must return 413: {big_json}");
+    assert_eq!(
+        st_big, 413,
+        "oversized Content-Length must return 413: {big_json}"
+    );
     assert_eq!(big_json["error"]["data"]["code"], "message_too_large");
 
     // 2g. Transfer-Encoding: chunked rejected -> 400; GET -> 405; wrong path -> 404.
@@ -7288,9 +7400,19 @@ fn issue48_loopback_http_security_bind_origin_token_size_and_shared_auth() {
     assert_eq!(st_404, 404);
 
     // 2h. Daemon shutdown cleans up ephemeral `loopback.token` and `loopback.addr`!
-    assert!(sb.run_no_stdin(&["daemon", "stop", "--json"], &[]).status.success());
-    assert!(!token_path.exists(), "loopback.token must be deleted on daemon stop");
-    assert!(!addr_path.exists(), "loopback.addr must be deleted on daemon stop");
+    assert!(
+        sb.run_no_stdin(&["daemon", "stop", "--json"], &[])
+            .status
+            .success()
+    );
+    assert!(
+        !token_path.exists(),
+        "loopback.token must be deleted on daemon stop"
+    );
+    assert!(
+        !addr_path.exists(),
+        "loopback.addr must be deleted on daemon stop"
+    );
 }
 
 #[test]
@@ -7331,7 +7453,11 @@ fn issue48_redacted_diagnostic_logs_contain_zero_secrets_bodies_or_screens() {
             "max_body_bytes = 4096\n"
         ),
     );
-    assert!(sb.run_no_stdin(&["daemon", "start", "--json"], &[]).status.success());
+    assert!(
+        sb.run_no_stdin(&["daemon", "start", "--json"], &[])
+            .status
+            .success()
+    );
 
     let runtime_dir = sb.socket_path.parent().unwrap();
     let relay_desc = relay_http::read_relay_descriptor(&sb.state_dir);
@@ -7640,18 +7766,34 @@ fn issue40_ac3_ac4_cancel_task_auth_revocation_vs_disconnect_dual_entry_and_both
 
     // Pair all 3 desktop clients; upgrade `codex-desktop` and `deepseek-desktop` to `full`,
     // keeping `claude-desktop` initially at `legacy_basic` to prove legacy rejection!
-    assert!(sb.pair_desktop("claude-desktop", &claude_app).status.success());
-    assert!(sb.pair_desktop("codex-desktop", &codex_app).status.success());
-    assert!(sb.pair_desktop("deepseek-desktop", &deepseek_app).status.success());
+    assert!(
+        sb.pair_desktop("claude-desktop", &claude_app)
+            .status
+            .success()
+    );
+    assert!(
+        sb.pair_desktop("codex-desktop", &codex_app)
+            .status
+            .success()
+    );
+    assert!(
+        sb.pair_desktop("deepseek-desktop", &deepseek_app)
+            .status
+            .success()
+    );
     assert!(
         sb.run_cmd(&["manage", "upgrade", "codex-desktop", "--json"], &[], None)
             .status
             .success()
     );
     assert!(
-        sb.run_cmd(&["manage", "upgrade", "deepseek-desktop", "--json"], &[], None)
-            .status
-            .success()
+        sb.run_cmd(
+            &["manage", "upgrade", "deepseek-desktop", "--json"],
+            &[],
+            None
+        )
+        .status
+        .success()
     );
 
     let sock_a = hosts.herdr_alpha_socket.clone();
@@ -7686,7 +7828,14 @@ fn issue40_ac3_ac4_cancel_task_auth_revocation_vs_disconnect_dual_entry_and_both
         .to_string();
 
     let cli_q_out = sb.run_cmd(
-        &["manage", "ask", "herdr/alpha/db", "-s", "CliQueued", "--json"],
+        &[
+            "manage",
+            "ask",
+            "herdr/alpha/db",
+            "-s",
+            "CliQueued",
+            "--json",
+        ],
         &[],
         Some("CLI_QUEUED_BODY"),
     );
@@ -7720,8 +7869,7 @@ fn issue40_ac3_ac4_cancel_task_auth_revocation_vs_disconnect_dual_entry_and_both
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
         assert_eq!(legacy_tools, vec!["list_agents", "ask_agent", "get_result"]);
-        let legacy_call =
-            legacy_mcp.call_tool(3, "cancel_task", json!({ "id": peer_q_id }), None);
+        let legacy_call = legacy_mcp.call_tool(3, "cancel_task", json!({ "id": peer_q_id }), None);
         assert_eq!(legacy_call["error"]["code"], -32602);
         assert_eq!(
             Store::open_readonly(sb.state_dir())
@@ -7767,7 +7915,10 @@ fn issue40_ac3_ac4_cancel_task_auth_revocation_vs_disconnect_dual_entry_and_both
         )
         .unwrap();
         let approved = ds_mcp.call_tool(3, "cancel_task", json!({ "id": peer_q_id }), None);
-        assert_eq!(approved["result"]["isError"], false, "approved deepseek cancel failed: {approved}");
+        assert_eq!(
+            approved["result"]["isError"], false,
+            "approved deepseek cancel failed: {approved}"
+        );
         assert_eq!(
             approved["result"]["structuredContent"]["data"]["queue_state"],
             "cancelled"
@@ -7807,9 +7958,13 @@ fn issue40_ac3_ac4_cancel_task_auth_revocation_vs_disconnect_dual_entry_and_both
     //    revoke commit fault rolls back cleanly, real revoke cancels ONLY `claude-desktop`'s
     //    queued items (waking waiters with `credential_revoked`), and re-pair NEVER resurrects!
     assert!(
-        sb.run_cmd(&["manage", "upgrade", "claude-desktop", "--json"], &[], None)
-            .status
-            .success()
+        sb.run_cmd(
+            &["manage", "upgrade", "claude-desktop", "--json"],
+            &[],
+            None
+        )
+        .status
+        .success()
     );
 
     let cd_q1_id = {
@@ -7825,7 +7980,10 @@ fn issue40_ac3_ac4_cancel_task_auth_revocation_vs_disconnect_dual_entry_and_both
             }),
             None,
         );
-        assert_eq!(r["result"]["isError"], false, "claude ask_agent failed: {r}");
+        assert_eq!(
+            r["result"]["isError"], false,
+            "claude ask_agent failed: {r}"
+        );
         let id = r["result"]["structuredContent"]["data"]["id"]
             .as_str()
             .unwrap()
@@ -8006,11 +8164,19 @@ fn issue40_ac3_ac4_cancel_task_auth_revocation_vs_disconnect_dual_entry_and_both
     }
 
     // Re-pair + upgrade `claude-desktop` -> MUST NEVER resurrect `cd_q1_id`!
-    assert!(sb.pair_desktop("claude-desktop", &claude_app).status.success());
     assert!(
-        sb.run_cmd(&["manage", "upgrade", "claude-desktop", "--json"], &[], None)
+        sb.pair_desktop("claude-desktop", &claude_app)
             .status
             .success()
+    );
+    assert!(
+        sb.run_cmd(
+            &["manage", "upgrade", "claude-desktop", "--json"],
+            &[],
+            None
+        )
+        .status
+        .success()
     );
     assert_eq!(
         Store::open_readonly(sb.state_dir())
@@ -8130,11 +8296,19 @@ fn issue40_ac3_ac4_cancel_task_auth_revocation_vs_disconnect_dual_entry_and_both
     //      the completed reply!
     //    - Also verify `patmat manage cancel <running_id>` refuses with `cannot_cancel` guiding to
     //      `interrupt_agent`!
-    assert!(sb.pair_desktop("claude-desktop", &claude_app).status.success());
     assert!(
-        sb.run_cmd(&["manage", "upgrade", "claude-desktop", "--json"], &[], None)
+        sb.pair_desktop("claude-desktop", &claude_app)
             .status
             .success()
+    );
+    assert!(
+        sb.run_cmd(
+            &["manage", "upgrade", "claude-desktop", "--json"],
+            &[],
+            None
+        )
+        .status
+        .success()
     );
     let hold_path = sb.mock_state().join("deliver_hold_w1:p2");
     let entered_path = sb.mock_state().join("deliver_entered_w1:p2");
@@ -8199,7 +8373,10 @@ fn issue40_ac3_ac4_cancel_task_auth_revocation_vs_disconnect_dual_entry_and_both
     assert_eq!(rev_sbr.status.code(), Some(0));
     let rev_sbr_j: Value = serde_json::from_slice(&rev_sbr.stdout).unwrap();
     assert_eq!(rev_sbr_j["data"]["cancelled_tasks"], 1);
-    assert_eq!(rev_sbr_j["data"]["cancelled_task_ids"], json!([cd_behind_id]));
+    assert_eq!(
+        rev_sbr_j["data"]["cancelled_task_ids"],
+        json!([cd_behind_id])
+    );
 
     // Release in-flight hold + `qa` draft: ONLY `cd_inflight_id` completes delivery!
     let _ = fs::remove_file(&hold_path);
@@ -8227,9 +8404,7 @@ fn issue40_ac3_ac4_cancel_task_auth_revocation_vs_disconnect_dual_entry_and_both
         "only in-flight item delivers; cancelled unstarted item MUST NOT deliver"
     );
     assert!(
-        sbr_delivs
-            .last()
-            .unwrap()["text"]
+        sbr_delivs.last().unwrap()["text"]
             .as_str()
             .unwrap()
             .contains("INFLIGHT_CONTINUES_AFTER_REVOKE")
@@ -8274,7 +8449,10 @@ fn issue40_ac3_ac4_cancel_task_auth_revocation_vs_disconnect_dual_entry_and_both
             json!({ "id": cd_inflight_id, "wait_seconds": 0 }),
             None,
         );
-        assert_eq!(cx_res["result"]["isError"], false, "codex get_result failed: {cx_res}");
+        assert_eq!(
+            cx_res["result"]["isError"], false,
+            "codex get_result failed: {cx_res}"
+        );
         assert_eq!(
             cx_res["result"]["structuredContent"]["data"]["reply"]["body"],
             "INFLIGHT_WORK_COMPLETED_OK"
@@ -8384,7 +8562,7 @@ fn issue40_ac3_ac4_cancel_task_auth_revocation_vs_disconnect_dual_entry_and_both
 
 #[test]
 fn fix12_4_management_initiator_attribution_matches_conversation_across_reconnect_without_tightening_reads()
-{
+ {
     use patmat::desktop::codex as cdx;
     use patmat_store::Store;
 
@@ -8441,7 +8619,11 @@ fn fix12_4_management_initiator_attribution_matches_conversation_across_reconnec
         &sb.patmat_bin(),
     );
     sb.set_mock_chains(&[("codex-desktop", codex_chain)]);
-    assert!(sb.pair_desktop("codex-desktop", &codex_app).status.success());
+    assert!(
+        sb.pair_desktop("codex-desktop", &codex_app)
+            .status
+            .success()
+    );
     assert!(
         sb.run_cmd(&["manage", "upgrade", "codex-desktop", "--json"], &[], None)
             .status
@@ -8461,11 +8643,20 @@ fn fix12_4_management_initiator_attribution_matches_conversation_across_reconnec
         }),
         Some(json!({ "x-codex-turn-metadata": { "thread_id": "thread-alpha" } })),
     );
-    assert_eq!(ask_resp["result"]["isError"], false, "ask failed: {ask_resp}");
+    assert_eq!(
+        ask_resp["result"]["isError"], false,
+        "ask failed: {ask_resp}"
+    );
     let ask_data = &ask_resp["result"]["structuredContent"]["data"];
     let ask_id = ask_data["id"].as_str().unwrap().to_string();
-    let orig_conn_id = ask_data["from"]["connection_id"].as_str().unwrap().to_string();
-    let orig_conv_id = ask_data["from"]["conversation_id"].as_str().unwrap().to_string();
+    let orig_conn_id = ask_data["from"]["connection_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let orig_conv_id = ask_data["from"]["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // Target `db` commits a positive explicit answer.
     let db_env = [
@@ -8492,14 +8683,22 @@ fn fix12_4_management_initiator_attribution_matches_conversation_across_reconnec
         json!({ "id": ask_id, "wait_seconds": 0 }),
         Some(json!({ "x-codex-turn-metadata": { "thread_id": "thread-beta" } })),
     );
-    assert_eq!(other_conv_res["result"]["isError"], false, "got {other_conv_res}");
+    assert_eq!(
+        other_conv_res["result"]["isError"], false,
+        "got {other_conv_res}"
+    );
     assert_eq!(
         other_conv_res["result"]["structuredContent"]["data"]["reply"]["body"],
         "FIX12_4_POSITIVE_ANSWER"
     );
     {
         let store = Store::open_readonly(sb.state_dir()).unwrap();
-        let meta = store.get_ask_record(&ask_id).unwrap().unwrap().task_meta.unwrap();
+        let meta = store
+            .get_ask_record(&ask_id)
+            .unwrap()
+            .unwrap()
+            .task_meta
+            .unwrap();
         assert_eq!(
             meta.initiator_pulled_at, None,
             "bystander conversation in same desktop app MUST NOT record initiator_pulled_at"
@@ -8515,7 +8714,12 @@ fn fix12_4_management_initiator_attribution_matches_conversation_across_reconnec
     );
     {
         let store = Store::open_readonly(sb.state_dir()).unwrap();
-        let meta = store.get_ask_record(&ask_id).unwrap().unwrap().task_meta.unwrap();
+        let meta = store
+            .get_ask_record(&ask_id)
+            .unwrap()
+            .unwrap()
+            .task_meta
+            .unwrap();
         assert_eq!(
             meta.initiator_pulled_at, None,
             "bystander CLI query MUST NOT record initiator_pulled_at"
@@ -8539,16 +8743,24 @@ fn fix12_4_management_initiator_attribution_matches_conversation_across_reconnec
         Some(json!({ "x-codex-turn-metadata": { "thread_id": "thread-alpha" } })),
     );
     assert_eq!(reconnect_probe["result"]["isError"], false);
-    let new_conn_id = reconnect_probe["result"]["structuredContent"]["data"]["from"]["connection_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let new_conv_id = reconnect_probe["result"]["structuredContent"]["data"]["from"]["conversation_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert_ne!(new_conn_id, orig_conn_id, "reconnect must have a new connection_id");
-    assert_eq!(new_conv_id, orig_conv_id, "same thread_id must preserve conversation_id across reconnect");
+    let new_conn_id =
+        reconnect_probe["result"]["structuredContent"]["data"]["from"]["connection_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let new_conv_id =
+        reconnect_probe["result"]["structuredContent"]["data"]["from"]["conversation_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    assert_ne!(
+        new_conn_id, orig_conn_id,
+        "reconnect must have a new connection_id"
+    );
+    assert_eq!(
+        new_conv_id, orig_conv_id,
+        "same thread_id must preserve conversation_id across reconnect"
+    );
 
     let reconnect_pull = mcp2.call_tool(
         20,
@@ -8556,14 +8768,22 @@ fn fix12_4_management_initiator_attribution_matches_conversation_across_reconnec
         json!({ "id": ask_id, "wait_seconds": 0 }),
         Some(json!({ "x-codex-turn-metadata": { "thread_id": "thread-alpha" } })),
     );
-    assert_eq!(reconnect_pull["result"]["isError"], false, "got {reconnect_pull}");
+    assert_eq!(
+        reconnect_pull["result"]["isError"], false,
+        "got {reconnect_pull}"
+    );
     assert_eq!(
         reconnect_pull["result"]["structuredContent"]["data"]["reply"]["body"],
         "FIX12_4_POSITIVE_ANSWER"
     );
     {
         let store = Store::open_readonly(sb.state_dir()).unwrap();
-        let meta = store.get_ask_record(&ask_id).unwrap().unwrap().task_meta.unwrap();
+        let meta = store
+            .get_ask_record(&ask_id)
+            .unwrap()
+            .unwrap()
+            .task_meta
+            .unwrap();
         assert!(
             meta.initiator_pulled_at.is_some(),
             "reconnected original initiator in SAME conversation MUST record initiator_pulled_at"

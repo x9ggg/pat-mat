@@ -1149,7 +1149,10 @@ mod tests {
             "string"
         );
         let tell = arr.iter().find(|t| t["name"] == "tell").unwrap();
-        assert_eq!(tell["inputSchema"]["properties"]["replace"]["type"], "boolean");
+        assert_eq!(
+            tell["inputSchema"]["properties"]["replace"]["type"],
+            "boolean"
+        );
         assert_eq!(
             tell["inputSchema"]["properties"]["replace_id"]["type"],
             "string"
@@ -1232,7 +1235,10 @@ mod tests {
             ask["inputSchema"]["properties"]["wait_seconds"]["type"],
             "integer"
         );
-        assert_eq!(ask["inputSchema"]["properties"]["replace"]["type"], "boolean");
+        assert_eq!(
+            ask["inputSchema"]["properties"]["replace"]["type"],
+            "boolean"
+        );
         assert_eq!(
             ask["inputSchema"]["properties"]["replace_id"]["type"],
             "string"
@@ -1432,7 +1438,10 @@ mod tests {
                 "resolve_delivery"
             ]
         );
-        let close_tool = full_arr.iter().find(|t| t["name"] == "close_agent").unwrap();
+        let close_tool = full_arr
+            .iter()
+            .find(|t| t["name"] == "close_agent")
+            .unwrap();
         assert_eq!(close_tool["inputSchema"]["required"], json!(["to"]));
         assert_eq!(
             close_tool["inputSchema"]["properties"]["force"]["type"],
@@ -1450,14 +1459,29 @@ mod tests {
             answer_dialog["inputSchema"]["required"],
             json!(["to", "prompt_id", "choice"])
         );
-        assert!(answer_dialog["inputSchema"]["properties"].get("keys").is_none());
-        assert!(answer_dialog["inputSchema"]["properties"].get("raw_keys").is_none());
-        assert!(answer_dialog["inputSchema"]["properties"].get("text").is_none());
+        assert!(
+            answer_dialog["inputSchema"]["properties"]
+                .get("keys")
+                .is_none()
+        );
+        assert!(
+            answer_dialog["inputSchema"]["properties"]
+                .get("raw_keys")
+                .is_none()
+        );
+        assert!(
+            answer_dialog["inputSchema"]["properties"]
+                .get("text")
+                .is_none()
+        );
         for t in full_arr {
             assert_eq!(t["inputSchema"]["type"], "object");
             assert_eq!(t["inputSchema"]["additionalProperties"], false);
         }
-        let start = full_arr.iter().find(|t| t["name"] == "start_agent").unwrap();
+        let start = full_arr
+            .iter()
+            .find(|t| t["name"] == "start_agent")
+            .unwrap();
         assert_eq!(start["inputSchema"]["required"], json!(["host"]));
         assert_eq!(
             start["inputSchema"]["properties"]["wait_seconds"]["maximum"],

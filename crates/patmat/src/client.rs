@@ -1,10 +1,10 @@
 //! Thin IPC client with serialized on-demand daemon startup (`spawn.lock`), environment
 //! allowlist scrubbing, same-UID verification, and explicit no-fallback errors (rulings Q4–Q7).
 
-#[cfg(unix)]
-use std::fs::{self, File, OpenOptions};
 #[cfg(not(unix))]
 use std::fs::{self, File};
+#[cfg(unix)]
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter};
 use std::net::Shutdown;
 #[cfg(unix)]
@@ -216,7 +216,8 @@ fn is_os_direct_ipc_restricted(err: &std::io::Error) -> bool {
     }
     #[cfg(not(unix))]
     {
-        err.raw_os_error().is_some_and(|code| matches!(code, 5 | 19))
+        err.raw_os_error()
+            .is_some_and(|code| matches!(code, 5 | 19))
     }
 }
 
@@ -948,7 +949,8 @@ impl DaemonClient {
             match LocalIpcStream::connect(&paths.socket_path) {
                 Ok(stream) => {
                     return Ok((
-                        Self::handshake(stream, paths, kind).map_err(DirectConnectFailure::Other)?,
+                        Self::handshake(stream, paths, kind)
+                            .map_err(DirectConnectFailure::Other)?,
                         true,
                     ));
                 }
@@ -978,7 +980,8 @@ impl DaemonClient {
             match LocalIpcStream::connect(&paths.socket_path) {
                 Ok(stream) => {
                     return Ok((
-                        Self::handshake(stream, paths, kind).map_err(DirectConnectFailure::Other)?,
+                        Self::handshake(stream, paths, kind)
+                            .map_err(DirectConnectFailure::Other)?,
                         true,
                     ));
                 }
@@ -1479,16 +1482,15 @@ fn spawn_detached_daemon(
             .with_stage("daemon")
         })?;
     #[cfg(windows)]
-    let stderr_file = patmat::sys_windows::open_private_file_windows(
-        &log_path, false, true, true, false, true,
-    )
-    .map_err(|e| {
-        PatmatError::new(
-            ErrorCode::DaemonUnavailable,
-            format!("cannot open daemon log {}: {e}", log_path.display()),
-        )
-        .with_stage("daemon")
-    })?;
+    let stderr_file =
+        patmat::sys_windows::open_private_file_windows(&log_path, false, true, true, false, true)
+            .map_err(|e| {
+            PatmatError::new(
+                ErrorCode::DaemonUnavailable,
+                format!("cannot open daemon log {}: {e}", log_path.display()),
+            )
+            .with_stage("daemon")
+        })?;
 
     let mut cmd = Command::new(exe);
     cmd.args(["daemon", "run", "--start-mode", start_mode.as_str()]);
@@ -1692,7 +1694,10 @@ mod tests {
             )),
         );
         assert!(!dacl_integrity.allows_ordinary_relay_fallback());
-        assert_eq!(dacl_integrity.into_patmat_error().code, ErrorCode::AuthDenied);
+        assert_eq!(
+            dacl_integrity.into_patmat_error().code,
+            ErrorCode::AuthDenied
+        );
 
         // 3. Non-restricted OS I/O error -> Other (no fallback).
         let conn_refused = std::io::Error::new(
@@ -1811,7 +1816,10 @@ mod tests {
             let _ = fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o700));
 
             let ordinary = ordinary_res.expect("genuine OS EACCES should fall back to relay");
-            assert!(matches!(ordinary.transport, ClientTransport::PrivateRelay(_)));
+            assert!(matches!(
+                ordinary.transport,
+                ClientTransport::PrivateRelay(_)
+            ));
             assert_eq!(
                 mgmt_cli_res.err().expect("ManageCli must fail").code,
                 ErrorCode::AuthDenied

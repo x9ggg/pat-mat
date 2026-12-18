@@ -33,8 +33,8 @@ const MAX_HEADER_BYTES: usize = 4096;
 
 /// Stream a regular file through SHA-256 using a fixed 64 KiB buffer, returning `(hex_sha256, bytes_read)`.
 pub fn sha256_regular_file(path: &Path) -> Result<(String, u64), String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+    let meta =
+        fs::symlink_metadata(path).map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
     if meta.file_type().is_symlink() {
         return Err(format!("refusing symlink {}", path.display()));
     }
@@ -65,13 +65,12 @@ pub fn verify_archive_checksum(
     archive_path: &Path,
     checksums_path: &Path,
 ) -> Result<String, BundleVerificationError> {
-    let checksums_meta = fs::symlink_metadata(checksums_path).map_err(|e| {
-        BundleVerificationError {
+    let checksums_meta =
+        fs::symlink_metadata(checksums_path).map_err(|e| BundleVerificationError {
             check: BundleCheckKind::Integrity,
             path: Some(checksums_path.to_string_lossy().into_owned()),
             message: format!("cannot stat checksums file: {e}"),
-        }
-    })?;
+        })?;
     if checksums_meta.file_type().is_symlink() || !checksums_meta.file_type().is_file() {
         return Err(BundleVerificationError {
             check: BundleCheckKind::Integrity,
@@ -99,13 +98,12 @@ pub fn verify_archive_checksum(
             path: Some(archive_path.to_string_lossy().into_owned()),
             message: "invalid archive filename".to_string(),
         })?;
-    let expected = parse_sha256sums(&sums_content, archive_name).map_err(|msg| {
-        BundleVerificationError {
+    let expected =
+        parse_sha256sums(&sums_content, archive_name).map_err(|msg| BundleVerificationError {
             check: BundleCheckKind::Integrity,
             path: Some(archive_name.to_string()),
             message: msg,
-        }
-    })?;
+        })?;
     let (actual, _) = sha256_regular_file(archive_path).map_err(|msg| BundleVerificationError {
         check: BundleCheckKind::Integrity,
         path: Some(archive_name.to_string()),
@@ -390,7 +388,9 @@ pub fn verify_staged_bundle(
                             ),
                         });
                     }
-                    if entry.executable && !expected_target.is_windows() && (actual_mode & 0o111) == 0
+                    if entry.executable
+                        && !expected_target.is_windows()
+                        && (actual_mode & 0o111) == 0
                     {
                         errors.push(BundleVerificationError {
                             check: BundleCheckKind::Permissions,
@@ -640,7 +640,10 @@ pub fn install_verified_bundle(
             report.clone(),
             PatmatError::new(
                 ErrorCode::InstallFailed,
-                format!("install root {} has no parent directory", install_root.display()),
+                format!(
+                    "install root {} has no parent directory",
+                    install_root.display()
+                ),
             )
             .with_stage("install"),
         ))
@@ -767,7 +770,11 @@ mod tests {
             files: entries,
         };
         let manifest_path = root.join(BUNDLE_MANIFEST_FILENAME);
-        fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
         #[cfg(unix)]
         fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o644)).unwrap();
     }
@@ -783,7 +790,12 @@ mod tests {
 
         // 1. Valid bundle passes all 6 checks.
         let staged_ok = dir.path().join("staged-ok");
-        build_valid_staged_bundle(&staged_ok, TargetPlatform::MacosArm64, "0.1.0", &macho_arm64);
+        build_valid_staged_bundle(
+            &staged_ok,
+            TargetPlatform::MacosArm64,
+            "0.1.0",
+            &macho_arm64,
+        );
         let report =
             verify_staged_bundle(&staged_ok, TargetPlatform::MacosArm64, Some("0.1.0"), None);
         assert!(report.ok, "unexpected errors: {:?}", report.errors);
@@ -807,7 +819,11 @@ mod tests {
         )
         .unwrap_err();
         assert!(!rep.ok);
-        assert!(rep.errors.iter().any(|e| e.check == BundleCheckKind::Integrity));
+        assert!(
+            rep.errors
+                .iter()
+                .any(|e| e.check == BundleCheckKind::Integrity)
+        );
         assert_eq!(
             fs::read_to_string(existing.join("SENTINEL")).unwrap(),
             "v0-keep-me"

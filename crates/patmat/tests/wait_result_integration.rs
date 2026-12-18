@@ -464,7 +464,11 @@ fn reply_before_wait_after_timeout_reconnect_notification_failure_and_refusal() 
     let sb = Sandbox::new();
     sb.install_mock_herdr();
     seed_three_herdr_agents(&sb);
-    assert!(sb.run_no_stdin(&["daemon", "start", "--json"], &[]).status.success());
+    assert!(
+        sb.run_no_stdin(&["daemon", "start", "--json"], &[])
+            .status
+            .success()
+    );
     let web_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
     let db_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")];
 
@@ -1394,7 +1398,11 @@ fn mf08_result_by_operation_returns_request_expired_during_7_day_tombstone_windo
     let sb = Sandbox::new();
     sb.install_mock_herdr();
     seed_three_herdr_agents(&sb);
-    assert!(sb.run_no_stdin(&["daemon", "start", "--json"], &[]).status.success());
+    assert!(
+        sb.run_no_stdin(&["daemon", "start", "--json"], &[])
+            .status
+            .success()
+    );
     let web_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
 
     let ask_out = sb.run_with_stdin(
@@ -2165,7 +2173,11 @@ fn issue40_wait_wakes_immediately_on_cancel_replace_and_tell_wait() {
     let sb = Sandbox::new();
     sb.install_mock_herdr();
     seed_three_herdr_agents(&sb);
-    assert!(sb.run_no_stdin(&["daemon", "start", "--json"], &[]).status.success());
+    assert!(
+        sb.run_no_stdin(&["daemon", "start", "--json"], &[])
+            .status
+            .success()
+    );
 
     let web_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
     let draft_screen = "› unsent user draft line\n";
@@ -2341,7 +2353,10 @@ fn issue40_wait_wakes_immediately_on_cancel_replace_and_tell_wait() {
         json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"cancel_task","arguments":{"id":tell_id}}}),
     );
     let mcp_ct = read_json(&mut mcp_out);
-    assert_eq!(mcp_ct["result"]["isError"], false, "ordinary MCP cancel_task failed: {mcp_ct}");
+    assert_eq!(
+        mcp_ct["result"]["isError"], false,
+        "ordinary MCP cancel_task failed: {mcp_ct}"
+    );
     assert_eq!(
         mcp_ct["result"]["structuredContent"]["data"]["queue_state"],
         "cancelled"
@@ -2445,9 +2460,13 @@ fn fix16_mcp_stdout_close_cancels_inflight_wait_while_stdin_eof_open_stdout_drai
         );
 
         assert!(
-            sb.run_with_stdin(&["reply", &ask1_id], &db_env, "Drained reply over open stdout")
-                .status
-                .success()
+            sb.run_with_stdin(
+                &["reply", &ask1_id],
+                &db_env,
+                "Drained reply over open stdout"
+            )
+            .status
+            .success()
         );
         let out = mcp.wait_with_output().unwrap();
         assert!(out.status.success());
@@ -2500,7 +2519,11 @@ fn fix16_mcp_stdout_close_cancels_inflight_wait_while_stdin_eof_open_stdout_drai
         // failure (BrokenPipe), which must cancel all in-flight waits immediately.
         let t_close = Instant::now();
         drop(stdout);
-        let _ = writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": 11, "method": "ping"}));
+        let _ = writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc": "2.0", "id": 11, "method": "ping"})
+        );
         let _ = stdin.flush();
         drop(stdin);
 
@@ -2519,9 +2542,13 @@ fn fix16_mcp_stdout_close_cancels_inflight_wait_while_stdin_eof_open_stdout_drai
 
     // Underlying ask2 MUST remain open and accept a late reply cleanly!
     assert!(
-        sb.run_with_stdin(&["reply", &ask2_id], &db_env, "Late reply after MCP stdout close")
-            .status
-            .success()
+        sb.run_with_stdin(
+            &["reply", &ask2_id],
+            &db_env,
+            "Late reply after MCP stdout close"
+        )
+        .status
+        .success()
     );
     let q2 = sb.run_no_stdin(&["result", &ask2_id, "--json"], &web_env);
     assert_eq!(q2.status.code(), Some(0));

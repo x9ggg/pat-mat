@@ -1224,12 +1224,18 @@ fn ac1_macos_arm64_bundle_launchd_login_autostart_manual_stop_single_instance_an
         "<key>ProcessType</key>\n  <string>Background</string>\n  <key>AbandonProcessGroup</key>\n  <true/>",
     );
     fs::write(&plist_path, &disabled_with_extra_true).unwrap();
-    let st_disabled_extra = parse_json_stdout(&sb.run_installed(&["daemon", "status", "--json"], &[], None));
+    let st_disabled_extra =
+        parse_json_stdout(&sb.run_installed(&["daemon", "status", "--json"], &[], None));
     assert_eq!(st_disabled_extra["data"]["login_item"]["state"], "disabled");
     assert_eq!(st_disabled_extra["data"]["login_item"]["enabled"], false);
 
-    fs::write(&plist_path, "<plist version=\"1.0\"><dict><key>Label</key><string>broken").unwrap();
-    let st_corrupt = parse_json_stdout(&sb.run_installed(&["daemon", "status", "--json"], &[], None));
+    fs::write(
+        &plist_path,
+        "<plist version=\"1.0\"><dict><key>Label</key><string>broken",
+    )
+    .unwrap();
+    let st_corrupt =
+        parse_json_stdout(&sb.run_installed(&["daemon", "status", "--json"], &[], None));
     assert_eq!(st_corrupt["data"]["login_item"]["state"], "degraded");
     assert_eq!(st_corrupt["data"]["login_item"]["enabled"], false);
 

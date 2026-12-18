@@ -36,7 +36,9 @@ use patmat_core::queue::{
     QueueOriginClass, ResolutionState, ResolveDeliveryAction, SendClaimState,
     format_management_client_auth_scope,
 };
-use patmat_core::results::{AutoResultKind, ResultAvailability, ResultMode, ResultSource, TaskKind};
+use patmat_core::results::{
+    AutoResultKind, ResultAvailability, ResultMode, ResultSource, TaskKind,
+};
 use patmat_core::transport::TransportChannel;
 use patmat_host::{
     HostAdapter, HostAddress, HostAgent, WorkspaceSession, process::is_process_descendant,
@@ -255,8 +257,13 @@ impl ManagementRuntime {
             .unwrap_or_else(|e| e.into_inner());
         Self::prune_cli_sessions_locked(&mut sessions, &mut reasons, expected_uid, now_ms);
         // Replace any existing session bound to the same invoking CLI instance.
-        sessions.retain(|_, existing| !Self::bindings_match_kernel(&existing.binding, &session.binding));
-        reasons.remove(&(session.binding.bound_pid, session.binding.bound_start_time_us));
+        sessions.retain(|_, existing| {
+            !Self::bindings_match_kernel(&existing.binding, &session.binding)
+        });
+        reasons.remove(&(
+            session.binding.bound_pid,
+            session.binding.bound_start_time_us,
+        ));
         let info = session.to_info(now_ms);
         sessions.insert(session.session_id.clone(), session);
         info
@@ -290,7 +297,10 @@ impl ManagementRuntime {
             if !host_still_ok {
                 if let Some(removed) = sessions.remove(&sid) {
                     reasons.insert(
-                        (removed.binding.bound_pid, removed.binding.bound_start_time_us),
+                        (
+                            removed.binding.bound_pid,
+                            removed.binding.bound_start_time_us,
+                        ),
                         "instance_exited".to_string(),
                     );
                 }
@@ -1405,14 +1415,9 @@ pub fn handle_manage_authorize(
                     },
                 )?;
             let now = daemon_now_ms(&state.paths);
-            let bound_host = verify_cli_not_subagent_and_bind_host(
-                state,
-                peer,
-                caller.as_ref(),
-                &binding,
-                now,
-            )
-            .map_err(|e| RpcError::application(&e))?;
+            let bound_host =
+                verify_cli_not_subagent_and_bind_host(state, peer, caller.as_ref(), &binding, now)
+                    .map_err(|e| RpcError::application(&e))?;
 
             // Require fresh local user authentication to start a continuous CLI session.
             verify_cli_local_auth(
@@ -1506,12 +1511,11 @@ pub fn handle_manage_authorize(
                         }
                         Ok(_) => {
                             // Strictly passive read: NEVER modifies `last_activity_ms`.
-                            state.management.inspect_cli_session(
-                                &binding,
-                                peer.uid,
-                                now,
-                                |bh| verify_bound_host_main_agent_live(state, bh),
-                            )
+                            state
+                                .management
+                                .inspect_cli_session(&binding, peer.uid, now, |bh| {
+                                    verify_bound_host_main_agent_live(state, bh)
+                                })
                         }
                     }
                 }
@@ -1808,8 +1812,12 @@ fn verify_desktop_client_and_origin_detailed(
         .with_stage("auth"));
     }
 
-    let origin =
-        verify_desktop_peer_origin_detailed(&state.paths, client_id, peer_pid, &rec.origin_requirement)?;
+    let origin = verify_desktop_peer_origin_detailed(
+        &state.paths,
+        client_id,
+        peer_pid,
+        &rec.origin_requirement,
+    )?;
     Ok((rec, origin))
 }
 
@@ -1917,9 +1925,8 @@ pub(crate) fn authorize_management_operation(
                 &kernel_binding,
                 now,
             )?;
-            let (principal_id, connection_id, conversation_id) = state
-                .management
-                .validate_cli_session(
+            let (principal_id, connection_id, conversation_id) =
+                state.management.validate_cli_session(
                     session_id,
                     &kernel_binding,
                     peer.uid,
@@ -2926,11 +2933,8 @@ pub(crate) fn discover_all_workspace_agents(state: &DaemonState, now_ms: i64) ->
                         listing.running.push(probe_session);
                     }
                 }
-                let running_endpoints: HashSet<String> = listing
-                    .running
-                    .iter()
-                    .map(|s| s.endpoint.clone())
-                    .collect();
+                let running_endpoints: HashSet<String> =
+                    listing.running.iter().map(|s| s.endpoint.clone()).collect();
                 for session in listing.running {
                     let sess_entry = collect_session_agents(
                         state,
@@ -2952,11 +2956,8 @@ pub(crate) fn discover_all_workspace_agents(state: &DaemonState, now_ms: i64) ->
                 // session is confirmed exited (NOT unreachable): mark its remaining live
                 // instances ended and surface it with `status = exited`.
                 if listing.authoritative {
-                    let mut stopped_endpoints: HashSet<String> = listing
-                        .stopped
-                        .iter()
-                        .map(|s| s.endpoint.clone())
-                        .collect();
+                    let mut stopped_endpoints: HashSet<String> =
+                        listing.stopped.iter().map(|s| s.endpoint.clone()).collect();
                     for prev in &known_sessions {
                         if prev.host != HostKind::Herdr
                             || seen_session_ids.contains(&prev.session_id)
@@ -3813,9 +3814,7 @@ fn handle_management_dispatch(
         ));
     }
 
-    let expected_summary = sanitize_single_line(raw_to)
-        .ok()
-        .filter(|s| !s.is_empty());
+    let expected_summary = sanitize_single_line(raw_to).ok().filter(|s| !s.is_empty());
     let caller = authorize_management_operation(
         state,
         client_kind,
@@ -3910,8 +3909,7 @@ fn handle_management_dispatch(
     }
 
     // 1. Validate target syntax, normalize body, derive unescaped stored subject (Q19).
-    let parsed_query =
-        parse_management_target(raw_to).map_err(|e| RpcError::application(&e))?;
+    let parsed_query = parse_management_target(raw_to).map_err(|e| RpcError::application(&e))?;
     let qualified_expected_name = match &parsed_query {
         ManagementTargetQuery::Herdr { ordinary, .. }
         | ManagementTargetQuery::Hc { ordinary }
@@ -3921,11 +3919,9 @@ fn handle_management_dispatch(
         },
         ManagementTargetQuery::Instance(_) => None,
     };
-    let normalized_body =
-        normalize_body(raw_body).map_err(|e| RpcError::application(&e))?;
-    let (stored_subject, subject_source) =
-        derive_stored_subject(raw_subject, &normalized_body)
-            .map_err(|e| RpcError::application(&e))?;
+    let normalized_body = normalize_body(raw_body).map_err(|e| RpcError::application(&e))?;
+    let (stored_subject, subject_source) = derive_stored_subject(raw_subject, &normalized_body)
+        .map_err(|e| RpcError::application(&e))?;
 
     // 2. Discover across all reachable local workspace sessions and disambiguate target (Q23).
     let now = now_utc_ms();
@@ -3941,8 +3937,9 @@ fn handle_management_dispatch(
         Ok(c) => c,
         Err(orig_err) => {
             // Distinguish temporarily unreachable vs confirmed exited vs undiscovered targets (AC1).
-            let refined = classify_missing_management_target(&parsed_query, raw_to, &snapshot.sessions)
-                .unwrap_or(orig_err);
+            let refined =
+                classify_missing_management_target(&parsed_query, raw_to, &snapshot.sessions)
+                    .unwrap_or(orig_err);
             return Err(RpcError::application(&refined));
         }
     };
@@ -4660,9 +4657,21 @@ pub fn handle_list_tasks(
 
     let limit = parsed.args.limit.unwrap_or(50).clamp(1, 500);
     let filter = TaskHistoryFilter {
-        project: parsed.args.project.as_deref().filter(|s| !s.trim().is_empty()),
-        agent: parsed.args.agent.as_deref().filter(|s| !s.trim().is_empty()),
-        status: parsed.args.status.as_deref().filter(|s| !s.trim().is_empty()),
+        project: parsed
+            .args
+            .project
+            .as_deref()
+            .filter(|s| !s.trim().is_empty()),
+        agent: parsed
+            .args
+            .agent
+            .as_deref()
+            .filter(|s| !s.trim().is_empty()),
+        status: parsed
+            .args
+            .status
+            .as_deref()
+            .filter(|s| !s.trim().is_empty()),
         kind: parsed.args.kind.as_deref().filter(|s| !s.trim().is_empty()),
         since_ms: parsed.args.since_ms,
         until_ms: parsed.args.until_ms,
@@ -4896,8 +4905,7 @@ pub fn handle_manage_cancel_task(
     };
     let cancel_now = now_utc_ms();
     #[cfg(feature = "test-support")]
-    let inject_fault =
-        crate::daemon::queue::take_test_queue_commit_fault(&state.paths, "cancel");
+    let inject_fault = crate::daemon::queue::take_test_queue_commit_fault(&state.paths, "cancel");
     let cancelled = {
         let mut store = state.store();
         #[cfg(feature = "test-support")]
@@ -5462,37 +5470,38 @@ pub fn handle_manage_get_result(
         DirectResult(GetResultResult),
     }
 
-    let resolve_initial_manage_ask = |store: &patmat_store::Store| -> Result<InitialManageLookup, RpcError> {
-        match (lookup_id, lookup_op) {
-            (Some(id), None) => match store
-                .get_ask_record(id)
-                .map_err(|e| RpcError::application(&e))?
-            {
-                Some(rec) => Ok(InitialManageLookup::Ask(rec)),
-                None => {
-                    if let Ok(Some(item)) = store.get_queue_item(id) {
-                        if item.message_kind == QueueMessageKind::Tell
-                            && item.state != QueueItemState::Delivered
-                        {
-                            return Ok(InitialManageLookup::DirectResult(build_queue_tell_result(
-                                store, &item,
-                            )));
+    let resolve_initial_manage_ask =
+        |store: &patmat_store::Store| -> Result<InitialManageLookup, RpcError> {
+            match (lookup_id, lookup_op) {
+                (Some(id), None) => match store
+                    .get_ask_record(id)
+                    .map_err(|e| RpcError::application(&e))?
+                {
+                    Some(rec) => Ok(InitialManageLookup::Ask(rec)),
+                    None => {
+                        if let Ok(Some(item)) = store.get_queue_item(id) {
+                            if item.message_kind == QueueMessageKind::Tell
+                                && item.state != QueueItemState::Delivered
+                            {
+                                return Ok(InitialManageLookup::DirectResult(
+                                    build_queue_tell_result(store, &item),
+                                ));
+                            }
                         }
+                        Err(RpcError::application(&classify_missing_manage_id(
+                            store, id,
+                        )))
                     }
-                    Err(RpcError::application(&classify_missing_manage_id(
-                        store, id,
-                    )))
-                }
-            },
-            (None, Some(op_id)) => match store
-                .get_ask_by_operation(op_id)
-                .map_err(|e| RpcError::application(&e))?
-            {
-                Some(rec) => {
-                    if !is_full_scope {
-                        if let Ok(Some(op)) = store.get_operation(op_id) {
-                            if op.principal_id != caller.principal_id {
-                                return Err(RpcError::application(
+                },
+                (None, Some(op_id)) => match store
+                    .get_ask_by_operation(op_id)
+                    .map_err(|e| RpcError::application(&e))?
+                {
+                    Some(rec) => {
+                        if !is_full_scope {
+                            if let Ok(Some(op)) = store.get_operation(op_id) {
+                                if op.principal_id != caller.principal_id {
+                                    return Err(RpcError::application(
                                     &PatmatError::new(
                                         ErrorCode::NotAuthorized,
                                         format!(
@@ -5502,76 +5511,80 @@ pub fn handle_manage_get_result(
                                     .with_stage("auth")
                                     .with_operation_id(op_id),
                                 ));
-                            }
-                        }
-                    }
-                    Ok(InitialManageLookup::Ask(rec))
-                }
-                None => {
-                    let op_opt = store
-                        .get_operation(op_id)
-                        .map_err(|e| RpcError::application(&e))?;
-                    let Some(op) = op_opt else {
-                        return Err(RpcError::application(
-                            &PatmatError::new(
-                                ErrorCode::OperationUnknown,
-                                format!("no durable ask record found for operation {op_id}."),
-                            )
-                            .with_stage("request")
-                            .with_operation_id(op_id)
-                            .with_delivery(DeliveryCertainty::Unknown),
-                        ));
-                    };
-                    if !is_full_scope && op.principal_id != caller.principal_id {
-                        return Err(RpcError::application(
-                            &PatmatError::new(
-                                ErrorCode::NotAuthorized,
-                                format!("caller is not authorized to query operation {op_id}."),
-                            )
-                            .with_stage("auth")
-                            .with_operation_id(op_id),
-                        ));
-                    }
-                    if matches!(
-                        op.method.as_str(),
-                        "ask" | "send_message" | "spawn" | "start_agent"
-                    ) {
-                        if let Some(rid) = op.request_id.as_deref() {
-                            if let Some(rec) = store
-                                .get_ask_record(rid)
-                                .map_err(|e| RpcError::application(&e))?
-                            {
-                                return Ok(InitialManageLookup::Ask(rec));
-                            } else if store.has_expired_tombstone(rid).unwrap_or(false) {
-                                return Err(RpcError::application(
-                                    &PatmatError::new(
-                                        ErrorCode::RequestExpired,
-                                        format!("ask {rid} (operation {op_id}) has expired."),
-                                    )
-                                    .with_stage("request")
-                                    .with_request_id(rid)
-                                    .with_operation_id(op_id),
-                                ));
-                            }
-                        }
-                        if op.method == "start_agent" {
-                            if op.state == "pending" && args.wait_seconds > 0 {
-                                return Ok(InitialManageLookup::PendingStartOp);
-                            }
-                            if op.state == "failed" {
-                                if let Some(raw) = op.outcome_json.as_deref() {
-                                    if let Ok(err) = serde_json::from_str::<PatmatError>(raw) {
-                                        return Err(RpcError::application(&err));
-                                    }
                                 }
                             }
-                            if op.state == "completed" {
-                                if let Some(raw) = op.outcome_json.as_deref() {
-                                    if let Ok(st) = serde_json::from_str::<patmat_proto::StartAgentResult>(raw) {
-                                        if let Some(err) = st.initial_prompt_error {
+                        }
+                        Ok(InitialManageLookup::Ask(rec))
+                    }
+                    None => {
+                        let op_opt = store
+                            .get_operation(op_id)
+                            .map_err(|e| RpcError::application(&e))?;
+                        let Some(op) = op_opt else {
+                            return Err(RpcError::application(
+                                &PatmatError::new(
+                                    ErrorCode::OperationUnknown,
+                                    format!("no durable ask record found for operation {op_id}."),
+                                )
+                                .with_stage("request")
+                                .with_operation_id(op_id)
+                                .with_delivery(DeliveryCertainty::Unknown),
+                            ));
+                        };
+                        if !is_full_scope && op.principal_id != caller.principal_id {
+                            return Err(RpcError::application(
+                                &PatmatError::new(
+                                    ErrorCode::NotAuthorized,
+                                    format!("caller is not authorized to query operation {op_id}."),
+                                )
+                                .with_stage("auth")
+                                .with_operation_id(op_id),
+                            ));
+                        }
+                        if matches!(
+                            op.method.as_str(),
+                            "ask" | "send_message" | "spawn" | "start_agent"
+                        ) {
+                            if let Some(rid) = op.request_id.as_deref() {
+                                if let Some(rec) = store
+                                    .get_ask_record(rid)
+                                    .map_err(|e| RpcError::application(&e))?
+                                {
+                                    return Ok(InitialManageLookup::Ask(rec));
+                                } else if store.has_expired_tombstone(rid).unwrap_or(false) {
+                                    return Err(RpcError::application(
+                                        &PatmatError::new(
+                                            ErrorCode::RequestExpired,
+                                            format!("ask {rid} (operation {op_id}) has expired."),
+                                        )
+                                        .with_stage("request")
+                                        .with_request_id(rid)
+                                        .with_operation_id(op_id),
+                                    ));
+                                }
+                            }
+                            if op.method == "start_agent" {
+                                if op.state == "pending" && args.wait_seconds > 0 {
+                                    return Ok(InitialManageLookup::PendingStartOp);
+                                }
+                                if op.state == "failed" {
+                                    if let Some(raw) = op.outcome_json.as_deref() {
+                                        if let Ok(err) = serde_json::from_str::<PatmatError>(raw) {
                                             return Err(RpcError::application(&err));
                                         }
-                                        return Err(RpcError::application(
+                                    }
+                                }
+                                if op.state == "completed" {
+                                    if let Some(raw) = op.outcome_json.as_deref() {
+                                        if let Ok(st) =
+                                            serde_json::from_str::<patmat_proto::StartAgentResult>(
+                                                raw,
+                                            )
+                                        {
+                                            if let Some(err) = st.initial_prompt_error {
+                                                return Err(RpcError::application(&err));
+                                            }
+                                            return Err(RpcError::application(
                                             &PatmatError::new(
                                                 ErrorCode::UnknownId,
                                                 format!(
@@ -5588,12 +5601,12 @@ pub fn handle_manage_get_result(
                                                 st.address, st.address
                                             )),
                                         ));
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                    Err(RpcError::application(
+                        Err(RpcError::application(
                         &PatmatError::new(
                             ErrorCode::OperationUnknown,
                             format!(
@@ -5605,11 +5618,11 @@ pub fn handle_manage_get_result(
                         .with_operation_id(op_id)
                         .with_delivery(DeliveryCertainty::Unknown),
                     ))
-                }
-            },
-            _ => unreachable!(),
-        }
-    };
+                    }
+                },
+                _ => unreachable!(),
+            }
+        };
 
     let wait_deadline = Instant::now() + Duration::from_secs(args.wait_seconds);
     let initial_lookup = {
@@ -5645,12 +5658,17 @@ pub fn handle_manage_get_result(
                             Ok(Some(rec)) => {
                                 rec.revoked_at.is_none()
                                     && rec.paired_at == desktop.paired_at
-                                    && constant_time_eq(&desktop.credential_hash, &rec.credential_hash)
+                                    && constant_time_eq(
+                                        &desktop.credential_hash,
+                                        &rec.credential_hash,
+                                    )
                             }
                             _ => false,
                         };
                         let conn_ok = match store.get_management_connection(&caller.connection_id) {
-                            Ok(Some(c)) => c.client_id == desktop.client_id && c.disconnected_at.is_none(),
+                            Ok(Some(c)) => {
+                                c.client_id == desktop.client_id && c.disconnected_at.is_none()
+                            }
                             _ => false,
                         };
                         client_ok && conn_ok
@@ -5701,7 +5719,9 @@ pub fn handle_manage_get_result(
                         .with_delivery(DeliveryCertainty::Unknown),
                     ));
                 }
-                let slice = wait_deadline.saturating_duration_since(now_inst).min(WAIT_POLL_SLICE);
+                let slice = wait_deadline
+                    .saturating_duration_since(now_inst)
+                    .min(WAIT_POLL_SLICE);
                 let _ = op_sub.wait_timeout(seen_epoch, slice);
             }
         }
@@ -6073,7 +6093,11 @@ fn evaluate_manage_terminal(
                 error: None,
             }),
             AutoResultKind::NoOutput => {
-                let cli_label = match ask.task_meta.as_ref().and_then(|m| m.target_kind.as_deref()) {
+                let cli_label = match ask
+                    .task_meta
+                    .as_ref()
+                    .and_then(|m| m.target_kind.as_deref())
+                {
                     Some("codex") => "Codex",
                     Some("agy") => "AGY",
                     Some("claude") => "Claude",
@@ -6300,11 +6324,7 @@ fn evaluate_manage_terminal(
         });
     }
     if ask.delivery == "unknown" {
-        match ask
-            .delivery_resolution
-            .as_ref()
-            .map(|r| r.resolution_state)
-        {
+        match ask.delivery_resolution.as_ref().map(|r| r.resolution_state) {
             Some(
                 ResolutionState::AutoConfirmedReceived | ResolutionState::HumanConfirmReceived,
             ) => {}
@@ -6619,8 +6639,14 @@ mod tests {
         );
         assert_eq!(extract_pid_from_incarnation("pid", "8484"), Some(8484));
         // PID <= 1 (init/kernel) and non-PID incarnations must never match.
-        assert_eq!(extract_pid_from_incarnation("process", "1:1700000000"), None);
-        assert_eq!(extract_pid_from_incarnation("process", "0:1700000000"), None);
+        assert_eq!(
+            extract_pid_from_incarnation("process", "1:1700000000"),
+            None
+        );
+        assert_eq!(
+            extract_pid_from_incarnation("process", "0:1700000000"),
+            None
+        );
         assert_eq!(
             extract_pid_from_incarnation("host_session", "33333333-4444-5555-6666-777777777777"),
             None
@@ -6661,7 +6687,14 @@ mod tests {
 
         // 3. Wrong ask_id MUST be rejected.
         let wrong_err = mgr
-            .consume_cli_grant(7, &grant_id, "result", "ignored", None, Some("ask_other_999"))
+            .consume_cli_grant(
+                7,
+                &grant_id,
+                "result",
+                "ignored",
+                None,
+                Some("ask_other_999"),
+            )
             .unwrap_err();
         assert_eq!(wrong_err.code, ErrorCode::AuthDenied);
 
@@ -6700,76 +6733,79 @@ mod tests {
         let conn_1 = format_id(IdKind::Connection, [0x33; 16]);
         let conn_2 = format_id(IdKind::Connection, [0x44; 16]);
 
-        let make_ask =
-            |from_type: &str, from_id: &str, conn: Option<&str>, conv: Option<&str>, kind: Option<&str>| {
-                PersistedAskRecord {
-                    id: "mgr-00000000000000000000000000000001".into(),
-                    operation_id: "op_00000000000000000000000000000001".into(),
-                    from_type: from_type.into(),
-                    from_id: from_id.into(),
-                    from_connection_id: conn.map(str::to_string),
-                    from_conversation_id: conv.map(str::to_string),
-                    from_address: format!("{from_id}#{conn_1}"),
-                    from_session_id: None,
-                    from_pane_id: None,
-                    to_instance_id: "i_00000000000000000000000000000001".into(),
-                    to_host: HostKind::Herdr,
-                    to_session_id: "ws_00000000000000000000000000000001".into(),
-                    to_pane_id: "w1:p1".into(),
-                    to_address: "herdr/main/alpha@w1:p1".into(),
-                    subject: "test".into(),
-                    subject_source: SubjectSource::Explicit,
-                    body: "hello".into(),
-                    created_at: 1000,
-                    expires_at: 2000,
-                    delivery: "delivered".into(),
-                    delivery_host_code: None,
-                    execution: "turn_ended".into(),
-                    acceptance: "unverified".into(),
-                    reply: None,
-                    notification_state: None,
-                    notification_error: None,
-                    turn: None,
-                    turn_state: None,
-                    terminal_outcome: None,
-                    queue_state: Some("delivered".into()),
-                    defer_reason: None,
-                    last_attempt_at: None,
-                    target_paused_reason: None,
-                    task_meta: Some(TaskResultMetaRecord {
-                        ask_id: "mgr-00000000000000000000000000000001".into(),
-                        task_kind: TaskKind::ManagementSend,
-                        result_mode: ResultMode::AutoResult,
-                        result_source: ResultSource::AutoTranscript,
-                        result_availability: ResultAvailability::NoOutput,
-                        target_kind: kind.map(str::to_string),
-                        target_name: Some("alpha".into()),
-                        target_cwd: None,
-                        parent_instance_id: None,
-                        codex_session_id: None,
-                        input_marker: None,
-                        transcript_path: None,
-                        transcript_baseline_offset: None,
-                        auto_result_kind: Some(AutoResultKind::NoOutput),
-                        auto_result_body: None,
-                        auto_result_evidence_json: None,
-                        auto_result_saved_at: Some(1500),
-                        discrepancy_detected: false,
-                        discrepancy_notified_at: None,
-                        initiator_pulled_at: None,
-                        notification_suppressed_at: None,
-                        completed_at: None,
-                        updated_at: 1500,
-                    }),
-                    result_revisions: Vec::new(),
-                    last_reply_reconcile: None,
-                    cancel_reason: None,
-                    replaced_by: None,
-                    delivery_resolution: None,
-                    batch: None,
-                    retry_of_id: None,
-                }
-            };
+        let make_ask = |from_type: &str,
+                        from_id: &str,
+                        conn: Option<&str>,
+                        conv: Option<&str>,
+                        kind: Option<&str>| {
+            PersistedAskRecord {
+                id: "mgr-00000000000000000000000000000001".into(),
+                operation_id: "op_00000000000000000000000000000001".into(),
+                from_type: from_type.into(),
+                from_id: from_id.into(),
+                from_connection_id: conn.map(str::to_string),
+                from_conversation_id: conv.map(str::to_string),
+                from_address: format!("{from_id}#{conn_1}"),
+                from_session_id: None,
+                from_pane_id: None,
+                to_instance_id: "i_00000000000000000000000000000001".into(),
+                to_host: HostKind::Herdr,
+                to_session_id: "ws_00000000000000000000000000000001".into(),
+                to_pane_id: "w1:p1".into(),
+                to_address: "herdr/main/alpha@w1:p1".into(),
+                subject: "test".into(),
+                subject_source: SubjectSource::Explicit,
+                body: "hello".into(),
+                created_at: 1000,
+                expires_at: 2000,
+                delivery: "delivered".into(),
+                delivery_host_code: None,
+                execution: "turn_ended".into(),
+                acceptance: "unverified".into(),
+                reply: None,
+                notification_state: None,
+                notification_error: None,
+                turn: None,
+                turn_state: None,
+                terminal_outcome: None,
+                queue_state: Some("delivered".into()),
+                defer_reason: None,
+                last_attempt_at: None,
+                target_paused_reason: None,
+                task_meta: Some(TaskResultMetaRecord {
+                    ask_id: "mgr-00000000000000000000000000000001".into(),
+                    task_kind: TaskKind::ManagementSend,
+                    result_mode: ResultMode::AutoResult,
+                    result_source: ResultSource::AutoTranscript,
+                    result_availability: ResultAvailability::NoOutput,
+                    target_kind: kind.map(str::to_string),
+                    target_name: Some("alpha".into()),
+                    target_cwd: None,
+                    parent_instance_id: None,
+                    codex_session_id: None,
+                    input_marker: None,
+                    transcript_path: None,
+                    transcript_baseline_offset: None,
+                    auto_result_kind: Some(AutoResultKind::NoOutput),
+                    auto_result_body: None,
+                    auto_result_evidence_json: None,
+                    auto_result_saved_at: Some(1500),
+                    discrepancy_detected: false,
+                    discrepancy_notified_at: None,
+                    initiator_pulled_at: None,
+                    notification_suppressed_at: None,
+                    completed_at: None,
+                    updated_at: 1500,
+                }),
+                result_revisions: Vec::new(),
+                last_reply_reconcile: None,
+                cancel_reason: None,
+                replaced_by: None,
+                delivery_resolution: None,
+                batch: None,
+                retry_of_id: None,
+            }
+        };
         let make_caller = |principal: &str, conn: &str, conv: &str| VerifiedManagementCaller {
             principal_id: principal.into(),
             connection_id: conn.into(),
@@ -6784,7 +6820,13 @@ mod tests {
         };
 
         // 1. Same principal + same conversation across reconnect (NEW connection_id) -> MATCHES!
-        let ask_conv = make_ask("management", "mgr:claude-desktop", Some(&conn_1), Some(&conv_a), Some("codex"));
+        let ask_conv = make_ask(
+            "management",
+            "mgr:claude-desktop",
+            Some(&conn_1),
+            Some(&conv_a),
+            Some("codex"),
+        );
         assert!(is_matching_management_initiator(
             &ask_conv,
             &make_caller("mgr:claude-desktop", &conn_1, &conv_a)
@@ -6809,14 +6851,26 @@ mod tests {
             &ask_conv,
             &make_caller("mgr:deepseek-desktop", &conn_1, &conv_a)
         ));
-        let agent_ask = make_ask("agent", "mgr:claude-desktop", Some(&conn_1), Some(&conv_a), Some("codex"));
+        let agent_ask = make_ask(
+            "agent",
+            "mgr:claude-desktop",
+            Some(&conn_1),
+            Some(&conv_a),
+            Some("codex"),
+        );
         assert!(!is_matching_management_initiator(
             &agent_ask,
             &make_caller("mgr:claude-desktop", &conn_1, &conv_a)
         ));
 
         // 4. Ask with NO reliable conversation_id falls back to reliable connection_id.
-        let ask_conn_only = make_ask("management", "mgr:claude-desktop", Some(&conn_1), None, Some("codex"));
+        let ask_conn_only = make_ask(
+            "management",
+            "mgr:claude-desktop",
+            Some(&conn_1),
+            None,
+            Some("codex"),
+        );
         assert!(is_matching_management_initiator(
             &ask_conn_only,
             &make_caller("mgr:claude-desktop", &conn_1, &conv_b)
@@ -6827,12 +6881,24 @@ mod tests {
         ));
 
         // 5. Neither conversation_id nor connection_id reliably bound -> NEVER attributes!
-        let ask_unbound = make_ask("management", "mgr:claude-desktop", None, None, Some("codex"));
+        let ask_unbound = make_ask(
+            "management",
+            "mgr:claude-desktop",
+            None,
+            None,
+            Some("codex"),
+        );
         assert!(!is_matching_management_initiator(
             &ask_unbound,
             &make_caller("mgr:claude-desktop", &conn_1, &conv_a)
         ));
-        let ask_malformed = make_ask("management", "mgr:claude-desktop", Some("bad_conn"), Some("bad_conv"), Some("codex"));
+        let ask_malformed = make_ask(
+            "management",
+            "mgr:claude-desktop",
+            Some("bad_conn"),
+            Some("bad_conv"),
+            Some("codex"),
+        );
         assert!(!is_matching_management_initiator(
             &ask_malformed,
             &make_caller("mgr:claude-desktop", &conn_1, &conv_a)
@@ -6847,7 +6913,13 @@ mod tests {
             (Some("dsh"), "dsh turn"),
             (None, "Task turn"),
         ] {
-            let ask = make_ask("management", "mgr:cli:501", Some(&conn_1), Some(&conv_a), kind);
+            let ask = make_ask(
+                "management",
+                "mgr:cli:501",
+                Some(&conn_1),
+                Some(&conv_a),
+                kind,
+            );
             let res = evaluate_manage_terminal(&ask, false).expect("NoOutput is terminal");
             let err = res.error.expect("NoOutput produces NoReply error");
             assert_eq!(err.code, ErrorCode::NoReply);

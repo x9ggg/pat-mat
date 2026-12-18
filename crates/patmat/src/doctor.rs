@@ -98,8 +98,8 @@ pub fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
     let mut checks = Vec::new();
 
     let path_env = std::env::var("PATH").unwrap_or_default();
-    let home_path = resolve_home_dir_from_env(cfg!(windows), |k| std::env::var(k).ok())
-        .unwrap_or_default();
+    let home_path =
+        resolve_home_dir_from_env(cfg!(windows), |k| std::env::var(k).ok()).unwrap_or_default();
     let home = home_path.to_string_lossy().into_owned();
     let paths_res = RuntimePaths::resolve();
     let test_mode = paths_res.as_ref().is_ok_and(|p| p.test_mode);
@@ -247,7 +247,10 @@ pub fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
         checks,
         troubleshooting_doc,
         wake_operations: WAKE_OPERATIONS.iter().map(|s| (*s).to_string()).collect(),
-        passive_operations: PASSIVE_OPERATIONS.iter().map(|s| (*s).to_string()).collect(),
+        passive_operations: PASSIVE_OPERATIONS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
     }
 }
 
@@ -393,8 +396,7 @@ fn check_install_layer(
             }
             checks.push(chk);
         } else {
-            let is_launcher_parent =
-                |p: &Path| p.ends_with("scripts") || p.ends_with("bin");
+            let is_launcher_parent = |p: &Path| p.ends_with("scripts") || p.ends_with("bin");
             let source_conflict = expected_shim_canon.as_ref().is_some_and(|exp| {
                 exp != first_canon && first_canon.parent().is_some_and(is_launcher_parent)
             });
@@ -1001,13 +1003,12 @@ fn check_install_layer(
                     let managed_copied_skill = !is_symlink
                         && (cfg!(windows)
                             || manifest.is_some_and(|m| {
-                                let skill_ids: &[&str] = if skill_dir
-                                    == home.join(".agents/skills/pat-mat")
-                                {
-                                    &["skill:codex", "skill:agy"]
-                                } else {
-                                    &[]
-                                };
+                                let skill_ids: &[&str] =
+                                    if skill_dir == home.join(".agents/skills/pat-mat") {
+                                        &["skill:codex", "skill:agy"]
+                                    } else {
+                                        &[]
+                                    };
                                 let own_id = format!("skill:{}", cli.bin);
                                 let check_entry = |id: &str| {
                                     m.find_entry(id).is_some_and(|e| {
@@ -2077,12 +2078,8 @@ fn check_daemon_layer(
 
     let client_res = if no_start {
         if !paths.socket_path.exists() {
-            let (msg, next) = describe_stopped_daemon(
-                paths,
-                state_rec.as_ref(),
-                preserved_handles,
-                false,
-            );
+            let (msg, next) =
+                describe_stopped_daemon(paths, state_rec.as_ref(), preserved_handles, false);
             checks.push(
                 DoctorCheck::new(DoctorLayer::Daemon, "daemon", CheckStatus::Warn, msg)
                     .with_code("daemon_stopped")
@@ -2101,12 +2098,8 @@ fn check_daemon_layer(
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
                 ) =>
             {
-                let (msg, next) = describe_stopped_daemon(
-                    paths,
-                    state_rec.as_ref(),
-                    preserved_handles,
-                    true,
-                );
+                let (msg, next) =
+                    describe_stopped_daemon(paths, state_rec.as_ref(), preserved_handles, true);
                 checks.push(
                     DoctorCheck::new(DoctorLayer::Daemon, "daemon", CheckStatus::Warn, msg)
                         .with_code("daemon_stopped")
@@ -2302,15 +2295,20 @@ fn append_passive_service_checks(
     let login = probe_login_autostart_readonly(paths);
     let (login_status, login_code) = match login.state {
         LoginItemState::Enabled => (CheckStatus::Pass, None),
-        LoginItemState::NotInstalled | LoginItemState::Unmanaged => {
-            (CheckStatus::NotApplicable, Some("login_autostart_not_installed"))
-        }
+        LoginItemState::NotInstalled | LoginItemState::Unmanaged => (
+            CheckStatus::NotApplicable,
+            Some("login_autostart_not_installed"),
+        ),
         LoginItemState::Disabled => (CheckStatus::Warn, Some("login_autostart_disabled")),
         LoginItemState::Degraded => (CheckStatus::Warn, Some("login_autostart_degraded")),
     };
-    let mut login_chk =
-        DoctorCheck::new(DoctorLayer::Daemon, "login_autostart", login_status, login.summary)
-            .with_wakes_service(false);
+    let mut login_chk = DoctorCheck::new(
+        DoctorLayer::Daemon,
+        "login_autostart",
+        login_status,
+        login.summary,
+    )
+    .with_wakes_service(false);
     if let Some(code) = login_code {
         login_chk = login_chk.with_code(code);
     }
@@ -2728,7 +2726,8 @@ fn check_management_layer(
         let cred_dir = p.state_dir.join("credentials");
         if let Ok(meta) = fs::symlink_metadata(&cred_dir) {
             #[cfg(unix)]
-            let cred_unsafe = meta.file_type().is_symlink() || (meta.permissions().mode() & 0o077) != 0;
+            let cred_unsafe =
+                meta.file_type().is_symlink() || (meta.permissions().mode() & 0o077) != 0;
             #[cfg(windows)]
             let cred_unsafe = meta.file_type().is_symlink()
                 || patmat::sys_windows::verify_owner_only_path(&cred_dir, "auth").is_err();
@@ -2779,7 +2778,9 @@ fn jq_install_hint_for_os(os: &str) -> &'static str {
     match os {
         "macos" => "Install jq (e.g. brew install jq).",
         "windows" => "Install jq (e.g. winget install jqlang.jq or choco install jq).",
-        _ => "Install jq via your package manager (e.g. sudo apt install jq or sudo dnf install jq).",
+        _ => {
+            "Install jq via your package manager (e.g. sudo apt install jq or sudo dnf install jq)."
+        }
     }
 }
 

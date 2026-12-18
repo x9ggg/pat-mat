@@ -840,12 +840,16 @@ fn collect_parity_matrix(is_herdr: bool) -> Vec<(&'static str, ErrorShape, Error
     let cli = sb.run_with_stdin(&["tell", "amb-one", "--json"], &alice_env, "hi\n");
     let (cli_shape, _) = extract_cli_json_error(&cli);
     // Subsequent send to paused `amb-one` defers with `target_paused` on BOTH hosts!
-    let paused_cli = sb.run_with_stdin(&["tell", "amb-one", "--json"], &alice_env, "still paused\n");
+    let paused_cli =
+        sb.run_with_stdin(&["tell", "amb-one", "--json"], &alice_env, "still paused\n");
     assert!(paused_cli.status.success());
     let paused_doc: Value = serde_json::from_slice(&paused_cli.stdout).unwrap();
     assert_eq!(paused_doc["data"]["delivery"], "queued");
     assert_eq!(paused_doc["data"]["defer_reason"], "target_paused");
-    assert_eq!(paused_doc["data"]["target_paused_reason"], "delivery_unknown");
+    assert_eq!(
+        paused_doc["data"]["target_paused_reason"],
+        "delivery_unknown"
+    );
 
     let mcp = sb.mcp_call(&alice_env, "tell", json!({"to": "amb-two", "body": "hi"}));
     results.push(("delivery_unknown", cli_shape, extract_mcp_error(&mcp)));
@@ -882,7 +886,15 @@ fn collect_parity_matrix(is_herdr: bool) -> Vec<(&'static str, ErrorShape, Error
     // 9. invalid_argument on `spawn dsh` with arbitrary CLI args (exit 2 on BOTH hosts;
     //    dsh runs strictly via `--profile acp` after Issue #45)
     let cli = sb.run_no_stdin(
-        &["spawn", "dsh", "--cwd", "/tmp", "--json", "--", "--raw-flag"],
+        &[
+            "spawn",
+            "dsh",
+            "--cwd",
+            "/tmp",
+            "--json",
+            "--",
+            "--raw-flag",
+        ],
         &alice_env,
     );
     let (cli_shape, _) = extract_cli_json_error(&cli);
@@ -891,7 +903,11 @@ fn collect_parity_matrix(is_herdr: bool) -> Vec<(&'static str, ErrorShape, Error
         "spawn",
         json!({"kind": "dsh", "cwd": "/tmp", "args": ["--raw-flag"]}),
     );
-    results.push(("spawn_dsh_raw_args_rejected", cli_shape, extract_mcp_error(&mcp)));
+    results.push((
+        "spawn_dsh_raw_args_rejected",
+        cli_shape,
+        extract_mcp_error(&mcp),
+    ));
 
     // 10. child_working (exit 13) & not_parent (exit 9)
     fs::write(sb.mock_state.join("spawn_child_status"), "working").unwrap();
@@ -1995,8 +2011,7 @@ fn fix08_private_relay_enforces_host_veto_without_caller_and_across_multi_sessio
     .unwrap();
     let presets_top_veto = send_relay("cli", "presets", HostKind::Herdr, None, None, json!({}));
     assert_eq!(
-        presets_top_veto.response["error"]["data"]["code"],
-        "not_authorized",
+        presets_top_veto.response["error"]["data"]["code"], "not_authorized",
         "missing caller on presets must honor top-level herdr veto: {presets_top_veto:?}"
     );
     let doctor_top_veto = send_relay(
@@ -2008,8 +2023,7 @@ fn fix08_private_relay_enforces_host_veto_without_caller_and_across_multi_sessio
         json!({"no_start": true}),
     );
     assert_eq!(
-        doctor_top_veto.response["error"]["data"]["code"],
-        "not_authorized",
+        doctor_top_veto.response["error"]["data"]["code"], "not_authorized",
         "missing caller on doctor must honor top-level herdr veto: {doctor_top_veto:?}"
     );
 
@@ -2030,8 +2044,7 @@ fn fix08_private_relay_enforces_host_veto_without_caller_and_across_multi_sessio
         json!({"caller": null}),
     );
     assert_eq!(
-        hc_presets_null.response["error"]["data"]["code"],
-        "not_authorized",
+        hc_presets_null.response["error"]["data"]["code"], "not_authorized",
         "caller:null on presets must honor hc veto: {hc_presets_null:?}"
     );
     let hc_doctor_null = send_relay(
@@ -2043,8 +2056,7 @@ fn fix08_private_relay_enforces_host_veto_without_caller_and_across_multi_sessio
         json!({"caller": null, "no_start": true}),
     );
     assert_eq!(
-        hc_doctor_null.response["error"]["data"]["code"],
-        "not_authorized",
+        hc_doctor_null.response["error"]["data"]["code"], "not_authorized",
         "caller:null on doctor must honor hc veto: {hc_doctor_null:?}"
     );
     let hc_bogus_sock = send_relay(
@@ -2056,8 +2068,7 @@ fn fix08_private_relay_enforces_host_veto_without_caller_and_across_multi_sessio
         json!({"caller": null}),
     );
     assert_eq!(
-        hc_bogus_sock.response["error"]["data"]["code"],
-        "not_authorized",
+        hc_bogus_sock.response["error"]["data"]["code"], "not_authorized",
         "unmatched bogus hc socket must NOT bypass hc veto: {hc_bogus_sock:?}"
     );
 
@@ -2079,7 +2090,8 @@ fn fix08_private_relay_enforces_host_veto_without_caller_and_across_multi_sessio
     .unwrap();
 
     // 3a. Multi-session + no socket + one forbids -> denied for both callerless presets and ordinary who.
-    let multi_no_sock_presets = send_relay("cli", "presets", HostKind::Herdr, None, None, json!({}));
+    let multi_no_sock_presets =
+        send_relay("cli", "presets", HostKind::Herdr, None, None, json!({}));
     assert_eq!(
         multi_no_sock_presets.response["error"]["data"]["code"],
         "not_authorized"
@@ -2215,7 +2227,10 @@ fn fix08_private_relay_enforces_host_veto_without_caller_and_across_multi_sessio
         Some(sock_allow),
         json!({}),
     );
-    assert_eq!(mgmt_list.response["error"]["data"]["code"], "not_authorized");
+    assert_eq!(
+        mgmt_list.response["error"]["data"]["code"],
+        "not_authorized"
+    );
     let mgmt_cli = send_relay(
         "manage_cli",
         "presets",
@@ -2338,8 +2353,7 @@ fn fix08_private_relay_enforces_host_veto_without_caller_and_across_multi_sessio
     };
     let strict_neutral = send_strict(sock_neutral);
     assert_eq!(
-        strict_neutral.response["error"]["data"]["code"],
-        "not_authorized",
+        strict_neutral.response["error"]["data"]["code"], "not_authorized",
         "require_host_signal=true must deny Unspecified session: {strict_neutral:?}"
     );
     let strict_allowed = send_strict(sock_allow);

@@ -450,11 +450,9 @@ fn handle_http_connection(
             }
             "authorization" => {
                 if auth_hdr.replace(value.as_str()).is_some() {
-                    let err = PatmatError::new(
-                        ErrorCode::AuthDenied,
-                        "duplicate Authorization header",
-                    )
-                    .with_stage("loopback_http");
+                    let err =
+                        PatmatError::new(ErrorCode::AuthDenied, "duplicate Authorization header")
+                            .with_stage("loopback_http");
                     let _ = send_http_error(&mut writer, 400, "Bad Request", &err);
                     return;
                 }
@@ -549,11 +547,8 @@ fn handle_http_connection(
         return;
     };
     let Ok(content_len) = cl_raw.trim().parse::<usize>() else {
-        let err = PatmatError::new(
-            ErrorCode::InvalidArgument,
-            "invalid Content-Length header",
-        )
-        .with_stage("loopback_http");
+        let err = PatmatError::new(ErrorCode::InvalidArgument, "invalid Content-Length header")
+            .with_stage("loopback_http");
         let _ = send_http_error(&mut writer, 400, "Bad Request", &err);
         return;
     };
@@ -565,14 +560,24 @@ fn handle_http_connection(
         )
         .with_stage("loopback_http");
         let _ = send_http_error(&mut writer, 413, "Payload Too Large", &err);
-        log_http_outcome(&inner, "http_size", Some(err.code.as_str()), start, content_len);
+        log_http_outcome(
+            &inner,
+            "http_size",
+            Some(err.code.as_str()),
+            start,
+            content_len,
+        );
         return;
     }
 
     let mut body = vec![0u8; content_len];
     if let Err(io_err) = reader.read_exact(&mut body) {
         let (status, reason, msg) = if io_err.kind() == ErrorKind::TimedOut {
-            (408, "Request Timeout", "timed out reading HTTP request body")
+            (
+                408,
+                "Request Timeout",
+                "timed out reading HTTP request body",
+            )
         } else {
             (400, "Bad Request", "truncated HTTP request body")
         };
@@ -593,7 +598,13 @@ fn handle_http_connection(
         Ok(r) => r,
         Err(resp) => {
             let _ = send_http_rpc_response(&mut writer, 400, "Bad Request", &resp);
-            log_http_outcome(&inner, "http_json", Some("invalid_argument"), start, body.len());
+            log_http_outcome(
+                &inner,
+                "http_json",
+                Some("invalid_argument"),
+                start,
+                body.len(),
+            );
             return;
         }
     };
@@ -659,13 +670,7 @@ fn handle_http_connection(
     };
 
     let _ = send_http_rpc_response(&mut writer, status, reason, &rpc_resp);
-    log_http_outcome(
-        &inner,
-        &method_name,
-        err_code.as_deref(),
-        start,
-        body.len(),
-    );
+    log_http_outcome(&inner, &method_name, err_code.as_deref(), start, body.len());
 }
 
 type HttpHead = (String, Vec<(String, String)>);
@@ -709,11 +714,8 @@ fn read_bounded_http_head(reader: &mut impl BufRead) -> Result<HttpHead, HttpRej
                 LineReadError::Io => (
                     400,
                     "Bad Request",
-                    PatmatError::new(
-                        ErrorCode::IpcError,
-                        "failed reading HTTP request headers",
-                    )
-                    .with_stage("loopback_http"),
+                    PatmatError::new(ErrorCode::IpcError, "failed reading HTTP request headers")
+                        .with_stage("loopback_http"),
                 ),
             })?;
         if n == 0 {
@@ -819,7 +821,10 @@ fn send_http_error(
     reason: &str,
     err: &PatmatError,
 ) -> std::io::Result<()> {
-    let rpc = RpcResponse::err(Value::Null, RpcError::application(&err.clone().normalized()));
+    let rpc = RpcResponse::err(
+        Value::Null,
+        RpcError::application(&err.clone().normalized()),
+    );
     send_http_rpc_response(writer, status, reason, &rpc)
 }
 
@@ -964,7 +969,11 @@ mod tests {
         ));
         let (req_line, headers) = read_bounded_http_head(&mut reader2).unwrap();
         assert_eq!(req_line, "POST /rpc HTTP/1.1");
-        assert!(headers.iter().any(|(k, v)| k == "content-length" && v == "32"));
+        assert!(
+            headers
+                .iter()
+                .any(|(k, v)| k == "content-length" && v == "32")
+        );
         let mut body = vec![0u8; 32];
         let body_err = reader2.read_exact(&mut body).unwrap_err();
         let elapsed2 = t1.elapsed();

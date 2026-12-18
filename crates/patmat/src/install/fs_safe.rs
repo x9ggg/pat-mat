@@ -453,13 +453,11 @@ fn capture_file_handle_identity(
     }
     #[cfg(windows)]
     {
-        let inspected =
-            patmat_core::windows_file_identity::inspect_file_handle_identity(file).map_err(
-                |e| FsProtectError::UnsafePermissions {
-                    path: path.to_path_buf(),
-                    reason: format!("cannot verify created file identity: {e}"),
-                },
-            )?;
+        let inspected = patmat_core::windows_file_identity::inspect_file_handle_identity(file)
+            .map_err(|e| FsProtectError::UnsafePermissions {
+                path: path.to_path_buf(),
+                reason: format!("cannot verify created file identity: {e}"),
+            })?;
         Ok(CreatedObjectIdentity(inspected.identity))
     }
     #[cfg(not(any(unix, windows)))]
@@ -625,8 +623,7 @@ fn remove_empty_dir_if_same_identity(path: &Path, expected: CreatedObjectIdentit
     #[cfg(windows)]
     {
         let _ = patmat_core::windows_file_identity::remove_empty_dir_if_identity_matches(
-            path,
-            expected.0,
+            path, expected.0,
         );
     }
     #[cfg(not(any(unix, windows)))]
@@ -871,7 +868,10 @@ impl BackupSession {
         self.ensure_run_dir_with_protector(default_protect_new_dir)
     }
 
-    fn ensure_run_dir_with_protector<P>(&mut self, mut protect_dir: P) -> Result<PathBuf, FsProtectError>
+    fn ensure_run_dir_with_protector<P>(
+        &mut self,
+        mut protect_dir: P,
+    ) -> Result<PathBuf, FsProtectError>
     where
         P: FnMut(&Path, CreatedObjectIdentity) -> Result<(), FsProtectError>,
     {
@@ -1468,7 +1468,10 @@ mod fail_closed_protection_tests {
             saw_empty_before_write,
             "temp file MUST be empty when DACL protection runs"
         );
-        assert!(observed_private, "0600 target must trigger private protection");
+        assert!(
+            observed_private,
+            "0600 target must trigger private protection"
+        );
         assert!(matches!(err, FsProtectError::UnsafePermissions { .. }));
         assert_eq!(
             fs::read(&target).unwrap(),
@@ -1480,7 +1483,10 @@ mod fail_closed_protection_tests {
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().starts_with(".patmat-tmp-"))
             .collect();
-        assert!(leftovers.is_empty(), "failed empty temp file must be cleaned up: {leftovers:?}");
+        assert!(
+            leftovers.is_empty(),
+            "failed empty temp file must be cleaned up: {leftovers:?}"
+        );
     }
 
     #[test]

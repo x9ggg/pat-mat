@@ -117,9 +117,7 @@ impl CloseImpactReason {
                 "target has unresolved delivery_unknown item(s)"
             }
             CloseImpactReason::StoppingInProgress => "target has an in-progress turn interruption",
-            CloseImpactReason::WorkingSubAgents => {
-                "Main Agent owns sub-agent(s) with active work"
-            }
+            CloseImpactReason::WorkingSubAgents => "Main Agent owns sub-agent(s) with active work",
             CloseImpactReason::ImpactedSubAgents => {
                 "Main Agent owns sub-agent(s) with pending work, unsent draft, or unverified idle"
             }
@@ -292,63 +290,66 @@ pub fn evaluate_single_agent_close_safety(
         }
     };
 
-    let (idle_verified, has_unsent_draft, multiline_draft, input_state, blocking_prompt, active_work) =
-        if input.is_dsh {
-            (
-                status_idle,
-                false,
-                false,
-                InputState::Empty,
-                ScreenPromptKind::None,
-                status == "working",
-            )
-        } else if let Some(assessment) = input.screen {
-            let prompt_kind = assessment.prompt_kind;
-            let active = assessment.active_work;
-            let draft = assessment.input_state == InputState::NonEmpty;
-            let multiline = assessment.multiline_draft;
+    let (
+        idle_verified,
+        has_unsent_draft,
+        multiline_draft,
+        input_state,
+        blocking_prompt,
+        active_work,
+    ) = if input.is_dsh {
+        (
+            status_idle,
+            false,
+            false,
+            InputState::Empty,
+            ScreenPromptKind::None,
+            status == "working",
+        )
+    } else if let Some(assessment) = input.screen {
+        let prompt_kind = assessment.prompt_kind;
+        let active = assessment.active_work;
+        let draft = assessment.input_state == InputState::NonEmpty;
+        let multiline = assessment.multiline_draft;
 
-            if prompt_kind != ScreenPromptKind::None {
-                push_reason(CloseImpactReason::TargetBlocked);
-            }
-            if active {
-                push_reason(CloseImpactReason::TargetWorking);
-            }
-            if draft {
-                push_reason(CloseImpactReason::UnsentDraft);
-            }
+        if prompt_kind != ScreenPromptKind::None {
+            push_reason(CloseImpactReason::TargetBlocked);
+        }
+        if active {
+            push_reason(CloseImpactReason::TargetWorking);
+        }
+        if draft {
+            push_reason(CloseImpactReason::UnsentDraft);
+        }
 
-            let screen_confirmed_clean = match input.host {
-                HostKind::Herdr => assessment.safe_to_submit(),
-                HostKind::Hc => {
-                    assessment.safe_to_submit() || assessment.is_clean_plain_placeholder()
-                }
-            };
-            if !screen_confirmed_clean && !draft && prompt_kind == ScreenPromptKind::None && !active
-            {
-                push_reason(CloseImpactReason::IdleUnverified);
-            }
-
-            (
-                status_idle && screen_confirmed_clean,
-                draft,
-                multiline,
-                assessment.input_state,
-                prompt_kind,
-                active,
-            )
-        } else {
-            // Screen read failed / unavailable -> cannot positively confirm idle or zero draft!
-            push_reason(CloseImpactReason::IdleUnverified);
-            (
-                false,
-                false,
-                false,
-                InputState::Unknown,
-                ScreenPromptKind::None,
-                false,
-            )
+        let screen_confirmed_clean = match input.host {
+            HostKind::Herdr => assessment.safe_to_submit(),
+            HostKind::Hc => assessment.safe_to_submit() || assessment.is_clean_plain_placeholder(),
         };
+        if !screen_confirmed_clean && !draft && prompt_kind == ScreenPromptKind::None && !active {
+            push_reason(CloseImpactReason::IdleUnverified);
+        }
+
+        (
+            status_idle && screen_confirmed_clean,
+            draft,
+            multiline,
+            assessment.input_state,
+            prompt_kind,
+            active,
+        )
+    } else {
+        // Screen read failed / unavailable -> cannot positively confirm idle or zero draft!
+        push_reason(CloseImpactReason::IdleUnverified);
+        (
+            false,
+            false,
+            false,
+            InputState::Unknown,
+            ScreenPromptKind::None,
+            false,
+        )
+    };
 
     if input.is_stopping {
         push_reason(CloseImpactReason::StoppingInProgress);
@@ -536,9 +537,25 @@ mod tests {
         assert!(queued.has_impact);
         assert!(queued.reasons.contains(&CloseImpactReason::OpenTurn));
         assert!(queued.reasons.contains(&CloseImpactReason::OpenAsk));
-        assert!(queued.reasons.contains(&CloseImpactReason::StoppingInProgress));
-        assert!(queued.reasons.contains(&CloseImpactReason::PendingQueueItems));
-        assert!(queued.reasons.contains(&CloseImpactReason::DeliveryUnknownPaused));
-        assert!(queued.reasons.contains(&CloseImpactReason::ActiveSpawnReservation));
+        assert!(
+            queued
+                .reasons
+                .contains(&CloseImpactReason::StoppingInProgress)
+        );
+        assert!(
+            queued
+                .reasons
+                .contains(&CloseImpactReason::PendingQueueItems)
+        );
+        assert!(
+            queued
+                .reasons
+                .contains(&CloseImpactReason::DeliveryUnknownPaused)
+        );
+        assert!(
+            queued
+                .reasons
+                .contains(&CloseImpactReason::ActiveSpawnReservation)
+        );
     }
 }

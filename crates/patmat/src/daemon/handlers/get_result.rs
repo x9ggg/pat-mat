@@ -523,12 +523,8 @@ pub fn handle_get_result(
             && last_live_probe.elapsed() >= MANAGED_TURN_LIVE_PROBE_INTERVAL
         {
             last_live_probe = Instant::now();
-            match observe_open_managed_turn_for_caller(
-                state,
-                adapter,
-                &latest,
-                is_active_initiator,
-            ) {
+            match observe_open_managed_turn_for_caller(state, adapter, &latest, is_active_initiator)
+            {
                 Ok(Some(updated)) => {
                     latest = updated;
                     if let Some(mut ready) = evaluate_terminal(&latest, true) {
@@ -1348,11 +1344,7 @@ fn evaluate_terminal(
     // - `AutoConfirmedReceived` / `HumanConfirmReceived`: continues tracking original ask!
     // - `HumanAbandoned` / `HumanRedispatched`: terminal resolution returned cleanly with linked ID!
     if ask.delivery == "unknown" {
-        match ask
-            .delivery_resolution
-            .as_ref()
-            .map(|r| r.resolution_state)
-        {
+        match ask.delivery_resolution.as_ref().map(|r| r.resolution_state) {
             Some(
                 patmat_core::queue::ResolutionState::AutoConfirmedReceived
                 | patmat_core::queue::ResolutionState::HumanConfirmReceived,
@@ -1381,7 +1373,11 @@ fn evaluate_terminal(
 
 fn auto_no_output_error(ask: &PersistedAskRecord) -> PatmatError {
     let turn_str = ask.turn.map(|t| format!(" (turn {t})")).unwrap_or_default();
-    let cli_label = match ask.task_meta.as_ref().and_then(|m| m.target_kind.as_deref()) {
+    let cli_label = match ask
+        .task_meta
+        .as_ref()
+        .and_then(|m| m.target_kind.as_deref())
+    {
         Some("codex") => "Codex",
         Some("agy") => "AGY",
         Some("claude") => "Claude",
@@ -1673,10 +1669,16 @@ pub(crate) fn build_queue_tell_result(
         .get_delivery_evidence(&item.message_id)
         .ok()
         .flatten()
-        .unwrap_or_else(|| (item.state.as_str().to_string(), item.last_error_code.clone(), None));
+        .unwrap_or_else(|| {
+            (
+                item.state.as_str().to_string(),
+                item.last_error_code.clone(),
+                None,
+            )
+        });
     let replaced_by = extract_json_str(evidence_json.as_deref(), "replaced_by");
-    let cancel_reason = extract_json_str(evidence_json.as_deref(), "cancel_reason")
-        .or_else(|| host_code.clone());
+    let cancel_reason =
+        extract_json_str(evidence_json.as_deref(), "cancel_reason").or_else(|| host_code.clone());
     let paused_reason = store
         .get_target_queue_state(&item.target_instance_id)
         .ok()
@@ -1697,8 +1699,9 @@ pub(crate) fn build_queue_tell_result(
         .ok()
         .flatten();
     if let Some(ref res) = resolution {
-        record.delivery_resolution =
-            Some(crate::daemon::handlers::reply::resolution_record_to_info(res));
+        record.delivery_resolution = Some(
+            crate::daemon::handlers::reply::resolution_record_to_info(res),
+        );
         match res.resolution_state {
             patmat_core::queue::ResolutionState::HumanAbandoned => {
                 record.result_status = Some("abandoned".to_string());
@@ -1821,7 +1824,11 @@ fn handle_queue_tell_result(
     deadline: Instant,
     host: &str,
 ) -> Result<Value, RpcError> {
-    if wait_seconds == 0 || !matches!(initial.state, QueueItemState::Queued | QueueItemState::Sending)
+    if wait_seconds == 0
+        || !matches!(
+            initial.state,
+            QueueItemState::Queued | QueueItemState::Sending
+        )
     {
         let store = state.store();
         return serialize_result(build_queue_tell_result(&store, &initial));
@@ -1853,7 +1860,10 @@ fn handle_queue_tell_result(
                     &store, &msg_id, host,
                 )));
             };
-            if !matches!(latest.state, QueueItemState::Queued | QueueItemState::Sending) {
+            if !matches!(
+                latest.state,
+                QueueItemState::Queued | QueueItemState::Sending
+            ) {
                 return serialize_result(build_queue_tell_result(&store, &latest));
             }
         }
@@ -2056,7 +2066,10 @@ mod tests {
                 err.message,
                 expected_prefix
             );
-            assert!(err.message.contains("explicit `patmat reply ask_no_out_1` remains open"));
+            assert!(
+                err.message
+                    .contains("explicit `patmat reply ask_no_out_1` remains open")
+            );
         }
     }
 }

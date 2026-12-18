@@ -680,7 +680,18 @@ mod tests {
     #[test]
     fn resolves_main_worktree_subdirs_linked_worktree_and_non_git() {
         #[cfg(not(windows))]
-        let (tmp_prefix, real_prefix, repo_root, wt2_root, wt2_gitdir_line, sub_a_in, sub_b_in, wt2_in, plain_in, plain_out) = (
+        let (
+            tmp_prefix,
+            real_prefix,
+            repo_root,
+            wt2_root,
+            wt2_gitdir_line,
+            sub_a_in,
+            sub_b_in,
+            wt2_in,
+            plain_in,
+            plain_out,
+        ) = (
             "/tmp",
             "/private/tmp",
             "/private/tmp/repo",
@@ -693,7 +704,18 @@ mod tests {
             "/private/tmp/plain/sub",
         );
         #[cfg(windows)]
-        let (tmp_prefix, real_prefix, repo_root, wt2_root, wt2_gitdir_line, sub_a_in, sub_b_in, wt2_in, plain_in, plain_out) = (
+        let (
+            tmp_prefix,
+            real_prefix,
+            repo_root,
+            wt2_root,
+            wt2_gitdir_line,
+            sub_a_in,
+            sub_b_in,
+            wt2_in,
+            plain_in,
+            plain_out,
+        ) = (
             r"C:\tmp",
             r"C:\real\tmp",
             r"C:\real\tmp\repo",

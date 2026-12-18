@@ -478,7 +478,9 @@ pub fn handle_tell(
             .get_spawn_relation_any(&target_inst.instance_id)
             .ok()
             .flatten()
-            .is_some_and(|r| r.ended_at.is_none() && r.parent_instance_id == caller_inst.instance_id);
+            .is_some_and(|r| {
+                r.ended_at.is_none() && r.parent_instance_id == caller_inst.instance_id
+            });
         let target_addr_preview = target_inst
             .current_name
             .as_deref()
@@ -925,10 +927,12 @@ fn replay_tell_outcome(
             if let Ok(Some(item)) = store.get_queue_item(rid) {
                 if item.state == QueueItemState::Queued {
                     let from_address = match store.get_instance(&item.from_id).ok().flatten() {
-                        Some(inst) => match inst.current_name.as_deref().filter(|s| !s.is_empty()) {
-                            Some(n) => format!("{n}@{}", inst.pane_id),
-                            None => inst.pane_id,
-                        },
+                        Some(inst) => {
+                            match inst.current_name.as_deref().filter(|s| !s.is_empty()) {
+                                Some(n) => format!("{n}@{}", inst.pane_id),
+                                None => inst.pane_id,
+                            }
+                        }
                         None => item.from_id.clone(),
                     };
                     let sess = store.get_session(&item.target_session_id).ok().flatten();

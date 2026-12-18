@@ -192,9 +192,8 @@ fn live_matches_close_instance(
         return false;
     }
     if host == HostKind::Herdr && inst.incarnation_kind == HERDR_SPAWN_TERMINAL_KIND {
-        let same_placeholder = herdr_codex_spawn_terminal_incarnation(live).is_some_and(|p| {
-            p.kind == inst.incarnation_kind && p.value == inst.incarnation_value
-        });
+        let same_placeholder = herdr_codex_spawn_terminal_incarnation(live)
+            .is_some_and(|p| p.kind == inst.incarnation_kind && p.value == inst.incarnation_value);
         let upgraded_first = live.identity_verified
             && live.incarnation.as_ref().is_some_and(|inc| {
                 inc.kind == "host_session"
@@ -284,8 +283,7 @@ fn resolve_close_target(
         .agents
         .into_iter()
         .find(|d| {
-            d.session_id == resolved.session_id
-                && d.host_agent.pane_id == resolved.ordinary.pane_id
+            d.session_id == resolved.session_id && d.host_agent.pane_id == resolved.ordinary.pane_id
         })
         .expect("resolved management candidate came from snapshot");
 
@@ -589,12 +587,12 @@ fn inspect_close_impact_under_locks(
         } else {
             Vec::new()
         };
-        (mt, mt_origin, open_asks, pending_q, unknown_q, paused, active_res)
+        (
+            mt, mt_origin, open_asks, pending_q, unknown_q, paused, active_res,
+        )
     };
 
-    let target_is_stopping = state
-        .main_turn_stops
-        .is_stopping(&target.inst.instance_id)
+    let target_is_stopping = state.main_turn_stops.is_stopping(&target.inst.instance_id)
         || target_open_turn
             .as_ref()
             .is_some_and(|mt| mt.state == patmat_core::evidence::ManagedTurnState::Stopping);
@@ -706,7 +704,13 @@ fn inspect_close_impact_under_locks(
             None,
         );
 
-        let (child_open_turn, child_open_turn_origin, child_pending_q, child_unknown_q, child_paused) = {
+        let (
+            child_open_turn,
+            child_open_turn_origin,
+            child_pending_q,
+            child_unknown_q,
+            child_paused,
+        ) = {
             let store = state.store();
             let mt = store.get_open_managed_turn(&child_inst.instance_id)?;
             let mt_origin = match &mt {
@@ -797,12 +801,13 @@ fn inspect_close_impact_under_locks(
             Ok(live_ch) => {
                 let matches = live_agent_matches_instance(host_kind, &live_ch, &child_inst);
                 if matches {
-                    let verified_inc = extract_verified_incarnation(host_kind, &live_ch, &child_inst)
-                        .unwrap_or_else(|| Incarnation {
-                            kind: child_inst.incarnation_kind.clone(),
-                            value: child_inst.incarnation_value.clone(),
-                            source: host_kind.as_str().into(),
-                        });
+                    let verified_inc =
+                        extract_verified_incarnation(host_kind, &live_ch, &child_inst)
+                            .unwrap_or_else(|| Incarnation {
+                                kind: child_inst.incarnation_kind.clone(),
+                                value: child_inst.incarnation_value.clone(),
+                                source: host_kind.as_str().into(),
+                            });
                     let child_screen = if child_is_dsh {
                         None
                     } else {
@@ -832,7 +837,10 @@ fn inspect_close_impact_under_locks(
                     let summary = CloseImpactSubAgentSummary {
                         instance_id: child_inst.instance_id.clone(),
                         pane_id: child_inst.pane_id.clone(),
-                        full_name: live_ch.name.clone().or_else(|| child_inst.current_name.clone()),
+                        full_name: live_ch
+                            .name
+                            .clone()
+                            .or_else(|| child_inst.current_name.clone()),
                         address: child_address.clone(),
                         kind: child_inst.kind.clone(),
                         host_status: eval.normalized_status.into(),
@@ -1048,16 +1056,26 @@ fn inspect_close_impact_under_locks(
 
     // Sort collections deterministically so `snapshot_digest` is canonical and stable.
     running_turns.sort_by(|a, b| {
-        (&a.target_instance_id, &a.task_id, &a.state, a.turn)
-            .cmp(&(&b.target_instance_id, &b.task_id, &b.state, b.turn))
+        (&a.target_instance_id, &a.task_id, &a.state, a.turn).cmp(&(
+            &b.target_instance_id,
+            &b.task_id,
+            &b.state,
+            b.turn,
+        ))
     });
     pending_queue_items.sort_by(|a, b| {
-        (&a.target_instance_id, &a.task_id, &a.state)
-            .cmp(&(&b.target_instance_id, &b.task_id, &b.state))
+        (&a.target_instance_id, &a.task_id, &a.state).cmp(&(
+            &b.target_instance_id,
+            &b.task_id,
+            &b.state,
+        ))
     });
     unknown_delivery_items.sort_by(|a, b| {
-        (&a.target_instance_id, &a.task_id, &a.state)
-            .cmp(&(&b.target_instance_id, &b.task_id, &b.state))
+        (&a.target_instance_id, &a.task_id, &a.state).cmp(&(
+            &b.target_instance_id,
+            &b.task_id,
+            &b.state,
+        ))
     });
     owned_subagent_summaries.sort_by(|a, b| a.instance_id.cmp(&b.instance_id));
     let mut active_spawn_reservations: Vec<String> = target_in_progress_res
@@ -1265,7 +1283,8 @@ fn deliver_close_originator_notifications(
         let originator_notified = if item.origin_type == "management" {
             "reported_in_response".to_string()
         } else if item.origin_type == "agent" {
-            let cas_key = NotificationJobCasKey::new(&item.task_id, NotificationKind::TargetClosed, 0);
+            let cas_key =
+                NotificationJobCasKey::new(&item.task_id, NotificationKind::TargetClosed, 0);
             if closed_instance_ids.contains(&item.origin_id) {
                 let mut store = state.store();
                 let _ = store.skip_pending_notification_job(
@@ -1399,9 +1418,7 @@ pub fn handle_close_agent(
 
     let canonical_args = serde_json::to_vec(&parsed.args)
         .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
-    let expected_summary = sanitize_single_line(raw_to)
-        .ok()
-        .filter(|s| !s.is_empty());
+    let expected_summary = sanitize_single_line(raw_to).ok().filter(|s| !s.is_empty());
 
     // 1. Centralized management authorization FIRST (direct IPC, Full scope, revocation,
     //    and ambiguous-origin local confirmation BEFORE any discovery, screen read, or host call).
@@ -1424,9 +1441,12 @@ pub fn handle_close_agent(
 
     // 2. Check idempotent `operation_id` replay BEFORE discovery so replaying a completed close
     //    returns its recorded result and NEVER harms a replacement instance.
-    if let Some((op_state, outcome_json)) =
-        check_existing_close_replay(state, &parsed.operation_id, &caller.principal_id, &canonical_args)?
-    {
+    if let Some((op_state, outcome_json)) = check_existing_close_replay(
+        state,
+        &parsed.operation_id,
+        &caller.principal_id,
+        &canonical_args,
+    )? {
         return replay_close_outcome(&parsed.operation_id, &op_state, outcome_json.as_deref());
     }
 
@@ -1476,67 +1496,71 @@ pub fn handle_close_agent(
         &target.inst.instance_id,
         is_main_agent,
         |guards, owned_children| {
-    // F7: Re-verify desktop pairing & connection still active inside lock.
-    caller
-        .verify_desktop_still_active(state, "close_agent")
-        .map_err(|e| RpcError::application(&e))?;
+            // F7: Re-verify desktop pairing & connection still active inside lock.
+            caller
+                .verify_desktop_still_active(state, "close_agent")
+                .map_err(|e| RpcError::application(&e))?;
 
-    // 5. Re-verify target instance still live in SQLite AND on host with exact incarnation.
-    let target_still_live = {
-        let store = state.store();
-        store
-            .get_instance(&target.inst.instance_id)
-            .map_err(|e| RpcError::application(&e))?
-            .filter(|i| i.ended_at.is_none())
-    };
-    let Some(target_inst_live) = target_still_live else {
-        return Err(RpcError::application(
-            &PatmatError::new(
-                ErrorCode::StaleInstance,
-                format!(
-                    "{target_address} ({}) is no longer a live instance; aborting close.",
-                    target.inst.instance_id
-                ),
-            )
-            .with_stage("identity")
-            .with_host(host_kind.as_str())
-            .with_target(&target_address),
-        ));
-    };
-
-    let live_target = if target_is_dsh {
-        match dsh::inspect_if_dsh(state, &target.host_addr()) {
-            Some(res) => res,
-            None => Err(PatmatError::new(
-                ErrorCode::TargetGone,
-                format!("{target_address} dsh ACP binding is already gone."),
-            )
-            .with_stage("close")
-            .with_host(host_kind.as_str())
-            .with_target(&target_address)),
-        }
-    } else {
-        adapter.inspect(&target.host_addr(), now_utc_ms())
-    }
-    .map_err(|e| {
-            if matches!(e.code, ErrorCode::TargetNotFound | ErrorCode::TargetGone) {
-                RpcError::application(
+            // 5. Re-verify target instance still live in SQLite AND on host with exact incarnation.
+            let target_still_live = {
+                let store = state.store();
+                store
+                    .get_instance(&target.inst.instance_id)
+                    .map_err(|e| RpcError::application(&e))?
+                    .filter(|i| i.ended_at.is_none())
+            };
+            let Some(target_inst_live) = target_still_live else {
+                return Err(RpcError::application(
                     &PatmatError::new(
+                        ErrorCode::StaleInstance,
+                        format!(
+                            "{target_address} ({}) is no longer a live instance; aborting close.",
+                            target.inst.instance_id
+                        ),
+                    )
+                    .with_stage("identity")
+                    .with_host(host_kind.as_str())
+                    .with_target(&target_address),
+                ));
+            };
+
+            let live_target = if target_is_dsh {
+                match dsh::inspect_if_dsh(state, &target.host_addr()) {
+                    Some(res) => res,
+                    None => Err(PatmatError::new(
                         ErrorCode::TargetGone,
-                        format!("{target_address} is already gone."),
+                        format!("{target_address} dsh ACP binding is already gone."),
                     )
                     .with_stage("close")
                     .with_host(host_kind.as_str())
-                    .with_target(&target_address),
-                )
+                    .with_target(&target_address)),
+                }
             } else {
-                RpcError::application(&e)
+                adapter.inspect(&target.host_addr(), now_utc_ms())
             }
-        })?;
+            .map_err(|e| {
+                if matches!(e.code, ErrorCode::TargetNotFound | ErrorCode::TargetGone) {
+                    RpcError::application(
+                        &PatmatError::new(
+                            ErrorCode::TargetGone,
+                            format!("{target_address} is already gone."),
+                        )
+                        .with_stage("close")
+                        .with_host(host_kind.as_str())
+                        .with_target(&target_address),
+                    )
+                } else {
+                    RpcError::application(&e)
+                }
+            })?;
 
-    if !live_matches_close_instance(host_kind, &live_target, &target_inst_live, &target.incarnation)
-    {
-        return Err(RpcError::application(
+            if !live_matches_close_instance(
+                host_kind,
+                &live_target,
+                &target_inst_live,
+                &target.incarnation,
+            ) {
+                return Err(RpcError::application(
             &PatmatError::new(
                 ErrorCode::StaleInstance,
                 format!(
@@ -1547,67 +1571,67 @@ pub fn handle_close_agent(
             .with_host(host_kind.as_str())
             .with_target(&target_address),
         ));
-    }
-    let verified_target_inc =
-        extract_verified_incarnation(host_kind, &live_target, &target_inst_live)
-            .unwrap_or_else(|| target.incarnation.clone());
+            }
+            let verified_target_inc =
+                extract_verified_incarnation(host_kind, &live_target, &target_inst_live)
+                    .unwrap_or_else(|| target.incarnation.clone());
 
-    // 6. Inspect live impact scope for target + all actual owned sub-agents (ZERO draft leak!).
-    let check_now = daemon_now_ms(&state.paths);
-    let (impact, inspected_children) = inspect_close_impact_under_locks(
-        state,
-        &target,
-        &live_target,
-        &verified_target_inc,
-        owned_children,
-        check_now,
-    )
-    .map_err(|e| RpcError::application(&e))?;
-
-    let owner = caller.prompt_owner();
-    let ttl_ms = effective_close_snapshot_ttl_ms(&state.paths);
-
-    // 7. Confirmation / Re-verification Gate:
-    //    - If caller supplied `confirm_snapshot_id`: ALWAYS validate against live target instance,
-    //      incarnation, caller, TTL, and `impact.snapshot_digest`! Any drift returns
-    //      `ImpactChanged` with a fresh snapshot token and ZERO host closes.
-    //    - Otherwise: direct close is permitted ONLY when `!impact.has_impact &&
-    //      impact.direct_close_allowed`; any impact or unverified idle returns
-    //      `ConfirmationRequired` with a fresh snapshot token and ZERO host closes (even if bare
-    //      `force=true` was sent without a bound `confirm_snapshot_id`).
-    if let Some(ref snap_id) = parsed.args.confirm_snapshot_id {
-        let consume_res = state
-            .close_snapshots
-            .validate_and_consume(CloseSnapshotConsumeCheck {
-                snapshot_id: snap_id.trim(),
-                owner: &owner,
-                live_target_instance_id: &target.inst.instance_id,
-                live_incarnation_kind: &verified_target_inc.kind,
-                live_incarnation_value: &verified_target_inc.value,
-                live_impact_digest: &impact.snapshot_digest,
-                now_ms: check_now,
-                host: host_kind,
-                target_label: &target_address,
-            })
+            // 6. Inspect live impact scope for target + all actual owned sub-agents (ZERO draft leak!).
+            let check_now = daemon_now_ms(&state.paths);
+            let (impact, inspected_children) = inspect_close_impact_under_locks(
+                state,
+                &target,
+                &live_target,
+                &verified_target_inc,
+                owned_children,
+                check_now,
+            )
             .map_err(|e| RpcError::application(&e))?;
 
-        if consume_res == CloseSnapshotConsumeOutcome::ImpactChanged {
-            let fresh_snap = state.close_snapshots.issue(
-                owner,
-                target.inst.instance_id.clone(),
-                verified_target_inc.kind.clone(),
-                verified_target_inc.value.clone(),
-                impact.snapshot_digest.clone(),
-                check_now,
-                ttl_ms,
-                random_16(),
-            );
-            drop(guards);
-            let msg = format!(
-                "Impact scope for {target_address} changed since snapshot {snap_id}; zero agents were closed. Review updated impact and re-confirm with {}.",
-                fresh_snap.snapshot_id
-            );
-            let err = PatmatError::new(ErrorCode::OperationConflict, msg.clone())
+            let owner = caller.prompt_owner();
+            let ttl_ms = effective_close_snapshot_ttl_ms(&state.paths);
+
+            // 7. Confirmation / Re-verification Gate:
+            //    - If caller supplied `confirm_snapshot_id`: ALWAYS validate against live target instance,
+            //      incarnation, caller, TTL, and `impact.snapshot_digest`! Any drift returns
+            //      `ImpactChanged` with a fresh snapshot token and ZERO host closes.
+            //    - Otherwise: direct close is permitted ONLY when `!impact.has_impact &&
+            //      impact.direct_close_allowed`; any impact or unverified idle returns
+            //      `ConfirmationRequired` with a fresh snapshot token and ZERO host closes (even if bare
+            //      `force=true` was sent without a bound `confirm_snapshot_id`).
+            if let Some(ref snap_id) = parsed.args.confirm_snapshot_id {
+                let consume_res = state
+                    .close_snapshots
+                    .validate_and_consume(CloseSnapshotConsumeCheck {
+                        snapshot_id: snap_id.trim(),
+                        owner: &owner,
+                        live_target_instance_id: &target.inst.instance_id,
+                        live_incarnation_kind: &verified_target_inc.kind,
+                        live_incarnation_value: &verified_target_inc.value,
+                        live_impact_digest: &impact.snapshot_digest,
+                        now_ms: check_now,
+                        host: host_kind,
+                        target_label: &target_address,
+                    })
+                    .map_err(|e| RpcError::application(&e))?;
+
+                if consume_res == CloseSnapshotConsumeOutcome::ImpactChanged {
+                    let fresh_snap = state.close_snapshots.issue(
+                        owner,
+                        target.inst.instance_id.clone(),
+                        verified_target_inc.kind.clone(),
+                        verified_target_inc.value.clone(),
+                        impact.snapshot_digest.clone(),
+                        check_now,
+                        ttl_ms,
+                        random_16(),
+                    );
+                    drop(guards);
+                    let msg = format!(
+                        "Impact scope for {target_address} changed since snapshot {snap_id}; zero agents were closed. Review updated impact and re-confirm with {}.",
+                        fresh_snap.snapshot_id
+                    );
+                    let err = PatmatError::new(ErrorCode::OperationConflict, msg.clone())
                 .with_stage("confirmation")
                 .with_host(host_kind.as_str())
                 .with_target(&target_address)
@@ -1618,61 +1642,61 @@ pub fn handle_close_agent(
                     "Review updated impact scope, then confirm with `patmat manage close instance:{} --force --confirm-snapshot {}` (or MCP force=true + confirm_snapshot_id).",
                     target.inst.instance_id, fresh_snap.snapshot_id
                 ));
-            let res = CloseAgentResult {
-                operation_id: parsed.operation_id,
-                status: CloseStatus::ImpactChanged,
-                all_succeeded: false,
-                host: host_kind,
-                session: target.session_summary(),
-                session_id: target.disc.session_id.clone(),
-                instance_id: target.inst.instance_id.clone(),
-                agent_role: target.agent_role().into(),
-                parent_instance_id: target.parent_instance_id.clone(),
-                pane_id: target.disc.host_agent.pane_id.clone(),
-                full_name: target_full_name,
-                address: target_address,
-                kind: target.inst.kind.clone(),
-                confirm_snapshot_id: Some(fresh_snap.snapshot_id),
-                snapshot_expires_at: Some(fresh_snap.expires_at),
-                impact,
-                target_outcome: None,
-                subagent_outcomes: Vec::new(),
-                affected_tasks: Vec::new(),
-                message: msg,
-                warnings: Vec::new(),
-                error: Some(err),
-            };
-            return serde_json::to_value(res)
-                .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()));
-        }
-    } else if impact.has_impact || !impact.direct_close_allowed {
-        let snap = state.close_snapshots.issue(
-            owner,
-            target.inst.instance_id.clone(),
-            verified_target_inc.kind.clone(),
-            verified_target_inc.value.clone(),
-            impact.snapshot_digest.clone(),
-            check_now,
-            ttl_ms,
-            random_16(),
-        );
-        drop(guards);
-        let reason_summary = impact
-            .impact_reasons
-            .iter()
-            .map(|r| r.human_summary())
-            .collect::<Vec<_>>()
-            .join("; ");
-        let msg = if parsed.args.force {
-            format!(
-                "Cannot force-close {target_address} without confirming the verified impact snapshot ({reason_summary}); zero agents were closed."
-            )
-        } else {
-            format!(
-                "Direct close refused for {target_address}: {reason_summary}. Explicit force confirmation is required."
-            )
-        };
-        let err = PatmatError::new(ErrorCode::OperationConflict, msg.clone())
+                    let res = CloseAgentResult {
+                        operation_id: parsed.operation_id,
+                        status: CloseStatus::ImpactChanged,
+                        all_succeeded: false,
+                        host: host_kind,
+                        session: target.session_summary(),
+                        session_id: target.disc.session_id.clone(),
+                        instance_id: target.inst.instance_id.clone(),
+                        agent_role: target.agent_role().into(),
+                        parent_instance_id: target.parent_instance_id.clone(),
+                        pane_id: target.disc.host_agent.pane_id.clone(),
+                        full_name: target_full_name,
+                        address: target_address,
+                        kind: target.inst.kind.clone(),
+                        confirm_snapshot_id: Some(fresh_snap.snapshot_id),
+                        snapshot_expires_at: Some(fresh_snap.expires_at),
+                        impact,
+                        target_outcome: None,
+                        subagent_outcomes: Vec::new(),
+                        affected_tasks: Vec::new(),
+                        message: msg,
+                        warnings: Vec::new(),
+                        error: Some(err),
+                    };
+                    return serde_json::to_value(res)
+                        .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()));
+                }
+            } else if impact.has_impact || !impact.direct_close_allowed {
+                let snap = state.close_snapshots.issue(
+                    owner,
+                    target.inst.instance_id.clone(),
+                    verified_target_inc.kind.clone(),
+                    verified_target_inc.value.clone(),
+                    impact.snapshot_digest.clone(),
+                    check_now,
+                    ttl_ms,
+                    random_16(),
+                );
+                drop(guards);
+                let reason_summary = impact
+                    .impact_reasons
+                    .iter()
+                    .map(|r| r.human_summary())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let msg = if parsed.args.force {
+                    format!(
+                        "Cannot force-close {target_address} without confirming the verified impact snapshot ({reason_summary}); zero agents were closed."
+                    )
+                } else {
+                    format!(
+                        "Direct close refused for {target_address}: {reason_summary}. Explicit force confirmation is required."
+                    )
+                };
+                let err = PatmatError::new(ErrorCode::OperationConflict, msg.clone())
             .with_stage("confirmation")
             .with_host(host_kind.as_str())
             .with_target(&target_address)
@@ -1683,89 +1707,93 @@ pub fn handle_close_agent(
                 "Review the listed impact scope, then confirm with `patmat manage close instance:{} --force --confirm-snapshot {}` (or MCP force=true + confirm_snapshot_id).",
                 target.inst.instance_id, snap.snapshot_id
             ));
-        let res = CloseAgentResult {
-            operation_id: parsed.operation_id,
-            status: CloseStatus::ConfirmationRequired,
-            all_succeeded: false,
-            host: host_kind,
-            session: target.session_summary(),
-            session_id: target.disc.session_id.clone(),
-            instance_id: target.inst.instance_id.clone(),
-            agent_role: target.agent_role().into(),
-            parent_instance_id: target.parent_instance_id.clone(),
-            pane_id: target.disc.host_agent.pane_id.clone(),
-            full_name: target_full_name,
-            address: target_address,
-            kind: target.inst.kind.clone(),
-            confirm_snapshot_id: Some(snap.snapshot_id),
-            snapshot_expires_at: Some(snap.expires_at),
-            impact,
-            target_outcome: None,
-            subagent_outcomes: Vec::new(),
-            affected_tasks: Vec::new(),
-            message: msg,
-            warnings: Vec::new(),
-            error: Some(err),
-        };
-        return serde_json::to_value(res)
-            .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()));
-    }
+                let res = CloseAgentResult {
+                    operation_id: parsed.operation_id,
+                    status: CloseStatus::ConfirmationRequired,
+                    all_succeeded: false,
+                    host: host_kind,
+                    session: target.session_summary(),
+                    session_id: target.disc.session_id.clone(),
+                    instance_id: target.inst.instance_id.clone(),
+                    agent_role: target.agent_role().into(),
+                    parent_instance_id: target.parent_instance_id.clone(),
+                    pane_id: target.disc.host_agent.pane_id.clone(),
+                    full_name: target_full_name,
+                    address: target_address,
+                    kind: target.inst.kind.clone(),
+                    confirm_snapshot_id: Some(snap.snapshot_id),
+                    snapshot_expires_at: Some(snap.expires_at),
+                    impact,
+                    target_outcome: None,
+                    subagent_outcomes: Vec::new(),
+                    affected_tasks: Vec::new(),
+                    message: msg,
+                    warnings: Vec::new(),
+                    error: Some(err),
+                };
+                return serde_json::to_value(res)
+                    .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()));
+            }
 
-    // 8. Reserve durable `operations` row right before executing host closures.
-    let reservation = {
-        let mut store = state.store();
-        store
-            .reserve_operation(
-                &parsed.operation_id,
-                &caller.principal_id,
-                "close_agent",
-                &canonical_args,
-                check_now,
-            )
-            .map_err(|e| RpcError::application(&e))?
-    };
-    if let OperationReservation::Replay {
-        state: op_state,
-        outcome_json,
-        ..
-    } = reservation
-    {
-        return replay_close_outcome(&parsed.operation_id, &op_state, outcome_json.as_deref());
-    }
+            // 8. Reserve durable `operations` row right before executing host closures.
+            let reservation = {
+                let mut store = state.store();
+                store
+                    .reserve_operation(
+                        &parsed.operation_id,
+                        &caller.principal_id,
+                        "close_agent",
+                        &canonical_args,
+                        check_now,
+                    )
+                    .map_err(|e| RpcError::application(&e))?
+            };
+            if let OperationReservation::Replay {
+                state: op_state,
+                outcome_json,
+                ..
+            } = reservation
+            {
+                return replay_close_outcome(
+                    &parsed.operation_id,
+                    &op_state,
+                    outcome_json.as_deref(),
+                );
+            }
 
-    // 9. Execute closures (owned sub-agents first, then primary target), recording per-item
-    //    actual outcomes truthfully and NEVER marking a failed/unknown host close as ended!
-    let mut subagent_outcomes: Vec<CloseAgentItemOutcome> =
-        Vec::with_capacity(inspected_children.len());
-    let mut closed_instance_ids: HashSet<String> = HashSet::new();
-    let mut all_wake_ids: Vec<String> = Vec::new();
-    let mut pending_notifies: Vec<PendingOriginatorNotify> = Vec::new();
-    let mut unchanged_failed_tasks: Vec<CloseAffectedTaskOutcome> = Vec::new();
-    let mut warnings: Vec<String> = Vec::new();
-    let mut store_failure_seen: Option<PatmatError> = None;
+            // 9. Execute closures (owned sub-agents first, then primary target), recording per-item
+            //    actual outcomes truthfully and NEVER marking a failed/unknown host close as ended!
+            let mut subagent_outcomes: Vec<CloseAgentItemOutcome> =
+                Vec::with_capacity(inspected_children.len());
+            let mut closed_instance_ids: HashSet<String> = HashSet::new();
+            let mut all_wake_ids: Vec<String> = Vec::new();
+            let mut pending_notifies: Vec<PendingOriginatorNotify> = Vec::new();
+            let mut unchanged_failed_tasks: Vec<CloseAffectedTaskOutcome> = Vec::new();
+            let mut warnings: Vec<String> = Vec::new();
+            let mut store_failure_seen: Option<PatmatError> = None;
 
-    for child in inspected_children {
-        let child_is_dsh = is_dsh_instance(
-            state,
-            &target.disc.session,
-            &child.inst.pane_id,
-            &child.inst.kind,
-            &child.inst,
-            None,
-        );
-        let child_formal_dsh = child_is_dsh
-            && (child.inst.incarnation_kind == "dsh_acp"
-                || state
-                    .dsh
-                    .has_binding_for(&target.disc.session, &child.inst.pane_id));
-        let close_attempt: ChildCloseAttempt = if child_is_dsh && !child_formal_dsh {
-                Err((
-                    CloseItemOutcomeKind::Skipped,
-                    ErrorCode::ClientUnsupported.as_str().into(),
-                    "unmanaged dsh sub-agent cannot be closed via pane dismiss".into(),
-                ))
-            } else {
-                match child.live_state {
+            for child in inspected_children {
+                let child_is_dsh = is_dsh_instance(
+                    state,
+                    &target.disc.session,
+                    &child.inst.pane_id,
+                    &child.inst.kind,
+                    &child.inst,
+                    None,
+                );
+                let child_formal_dsh = child_is_dsh
+                    && (child.inst.incarnation_kind == "dsh_acp"
+                        || state
+                            .dsh
+                            .has_binding_for(&target.disc.session, &child.inst.pane_id));
+                let close_attempt: ChildCloseAttempt = if child_is_dsh && !child_formal_dsh {
+                    Err((
+                        CloseItemOutcomeKind::Skipped,
+                        ErrorCode::ClientUnsupported.as_str().into(),
+                        "unmanaged dsh sub-agent cannot be closed via pane dismiss".into(),
+                    ))
+                } else {
+                    match child.live_state {
                     OwnedChildLiveState::AlreadyGone => Ok((
                         CloseItemOutcomeKind::AlreadyGone,
                         false,
@@ -1838,40 +1866,104 @@ pub fn handle_close_agent(
                         }
                     }
                 }
-            };
-
-        match close_attempt {
-            Ok((outcome_kind, closed_tab, tab_id, detail)) => {
-                let end_now = now_utc_ms();
-                let term_res = {
-                    let mut store = state.store();
-                    store.finalize_closed_instance_atomic(
-                        &child.inst.instance_id,
-                        "parent_closed",
-                        end_now,
-                    )
                 };
-                match term_res {
-                    Ok(term) => {
-                        closed_instance_ids.insert(child.inst.instance_id.clone());
-                        state
-                            .prompts
-                            .observe_unblocked(&child.inst.instance_id, end_now);
-                        state
-                            .close_snapshots
-                            .invalidate_target(&child.inst.instance_id, end_now);
-                        for id in &term.wake_ask_ids {
-                            if !all_wake_ids.contains(id) {
-                                all_wake_ids.push(id.clone());
+
+                match close_attempt {
+                    Ok((outcome_kind, closed_tab, tab_id, detail)) => {
+                        let end_now = now_utc_ms();
+                        let term_res = {
+                            let mut store = state.store();
+                            store.finalize_closed_instance_atomic(
+                                &child.inst.instance_id,
+                                "parent_closed",
+                                end_now,
+                            )
+                        };
+                        match term_res {
+                            Ok(term) => {
+                                closed_instance_ids.insert(child.inst.instance_id.clone());
+                                state
+                                    .prompts
+                                    .observe_unblocked(&child.inst.instance_id, end_now);
+                                state
+                                    .close_snapshots
+                                    .invalidate_target(&child.inst.instance_id, end_now);
+                                for id in &term.wake_ask_ids {
+                                    if !all_wake_ids.contains(id) {
+                                        all_wake_ids.push(id.clone());
+                                    }
+                                }
+                                collect_pending_notifies_from_termination(
+                                    &child.inst,
+                                    &child.address,
+                                    &term,
+                                    "parent_closed",
+                                    &mut pending_notifies,
+                                );
+                                subagent_outcomes.push(CloseAgentItemOutcome {
+                                    instance_id: child.inst.instance_id,
+                                    role: "sub_agent".into(),
+                                    pane_id: child.inst.pane_id,
+                                    full_name: child.summary.full_name,
+                                    address: child.address,
+                                    outcome: outcome_kind,
+                                    closed_tab,
+                                    tab_id,
+                                    error_code: None,
+                                    detail,
+                                });
+                            }
+                            Err(store_err) => {
+                                warnings.push(format!(
+                            "sub-agent {} closed on host but SQLite finalization failed: {}",
+                            child.address, store_err.message
+                        ));
+                                if store_failure_seen.is_none() {
+                                    store_failure_seen = Some(store_err.clone());
+                                }
+                                subagent_outcomes.push(CloseAgentItemOutcome {
+                                    instance_id: child.inst.instance_id,
+                                    role: "sub_agent".into(),
+                                    pane_id: child.inst.pane_id,
+                                    full_name: child.summary.full_name,
+                                    address: child.address,
+                                    outcome: CloseItemOutcomeKind::Failed,
+                                    closed_tab,
+                                    tab_id,
+                                    error_code: Some(store_err.code.as_str().into()),
+                                    detail: format!(
+                                        "host closed, store finalization failed: {}",
+                                        store_err.message
+                                    ),
+                                });
                             }
                         }
-                        collect_pending_notifies_from_termination(
-                            &child.inst,
-                            &child.address,
-                            &term,
-                            "parent_closed",
-                            &mut pending_notifies,
-                        );
+                    }
+                    Err((outcome_kind, err_code, err_msg)) => {
+                        for t in child
+                            .running_turns
+                            .iter()
+                            .chain(child.pending_queue.iter())
+                            .chain(child.unknown_items.iter())
+                        {
+                            unchanged_failed_tasks.push(CloseAffectedTaskOutcome {
+                                task_id: t.task_id.clone(),
+                                kind: t.kind.clone(),
+                                target_instance_id: t.target_instance_id.clone(),
+                                target_address: t.target_address.clone(),
+                                origin_type: t.origin_type.clone(),
+                                origin_id: t.origin_id.clone(),
+                                origin_address: t.origin_address.clone(),
+                                previous_state: t.state.clone(),
+                                actual_outcome: AffectedTaskOutcomeKind::UnchangedCloseFailed,
+                                waiter_notified: false,
+                                originator_notified: "none".into(),
+                                detail: format!(
+                                    "sub-agent {} close failed ({err_code}); task left unchanged.",
+                                    child.address
+                                ),
+                            });
+                        }
                         subagent_outcomes.push(CloseAgentItemOutcome {
                             instance_id: child.inst.instance_id,
                             role: "sub_agent".into(),
@@ -1879,206 +1971,160 @@ pub fn handle_close_agent(
                             full_name: child.summary.full_name,
                             address: child.address,
                             outcome: outcome_kind,
-                            closed_tab,
-                            tab_id,
-                            error_code: None,
-                            detail,
-                        });
-                    }
-                    Err(store_err) => {
-                        warnings.push(format!(
-                            "sub-agent {} closed on host but SQLite finalization failed: {}",
-                            child.address, store_err.message
-                        ));
-                        if store_failure_seen.is_none() {
-                            store_failure_seen = Some(store_err.clone());
-                        }
-                        subagent_outcomes.push(CloseAgentItemOutcome {
-                            instance_id: child.inst.instance_id,
-                            role: "sub_agent".into(),
-                            pane_id: child.inst.pane_id,
-                            full_name: child.summary.full_name,
-                            address: child.address,
-                            outcome: CloseItemOutcomeKind::Failed,
-                            closed_tab,
-                            tab_id,
-                            error_code: Some(store_err.code.as_str().into()),
-                            detail: format!("host closed, store finalization failed: {}", store_err.message),
+                            closed_tab: false,
+                            tab_id: None,
+                            error_code: Some(err_code),
+                            detail: err_msg,
                         });
                     }
                 }
             }
-            Err((outcome_kind, err_code, err_msg)) => {
-                for t in child
-                    .running_turns
-                    .iter()
-                    .chain(child.pending_queue.iter())
-                    .chain(child.unknown_items.iter())
-                {
-                    unchanged_failed_tasks.push(CloseAffectedTaskOutcome {
-                        task_id: t.task_id.clone(),
-                        kind: t.kind.clone(),
-                        target_instance_id: t.target_instance_id.clone(),
-                        target_address: t.target_address.clone(),
-                        origin_type: t.origin_type.clone(),
-                        origin_id: t.origin_id.clone(),
-                        origin_address: t.origin_address.clone(),
-                        previous_state: t.state.clone(),
-                        actual_outcome: AffectedTaskOutcomeKind::UnchangedCloseFailed,
-                        waiter_notified: false,
-                        originator_notified: "none".into(),
-                        detail: format!(
-                            "sub-agent {} close failed ({err_code}); task left unchanged.",
-                            child.address
-                        ),
-                    });
-                }
-                subagent_outcomes.push(CloseAgentItemOutcome {
-                    instance_id: child.inst.instance_id,
-                    role: "sub_agent".into(),
-                    pane_id: child.inst.pane_id,
-                    full_name: child.summary.full_name,
-                    address: child.address,
-                    outcome: outcome_kind,
-                    closed_tab: false,
-                    tab_id: None,
-                    error_code: Some(err_code),
-                    detail: err_msg,
-                });
-            }
-        }
-    }
 
-    // Close primary target on host (re-using verified incarnation under target_lock).
-    let target_verified = VerifiedInstance {
-        instance_id: target.inst.instance_id.clone(),
-        session: target.disc.session.clone(),
-        pane_id: target.disc.host_agent.pane_id.clone(),
-        kind: target.inst.kind.clone(),
-        incarnation: verified_target_inc,
-    };
-    let target_created_tab_id = target
-        .own_spawn_relation
-        .as_ref()
-        .and_then(|r| r.created_tab_id.clone());
-    let target_current_tab_id = live_target
-        .raw
-        .get("tab_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-
-    let target_owner_kind = if is_main_agent {
-        ExecutionOwnerKind::IndependentMainAgent
-    } else {
-        ExecutionOwnerKind::ManagedSubAgent
-    };
-    let target_close_res = dsh::close_formal_or_host(
-        state,
-        adapter,
-        &target_verified,
-        target_owner_kind,
-        &DismissSpec {
-            force: true,
-            created_tab_id: target_created_tab_id.clone(),
-            current_tab_id: target_current_tab_id,
-        },
-    );
-
-    let target_outcome = match target_close_res {
-        Ok(ev) => {
-            let end_now = now_utc_ms();
-            let term_res = {
-                let mut store = state.store();
-                store.finalize_closed_instance_atomic(&target.inst.instance_id, "closed", end_now)
+            // Close primary target on host (re-using verified incarnation under target_lock).
+            let target_verified = VerifiedInstance {
+                instance_id: target.inst.instance_id.clone(),
+                session: target.disc.session.clone(),
+                pane_id: target.disc.host_agent.pane_id.clone(),
+                kind: target.inst.kind.clone(),
+                incarnation: verified_target_inc,
             };
-            match term_res {
-                Ok(term) => {
-                    closed_instance_ids.insert(target.inst.instance_id.clone());
-                    state
-                        .prompts
-                        .observe_unblocked(&target.inst.instance_id, end_now);
-                    state.main_turn_stops.clear(&target.inst.instance_id);
-                    state
-                        .close_snapshots
-                        .invalidate_target(&target.inst.instance_id, end_now);
-                    for id in &term.wake_ask_ids {
-                        if !all_wake_ids.contains(id) {
-                            all_wake_ids.push(id.clone());
+            let target_created_tab_id = target
+                .own_spawn_relation
+                .as_ref()
+                .and_then(|r| r.created_tab_id.clone());
+            let target_current_tab_id = live_target
+                .raw
+                .get("tab_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            let target_owner_kind = if is_main_agent {
+                ExecutionOwnerKind::IndependentMainAgent
+            } else {
+                ExecutionOwnerKind::ManagedSubAgent
+            };
+            let target_close_res = dsh::close_formal_or_host(
+                state,
+                adapter,
+                &target_verified,
+                target_owner_kind,
+                &DismissSpec {
+                    force: true,
+                    created_tab_id: target_created_tab_id.clone(),
+                    current_tab_id: target_current_tab_id,
+                },
+            );
+
+            let target_outcome = match target_close_res {
+                Ok(ev) => {
+                    let end_now = now_utc_ms();
+                    let term_res = {
+                        let mut store = state.store();
+                        store.finalize_closed_instance_atomic(
+                            &target.inst.instance_id,
+                            "closed",
+                            end_now,
+                        )
+                    };
+                    match term_res {
+                        Ok(term) => {
+                            closed_instance_ids.insert(target.inst.instance_id.clone());
+                            state
+                                .prompts
+                                .observe_unblocked(&target.inst.instance_id, end_now);
+                            state.main_turn_stops.clear(&target.inst.instance_id);
+                            state
+                                .close_snapshots
+                                .invalidate_target(&target.inst.instance_id, end_now);
+                            for id in &term.wake_ask_ids {
+                                if !all_wake_ids.contains(id) {
+                                    all_wake_ids.push(id.clone());
+                                }
+                            }
+                            collect_pending_notifies_from_termination(
+                                &target.inst,
+                                &target_address,
+                                &term,
+                                "closed",
+                                &mut pending_notifies,
+                            );
+                            CloseAgentItemOutcome {
+                                instance_id: target.inst.instance_id.clone(),
+                                role: target.agent_role().into(),
+                                pane_id: target.disc.host_agent.pane_id.clone(),
+                                full_name: target_full_name.clone(),
+                                address: target_address.clone(),
+                                outcome: CloseItemOutcomeKind::Closed,
+                                closed_tab: ev.closed_tab,
+                                tab_id: ev.closed_tab_id.or(target_created_tab_id),
+                                error_code: None,
+                                detail: format!(
+                                    "closed {} {}",
+                                    target.agent_role(),
+                                    target_address
+                                ),
+                            }
                         }
-                    }
-                    collect_pending_notifies_from_termination(
-                        &target.inst,
-                        &target_address,
-                        &term,
-                        "closed",
-                        &mut pending_notifies,
-                    );
-                    CloseAgentItemOutcome {
-                        instance_id: target.inst.instance_id.clone(),
-                        role: target.agent_role().into(),
-                        pane_id: target.disc.host_agent.pane_id.clone(),
-                        full_name: target_full_name.clone(),
-                        address: target_address.clone(),
-                        outcome: CloseItemOutcomeKind::Closed,
-                        closed_tab: ev.closed_tab,
-                        tab_id: ev.closed_tab_id.or(target_created_tab_id),
-                        error_code: None,
-                        detail: format!("closed {} {}", target.agent_role(), target_address),
-                    }
-                }
-                Err(store_err) => {
-                    warnings.push(format!(
+                        Err(store_err) => {
+                            warnings.push(format!(
                         "target {target_address} closed on host but SQLite finalization failed: {}",
                         store_err.message
                     ));
-                    if store_failure_seen.is_none() {
-                        store_failure_seen = Some(store_err.clone());
-                    }
-                    CloseAgentItemOutcome {
-                        instance_id: target.inst.instance_id.clone(),
-                        role: target.agent_role().into(),
-                        pane_id: target.disc.host_agent.pane_id.clone(),
-                        full_name: target_full_name.clone(),
-                        address: target_address.clone(),
-                        outcome: CloseItemOutcomeKind::Failed,
-                        closed_tab: ev.closed_tab,
-                        tab_id: ev.closed_tab_id.or(target_created_tab_id),
-                        error_code: Some(store_err.code.as_str().into()),
-                        detail: format!("host closed, store finalization failed: {}", store_err.message),
-                    }
-                }
-            }
-        }
-        Err(e) if matches!(e.code, ErrorCode::TargetNotFound | ErrorCode::TargetGone) => {
-            let end_now = now_utc_ms();
-            let term_res = {
-                let mut store = state.store();
-                store.finalize_closed_instance_atomic(&target.inst.instance_id, "closed", end_now)
-            };
-            match term_res {
-                Ok(term) => {
-                    closed_instance_ids.insert(target.inst.instance_id.clone());
-                    state
-                        .prompts
-                        .observe_unblocked(&target.inst.instance_id, end_now);
-                    state.main_turn_stops.clear(&target.inst.instance_id);
-                    state
-                        .close_snapshots
-                        .invalidate_target(&target.inst.instance_id, end_now);
-                    for id in &term.wake_ask_ids {
-                        if !all_wake_ids.contains(id) {
-                            all_wake_ids.push(id.clone());
+                            if store_failure_seen.is_none() {
+                                store_failure_seen = Some(store_err.clone());
+                            }
+                            CloseAgentItemOutcome {
+                                instance_id: target.inst.instance_id.clone(),
+                                role: target.agent_role().into(),
+                                pane_id: target.disc.host_agent.pane_id.clone(),
+                                full_name: target_full_name.clone(),
+                                address: target_address.clone(),
+                                outcome: CloseItemOutcomeKind::Failed,
+                                closed_tab: ev.closed_tab,
+                                tab_id: ev.closed_tab_id.or(target_created_tab_id),
+                                error_code: Some(store_err.code.as_str().into()),
+                                detail: format!(
+                                    "host closed, store finalization failed: {}",
+                                    store_err.message
+                                ),
+                            }
                         }
                     }
-                    collect_pending_notifies_from_termination(
-                        &target.inst,
-                        &target_address,
-                        &term,
-                        "closed",
-                        &mut pending_notifies,
-                    );
-                    CloseAgentItemOutcome {
+                }
+                Err(e) if matches!(e.code, ErrorCode::TargetNotFound | ErrorCode::TargetGone) => {
+                    let end_now = now_utc_ms();
+                    let term_res = {
+                        let mut store = state.store();
+                        store.finalize_closed_instance_atomic(
+                            &target.inst.instance_id,
+                            "closed",
+                            end_now,
+                        )
+                    };
+                    match term_res {
+                        Ok(term) => {
+                            closed_instance_ids.insert(target.inst.instance_id.clone());
+                            state
+                                .prompts
+                                .observe_unblocked(&target.inst.instance_id, end_now);
+                            state.main_turn_stops.clear(&target.inst.instance_id);
+                            state
+                                .close_snapshots
+                                .invalidate_target(&target.inst.instance_id, end_now);
+                            for id in &term.wake_ask_ids {
+                                if !all_wake_ids.contains(id) {
+                                    all_wake_ids.push(id.clone());
+                                }
+                            }
+                            collect_pending_notifies_from_termination(
+                                &target.inst,
+                                &target_address,
+                                &term,
+                                "closed",
+                                &mut pending_notifies,
+                            );
+                            CloseAgentItemOutcome {
                         instance_id: target.inst.instance_id.clone(),
                         role: target.agent_role().into(),
                         pane_id: target.disc.host_agent.pane_id.clone(),
@@ -2090,10 +2136,56 @@ pub fn handle_close_agent(
                         error_code: None,
                         detail: "target exited right before host close; finalized daemon records".into(),
                     }
+                        }
+                        Err(store_err) => {
+                            if store_failure_seen.is_none() {
+                                store_failure_seen = Some(store_err.clone());
+                            }
+                            CloseAgentItemOutcome {
+                                instance_id: target.inst.instance_id.clone(),
+                                role: target.agent_role().into(),
+                                pane_id: target.disc.host_agent.pane_id.clone(),
+                                full_name: target_full_name.clone(),
+                                address: target_address.clone(),
+                                outcome: CloseItemOutcomeKind::Failed,
+                                closed_tab: false,
+                                tab_id: None,
+                                error_code: Some(store_err.code.as_str().into()),
+                                detail: store_err.message,
+                            }
+                        }
+                    }
                 }
-                Err(store_err) => {
-                    if store_failure_seen.is_none() {
-                        store_failure_seen = Some(store_err.clone());
+                Err(e) => {
+                    let outcome_kind = if e.code == ErrorCode::OperationUnknown {
+                        CloseItemOutcomeKind::Unknown
+                    } else {
+                        CloseItemOutcomeKind::Failed
+                    };
+                    for t in impact
+                        .running_turns
+                        .iter()
+                        .chain(impact.pending_queue_items.iter())
+                        .chain(impact.unknown_delivery_items.iter())
+                        .filter(|t| t.target_instance_id == target.inst.instance_id)
+                    {
+                        unchanged_failed_tasks.push(CloseAffectedTaskOutcome {
+                            task_id: t.task_id.clone(),
+                            kind: t.kind.clone(),
+                            target_instance_id: t.target_instance_id.clone(),
+                            target_address: t.target_address.clone(),
+                            origin_type: t.origin_type.clone(),
+                            origin_id: t.origin_id.clone(),
+                            origin_address: t.origin_address.clone(),
+                            previous_state: t.state.clone(),
+                            actual_outcome: AffectedTaskOutcomeKind::UnchangedCloseFailed,
+                            waiter_notified: false,
+                            originator_notified: "none".into(),
+                            detail: format!(
+                                "target {target_address} close failed ({}); task left unchanged.",
+                                e.code
+                            ),
+                        });
                     }
                     CloseAgentItemOutcome {
                         instance_id: target.inst.instance_id.clone(),
@@ -2101,114 +2193,71 @@ pub fn handle_close_agent(
                         pane_id: target.disc.host_agent.pane_id.clone(),
                         full_name: target_full_name.clone(),
                         address: target_address.clone(),
-                        outcome: CloseItemOutcomeKind::Failed,
+                        outcome: outcome_kind,
                         closed_tab: false,
                         tab_id: None,
-                        error_code: Some(store_err.code.as_str().into()),
-                        detail: store_err.message,
+                        error_code: Some(e.code.as_str().into()),
+                        detail: e.message,
                     }
                 }
-            }
-        }
-        Err(e) => {
-            let outcome_kind = if e.code == ErrorCode::OperationUnknown {
-                CloseItemOutcomeKind::Unknown
-            } else {
-                CloseItemOutcomeKind::Failed
             };
-            for t in impact
-                .running_turns
+
+            // 10. Release ALL closed instance locks strictly BEFORE waking waiters & delivering
+            //     notifications to live originators (prevents any lock-order inversion!).
+            drop(guards);
+
+            for ask_id in &all_wake_ids {
+                state.waiters.notify_ask(ask_id);
+            }
+
+            let mut affected_tasks = deliver_close_originator_notifications(
+                state,
+                pending_notifies,
+                &closed_instance_ids,
+            );
+            affected_tasks.extend(unchanged_failed_tasks);
+
+            // 11. Compute truthful aggregate status (partial failure NEVER falsely claims full success!).
+            let target_ok = target_outcome.outcome.is_success();
+            let sub_ok_count = subagent_outcomes
                 .iter()
-                .chain(impact.pending_queue_items.iter())
-                .chain(impact.unknown_delivery_items.iter())
-                .filter(|t| t.target_instance_id == target.inst.instance_id)
-            {
-                unchanged_failed_tasks.push(CloseAffectedTaskOutcome {
-                    task_id: t.task_id.clone(),
-                    kind: t.kind.clone(),
-                    target_instance_id: t.target_instance_id.clone(),
-                    target_address: t.target_address.clone(),
-                    origin_type: t.origin_type.clone(),
-                    origin_id: t.origin_id.clone(),
-                    origin_address: t.origin_address.clone(),
-                    previous_state: t.state.clone(),
-                    actual_outcome: AffectedTaskOutcomeKind::UnchangedCloseFailed,
-                    waiter_notified: false,
-                    originator_notified: "none".into(),
-                    detail: format!(
-                        "target {target_address} close failed ({}); task left unchanged.",
-                        e.code
-                    ),
-                });
-            }
-            CloseAgentItemOutcome {
-                instance_id: target.inst.instance_id.clone(),
-                role: target.agent_role().into(),
-                pane_id: target.disc.host_agent.pane_id.clone(),
-                full_name: target_full_name.clone(),
-                address: target_address.clone(),
-                outcome: outcome_kind,
-                closed_tab: false,
-                tab_id: None,
-                error_code: Some(e.code.as_str().into()),
-                detail: e.message,
-            }
-        }
-    };
+                .filter(|s| s.outcome.is_success())
+                .count();
+            let sub_fail_count = subagent_outcomes.len().saturating_sub(sub_ok_count);
+            let any_ok = target_ok || sub_ok_count > 0;
+            let all_succeeded = target_ok && sub_fail_count == 0 && store_failure_seen.is_none();
+            let any_unknown = target_outcome.outcome == CloseItemOutcomeKind::Unknown
+                || subagent_outcomes
+                    .iter()
+                    .any(|s| s.outcome == CloseItemOutcomeKind::Unknown);
 
-    // 10. Release ALL closed instance locks strictly BEFORE waking waiters & delivering
-    //     notifications to live originators (prevents any lock-order inversion!).
-    drop(guards);
-
-    for ask_id in &all_wake_ids {
-        state.waiters.notify_ask(ask_id);
-    }
-
-    let mut affected_tasks =
-        deliver_close_originator_notifications(state, pending_notifies, &closed_instance_ids);
-    affected_tasks.extend(unchanged_failed_tasks);
-
-    // 11. Compute truthful aggregate status (partial failure NEVER falsely claims full success!).
-    let target_ok = target_outcome.outcome.is_success();
-    let sub_ok_count = subagent_outcomes
-        .iter()
-        .filter(|s| s.outcome.is_success())
-        .count();
-    let sub_fail_count = subagent_outcomes.len().saturating_sub(sub_ok_count);
-    let any_ok = target_ok || sub_ok_count > 0;
-    let all_succeeded = target_ok && sub_fail_count == 0 && store_failure_seen.is_none();
-    let any_unknown = target_outcome.outcome == CloseItemOutcomeKind::Unknown
-        || subagent_outcomes
-            .iter()
-            .any(|s| s.outcome == CloseItemOutcomeKind::Unknown);
-
-    let (status, message, final_error, op_state) = if all_succeeded {
-        let sub_note = if subagent_outcomes.is_empty() {
-            String::new()
-        } else {
-            format!(" and {} owned sub-agent(s)", subagent_outcomes.len())
-        };
-        (
-            CloseStatus::Closed,
-            format!("Closed {target_address}{sub_note}."),
-            None,
-            "completed",
-        )
-    } else if any_ok {
-        let total = 1 + subagent_outcomes.len();
-        let succeeded = usize::from(target_ok) + sub_ok_count;
-        let failed = total - succeeded;
-        let msg = format!(
-            "Partial close failure for {target_address}: {succeeded}/{total} agent(s) closed, {failed} failed or unknown; inspect per-item outcomes before retrying."
-        );
-        let code = if store_failure_seen.is_some() {
-            ErrorCode::StoreFailure
-        } else if any_unknown {
-            ErrorCode::OperationUnknown
-        } else {
-            ErrorCode::HostUnavailable
-        };
-        let err = PatmatError::new(code, msg.clone())
+            let (status, message, final_error, op_state) = if all_succeeded {
+                let sub_note = if subagent_outcomes.is_empty() {
+                    String::new()
+                } else {
+                    format!(" and {} owned sub-agent(s)", subagent_outcomes.len())
+                };
+                (
+                    CloseStatus::Closed,
+                    format!("Closed {target_address}{sub_note}."),
+                    None,
+                    "completed",
+                )
+            } else if any_ok {
+                let total = 1 + subagent_outcomes.len();
+                let succeeded = usize::from(target_ok) + sub_ok_count;
+                let failed = total - succeeded;
+                let msg = format!(
+                    "Partial close failure for {target_address}: {succeeded}/{total} agent(s) closed, {failed} failed or unknown; inspect per-item outcomes before retrying."
+                );
+                let code = if store_failure_seen.is_some() {
+                    ErrorCode::StoreFailure
+                } else if any_unknown {
+                    ErrorCode::OperationUnknown
+                } else {
+                    ErrorCode::HostUnavailable
+                };
+                let err = PatmatError::new(code, msg.clone())
             .with_stage("close")
             .with_host(host_kind.as_str())
             .with_target(&target_address)
@@ -2218,74 +2267,80 @@ pub fn handle_close_agent(
             .with_next_step(
                 "Inspect per-item outcomes and run `list_agents` / `patmat manage who` to handle remaining live agents.",
             );
-        (CloseStatus::PartialFailure, msg, Some(err), "failed")
-    } else {
-        let code = if let Some(ref se) = store_failure_seen {
-            se.code
-        } else if any_unknown {
-            ErrorCode::OperationUnknown
-        } else {
-            target_outcome
-                .error_code
-                .as_deref()
-                .and_then(ErrorCode::parse)
-                .unwrap_or(ErrorCode::HostUnavailable)
-        };
-        let status = if any_unknown {
-            CloseStatus::Unknown
-        } else {
-            CloseStatus::Failed
-        };
-        let msg = format!(
-            "Failed to close {target_address}: {}",
-            target_outcome.detail
-        );
-        let err = PatmatError::new(code, msg.clone())
-            .with_stage("close")
-            .with_host(host_kind.as_str())
-            .with_target(&target_address)
-            .with_operation_id(&parsed.operation_id)
-            .with_retry_safe(false);
-        (status, msg, Some(err), if any_unknown { "unknown" } else { "failed" })
-    };
+                (CloseStatus::PartialFailure, msg, Some(err), "failed")
+            } else {
+                let code = if let Some(ref se) = store_failure_seen {
+                    se.code
+                } else if any_unknown {
+                    ErrorCode::OperationUnknown
+                } else {
+                    target_outcome
+                        .error_code
+                        .as_deref()
+                        .and_then(ErrorCode::parse)
+                        .unwrap_or(ErrorCode::HostUnavailable)
+                };
+                let status = if any_unknown {
+                    CloseStatus::Unknown
+                } else {
+                    CloseStatus::Failed
+                };
+                let msg = format!(
+                    "Failed to close {target_address}: {}",
+                    target_outcome.detail
+                );
+                let err = PatmatError::new(code, msg.clone())
+                    .with_stage("close")
+                    .with_host(host_kind.as_str())
+                    .with_target(&target_address)
+                    .with_operation_id(&parsed.operation_id)
+                    .with_retry_safe(false);
+                (
+                    status,
+                    msg,
+                    Some(err),
+                    if any_unknown { "unknown" } else { "failed" },
+                )
+            };
 
-    let result = CloseAgentResult {
-        operation_id: parsed.operation_id.clone(),
-        status,
-        all_succeeded,
-        host: host_kind,
-        session: target.session_summary(),
-        session_id: target.disc.session_id.clone(),
-        instance_id: target.inst.instance_id.clone(),
-        agent_role: target.agent_role().into(),
-        parent_instance_id: target.parent_instance_id.clone(),
-        pane_id: target.disc.host_agent.pane_id.clone(),
-        full_name: target_full_name,
-        address: target_address,
-        kind: target.inst.kind.clone(),
-        confirm_snapshot_id: None,
-        snapshot_expires_at: None,
-        impact,
-        target_outcome: Some(target_outcome),
-        subagent_outcomes,
-        affected_tasks,
-        message,
-        warnings,
-        error: final_error,
-    };
+            let result = CloseAgentResult {
+                operation_id: parsed.operation_id.clone(),
+                status,
+                all_succeeded,
+                host: host_kind,
+                session: target.session_summary(),
+                session_id: target.disc.session_id.clone(),
+                instance_id: target.inst.instance_id.clone(),
+                agent_role: target.agent_role().into(),
+                parent_instance_id: target.parent_instance_id.clone(),
+                pane_id: target.disc.host_agent.pane_id.clone(),
+                full_name: target_full_name,
+                address: target_address,
+                kind: target.inst.kind.clone(),
+                confirm_snapshot_id: None,
+                snapshot_expires_at: None,
+                impact,
+                target_outcome: Some(target_outcome),
+                subagent_outcomes,
+                affected_tasks,
+                message,
+                warnings,
+                error: final_error,
+            };
 
-    if let Ok(outcome_str) = serde_json::to_string(&result) {
-        let mut store = state.store();
-        let _ = store.finish_operation(
-            &parsed.operation_id,
-            op_state,
-            None,
-            Some(&outcome_str),
-            now_utc_ms(),
-        );
-    }
+            if let Ok(outcome_str) = serde_json::to_string(&result) {
+                let mut store = state.store();
+                let _ = store.finish_operation(
+                    &parsed.operation_id,
+                    op_state,
+                    None,
+                    Some(&outcome_str),
+                    now_utc_ms(),
+                );
+            }
 
-    serde_json::to_value(result).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
+            serde_json::to_value(result)
+                .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
         },
     )
 }
@@ -2298,7 +2353,9 @@ pub fn handle_close_agent(
 enum ParentLivenessVerdict {
     StillAlive,
     HostUnreachable,
-    ConfirmedExited { session_authoritatively_exited: bool },
+    ConfirmedExited {
+        session_authoritatively_exited: bool,
+    },
 }
 
 /// Classify a live host observation for a parent instance using positive-evidence rules (FIX-06):
@@ -2950,7 +3007,10 @@ fn cleanup_one_confirmed_exited_parent(
 fn effective_parent_monitor_poll_ms(state: &DaemonState) -> Option<u64> {
     #[cfg(feature = "test-support")]
     if state.paths.test_mode {
-        let cfg_path = state.paths.state_dir.join("test_parent_monitor_config.json");
+        let cfg_path = state
+            .paths
+            .state_dir
+            .join("test_parent_monitor_config.json");
         let raw = std::fs::read_to_string(&cfg_path).ok()?;
         let val: Value = serde_json::from_str(&raw).ok()?;
         let ms = val.get("poll_interval_ms").and_then(Value::as_u64)?;
@@ -3066,8 +3126,8 @@ fn sweep_parent_exits_once(state: &Arc<DaemonState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn make_test_daemon_state() -> (tempfile::TempDir, Arc<DaemonState>) {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -3088,7 +3148,13 @@ mod tests {
         };
         let store = patmat_store::Store::open(&state_dir, 1_000).unwrap();
         let exec_env = patmat_host::process::HostExecEnv::resolve("", None, None, false);
-        let state = Arc::new(DaemonState::new("d_close_test".into(), 1_000, paths, store, exec_env));
+        let state = Arc::new(DaemonState::new(
+            "d_close_test".into(),
+            1_000,
+            paths,
+            store,
+            exec_env,
+        ));
         (tmp, state)
     }
 

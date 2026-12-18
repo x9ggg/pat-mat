@@ -212,8 +212,7 @@ pub fn capture_transcript_baseline_for_instance(
     target_raw: Option<&Value>,
 ) -> (Option<String>, Option<String>, Option<i64>) {
     if target_kind == "dsh" {
-        let sid =
-            extract_transcript_session_id_from_target("dsh", target_incarnation, target_raw);
+        let sid = extract_transcript_session_id_from_target("dsh", target_incarnation, target_raw);
         if let Some(inst_id) = target_instance_id {
             if let Some((live_sid, offset)) = state
                 .dsh
@@ -228,12 +227,7 @@ pub fn capture_transcript_baseline_for_instance(
         }
         return (sid, None, Some(0));
     }
-    capture_transcript_baseline(
-        &state.exec_env,
-        target_kind,
-        target_incarnation,
-        target_raw,
-    )
+    capture_transcript_baseline(&state.exec_env, target_kind, target_incarnation, target_raw)
 }
 
 /// Capture `(session_id, transcript_path, baseline_offset)` immediately before delivering a task
@@ -248,7 +242,8 @@ pub fn capture_transcript_baseline(
     if !supports_auto_result_kind(target_kind) {
         return (None, None, None);
     }
-    let sid = extract_transcript_session_id_from_target(target_kind, target_incarnation, target_raw);
+    let sid =
+        extract_transcript_session_id_from_target(target_kind, target_incarnation, target_raw);
     let Some(ref expected_sid) = sid else {
         return (None, None, Some(0));
     };
@@ -675,10 +670,7 @@ fn observe_auto_result_for_ask_opts_guarded(
                             {
                                 let mut store = state.store();
                                 let _ = store.suppress_pending_success_notification_for_revision(
-                                    ask_id,
-                                    true,
-                                    rev_seq,
-                                    commit_now,
+                                    ask_id, true, rev_seq, commit_now,
                                 );
                             }
                             state.waiters.notify_suppression_done(ask_id);
@@ -787,96 +779,97 @@ fn observe_codex_transcript(
         return UnifiedOutcome::NotFoundYet;
     };
 
-    let (match_outcome, matched_path): (CodexMatchOutcome, Option<String>) =
-        if let Some(sid) = expected_sid {
-            let bound_file = meta
-                .transcript_path
-                .as_deref()
-                .and_then(|p| read_verified_codex_candidate_file(Path::new(p), sid));
-            let selected = match bound_file {
-                Some(cand) => CodexSessionSelection::Matched(cand),
-                None if sessions_dir.is_dir() => {
-                    let candidates = scan_codex_rollout_files(&sessions_dir);
-                    select_verified_codex_session(&candidates, Some(sid))
-                }
-                None => CodexSessionSelection::NotFound,
-            };
-            match selected {
-                CodexSessionSelection::Matched(cand) => {
-                    let Some(bytes) = read_regular_file_bounded(Path::new(&cand.path)) else {
-                        return UnifiedOutcome::InProgress;
-                    };
-                    let outcome =
-                        match_codex_turn_from_bytes(&bytes, Some(sid), input_marker, baseline_offset);
-                    (outcome, Some(cand.path))
-                }
-                CodexSessionSelection::NotFound => (CodexMatchOutcome::NotFoundYet, None),
-                CodexSessionSelection::Unmatched { reason } => {
-                    (CodexMatchOutcome::Unmatched { reason }, None)
-                }
+    let (match_outcome, matched_path): (CodexMatchOutcome, Option<String>) = if let Some(sid) =
+        expected_sid
+    {
+        let bound_file = meta
+            .transcript_path
+            .as_deref()
+            .and_then(|p| read_verified_codex_candidate_file(Path::new(p), sid));
+        let selected = match bound_file {
+            Some(cand) => CodexSessionSelection::Matched(cand),
+            None if sessions_dir.is_dir() => {
+                let candidates = scan_codex_rollout_files(&sessions_dir);
+                select_verified_codex_session(&candidates, Some(sid))
             }
-        } else if sessions_dir.is_dir() {
-            let excluded_sids = {
-                let store = state.store();
-                store
-                    .list_other_live_codex_session_ids(&ask.to_instance_id)
-                    .unwrap_or_default()
-            };
-            let excluded_refs: Vec<&str> = excluded_sids.iter().map(String::as_str).collect();
-            let candidates = scan_codex_rollout_files(&sessions_dir);
-            let filtered = filter_unverified_codex_candidates(
-                &candidates,
-                meta.target_cwd.as_deref(),
-                &excluded_refs,
-                ask.created_at,
-            );
-            let mut matched_entries = Vec::new();
-            let mut any_in_progress = false;
-            for cand in filtered {
+            None => CodexSessionSelection::NotFound,
+        };
+        match selected {
+            CodexSessionSelection::Matched(cand) => {
                 let Some(bytes) = read_regular_file_bounded(Path::new(&cand.path)) else {
-                    continue;
+                    return UnifiedOutcome::InProgress;
                 };
-                match match_codex_turn_from_bytes(&bytes, None, input_marker, baseline_offset) {
-                    CodexMatchOutcome::Matched {
-                        kind,
-                        body,
-                        evidence,
-                    } => matched_entries.push((kind, body, evidence, cand.path.clone())),
-                    CodexMatchOutcome::InProgress { .. } => any_in_progress = true,
-                    CodexMatchOutcome::NotFoundYet | CodexMatchOutcome::Unmatched { .. } => {}
-                }
+                let outcome =
+                    match_codex_turn_from_bytes(&bytes, Some(sid), input_marker, baseline_offset);
+                (outcome, Some(cand.path))
             }
-            if matched_entries.len() == 1 {
-                let (kind, body, evidence, path) = matched_entries.remove(0);
-                (
-                    CodexMatchOutcome::Matched {
-                        kind,
-                        body,
-                        evidence,
-                    },
-                    Some(path),
-                )
-            } else if matched_entries.len() > 1 {
-                (
-                    CodexMatchOutcome::Unmatched {
-                        reason: "ambiguous_unverified_codex_candidates",
-                    },
-                    None,
-                )
-            } else if any_in_progress {
-                (
-                    CodexMatchOutcome::InProgress {
-                        turn_id: None,
-                        matched_user_offset: baseline_offset,
-                    },
-                    None,
-                )
-            } else {
-                (CodexMatchOutcome::NotFoundYet, None)
+            CodexSessionSelection::NotFound => (CodexMatchOutcome::NotFoundYet, None),
+            CodexSessionSelection::Unmatched { reason } => {
+                (CodexMatchOutcome::Unmatched { reason }, None)
             }
+        }
+    } else if sessions_dir.is_dir() {
+        let excluded_sids = {
+            let store = state.store();
+            store
+                .list_other_live_codex_session_ids(&ask.to_instance_id)
+                .unwrap_or_default()
+        };
+        let excluded_refs: Vec<&str> = excluded_sids.iter().map(String::as_str).collect();
+        let candidates = scan_codex_rollout_files(&sessions_dir);
+        let filtered = filter_unverified_codex_candidates(
+            &candidates,
+            meta.target_cwd.as_deref(),
+            &excluded_refs,
+            ask.created_at,
+        );
+        let mut matched_entries = Vec::new();
+        let mut any_in_progress = false;
+        for cand in filtered {
+            let Some(bytes) = read_regular_file_bounded(Path::new(&cand.path)) else {
+                continue;
+            };
+            match match_codex_turn_from_bytes(&bytes, None, input_marker, baseline_offset) {
+                CodexMatchOutcome::Matched {
+                    kind,
+                    body,
+                    evidence,
+                } => matched_entries.push((kind, body, evidence, cand.path.clone())),
+                CodexMatchOutcome::InProgress { .. } => any_in_progress = true,
+                CodexMatchOutcome::NotFoundYet | CodexMatchOutcome::Unmatched { .. } => {}
+            }
+        }
+        if matched_entries.len() == 1 {
+            let (kind, body, evidence, path) = matched_entries.remove(0);
+            (
+                CodexMatchOutcome::Matched {
+                    kind,
+                    body,
+                    evidence,
+                },
+                Some(path),
+            )
+        } else if matched_entries.len() > 1 {
+            (
+                CodexMatchOutcome::Unmatched {
+                    reason: "ambiguous_unverified_codex_candidates",
+                },
+                None,
+            )
+        } else if any_in_progress {
+            (
+                CodexMatchOutcome::InProgress {
+                    turn_id: None,
+                    matched_user_offset: baseline_offset,
+                },
+                None,
+            )
         } else {
             (CodexMatchOutcome::NotFoundYet, None)
-        };
+        }
+    } else {
+        (CodexMatchOutcome::NotFoundYet, None)
+    };
 
     match match_outcome {
         CodexMatchOutcome::InProgress { .. } => UnifiedOutcome::InProgress,
@@ -1171,106 +1164,106 @@ fn observe_claude_transcript(
             .unwrap_or_default()
     };
 
-    let (match_outcome, matched_path): (ClaudeMatchOutcome, Option<String>) =
-        if let Some(sid) = expected_sid {
-            if peers.duplicate_session_id_conflict {
-                return UnifiedOutcome::Unmatched {
-                    reason: "duplicate_session_id",
-                };
-            }
-            let bound_file = meta
-                .transcript_path
-                .as_deref()
-                .and_then(|p| read_verified_claude_candidate_file(Path::new(p), sid));
-            let selected = match bound_file {
-                Some(cand) => ClaudeSessionSelection::Matched(cand),
-                None if projects_dir.is_dir() => {
-                    let candidates = scan_claude_project_files(&projects_dir);
-                    select_verified_claude_session(&candidates, Some(sid))
-                }
-                None => ClaudeSessionSelection::NotFound,
+    let (match_outcome, matched_path): (ClaudeMatchOutcome, Option<String>) = if let Some(sid) =
+        expected_sid
+    {
+        if peers.duplicate_session_id_conflict {
+            return UnifiedOutcome::Unmatched {
+                reason: "duplicate_session_id",
             };
-            match selected {
-                ClaudeSessionSelection::Matched(cand) => {
-                    let Some(bytes) = read_regular_file_bounded(Path::new(&cand.path)) else {
-                        return UnifiedOutcome::InProgress;
-                    };
-                    let outcome =
-                        match_claude_turn_from_bytes(&bytes, Some(sid), input_marker, baseline_offset);
-                    (outcome, Some(cand.path))
-                }
-                ClaudeSessionSelection::NotFound => (ClaudeMatchOutcome::NotFoundYet, None),
-                ClaudeSessionSelection::Unmatched { reason } => {
-                    (ClaudeMatchOutcome::Unmatched { reason }, None)
-                }
+        }
+        let bound_file = meta
+            .transcript_path
+            .as_deref()
+            .and_then(|p| read_verified_claude_candidate_file(Path::new(p), sid));
+        let selected = match bound_file {
+            Some(cand) => ClaudeSessionSelection::Matched(cand),
+            None if projects_dir.is_dir() => {
+                let candidates = scan_claude_project_files(&projects_dir);
+                select_verified_claude_session(&candidates, Some(sid))
             }
-        } else {
-            // Unverified Claude instance (e.g. `hc` or pre-turn-1 `herdr` without session ID):
-            // NEVER guess among multiple unverified live Claude instances or active transcripts
-            // in the same directory!
-            if peers.unverified_ambiguous_count > 0 {
-                return UnifiedOutcome::Unmatched {
-                    reason: "same_cwd_multi_instance_ambiguous",
-                };
-            }
-            if meta.target_cwd.is_none() {
-                return UnifiedOutcome::Unmatched {
-                    reason: "unverified_instance_without_cwd",
-                };
-            }
-            if !projects_dir.is_dir() {
-                return UnifiedOutcome::NotFoundYet;
-            }
-            let candidates = scan_claude_project_files(&projects_dir);
-            let excluded_refs: Vec<&str> = peers
-                .verified_session_ids
-                .iter()
-                .map(String::as_str)
-                .collect();
-            let filtered = filter_unverified_claude_candidates(
-                &candidates,
-                meta.target_cwd.as_deref(),
-                &excluded_refs,
-                ask.created_at,
-            );
-            if filtered.is_empty() {
-                return UnifiedOutcome::NotFoundYet;
-            }
-            if filtered.len() > 1 {
-                return UnifiedOutcome::Unmatched {
-                    reason: "same_cwd_multi_instance_ambiguous",
-                };
-            }
-            // Only consult the live host roster once an actual candidate transcript exists on disk.
-            augment_peers_from_live_host(
-                state,
-                target_sess,
-                &ask.to_pane_id,
-                "claude",
-                expected_sid,
-                meta.target_cwd.as_deref(),
-                &mut peers,
-            );
-            if peers.unverified_ambiguous_count > 0 {
-                return UnifiedOutcome::Unmatched {
-                    reason: "same_cwd_multi_instance_ambiguous",
-                };
-            }
-            let cand = filtered[0];
-            if peers
-                .verified_session_ids
-                .iter()
-                .any(|sid| sid == &cand.meta.session_id)
-            {
-                return UnifiedOutcome::NotFoundYet;
-            }
-            let Some(bytes) = read_regular_file_bounded(Path::new(&cand.path)) else {
-                return UnifiedOutcome::InProgress;
-            };
-            let outcome =
-                match_claude_turn_from_bytes(&bytes, None, input_marker, baseline_offset);
-            (outcome, Some(cand.path.clone()))
+            None => ClaudeSessionSelection::NotFound,
         };
+        match selected {
+            ClaudeSessionSelection::Matched(cand) => {
+                let Some(bytes) = read_regular_file_bounded(Path::new(&cand.path)) else {
+                    return UnifiedOutcome::InProgress;
+                };
+                let outcome =
+                    match_claude_turn_from_bytes(&bytes, Some(sid), input_marker, baseline_offset);
+                (outcome, Some(cand.path))
+            }
+            ClaudeSessionSelection::NotFound => (ClaudeMatchOutcome::NotFoundYet, None),
+            ClaudeSessionSelection::Unmatched { reason } => {
+                (ClaudeMatchOutcome::Unmatched { reason }, None)
+            }
+        }
+    } else {
+        // Unverified Claude instance (e.g. `hc` or pre-turn-1 `herdr` without session ID):
+        // NEVER guess among multiple unverified live Claude instances or active transcripts
+        // in the same directory!
+        if peers.unverified_ambiguous_count > 0 {
+            return UnifiedOutcome::Unmatched {
+                reason: "same_cwd_multi_instance_ambiguous",
+            };
+        }
+        if meta.target_cwd.is_none() {
+            return UnifiedOutcome::Unmatched {
+                reason: "unverified_instance_without_cwd",
+            };
+        }
+        if !projects_dir.is_dir() {
+            return UnifiedOutcome::NotFoundYet;
+        }
+        let candidates = scan_claude_project_files(&projects_dir);
+        let excluded_refs: Vec<&str> = peers
+            .verified_session_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let filtered = filter_unverified_claude_candidates(
+            &candidates,
+            meta.target_cwd.as_deref(),
+            &excluded_refs,
+            ask.created_at,
+        );
+        if filtered.is_empty() {
+            return UnifiedOutcome::NotFoundYet;
+        }
+        if filtered.len() > 1 {
+            return UnifiedOutcome::Unmatched {
+                reason: "same_cwd_multi_instance_ambiguous",
+            };
+        }
+        // Only consult the live host roster once an actual candidate transcript exists on disk.
+        augment_peers_from_live_host(
+            state,
+            target_sess,
+            &ask.to_pane_id,
+            "claude",
+            expected_sid,
+            meta.target_cwd.as_deref(),
+            &mut peers,
+        );
+        if peers.unverified_ambiguous_count > 0 {
+            return UnifiedOutcome::Unmatched {
+                reason: "same_cwd_multi_instance_ambiguous",
+            };
+        }
+        let cand = filtered[0];
+        if peers
+            .verified_session_ids
+            .iter()
+            .any(|sid| sid == &cand.meta.session_id)
+        {
+            return UnifiedOutcome::NotFoundYet;
+        }
+        let Some(bytes) = read_regular_file_bounded(Path::new(&cand.path)) else {
+            return UnifiedOutcome::InProgress;
+        };
+        let outcome = match_claude_turn_from_bytes(&bytes, None, input_marker, baseline_offset);
+        (outcome, Some(cand.path.clone()))
+    };
 
     match match_outcome {
         ClaudeMatchOutcome::InProgress { .. } => UnifiedOutcome::InProgress,
@@ -1322,152 +1315,152 @@ fn observe_grok_transcript(
             .unwrap_or_default()
     };
 
-    let (match_outcome, matched_path): (GrokMatchOutcome, Option<String>) =
-        if let Some(sid) = expected_sid {
-            if peers.duplicate_session_id_conflict {
-                return UnifiedOutcome::Unmatched {
-                    reason: "duplicate_session_id",
-                };
-            }
-            if !is_plausible_session_id(sid) {
-                return UnifiedOutcome::Unmatched {
-                    reason: "invalid_session_id",
-                };
-            }
-            let bound_file = meta
-                .transcript_path
-                .as_deref()
-                .and_then(|p| read_verified_grok_candidate_file(Path::new(p), sid));
-            let selected = match bound_file {
-                Some(cand) => GrokSessionSelection::Matched(cand),
-                None if sessions_dir.is_dir() => {
-                    let candidates = scan_grok_session_files(&sessions_dir);
-                    select_verified_grok_session(&candidates, Some(sid))
-                }
-                None => GrokSessionSelection::NotFound,
+    let (match_outcome, matched_path): (GrokMatchOutcome, Option<String>) = if let Some(sid) =
+        expected_sid
+    {
+        if peers.duplicate_session_id_conflict {
+            return UnifiedOutcome::Unmatched {
+                reason: "duplicate_session_id",
             };
-            match selected {
-                GrokSessionSelection::Matched(cand) => {
-                    let Some(chat_bytes) =
-                        read_regular_file_bounded(Path::new(&cand.chat_history_path))
-                    else {
-                        return UnifiedOutcome::InProgress;
-                    };
-                    let events_bytes = cand
-                        .events_path
-                        .as_deref()
-                        .and_then(|p| read_regular_file_bounded(Path::new(p)));
-                    let updates_bytes = cand
-                        .updates_path
-                        .as_deref()
-                        .and_then(|p| read_regular_file_bounded(Path::new(p)));
-                    let resume_bytes = cand
-                        .resume_status_path
-                        .as_deref()
-                        .and_then(|p| read_regular_file_bounded(Path::new(p)));
-                    let outcome = match_grok_turn_from_bytes(
-                        &chat_bytes,
-                        events_bytes.as_deref(),
-                        updates_bytes.as_deref(),
-                        resume_bytes.as_deref(),
-                        sid,
-                        input_marker,
-                        baseline_offset,
-                    );
-                    (outcome, Some(cand.chat_history_path))
-                }
-                GrokSessionSelection::NotFound => (GrokMatchOutcome::NotFoundYet, None),
-                GrokSessionSelection::Unmatched { reason } => {
-                    (GrokMatchOutcome::Unmatched { reason }, None)
-                }
-            }
-        } else {
-            // Unverified Grok instance (e.g. `hc` or pre-turn-1 `herdr` without session ID):
-            // NEVER guess when another unverified live Grok instance shares the same/unknown cwd,
-            // or when target cwd is unknown, or when multiple unexcluded sessions exist in the
-            // same working directory!
-            if peers.unverified_ambiguous_count > 0 {
-                return UnifiedOutcome::Unmatched {
-                    reason: "same_cwd_multi_instance_ambiguous",
-                };
-            }
-            if meta.target_cwd.is_none() {
-                return UnifiedOutcome::Unmatched {
-                    reason: "unverified_instance_without_cwd",
-                };
-            }
-            if !sessions_dir.is_dir() {
-                return UnifiedOutcome::NotFoundYet;
-            }
-            let candidates = scan_grok_session_files(&sessions_dir);
-            let excluded_refs: Vec<&str> = peers
-                .verified_session_ids
-                .iter()
-                .map(String::as_str)
-                .collect();
-            let filtered = filter_unverified_grok_candidates(
-                &candidates,
-                meta.target_cwd.as_deref(),
-                &excluded_refs,
-                ask.created_at,
-            );
-            if filtered.is_empty() {
-                return UnifiedOutcome::NotFoundYet;
-            }
-            if filtered.len() > 1 {
-                return UnifiedOutcome::Unmatched {
-                    reason: "same_cwd_multi_instance_ambiguous",
-                };
-            }
-            augment_peers_from_live_host(
-                state,
-                target_sess,
-                &ask.to_pane_id,
-                "grok",
-                expected_sid,
-                meta.target_cwd.as_deref(),
-                &mut peers,
-            );
-            if peers.unverified_ambiguous_count > 0 {
-                return UnifiedOutcome::Unmatched {
-                    reason: "same_cwd_multi_instance_ambiguous",
-                };
-            }
-            let cand = filtered[0];
-            if peers
-                .verified_session_ids
-                .iter()
-                .any(|sid| sid == &cand.session_id)
-            {
-                return UnifiedOutcome::NotFoundYet;
-            }
-            let Some(chat_bytes) = read_regular_file_bounded(Path::new(&cand.chat_history_path))
-            else {
-                return UnifiedOutcome::InProgress;
+        }
+        if !is_plausible_session_id(sid) {
+            return UnifiedOutcome::Unmatched {
+                reason: "invalid_session_id",
             };
-            let events_bytes = cand
-                .events_path
-                .as_deref()
-                .and_then(|p| read_regular_file_bounded(Path::new(p)));
-            let updates_bytes = cand
-                .updates_path
-                .as_deref()
-                .and_then(|p| read_regular_file_bounded(Path::new(p)));
-            let resume_bytes = cand
-                .resume_status_path
-                .as_deref()
-                .and_then(|p| read_regular_file_bounded(Path::new(p)));
-            let outcome = match_grok_turn_from_bytes(
-                &chat_bytes,
-                events_bytes.as_deref(),
-                updates_bytes.as_deref(),
-                resume_bytes.as_deref(),
-                &cand.session_id,
-                input_marker,
-                baseline_offset,
-            );
-            (outcome, Some(cand.chat_history_path.clone()))
+        }
+        let bound_file = meta
+            .transcript_path
+            .as_deref()
+            .and_then(|p| read_verified_grok_candidate_file(Path::new(p), sid));
+        let selected = match bound_file {
+            Some(cand) => GrokSessionSelection::Matched(cand),
+            None if sessions_dir.is_dir() => {
+                let candidates = scan_grok_session_files(&sessions_dir);
+                select_verified_grok_session(&candidates, Some(sid))
+            }
+            None => GrokSessionSelection::NotFound,
         };
+        match selected {
+            GrokSessionSelection::Matched(cand) => {
+                let Some(chat_bytes) =
+                    read_regular_file_bounded(Path::new(&cand.chat_history_path))
+                else {
+                    return UnifiedOutcome::InProgress;
+                };
+                let events_bytes = cand
+                    .events_path
+                    .as_deref()
+                    .and_then(|p| read_regular_file_bounded(Path::new(p)));
+                let updates_bytes = cand
+                    .updates_path
+                    .as_deref()
+                    .and_then(|p| read_regular_file_bounded(Path::new(p)));
+                let resume_bytes = cand
+                    .resume_status_path
+                    .as_deref()
+                    .and_then(|p| read_regular_file_bounded(Path::new(p)));
+                let outcome = match_grok_turn_from_bytes(
+                    &chat_bytes,
+                    events_bytes.as_deref(),
+                    updates_bytes.as_deref(),
+                    resume_bytes.as_deref(),
+                    sid,
+                    input_marker,
+                    baseline_offset,
+                );
+                (outcome, Some(cand.chat_history_path))
+            }
+            GrokSessionSelection::NotFound => (GrokMatchOutcome::NotFoundYet, None),
+            GrokSessionSelection::Unmatched { reason } => {
+                (GrokMatchOutcome::Unmatched { reason }, None)
+            }
+        }
+    } else {
+        // Unverified Grok instance (e.g. `hc` or pre-turn-1 `herdr` without session ID):
+        // NEVER guess when another unverified live Grok instance shares the same/unknown cwd,
+        // or when target cwd is unknown, or when multiple unexcluded sessions exist in the
+        // same working directory!
+        if peers.unverified_ambiguous_count > 0 {
+            return UnifiedOutcome::Unmatched {
+                reason: "same_cwd_multi_instance_ambiguous",
+            };
+        }
+        if meta.target_cwd.is_none() {
+            return UnifiedOutcome::Unmatched {
+                reason: "unverified_instance_without_cwd",
+            };
+        }
+        if !sessions_dir.is_dir() {
+            return UnifiedOutcome::NotFoundYet;
+        }
+        let candidates = scan_grok_session_files(&sessions_dir);
+        let excluded_refs: Vec<&str> = peers
+            .verified_session_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let filtered = filter_unverified_grok_candidates(
+            &candidates,
+            meta.target_cwd.as_deref(),
+            &excluded_refs,
+            ask.created_at,
+        );
+        if filtered.is_empty() {
+            return UnifiedOutcome::NotFoundYet;
+        }
+        if filtered.len() > 1 {
+            return UnifiedOutcome::Unmatched {
+                reason: "same_cwd_multi_instance_ambiguous",
+            };
+        }
+        augment_peers_from_live_host(
+            state,
+            target_sess,
+            &ask.to_pane_id,
+            "grok",
+            expected_sid,
+            meta.target_cwd.as_deref(),
+            &mut peers,
+        );
+        if peers.unverified_ambiguous_count > 0 {
+            return UnifiedOutcome::Unmatched {
+                reason: "same_cwd_multi_instance_ambiguous",
+            };
+        }
+        let cand = filtered[0];
+        if peers
+            .verified_session_ids
+            .iter()
+            .any(|sid| sid == &cand.session_id)
+        {
+            return UnifiedOutcome::NotFoundYet;
+        }
+        let Some(chat_bytes) = read_regular_file_bounded(Path::new(&cand.chat_history_path)) else {
+            return UnifiedOutcome::InProgress;
+        };
+        let events_bytes = cand
+            .events_path
+            .as_deref()
+            .and_then(|p| read_regular_file_bounded(Path::new(p)));
+        let updates_bytes = cand
+            .updates_path
+            .as_deref()
+            .and_then(|p| read_regular_file_bounded(Path::new(p)));
+        let resume_bytes = cand
+            .resume_status_path
+            .as_deref()
+            .and_then(|p| read_regular_file_bounded(Path::new(p)));
+        let outcome = match_grok_turn_from_bytes(
+            &chat_bytes,
+            events_bytes.as_deref(),
+            updates_bytes.as_deref(),
+            resume_bytes.as_deref(),
+            &cand.session_id,
+            input_marker,
+            baseline_offset,
+        );
+        (outcome, Some(cand.chat_history_path.clone()))
+    };
 
     match match_outcome {
         GrokMatchOutcome::InProgress { .. } => UnifiedOutcome::InProgress,
@@ -1818,8 +1811,12 @@ pub fn probe_codex_transcript_for_unknown_item(
     let excluded_refs: Vec<&str> = excluded_sids.iter().map(String::as_str).collect();
     let candidates = scan_codex_rollout_files(&sessions_dir);
     let target_cwd = task_meta.as_ref().and_then(|m| m.target_cwd.as_deref());
-    let filtered =
-        filter_unverified_codex_candidates(&candidates, target_cwd, &excluded_refs, item.created_at);
+    let filtered = filter_unverified_codex_candidates(
+        &candidates,
+        target_cwd,
+        &excluded_refs,
+        item.created_at,
+    );
     let mut completed_turns: Vec<Option<String>> = Vec::new();
     let mut in_progress_turns: Vec<Option<String>> = Vec::new();
     for cand in filtered {

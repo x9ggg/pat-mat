@@ -434,7 +434,10 @@ pub fn match_agy_turn_from_bytes(
                     "USER_INPUT",
                     sibling_full_bytes,
                 ) else {
-                    if obj.get("content").is_some_and(|v| !v.is_null() && !v.is_string()) {
+                    if obj
+                        .get("content")
+                        .is_some_and(|v| !v.is_null() && !v.is_string())
+                    {
                         unknown_schema_lines += 1;
                     }
                     continue;
@@ -872,7 +875,10 @@ fn lookup_agy_full_content(
                 .as_object()
                 .is_some_and(|o| field_is_truncated(o, "content"))
         {
-            return val.get("content").and_then(Value::as_str).map(str::to_string);
+            return val
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::to_string);
         }
     }
     None
@@ -905,8 +911,14 @@ mod tests {
             json!({"conversationId": CONV_B, "workspace": "/Users/dev/proj-b", "timestamp": 1797178001000i64}),
         ]);
         let map = parse_agy_history_workspaces(&hist);
-        assert_eq!(map.get(CONV_A).unwrap(), &vec!["/Users/dev/proj-a".to_string()]);
-        assert_eq!(map.get(CONV_B).unwrap(), &vec!["/Users/dev/proj-b".to_string()]);
+        assert_eq!(
+            map.get(CONV_A).unwrap(),
+            &vec!["/Users/dev/proj-a".to_string()]
+        );
+        assert_eq!(
+            map.get(CONV_B).unwrap(),
+            &vec!["/Users/dev/proj-b".to_string()]
+        );
     }
 
     #[test]
@@ -969,7 +981,8 @@ mod tests {
             }
         );
 
-        let filtered = filter_unverified_agy_candidates(&list, Some("/work/shared"), &[CONV_B], 1000);
+        let filtered =
+            filter_unverified_agy_candidates(&list, Some("/work/shared"), &[CONV_B], 1000);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].conversation_id, CONV_A);
     }
@@ -1081,7 +1094,16 @@ mod tests {
             json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-18T00:00:00.000Z", "content": "[pat&mat send ask_c] Deploy"}),
             json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-18T00:00:01.000Z", "content": "Before I proceed, should I target staging or production?"}),
         ]);
-        match match_agy_turn_from_bytes(&clar, None, CONV_A, true, None, None, "[pat&mat send ask_c]", 0) {
+        match match_agy_turn_from_bytes(
+            &clar,
+            None,
+            CONV_A,
+            true,
+            None,
+            None,
+            "[pat&mat send ask_c]",
+            0,
+        ) {
             AgyMatchOutcome::Matched { kind, body, .. } => {
                 assert_eq!(kind, AutoResultKind::Clarification);
                 assert!(body.unwrap().contains("staging or production"));
@@ -1094,7 +1116,16 @@ mod tests {
             json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-18T00:00:00.000Z", "content": "[pat&mat send ask_no] Silent"}),
             json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-18T00:00:01.000Z", "thinking": "nothing to say", "content": ""}),
         ]);
-        match match_agy_turn_from_bytes(&no_out, None, CONV_A, true, None, None, "[pat&mat send ask_no]", 0) {
+        match match_agy_turn_from_bytes(
+            &no_out,
+            None,
+            CONV_A,
+            true,
+            None,
+            None,
+            "[pat&mat send ask_no]",
+            0,
+        ) {
             AgyMatchOutcome::Matched { kind, body, .. } => {
                 assert_eq!(kind, AutoResultKind::NoOutput);
                 assert_eq!(body, None);
@@ -1107,7 +1138,16 @@ mod tests {
             json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-18T00:00:00.000Z", "content": "[pat&mat send ask_f] Fail"}),
             json!({"step_index": 1, "type": "ERROR_MESSAGE", "status": "DONE", "created_at": "2026-12-18T00:00:01.500Z", "error": "model quota exceeded"}),
         ]);
-        match match_agy_turn_from_bytes(&failed, None, CONV_A, true, None, None, "[pat&mat send ask_f]", 0) {
+        match match_agy_turn_from_bytes(
+            &failed,
+            None,
+            CONV_A,
+            true,
+            None,
+            None,
+            "[pat&mat send ask_f]",
+            0,
+        ) {
             AgyMatchOutcome::Matched { kind, body, .. } => {
                 assert_eq!(kind, AutoResultKind::Failed);
                 assert_eq!(body.as_deref(), Some("model quota exceeded"));
@@ -1120,7 +1160,16 @@ mod tests {
             json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-18T00:00:00.000Z", "content": "[pat&mat send ask_i] Stop"}),
             json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "CANCELED", "created_at": "2026-12-18T00:00:01.000Z", "thinking": "aborted"}),
         ]);
-        match match_agy_turn_from_bytes(&canceled, None, CONV_A, true, None, None, "[pat&mat send ask_i]", 0) {
+        match match_agy_turn_from_bytes(
+            &canceled,
+            None,
+            CONV_A,
+            true,
+            None,
+            None,
+            "[pat&mat send ask_i]",
+            0,
+        ) {
             AgyMatchOutcome::Matched { kind, body, .. } => {
                 assert_eq!(kind, AutoResultKind::Interrupted);
                 assert_eq!(body, None);
@@ -1137,7 +1186,16 @@ mod tests {
             json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Truncated prefix...", "truncated_fields": ["content"]}),
         ]);
         assert_eq!(
-            match_agy_turn_from_bytes(&compact_trunc, None, CONV_A, false, None, None, "[pat&mat send ask_tr]", 0),
+            match_agy_turn_from_bytes(
+                &compact_trunc,
+                None,
+                CONV_A,
+                false,
+                None,
+                None,
+                "[pat&mat send ask_tr]",
+                0
+            ),
             AgyMatchOutcome::Unmatched {
                 reason: "truncated_entry"
             }
@@ -1158,7 +1216,11 @@ mod tests {
             "[pat&mat send ask_tr]",
             0,
         ) {
-            AgyMatchOutcome::Matched { kind, body, evidence } => {
+            AgyMatchOutcome::Matched {
+                kind,
+                body,
+                evidence,
+            } => {
                 assert_eq!(kind, AutoResultKind::FinalAnswer);
                 assert_eq!(body.as_deref(), Some("FULL_UNTRUNCATED_AGY_BODY"));
                 assert_eq!(evidence.source, "agy_transcript_full_jsonl");
@@ -1173,7 +1235,16 @@ mod tests {
             json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Duplicate trailing step"}),
         ]);
         assert_eq!(
-            match_agy_turn_from_bytes(&dup_step, None, CONV_A, true, None, None, "[pat&mat send ask_dup]", 0),
+            match_agy_turn_from_bytes(
+                &dup_step,
+                None,
+                CONV_A,
+                true,
+                None,
+                None,
+                "[pat&mat send ask_dup]",
+                0
+            ),
             AgyMatchOutcome::Unmatched {
                 reason: "duplicate_trailing_entry"
             }
@@ -1183,16 +1254,36 @@ mod tests {
         let mut partial = jsonl(&[
             json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "[pat&mat send ask_p] Stream"}),
         ]);
-        partial.extend_from_slice(br#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"half"#);
+        partial.extend_from_slice(
+            br#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"half"#,
+        );
         assert!(matches!(
-            match_agy_turn_from_bytes(&partial, None, CONV_A, true, None, None, "[pat&mat send ask_p]", 0),
+            match_agy_turn_from_bytes(
+                &partial,
+                None,
+                CONV_A,
+                true,
+                None,
+                None,
+                "[pat&mat send ask_p]",
+                0
+            ),
             AgyMatchOutcome::InProgress { .. }
         ));
 
         // 4. Corrupt middle line -> Unmatched!
         let corrupt_mid = b"{\"step_index\":0,\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"[pat&mat send ask_cm] Hi\"}\n{broken json\n{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"ok\"}\n";
         assert_eq!(
-            match_agy_turn_from_bytes(corrupt_mid, None, CONV_A, true, None, None, "[pat&mat send ask_cm]", 0),
+            match_agy_turn_from_bytes(
+                corrupt_mid,
+                None,
+                CONV_A,
+                true,
+                None,
+                None,
+                "[pat&mat send ask_cm]",
+                0
+            ),
             AgyMatchOutcome::Unmatched {
                 reason: "truncated_or_corrupt_transcript"
             }
@@ -1204,7 +1295,16 @@ mod tests {
             json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": [{"blocks": "new_v2_schema"}]}),
         ]);
         assert_eq!(
-            match_agy_turn_from_bytes(&drift_content, None, CONV_A, true, None, None, "[pat&mat send ask_dr]", 0),
+            match_agy_turn_from_bytes(
+                &drift_content,
+                None,
+                CONV_A,
+                true,
+                None,
+                None,
+                "[pat&mat send ask_dr]",
+                0
+            ),
             AgyMatchOutcome::Unmatched {
                 reason: "format_drift_unexpected_content_shape"
             }
@@ -1215,7 +1315,16 @@ mod tests {
             json!({"schema_version": 2, "event": "assistant_reply", "text": "new schema"}),
         ]);
         assert_eq!(
-            match_agy_turn_from_bytes(&drift_schema, None, CONV_A, true, None, None, "[pat&mat send ask_dr2]", 0),
+            match_agy_turn_from_bytes(
+                &drift_schema,
+                None,
+                CONV_A,
+                true,
+                None,
+                None,
+                "[pat&mat send ask_dr2]",
+                0
+            ),
             AgyMatchOutcome::Unmatched {
                 reason: "format_drift_unrecognized_schema"
             }
@@ -1223,7 +1332,16 @@ mod tests {
 
         // 6. Truncated below baseline_offset -> Unmatched!
         assert_eq!(
-            match_agy_turn_from_bytes(b"{}\n", None, CONV_A, true, None, None, "[pat&mat send ask_x]", 500),
+            match_agy_turn_from_bytes(
+                b"{}\n",
+                None,
+                CONV_A,
+                true,
+                None,
+                None,
+                "[pat&mat send ask_x]",
+                500
+            ),
             AgyMatchOutcome::Unmatched {
                 reason: "transcript_truncated_before_baseline"
             }

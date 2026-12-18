@@ -20,7 +20,9 @@ use patmat_core::results::{
     extract_transcript_session_id_from_stored, is_in_flight_task_status, normalize_cwd_for_match,
     reconcile_auto_after_explicit, reconcile_explicit_after_auto,
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 
 use crate::notifications::{
     EnqueueNotificationJobParams, NOTIFICATION_JOBS_SCHEMA_VERSION, NotificationKind,
@@ -368,7 +370,12 @@ pub(crate) fn load_task_meta_in_conn(
         },
     )
     .optional()
-    .map_err(|e| store_err(ErrorCode::StoreFailure, format!("load task_meta {ask_id}: {e}")))
+    .map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!("load task_meta {ask_id}: {e}"),
+        )
+    })
 }
 
 pub(crate) fn load_result_revisions_in_conn(
@@ -813,8 +820,8 @@ impl Store {
                 discrepancy,
                 now_ms,
             )?;
-            let updated = load_ask_in_conn(&tx, self.schema_version, ask_id)?
-                .unwrap_or_else(|| ask.clone());
+            let updated =
+                load_ask_in_conn(&tx, self.schema_version, ask_id)?.unwrap_or_else(|| ask.clone());
             tx.commit().map_err(|e| {
                 store_err(
                     ErrorCode::StoreFailure,
@@ -1048,8 +1055,8 @@ impl Store {
             false
         };
 
-        let updated = load_ask_in_conn(&tx, self.schema_version, ask_id)?
-            .unwrap_or_else(|| ask.clone());
+        let updated =
+            load_ask_in_conn(&tx, self.schema_version, ask_id)?.unwrap_or_else(|| ask.clone());
         tx.commit().map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
@@ -1450,11 +1457,7 @@ impl Store {
              LIMIT 1"
         );
         self.conn
-            .query_row(
-                &sql,
-                params![child_instance_id],
-                |row| row.get(0),
-            )
+            .query_row(&sql, params![child_instance_id], |row| row.get(0))
             .optional()
             .map_err(|e| {
                 store_err(
@@ -1559,12 +1562,8 @@ impl Store {
         &self,
         exclude_instance_id: &str,
     ) -> Result<Vec<String>, PatmatError> {
-        let info = self.inspect_other_live_transcript_peers(
-            "codex",
-            exclude_instance_id,
-            None,
-            None,
-        )?;
+        let info =
+            self.inspect_other_live_transcript_peers("codex", exclude_instance_id, None, None)?;
         Ok(info.verified_session_ids)
     }
 
@@ -1784,9 +1783,8 @@ impl Store {
                 let terminal_outcome = turn_outcome_s
                     .as_deref()
                     .and_then(ManagedTurnOutcome::parse);
-                let result_availability = meta_ravail
-                    .as_deref()
-                    .and_then(ResultAvailability::parse);
+                let result_availability =
+                    meta_ravail.as_deref().and_then(ResultAvailability::parse);
                 let auto_result_kind = meta_akind_s.as_deref().and_then(AutoResultKind::parse);
 
                 let task_kind = meta_kind_s.unwrap_or_else(|| {
@@ -1821,8 +1819,7 @@ impl Store {
                     || matches!(
                         auto_result_kind,
                         Some(AutoResultKind::FinalAnswer | AutoResultKind::Clarification)
-                    )
-                {
+                    ) {
                     "answered".to_string()
                 } else {
                     "pending".to_string()
@@ -1952,7 +1949,10 @@ fn task_row_matches_filter(row: &TaskHistoryRow, f: &TaskHistoryFilter<'_>) -> b
             .project
             .as_deref()
             .is_some_and(|p| p.to_ascii_lowercase().contains(&needle));
-        let hit_sess = row.target_session_name.to_ascii_lowercase().contains(&needle);
+        let hit_sess = row
+            .target_session_name
+            .to_ascii_lowercase()
+            .contains(&needle);
         let hit_addr = row.target_address.to_ascii_lowercase().contains(&needle);
         if !hit_cwd && !hit_sess && !hit_addr {
             return false;
@@ -2015,7 +2015,10 @@ mod tests {
 
         let sub = map.get("conv-sub-1").unwrap();
         assert!(sub.is_nested_subagent);
-        assert_eq!(sub.run_status.as_deref(), Some("CASCADE_RUN_STATUS_RUNNING"));
+        assert_eq!(
+            sub.run_status.as_deref(),
+            Some("CASCADE_RUN_STATUS_RUNNING")
+        );
         assert_eq!(sub.not_fully_idle, Some(true));
 
         // Missing DB returns empty map cleanly without creating a file.
@@ -2183,7 +2186,12 @@ mod tests {
                 queue_meta.as_ref(),
                 Some(&task_meta),
                 || Ok([rand_byte; 16]),
-                |id| Ok((format!("[pat&mat send {id}]"), format!("[pat&mat send {id}]\ndo work"))),
+                |id| {
+                    Ok((
+                        format!("[pat&mat send {id}]"),
+                        format!("[pat&mat send {id}]\ndo work"),
+                    ))
+                },
             )
             .unwrap();
         let ask_id = match adm {
@@ -2215,7 +2223,8 @@ mod tests {
     }
 
     #[test]
-    fn list_open_auto_result_candidates_covers_all_five_kinds_and_preserves_mode_and_saved_filters() {
+    fn list_open_auto_result_candidates_covers_all_five_kinds_and_preserves_mode_and_saved_filters()
+    {
         let (_dir, mut store, sess, _parent, t0) = setup_results_test_store();
 
         let kinds = [
@@ -2355,7 +2364,10 @@ mod tests {
                 t0 + 200,
             )
             .unwrap();
-        assert!(matches!(saved_out, AutoResultCommitOutcome::CommittedNew { .. }));
+        assert!(matches!(
+            saved_out,
+            AutoResultCommitOutcome::CommittedNew { .. }
+        ));
 
         let cands = store.list_open_auto_result_candidates(t0).unwrap();
         let cand_ids: Vec<String> = cands.into_iter().map(|c| c.ask_id).collect();

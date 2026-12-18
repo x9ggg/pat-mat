@@ -2255,15 +2255,27 @@ fn issue47_generic_install_plan_service_autostart_and_four_desktop_clients() {
             "unverified desktop client must never be reported completed: {dc}"
         );
     }
-    let claude = desktops.iter().find(|d| d["client_id"] == "claude-desktop").unwrap();
+    let claude = desktops
+        .iter()
+        .find(|d| d["client_id"] == "claude-desktop")
+        .unwrap();
     assert_eq!(claude["detected"], true);
     assert_eq!(claude["config_strategy"], "backup_and_merge_independent");
     assert_eq!(claude["status"], "pending_selection");
 
-    let agy = desktops.iter().find(|d| d["client_id"] == "antigravity-desktop").unwrap();
-    assert_eq!(agy["config_strategy"], "require_cli_isolation_proof_before_merge");
+    let agy = desktops
+        .iter()
+        .find(|d| d["client_id"] == "antigravity-desktop")
+        .unwrap();
+    assert_eq!(
+        agy["config_strategy"],
+        "require_cli_isolation_proof_before_merge"
+    );
 
-    let dsh = desktops.iter().find(|d| d["client_id"] == "deepseek-desktop").unwrap();
+    let dsh = desktops
+        .iter()
+        .find(|d| d["client_id"] == "deepseek-desktop")
+        .unwrap();
     assert_eq!(dsh["config_strategy"], "in_app_settings_guidance_only");
     assert_eq!(dsh["status"], "guided_in_app");
 
@@ -2281,7 +2293,10 @@ fn issue47_generic_install_plan_service_autostart_and_four_desktop_clients() {
         .unwrap();
     assert_eq!(dry_sel.status.code(), Some(0));
     let sel_doc: Value = serde_json::from_slice(&dry_sel.stdout).unwrap();
-    assert_eq!(sel_doc["data"]["service_plan"]["login_autostart_enabled"], false);
+    assert_eq!(
+        sel_doc["data"]["service_plan"]["login_autostart_enabled"],
+        false
+    );
     let sel_claude = sel_doc["data"]["desktop_clients"]
         .as_array()
         .unwrap()
@@ -2328,7 +2343,12 @@ fn issue47_bundle_six_point_verification_cli_and_tamper_rejection() {
             ("bin/patmat-rs", binary.to_vec(), 0o755, true),
             ("SKILL.md", b"# pat-mat\n".to_vec(), 0o644, false),
             ("mods/patmat/main.js", b"// mod\n".to_vec(), 0o644, false),
-            ("mods/patmat/mod.json", br#"{"id":"patmat"}"#.to_vec(), 0o644, false),
+            (
+                "mods/patmat/mod.json",
+                br#"{"id":"patmat"}"#.to_vec(),
+                0o644,
+                false,
+            ),
         ];
         let mut entries = Vec::new();
         for (rel, data, mode, executable) in specs {
@@ -2586,7 +2606,10 @@ fn issue47_uninstall_impact_preview_pause_guard_and_pre_reinstall_queue_gate() {
         .unwrap();
     assert_eq!(paused_dry.status.code(), Some(1));
     let pd_doc: Value = serde_json::from_slice(&paused_dry.stdout).unwrap();
-    assert_eq!(pd_doc["data"]["uninstall_impact"]["work"]["running_count"], 1);
+    assert_eq!(
+        pd_doc["data"]["uninstall_impact"]["work"]["running_count"],
+        1
+    );
     assert_eq!(pd_doc["data"]["uninstall_impact"]["pause_by_default"], true);
     assert_eq!(pd_doc["data"]["uninstall_impact"]["pause_enforced"], true);
     assert_eq!(state_before, snapshot_tree(&sb.state_dir));
@@ -2610,7 +2633,10 @@ fn issue47_uninstall_impact_preview_pause_guard_and_pre_reinstall_queue_gate() {
         String::from_utf8_lossy(&un.stderr)
     );
     let gate_path = sb.state_dir.join("queue-resume-gate.json");
-    assert!(gate_path.is_file(), "non-purge uninstall must arm queue-resume-gate.json");
+    assert!(
+        gate_path.is_file(),
+        "non-purge uninstall must arm queue-resume-gate.json"
+    );
     let gate: patmat_core::service::QueueResumeGateRecord =
         serde_json::from_str(&fs::read_to_string(&gate_path).unwrap()).unwrap();
     assert!(gate.paused);
@@ -2621,7 +2647,10 @@ fn issue47_uninstall_impact_preview_pause_guard_and_pre_reinstall_queue_gate() {
     let reinst = sb.cmd(&["install", "--json"]).output().unwrap();
     assert_eq!(reinst.status.code(), Some(0));
     let reinst_doc: Value = serde_json::from_slice(&reinst.stdout).unwrap();
-    assert_eq!(reinst_doc["data"]["plan"]["queue_resume_gate"]["paused"], true);
+    assert_eq!(
+        reinst_doc["data"]["plan"]["queue_resume_gate"]["paused"],
+        true
+    );
 
     let start = sb.cmd(&["daemon", "start", "--json"]).output().unwrap();
     assert!(start.status.success());

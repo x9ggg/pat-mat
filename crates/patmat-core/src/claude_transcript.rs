@@ -401,8 +401,8 @@ pub fn match_claude_turn_from_bytes(
             "user" => {
                 recognized_claude_lines += 1;
                 let is_meta = obj.get("isMeta").and_then(Value::as_bool) == Some(true);
-                let is_system_prompt = obj.get("promptSource").and_then(Value::as_str)
-                    == Some("system");
+                let is_system_prompt =
+                    obj.get("promptSource").and_then(Value::as_str) == Some("system");
                 let Some(msg) = obj.get("message").and_then(Value::as_object) else {
                     if matched && format_drift.is_none() {
                         format_drift = Some("format_drift_unexpected_message_shape");
@@ -922,7 +922,11 @@ fn collect_prior_claude_ids(prefix_bytes: &[u8]) -> (HashSet<String>, HashSet<St
             continue;
         }
         if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-            if let Some(u) = val.get("uuid").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            if let Some(u) = val
+                .get("uuid")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
                 uuids.insert(u.to_string());
             }
             if let Some(mid) = val
@@ -1081,7 +1085,11 @@ fn extract_error_summary(val: &Value) -> Option<String> {
     }
     if let Some(obj) = val.as_object() {
         for key in ["message", "type", "code", "error"] {
-            if let Some(s) = obj.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+            if let Some(s) = obj
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
                 return Some(s.trim().to_string());
             }
         }
@@ -1201,7 +1209,12 @@ mod tests {
             json!({"type":"assistant","sessionId":CLAUDE_SID_A,"isSidechain":false,"uuid":"a-4","timestamp":"2026-12-18T00:02:01.000Z","message":{"id":"msg_next","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"NEXT_TURN_MUST_NOT_LEAK"}]}}),
         ]));
 
-        match match_claude_turn_from_bytes(&all, Some(CLAUDE_SID_A), "[pat&mat send ask_cl_1]", baseline) {
+        match match_claude_turn_from_bytes(
+            &all,
+            Some(CLAUDE_SID_A),
+            "[pat&mat send ask_cl_1]",
+            baseline,
+        ) {
             ClaudeMatchOutcome::Matched {
                 kind,
                 body,
@@ -1227,7 +1240,12 @@ mod tests {
             json!({"type":"assistant","sessionId":CLAUDE_SID_A,"uuid":"a-1","message":{"id":"msg_1","role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_agent","name":"Agent","input":{"prompt":"check"}}]}}),
         ]);
         assert!(matches!(
-            match_claude_turn_from_bytes(&pending_tool, Some(CLAUDE_SID_A), "[pat&mat send ask_bg1]", 0),
+            match_claude_turn_from_bytes(
+                &pending_tool,
+                Some(CLAUDE_SID_A),
+                "[pat&mat send ask_bg1]",
+                0
+            ),
             ClaudeMatchOutcome::InProgress { .. }
         ));
 
@@ -1240,14 +1258,24 @@ mod tests {
             json!({"type":"assistant","sessionId":CLAUDE_SID_A,"uuid":"a-1","message":{"id":"msg_1","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Waiting for background agent..."}]}}),
         ]);
         assert!(matches!(
-            match_claude_turn_from_bytes(&pending_bg, Some(CLAUDE_SID_A), "[pat&mat send ask_bg2]", 0),
+            match_claude_turn_from_bytes(
+                &pending_bg,
+                Some(CLAUDE_SID_A),
+                "[pat&mat send ask_bg2]",
+                0
+            ),
             ClaudeMatchOutcome::InProgress { .. }
         ));
         pending_bg.extend_from_slice(&jsonl(&[
             json!({"type":"system","subtype":"turn_duration","sessionId":CLAUDE_SID_A,"durationMs":1000,"pendingBackgroundAgentCount":1}),
         ]));
         assert!(matches!(
-            match_claude_turn_from_bytes(&pending_bg, Some(CLAUDE_SID_A), "[pat&mat send ask_bg2]", 0),
+            match_claude_turn_from_bytes(
+                &pending_bg,
+                Some(CLAUDE_SID_A),
+                "[pat&mat send ask_bg2]",
+                0
+            ),
             ClaudeMatchOutcome::InProgress { .. }
         ));
 
@@ -1257,8 +1285,17 @@ mod tests {
             json!({"type":"assistant","sessionId":CLAUDE_SID_A,"uuid":"a-2","message":{"id":"msg_2","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"POST_BG_FINAL_ANSWER"}]}}),
             json!({"type":"system","subtype":"turn_duration","sessionId":CLAUDE_SID_A,"durationMs":4200}),
         ]));
-        match match_claude_turn_from_bytes(&pending_bg, Some(CLAUDE_SID_A), "[pat&mat send ask_bg2]", 0) {
-            ClaudeMatchOutcome::Matched { kind, body, evidence } => {
+        match match_claude_turn_from_bytes(
+            &pending_bg,
+            Some(CLAUDE_SID_A),
+            "[pat&mat send ask_bg2]",
+            0,
+        ) {
+            ClaudeMatchOutcome::Matched {
+                kind,
+                body,
+                evidence,
+            } => {
                 assert_eq!(kind, AutoResultKind::FinalAnswer);
                 assert_eq!(body.as_deref(), Some("POST_BG_FINAL_ANSWER"));
                 assert_eq!(evidence.duration_ms, Some(4200));
@@ -1272,7 +1309,12 @@ mod tests {
             json!({"type":"assistant","sessionId":CLAUDE_SID_A,"uuid":"a-1","message":{"id":"msg_1","role":"assistant","stop_reason":"end_turn","content":[{"type":"thinking","thinking":"still flushing text block"}]}}),
         ]);
         assert!(matches!(
-            match_claude_turn_from_bytes(&thinking_only, Some(CLAUDE_SID_A), "[pat&mat send ask_th]", 0),
+            match_claude_turn_from_bytes(
+                &thinking_only,
+                Some(CLAUDE_SID_A),
+                "[pat&mat send ask_th]",
+                0
+            ),
             ClaudeMatchOutcome::InProgress { .. }
         ));
     }
@@ -1286,7 +1328,11 @@ mod tests {
             json!({"type":"system","subtype":"turn_duration","sessionId":CLAUDE_SID_A,"durationMs":1050}),
         ]);
         match match_claude_turn_from_bytes(&clar, Some(CLAUDE_SID_A), "[pat&mat send ask_c]", 0) {
-            ClaudeMatchOutcome::Matched { kind, body, evidence } => {
+            ClaudeMatchOutcome::Matched {
+                kind,
+                body,
+                evidence,
+            } => {
                 assert_eq!(kind, AutoResultKind::Clarification);
                 assert!(body.unwrap().contains("staging or production"));
                 assert_eq!(evidence.duration_ms, Some(1050));
@@ -1326,8 +1372,17 @@ mod tests {
             json!({"type":"user","sessionId":CLAUDE_SID_A,"uuid":"u-i","timestamp":"2026-12-18T00:00:00.000Z","message":{"role":"user","content":"[pat&mat send ask_i] Long task"}}),
             json!({"type":"user","sessionId":CLAUDE_SID_A,"uuid":"u-i2","timestamp":"2026-12-18T00:00:02.000Z","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}),
         ]);
-        match match_claude_turn_from_bytes(&interrupted, Some(CLAUDE_SID_A), "[pat&mat send ask_i]", 0) {
-            ClaudeMatchOutcome::Matched { kind, body, evidence } => {
+        match match_claude_turn_from_bytes(
+            &interrupted,
+            Some(CLAUDE_SID_A),
+            "[pat&mat send ask_i]",
+            0,
+        ) {
+            ClaudeMatchOutcome::Matched {
+                kind,
+                body,
+                evidence,
+            } => {
                 assert_eq!(kind, AutoResultKind::Interrupted);
                 assert_eq!(body, None);
                 assert_eq!(evidence.duration_ms, Some(2000));
@@ -1357,7 +1412,12 @@ mod tests {
             json!({"type":"assistant","sessionId":CLAUDE_SID_A,"uuid":"a-2","message":{"id":"msg_2","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Duplicate trailing final"}]}}),
         ]);
         assert_eq!(
-            match_claude_turn_from_bytes(&dup_tail, Some(CLAUDE_SID_A), "[pat&mat send ask_dup]", 0),
+            match_claude_turn_from_bytes(
+                &dup_tail,
+                Some(CLAUDE_SID_A),
+                "[pat&mat send ask_dup]",
+                0
+            ),
             ClaudeMatchOutcome::Unmatched {
                 reason: "duplicate_trailing_entry"
             }
@@ -1380,7 +1440,12 @@ mod tests {
             json!({"type":"assistant","sessionId":CLAUDE_SID_A,"uuid":"a-1","message":{"id":"msg_1","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}]}}),
         );
         assert_eq!(
-            match_claude_turn_from_bytes(corrupt.as_bytes(), Some(CLAUDE_SID_A), "[pat&mat send ask_c]", 0),
+            match_claude_turn_from_bytes(
+                corrupt.as_bytes(),
+                Some(CLAUDE_SID_A),
+                "[pat&mat send ask_c]",
+                0
+            ),
             ClaudeMatchOutcome::Unmatched {
                 reason: "truncated_or_corrupt_transcript"
             }
@@ -1403,17 +1468,26 @@ mod tests {
             json!({"type":"assistant","sessionId":CLAUDE_SID_A,"uuid":"a-1","message":{"id":"msg_1","role":"assistant","stop_reason":"end_turn","content":[{"type":"v3_encrypted_blob","payload":"..."}]}}),
         ]);
         assert_eq!(
-            match_claude_turn_from_bytes(&drift_block, Some(CLAUDE_SID_A), "[pat&mat send ask_blk]", 0),
+            match_claude_turn_from_bytes(
+                &drift_block,
+                Some(CLAUDE_SID_A),
+                "[pat&mat send ask_blk]",
+                0
+            ),
             ClaudeMatchOutcome::Unmatched {
                 reason: "format_drift_unexpected_content_block"
             }
         );
 
-        let drift_schema = jsonl(&[
-            json!({"schema": "claude-v99", "prompt": "[pat&mat send ask_v99]"}),
-        ]);
+        let drift_schema =
+            jsonl(&[json!({"schema": "claude-v99", "prompt": "[pat&mat send ask_v99]"})]);
         assert_eq!(
-            match_claude_turn_from_bytes(&drift_schema, Some(CLAUDE_SID_A), "[pat&mat send ask_v99]", 0),
+            match_claude_turn_from_bytes(
+                &drift_schema,
+                Some(CLAUDE_SID_A),
+                "[pat&mat send ask_v99]",
+                0
+            ),
             ClaudeMatchOutcome::Unmatched {
                 reason: "format_drift_missing_session_id"
             }
@@ -1421,7 +1495,12 @@ mod tests {
 
         // 6. Session mismatch -> Unmatched!
         assert_eq!(
-            match_claude_turn_from_bytes(&clar_sample(CLAUDE_SID_B), Some(CLAUDE_SID_A), "[pat&mat send ask_x]", 0),
+            match_claude_turn_from_bytes(
+                &clar_sample(CLAUDE_SID_B),
+                Some(CLAUDE_SID_A),
+                "[pat&mat send ask_x]",
+                0
+            ),
             ClaudeMatchOutcome::Unmatched {
                 reason: "session_id_mismatch"
             }
@@ -1429,7 +1508,12 @@ mod tests {
 
         // 7. Truncated below baseline_offset -> Unmatched!
         assert_eq!(
-            match_claude_turn_from_bytes(&clar_sample(CLAUDE_SID_A), Some(CLAUDE_SID_A), "[pat&mat send ask_x]", 999_999),
+            match_claude_turn_from_bytes(
+                &clar_sample(CLAUDE_SID_A),
+                Some(CLAUDE_SID_A),
+                "[pat&mat send ask_x]",
+                999_999
+            ),
             ClaudeMatchOutcome::Unmatched {
                 reason: "transcript_truncated_before_baseline"
             }
@@ -1447,7 +1531,12 @@ mod tests {
             json!({"type":"assistant","sessionId":CLAUDE_SID_A,"uuid":"a-cur","message":{"id":"msg_replayed","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"OLD"}]}}),
         ]));
         assert_eq!(
-            match_claude_turn_from_bytes(&with_replay, Some(CLAUDE_SID_A), "[pat&mat send ask_rep]", base),
+            match_claude_turn_from_bytes(
+                &with_replay,
+                Some(CLAUDE_SID_A),
+                "[pat&mat send ask_rep]",
+                base
+            ),
             ClaudeMatchOutcome::Unmatched {
                 reason: "duplicate_trailing_entry"
             }

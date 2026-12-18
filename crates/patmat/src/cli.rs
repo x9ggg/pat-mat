@@ -2428,9 +2428,8 @@ pub(crate) fn call_ask_rich(
 ) -> Result<AskResult, Box<(PatmatError, Option<PendingSlotInfo>)>> {
     let claims = collect_caller_claims(thread_override).map_err(|e| Box::new((e, None)))?;
     let paths = RuntimePaths::resolve().map_err(|e| Box::new((e, None)))?;
-    let mut client =
-        DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)
-            .map_err(|e| Box::new((e, None)))?;
+    let mut client = DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)
+        .map_err(|e| Box::new((e, None)))?;
     if args.requires_queue_control_cap() {
         client
             .require_capability(capability::QUEUE_CONTROL_V1, "ask --replace")
@@ -2730,10 +2729,8 @@ fn run_ask(args: &[String]) -> i32 {
                         return err.exit_code;
                     }
                     if replace_id.is_some() {
-                        let err = PatmatError::new(
-                            ErrorCode::Usage,
-                            "ask: duplicate --replace-id flag",
-                        );
+                        let err =
+                            PatmatError::new(ErrorCode::Usage, "ask: duplicate --replace-id flag");
                         print_daemon_err(&err, want_json);
                         return err.exit_code;
                     }
@@ -3601,9 +3598,8 @@ pub(crate) fn call_tell_rich(
 ) -> Result<TellResult, Box<(PatmatError, Option<PendingSlotInfo>)>> {
     let claims = collect_caller_claims(thread_override).map_err(|e| Box::new((e, None)))?;
     let paths = RuntimePaths::resolve().map_err(|e| Box::new((e, None)))?;
-    let mut client =
-        DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)
-            .map_err(|e| Box::new((e, None)))?;
+    let mut client = DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)
+        .map_err(|e| Box::new((e, None)))?;
     if args.requires_queue_control_cap() {
         client
             .require_capability(capability::QUEUE_CONTROL_V1, "tell --replace")
@@ -3806,10 +3802,8 @@ fn run_tell(args: &[String]) -> i32 {
                         return err.exit_code;
                     }
                     if replace_id.is_some() {
-                        let err = PatmatError::new(
-                            ErrorCode::Usage,
-                            "tell: duplicate --replace-id flag",
-                        );
+                        let err =
+                            PatmatError::new(ErrorCode::Usage, "tell: duplicate --replace-id flag");
                         print_daemon_err(&err, want_json);
                         return err.exit_code;
                     }
@@ -4267,11 +4261,10 @@ fn run_daemon_status(args: &[String]) -> i32 {
                 .flatten();
             let queue_paused = queue_gate.as_ref().is_some_and(|g| g.paused);
             let preserved_handles = ExecutionReattachRegistry::count_surviving_readonly(&paths);
-            let hosts = probe_available_hosts_readonly(&path_env, home.as_deref(), !paths.test_mode);
+            let hosts =
+                probe_available_hosts_readonly(&path_env, home.as_deref(), !paths.test_mode);
 
-            let paused_by_manual_stop = state_rec
-                .as_ref()
-                .is_some_and(|r| r.paused_by_manual_stop);
+            let paused_by_manual_stop = state_rec.as_ref().is_some_and(|r| r.paused_by_manual_stop);
             let process_state = if paused_by_manual_stop {
                 "paused_by_manual_stop"
             } else if state_rec
@@ -4374,7 +4367,11 @@ fn run_daemon_status(args: &[String]) -> i32 {
                         format!(
                             "{}={}",
                             h.host,
-                            if h.installed { "installed" } else { "not_installed" }
+                            if h.installed {
+                                "installed"
+                            } else {
+                                "not_installed"
+                            }
                         )
                     })
                     .collect();
@@ -4483,7 +4480,11 @@ fn run_daemon_status(args: &[String]) -> i32 {
                         format!(
                             "{}={}",
                             h.host,
-                            if h.installed { "installed" } else { "not_installed" }
+                            if h.installed {
+                                "installed"
+                            } else {
+                                "not_installed"
+                            }
                         )
                     })
                     .collect();
@@ -4822,9 +4823,7 @@ fn run_daemon_resume_queue(args: &[String]) -> i32 {
                     .summary
                     .items
                     .iter()
-                    .filter(|i| {
-                        i.category == patmat_core::service::UninstallWorkCategory::Queued
-                    })
+                    .filter(|i| i.category == patmat_core::service::UninstallWorkCategory::Queued)
                     .map(|i| i.task_id.clone())
                     .collect();
                 let unknown_ids: Vec<String> = active
@@ -4869,7 +4868,10 @@ fn run_daemon_resume_queue(args: &[String]) -> i32 {
                     preview.resumed_queued_count, preview.isolated_delivery_unknown_count
                 );
                 if !preview.resumed_queued_ids.is_empty() {
-                    println!("  eligible queued : {}", preview.resumed_queued_ids.join(", "));
+                    println!(
+                        "  eligible queued : {}",
+                        preview.resumed_queued_ids.join(", ")
+                    );
                 }
                 if !preview.isolated_delivery_unknown_ids.is_empty() {
                     println!(
@@ -5520,11 +5522,9 @@ mod tests {
             })
         );
         assert_eq!(
-            parse_daemon_stop_args(&[
-                "--reason".into(),
-                "restart-handoff".into(),
-                "--json".into(),
-            ]),
+            parse_daemon_stop_args(
+                &["--reason".into(), "restart-handoff".into(), "--json".into(),]
+            ),
             Ok(DaemonStopParseOutcome::Run {
                 as_json: true,
                 reason: DaemonStopReason::RestartHandoff,

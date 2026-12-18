@@ -541,92 +541,92 @@ fn agy_management_dispatch_and_format_specific_failures() {
     let sb = Issue44Sandbox::new(|shared, _| {
         let shared_cwd = shared.display().to_string();
         json!([
-        {
-            "pane_id": "w1:p1",
-            "name": "lead",
-            "agent": "claude",
-            "agent_status": "idle",
-            "cwd": shared_cwd,
-            "tab_id": "t1",
-            "terminal_id": "term-lead",
-            "state_change_seq": 1,
-            "agent_session": {"agent": "claude", "kind": "id", "source": "herdr:claude", "value": "99999999-cccc-4444-8888-999999999999"},
-            "tokens": {"name": "lead", "short": "Lead", "role": "coord"}
-        },
-        {
-            "pane_id": "w1:p2",
-            "name": "agy-main",
-            "agent": "agy",
-            "agent_status": "idle",
-            "cwd": shared_cwd,
-            "tab_id": "t2",
-            "terminal_id": "term-agy-main",
-            "state_change_seq": 1,
-            "agent_session": {"agent": "antigravity_cli", "kind": "id", "source": "herdr:antigravity_cli", "value": AGY_MAIN_SID},
-            "tokens": {"name": "agy-main", "short": "AGY", "role": "impl"}
-        },
-        {
-            "pane_id": "w1:p3",
-            "name": "agy-trunc",
-            "agent": "agy",
-            "agent_status": "idle",
-            "cwd": shared_cwd,
-            "tab_id": "t3",
-            "terminal_id": "term-agy-trunc",
-            "state_change_seq": 1,
-            "agent_session": {"agent": "antigravity_cli", "kind": "id", "source": "herdr:antigravity_cli", "value": AGY_TRUNC_SID},
-            "tokens": {"name": "agy-trunc", "short": "Trunc"}
-        },
-        {
-            "pane_id": "w1:p4",
-            "name": "agy-dup",
-            "agent": "agy",
-            "agent_status": "idle",
-            "cwd": shared_cwd,
-            "tab_id": "t4",
-            "terminal_id": "term-agy-dup",
-            "state_change_seq": 1,
-            "agent_session": {"agent": "antigravity_cli", "kind": "id", "source": "herdr:antigravity_cli", "value": AGY_DUP_SID},
-            "tokens": {"name": "agy-dup", "short": "Dup"}
-        },
-        {
-            "pane_id": "w1:p5",
-            "name": "agy-drift",
-            "agent": "agy",
-            "agent_status": "idle",
-            "cwd": shared_cwd,
-            "tab_id": "t5",
-            "terminal_id": "term-agy-drift",
-            "state_change_seq": 1,
-            "agent_session": {"agent": "antigravity_cli", "kind": "id", "source": "herdr:antigravity_cli", "value": AGY_DRIFT_SID},
-            "tokens": {"name": "agy-drift", "short": "Drift"}
-        },
-        // Two unverified AGY instances in the SAME directory (terminal_id only, no agent_session)
-        {
-            "pane_id": "w1:p6",
-            "name": "agy-ambig-a",
-            "agent": "agy",
-            "agent_status": "idle",
-            "cwd": shared_cwd,
-            "tab_id": "t6",
-            "terminal_id": "term-agy-ambig-a",
-            "state_change_seq": 1,
-            "agent_session": null,
-            "tokens": {"name": "agy-ambig-a", "short": "AmbA"}
-        },
-        {
-            "pane_id": "w1:p7",
-            "name": "agy-ambig-b",
-            "agent": "agy",
-            "agent_status": "idle",
-            "cwd": shared_cwd,
-            "tab_id": "t7",
-            "terminal_id": "term-agy-ambig-b",
-            "state_change_seq": 1,
-            "agent_session": null,
-            "tokens": {"name": "agy-ambig-b", "short": "AmbB"}
-        }
-    ])
+            {
+                "pane_id": "w1:p1",
+                "name": "lead",
+                "agent": "claude",
+                "agent_status": "idle",
+                "cwd": shared_cwd,
+                "tab_id": "t1",
+                "terminal_id": "term-lead",
+                "state_change_seq": 1,
+                "agent_session": {"agent": "claude", "kind": "id", "source": "herdr:claude", "value": "99999999-cccc-4444-8888-999999999999"},
+                "tokens": {"name": "lead", "short": "Lead", "role": "coord"}
+            },
+            {
+                "pane_id": "w1:p2",
+                "name": "agy-main",
+                "agent": "agy",
+                "agent_status": "idle",
+                "cwd": shared_cwd,
+                "tab_id": "t2",
+                "terminal_id": "term-agy-main",
+                "state_change_seq": 1,
+                "agent_session": {"agent": "antigravity_cli", "kind": "id", "source": "herdr:antigravity_cli", "value": AGY_MAIN_SID},
+                "tokens": {"name": "agy-main", "short": "AGY", "role": "impl"}
+            },
+            {
+                "pane_id": "w1:p3",
+                "name": "agy-trunc",
+                "agent": "agy",
+                "agent_status": "idle",
+                "cwd": shared_cwd,
+                "tab_id": "t3",
+                "terminal_id": "term-agy-trunc",
+                "state_change_seq": 1,
+                "agent_session": {"agent": "antigravity_cli", "kind": "id", "source": "herdr:antigravity_cli", "value": AGY_TRUNC_SID},
+                "tokens": {"name": "agy-trunc", "short": "Trunc"}
+            },
+            {
+                "pane_id": "w1:p4",
+                "name": "agy-dup",
+                "agent": "agy",
+                "agent_status": "idle",
+                "cwd": shared_cwd,
+                "tab_id": "t4",
+                "terminal_id": "term-agy-dup",
+                "state_change_seq": 1,
+                "agent_session": {"agent": "antigravity_cli", "kind": "id", "source": "herdr:antigravity_cli", "value": AGY_DUP_SID},
+                "tokens": {"name": "agy-dup", "short": "Dup"}
+            },
+            {
+                "pane_id": "w1:p5",
+                "name": "agy-drift",
+                "agent": "agy",
+                "agent_status": "idle",
+                "cwd": shared_cwd,
+                "tab_id": "t5",
+                "terminal_id": "term-agy-drift",
+                "state_change_seq": 1,
+                "agent_session": {"agent": "antigravity_cli", "kind": "id", "source": "herdr:antigravity_cli", "value": AGY_DRIFT_SID},
+                "tokens": {"name": "agy-drift", "short": "Drift"}
+            },
+            // Two unverified AGY instances in the SAME directory (terminal_id only, no agent_session)
+            {
+                "pane_id": "w1:p6",
+                "name": "agy-ambig-a",
+                "agent": "agy",
+                "agent_status": "idle",
+                "cwd": shared_cwd,
+                "tab_id": "t6",
+                "terminal_id": "term-agy-ambig-a",
+                "state_change_seq": 1,
+                "agent_session": null,
+                "tokens": {"name": "agy-ambig-a", "short": "AmbA"}
+            },
+            {
+                "pane_id": "w1:p7",
+                "name": "agy-ambig-b",
+                "agent": "agy",
+                "agent_status": "idle",
+                "cwd": shared_cwd,
+                "tab_id": "t7",
+                "terminal_id": "term-agy-ambig-b",
+                "state_change_seq": 1,
+                "agent_session": null,
+                "tokens": {"name": "agy-ambig-b", "short": "AmbB"}
+            }
+        ])
     });
 
     // Seed stale prior Turn 0 on `agy-main`, plus an adjacent AGY conversation in the SAME dir!
@@ -643,13 +643,26 @@ fn agy_management_dispatch_and_format_specific_failures() {
     let nested_log = sb.agy_transcript_full_path(AGY_NESTED_SUB_SID);
 
     // 1. Explicit peer `ask` AND management `ask_agent` NEVER auto-complete from AGY transcripts!
-    let peer_ask = sb.run_as("w1:p1", &["ask", "agy-main", "--json"], Some("peer explicit"));
+    let peer_ask = sb.run_as(
+        "w1:p1",
+        &["ask", "agy-main", "--json"],
+        Some("peer explicit"),
+    );
     assert!(peer_ask.status.success());
-    let peer_ask_id = json_out(&peer_ask)["data"]["id"].as_str().unwrap().to_string();
+    let peer_ask_id = json_out(&peer_ask)["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
-    let mgmt_ask = sb.run_manage(&["manage", "ask", "agy-main", "--json"], Some("mgmt explicit"));
+    let mgmt_ask = sb.run_manage(
+        &["manage", "ask", "agy-main", "--json"],
+        Some("mgmt explicit"),
+    );
     assert!(mgmt_ask.status.success());
-    let mgmt_ask_id = json_out(&mgmt_ask)["data"]["id"].as_str().unwrap().to_string();
+    let mgmt_ask_id = json_out(&mgmt_ask)["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     sb.append_jsonl(
         &main_log,
@@ -680,13 +693,36 @@ fn agy_management_dispatch_and_format_specific_failures() {
     assert!(m_res["data"]["auto_result"].is_null());
 
     // Explicit `patmat reply` still works cleanly on both!
-    assert!(sb.run_as("w1:p2", &["reply", &peer_ask_id, "--json"], Some("AGY_EXPLICIT_PEER_OK")).status.success());
-    assert!(sb.run_as("w1:p2", &["reply", &mgmt_ask_id, "--json"], Some("AGY_EXPLICIT_MGMT_OK")).status.success());
+    assert!(
+        sb.run_as(
+            "w1:p2",
+            &["reply", &peer_ask_id, "--json"],
+            Some("AGY_EXPLICIT_PEER_OK")
+        )
+        .status
+        .success()
+    );
+    assert!(
+        sb.run_as(
+            "w1:p2",
+            &["reply", &mgmt_ask_id, "--json"],
+            Some("AGY_EXPLICIT_MGMT_OK")
+        )
+        .status
+        .success()
+    );
 
     // 2. Management `send_message` to AGY: excludes adjacent same-dir convo, nested subagent,
     //    tool narration, GENERIC output, and still-running delegation until wakeup + final text!
     let s1 = sb.run_manage(
-        &["manage", "send", "agy-main", "-s", "AGY real send", "--json"],
+        &[
+            "manage",
+            "send",
+            "agy-main",
+            "-s",
+            "AGY real send",
+            "--json",
+        ],
         Some("Run delegated check"),
     );
     assert!(s1.status.success());
@@ -748,8 +784,14 @@ fn agy_management_dispatch_and_format_specific_failures() {
     assert_eq!(r1["data"]["acceptance"], "unverified");
     assert_eq!(r1["data"]["result_source"], "auto_transcript");
     assert_eq!(r1["data"]["result_availability"], "available");
-    assert_eq!(r1["data"]["auto_result"]["body"], "VERIFIED_AGY_FINAL_OUTPUT");
-    assert_eq!(r1["data"]["auto_result"]["source"], "agy_transcript_full_jsonl");
+    assert_eq!(
+        r1["data"]["auto_result"]["body"],
+        "VERIFIED_AGY_FINAL_OUTPUT"
+    );
+    assert_eq!(
+        r1["data"]["auto_result"]["source"],
+        "agy_transcript_full_jsonl"
+    );
     assert_eq!(r1["data"]["auto_result"]["session_id"], AGY_MAIN_SID);
     assert_eq!(r1["data"]["auto_result"]["duration_ms"], 5350);
     assert!(r1["data"]["elapsed_ms"].as_i64().unwrap_or(-1) >= 0);
@@ -758,46 +800,103 @@ fn agy_management_dispatch_and_format_specific_failures() {
     let r1_text_out = sb.run_manage(&["manage", "result", &s1_id], None);
     assert!(r1_text_out.status.success());
     let r1_text = String::from_utf8_lossy(&r1_text_out.stdout);
-    assert!(r1_text.contains("transcript_source: agy_transcript_full_jsonl"), "text={r1_text}");
+    assert!(
+        r1_text.contains("transcript_source: agy_transcript_full_jsonl"),
+        "text={r1_text}"
+    );
     assert!(r1_text.contains("turn_duration_ms: 5350"), "text={r1_text}");
     assert!(r1_text.contains("elapsed_ms:"), "text={r1_text}");
 
     // 3. Clarification, NoOutput, Failed, Interrupted for AGY
-    let s_clar_id = json_out(&sb.run_manage(&["manage", "send", "agy-main", "--json"], Some("Clarify")))["data"]["id"].as_str().unwrap().to_string();
+    let s_clar_id = json_out(
+        &sb.run_manage(&["manage", "send", "agy-main", "--json"], Some("Clarify")),
+    )["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     sb.append_jsonl(&main_log, &json!({"step_index":12,"type":"USER_INPUT","status":"DONE","created_at":"2026-12-18T00:03:00.000Z","content":format!("[pat&mat send {s_clar_id}] Clarify")}));
     sb.append_jsonl(&main_log, &json!({"step_index":13,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-18T00:03:01.200Z","content":"Before I proceed, which cluster should I target?"}));
-    let r_clar = json_out(&sb.run_manage(&["manage", "result", &s_clar_id, "--wait", "5", "--json"], None));
+    let r_clar = json_out(&sb.run_manage(
+        &["manage", "result", &s_clar_id, "--wait", "5", "--json"],
+        None,
+    ));
     assert_eq!(r_clar["data"]["result_availability"], "clarification");
     assert_eq!(r_clar["data"]["result_status"], "clarification");
-    assert_eq!(r_clar["data"]["auto_result"]["source"], "agy_transcript_full_jsonl");
+    assert_eq!(
+        r_clar["data"]["auto_result"]["source"],
+        "agy_transcript_full_jsonl"
+    );
     assert_eq!(r_clar["data"]["auto_result"]["duration_ms"], 1200);
 
-    let s_no_id = json_out(&sb.run_manage(&["manage", "send", "agy-main", "--json"], Some("Silent")))["data"]["id"].as_str().unwrap().to_string();
+    let s_no_id =
+        json_out(&sb.run_manage(&["manage", "send", "agy-main", "--json"], Some("Silent")))["data"]
+            ["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
     sb.append_jsonl(&main_log, &json!({"step_index":14,"type":"USER_INPUT","status":"DONE","created_at":"2026-12-18T00:03:10.000Z","content":format!("[pat&mat send {s_no_id}] Silent")}));
     sb.append_jsonl(&main_log, &json!({"step_index":15,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-18T00:03:10.800Z","thinking":"done silently","content":""}));
-    let r_no_out = sb.run_manage(&["manage", "result", &s_no_id, "--wait", "5", "--json"], None);
+    let r_no_out = sb.run_manage(
+        &["manage", "result", &s_no_id, "--wait", "5", "--json"],
+        None,
+    );
     assert_eq!(r_no_out.status.code(), Some(14));
     let r_no = json_out(&r_no_out);
     assert_eq!(r_no["data"]["result_availability"], "no_output");
-    assert!(r_no["data"]["completed_at"].is_null(), "AGY NoOutput must leave completed_at null: {r_no}");
-    assert!(r_no["error"]["message"].as_str().unwrap().contains("AGY turn"));
-    assert!(sb.run_as("w1:p2", &["reply", &s_no_id, "--json"], Some("AGY_FALLBACK_AFTER_NO_OUTPUT")).status.success());
+    assert!(
+        r_no["data"]["completed_at"].is_null(),
+        "AGY NoOutput must leave completed_at null: {r_no}"
+    );
+    assert!(
+        r_no["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("AGY turn")
+    );
+    assert!(
+        sb.run_as(
+            "w1:p2",
+            &["reply", &s_no_id, "--json"],
+            Some("AGY_FALLBACK_AFTER_NO_OUTPUT")
+        )
+        .status
+        .success()
+    );
     let r_no_after = json_out(&sb.run_manage(&["manage", "result", &s_no_id, "--json"], None));
-    assert!(r_no_after["data"]["completed_at"].is_i64(), "explicit reply after AGY NoOutput must set completed_at: {r_no_after}");
+    assert!(
+        r_no_after["data"]["completed_at"].is_i64(),
+        "explicit reply after AGY NoOutput must set completed_at: {r_no_after}"
+    );
 
-    let s_fail_id = json_out(&sb.run_manage(&["manage", "send", "agy-main", "--json"], Some("Fail")))["data"]["id"].as_str().unwrap().to_string();
+    let s_fail_id = json_out(
+        &sb.run_manage(&["manage", "send", "agy-main", "--json"], Some("Fail")),
+    )["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     sb.append_jsonl(&main_log, &json!({"step_index":16,"type":"USER_INPUT","status":"DONE","created_at":"2026-12-18T00:03:20.000Z","content":format!("[pat&mat send {s_fail_id}] Fail")}));
     sb.append_jsonl(&main_log, &json!({"step_index":17,"type":"ERROR_MESSAGE","status":"DONE","created_at":"2026-12-18T00:03:21.000Z","error":"upstream quota exhausted"}));
-    let r_fail_out = sb.run_manage(&["manage", "result", &s_fail_id, "--wait", "5", "--json"], None);
+    let r_fail_out = sb.run_manage(
+        &["manage", "result", &s_fail_id, "--wait", "5", "--json"],
+        None,
+    );
     assert_eq!(r_fail_out.status.code(), Some(14));
     let r_fail = json_out(&r_fail_out);
     assert_eq!(r_fail["data"]["result_availability"], "failed");
     assert_eq!(r_fail["data"]["result_status"], "failed");
 
-    let s_int_id = json_out(&sb.run_manage(&["manage", "send", "agy-main", "--json"], Some("Cancel")))["data"]["id"].as_str().unwrap().to_string();
+    let s_int_id =
+        json_out(&sb.run_manage(&["manage", "send", "agy-main", "--json"], Some("Cancel")))["data"]
+            ["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
     sb.append_jsonl(&main_log, &json!({"step_index":18,"type":"USER_INPUT","status":"DONE","created_at":"2026-12-18T00:03:30.000Z","content":format!("[pat&mat send {s_int_id}] Cancel")}));
     sb.append_jsonl(&main_log, &json!({"step_index":19,"type":"PLANNER_RESPONSE","status":"CANCELED","created_at":"2026-12-18T00:03:30.900Z","thinking":"canceled by user"}));
-    let r_int_out = sb.run_manage(&["manage", "result", &s_int_id, "--wait", "5", "--json"], None);
+    let r_int_out = sb.run_manage(
+        &["manage", "result", &s_int_id, "--wait", "5", "--json"],
+        None,
+    );
     assert_eq!(r_int_out.status.code(), Some(14));
     let r_int = json_out(&r_int_out);
     assert_eq!(r_int["error"]["code"], "interrupted");
@@ -805,7 +904,12 @@ fn agy_management_dispatch_and_format_specific_failures() {
 
     // 4. AGY format-specific failure samples -> `unmatched` + explicit reply preserved!
     // 4a. Truncated compact `transcript.jsonl` (`truncated_fields: ["content"]`) with NO full sibling
-    let s_tr_id = json_out(&sb.run_manage(&["manage", "send", "agy-trunc", "--json"], Some("Trunc")))["data"]["id"].as_str().unwrap().to_string();
+    let s_tr_id =
+        json_out(&sb.run_manage(&["manage", "send", "agy-trunc", "--json"], Some("Trunc")))["data"]
+            ["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
     let trunc_compact = sb.agy_transcript_compact_path(AGY_TRUNC_SID);
     sb.append_jsonl_batch(
         &trunc_compact,
@@ -815,12 +919,25 @@ fn agy_management_dispatch_and_format_specific_failures() {
         ],
     );
     assert!(poll_until(Duration::from_secs(3), || {
-        json_out(&sb.run_manage(&["manage", "result", &s_tr_id, "--json"], None))["data"]["result_availability"] == "unmatched"
+        json_out(&sb.run_manage(&["manage", "result", &s_tr_id, "--json"], None))["data"]["result_availability"]
+            == "unmatched"
     }));
-    assert!(sb.run_as("w1:p3", &["reply", &s_tr_id, "--json"], Some("EXPLICIT_AFTER_AGY_TRUNCATED")).status.success());
+    assert!(
+        sb.run_as(
+            "w1:p3",
+            &["reply", &s_tr_id, "--json"],
+            Some("EXPLICIT_AFTER_AGY_TRUNCATED")
+        )
+        .status
+        .success()
+    );
 
     // 4b. Duplicate trailing step_index
-    let s_dup_id = json_out(&sb.run_manage(&["manage", "send", "agy-dup", "--json"], Some("Dup")))["data"]["id"].as_str().unwrap().to_string();
+    let s_dup_id = json_out(&sb.run_manage(&["manage", "send", "agy-dup", "--json"], Some("Dup")))
+        ["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let dup_log = sb.agy_transcript_full_path(AGY_DUP_SID);
     sb.append_jsonl_batch(
         &dup_log,
@@ -831,12 +948,26 @@ fn agy_management_dispatch_and_format_specific_failures() {
         ],
     );
     assert!(poll_until(Duration::from_secs(3), || {
-        json_out(&sb.run_manage(&["manage", "result", &s_dup_id, "--json"], None))["data"]["result_availability"] == "unmatched"
+        json_out(&sb.run_manage(&["manage", "result", &s_dup_id, "--json"], None))["data"]["result_availability"]
+            == "unmatched"
     }));
-    assert!(sb.run_as("w1:p4", &["reply", &s_dup_id, "--json"], Some("EXPLICIT_AFTER_AGY_DUP")).status.success());
+    assert!(
+        sb.run_as(
+            "w1:p4",
+            &["reply", &s_dup_id, "--json"],
+            Some("EXPLICIT_AFTER_AGY_DUP")
+        )
+        .status
+        .success()
+    );
 
     // 4c. Format drift (non-string content object)
-    let s_dr_id = json_out(&sb.run_manage(&["manage", "send", "agy-drift", "--json"], Some("Drift")))["data"]["id"].as_str().unwrap().to_string();
+    let s_dr_id =
+        json_out(&sb.run_manage(&["manage", "send", "agy-drift", "--json"], Some("Drift")))["data"]
+            ["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
     let drift_log = sb.agy_transcript_full_path(AGY_DRIFT_SID);
     sb.append_jsonl_batch(
         &drift_log,
@@ -846,15 +977,34 @@ fn agy_management_dispatch_and_format_specific_failures() {
         ],
     );
     assert!(poll_until(Duration::from_secs(3), || {
-        json_out(&sb.run_manage(&["manage", "result", &s_dr_id, "--json"], None))["data"]["result_availability"] == "unmatched"
+        json_out(&sb.run_manage(&["manage", "result", &s_dr_id, "--json"], None))["data"]["result_availability"]
+            == "unmatched"
     }));
-    assert!(sb.run_as("w1:p5", &["reply", &s_dr_id, "--json"], Some("EXPLICIT_AFTER_AGY_DRIFT")).status.success());
+    assert!(
+        sb.run_as(
+            "w1:p5",
+            &["reply", &s_dr_id, "--json"],
+            Some("EXPLICIT_AFTER_AGY_DRIFT")
+        )
+        .status
+        .success()
+    );
 
     // 4d. Same-directory multi-instance ambiguity (both `agy-ambig-a` and `agy-ambig-b` are live
     //     unverified AGY instances in `shared_cwd` without `agent_session` UUIDs!).
     //     First discover both via `manage who` so both live instances exist in the daemon store.
-    assert!(sb.run_manage(&["manage", "who", "--json"], None).status.success());
-    let s_amb_id = json_out(&sb.run_manage(&["manage", "send", "agy-ambig-a", "--json"], Some("Ambiguous")))["data"]["id"].as_str().unwrap().to_string();
+    assert!(
+        sb.run_manage(&["manage", "who", "--json"], None)
+            .status
+            .success()
+    );
+    let s_amb_id = json_out(&sb.run_manage(
+        &["manage", "send", "agy-ambig-a", "--json"],
+        Some("Ambiguous"),
+    ))["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let amb_log = sb.agy_transcript_full_path("88888888-aaaa-4444-8888-888888888888");
     sb.append_jsonl_batch(
         &amb_log,
@@ -864,11 +1014,20 @@ fn agy_management_dispatch_and_format_specific_failures() {
         ],
     );
     assert!(poll_until(Duration::from_secs(3), || {
-        json_out(&sb.run_manage(&["manage", "result", &s_amb_id, "--json"], None))["data"]["result_availability"] == "unmatched"
+        json_out(&sb.run_manage(&["manage", "result", &s_amb_id, "--json"], None))["data"]["result_availability"]
+            == "unmatched"
     }));
     let amb_doc = json_out(&sb.run_manage(&["manage", "result", &s_amb_id, "--json"], None));
     assert_eq!(amb_doc["data"]["answer"], "pending");
-    assert!(sb.run_as("w1:p6", &["reply", &s_amb_id, "--json"], Some("EXPLICIT_AFTER_AGY_AMBIGUOUS")).status.success());
+    assert!(
+        sb.run_as(
+            "w1:p6",
+            &["reply", &s_amb_id, "--json"],
+            Some("EXPLICIT_AFTER_AGY_AMBIGUOUS")
+        )
+        .status
+        .success()
+    );
 }
 
 // ===========================================================================
@@ -881,19 +1040,19 @@ fn agy_parent_child_continuous_turns_reconciliation_and_notifications() {
     let sb = Issue44Sandbox::new(|shared, _| {
         let shared_cwd = shared.display().to_string();
         json!([
-        {
-            "pane_id": "w1:p1",
-            "name": "parent",
-            "agent": "claude",
-            "agent_status": "idle",
-            "cwd": shared_cwd,
-            "tab_id": "t1",
-            "terminal_id": "term-parent",
-            "state_change_seq": 1,
-            "agent_session": {"agent": "claude", "kind": "id", "source": "herdr:claude", "value": "99999999-cccc-4444-8888-111111111111"},
-            "tokens": {"name": "parent", "short": "Parent", "role": "lead"}
-        }
-    ])
+            {
+                "pane_id": "w1:p1",
+                "name": "parent",
+                "agent": "claude",
+                "agent_status": "idle",
+                "cwd": shared_cwd,
+                "tab_id": "t1",
+                "terminal_id": "term-parent",
+                "state_change_seq": 1,
+                "agent_session": {"agent": "claude", "kind": "id", "source": "herdr:claude", "value": "99999999-cccc-4444-8888-111111111111"},
+                "tokens": {"name": "parent", "short": "Parent", "role": "lead"}
+            }
+        ])
     });
     let shared_cwd = sb.project_shared.display().to_string();
 
@@ -915,10 +1074,17 @@ fn agy_parent_child_continuous_turns_reconciliation_and_notifications() {
         ],
         None,
     );
-    assert!(sp.status.success(), "spawn agy failed: {}", String::from_utf8_lossy(&sp.stderr));
+    assert!(
+        sp.status.success(),
+        "spawn agy failed: {}",
+        String::from_utf8_lossy(&sp.stderr)
+    );
     let sp_doc = json_out(&sp);
     let child_pane = sp_doc["data"]["pane_id"].as_str().unwrap().to_string();
-    let t1_id = sp_doc["data"]["initial_ask_id"].as_str().unwrap().to_string();
+    let t1_id = sp_doc["data"]["initial_ask_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     sb.append_jsonl(&child_log, &json!({"step_index":0,"type":"USER_INPUT","status":"DONE","created_at":"2026-12-18T01:00:00.000Z","content":format!("[pat&mat ask {t1_id}] AGY Turn 1 initial task")}));
     sb.append_jsonl(&child_log, &json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-18T01:00:01.750Z","content":"AGY_TURN1_SUCCESS"}));
@@ -929,7 +1095,10 @@ fn agy_parent_child_continuous_turns_reconciliation_and_notifications() {
     assert_eq!(t1_res["data"]["turn_state"], "closed");
     assert_eq!(t1_res["data"]["terminal_outcome"], "answered");
     assert_eq!(t1_res["data"]["result_source"], "auto_transcript");
-    assert_eq!(t1_res["data"]["auto_result"]["source"], "agy_transcript_full_jsonl");
+    assert_eq!(
+        t1_res["data"]["auto_result"]["source"],
+        "agy_transcript_full_jsonl"
+    );
     assert_eq!(t1_res["data"]["auto_result"]["body"], "AGY_TURN1_SUCCESS");
     assert_eq!(t1_res["data"]["auto_result"]["duration_ms"], 1750);
     assert_eq!(t1_res["data"]["notification_suppressed"], true);
@@ -945,27 +1114,39 @@ fn agy_parent_child_continuous_turns_reconciliation_and_notifications() {
     sb.set_agent_status(&child_pane, "idle");
     let t2_ask = sb.run_as("w1:p1", &["ask", "agy-child", "--json"], Some("AGY Turn 2"));
     assert!(t2_ask.status.success());
-    let t2_id = json_out(&t2_ask)["data"]["id"].as_str().unwrap().to_string();
+    let t2_id = json_out(&t2_ask)["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     sb.append_jsonl(&child_log, &json!({"step_index":2,"type":"USER_INPUT","status":"DONE","created_at":"2026-12-18T01:01:00.000Z","content":format!("[pat&mat ask {t2_id}] AGY Turn 2")}));
     sb.append_jsonl(&child_log, &json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-18T01:01:01.000Z","content":"AGY_TURN2_BYSTANDER_CHECK"}));
 
     // Bystander queries via `manage tasks` and `manage result`!
     let _ = sb.run_manage(&["manage", "tasks", "--json"], None);
-    let bystander = json_out(&sb.run_manage(&["manage", "result", &t2_id, "--wait", "5", "--json"], None));
-    assert_eq!(bystander["data"]["auto_result"]["body"], "AGY_TURN2_BYSTANDER_CHECK");
+    let bystander =
+        json_out(&sb.run_manage(&["manage", "result", &t2_id, "--wait", "5", "--json"], None));
+    assert_eq!(
+        bystander["data"]["auto_result"]["body"],
+        "AGY_TURN2_BYSTANDER_CHECK"
+    );
     assert!(bystander["data"]["notification_suppressed"].is_null());
 
     // Parent MUST still receive the notification envelope!
     assert!(
-        poll_until(Duration::from_secs(4), || sb.count_deliveries_to("w1:p1", &t2_id) == 1),
+        poll_until(Duration::from_secs(4), || sb
+            .count_deliveries_to("w1:p1", &t2_id)
+            == 1),
         "bystander query must NEVER consume original initiator notification"
     );
 
     // Turn 3: Clarification closes Turn 3 (allowing Turn 4) and notifies initiator even if pulled.
     let t3_ask = sb.run_as("w1:p1", &["ask", "agy-child", "--json"], Some("AGY Turn 3"));
     assert!(t3_ask.status.success());
-    let t3_id = json_out(&t3_ask)["data"]["id"].as_str().unwrap().to_string();
+    let t3_id = json_out(&t3_ask)["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     sb.append_jsonl(&child_log, &json!({"step_index":4,"type":"USER_INPUT","status":"DONE","created_at":"2026-12-18T01:02:00.000Z","content":format!("[pat&mat ask {t3_id}] AGY Turn 3")}));
     sb.append_jsonl(&child_log, &json!({"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-18T01:02:01.000Z","content":"Could you clarify which config file to edit?"}));
 
@@ -974,7 +1155,9 @@ fn agy_parent_child_continuous_turns_reconciliation_and_notifications() {
     assert_eq!(t3_res["data"]["turn_state"], "closed");
     assert_eq!(t3_res["data"]["result_availability"], "clarification");
     assert!(
-        poll_until(Duration::from_secs(4), || sb.count_deliveries_to("w1:p1", &t3_id) == 1),
+        poll_until(Duration::from_secs(4), || sb
+            .count_deliveries_to("w1:p1", &t3_id)
+            == 1),
         "clarification notification must still be delivered to original initiator"
     );
 
@@ -982,7 +1165,10 @@ fn agy_parent_child_continuous_turns_reconciliation_and_notifications() {
     // supersedes Turn 4, notifies correction, and NEVER double-advances or harms Turn 5!
     let t4_ask = sb.run_as("w1:p1", &["ask", "agy-child", "--json"], Some("AGY Turn 4"));
     assert!(t4_ask.status.success());
-    let t4_id = json_out(&t4_ask)["data"]["id"].as_str().unwrap().to_string();
+    let t4_id = json_out(&t4_ask)["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     sb.append_jsonl(&child_log, &json!({"step_index":6,"type":"USER_INPUT","status":"DONE","created_at":"2026-12-18T01:03:00.000Z","content":format!("[pat&mat ask {t4_id}] AGY Turn 4")}));
     sb.append_jsonl(&child_log, &json!({"step_index":7,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-18T01:03:01.000Z","content":"AGY_DRAFT_AUTO_4"}));
     let t4_auto = json_out(&sb.run_as("w1:p1", &["result", &t4_id, "--wait", "5", "--json"], None));
@@ -998,15 +1184,33 @@ fn agy_parent_child_continuous_turns_reconciliation_and_notifications() {
     sb.set_agent_status(&child_pane, "working");
 
     // Late explicit correction on Turn 4!
-    let corr = sb.run_as(&child_pane, &["reply", &t4_id, "--json"], Some("AGY_CORRECTED_EXPLICIT_4"));
+    let corr = sb.run_as(
+        &child_pane,
+        &["reply", &t4_id, "--json"],
+        Some("AGY_CORRECTED_EXPLICIT_4"),
+    );
     assert!(corr.status.success());
     let t4_after = json_out(&sb.run_as("w1:p1", &["result", &t4_id, "--json"], None));
-    assert_eq!(t4_after["data"]["result_source"], "explicit_reply_corrected");
-    assert_eq!(t4_after["data"]["reply"]["body"], "AGY_CORRECTED_EXPLICIT_4");
+    assert_eq!(
+        t4_after["data"]["result_source"],
+        "explicit_reply_corrected"
+    );
+    assert_eq!(
+        t4_after["data"]["reply"]["body"],
+        "AGY_CORRECTED_EXPLICIT_4"
+    );
     assert_eq!(t4_after["data"]["auto_result"]["body"], "AGY_DRAFT_AUTO_4");
     assert_eq!(t4_after["data"]["discrepancy"]["detected"], true);
-    assert_eq!(t4_after["data"]["discrepancy"]["revisions"].as_array().unwrap().len(), 2);
-    assert!(poll_until(Duration::from_secs(4), || sb.count_deliveries_to("w1:p1", &t4_id) == 1));
+    assert_eq!(
+        t4_after["data"]["discrepancy"]["revisions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(poll_until(Duration::from_secs(4), || sb
+        .count_deliveries_to("w1:p1", &t4_id)
+        == 1));
 
     // Turn 5 MUST still be open (never double-advanced or corrupted by Turn 4's late correction!).
     let t5_mid = json_out(&sb.run_as("w1:p1", &["result", &t5_id, "--json"], None));
@@ -1014,7 +1218,15 @@ fn agy_parent_child_continuous_turns_reconciliation_and_notifications() {
     assert_eq!(t5_mid["data"]["turn_state"], "active");
 
     // Reverse arrival order on Turn 5: explicit reply FIRST, then differing AGY transcript line!
-    assert!(sb.run_as(&child_pane, &["reply", &t5_id, "--json"], Some("AGY_EXPLICIT_FIRST_5")).status.success());
+    assert!(
+        sb.run_as(
+            &child_pane,
+            &["reply", &t5_id, "--json"],
+            Some("AGY_EXPLICIT_FIRST_5")
+        )
+        .status
+        .success()
+    );
     sb.append_jsonl(&child_log, &json!({"step_index":8,"type":"USER_INPUT","status":"DONE","created_at":"2026-12-18T01:04:00.000Z","content":format!("[pat&mat ask {t5_id}] AGY Turn 5")}));
     sb.append_jsonl(&child_log, &json!({"step_index":9,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-18T01:04:01.000Z","content":"AGY_LATE_DIFFERING_AUTO_5"}));
 
@@ -1026,7 +1238,13 @@ fn agy_parent_child_continuous_turns_reconciliation_and_notifications() {
     assert_eq!(t5_final["data"]["result_source"], "explicit_reply");
     assert_eq!(t5_final["data"]["reply"]["body"], "AGY_EXPLICIT_FIRST_5");
     assert_eq!(t5_final["data"]["discrepancy"]["detected"], true);
-    assert_eq!(t5_final["data"]["discrepancy"]["revisions"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        t5_final["data"]["discrepancy"]["revisions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
 }
 
 // ===========================================================================
@@ -1038,92 +1256,92 @@ fn claude_management_dispatch_and_format_specific_failures() {
     let sb = Issue44Sandbox::new(|shared, _| {
         let shared_cwd = shared.display().to_string();
         json!([
-        {
-            "pane_id": "w1:p1",
-            "name": "lead",
-            "agent": "agy",
-            "agent_status": "idle",
-            "cwd": shared_cwd,
-            "tab_id": "t1",
-            "terminal_id": "term-lead",
-            "state_change_seq": 1,
-            "agent_session": {"agent": "antigravity_cli", "kind": "id", "source": "herdr:antigravity_cli", "value": "99999999-aaaa-4444-8888-999999999999"},
-            "tokens": {"name": "lead", "short": "Lead", "role": "coord"}
-        },
-        {
-            "pane_id": "w1:p2",
-            "name": "claude-main",
-            "agent": "claude",
-            "agent_status": "idle",
-            "cwd": shared_cwd,
-            "tab_id": "t2",
-            "terminal_id": "term-cl-main",
-            "state_change_seq": 1,
-            "agent_session": {"agent": "claude", "kind": "id", "source": "herdr:claude", "value": CLAUDE_MAIN_SID},
-            "tokens": {"name": "claude-main", "short": "Claude", "role": "impl"}
-        },
-        {
-            "pane_id": "w1:p3",
-            "name": "claude-trunc",
-            "agent": "claude",
-            "agent_status": "idle",
-            "cwd": shared_cwd,
-            "tab_id": "t3",
-            "terminal_id": "term-cl-trunc",
-            "state_change_seq": 1,
-            "agent_session": {"agent": "claude", "kind": "id", "source": "herdr:claude", "value": CLAUDE_TRUNC_SID},
-            "tokens": {"name": "claude-trunc", "short": "ClTrunc"}
-        },
-        {
-            "pane_id": "w1:p4",
-            "name": "claude-dup",
-            "agent": "claude",
-            "agent_status": "idle",
-            "cwd": shared_cwd,
-            "tab_id": "t4",
-            "terminal_id": "term-cl-dup",
-            "state_change_seq": 1,
-            "agent_session": {"agent": "claude", "kind": "id", "source": "herdr:claude", "value": CLAUDE_DUP_SID},
-            "tokens": {"name": "claude-dup", "short": "ClDup"}
-        },
-        {
-            "pane_id": "w1:p5",
-            "name": "claude-drift",
-            "agent": "claude",
-            "agent_status": "idle",
-            "cwd": shared_cwd,
-            "tab_id": "t5",
-            "terminal_id": "term-cl-drift",
-            "state_change_seq": 1,
-            "agent_session": {"agent": "claude", "kind": "id", "source": "herdr:claude", "value": CLAUDE_DRIFT_SID},
-            "tokens": {"name": "claude-drift", "short": "ClDrift"}
-        },
-        // Two unverified Claude instances in the SAME directory (terminal_id only, no agent_session)
-        {
-            "pane_id": "w1:p6",
-            "name": "claude-ambig-a",
-            "agent": "claude",
-            "agent_status": "idle",
-            "cwd": shared_cwd,
-            "tab_id": "t6",
-            "terminal_id": "term-cl-ambig-a",
-            "state_change_seq": 1,
-            "agent_session": null,
-            "tokens": {"name": "claude-ambig-a", "short": "ClAmbA"}
-        },
-        {
-            "pane_id": "w1:p7",
-            "name": "claude-ambig-b",
-            "agent": "claude",
-            "agent_status": "idle",
-            "cwd": shared_cwd,
-            "tab_id": "t7",
-            "terminal_id": "term-cl-ambig-b",
-            "state_change_seq": 1,
-            "agent_session": null,
-            "tokens": {"name": "claude-ambig-b", "short": "ClAmbB"}
-        }
-    ])
+            {
+                "pane_id": "w1:p1",
+                "name": "lead",
+                "agent": "agy",
+                "agent_status": "idle",
+                "cwd": shared_cwd,
+                "tab_id": "t1",
+                "terminal_id": "term-lead",
+                "state_change_seq": 1,
+                "agent_session": {"agent": "antigravity_cli", "kind": "id", "source": "herdr:antigravity_cli", "value": "99999999-aaaa-4444-8888-999999999999"},
+                "tokens": {"name": "lead", "short": "Lead", "role": "coord"}
+            },
+            {
+                "pane_id": "w1:p2",
+                "name": "claude-main",
+                "agent": "claude",
+                "agent_status": "idle",
+                "cwd": shared_cwd,
+                "tab_id": "t2",
+                "terminal_id": "term-cl-main",
+                "state_change_seq": 1,
+                "agent_session": {"agent": "claude", "kind": "id", "source": "herdr:claude", "value": CLAUDE_MAIN_SID},
+                "tokens": {"name": "claude-main", "short": "Claude", "role": "impl"}
+            },
+            {
+                "pane_id": "w1:p3",
+                "name": "claude-trunc",
+                "agent": "claude",
+                "agent_status": "idle",
+                "cwd": shared_cwd,
+                "tab_id": "t3",
+                "terminal_id": "term-cl-trunc",
+                "state_change_seq": 1,
+                "agent_session": {"agent": "claude", "kind": "id", "source": "herdr:claude", "value": CLAUDE_TRUNC_SID},
+                "tokens": {"name": "claude-trunc", "short": "ClTrunc"}
+            },
+            {
+                "pane_id": "w1:p4",
+                "name": "claude-dup",
+                "agent": "claude",
+                "agent_status": "idle",
+                "cwd": shared_cwd,
+                "tab_id": "t4",
+                "terminal_id": "term-cl-dup",
+                "state_change_seq": 1,
+                "agent_session": {"agent": "claude", "kind": "id", "source": "herdr:claude", "value": CLAUDE_DUP_SID},
+                "tokens": {"name": "claude-dup", "short": "ClDup"}
+            },
+            {
+                "pane_id": "w1:p5",
+                "name": "claude-drift",
+                "agent": "claude",
+                "agent_status": "idle",
+                "cwd": shared_cwd,
+                "tab_id": "t5",
+                "terminal_id": "term-cl-drift",
+                "state_change_seq": 1,
+                "agent_session": {"agent": "claude", "kind": "id", "source": "herdr:claude", "value": CLAUDE_DRIFT_SID},
+                "tokens": {"name": "claude-drift", "short": "ClDrift"}
+            },
+            // Two unverified Claude instances in the SAME directory (terminal_id only, no agent_session)
+            {
+                "pane_id": "w1:p6",
+                "name": "claude-ambig-a",
+                "agent": "claude",
+                "agent_status": "idle",
+                "cwd": shared_cwd,
+                "tab_id": "t6",
+                "terminal_id": "term-cl-ambig-a",
+                "state_change_seq": 1,
+                "agent_session": null,
+                "tokens": {"name": "claude-ambig-a", "short": "ClAmbA"}
+            },
+            {
+                "pane_id": "w1:p7",
+                "name": "claude-ambig-b",
+                "agent": "claude",
+                "agent_status": "idle",
+                "cwd": shared_cwd,
+                "tab_id": "t7",
+                "terminal_id": "term-cl-ambig-b",
+                "state_change_seq": 1,
+                "agent_session": null,
+                "tokens": {"name": "claude-ambig-b", "short": "ClAmbB"}
+            }
+        ])
     });
     let shared_cwd = sb.project_shared.display().to_string();
 
@@ -1141,8 +1359,21 @@ fn claude_management_dispatch_and_format_specific_failures() {
         .join("subagents/agent-nested-1.jsonl");
 
     // 1. Explicit peer `ask` AND management `ask_agent` NEVER auto-complete from Claude transcripts!
-    let peer_ask_id = json_out(&sb.run_as("w1:p1", &["ask", "claude-main", "--json"], Some("peer explicit")))["data"]["id"].as_str().unwrap().to_string();
-    let mgmt_ask_id = json_out(&sb.run_manage(&["manage", "ask", "claude-main", "--json"], Some("mgmt explicit")))["data"]["id"].as_str().unwrap().to_string();
+    let peer_ask_id = json_out(&sb.run_as(
+        "w1:p1",
+        &["ask", "claude-main", "--json"],
+        Some("peer explicit"),
+    ))["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mgmt_ask_id = json_out(&sb.run_manage(
+        &["manage", "ask", "claude-main", "--json"],
+        Some("mgmt explicit"),
+    ))["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     sb.append_jsonl(&main_log, &json!({"type":"user","sessionId":CLAUDE_MAIN_SID,"cwd":shared_cwd,"isSidechain":false,"uuid":"u-e1","message":{"role":"user","content":format!("[pat&mat ask {peer_ask_id}] peer")}}));
     sb.append_jsonl(&main_log, &json!({"type":"assistant","sessionId":CLAUDE_MAIN_SID,"isSidechain":false,"uuid":"a-e1","message":{"id":"msg_e1","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"MUST_NOT_AUTO_PEER"}]}}));
@@ -1160,12 +1391,41 @@ fn claude_management_dispatch_and_format_specific_failures() {
     assert_eq!(m_res["data"]["result_mode"], "explicit_reply");
     assert!(m_res["data"]["auto_result"].is_null());
 
-    assert!(sb.run_as("w1:p2", &["reply", &peer_ask_id, "--json"], Some("CLAUDE_EXPLICIT_PEER_OK")).status.success());
-    assert!(sb.run_as("w1:p2", &["reply", &mgmt_ask_id, "--json"], Some("CLAUDE_EXPLICIT_MGMT_OK")).status.success());
+    assert!(
+        sb.run_as(
+            "w1:p2",
+            &["reply", &peer_ask_id, "--json"],
+            Some("CLAUDE_EXPLICIT_PEER_OK")
+        )
+        .status
+        .success()
+    );
+    assert!(
+        sb.run_as(
+            "w1:p2",
+            &["reply", &mgmt_ask_id, "--json"],
+            Some("CLAUDE_EXPLICIT_MGMT_OK")
+        )
+        .status
+        .success()
+    );
 
     // 2. Management `send_message` to Claude: excludes adjacent session, nested subagent file,
     //    inline sidechain, multi-line tool_use narration, and pendingBackgroundAgentCount > 0!
-    let s1_id = json_out(&sb.run_manage(&["manage", "send", "claude-main", "-s", "Claude real send", "--json"], Some("Run audit")))["data"]["id"].as_str().unwrap().to_string();
+    let s1_id = json_out(&sb.run_manage(
+        &[
+            "manage",
+            "send",
+            "claude-main",
+            "-s",
+            "Claude real send",
+            "--json",
+        ],
+        Some("Run audit"),
+    ))["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // Adjacent session & subagent file get exact marker -> MUST NOT match!
     sb.append_jsonl(&adj_log, &json!({"type":"user","sessionId":CLAUDE_ADJ_SID,"cwd":shared_cwd,"isSidechain":false,"uuid":"u-adj","message":{"role":"user","content":format!("[pat&mat send {s1_id}]")}}));
@@ -1173,7 +1433,10 @@ fn claude_management_dispatch_and_format_specific_failures() {
     sb.append_jsonl(&subagent_log, &json!({"type":"user","sessionId":CLAUDE_MAIN_SID,"cwd":shared_cwd,"isSidechain":true,"agentId":"agent-nested-1","uuid":"u-sub","message":{"role":"user","content":format!("[pat&mat send {s1_id}]")}}));
     sb.append_jsonl(&subagent_log, &json!({"type":"assistant","sessionId":CLAUDE_MAIN_SID,"isSidechain":true,"agentId":"agent-nested-1","uuid":"a-sub","message":{"id":"msg_sub","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"WRONG_SUBAGENT_OUTPUT"}]}}));
     thread::sleep(Duration::from_millis(160));
-    assert_eq!(json_out(&sb.run_manage(&["manage", "result", &s1_id, "--json"], None))["data"]["answer"], "pending");
+    assert_eq!(
+        json_out(&sb.run_manage(&["manage", "result", &s1_id, "--json"], None))["data"]["answer"],
+        "pending"
+    );
 
     // Real Claude turn: user + multi-line tool_use + sidechain line + tool_result + bg agent pending!
     sb.append_jsonl(&main_log, &json!({"type":"user","sessionId":CLAUDE_MAIN_SID,"cwd":shared_cwd,"isSidechain":false,"uuid":"u-1","timestamp":"2026-12-18T00:02:00.000Z","message":{"role":"user","content":format!("[pat&mat send {s1_id}] Run audit")}}));
@@ -1208,7 +1471,10 @@ fn claude_management_dispatch_and_format_specific_failures() {
     assert_eq!(r1["data"]["acceptance"], "unverified");
     assert_eq!(r1["data"]["result_source"], "auto_transcript");
     assert_eq!(r1["data"]["result_availability"], "available");
-    assert_eq!(r1["data"]["auto_result"]["body"], "VERIFIED_CLAUDE_FINAL_OUTPUT");
+    assert_eq!(
+        r1["data"]["auto_result"]["body"],
+        "VERIFIED_CLAUDE_FINAL_OUTPUT"
+    );
     assert_eq!(r1["data"]["auto_result"]["source"], "claude_project_jsonl");
     assert_eq!(r1["data"]["auto_result"]["session_id"], CLAUDE_MAIN_SID);
     assert_eq!(r1["data"]["auto_result"]["duration_ms"], 6420);
@@ -1217,12 +1483,21 @@ fn claude_management_dispatch_and_format_specific_failures() {
     let r1_text_out = sb.run_manage(&["manage", "result", &s1_id], None);
     assert!(r1_text_out.status.success());
     let r1_text = String::from_utf8_lossy(&r1_text_out.stdout);
-    assert!(r1_text.contains("transcript_source: claude_project_jsonl"), "text={r1_text}");
+    assert!(
+        r1_text.contains("transcript_source: claude_project_jsonl"),
+        "text={r1_text}"
+    );
     assert!(r1_text.contains("turn_duration_ms: 6420"), "text={r1_text}");
     assert!(r1_text.contains("elapsed_ms:"), "text={r1_text}");
 
     // 3. Clarification, NoOutput, Failed, Interrupted for Claude
-    let s_clar_id = json_out(&sb.run_manage(&["manage", "send", "claude-main", "--json"], Some("Clarify")))["data"]["id"].as_str().unwrap().to_string();
+    let s_clar_id = json_out(&sb.run_manage(
+        &["manage", "send", "claude-main", "--json"],
+        Some("Clarify"),
+    ))["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     sb.append_jsonl_batch(
         &main_log,
         &[
@@ -1231,39 +1506,89 @@ fn claude_management_dispatch_and_format_specific_failures() {
             json!({"type":"system","subtype":"turn_duration","sessionId":CLAUDE_MAIN_SID,"durationMs":1150,"timestamp":"2026-12-18T00:03:01.150Z"}),
         ],
     );
-    let r_clar = json_out(&sb.run_manage(&["manage", "result", &s_clar_id, "--wait", "5", "--json"], None));
+    let r_clar = json_out(&sb.run_manage(
+        &["manage", "result", &s_clar_id, "--wait", "5", "--json"],
+        None,
+    ));
     assert_eq!(r_clar["data"]["result_availability"], "clarification");
     assert_eq!(r_clar["data"]["result_status"], "clarification");
-    assert_eq!(r_clar["data"]["auto_result"]["source"], "claude_project_jsonl");
+    assert_eq!(
+        r_clar["data"]["auto_result"]["source"],
+        "claude_project_jsonl"
+    );
     assert_eq!(r_clar["data"]["auto_result"]["duration_ms"], 1150);
 
-    let s_no_id = json_out(&sb.run_manage(&["manage", "send", "claude-main", "--json"], Some("Quiet")))["data"]["id"].as_str().unwrap().to_string();
+    let s_no_id = json_out(
+        &sb.run_manage(&["manage", "send", "claude-main", "--json"], Some("Quiet")),
+    )["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     sb.append_jsonl(&main_log, &json!({"type":"user","sessionId":CLAUDE_MAIN_SID,"uuid":"u-n","message":{"role":"user","content":format!("[pat&mat send {s_no_id}] Quiet")}}));
     sb.append_jsonl(&main_log, &json!({"type":"assistant","sessionId":CLAUDE_MAIN_SID,"uuid":"a-n","message":{"id":"msg_n","role":"assistant","stop_reason":"end_turn","content":[{"type":"thinking","thinking":"nothing"}]}}));
     sb.append_jsonl(&main_log, &json!({"type":"system","subtype":"turn_duration","sessionId":CLAUDE_MAIN_SID,"durationMs":410}));
-    let r_no_out = sb.run_manage(&["manage", "result", &s_no_id, "--wait", "5", "--json"], None);
+    let r_no_out = sb.run_manage(
+        &["manage", "result", &s_no_id, "--wait", "5", "--json"],
+        None,
+    );
     assert_eq!(r_no_out.status.code(), Some(14));
     let r_no = json_out(&r_no_out);
     assert_eq!(r_no["data"]["result_availability"], "no_output");
-    assert!(r_no["data"]["completed_at"].is_null(), "Claude NoOutput must leave completed_at null: {r_no}");
-    assert!(r_no["error"]["message"].as_str().unwrap().contains("Claude turn"));
-    assert!(sb.run_as("w1:p2", &["reply", &s_no_id, "--json"], Some("CLAUDE_FALLBACK_AFTER_NO_OUTPUT")).status.success());
+    assert!(
+        r_no["data"]["completed_at"].is_null(),
+        "Claude NoOutput must leave completed_at null: {r_no}"
+    );
+    assert!(
+        r_no["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Claude turn")
+    );
+    assert!(
+        sb.run_as(
+            "w1:p2",
+            &["reply", &s_no_id, "--json"],
+            Some("CLAUDE_FALLBACK_AFTER_NO_OUTPUT")
+        )
+        .status
+        .success()
+    );
     let r_no_after = json_out(&sb.run_manage(&["manage", "result", &s_no_id, "--json"], None));
-    assert!(r_no_after["data"]["completed_at"].is_i64(), "explicit reply after Claude NoOutput must set completed_at: {r_no_after}");
+    assert!(
+        r_no_after["data"]["completed_at"].is_i64(),
+        "explicit reply after Claude NoOutput must set completed_at: {r_no_after}"
+    );
 
-    let s_fail_id = json_out(&sb.run_manage(&["manage", "send", "claude-main", "--json"], Some("Fail")))["data"]["id"].as_str().unwrap().to_string();
+    let s_fail_id = json_out(
+        &sb.run_manage(&["manage", "send", "claude-main", "--json"], Some("Fail")),
+    )["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     sb.append_jsonl(&main_log, &json!({"type":"user","sessionId":CLAUDE_MAIN_SID,"uuid":"u-f","message":{"role":"user","content":format!("[pat&mat send {s_fail_id}] Fail")}}));
     sb.append_jsonl(&main_log, &json!({"type":"assistant","sessionId":CLAUDE_MAIN_SID,"uuid":"a-f","isApiErrorMessage":true,"error":"billing_error","message":{"id":"msg_f","role":"assistant","stop_reason":"stop_sequence","content":[{"type":"text","text":"Payment past due"}]}}));
-    let r_fail_out = sb.run_manage(&["manage", "result", &s_fail_id, "--wait", "5", "--json"], None);
+    let r_fail_out = sb.run_manage(
+        &["manage", "result", &s_fail_id, "--wait", "5", "--json"],
+        None,
+    );
     assert_eq!(r_fail_out.status.code(), Some(14));
     let r_fail = json_out(&r_fail_out);
     assert_eq!(r_fail["data"]["result_availability"], "failed");
     assert_eq!(r_fail["data"]["result_status"], "failed");
 
-    let s_int_id = json_out(&sb.run_manage(&["manage", "send", "claude-main", "--json"], Some("Interrupt")))["data"]["id"].as_str().unwrap().to_string();
+    let s_int_id = json_out(&sb.run_manage(
+        &["manage", "send", "claude-main", "--json"],
+        Some("Interrupt"),
+    ))["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     sb.append_jsonl(&main_log, &json!({"type":"user","sessionId":CLAUDE_MAIN_SID,"uuid":"u-i1","timestamp":"2026-12-18T00:05:00.000Z","message":{"role":"user","content":format!("[pat&mat send {s_int_id}] Interrupt")}}));
     sb.append_jsonl(&main_log, &json!({"type":"user","sessionId":CLAUDE_MAIN_SID,"uuid":"u-i2","timestamp":"2026-12-18T00:05:01.600Z","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}));
-    let r_int_out = sb.run_manage(&["manage", "result", &s_int_id, "--wait", "5", "--json"], None);
+    let r_int_out = sb.run_manage(
+        &["manage", "result", &s_int_id, "--wait", "5", "--json"],
+        None,
+    );
     assert_eq!(r_int_out.status.code(), Some(14));
     let r_int = json_out(&r_int_out);
     assert_eq!(r_int["error"]["code"], "interrupted");
@@ -1271,7 +1596,13 @@ fn claude_management_dispatch_and_format_specific_failures() {
 
     // 4. Claude format-specific failure samples -> `unmatched` + explicit reply preserved!
     // 4a. Truncated `stop_reason: "max_tokens"`
-    let s_tr_id = json_out(&sb.run_manage(&["manage", "send", "claude-trunc", "--json"], Some("MaxTok")))["data"]["id"].as_str().unwrap().to_string();
+    let s_tr_id = json_out(&sb.run_manage(
+        &["manage", "send", "claude-trunc", "--json"],
+        Some("MaxTok"),
+    ))["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let trunc_log = sb.claude_session_path("-proj-shared", CLAUDE_TRUNC_SID);
     sb.append_jsonl_batch(
         &trunc_log,
@@ -1281,12 +1612,26 @@ fn claude_management_dispatch_and_format_specific_failures() {
         ],
     );
     assert!(poll_until(Duration::from_secs(3), || {
-        json_out(&sb.run_manage(&["manage", "result", &s_tr_id, "--json"], None))["data"]["result_availability"] == "unmatched"
+        json_out(&sb.run_manage(&["manage", "result", &s_tr_id, "--json"], None))["data"]["result_availability"]
+            == "unmatched"
     }));
-    assert!(sb.run_as("w1:p3", &["reply", &s_tr_id, "--json"], Some("EXPLICIT_AFTER_CLAUDE_MAX_TOKENS")).status.success());
+    assert!(
+        sb.run_as(
+            "w1:p3",
+            &["reply", &s_tr_id, "--json"],
+            Some("EXPLICIT_AFTER_CLAUDE_MAX_TOKENS")
+        )
+        .status
+        .success()
+    );
 
     // 4b. Duplicate trailing `end_turn` entry
-    let s_dup_id = json_out(&sb.run_manage(&["manage", "send", "claude-dup", "--json"], Some("Dup")))["data"]["id"].as_str().unwrap().to_string();
+    let s_dup_id =
+        json_out(&sb.run_manage(&["manage", "send", "claude-dup", "--json"], Some("Dup")))["data"]
+            ["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
     let dup_log = sb.claude_session_path("-proj-shared", CLAUDE_DUP_SID);
     sb.append_jsonl_batch(
         &dup_log,
@@ -1297,12 +1642,26 @@ fn claude_management_dispatch_and_format_specific_failures() {
         ],
     );
     assert!(poll_until(Duration::from_secs(3), || {
-        json_out(&sb.run_manage(&["manage", "result", &s_dup_id, "--json"], None))["data"]["result_availability"] == "unmatched"
+        json_out(&sb.run_manage(&["manage", "result", &s_dup_id, "--json"], None))["data"]["result_availability"]
+            == "unmatched"
     }));
-    assert!(sb.run_as("w1:p4", &["reply", &s_dup_id, "--json"], Some("EXPLICIT_AFTER_CLAUDE_DUP")).status.success());
+    assert!(
+        sb.run_as(
+            "w1:p4",
+            &["reply", &s_dup_id, "--json"],
+            Some("EXPLICIT_AFTER_CLAUDE_DUP")
+        )
+        .status
+        .success()
+    );
 
     // 4c. Format drift (unknown `stop_reason`)
-    let s_dr_id = json_out(&sb.run_manage(&["manage", "send", "claude-drift", "--json"], Some("Drift")))["data"]["id"].as_str().unwrap().to_string();
+    let s_dr_id = json_out(
+        &sb.run_manage(&["manage", "send", "claude-drift", "--json"], Some("Drift")),
+    )["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let drift_log = sb.claude_session_path("-proj-shared", CLAUDE_DRIFT_SID);
     sb.append_jsonl_batch(
         &drift_log,
@@ -1312,14 +1671,33 @@ fn claude_management_dispatch_and_format_specific_failures() {
         ],
     );
     assert!(poll_until(Duration::from_secs(3), || {
-        json_out(&sb.run_manage(&["manage", "result", &s_dr_id, "--json"], None))["data"]["result_availability"] == "unmatched"
+        json_out(&sb.run_manage(&["manage", "result", &s_dr_id, "--json"], None))["data"]["result_availability"]
+            == "unmatched"
     }));
-    assert!(sb.run_as("w1:p5", &["reply", &s_dr_id, "--json"], Some("EXPLICIT_AFTER_CLAUDE_DRIFT")).status.success());
+    assert!(
+        sb.run_as(
+            "w1:p5",
+            &["reply", &s_dr_id, "--json"],
+            Some("EXPLICIT_AFTER_CLAUDE_DRIFT")
+        )
+        .status
+        .success()
+    );
 
     // 4d. Same-directory multi-instance ambiguity (both `claude-ambig-a` and `claude-ambig-b` live
     //     in `shared_cwd` without verified `agent_session` UUIDs!)
-    assert!(sb.run_manage(&["manage", "who", "--json"], None).status.success());
-    let s_amb_id = json_out(&sb.run_manage(&["manage", "send", "claude-ambig-a", "--json"], Some("Ambiguous")))["data"]["id"].as_str().unwrap().to_string();
+    assert!(
+        sb.run_manage(&["manage", "who", "--json"], None)
+            .status
+            .success()
+    );
+    let s_amb_id = json_out(&sb.run_manage(
+        &["manage", "send", "claude-ambig-a", "--json"],
+        Some("Ambiguous"),
+    ))["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let amb_log = sb.claude_session_path("-proj-shared", "88888888-cccc-4444-8888-888888888888");
     sb.append_jsonl_batch(
         &amb_log,
@@ -1329,11 +1707,20 @@ fn claude_management_dispatch_and_format_specific_failures() {
         ],
     );
     assert!(poll_until(Duration::from_secs(3), || {
-        json_out(&sb.run_manage(&["manage", "result", &s_amb_id, "--json"], None))["data"]["result_availability"] == "unmatched"
+        json_out(&sb.run_manage(&["manage", "result", &s_amb_id, "--json"], None))["data"]["result_availability"]
+            == "unmatched"
     }));
     let amb_doc = json_out(&sb.run_manage(&["manage", "result", &s_amb_id, "--json"], None));
     assert_eq!(amb_doc["data"]["answer"], "pending");
-    assert!(sb.run_as("w1:p6", &["reply", &s_amb_id, "--json"], Some("EXPLICIT_AFTER_CLAUDE_AMBIGUOUS")).status.success());
+    assert!(
+        sb.run_as(
+            "w1:p6",
+            &["reply", &s_amb_id, "--json"],
+            Some("EXPLICIT_AFTER_CLAUDE_AMBIGUOUS")
+        )
+        .status
+        .success()
+    );
 }
 
 // ===========================================================================
@@ -1346,19 +1733,19 @@ fn claude_parent_child_continuous_turns_reconciliation_and_notifications() {
     let sb = Issue44Sandbox::new(|shared, _| {
         let shared_cwd = shared.display().to_string();
         json!([
-        {
-            "pane_id": "w1:p1",
-            "name": "parent",
-            "agent": "agy",
-            "agent_status": "idle",
-            "cwd": shared_cwd,
-            "tab_id": "t1",
-            "terminal_id": "term-parent",
-            "state_change_seq": 1,
-            "agent_session": {"agent": "antigravity_cli", "kind": "id", "source": "herdr:antigravity_cli", "value": "99999999-aaaa-4444-8888-222222222222"},
-            "tokens": {"name": "parent", "short": "Parent", "role": "lead"}
-        }
-    ])
+            {
+                "pane_id": "w1:p1",
+                "name": "parent",
+                "agent": "agy",
+                "agent_status": "idle",
+                "cwd": shared_cwd,
+                "tab_id": "t1",
+                "terminal_id": "term-parent",
+                "state_change_seq": 1,
+                "agent_session": {"agent": "antigravity_cli", "kind": "id", "source": "herdr:antigravity_cli", "value": "99999999-aaaa-4444-8888-222222222222"},
+                "tokens": {"name": "parent", "short": "Parent", "role": "lead"}
+            }
+        ])
     });
     let shared_cwd = sb.project_shared.display().to_string();
 
@@ -1380,10 +1767,17 @@ fn claude_parent_child_continuous_turns_reconciliation_and_notifications() {
         ],
         None,
     );
-    assert!(sp.status.success(), "spawn claude failed: {}", String::from_utf8_lossy(&sp.stderr));
+    assert!(
+        sp.status.success(),
+        "spawn claude failed: {}",
+        String::from_utf8_lossy(&sp.stderr)
+    );
     let sp_doc = json_out(&sp);
     let child_pane = sp_doc["data"]["pane_id"].as_str().unwrap().to_string();
-    let t1_id = sp_doc["data"]["initial_ask_id"].as_str().unwrap().to_string();
+    let t1_id = sp_doc["data"]["initial_ask_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     sb.append_jsonl_batch(
         &child_log,
@@ -1399,8 +1793,14 @@ fn claude_parent_child_continuous_turns_reconciliation_and_notifications() {
     assert_eq!(t1_res["data"]["turn_state"], "closed");
     assert_eq!(t1_res["data"]["terminal_outcome"], "answered");
     assert_eq!(t1_res["data"]["result_source"], "auto_transcript");
-    assert_eq!(t1_res["data"]["auto_result"]["source"], "claude_project_jsonl");
-    assert_eq!(t1_res["data"]["auto_result"]["body"], "CLAUDE_TURN1_SUCCESS");
+    assert_eq!(
+        t1_res["data"]["auto_result"]["source"],
+        "claude_project_jsonl"
+    );
+    assert_eq!(
+        t1_res["data"]["auto_result"]["body"],
+        "CLAUDE_TURN1_SUCCESS"
+    );
     assert_eq!(t1_res["data"]["auto_result"]["duration_ms"], 2150);
     assert_eq!(t1_res["data"]["notification_suppressed"], true);
     thread::sleep(Duration::from_millis(200));
@@ -1412,28 +1812,48 @@ fn claude_parent_child_continuous_turns_reconciliation_and_notifications() {
 
     // Turn 2: `ask claude-child` — bystander (`manage tasks` + `manage result`) does NOT consume notification!
     sb.set_agent_status(&child_pane, "idle");
-    let t2_ask = sb.run_as("w1:p1", &["ask", "claude-child", "--json"], Some("Claude Turn 2"));
+    let t2_ask = sb.run_as(
+        "w1:p1",
+        &["ask", "claude-child", "--json"],
+        Some("Claude Turn 2"),
+    );
     assert!(t2_ask.status.success());
-    let t2_id = json_out(&t2_ask)["data"]["id"].as_str().unwrap().to_string();
+    let t2_id = json_out(&t2_ask)["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     sb.append_jsonl(&child_log, &json!({"type":"user","sessionId":CLAUDE_CHILD_SID,"cwd":shared_cwd,"isSidechain":false,"uuid":"u-c2","message":{"role":"user","content":format!("[pat&mat ask {t2_id}] Claude Turn 2")}}));
     sb.append_jsonl(&child_log, &json!({"type":"assistant","sessionId":CLAUDE_CHILD_SID,"isSidechain":false,"uuid":"a-c2","message":{"id":"msg_c2","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"CLAUDE_TURN2_BYSTANDER_CHECK"}]}}));
     sb.append_jsonl(&child_log, &json!({"type":"system","subtype":"turn_duration","sessionId":CLAUDE_CHILD_SID,"durationMs":1300}));
 
     let _ = sb.run_manage(&["manage", "tasks", "--json"], None);
-    let bystander = json_out(&sb.run_manage(&["manage", "result", &t2_id, "--wait", "5", "--json"], None));
-    assert_eq!(bystander["data"]["auto_result"]["body"], "CLAUDE_TURN2_BYSTANDER_CHECK");
+    let bystander =
+        json_out(&sb.run_manage(&["manage", "result", &t2_id, "--wait", "5", "--json"], None));
+    assert_eq!(
+        bystander["data"]["auto_result"]["body"],
+        "CLAUDE_TURN2_BYSTANDER_CHECK"
+    );
     assert!(bystander["data"]["notification_suppressed"].is_null());
 
     assert!(
-        poll_until(Duration::from_secs(4), || sb.count_deliveries_to("w1:p1", &t2_id) == 1),
+        poll_until(Duration::from_secs(4), || sb
+            .count_deliveries_to("w1:p1", &t2_id)
+            == 1),
         "bystander query must NEVER consume original initiator notification"
     );
 
     // Turn 3: Clarification closes Turn 3 (allowing Turn 4) and still notifies initiator.
-    let t3_ask = sb.run_as("w1:p1", &["ask", "claude-child", "--json"], Some("Claude Turn 3"));
+    let t3_ask = sb.run_as(
+        "w1:p1",
+        &["ask", "claude-child", "--json"],
+        Some("Claude Turn 3"),
+    );
     assert!(t3_ask.status.success());
-    let t3_id = json_out(&t3_ask)["data"]["id"].as_str().unwrap().to_string();
+    let t3_id = json_out(&t3_ask)["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     sb.append_jsonl(&child_log, &json!({"type":"user","sessionId":CLAUDE_CHILD_SID,"cwd":shared_cwd,"uuid":"u-c3","message":{"role":"user","content":format!("[pat&mat ask {t3_id}] Claude Turn 3")}}));
     sb.append_jsonl(&child_log, &json!({"type":"assistant","sessionId":CLAUDE_CHILD_SID,"uuid":"a-c3","message":{"id":"msg_c3","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Please clarify which target branch to use?"}]}}));
     sb.append_jsonl(&child_log, &json!({"type":"system","subtype":"turn_duration","sessionId":CLAUDE_CHILD_SID,"durationMs":900}));
@@ -1443,15 +1863,24 @@ fn claude_parent_child_continuous_turns_reconciliation_and_notifications() {
     assert_eq!(t3_res["data"]["turn_state"], "closed");
     assert_eq!(t3_res["data"]["result_availability"], "clarification");
     assert!(
-        poll_until(Duration::from_secs(4), || sb.count_deliveries_to("w1:p1", &t3_id) == 1),
+        poll_until(Duration::from_secs(4), || sb
+            .count_deliveries_to("w1:p1", &t3_id)
+            == 1),
         "clarification notification must still be delivered to original initiator"
     );
 
     // Turn 4: Auto-result closes Turn 4 -> parent starts Turn 5 -> late explicit correction on Turn 4
     // supersedes Turn 4 without double-advancing or disturbing Turn 5!
-    let t4_ask = sb.run_as("w1:p1", &["ask", "claude-child", "--json"], Some("Claude Turn 4"));
+    let t4_ask = sb.run_as(
+        "w1:p1",
+        &["ask", "claude-child", "--json"],
+        Some("Claude Turn 4"),
+    );
     assert!(t4_ask.status.success());
-    let t4_id = json_out(&t4_ask)["data"]["id"].as_str().unwrap().to_string();
+    let t4_id = json_out(&t4_ask)["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     sb.append_jsonl(&child_log, &json!({"type":"user","sessionId":CLAUDE_CHILD_SID,"cwd":shared_cwd,"uuid":"u-c4","message":{"role":"user","content":format!("[pat&mat ask {t4_id}] Claude Turn 4")}}));
     sb.append_jsonl(&child_log, &json!({"type":"assistant","sessionId":CLAUDE_CHILD_SID,"uuid":"a-c4","message":{"id":"msg_c4","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"CLAUDE_DRAFT_AUTO_4"}]}}));
     sb.append_jsonl(&child_log, &json!({"type":"system","subtype":"turn_duration","sessionId":CLAUDE_CHILD_SID,"durationMs":1100}));
@@ -1459,28 +1888,65 @@ fn claude_parent_child_continuous_turns_reconciliation_and_notifications() {
     assert_eq!(t4_auto["data"]["turn"], 4);
     assert_eq!(t4_auto["data"]["turn_state"], "closed");
 
-    let t5_ask = sb.run_as("w1:p1", &["ask", "claude-child", "--json"], Some("Claude Turn 5"));
+    let t5_ask = sb.run_as(
+        "w1:p1",
+        &["ask", "claude-child", "--json"],
+        Some("Claude Turn 5"),
+    );
     assert!(t5_ask.status.success());
     let t5_doc = json_out(&t5_ask);
     assert_eq!(t5_doc["data"]["turn"], 5);
     let t5_id = t5_doc["data"]["id"].as_str().unwrap().to_string();
     sb.set_agent_status(&child_pane, "working");
 
-    assert!(sb.run_as(&child_pane, &["reply", &t4_id, "--json"], Some("CLAUDE_CORRECTED_EXPLICIT_4")).status.success());
+    assert!(
+        sb.run_as(
+            &child_pane,
+            &["reply", &t4_id, "--json"],
+            Some("CLAUDE_CORRECTED_EXPLICIT_4")
+        )
+        .status
+        .success()
+    );
     let t4_after = json_out(&sb.run_as("w1:p1", &["result", &t4_id, "--json"], None));
-    assert_eq!(t4_after["data"]["result_source"], "explicit_reply_corrected");
-    assert_eq!(t4_after["data"]["reply"]["body"], "CLAUDE_CORRECTED_EXPLICIT_4");
-    assert_eq!(t4_after["data"]["auto_result"]["body"], "CLAUDE_DRAFT_AUTO_4");
+    assert_eq!(
+        t4_after["data"]["result_source"],
+        "explicit_reply_corrected"
+    );
+    assert_eq!(
+        t4_after["data"]["reply"]["body"],
+        "CLAUDE_CORRECTED_EXPLICIT_4"
+    );
+    assert_eq!(
+        t4_after["data"]["auto_result"]["body"],
+        "CLAUDE_DRAFT_AUTO_4"
+    );
     assert_eq!(t4_after["data"]["discrepancy"]["detected"], true);
-    assert_eq!(t4_after["data"]["discrepancy"]["revisions"].as_array().unwrap().len(), 2);
-    assert!(poll_until(Duration::from_secs(4), || sb.count_deliveries_to("w1:p1", &t4_id) == 1));
+    assert_eq!(
+        t4_after["data"]["discrepancy"]["revisions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(poll_until(Duration::from_secs(4), || sb
+        .count_deliveries_to("w1:p1", &t4_id)
+        == 1));
 
     let t5_mid = json_out(&sb.run_as("w1:p1", &["result", &t5_id, "--json"], None));
     assert_eq!(t5_mid["data"]["turn"], 5);
     assert_eq!(t5_mid["data"]["turn_state"], "active");
 
     // Reverse arrival order on Turn 5: explicit reply FIRST, then differing Claude auto-result!
-    assert!(sb.run_as(&child_pane, &["reply", &t5_id, "--json"], Some("CLAUDE_EXPLICIT_FIRST_5")).status.success());
+    assert!(
+        sb.run_as(
+            &child_pane,
+            &["reply", &t5_id, "--json"],
+            Some("CLAUDE_EXPLICIT_FIRST_5")
+        )
+        .status
+        .success()
+    );
     sb.append_jsonl(&child_log, &json!({"type":"user","sessionId":CLAUDE_CHILD_SID,"cwd":shared_cwd,"uuid":"u-c5","message":{"role":"user","content":format!("[pat&mat ask {t5_id}] Claude Turn 5")}}));
     sb.append_jsonl(&child_log, &json!({"type":"assistant","sessionId":CLAUDE_CHILD_SID,"uuid":"a-c5","message":{"id":"msg_c5","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"CLAUDE_LATE_DIFFERING_AUTO_5"}]}}));
     sb.append_jsonl(&child_log, &json!({"type":"system","subtype":"turn_duration","sessionId":CLAUDE_CHILD_SID,"durationMs":950}));
@@ -1493,5 +1959,11 @@ fn claude_parent_child_continuous_turns_reconciliation_and_notifications() {
     assert_eq!(t5_final["data"]["result_source"], "explicit_reply");
     assert_eq!(t5_final["data"]["reply"]["body"], "CLAUDE_EXPLICIT_FIRST_5");
     assert_eq!(t5_final["data"]["discrepancy"]["detected"], true);
-    assert_eq!(t5_final["data"]["discrepancy"]["revisions"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        t5_final["data"]["discrepancy"]["revisions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
 }

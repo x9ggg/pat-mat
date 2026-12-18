@@ -838,7 +838,10 @@ pub fn persisted_to_request_record(p: &PersistedAskRecord) -> RequestRecord {
         elapsed_ms,
         completed_at,
         notification_suppressed,
-        delivery_resolution: p.delivery_resolution.as_ref().map(resolution_record_to_info),
+        delivery_resolution: p
+            .delivery_resolution
+            .as_ref()
+            .map(resolution_record_to_info),
         batch: p.batch.as_ref().map(batch_record_to_info),
         retry_of_id: p.retry_of_id.clone(),
     }

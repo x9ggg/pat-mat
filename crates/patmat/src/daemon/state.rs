@@ -336,9 +336,7 @@ pub enum PromptOwner {
         session_id: String,
     },
     /// Explicit per-operation locally-authenticated management CLI (`patmat manage peek|answer`).
-    ManagementCli {
-        principal_id: String,
-    },
+    ManagementCli { principal_id: String },
 }
 
 impl PromptOwner {
@@ -1374,7 +1372,12 @@ impl DaemonState {
     pub fn request_stop_with_reason(&self, reason: DaemonStopReason) {
         {
             let mut g = self.stop_reason.lock().unwrap_or_else(|e| e.into_inner());
-            if g.is_none() || matches!(reason, DaemonStopReason::ManualStop | DaemonStopReason::RestartHandoff) {
+            if g.is_none()
+                || matches!(
+                    reason,
+                    DaemonStopReason::ManualStop | DaemonStopReason::RestartHandoff
+                )
+            {
                 *g = Some(reason);
             }
         }
@@ -1836,7 +1839,10 @@ mod tests {
 
         let (remaining, saw_done) = drainer.join().unwrap();
         worker.join().unwrap();
-        assert_eq!(remaining, 0, "drain must return 0 once admitted mutation finishes");
+        assert_eq!(
+            remaining, 0,
+            "drain must return 0 once admitted mutation finishes"
+        );
         assert!(
             saw_done,
             "drain must not return until admitted background mutation finished"

@@ -784,7 +784,8 @@ fn claude_disclaimer_chain(app_path: &Path, patmat_bin: &Path) -> VerifiedChain 
         SigningPolicy::AppleGenericDeveloperId,
         false,
     );
-    let helper = desktop_common::mock_process_node_with_role(0, 0, 0, disclaimer_exe, true, sig, role);
+    let helper =
+        desktop_common::mock_process_node_with_role(0, 0, 0, disclaimer_exe, true, sig, role);
     desktop_common::mock_helper_launch_chain(
         &canonical_app,
         patmat::desktop::claude::EXPECTED_BUNDLE_ID,
@@ -838,7 +839,10 @@ fn ac1_shared_subagent_turn_lifecycle_parent_observability_and_non_interference(
     );
     let sp_doc: Value = serde_json::from_slice(&sp.stdout).unwrap();
     let child_pane = sp_doc["data"]["pane_id"].as_str().unwrap().to_string();
-    let turn1_ask_id = sp_doc["data"]["initial_ask_id"].as_str().unwrap().to_string();
+    let turn1_ask_id = sp_doc["data"]["initial_ask_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert_eq!(sp_doc["data"]["initial_turn"], 1);
     assert_eq!(sb.deliveries_to(&child_pane).len(), 1);
 
@@ -997,12 +1001,18 @@ fn ac1_shared_subagent_turn_lifecycle_parent_observability_and_non_interference(
         let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
         doc["data"]["answer"] == "answered"
     });
-    assert!(mgmt_done, "management send must complete via Codex auto-result");
+    assert!(
+        mgmt_done,
+        "management send must complete via Codex auto-result"
+    );
 
     let mgmt_res = sb.run_manage(&["manage", "result", &mgmt_ask_id, "--json"], None);
     let mres_doc: Value = serde_json::from_slice(&mgmt_res.stdout).unwrap();
     assert_eq!(mres_doc["data"]["result_source"], "auto_transcript");
-    assert_eq!(mres_doc["data"]["auto_result"]["body"], "Mgmt turn 2 auto answer");
+    assert_eq!(
+        mres_doc["data"]["auto_result"]["body"],
+        "Mgmt turn 2 auto answer"
+    );
     assert_eq!(mres_doc["data"]["acceptance"], "unverified");
     assert_eq!(mres_doc["data"]["turn"], 2);
     assert_eq!(mres_doc["data"]["turn_state"], "closed");
@@ -1049,7 +1059,10 @@ fn ac1_management_mcp_cli_surface_legacy_isolation_and_ambiguous_confirmation() 
     for sub in ["send", "tasks"] {
         let help = sb.run_manage(&["manage", sub, "--help"], None);
         assert!(help.status.success());
-        assert!(!sb.socket_path.exists(), "manage {sub} --help must not start daemon");
+        assert!(
+            !sb.socket_path.exists(),
+            "manage {sub} --help must not start daemon"
+        );
     }
 
     // Spawn sub-agent `worker` under parent `web@w1:p1`.
@@ -1242,7 +1255,8 @@ fn ac1_management_mcp_cli_surface_legacy_isolation_and_ambiguous_confirmation() 
         claude_mcp.call_tool(3, "nonexistent_tool", json!({}))["error"]["code"],
         -32602
     );
-    let send_ok = claude_mcp.call_tool(4, "send_message", json!({"to":"peer","body":"from claude"}));
+    let send_ok =
+        claude_mcp.call_tool(4, "send_message", json!({"to":"peer","body":"from claude"}));
     assert_ne!(send_ok["result"]["isError"], true);
     assert_eq!(
         send_ok["result"]["structuredContent"]["data"]["task_kind"],
@@ -1269,18 +1283,28 @@ fn ac2_explicit_reply_vs_codex_auto_result_fixtures_and_truthful_outcomes() {
         None,
         "STALE_EARLIER_TURN_ANSWER_MUST_NEVER_MATCH",
     );
-    let adjacent_rollout =
-        sb.init_codex_rollout("rollout-adjacent.jsonl", CODEX_ADJACENT_SID, &sb.project_beta);
+    let adjacent_rollout = sb.init_codex_rollout(
+        "rollout-adjacent.jsonl",
+        CODEX_ADJACENT_SID,
+        &sb.project_beta,
+    );
 
     // 1. Ordinary peer `ask` AND management `ask_agent` NEVER auto-close from Codex transcripts!
-    let peer_ask = sb.run_as("w1:p1", &["ask", "peer", "--json"], Some("peer explicit only"));
+    let peer_ask = sb.run_as(
+        "w1:p1",
+        &["ask", "peer", "--json"],
+        Some("peer explicit only"),
+    );
     assert!(peer_ask.status.success());
     let peer_ask_id = serde_json::from_slice::<Value>(&peer_ask.stdout).unwrap()["data"]["id"]
         .as_str()
         .unwrap()
         .to_string();
 
-    let mgmt_ask = sb.run_manage(&["manage", "ask", "peer", "--json"], Some("mgmt explicit only"));
+    let mgmt_ask = sb.run_manage(
+        &["manage", "ask", "peer", "--json"],
+        Some("mgmt explicit only"),
+    );
     assert!(mgmt_ask.status.success());
     let mgmt_ask_id = serde_json::from_slice::<Value>(&mgmt_ask.stdout).unwrap()["data"]["id"]
         .as_str()
@@ -1349,7 +1373,11 @@ fn ac2_explicit_reply_vs_codex_auto_result_fixtures_and_truthful_outcomes() {
     // Append a truncated partial JSON line first (must stay pending), then complete line on real rollout.
     {
         let mut f = OpenOptions::new().append(true).open(&main_rollout).unwrap();
-        write!(f, "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\"").unwrap();
+        write!(
+            f,
+            "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\""
+        )
+        .unwrap();
         f.sync_all().unwrap();
     }
     thread::sleep(Duration::from_millis(120));
@@ -1374,14 +1402,20 @@ fn ac2_explicit_reply_vs_codex_auto_result_fixtures_and_truthful_outcomes() {
         "VERIFIED_CODEX_FINAL_ANSWER",
     );
 
-    let r1 = sb.run_manage(&["manage", "result", &send_1_id, "--wait", "5", "--json"], None);
+    let r1 = sb.run_manage(
+        &["manage", "result", &send_1_id, "--wait", "5", "--json"],
+        None,
+    );
     assert!(r1.status.success());
     let r1_doc: Value = serde_json::from_slice(&r1.stdout).unwrap();
     assert_eq!(r1_doc["data"]["answer"], "answered");
     assert_eq!(r1_doc["data"]["acceptance"], "unverified");
     assert_eq!(r1_doc["data"]["result_source"], "auto_transcript");
     assert_eq!(r1_doc["data"]["result_availability"], "available");
-    assert_eq!(r1_doc["data"]["auto_result"]["body"], "VERIFIED_CODEX_FINAL_ANSWER");
+    assert_eq!(
+        r1_doc["data"]["auto_result"]["body"],
+        "VERIFIED_CODEX_FINAL_ANSWER"
+    );
 
     // 3. Duplicate `last_agent_message` carry-over -> `no_output` (keeps explicit reply path open!).
     let send_dup = sb.run_manage(&["manage", "send", "peer", "--json"], Some("Dup check"));
@@ -1402,7 +1436,10 @@ fn ac2_explicit_reply_vs_codex_auto_result_fixtures_and_truthful_outcomes() {
         &main_rollout,
         &json!({"timestamp":"2026-12-18T00:02:02.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn_dup","last_agent_message":"VERIFIED_CODEX_FINAL_ANSWER"}}),
     );
-    let r_dup = sb.run_manage(&["manage", "result", &send_dup_id, "--wait", "5", "--json"], None);
+    let r_dup = sb.run_manage(
+        &["manage", "result", &send_dup_id, "--wait", "5", "--json"],
+        None,
+    );
     assert_eq!(r_dup.status.code(), Some(14));
     let r_dup_doc: Value = serde_json::from_slice(&r_dup.stdout).unwrap();
     assert_eq!(r_dup_doc["data"]["result_availability"], "no_output");
@@ -1420,9 +1457,13 @@ fn ac2_explicit_reply_vs_codex_auto_result_fixtures_and_truthful_outcomes() {
     }
     // Explicit reply fallback STILL works and records completed_at!
     assert!(
-        sb.run_as("w1:p2", &["reply", &send_dup_id, "--json"], Some("Explicit fallback answer"))
-            .status
-            .success()
+        sb.run_as(
+            "w1:p2",
+            &["reply", &send_dup_id, "--json"],
+            Some("Explicit fallback answer")
+        )
+        .status
+        .success()
     );
     {
         let ro = Store::open_readonly(&sb.state_dir).unwrap();
@@ -1443,7 +1484,10 @@ fn ac2_explicit_reply_vs_codex_auto_result_fixtures_and_truthful_outcomes() {
         None,
         "Which database environment should I target (staging or production)?",
     );
-    let r_clar = sb.run_manage(&["manage", "result", &send_clar_id, "--wait", "5", "--json"], None);
+    let r_clar = sb.run_manage(
+        &["manage", "result", &send_clar_id, "--wait", "5", "--json"],
+        None,
+    );
     assert!(r_clar.status.success());
     let r_clar_doc: Value = serde_json::from_slice(&r_clar.stdout).unwrap();
     assert_eq!(r_clar_doc["data"]["result_status"], "clarification");
@@ -1467,7 +1511,10 @@ fn ac2_explicit_reply_vs_codex_auto_result_fixtures_and_truthful_outcomes() {
         &main_rollout,
         &json!({"timestamp":"2026-12-18T00:03:02.000Z","type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted"}}),
     );
-    let r_int = sb.run_manage(&["manage", "result", &send_int_id, "--wait", "5", "--json"], None);
+    let r_int = sb.run_manage(
+        &["manage", "result", &send_int_id, "--wait", "5", "--json"],
+        None,
+    );
     assert_eq!(r_int.status.code(), Some(14));
     let r_int_doc: Value = serde_json::from_slice(&r_int.stdout).unwrap();
     assert_eq!(r_int_doc["error"]["code"], "interrupted");
@@ -1490,7 +1537,10 @@ fn ac2_explicit_reply_vs_codex_auto_result_fixtures_and_truthful_outcomes() {
         &main_rollout,
         &json!({"timestamp":"2026-12-18T00:04:02.000Z","type":"event_msg","payload":{"type":"task_failed","message":"tool sandbox failed"}}),
     );
-    let r_fail = sb.run_manage(&["manage", "result", &send_fail_id, "--wait", "5", "--json"], None);
+    let r_fail = sb.run_manage(
+        &["manage", "result", &send_fail_id, "--wait", "5", "--json"],
+        None,
+    );
     assert_eq!(r_fail.status.code(), Some(14));
     let r_fail_doc: Value = serde_json::from_slice(&r_fail.stdout).unwrap();
     assert_eq!(r_fail_doc["data"]["result_status"], "failed");
@@ -1520,7 +1570,10 @@ fn ac2_explicit_reply_vs_codex_auto_result_fixtures_and_truthful_outcomes() {
     assert!(sp.status.success());
     let sp_doc: Value = serde_json::from_slice(&sp.stdout).unwrap();
     let um_pane = sp_doc["data"]["pane_id"].as_str().unwrap().to_string();
-    let um_ask_id = sp_doc["data"]["initial_ask_id"].as_str().unwrap().to_string();
+    let um_ask_id = sp_doc["data"]["initial_ask_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // Child becomes idle with ZERO rollout file -> must mark `unmatched` + `awaiting_reply` (NOT answered!)
     sb.set_agent_status(&um_pane, "idle");
@@ -1534,9 +1587,13 @@ fn ac2_explicit_reply_vs_codex_auto_result_fixtures_and_truthful_outcomes() {
 
     // Explicit `reply` path remains open and closes Turn 1 cleanly!
     assert!(
-        sb.run_as(&um_pane, &["reply", &um_ask_id, "--json"], Some("Manual reply after unmatched"))
-            .status
-            .success()
+        sb.run_as(
+            &um_pane,
+            &["reply", &um_ask_id, "--json"],
+            Some("Manual reply after unmatched")
+        )
+        .status
+        .success()
     );
     let um_done: Value = serde_json::from_slice(
         &sb.run_as("w1:p1", &["result", &um_ask_id, "--json"], None)
@@ -1544,7 +1601,10 @@ fn ac2_explicit_reply_vs_codex_auto_result_fixtures_and_truthful_outcomes() {
     )
     .unwrap();
     assert_eq!(um_done["data"]["answer"], "answered");
-    assert_eq!(um_done["data"]["reply"]["body"], "Manual reply after unmatched");
+    assert_eq!(
+        um_done["data"]["reply"]["body"],
+        "Manual reply after unmatched"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1575,7 +1635,10 @@ fn ac3_auto_result_and_explicit_reply_reconciliation_both_orders() {
     assert!(sp.status.success());
     let sp_doc: Value = serde_json::from_slice(&sp.stdout).unwrap();
     let child_pane = sp_doc["data"]["pane_id"].as_str().unwrap().to_string();
-    let t1_id = sp_doc["data"]["initial_ask_id"].as_str().unwrap().to_string();
+    let t1_id = sp_doc["data"]["initial_ask_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // --- Order A1: Auto-result arrives first, then explicit reply with IDENTICAL normalized body ---
     sb.append_codex_turn_complete(
@@ -1624,7 +1687,11 @@ fn ac3_auto_result_and_explicit_reply_reconciliation_both_orders() {
     );
 
     // --- Order A2: Auto-result arrives first, then explicit reply with DIFFERENT body -> explicit wins + notifies! ---
-    let ask2 = sb.run_as("w1:p1", &["ask", "reconciler", "--json"], Some("Turn 2 correction test"));
+    let ask2 = sb.run_as(
+        "w1:p1",
+        &["ask", "reconciler", "--json"],
+        Some("Turn 2 correction test"),
+    );
     assert!(ask2.status.success());
     let ask2_doc: Value = serde_json::from_slice(&ask2.stdout).unwrap();
     let t2_id = ask2_doc["data"]["id"].as_str().unwrap().to_string();
@@ -1651,7 +1718,10 @@ fn ac3_auto_result_and_explicit_reply_reconciliation_both_orders() {
     );
     assert!(rep2.status.success());
     let rep2_doc: Value = serde_json::from_slice(&rep2.stdout).unwrap();
-    assert_eq!(rep2_doc["data"]["result_source"], "explicit_reply_corrected");
+    assert_eq!(
+        rep2_doc["data"]["result_source"],
+        "explicit_reply_corrected"
+    );
     assert_eq!(
         rep2_doc["data"]["reply"]["body"],
         "Authoritative corrected explicit answer"
@@ -1675,16 +1745,18 @@ fn ac3_auto_result_and_explicit_reply_reconciliation_both_orders() {
     let p1_delivs = sb.deliveries_to("w1:p1");
     assert_eq!(p1_delivs.len(), notifs_before_corr + 1);
     assert!(
-        p1_delivs
-            .last()
-            .unwrap()["text"]
+        p1_delivs.last().unwrap()["text"]
             .as_str()
             .unwrap()
             .contains("corrected=true")
     );
 
     // --- Order B: Explicit reply commits FIRST, then late Codex auto-result arrives with differing text ---
-    let ask3 = sb.run_as("w1:p1", &["ask", "reconciler", "--json"], Some("Turn 3 explicit-first test"));
+    let ask3 = sb.run_as(
+        "w1:p1",
+        &["ask", "reconciler", "--json"],
+        Some("Turn 3 explicit-first test"),
+    );
     assert!(ask3.status.success());
     let ask3_doc: Value = serde_json::from_slice(&ask3.stdout).unwrap();
     let t3_id = ask3_doc["data"]["id"].as_str().unwrap().to_string();
@@ -1717,7 +1789,10 @@ fn ac3_auto_result_and_explicit_reply_reconciliation_both_orders() {
         let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
         doc["data"]["auto_result"]["body"] == "Late differing auto output"
     });
-    assert!(late_recorded, "late auto-result after explicit reply must be recorded for discrepancy trace");
+    assert!(
+        late_recorded,
+        "late auto-result after explicit reply must be recorded for discrepancy trace"
+    );
 
     let t3_res: Value = serde_json::from_slice(
         &sb.run_as("w1:p1", &["result", &t3_id, "--json"], None)
@@ -1735,7 +1810,11 @@ fn ac3_auto_result_and_explicit_reply_reconciliation_both_orders() {
     );
 
     // Turn 4 still advances cleanly!
-    let ask4 = sb.run_as("w1:p1", &["ask", "reconciler", "--json"], Some("Turn 4 clean"));
+    let ask4 = sb.run_as(
+        "w1:p1",
+        &["ask", "reconciler", "--json"],
+        Some("Turn 4 clean"),
+    );
     assert!(ask4.status.success());
     assert_eq!(
         serde_json::from_slice::<Value>(&ask4.stdout).unwrap()["data"]["turn"],
@@ -1759,7 +1838,9 @@ fn ac4_success_notification_suppression_peer_parent_bystander_and_restart() {
     );
 
     // Wait for ask to be delivered to `peer@w1:p2` and extract ask_id.
-    let delivered = poll_until(Duration::from_secs(4), || !sb.deliveries_to("w1:p2").is_empty());
+    let delivered = poll_until(Duration::from_secs(4), || {
+        !sb.deliveries_to("w1:p2").is_empty()
+    });
     assert!(delivered);
     let ask_text = sb.deliveries_to("w1:p2")[0]["text"]
         .as_str()
@@ -1786,7 +1867,10 @@ fn ac4_success_notification_suppression_peer_parent_bystander_and_restart() {
         String::from_utf8_lossy(&wait_out.stderr)
     );
     let wait_doc: Value = serde_json::from_slice(&wait_out.stdout).unwrap();
-    assert_eq!(wait_doc["data"]["reply"]["body"], "Direct waited success answer");
+    assert_eq!(
+        wait_doc["data"]["reply"]["body"],
+        "Direct waited success answer"
+    );
     assert_eq!(wait_doc["data"]["notification"], "skipped");
     assert_eq!(wait_doc["data"]["notification_suppressed"], true);
     assert_eq!(
@@ -1812,7 +1896,10 @@ fn ac4_success_notification_suppression_peer_parent_bystander_and_restart() {
         &["ask", "peer", "--wait", "10", "--json"],
         Some("Please refuse this"),
     );
-    assert!(poll_until(Duration::from_secs(4), || sb.deliveries_to("w1:p2").len() == 2));
+    assert!(poll_until(Duration::from_secs(4), || sb
+        .deliveries_to("w1:p2")
+        .len()
+        == 2));
     let ask2_text = sb.deliveries_to("w1:p2")[1]["text"]
         .as_str()
         .unwrap()
@@ -1839,12 +1926,20 @@ fn ac4_success_notification_suppression_peer_parent_bystander_and_restart() {
     );
 
     // 3. Already-delivered notification is UNAFFECTED by later initiator pull!
-    let ask3 = sb.run_as("w1:p1", &["ask", "peer", "--json"], Some("Reply before pull"));
+    let ask3 = sb.run_as(
+        "w1:p1",
+        &["ask", "peer", "--json"],
+        Some("Reply before pull"),
+    );
     let ask3_id = serde_json::from_slice::<Value>(&ask3.stdout).unwrap()["data"]["id"]
         .as_str()
         .unwrap()
         .to_string();
-    let rep3 = sb.run_as("w1:p2", &["reply", &ask3_id, "--json"], Some("Already notified"));
+    let rep3 = sb.run_as(
+        "w1:p2",
+        &["reply", &ask3_id, "--json"],
+        Some("Already notified"),
+    );
     assert!(rep3.status.success());
     assert_eq!(sb.deliveries_to("w1:p1").len(), 2);
     let pull3: Value = serde_json::from_slice(
@@ -1859,7 +1954,11 @@ fn ac4_success_notification_suppression_peer_parent_bystander_and_restart() {
     //    suppresses a `pending` notification, whereas original initiator pull suppresses it!
     //    (FIX-10.7 & FIX-10.9 #2: hold `w1:p1` with an unsent draft so the notification genuinely
     //    stays `pending` in both v6 `notification_jobs` and legacy `notifications`.)
-    let ask4 = sb.run_as("w1:p1", &["ask", "peer", "--json"], Some("Pending notif check"));
+    let ask4 = sb.run_as(
+        "w1:p1",
+        &["ask", "peer", "--json"],
+        Some("Pending notif check"),
+    );
     let ask4_id = serde_json::from_slice::<Value>(&ask4.stdout).unwrap()["data"]["id"]
         .as_str()
         .unwrap()
@@ -1916,8 +2015,11 @@ fn ac4_success_notification_suppression_peer_parent_bystander_and_restart() {
 
     // 5. Parent-child Codex auto-result active wait -> suppresses unstarted success auto-result
     //    notification while returning the matched auto-result cleanly to the waiting parent!
-    let child_rollout =
-        sb.init_codex_rollout("rollout-sup-child.jsonl", CODEX_WORKER_SID, &sb.project_alpha);
+    let child_rollout = sb.init_codex_rollout(
+        "rollout-sup-child.jsonl",
+        CODEX_WORKER_SID,
+        &sb.project_alpha,
+    );
     let sp = sb.run_as(
         "w1:p1",
         &[
@@ -1935,7 +2037,10 @@ fn ac4_success_notification_suppression_peer_parent_bystander_and_restart() {
     );
     assert!(sp.status.success());
     let sp_doc: Value = serde_json::from_slice(&sp.stdout).unwrap();
-    let child_ask_id = sp_doc["data"]["initial_ask_id"].as_str().unwrap().to_string();
+    let child_ask_id = sp_doc["data"]["initial_ask_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let parent_notifs_before_child_wait = sb.deliveries_to("w1:p1").len();
 
     let parent_wait = sb.spawn_as(
@@ -1958,7 +2063,10 @@ fn ac4_success_notification_suppression_peer_parent_bystander_and_restart() {
         String::from_utf8_lossy(&pw_out.stderr)
     );
     let pw_doc: Value = serde_json::from_slice(&pw_out.stdout).unwrap();
-    assert_eq!(pw_doc["data"]["auto_result"]["body"], "Parent waited auto-result body");
+    assert_eq!(
+        pw_doc["data"]["auto_result"]["body"],
+        "Parent waited auto-result body"
+    );
     assert_eq!(pw_doc["data"]["notification"], "skipped");
     assert_eq!(pw_doc["data"]["notification_suppressed"], true);
     thread::sleep(Duration::from_millis(150));
@@ -2035,9 +2143,12 @@ fn ac5_cross_entry_list_tasks_filters_on_demand_body_and_partial_outage() {
         secret_reply,
     );
     assert!(
-        sb.run_manage(&["manage", "result", &cli_send_id, "--wait", "5", "--json"], None)
-            .status
-            .success()
+        sb.run_manage(
+            &["manage", "result", &cli_send_id, "--wait", "5", "--json"],
+            None
+        )
+        .status
+        .success()
     );
 
     //    (b) Parent `spawn --prompt` -> in-flight parent-child task in `proj-alpha`
@@ -2057,10 +2168,11 @@ fn ac5_cross_entry_list_tasks_filters_on_demand_body_and_partial_outage() {
         None,
     );
     assert!(sp.status.success());
-    let child_ask_id = serde_json::from_slice::<Value>(&sp.stdout).unwrap()["data"]["initial_ask_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let child_ask_id =
+        serde_json::from_slice::<Value>(&sp.stdout).unwrap()["data"]["initial_ask_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
 
     //    (c) Ordinary peer ask (`web -> peer`) -> in-flight peer ask
     let peer_ask = sb.run_as(
@@ -2185,7 +2297,11 @@ fn codex_transcript_truncation_and_corrupt_middle_line_fail_closed() {
         "STALE_PRIOR_TURN_OUTPUT",
     );
 
-    assert!(sb.run_manage(&["daemon", "start", "--json"], None).status.success());
+    assert!(
+        sb.run_manage(&["daemon", "start", "--json"], None)
+            .status
+            .success()
+    );
 
     // 1. Truncate rollout strictly below `baseline_offset` -> `unmatched`, NEVER stale tail!
     let send_trunc = sb.run_manage(
@@ -2234,7 +2350,14 @@ fn codex_transcript_truncation_and_corrupt_middle_line_fail_closed() {
 
     // 2. Corrupt complete middle line between `user_message` and `task_complete` -> `unmatched`!
     let send_corrupt = sb.run_manage(
-        &["manage", "send", "peer", "-s", "Corrupt Codex slice", "--json"],
+        &[
+            "manage",
+            "send",
+            "peer",
+            "-s",
+            "Corrupt Codex slice",
+            "--json",
+        ],
         Some("Check corrupt middle line"),
     );
     assert!(send_corrupt.status.success());
@@ -2320,8 +2443,11 @@ fn fix10_correction_not_suppressed_by_old_success_pull_and_notified_at_accurate(
     // 4. Draft clears -> `correction` (`corrected=true`) delivers EXACTLY ONCE and ONLY THEN
     //    sets `discrepancy.notified_at`!
     let sb = Phase3Sandbox::new();
-    let worker_rollout =
-        sb.init_codex_rollout("rollout-fix10-corr.jsonl", CODEX_WORKER_SID, &sb.project_alpha);
+    let worker_rollout = sb.init_codex_rollout(
+        "rollout-fix10-corr.jsonl",
+        CODEX_WORKER_SID,
+        &sb.project_alpha,
+    );
 
     let sp = sb.run_as(
         "w1:p1",
@@ -2341,7 +2467,10 @@ fn fix10_correction_not_suppressed_by_old_success_pull_and_notified_at_accurate(
     assert!(sp.status.success());
     let sp_doc: Value = serde_json::from_slice(&sp.stdout).unwrap();
     let child_pane = sp_doc["data"]["pane_id"].as_str().unwrap().to_string();
-    let ask_id = sp_doc["data"]["initial_ask_id"].as_str().unwrap().to_string();
+    let ask_id = sp_doc["data"]["initial_ask_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // Hold `w1:p1` with an unsent draft so auto-result `success` stays `pending`.
     sb.set_pane_screen(
@@ -2373,7 +2502,8 @@ fn fix10_correction_not_suppressed_by_old_success_pull_and_notified_at_accurate(
 
     // Parent pulls old success rev 1 -> suppresses pending `success` (rev 1 -> `skipped`).
     let pull1: Value = serde_json::from_slice(
-        &sb.run_as("w1:p1", &["result", &ask_id, "--json"], None).stdout,
+        &sb.run_as("w1:p1", &["result", &ask_id, "--json"], None)
+            .stdout,
     )
     .unwrap();
     assert_eq!(pull1["data"]["notification"], "skipped");
@@ -2398,7 +2528,8 @@ fn fix10_correction_not_suppressed_by_old_success_pull_and_notified_at_accurate(
 
     // Initiator pulls `result` while `correction` is pending -> MUST NOT suppress `correction`!
     let pull2: Value = serde_json::from_slice(
-        &sb.run_as("w1:p1", &["result", &ask_id, "--json"], None).stdout,
+        &sb.run_as("w1:p1", &["result", &ask_id, "--json"], None)
+            .stdout,
     )
     .unwrap();
     assert_eq!(
@@ -2411,17 +2542,22 @@ fn fix10_correction_not_suppressed_by_old_success_pull_and_notified_at_accurate(
     // Clear draft -> correction delivers EXACTLY ONCE and sets `discrepancy.notified_at`!
     sb.clear_pane_screen("w1:p1");
     assert!(
-        poll_until(Duration::from_secs(5), || sb.deliveries_to("w1:p1").len() == 1),
+        poll_until(Duration::from_secs(5), || sb.deliveries_to("w1:p1").len()
+            == 1),
         "pending correction must deliver once draft clears"
     );
     thread::sleep(Duration::from_millis(220));
     let p1_delivs = sb.deliveries_to("w1:p1");
     assert_eq!(p1_delivs.len(), 1, "correction must deliver EXACTLY ONCE");
     let txt = p1_delivs[0]["text"].as_str().unwrap();
-    assert!(txt.contains(&ask_id) && txt.contains("corrected=true"), "txt={txt}");
+    assert!(
+        txt.contains(&ask_id) && txt.contains("corrected=true"),
+        "txt={txt}"
+    );
 
     let after: Value = serde_json::from_slice(
-        &sb.run_as("w1:p1", &["result", &ask_id, "--json"], None).stdout,
+        &sb.run_as("w1:p1", &["result", &ask_id, "--json"], None)
+            .stdout,
     )
     .unwrap();
     assert_eq!(after["data"]["notification"], "delivered");
@@ -2440,8 +2576,11 @@ fn fix10_generation_cas_prevents_old_auto_result_from_stealing_or_overwriting_co
     //       unblocked stale A receipt finishes ONLY `(ask_id, success, 1)` and CANNOT overwrite
     //       `(ask_id, correction, 2)` or `discrepancy.notified_at`; B still delivers once draft clears!
     let sb = Phase3Sandbox::new();
-    let worker_rollout =
-        sb.init_codex_rollout("rollout-fix10-cas.jsonl", CODEX_WORKER_SID, &sb.project_alpha);
+    let worker_rollout = sb.init_codex_rollout(
+        "rollout-fix10-cas.jsonl",
+        CODEX_WORKER_SID,
+        &sb.project_alpha,
+    );
 
     let sp = sb.run_as(
         "w1:p1",
@@ -2461,7 +2600,10 @@ fn fix10_generation_cas_prevents_old_auto_result_from_stealing_or_overwriting_co
     assert!(sp.status.success());
     let sp_doc: Value = serde_json::from_slice(&sp.stdout).unwrap();
     let child_pane = sp_doc["data"]["pane_id"].as_str().unwrap().to_string();
-    let ask_a = sp_doc["data"]["initial_ask_id"].as_str().unwrap().to_string();
+    let ask_a = sp_doc["data"]["initial_ask_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // --- Scenario #4: Pause Auto-result A strictly BEFORE CAS claim ---
     let pre_gate = sb.state_dir.join("test_notif_pause_before_claim.gate");
@@ -2481,7 +2623,10 @@ fn fix10_generation_cas_prevents_old_auto_result_from_stealing_or_overwriting_co
     );
 
     // Put unsent draft on `w1:p1` and commit explicit correction B while A is paused before claim.
-    sb.set_pane_screen("w1:p1", "› draft holding correction B1\n  ? for shortcuts\n");
+    sb.set_pane_screen(
+        "w1:p1",
+        "› draft holding correction B1\n  ? for shortcuts\n",
+    );
     let rep_a = sb.run_as(
         &child_pane,
         &["reply", &ask_a, "--json"],
@@ -2504,7 +2649,8 @@ fn fix10_generation_cas_prevents_old_auto_result_from_stealing_or_overwriting_co
         "old A resumed before claim MUST NOT steal/claim correction B1"
     );
     let check_a: Value = serde_json::from_slice(
-        &sb.run_as("w1:p1", &["result", &ask_a, "--json"], None).stdout,
+        &sb.run_as("w1:p1", &["result", &ask_a, "--json"], None)
+            .stdout,
     )
     .unwrap();
     assert_eq!(check_a["data"]["notification"], "pending");
@@ -2567,7 +2713,10 @@ fn fix10_generation_cas_prevents_old_auto_result_from_stealing_or_overwriting_co
     );
 
     // Hold `w1:p1` with a draft and commit explicit correction B2 while A2 is `claimed` in flight!
-    sb.set_pane_screen("w1:p1", "› draft holding correction B2\n  ? for shortcuts\n");
+    sb.set_pane_screen(
+        "w1:p1",
+        "› draft holding correction B2\n  ? for shortcuts\n",
+    );
     let rep_b = sb.run_as(
         &child_pane,
         &["reply", &ask_b, "--json"],
@@ -2616,7 +2765,8 @@ fn fix10_generation_cas_prevents_old_auto_result_from_stealing_or_overwriting_co
         );
     }
     let check_b: Value = serde_json::from_slice(
-        &sb.run_as("w1:p1", &["result", &ask_b, "--json"], None).stdout,
+        &sb.run_as("w1:p1", &["result", &ask_b, "--json"], None)
+            .stdout,
     )
     .unwrap();
     assert_eq!(
@@ -2632,18 +2782,17 @@ fn fix10_generation_cas_prevents_old_auto_result_from_stealing_or_overwriting_co
     sb.clear_pane_screen("w1:p1");
     assert!(
         poll_until(Duration::from_secs(5), || {
-            sb.deliveries_to("w1:p1")
-                .iter()
-                .any(|d| {
-                    d["text"]
-                        .as_str()
-                        .is_some_and(|t| t.contains(&ask_b) && t.contains("corrected=true"))
-                })
+            sb.deliveries_to("w1:p1").iter().any(|d| {
+                d["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains(&ask_b) && t.contains("corrected=true"))
+            })
         }),
         "correction B2 must deliver once draft clears"
     );
     let final_b: Value = serde_json::from_slice(
-        &sb.run_as("w1:p1", &["result", &ask_b, "--json"], None).stdout,
+        &sb.run_as("w1:p1", &["result", &ask_b, "--json"], None)
+            .stdout,
     )
     .unwrap();
     assert_eq!(final_b["data"]["notification"], "delivered");

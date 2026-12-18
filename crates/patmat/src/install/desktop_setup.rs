@@ -746,11 +746,7 @@ fn prove_shared_cli_isolation_for_platform(
             proven: false,
             structural_proven: false,
             live_cli_proven: None,
-            detail: unsupported_shared_cli_isolation_reason(
-                client_id,
-                &shared_cli_name,
-                target_os,
-            ),
+            detail: unsupported_shared_cli_isolation_reason(client_id, &shared_cli_name, target_os),
         };
     }
 
@@ -1906,7 +1902,8 @@ mod tests {
         assert!(desktop_app_bundle_candidates(CODEX_CLIENT_ID).contains(&"ChatGPT.app"));
         #[cfg(windows)]
         assert!(
-            desktop_app_bundle_candidates(CODEX_CLIENT_ID).contains(&"Programs\\ChatGPT\\ChatGPT.exe")
+            desktop_app_bundle_candidates(CODEX_CLIENT_ID)
+                .contains(&"Programs\\ChatGPT\\ChatGPT.exe")
         );
     }
 
@@ -1926,7 +1923,9 @@ mod tests {
         let win_appdata = Path::new(r"D:\Profiles\Alice\AppData\Roaming");
         assert_eq!(
             claude_desktop_config_path_for_os("windows", win_home, Some(win_appdata)),
-            win_appdata.join("Claude").join("claude_desktop_config.json")
+            win_appdata
+                .join("Claude")
+                .join("claude_desktop_config.json")
         );
         assert_eq!(
             claude_desktop_config_path_for_os("windows", win_home, None),
@@ -1984,8 +1983,7 @@ mod tests {
         fs::create_dir_all(&agy_desk_dir).unwrap();
         let agy_shared_file = agy_shared_dir.join("mcp_config.json");
         let agy_entry_path = agy_desk_dir.join("mcp_config.json");
-        let orig_agy =
-            "{\n  \"mcpServers\": {\n    \"existing\": { \"command\": \"/bin/echo\", \"args\": [] }\n  }\n}\n";
+        let orig_agy = "{\n  \"mcpServers\": {\n    \"existing\": { \"command\": \"/bin/echo\", \"args\": [] }\n  }\n}\n";
         fs::write(&agy_shared_file, orig_agy).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&agy_shared_file, &agy_entry_path).unwrap();
@@ -2047,7 +2045,10 @@ mod tests {
                     .find(|p| p.client_id == client_id)
                     .unwrap();
                 assert_eq!(preview.shared_cli_isolation_proven, Some(false));
-                assert_eq!(preview.status, DesktopSetupStatus::BlockedNeedsIsolationProof);
+                assert_eq!(
+                    preview.status,
+                    DesktopSetupStatus::BlockedNeedsIsolationProof
+                );
 
                 // 2. `desktop-plan` report agrees (`proven = false`, `auto_write_allowed = false`).
                 let dp_client = desktop_plan

@@ -1587,7 +1587,10 @@ fn f9_cli_and_formal_mcp_ask_failure_parity_and_late_reply_recovery() {
     let paused_json: Value = serde_json::from_slice(&paused_followup.stdout).unwrap();
     assert_eq!(paused_json["data"]["delivery"], "queued");
     assert_eq!(paused_json["data"]["defer_reason"], "target_paused");
-    assert_eq!(paused_json["data"]["target_paused_reason"], "delivery_unknown");
+    assert_eq!(
+        paused_json["data"]["target_paused_reason"],
+        "delivery_unknown"
+    );
     assert_eq!(sb.deliveries().len(), deliv_before_c + 1);
 
     // Unpaused `db` is unaffected by paused `other` and runs MCP `delivery_unknown` parity check!
@@ -1602,7 +1605,10 @@ fn f9_cli_and_formal_mcp_ask_failure_parity_and_late_reply_recovery() {
     assert_eq!(cli_unk["error"]["stage"], "delivery");
     assert_eq!(cli_unk["error"]["delivery"], "unknown");
     assert_eq!(mcp_unk["isError"], true);
-    assert_eq!(mcp_unk["structuredContent"]["error"]["code"], "delivery_unknown");
+    assert_eq!(
+        mcp_unk["structuredContent"]["error"]["code"],
+        "delivery_unknown"
+    );
     assert_eq!(mcp_unk["structuredContent"]["error"]["exit_code"], 7);
     assert_eq!(mcp_unk["structuredContent"]["data"]["delivery"], "unknown");
     assert_eq!(mcp_unk["structuredContent"]["data"]["answer"], "pending");
@@ -1647,7 +1653,10 @@ fn f9_cli_and_formal_mcp_ask_failure_parity_and_late_reply_recovery() {
     );
     assert_eq!(cli_lf["error"]["code"], "delivery_unknown");
     assert_eq!(mcp_lf["isError"], true);
-    assert_eq!(mcp_lf["structuredContent"]["error"]["code"], "delivery_unknown");
+    assert_eq!(
+        mcp_lf["structuredContent"]["error"]["code"],
+        "delivery_unknown"
+    );
     assert!(cli_lf["data"].is_null());
     assert!(mcp_lf["structuredContent"]["data"].is_null());
     assert!(cli_lf["error"]["request_id"].is_string());
@@ -2174,14 +2183,17 @@ fn fix10_herdr_and_hc_input_protection_defers_and_delivers_once() {
         sb.deliveries()
             .into_iter()
             .filter(|d| {
-                d["pane"] == "w1:p1"
-                    && d["text"].as_str().is_some_and(|t| t.contains(needle))
+                d["pane"] == "w1:p1" && d["text"].as_str().is_some_and(|t| t.contains(needle))
             })
             .count()
     };
 
     // 1. Requester `working` -> pending (0 host prompts) -> idle -> delivered once.
-    let a_work = sb.run_with_stdin(&["ask", "db", "-s", "While working", "--json"], &web_env, "q1");
+    let a_work = sb.run_with_stdin(
+        &["ask", "db", "-s", "While working", "--json"],
+        &web_env,
+        "q1",
+    );
     assert_exit_code(&a_work, 0, "ask while working");
     let id_work = serde_json::from_slice::<Value>(&a_work.stdout).unwrap()["data"]["id"]
         .as_str()
@@ -2212,7 +2224,11 @@ fn fix10_herdr_and_hc_input_protection_defers_and_delivers_once() {
         "w1:p1",
         Some("Allow running shell command?\n› 1. Yes, allow once\n  2. No, reject\n"),
     );
-    let a_dlg = sb.run_with_stdin(&["ask", "db", "-s", "Confirm dialog", "--json"], &web_env, "q2");
+    let a_dlg = sb.run_with_stdin(
+        &["ask", "db", "-s", "Confirm dialog", "--json"],
+        &web_env,
+        "q2",
+    );
     assert_exit_code(&a_dlg, 0, "ask confirm dialog");
     let id_dlg = serde_json::from_slice::<Value>(&a_dlg.stdout).unwrap()["data"]["id"]
         .as_str()
@@ -2243,9 +2259,15 @@ fn fix10_herdr_and_hc_input_protection_defers_and_delivers_once() {
     set_herdr_screen(
         &sb,
         "w1:p1",
-        Some("────────────────────────────────────────\n› half typed human draft\n────────────────────────────────────────\n  ? for shortcuts\n"),
+        Some(
+            "────────────────────────────────────────\n› half typed human draft\n────────────────────────────────────────\n  ? for shortcuts\n",
+        ),
     );
-    let a_draft = sb.run_with_stdin(&["ask", "db", "-s", "Human draft", "--json"], &web_env, "q3");
+    let a_draft = sb.run_with_stdin(
+        &["ask", "db", "-s", "Human draft", "--json"],
+        &web_env,
+        "q3",
+    );
     assert_exit_code(&a_draft, 0, "ask human draft");
     let id_draft = serde_json::from_slice::<Value>(&a_draft.stdout).unwrap()["data"]["id"]
         .as_str()
@@ -2267,7 +2289,9 @@ fn fix10_herdr_and_hc_input_protection_defers_and_delivers_once() {
     set_herdr_screen(
         &sb,
         "w1:p1",
-        Some("────────────────────────────────────────\n› \n  continued second line of draft\n────────────────────────────────────────\n  ? for shortcuts\n"),
+        Some(
+            "────────────────────────────────────────\n› \n  continued second line of draft\n────────────────────────────────────────\n  ? for shortcuts\n",
+        ),
     );
     thread::sleep(Duration::from_millis(320));
     assert_eq!(
@@ -2282,7 +2306,11 @@ fn fix10_herdr_and_hc_input_protection_defers_and_delivers_once() {
         "deferred draft notification must deliver once draft clears"
     );
     thread::sleep(Duration::from_millis(250));
-    assert_eq!(count_p1(&sb, &id_draft), 1, "draft notification must deliver EXACTLY ONCE");
+    assert_eq!(
+        count_p1(&sb, &id_draft),
+        1,
+        "draft notification must deliver EXACTLY ONCE"
+    );
 
     // 4. `read_screen` failure -> `pending` (0 host prompts) -> recovers -> delivered EXACTLY ONCE!
     let rf = sb.mock_state.join("read_fail_w1:p1");
@@ -2346,7 +2374,11 @@ fn fix10_herdr_and_hc_input_protection_defers_and_delivers_once() {
     let hc1_env = [("HERDR_ENV", "0"), ("HC_TERMINAL_ID", "t1")];
     let hc2_env = [("HERDR_ENV", "0"), ("HC_TERMINAL_ID", "t2")];
 
-    let ha1 = sb_hc.run_with_stdin(&["ask", "hc-rep", "-s", "HC transient", "--json"], &hc1_env, "hc q1");
+    let ha1 = sb_hc.run_with_stdin(
+        &["ask", "hc-rep", "-s", "HC transient", "--json"],
+        &hc1_env,
+        "hc q1",
+    );
     assert_exit_code(&ha1, 0, "hc ask transient");
     let hid1 = serde_json::from_slice::<Value>(&ha1.stdout).unwrap()["data"]["id"]
         .as_str()
@@ -2375,14 +2407,20 @@ fn fix10_herdr_and_hc_input_protection_defers_and_delivers_once() {
             sb_hc
                 .deliveries()
                 .iter()
-                .filter(|d| d["pane"] == "t1" && d["text"].as_str().is_some_and(|t| t.contains(&hid1)))
+                .filter(|d| {
+                    d["pane"] == "t1" && d["text"].as_str().is_some_and(|t| t.contains(&hid1))
+                })
                 .count()
                 == 1
         }),
         "hc transient notification must deliver once hc get recovers"
     );
 
-    let ha2 = sb_hc.run_with_stdin(&["ask", "hc-rep", "-s", "HC definite fail", "--json"], &hc1_env, "hc q2");
+    let ha2 = sb_hc.run_with_stdin(
+        &["ask", "hc-rep", "-s", "HC definite fail", "--json"],
+        &hc1_env,
+        "hc q2",
+    );
     assert_exit_code(&ha2, 0, "hc ask definite fail");
     let hid2 = serde_json::from_slice::<Value>(&ha2.stdout).unwrap()["data"]["id"]
         .as_str()
@@ -2521,7 +2559,11 @@ fn fix10_delivery_unknown_target_pause_blocks_notification_bypass_until_resolved
         &other_env,
         "Did this land?",
     );
-    assert_exit_code(&unk_out, 7, "stalled ask to web must exit 7 delivery_unknown");
+    assert_exit_code(
+        &unk_out,
+        7,
+        "stalled ask to web must exit 7 delivery_unknown",
+    );
     let unk_id = serde_json::from_slice::<Value>(&unk_out.stdout).unwrap()["error"]["request_id"]
         .as_str()
         .unwrap()
@@ -2533,8 +2575,7 @@ fn fix10_delivery_unknown_target_pause_blocks_notification_bypass_until_resolved
         sb.deliveries()
             .into_iter()
             .filter(|d| {
-                d["pane"] == "w1:p1"
-                    && d["text"].as_str().is_some_and(|t| t.contains(&ask_id))
+                d["pane"] == "w1:p1" && d["text"].as_str().is_some_and(|t| t.contains(&ask_id))
             })
             .count()
     };

@@ -882,7 +882,12 @@ fn issue47_service_lifecycle_manual_stop_relogin_and_zero_wake_status() {
             .any(|h| h["host"] == "herdr" && h["installed"] == true)
     );
     assert_eq!(st_doc["data"]["preserved_exec_handles"], 1);
-    assert!(!st_doc["data"]["wake_operations"].as_array().unwrap().is_empty());
+    assert!(
+        !st_doc["data"]["wake_operations"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     // 5. Manual `daemon stop --json` pauses scheduling AND preserves the independent child process!
     let stop = sb
@@ -930,14 +935,22 @@ fn issue47_service_lifecycle_manual_stop_relogin_and_zero_wake_status() {
         .output()
         .unwrap();
     assert_eq!(st_paused.status.code(), Some(4));
-    assert!(!sb.socket_path.exists(), "daemon status must never wake daemon");
+    assert!(
+        !sb.socket_path.exists(),
+        "daemon status must never wake daemon"
+    );
     let sp_doc: Value = serde_json::from_slice(&st_paused.stdout).unwrap();
     assert_eq!(sp_doc["ok"], false);
     assert_eq!(sp_doc["error"]["code"], "daemon_unavailable");
     assert_eq!(sp_doc["data"]["state"], "paused_by_manual_stop");
     assert_eq!(sp_doc["data"]["paused_by_manual_stop"], true);
     assert_eq!(sp_doc["data"]["preserved_exec_handles"], 1);
-    assert!(!sp_doc["data"]["repair_guidance"].as_array().unwrap().is_empty());
+    assert!(
+        !sp_doc["data"]["repair_guidance"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     // 8. Next active call (`who --json`) wakes the daemon on demand -> generation 2, and
     //    reattaches the surviving independent execution handle cleanly!
@@ -1064,7 +1077,10 @@ fn issue47_upgrade_restart_handoff_crash_recovery_and_foreground_isolation() {
         }
         thread::sleep(std::time::Duration::from_millis(50));
     }
-    assert!(!ready_id.is_empty(), "foreground daemon run did not become ready");
+    assert!(
+        !ready_id.is_empty(),
+        "foreground daemon run did not become ready"
+    );
 
     // Request from session B resolves strictly per-request and never sees starter w9:p9.
     let who_b = sb
@@ -1258,9 +1274,13 @@ esac
         .output()
         .unwrap();
     assert_eq!(wait_timeout.status.code(), Some(8));
-    let st1: Value =
-        serde_json::from_slice(&sb.cmd(&["daemon", "status", "--json"]).output().unwrap().stdout)
-            .unwrap();
+    let st1: Value = serde_json::from_slice(
+        &sb.cmd(&["daemon", "status", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
     assert_eq!(
         st1["data"]["active_waiters"], 0,
         "wait timeout must release active_waiters immediately: {st1}"
@@ -1280,7 +1300,10 @@ esac
     let mut saw_waiter = false;
     for _ in 0..40 {
         let st: Value = serde_json::from_slice(
-            &sb.cmd(&["daemon", "status", "--json"]).output().unwrap().stdout,
+            &sb.cmd(&["daemon", "status", "--json"])
+                .output()
+                .unwrap()
+                .stdout,
         )
         .unwrap();
         if st["data"]["active_waiters"] == 1 {
@@ -1289,7 +1312,10 @@ esac
         }
         thread::sleep(std::time::Duration::from_millis(50));
     }
-    assert!(saw_waiter, "daemon should report active_waiters == 1 while waiting");
+    assert!(
+        saw_waiter,
+        "daemon should report active_waiters == 1 while waiting"
+    );
 
     let _ = waiter.0.kill();
     let _ = waiter.0.wait();
@@ -1297,7 +1323,10 @@ esac
     let mut released = false;
     for _ in 0..60 {
         let st: Value = serde_json::from_slice(
-            &sb.cmd(&["daemon", "status", "--json"]).output().unwrap().stdout,
+            &sb.cmd(&["daemon", "status", "--json"])
+                .output()
+                .unwrap()
+                .stdout,
         )
         .unwrap();
         if st["data"]["active_waiters"] == 0 {
@@ -1555,7 +1584,10 @@ fn issue48_ordinary_collab_and_parent_child_parity_direct_vs_private_relay_cli_a
         String::from_utf8_lossy(&start_out.stderr)
     );
     let st: Value = serde_json::from_slice(
-        &sb.cmd(&["daemon", "status", "--json"]).output().unwrap().stdout,
+        &sb.cmd(&["daemon", "status", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
     )
     .unwrap();
     assert_eq!(st["data"]["relay_enabled"], true);
@@ -1565,11 +1597,19 @@ fn issue48_ordinary_collab_and_parent_child_parity_direct_vs_private_relay_cli_a
     let relay_dir = sb.state_dir.join("relay");
     let desc_path = relay_dir.join("relay.json");
     assert_eq!(
-        fs::symlink_metadata(&relay_dir).unwrap().permissions().mode() & 0o777,
+        fs::symlink_metadata(&relay_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
         0o700
     );
     assert_eq!(
-        fs::symlink_metadata(&desc_path).unwrap().permissions().mode() & 0o777,
+        fs::symlink_metadata(&desc_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
         0o600
     );
 
@@ -1722,13 +1762,19 @@ fn issue48_ordinary_collab_and_parent_child_parity_direct_vs_private_relay_cli_a
         .collect();
     assert_eq!(mcp_lines.len(), 2);
     assert_eq!(mcp_lines[0]["result"]["isError"], false);
-    assert_eq!(mcp_lines[0]["result"]["structuredContent"]["data"]["pane_id"], "w1:p1");
+    assert_eq!(
+        mcp_lines[0]["result"]["structuredContent"]["data"]["pane_id"],
+        "w1:p1"
+    );
     assert_eq!(mcp_lines[1]["result"]["isError"], false);
     let mcp_ask_id = mcp_lines[1]["result"]["structuredContent"]["data"]["id"]
         .as_str()
         .unwrap()
         .to_string();
-    assert!(mcp_ask_id.starts_with("web-"), "unexpected mcp_ask_id: {mcp_ask_id}");
+    assert!(
+        mcp_ask_id.starts_with("web-"),
+        "unexpected mcp_ask_id: {mcp_ask_id}"
+    );
 
     // 3. Already-permitted parent/child ops (`spawn`, `peek`, `answer`, `steer`, `stop`, `dismiss`)
     //    succeed over Private File-Relay, while isolation & parent ownership are enforced identically!
@@ -1755,10 +1801,7 @@ fn issue48_ordinary_collab_and_parent_child_parity_direct_vs_private_relay_cli_a
         String::from_utf8_lossy(&sp_out.stderr)
     );
     let sp_json: Value = serde_json::from_slice(&sp_out.stdout).unwrap();
-    let child_pane = sp_json["data"]["pane_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let child_pane = sp_json["data"]["pane_id"].as_str().unwrap().to_string();
     assert!(!child_pane.is_empty());
 
     // Set child screen to an approval dialog so parent can `peek` + `answer` over relay.
@@ -1816,12 +1859,14 @@ fn issue48_ordinary_collab_and_parent_child_parity_direct_vs_private_relay_cli_a
         .unwrap()
         .to_string();
     fs::write(
-        sb.mock_state.join(format!("screen_after_keys_{child_pane}")),
+        sb.mock_state
+            .join(format!("screen_after_keys_{child_pane}")),
         "Working...\n",
     )
     .unwrap();
     fs::write(
-        sb.mock_state.join(format!("status_after_keys_{child_pane}")),
+        sb.mock_state
+            .join(format!("status_after_keys_{child_pane}")),
         "working",
     )
     .unwrap();
@@ -1892,7 +1937,13 @@ fn issue48_relay_rejects_bad_perms_wrong_target_expired_forged_replayed_oversize
         &sb.state_dir,
         "[relay]\nenabled = true\nallowed_hosts = [\"herdr\"]\nmax_request_bytes = 2048\n",
     );
-    assert!(sb.cmd(&["daemon", "start", "--json"]).output().unwrap().status.success());
+    assert!(
+        sb.cmd(&["daemon", "start", "--json"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
 
     let desc = relay_http::read_relay_descriptor(&sb.state_dir);
     let now = relay_http::now_utc_ms();
@@ -1963,8 +2014,14 @@ fn issue48_relay_rejects_bad_perms_wrong_target_expired_forged_replayed_oversize
         serde_json::from_str(&fs::read_to_string(&sym_resp_path).unwrap()).unwrap();
     let _ = fs::remove_file(&sym_resp_path);
     assert_eq!(sym_resp.response["error"]["data"]["code"], "auth_denied");
-    assert!(outside_target.exists(), "symlink target must remain untouched");
-    assert!(fs::symlink_metadata(&sym_path).is_err(), "symlink must be removed");
+    assert!(
+        outside_target.exists(),
+        "symlink target must remain untouched"
+    );
+    assert!(
+        fs::symlink_metadata(&sym_path).is_err(),
+        "symlink must be removed"
+    );
 
     // 3. Unsafe `relay/` dir (`0755`) and `relay.json` (`0644`) refused by client!
     let p1_relay = [
@@ -2004,8 +2061,12 @@ fn issue48_relay_rejects_bad_perms_wrong_target_expired_forged_replayed_oversize
         who_params.clone(),
     );
     forged.auth_mac = "0".repeat(64);
-    let forged_resp =
-        relay_http::send_relay_envelope(&sb.state_dir, &forged, false, std::time::Duration::from_secs(3));
+    let forged_resp = relay_http::send_relay_envelope(
+        &sb.state_dir,
+        &forged,
+        false,
+        std::time::Duration::from_secs(3),
+    );
     assert_eq!(forged_resp.response["error"]["data"]["code"], "auth_denied");
 
     let mut tampered = relay_http::build_signed_relay_envelope(
@@ -2022,9 +2083,16 @@ fn issue48_relay_rejects_bad_perms_wrong_target_expired_forged_replayed_oversize
         who_params.clone(),
     );
     tampered.params["args"]["peers"] = json!(true);
-    let tampered_resp =
-        relay_http::send_relay_envelope(&sb.state_dir, &tampered, false, std::time::Duration::from_secs(3));
-    assert_eq!(tampered_resp.response["error"]["data"]["code"], "auth_denied");
+    let tampered_resp = relay_http::send_relay_envelope(
+        &sb.state_dir,
+        &tampered,
+        false,
+        std::time::Duration::from_secs(3),
+    );
+    assert_eq!(
+        tampered_resp.response["error"]["data"]["code"],
+        "auth_denied"
+    );
 
     let mut wrong_daemon = relay_http::build_signed_relay_envelope(
         &desc,
@@ -2150,7 +2218,10 @@ fn issue48_relay_rejects_bad_perms_wrong_target_expired_forged_replayed_oversize
         true,
         std::time::Duration::from_secs(3),
     );
-    assert!(first_resp.response["error"].is_null(), "first valid relay call failed: {first_resp:?}");
+    assert!(
+        first_resp.response["error"].is_null(),
+        "first valid relay call failed: {first_resp:?}"
+    );
 
     // Same nonce, new relay_id -> replay rejected!
     let replay_nonce = relay_http::build_signed_relay_envelope(
@@ -2232,7 +2303,13 @@ fn issue48_no_channel_switch_or_auto_resend_on_unknown_write_outcome() {
         &sb.state_dir,
         "[relay]\nenabled = true\nallowed_hosts = [\"herdr\"]\n",
     );
-    assert!(sb.cmd(&["daemon", "start", "--json"]).output().unwrap().status.success());
+    assert!(
+        sb.cmd(&["daemon", "start", "--json"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
 
     // Case A: Direct IPC write succeeds then drops before response -> MUST return `operation_unknown`
     // (exit 7, retry_safe=false), MUST NOT switch to relay, and MUST NOT resend (<= 1 delivery).
@@ -2304,7 +2381,13 @@ fn issue48_host_forbids_relay_fails_explicitly() {
         let sb = Sandbox::new();
         install_issue48_rich_mock_herdr(&sb);
         seed_issue48_herdr_roster(&sb);
-        assert!(sb.cmd(&["daemon", "start", "--json"]).output().unwrap().status.success());
+        assert!(
+            sb.cmd(&["daemon", "start", "--json"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
         assert!(!sb.state_dir.join("relay/relay.json").exists());
 
         let out = run_with_optional_stdin(
@@ -2336,7 +2419,13 @@ fn issue48_host_forbids_relay_fails_explicitly() {
             &sb.state_dir,
             "[relay]\nenabled = true\nallowed_hosts = [\"herdr\"]\n",
         );
-        assert!(sb.cmd(&["daemon", "start", "--json"]).output().unwrap().status.success());
+        assert!(
+            sb.cmd(&["daemon", "start", "--json"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
 
         let out = run_with_optional_stdin(
             &sb,
@@ -2367,7 +2456,13 @@ fn issue48_host_forbids_relay_fails_explicitly() {
             &sb.state_dir,
             "[relay]\nenabled = true\nallowed_hosts = [\"herdr\"]\n",
         );
-        assert!(sb.cmd(&["daemon", "start", "--json"]).output().unwrap().status.success());
+        assert!(
+            sb.cmd(&["daemon", "start", "--json"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
 
         let out = run_with_optional_stdin(
             &sb,
@@ -2400,7 +2495,13 @@ fn issue48_relay_requester_exit_cancel_and_timeout_cleanup_while_tasks_continue(
         &sb.state_dir,
         "[relay]\nenabled = true\nallowed_hosts = [\"herdr\"]\n",
     );
-    assert!(sb.cmd(&["daemon", "start", "--json"]).output().unwrap().status.success());
+    assert!(
+        sb.cmd(&["daemon", "start", "--json"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
 
     let p1_relay = [
         ("HERDR_ENV", "1"),
@@ -2431,7 +2532,10 @@ fn issue48_relay_requester_exit_cancel_and_timeout_cleanup_while_tasks_continue(
     );
     assert_eq!(wait_to.status.code(), Some(8));
     let st_to: Value = serde_json::from_slice(
-        &sb.cmd(&["daemon", "status", "--json"]).output().unwrap().stdout,
+        &sb.cmd(&["daemon", "status", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
     )
     .unwrap();
     assert_eq!(st_to["data"]["active_waiters"], 0);
@@ -2459,7 +2563,10 @@ fn issue48_relay_requester_exit_cancel_and_timeout_cleanup_while_tasks_continue(
     let mut saw_waiter = false;
     for _ in 0..60 {
         let st: Value = serde_json::from_slice(
-            &sb.cmd(&["daemon", "status", "--json"]).output().unwrap().stdout,
+            &sb.cmd(&["daemon", "status", "--json"])
+                .output()
+                .unwrap()
+                .stdout,
         )
         .unwrap();
         if st["data"]["active_waiters"] == 1 {
@@ -2468,7 +2575,10 @@ fn issue48_relay_requester_exit_cancel_and_timeout_cleanup_while_tasks_continue(
         }
         thread::sleep(std::time::Duration::from_millis(40));
     }
-    assert!(saw_waiter, "daemon should report active_waiters == 1 for relay waiter");
+    assert!(
+        saw_waiter,
+        "daemon should report active_waiters == 1 for relay waiter"
+    );
 
     let _ = waiter.0.kill();
     let _ = waiter.0.wait();
@@ -2476,7 +2586,10 @@ fn issue48_relay_requester_exit_cancel_and_timeout_cleanup_while_tasks_continue(
     let mut released = false;
     for _ in 0..80 {
         let st: Value = serde_json::from_slice(
-            &sb.cmd(&["daemon", "status", "--json"]).output().unwrap().stdout,
+            &sb.cmd(&["daemon", "status", "--json"])
+                .output()
+                .unwrap()
+                .stdout,
         )
         .unwrap();
         if st["data"]["active_waiters"] == 0 {
@@ -2550,7 +2663,10 @@ fn issue48_relay_requester_exit_cancel_and_timeout_cleanup_while_tasks_continue(
         let mut saw_mcp_waiter = false;
         for _ in 0..60 {
             let st: Value = serde_json::from_slice(
-                &sb.cmd(&["daemon", "status", "--json"]).output().unwrap().stdout,
+                &sb.cmd(&["daemon", "status", "--json"])
+                    .output()
+                    .unwrap()
+                    .stdout,
             )
             .unwrap();
             if st["data"]["active_waiters"] == 1 {
@@ -2559,7 +2675,10 @@ fn issue48_relay_requester_exit_cancel_and_timeout_cleanup_while_tasks_continue(
             }
             thread::sleep(std::time::Duration::from_millis(40));
         }
-        assert!(saw_mcp_waiter, "MCP relay get_result should register active_waiters == 1");
+        assert!(
+            saw_mcp_waiter,
+            "MCP relay get_result should register active_waiters == 1"
+        );
 
         stdin
             .write_all(
@@ -2572,7 +2691,10 @@ fn issue48_relay_requester_exit_cancel_and_timeout_cleanup_while_tasks_continue(
     let mut mcp_released = false;
     for _ in 0..80 {
         let st: Value = serde_json::from_slice(
-            &sb.cmd(&["daemon", "status", "--json"]).output().unwrap().stdout,
+            &sb.cmd(&["daemon", "status", "--json"])
+                .output()
+                .unwrap()
+                .stdout,
         )
         .unwrap();
         if st["data"]["active_waiters"] == 0 {
@@ -2581,7 +2703,10 @@ fn issue48_relay_requester_exit_cancel_and_timeout_cleanup_while_tasks_continue(
         }
         thread::sleep(std::time::Duration::from_millis(40));
     }
-    assert!(mcp_released, "MCP cancellation over relay must release waiter promptly");
+    assert!(
+        mcp_released,
+        "MCP cancellation over relay must release waiter promptly"
+    );
     drop(mcp_child.0.stdin.take());
     let _ = mcp_child.0.wait();
 
@@ -2636,11 +2761,7 @@ fn build_http_rpc_request(
     )
 }
 
-fn wait_for_daemon_waiters(
-    sb: &Sandbox,
-    expected: u64,
-    timeout: std::time::Duration,
-) -> bool {
+fn wait_for_daemon_waiters(sb: &Sandbox, expected: u64, timeout: std::time::Duration) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     while std::time::Instant::now() < deadline {
         let out = sb.cmd(&["daemon", "status", "--json"]).output().unwrap();
@@ -2712,7 +2833,9 @@ fn fix16_http_absolute_read_deadline_blocks_slowloris_without_truncating_long_po
     let slow_head_t = thread::spawn(move || {
         let mut writer = TcpStream::connect(&addr_h).unwrap();
         let mut reader = writer.try_clone().unwrap();
-        reader.set_read_timeout(Some(Duration::from_secs(12))).unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(12)))
+            .unwrap();
         let done = Arc::new(AtomicBool::new(false));
         let done_r = Arc::clone(&done);
         let t0 = Instant::now();
@@ -2742,7 +2865,9 @@ fn fix16_http_absolute_read_deadline_blocks_slowloris_without_truncating_long_po
     let slow_body_t = thread::spawn(move || {
         let mut writer = TcpStream::connect(&addr_b).unwrap();
         let mut reader = writer.try_clone().unwrap();
-        reader.set_read_timeout(Some(Duration::from_secs(12))).unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(12)))
+            .unwrap();
         let done = Arc::new(AtomicBool::new(false));
         let done_r = Arc::clone(&done);
         let t0 = Instant::now();
@@ -2795,8 +2920,12 @@ fn fix16_http_absolute_read_deadline_blocks_slowloris_without_truncating_long_po
         .unwrap();
         let req = build_http_rpc_request(&addr_p, &token_p, &body, None);
         let mut stream = TcpStream::connect(&addr_p).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
-        stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         stream.write_all(req.as_bytes()).unwrap();
         stream.flush().unwrap();
         let mut raw = Vec::new();
@@ -2813,7 +2942,10 @@ fn fix16_http_absolute_read_deadline_blocks_slowloris_without_truncating_long_po
     // truncated by the request read deadline.
     thread::sleep(Duration::from_millis(5_600));
     let mid_st: Value = serde_json::from_slice(
-        &sb.cmd(&["daemon", "status", "--json"]).output().unwrap().stdout,
+        &sb.cmd(&["daemon", "status", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
     )
     .unwrap();
     assert_eq!(
@@ -2893,7 +3025,10 @@ fn fix16_http_absolute_read_deadline_blocks_slowloris_without_truncating_long_po
         &who_body,
         None,
     );
-    assert_eq!(who_status, 200, "post-slowloris HTTP who failed: {who_json}");
+    assert_eq!(
+        who_status, 200,
+        "post-slowloris HTTP who failed: {who_json}"
+    );
 }
 
 #[test]
@@ -3090,7 +3225,11 @@ fn fix15_wait_for_file(path: &Path, timeout: std::time::Duration) -> Option<Stri
 fn fix15_is_daemon_lock_held(state_dir: &Path) -> bool {
     use std::os::unix::io::AsRawFd;
     let lock_path = state_dir.join("daemon.lock");
-    let Ok(file) = fs::OpenOptions::new().read(true).write(true).open(&lock_path) else {
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+    else {
         return false;
     };
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
@@ -3350,7 +3489,11 @@ fn fix15_daemon_stop_drains_admitted_auto_result_and_blocks_new_mutations() {
             .status
             .success()
     );
-    assert!(run_with_optional_stdin(&sb, &["who", "--json"], &p1_env, None).status.success());
+    assert!(
+        run_with_optional_stdin(&sb, &["who", "--json"], &p1_env, None)
+            .status
+            .success()
+    );
     assert!(
         sb.cmd(&["daemon", "stop", "--json"])
             .output()
@@ -3552,7 +3695,11 @@ fn fix15_daemon_stop_drains_admitted_parent_exit_monitor_and_startup_recovery() 
                 .status
                 .success()
         );
-        assert!(run_with_optional_stdin(&sb, &["who", "--json"], &p1_env, None).status.success());
+        assert!(
+            run_with_optional_stdin(&sb, &["who", "--json"], &p1_env, None)
+                .status
+                .success()
+        );
         assert!(
             sb.cmd(&["daemon", "stop", "--json"])
                 .output()
@@ -3700,7 +3847,10 @@ fn fix15_daemon_stop_drains_admitted_parent_exit_monitor_and_startup_recovery() 
 
         let store = patmat_store::Store::open(&sb.state_dir, now_ms + 5_000).unwrap();
         let parent_rec = store.get_instance(&parent_id).unwrap().unwrap();
-        assert!(parent_rec.ended_at.is_some(), "{mode}: parent must be ended");
+        assert!(
+            parent_rec.ended_at.is_some(),
+            "{mode}: parent must be ended"
+        );
         let admitted_rec = store.get_instance(&admitted_child_id).unwrap().unwrap();
         assert!(
             admitted_rec.ended_at.is_some(),
@@ -3976,7 +4126,9 @@ fn fix15_shutdown_drain_timeout_logs_redacted_count_and_recovers_claimed_to_unkn
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .find(|v| v["method"] == "shutdown_drain_timeout")
-        .unwrap_or_else(|| panic!("expected shutdown_drain_timeout entry in daemon.log:\n{daemon_log}"));
+        .unwrap_or_else(|| {
+            panic!("expected shutdown_drain_timeout entry in daemon.log:\n{daemon_log}")
+        });
     assert_eq!(drain_line["error_code"], "shutdown_drain_timeout");
     assert_eq!(drain_line["stage"], "daemon:undrained=1");
     assert!(drain_line["request_id"].is_null());
@@ -4014,12 +4166,7 @@ fn fix15_shutdown_drain_timeout_logs_redacted_count_and_recovers_claimed_to_unkn
             .status
             .success()
     );
-    let res_out = run_with_optional_stdin(
-        &sb,
-        &["result", &ask_id, "--json"],
-        &p1_env,
-        None,
-    );
+    let res_out = run_with_optional_stdin(&sb, &["result", &ask_id, "--json"], &p1_env, None);
     assert_eq!(
         res_out.status.code(),
         Some(7),

@@ -72,7 +72,8 @@ impl ExecutionReattachVerifier for DefaultLocalReattachVerifier {
                 match desc.reattach_socket.as_deref() {
                     Some(sock) => {
                         let safe = verify_reattach_socket_safe(Path::new(sock), self.expected_uid);
-                        let reachable = safe && crate::sys::LocalIpcStream::connect(Path::new(sock)).is_ok();
+                        let reachable =
+                            safe && crate::sys::LocalIpcStream::connect(Path::new(sock)).is_ok();
                         (safe, reachable)
                     }
                     None => (false, false),
@@ -331,8 +332,8 @@ mod tests {
 
         // Use our own test process as a guaranteed-live independent process with real start time.
         let pid = std::process::id();
-        let (start_us_u64, _) =
-            process_start_time_and_ppid(i32::try_from(pid).unwrap()).expect("current pid start time");
+        let (start_us_u64, _) = process_start_time_and_ppid(i32::try_from(pid).unwrap())
+            .expect("current pid start time");
         let start_us = i64::try_from(start_us_u64).unwrap();
 
         let independent = ExecutionReattachDescriptor {

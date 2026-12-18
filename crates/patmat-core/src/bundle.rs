@@ -211,7 +211,7 @@ pub fn detect_binary_arch(bytes: &[u8]) -> Result<BinaryArchFormat, String> {
         }
         let e_machine = u16::from_le_bytes([bytes[18], bytes[19]]);
         return match e_machine {
-            62 => Ok(BinaryArchFormat::Elf64X86_64),  // EM_X86_64
+            62 => Ok(BinaryArchFormat::Elf64X86_64),   // EM_X86_64
             183 => Ok(BinaryArchFormat::Elf64Aarch64), // EM_AARCH64
             other => Err(format!(
                 "unsupported ELF64 e_machine {other} (expected 62=x86_64 or 183=aarch64)"
@@ -272,7 +272,9 @@ pub fn is_valid_sha256_hex(raw: &str) -> bool {
 /// Parse an octal permission string like `"0755"` or `"0644"`.
 pub fn parse_octal_mode(raw: &str) -> Option<u32> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 4 || !trimmed.bytes().all(|b| (b'0'..=b'7').contains(&b))
+    if trimmed.is_empty()
+        || trimmed.len() > 4
+        || !trimmed.bytes().all(|b| (b'0'..=b'7').contains(&b))
     {
         return None;
     }
@@ -604,7 +606,13 @@ mod tests {
             digest
         );
         assert!(parse_sha256sums(&sums, "patmat-0.1.0-linux-x64.tar.gz").is_err());
-        assert!(parse_sha256sums("not-a-sha  patmat-0.1.0-macos-arm64.tar.gz\n", "patmat-0.1.0-macos-arm64.tar.gz").is_err());
+        assert!(
+            parse_sha256sums(
+                "not-a-sha  patmat-0.1.0-macos-arm64.tar.gz\n",
+                "patmat-0.1.0-macos-arm64.tar.gz"
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -679,7 +687,11 @@ mod tests {
         // Wrong version -> Version error
         let wrong_ver =
             validate_bundle_manifest_structure(&good, TargetPlatform::MacosArm64, Some("0.2.0"));
-        assert!(wrong_ver.iter().any(|e| e.check == BundleCheckKind::Version));
+        assert!(
+            wrong_ver
+                .iter()
+                .any(|e| e.check == BundleCheckKind::Version)
+        );
 
         // Path traversal & world-writable rejected
         let mut bad = good.clone();
@@ -694,7 +706,11 @@ mod tests {
         bad.files[0].mode = "0777".into();
         let bad_errs =
             validate_bundle_manifest_structure(&bad, TargetPlatform::MacosArm64, Some("0.1.0"));
-        assert!(bad_errs.iter().any(|e| e.check == BundleCheckKind::Manifest));
+        assert!(
+            bad_errs
+                .iter()
+                .any(|e| e.check == BundleCheckKind::Manifest)
+        );
         assert!(
             bad_errs
                 .iter()
@@ -704,7 +720,8 @@ mod tests {
 
     #[test]
     fn validate_launcher_content_checks_capability_and_version() {
-        let good = "#!/usr/bin/env bash\n# patmat-capability: zero-write-dry-run-v1\nVERSION=0.1.0\n";
+        let good =
+            "#!/usr/bin/env bash\n# patmat-capability: zero-write-dry-run-v1\nVERSION=0.1.0\n";
         assert!(validate_launcher_content(TargetPlatform::MacosArm64, good, "0.1.0").is_ok());
         assert!(validate_launcher_content(TargetPlatform::MacosArm64, good, "0.2.0").is_err());
         let no_cap = "#!/usr/bin/env bash\nVERSION=0.1.0\n";

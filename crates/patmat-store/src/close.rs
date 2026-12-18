@@ -406,7 +406,10 @@ impl Store {
             )
         })?;
         let rows = stmt
-            .query_map(params![target_instance_id], crate::queue::decode_queue_item_row)
+            .query_map(
+                params![target_instance_id],
+                crate::queue::decode_queue_item_row,
+            )
             .map_err(|e| {
                 store_err(
                     ErrorCode::StoreFailure,
@@ -1147,9 +1150,7 @@ mod tests {
         let mut store = Store::open(dir.path(), 1_700_000_000_000).unwrap();
         let t0 = 1_700_000_000_000i64;
         let sess = store
-            .upsert_workspace_session(HostKind::Herdr, "s1", "/tmp/s1.sock", "g1", t0, || {
-                rnd(1)
-            })
+            .upsert_workspace_session(HostKind::Herdr, "s1", "/tmp/s1.sock", "g1", t0, || rnd(1))
             .unwrap();
         let parent = store
             .reconcile_instance(
@@ -1311,7 +1312,12 @@ mod tests {
                 },
                 &q_meta,
                 &mut next_r,
-                |id| Ok((format!("[pat&mat ask {id}]"), format!("[pat&mat ask {id}]\ncheck"))),
+                |id| {
+                    Ok((
+                        format!("[pat&mat ask {id}]"),
+                        format!("[pat&mat ask {id}]\ncheck"),
+                    ))
+                },
             )
             .unwrap()
         {
@@ -1414,7 +1420,7 @@ mod tests {
 
     #[test]
     fn finalize_closed_instance_enqueues_target_closed_jobs_for_tell_without_asks_row_and_preserves_unknown_precedence()
-    {
+     {
         use crate::{
             AskAdmission, NoticeAdmission, NotificationJobCasKey, NotificationJobState,
             NotificationKind, NotificationTaskKind, TargetClosedNotificationPayload,
@@ -1424,9 +1430,7 @@ mod tests {
         let t0 = 1_700_000_000_000i64;
         let mut store = Store::open(dir.path(), t0).unwrap();
         let sess = store
-            .upsert_workspace_session(HostKind::Herdr, "s1", "/tmp/s1.sock", "g1", t0, || {
-                rnd(11)
-            })
+            .upsert_workspace_session(HostKind::Herdr, "s1", "/tmp/s1.sock", "g1", t0, || rnd(11))
             .unwrap();
         let sender = store
             .reconcile_instance(
@@ -1486,7 +1490,12 @@ mod tests {
                     subject: Some("heads up\nline2"),
                 },
                 || Ok(rnd(14)),
-                |id| Ok((format!("[pat&mat tell {id}]"), format!("[pat&mat tell {id}]\nhi"))),
+                |id| {
+                    Ok((
+                        format!("[pat&mat tell {id}]"),
+                        format!("[pat&mat tell {id}]\nhi"),
+                    ))
+                },
             )
             .unwrap()
         {
@@ -1521,7 +1530,12 @@ mod tests {
                     subject: Some("uncertain tell"),
                 },
                 || Ok(rnd(15)),
-                |id| Ok((format!("[pat&mat tell {id}]"), format!("[pat&mat tell {id}]\nuncertain"))),
+                |id| {
+                    Ok((
+                        format!("[pat&mat tell {id}]"),
+                        format!("[pat&mat tell {id}]\nuncertain"),
+                    ))
+                },
             )
             .unwrap()
         {
@@ -1578,7 +1592,12 @@ mod tests {
                     subject: Some("dual ask"),
                 },
                 || Ok(rnd(16)),
-                |id| Ok((format!("[pat&mat ask {id}]"), format!("[pat&mat ask {id}]\ndual"))),
+                |id| {
+                    Ok((
+                        format!("[pat&mat ask {id}]"),
+                        format!("[pat&mat ask {id}]\ndual"),
+                    ))
+                },
             )
             .unwrap()
         {
@@ -1611,7 +1630,11 @@ mod tests {
         // `notifications` rows!
         for (tell_id, expected_outcome, expected_prev) in [
             (&tell_queued_id, "queue_ended_target_gone", "queued"),
-            (&tell_unk_id, "delivery_unknown_target_closed", "delivery_unknown"),
+            (
+                &tell_unk_id,
+                "delivery_unknown_target_closed",
+                "delivery_unknown",
+            ),
         ] {
             let ask_exists: i64 = store
                 .connection()
@@ -1638,10 +1661,9 @@ mod tests {
             assert_eq!(job.state, NotificationJobState::Pending);
             assert_eq!(job.target_instance_id, sender.instance_id);
             assert_eq!(job.close_reason.as_deref(), Some("close_agent ctrl"));
-            let payload = TargetClosedNotificationPayload::from_json(
-                job.payload_json.as_deref().unwrap(),
-            )
-            .unwrap();
+            let payload =
+                TargetClosedNotificationPayload::from_json(job.payload_json.as_deref().unwrap())
+                    .unwrap();
             assert_eq!(payload.actual_outcome.as_deref(), Some(expected_outcome));
             assert_eq!(payload.previous_state.as_deref(), Some(expected_prev));
             assert_eq!(payload.message_kind.as_deref(), Some("tell"));
@@ -1668,7 +1690,11 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(
-            store.get_notification_job(&dual_key).unwrap().unwrap().state,
+            store
+                .get_notification_job(&dual_key)
+                .unwrap()
+                .unwrap()
+                .state,
             NotificationJobState::Pending
         );
 

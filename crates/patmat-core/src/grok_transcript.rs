@@ -637,9 +637,7 @@ pub fn match_grok_turn_from_bytes(
         .and_then(|e| e.turn_id.clone())
         .or_else(|| Some(format!("turn-{matched_real_turn_idx}")));
     let duration_ms = event_summary.as_ref().and_then(|e| e.duration_ms);
-    let event_outcome = event_summary
-        .as_ref()
-        .and_then(|e| e.outcome.as_deref());
+    let event_outcome = event_summary.as_ref().and_then(|e| e.outcome.as_deref());
     let has_open_turn_event = event_summary.as_ref().is_some_and(|e| e.has_open_turn);
 
     if turn_interrupted || event_outcome == Some("cancelled") {
@@ -1097,13 +1095,33 @@ mod tests {
 
         // Must NOT match stale turn 0 when baseline is after turn 0!
         assert_eq!(
-            match_grok_turn_from_bytes(&full, Some(&events), None, None, sid, "[pat&mat send mgmt-0001]", baseline),
+            match_grok_turn_from_bytes(
+                &full,
+                Some(&events),
+                None,
+                None,
+                sid,
+                "[pat&mat send mgmt-0001]",
+                baseline
+            ),
             GrokMatchOutcome::NotFoundYet
         );
 
         // Matches turn 1 cleanly, ignoring reasoning, interim tool narration, and tool output!
-        match match_grok_turn_from_bytes(&full, Some(&events), None, None, sid, "[pat&mat send mgmt-0002]", baseline) {
-            GrokMatchOutcome::Matched { kind, body, evidence } => {
+        match match_grok_turn_from_bytes(
+            &full,
+            Some(&events),
+            None,
+            None,
+            sid,
+            "[pat&mat send mgmt-0002]",
+            baseline,
+        ) {
+            GrokMatchOutcome::Matched {
+                kind,
+                body,
+                evidence,
+            } => {
                 assert_eq!(kind, AutoResultKind::FinalAnswer);
                 assert_eq!(body.as_deref(), Some("Verified 12 tests passing."));
                 assert_eq!(evidence.session_id, sid);
@@ -1127,7 +1145,15 @@ mod tests {
             json!({"ts": "2026-12-17T10:00:00.000Z", "type": "turn_started", "session_id": sid, "turn_number": 0, "conversation_message_count": 0}),
             json!({"ts": "2026-12-17T10:00:01.000Z", "type": "turn_ended", "outcome": "error"}),
         ]);
-        match match_grok_turn_from_bytes(&ch_err, Some(&ev_err), None, None, sid, "[pat&mat send m-err]", 0) {
+        match match_grok_turn_from_bytes(
+            &ch_err,
+            Some(&ev_err),
+            None,
+            None,
+            sid,
+            "[pat&mat send m-err]",
+            0,
+        ) {
             GrokMatchOutcome::Matched { kind, .. } => assert_eq!(kind, AutoResultKind::Failed),
             other => panic!("expected Failed, got {other:?}"),
         }
@@ -1140,7 +1166,15 @@ mod tests {
             json!({"ts": "2026-12-17T10:00:00.000Z", "type": "turn_started", "session_id": sid, "turn_number": 0, "conversation_message_count": 0}),
             json!({"ts": "2026-12-17T10:00:00.500Z", "type": "turn_ended", "outcome": "cancelled"}),
         ]);
-        match match_grok_turn_from_bytes(&ch_can, Some(&ev_can), None, None, sid, "[pat&mat send m-can]", 0) {
+        match match_grok_turn_from_bytes(
+            &ch_can,
+            Some(&ev_can),
+            None,
+            None,
+            sid,
+            "[pat&mat send m-can]",
+            0,
+        ) {
             GrokMatchOutcome::Matched { kind, body, .. } => {
                 assert_eq!(kind, AutoResultKind::Interrupted);
                 assert!(body.is_none());
@@ -1158,7 +1192,15 @@ mod tests {
             json!({"ts": "2026-12-17T10:00:00.000Z", "type": "turn_started", "session_id": sid, "turn_number": 0, "conversation_message_count": 0}),
             json!({"ts": "2026-12-17T10:00:01.000Z", "type": "turn_ended", "outcome": "completed"}),
         ]);
-        match match_grok_turn_from_bytes(&ch_no, Some(&ev_no), None, None, sid, "[pat&mat send m-no]", 0) {
+        match match_grok_turn_from_bytes(
+            &ch_no,
+            Some(&ev_no),
+            None,
+            None,
+            sid,
+            "[pat&mat send m-no]",
+            0,
+        ) {
             GrokMatchOutcome::Matched { kind, body, .. } => {
                 assert_eq!(kind, AutoResultKind::NoOutput);
                 assert!(body.is_none());
@@ -1172,7 +1214,9 @@ mod tests {
             json!({"type": "assistant", "content": "Clarification needed: should I update staging or production?"}),
         ]);
         match match_grok_turn_from_bytes(&ch_cl, None, None, None, sid, "[pat&mat send m-cl]", 0) {
-            GrokMatchOutcome::Matched { kind, .. } => assert_eq!(kind, AutoResultKind::Clarification),
+            GrokMatchOutcome::Matched { kind, .. } => {
+                assert_eq!(kind, AutoResultKind::Clarification)
+            }
             other => panic!("expected Clarification, got {other:?}"),
         }
     }
@@ -1188,7 +1232,15 @@ mod tests {
             json!({"timestamp": 1, "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "subagent_spawned"}}}),
         ]);
         assert!(matches!(
-            match_grok_turn_from_bytes(&ch_waiting, None, Some(&up_running), None, sid, "[pat&mat send m-nest]", 0),
+            match_grok_turn_from_bytes(
+                &ch_waiting,
+                None,
+                Some(&up_running),
+                None,
+                sid,
+                "[pat&mat send m-nest]",
+                0
+            ),
             GrokMatchOutcome::InProgress { .. }
         ));
 
@@ -1202,7 +1254,15 @@ mod tests {
             json!({"timestamp": 1, "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "subagent_spawned"}}}),
             json!({"timestamp": 2, "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "subagent_finished"}}}),
         ]);
-        match match_grok_turn_from_bytes(&ch_done, None, Some(&up_done), None, sid, "[pat&mat send m-nest]", 0) {
+        match match_grok_turn_from_bytes(
+            &ch_done,
+            None,
+            Some(&up_done),
+            None,
+            sid,
+            "[pat&mat send m-nest]",
+            0,
+        ) {
             GrokMatchOutcome::Matched { kind, body, .. } => {
                 assert_eq!(kind, AutoResultKind::FinalAnswer);
                 assert_eq!(body.as_deref(), Some("Nested audit complete: zero issues."));
@@ -1311,7 +1371,11 @@ mod tests {
         };
         let all = [c1, c2, sub];
         let unexcluded = filter_unverified_grok_candidates(&all, Some("/work/repo"), &[], 1500);
-        assert_eq!(unexcluded.len(), 2, "two live unexcluded sessions -> ambiguous!");
+        assert_eq!(
+            unexcluded.len(),
+            2,
+            "two live unexcluded sessions -> ambiguous!"
+        );
         let excluded_one = filter_unverified_grok_candidates(
             &all,
             Some("/work/repo"),

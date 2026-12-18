@@ -1357,7 +1357,8 @@ fn dsh_spawn_stays_disabled_and_selftest_reports_unverified_without_auth_and_pas
         .unwrap();
     let spawn_json: Value = serde_json::from_slice(&spawn_cli.stdout).unwrap();
     assert_ne!(
-        spawn_json["error"]["code"], "client_unsupported",
+        spawn_json["error"]["code"],
+        "client_unsupported",
         "formal spawn dsh must not return client_unsupported; stdout={}",
         String::from_utf8_lossy(&spawn_cli.stdout)
     );

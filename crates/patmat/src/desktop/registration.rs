@@ -420,7 +420,9 @@ mod tests {
         let win_appdata = Path::new(r"D:\Profiles\Alice\AppData\Roaming");
         assert_eq!(
             claude_desktop_config_path_for_os("windows", win_home, Some(win_appdata)),
-            win_appdata.join("Claude").join("claude_desktop_config.json")
+            win_appdata
+                .join("Claude")
+                .join("claude_desktop_config.json")
         );
         assert_eq!(
             claude_desktop_config_path_for_os("windows", win_home, None),

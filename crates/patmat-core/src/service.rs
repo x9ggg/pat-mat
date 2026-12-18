@@ -328,9 +328,10 @@ pub fn validate_windows_cmd_path(path: &str) -> Result<(), String> {
     if path.trim().is_empty() {
         return Err("Windows executable or install path must not be empty".to_string());
     }
-    if let Some(ch) = path.chars().find(|c| {
-        c.is_control() || matches!(c, '"' | '&' | '|' | '<' | '>' | '^' | '%' | '!')
-    }) {
+    if let Some(ch) = path
+        .chars()
+        .find(|c| c.is_control() || matches!(c, '"' | '&' | '|' | '<' | '>' | '^' | '%' | '!'))
+    {
         return Err(format!(
             "refusing unsafe character {:?} in Windows startup launcher path '{path}'",
             ch
@@ -524,7 +525,9 @@ impl<'a> PlistParser<'a> {
             "array" => Ok(PlistValue::Array(self.parse_array(depth + 1)?)),
             "dict/" | "dict /" => Ok(PlistValue::Dict(Vec::new())),
             "dict" => Ok(PlistValue::Dict(self.parse_dict(depth + 1)?)),
-            other => Err(format!("unsupported or malformed plist value tag <{other}>")),
+            other => Err(format!(
+                "unsupported or malformed plist value tag <{other}>"
+            )),
         }
     }
 }
@@ -549,7 +552,10 @@ fn unescape_xml_text(raw: &str) -> Result<String, String> {
             "quot" => out.push('"'),
             "apos" => out.push('\''),
             _ => {
-                if let Some(num) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X")) {
+                if let Some(num) = entity
+                    .strip_prefix("#x")
+                    .or_else(|| entity.strip_prefix("#X"))
+                {
                     let cp = u32::from_str_radix(num, 16)
                         .ok()
                         .and_then(char::from_u32)
@@ -683,7 +689,9 @@ pub fn parse_launchd_plist_policy(raw: &str) -> Result<ParsedLaunchdPlist, Strin
         Some(_) => LaunchdKeepAlivePolicy::UnsupportedOrInvalid(
             "KeepAlive has unsupported value type".to_string(),
         ),
-        None => LaunchdKeepAlivePolicy::UnsupportedOrInvalid("KeepAlive key is missing".to_string()),
+        None => {
+            LaunchdKeepAlivePolicy::UnsupportedOrInvalid("KeepAlive key is missing".to_string())
+        }
     };
 
     Ok(ParsedLaunchdPlist {
@@ -1513,7 +1521,10 @@ mod tests {
         let parsed = parse_launchd_plist_policy(&plist).unwrap();
         assert_eq!(parsed.label.as_deref(), Some("com.patmat.daemon"));
         assert_eq!(parsed.run_at_load, Some(true));
-        assert_eq!(parsed.keep_alive, LaunchdKeepAlivePolicy::RestartOnFailureOnly);
+        assert_eq!(
+            parsed.keep_alive,
+            LaunchdKeepAlivePolicy::RestartOnFailureOnly
+        );
         assert_eq!(
             parsed.program_arguments.as_deref(),
             Some(
@@ -1536,14 +1547,21 @@ mod tests {
             TargetPlatform::LinuxX64,
             r#"/opt/100%/"quoted"\bin/patmat-rs"#,
         );
-        assert!(sd.contains(r#"ExecStart="/opt/100%%/\"quoted\"\\bin/patmat-rs" daemon run --login-autostart"#));
+        assert!(sd.contains(
+            r#"ExecStart="/opt/100%%/\"quoted\"\\bin/patmat-rs" daemon run --login-autostart"#
+        ));
         assert!(
             policy
-                .try_render_unit_preview(TargetPlatform::LinuxX64, "/opt/bin/patmat-rs\nRestart=always")
+                .try_render_unit_preview(
+                    TargetPlatform::LinuxX64,
+                    "/opt/bin/patmat-rs\nRestart=always"
+                )
                 .is_err()
         );
-        let rejected_sd = policy
-            .render_unit_preview(TargetPlatform::LinuxX64, "/opt/bin/patmat-rs\nRestart=always");
+        let rejected_sd = policy.render_unit_preview(
+            TargetPlatform::LinuxX64,
+            "/opt/bin/patmat-rs\nRestart=always",
+        );
         assert!(!rejected_sd.contains("ExecStart="));
         assert!(!rejected_sd.contains("\nRestart=always"));
 
@@ -1593,7 +1611,10 @@ mod tests {
         let parsed = parse_launchd_plist_policy(disabled_with_other_true).unwrap();
         assert_eq!(parsed.run_at_load, Some(false));
         assert!(!parsed.run_at_load_malformed);
-        assert_eq!(parsed.keep_alive, LaunchdKeepAlivePolicy::RestartOnFailureOnly);
+        assert_eq!(
+            parsed.keep_alive,
+            LaunchdKeepAlivePolicy::RestartOnFailureOnly
+        );
 
         // Non-boolean RunAtLoad -> malformed.
         let bad_run_at_load = r#"<plist version="1.0"><dict>

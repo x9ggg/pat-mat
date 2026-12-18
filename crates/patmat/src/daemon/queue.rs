@@ -32,7 +32,9 @@ use patmat_core::queue::{
     evaluate_auto_verification, evaluate_target_input_protection, is_confirmed_target_gone_code,
 };
 use patmat_core::screen::inspect_screen_for_input_marker;
-use patmat_host::{Envelope, HostAdapter, HostAddress, HostAgent, VerifiedInstance, WorkspaceSession};
+use patmat_host::{
+    Envelope, HostAdapter, HostAddress, HostAgent, VerifiedInstance, WorkspaceSession,
+};
 use patmat_proto::{AskResult, SessionSummary, TellResult};
 use patmat_store::{DeliveryQueueItem, QueueBatchClaimResult, turns::ManagedTurnRecord};
 use serde_json::Value;
@@ -989,7 +991,10 @@ fn dispatch_batch_under_lock(
                         defer_reason: Some(DeliveryDeferReason::TargetWorking),
                         last_attempt_at: Some(now),
                         target_paused_reason: None,
-                        to_brief: format!("{} ({}, working)", head.target_display, target_inst.kind),
+                        to_brief: format!(
+                            "{} ({}, working)",
+                            head.target_display, target_inst.kind
+                        ),
                     };
                 }
                 HcTransientCheck::Unknown => {
@@ -1136,7 +1141,10 @@ fn dispatch_batch_under_lock(
         if let Ok(filter) = std::fs::read_to_string(&gate_path) {
             let trimmed = filter.trim();
             if trimmed.is_empty() || trimmed == head.message_id {
-                let marker_path = state.paths.state_dir.join("test_paused_before_claim.marker");
+                let marker_path = state
+                    .paths
+                    .state_dir
+                    .join("test_paused_before_claim.marker");
                 let _ = std::fs::write(&marker_path, &head.message_id);
                 let held_guard = target_guard.take();
                 drop(held_guard);
@@ -1415,7 +1423,10 @@ fn dispatch_batch_under_lock(
         if crash_flag.exists() {
             let _ = std::fs::remove_file(&crash_flag);
             let _ = std::fs::write(
-                state.paths.state_dir.join("test_crashed_after_claim.marker"),
+                state
+                    .paths
+                    .state_dir
+                    .join("test_crashed_after_claim.marker"),
                 &head_claimed.message_id,
             );
             std::process::exit(99);
@@ -1715,8 +1726,7 @@ fn dispatch_batch_under_lock(
                     &e.message,
                 ));
             }
-            let auto_confirmed_all =
-                run_auto_verification_for_unknown_batch(state, &claimed_items);
+            let auto_confirmed_all = run_auto_verification_for_unknown_batch(state, &claimed_items);
             for it in &claimed_items {
                 state.waiters.notify_ask(&it.message_id);
             }
@@ -1972,8 +1982,7 @@ fn dispatch_batch_under_lock(
                     &e.message,
                 ));
             }
-            let auto_confirmed_all =
-                run_auto_verification_for_unknown_batch(state, &claimed_items);
+            let auto_confirmed_all = run_auto_verification_for_unknown_batch(state, &claimed_items);
             for it in &claimed_items {
                 state.waiters.notify_ask(&it.message_id);
             }
@@ -2200,8 +2209,12 @@ fn run_auto_verification_for_unknown_batch(
         let commit_now = now_utc_ms();
         let confirmed = {
             let mut store = state.store();
-            match store.record_auto_verification_result(&item.message_id, &report, source, commit_now)
-            {
+            match store.record_auto_verification_result(
+                &item.message_id,
+                &report,
+                source,
+                commit_now,
+            ) {
                 Ok(Some(out)) => {
                     out.resolution.resolution_state
                         == patmat_core::queue::ResolutionState::AutoConfirmedReceived

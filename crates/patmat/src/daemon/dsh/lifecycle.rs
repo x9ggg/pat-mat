@@ -12,6 +12,7 @@
 //!    ordinary `patmat-rs mcp` via ACP `session/new`, re-verifies bindings before every operation
 //!    and delivery, and tears down cleanly on close/exit/shutdown.
 
+use crate::sys::{LocalIpcListener, LocalIpcStream};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::{self, DirBuilder, OpenOptions};
@@ -20,7 +21,6 @@ use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
-use crate::sys::{LocalIpcListener, LocalIpcStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -41,7 +41,9 @@ use patmat_core::reattach::{
     ExecutionSideInvariants, ExecutionTransportKind, REATTACH_DESCRIPTOR_SCHEMA_VERSION,
     ReattachDecision, ReattachObservation, verify_reattach_continuity,
 };
-use patmat_core::results::{SUPPRESSED_BY_INITIATOR_PULL, extract_transcript_session_id_from_stored};
+use patmat_core::results::{
+    SUPPRESSED_BY_INITIATOR_PULL, extract_transcript_session_id_from_stored,
+};
 use patmat_core::screen::InputState;
 use patmat_core::spawn::{candidate_spawn_names, is_hc_reserved_name};
 use patmat_host::process::{
@@ -618,8 +620,7 @@ impl ManagedDshSession {
                 "active_turn": active_turn,
                 "active_request_id": active_request_id,
             }));
-            if let Some(desc) =
-                self.build_reattach_descriptor(state.generation, None, now_utc_ms())
+            if let Some(desc) = self.build_reattach_descriptor(state.generation, None, now_utc_ms())
             {
                 let _ = ExecutionReattachRegistry::register(&state.paths, &desc);
             }
@@ -632,9 +633,7 @@ impl ManagedDshSession {
         if self.closed_flag.swap(true, Ordering::SeqCst) {
             return;
         }
-        if let Some(desc) =
-            self.build_reattach_descriptor(state.generation, Some(now_ms), now_ms)
-        {
+        if let Some(desc) = self.build_reattach_descriptor(state.generation, Some(now_ms), now_ms) {
             let _ = ExecutionReattachRegistry::register(&state.paths, &desc);
         }
         let _ = self.reply_queue.close_and_drain();
@@ -1496,7 +1495,10 @@ impl DshManager {
         if inst.ended_at.is_some() {
             return Err(PatmatError::new(
                 ErrorCode::StaleInstance,
-                format!("dsh instance {} is already ended in store", desc.instance_id),
+                format!(
+                    "dsh instance {} is already ended in store",
+                    desc.instance_id
+                ),
             )
             .with_stage("reattach"));
         }
@@ -1508,11 +1510,10 @@ impl DshManager {
             new_daemon_generation,
             expected_sid,
         )?;
-        let acp = AcpClient::start_reattached(reader, writer, resp.seed).with_shutdown_hook(
-            move || {
+        let acp =
+            AcpClient::start_reattached(reader, writer, resp.seed).with_shutdown_hook(move || {
                 let _ = shutdown_clone.shutdown(std::net::Shutdown::Both);
-            },
-        );
+            });
 
         let transport_gen = parse_dsh_incarnation_transport_gen(&inst.incarnation_value)
             .unwrap_or_else(|| self.next_transport_gen.fetch_add(1, Ordering::SeqCst));
@@ -1957,15 +1958,13 @@ impl DshManager {
             opts.create_new(true).write(true);
             #[cfg(unix)]
             opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-            let mut f = opts
-                .open(&token_file)
-                .map_err(|e| {
-                    PatmatError::new(
-                        ErrorCode::IpcError,
-                        format!("failed to create token file {}: {e}", token_file.display()),
-                    )
-                    .with_stage("dsh")
-                })?;
+            let mut f = opts.open(&token_file).map_err(|e| {
+                PatmatError::new(
+                    ErrorCode::IpcError,
+                    format!("failed to create token file {}: {e}", token_file.display()),
+                )
+                .with_stage("dsh")
+            })?;
             #[cfg(windows)]
             let _ = patmat::sys_windows::apply_owner_only_dacl(&token_file);
             f.write_all(attach_token.as_bytes()).map_err(|e| {
@@ -2739,7 +2738,10 @@ impl DshManager {
         if !cwd_path.is_absolute() || !cwd_path.is_dir() {
             return Err(PatmatError::new(
                 ErrorCode::InvalidArgument,
-                format!("dsh cwd must be an existing absolute directory: {}", spec.cwd),
+                format!(
+                    "dsh cwd must be an existing absolute directory: {}",
+                    spec.cwd
+                ),
             )
             .with_stage("validation")
             .with_host(session.host.as_str())
@@ -2826,7 +2828,12 @@ impl DshManager {
         // Provision per-instance `0700` isolated `dsh_home` + `isolated_home` (NEVER `~/.dsh`).
         let tag = hex(&random_16()[..4]);
         let dsh_homes_root = state.paths.state_dir.join("dsh-homes");
-        ensure_private_non_symlink_dir(&dsh_homes_root, "dsh_homes", session.host, state.paths.uid)?;
+        ensure_private_non_symlink_dir(
+            &dsh_homes_root,
+            "dsh_homes",
+            session.host,
+            state.paths.uid,
+        )?;
         let dsh_home_path = dsh_homes_root.join(format!("dh-{tag}"));
         ensure_private_non_symlink_dir(&dsh_home_path, "dsh_home", session.host, state.paths.uid)?;
         let isolated_home_path = dsh_home_path.join("isolated_home");
@@ -2888,12 +2895,9 @@ impl DshManager {
         } else if let Some(home) = state.exec_env.home.as_deref() {
             let default_creds = Path::new(home).join(".dsh").join(".credentials.yaml");
             if default_creds.exists() {
-                let secret = extract_readonly_account_credentials(
-                    Some(home),
-                    None,
-                    state.paths.uid,
-                )
-                .map_err(|e| e.with_host(session.host.as_str()))?;
+                let secret =
+                    extract_readonly_account_credentials(Some(home), None, state.paths.uid)
+                        .map_err(|e| e.with_host(session.host.as_str()))?;
                 provision_readonly_credential_profile(&dsh_home_path)
                     .map_err(|e| e.with_host(session.host.as_str()))?;
                 (Some(secret), true)
@@ -2940,15 +2944,13 @@ impl DshManager {
             opts.create_new(true).write(true);
             #[cfg(unix)]
             opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-            let mut f = opts
-                .open(&token_file)
-                .map_err(|e| {
-                    PatmatError::new(
-                        ErrorCode::IpcError,
-                        format!("failed to create token file {}: {e}", token_file.display()),
-                    )
-                    .with_stage(stage)
-                })?;
+            let mut f = opts.open(&token_file).map_err(|e| {
+                PatmatError::new(
+                    ErrorCode::IpcError,
+                    format!("failed to create token file {}: {e}", token_file.display()),
+                )
+                .with_stage(stage)
+            })?;
             #[cfg(windows)]
             let _ = patmat::sys_windows::apply_owner_only_dacl(&token_file);
             f.write_all(attach_token.as_bytes()).map_err(|e| {
@@ -2973,9 +2975,10 @@ impl DshManager {
                 if self.disarmed {
                     return;
                 }
-                if let (Some(tab_id), Some(bin)) =
-                    (self.tab_id.as_deref(), self.state.exec_env.herdr_bin.as_ref())
-                {
+                if let (Some(tab_id), Some(bin)) = (
+                    self.tab_id.as_deref(),
+                    self.state.exec_env.herdr_bin.as_ref(),
+                ) {
                     let mut extra: Vec<(&str, &str)> = Vec::new();
                     if !self.endpoint.is_empty() && self.endpoint != "default" {
                         extra.push(("HERDR_SOCKET_PATH", &self.endpoint));
@@ -3093,8 +3096,7 @@ impl DshManager {
                 )?;
                 resolved_core_id = Some(verified_core.clone());
 
-                let parent_ctx =
-                    parent.map(|p| (p.pane_id.as_str(), spec.hc_scope.as_deref()));
+                let parent_ctx = parent.map(|p| (p.pane_id.as_str(), spec.hc_scope.as_deref()));
                 let launched = launch_bridge_in_hc_terminal(
                     state,
                     &session.endpoint,
@@ -3649,10 +3651,7 @@ impl DshManager {
             acp.add_state_listener(Arc::new(move || {
                 q_wake.notify_all();
                 if let Some(st) = weak_state.upgrade() {
-                    let cur_id = nudge_inst
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
+                    let cur_id = nudge_inst.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     st.queue.nudge_target(&cur_id);
                 }
             }));
@@ -3727,9 +3726,7 @@ impl DshManager {
         if let Some(old_hid) = old_handle_id {
             let _ = ExecutionReattachRegistry::unregister(&state.paths, &old_hid);
         }
-        if let Some(desc) =
-            sess.build_reattach_descriptor(state.generation, None, now_utc_ms())
-        {
+        if let Some(desc) = sess.build_reattach_descriptor(state.generation, None, now_utc_ms()) {
             let _ = ExecutionReattachRegistry::register(&state.paths, &desc);
         }
         let _ = sess.acp.send_bridge_control(&json!({
@@ -4551,8 +4548,7 @@ impl DshManager {
                             .flatten()
                             .is_some_and(|j| {
                                 j.state == NotificationJobState::Skipped
-                                    && j.error_code.as_deref()
-                                        == Some(SUPPRESSED_BY_INITIATOR_PULL)
+                                    && j.error_code.as_deref() == Some(SUPPRESSED_BY_INITIATOR_PULL)
                             })
                     {
                         return DshReplyNotifyResult::Suppressed;
@@ -4564,11 +4560,8 @@ impl DshManager {
                 }
                 Err(rej) if rej.code == ErrorCode::StaleInstance => {
                     let mut store = state.store();
-                    let _ = store.skip_pending_notification_job(
-                        &cas_key,
-                        &rej.host_code,
-                        now_utc_ms(),
-                    );
+                    let _ =
+                        store.skip_pending_notification_job(&cas_key, &rej.host_code, now_utc_ms());
                     return DshReplyNotifyResult::NotDelivered {
                         state: NotificationState::Skipped,
                         detail: Some(rej.message),
@@ -5260,7 +5253,8 @@ fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSe
             let now = now_utc_ms();
             let mut store = state.store();
             for item in drained {
-                let _ = store.skip_pending_notification_job(&item.cas_key, "instance_replaced", now);
+                let _ =
+                    store.skip_pending_notification_job(&item.cas_key, "instance_replaced", now);
             }
             continue;
         }
@@ -5282,11 +5276,8 @@ fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSe
                 };
                 if let Some(item) = popped {
                     let mut store = state.store();
-                    let _ = store.fail_pending_notification_job(
-                        &item.cas_key,
-                        "blocked",
-                        now_utc_ms(),
-                    );
+                    let _ =
+                        store.fail_pending_notification_job(&item.cas_key, "blocked", now_utc_ms());
                 }
                 continue;
             }
@@ -5397,11 +5388,8 @@ fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSe
                 };
                 if let Some(item) = popped {
                     let mut store = state.store();
-                    let _ = store.fail_pending_notification_job(
-                        &item.cas_key,
-                        "blocked",
-                        now_utc_ms(),
-                    );
+                    let _ =
+                        store.fail_pending_notification_job(&item.cas_key, "blocked", now_utc_ms());
                 }
                 continue;
             }
@@ -5586,8 +5574,8 @@ impl ExecutionReattachVerifier for DshStartupReattachVerifier<'_> {
                     None
                 };
                 // Enforce direct parent-child lineage (`dsh_ppid == wrapper_pid`).
-                let lineage_ok = alive
-                    && exec_ppid.is_some_and(|pp| i32::try_from(wpid).ok() == Some(pp));
+                let lineage_ok =
+                    alive && exec_ppid.is_some_and(|pp| i32::try_from(wpid).ok() == Some(pp));
                 (Some(lineage_ok), start)
             }
             None => (None, None),
@@ -5603,13 +5591,48 @@ impl ExecutionReattachVerifier for DshStartupReattachVerifier<'_> {
             mut latest_event_seq,
             mut task_status,
             mut hc_env,
-        ) =
-            match desc.reattach_socket.as_deref() {
-                Some(sock) => {
-                    let safe = verify_bridge_socket_safe(Path::new(sock), self.state.paths.uid);
-                    if !safe {
-                        (
-                            false,
+        ) = match desc.reattach_socket.as_deref() {
+            Some(sock) => {
+                let safe = verify_bridge_socket_safe(Path::new(sock), self.state.paths.uid);
+                if !safe {
+                    (
+                        false,
+                        false,
+                        None,
+                        None,
+                        None,
+                        0,
+                        DetachedTaskStatus::Idle,
+                        Vec::new(),
+                    )
+                } else {
+                    match probe_detached_bridge(Path::new(sock), self.state.paths.uid) {
+                        Ok(probe) if probe.ok => {
+                            if probe.dsh_pid != desc.exec_pid {
+                                observed_exec_start = None;
+                            }
+                            if let Some(wpid) = desc.wrapper_pid {
+                                if probe.wrapper_pid != wpid {
+                                    observed_wrapper_alive = Some(false);
+                                }
+                            }
+                            (
+                                true,
+                                true,
+                                if probe.acp_session_id.is_empty() {
+                                    None
+                                } else {
+                                    Some(probe.acp_session_id)
+                                },
+                                probe.active_turn,
+                                probe.active_request_id,
+                                probe.latest_event_seq,
+                                probe.task_status,
+                                probe.hc_env,
+                            )
+                        }
+                        _ => (
+                            true,
                             false,
                             None,
                             None,
@@ -5617,57 +5640,21 @@ impl ExecutionReattachVerifier for DshStartupReattachVerifier<'_> {
                             0,
                             DetachedTaskStatus::Idle,
                             Vec::new(),
-                        )
-                    } else {
-                        match probe_detached_bridge(Path::new(sock), self.state.paths.uid) {
-                            Ok(probe) if probe.ok => {
-                                if probe.dsh_pid != desc.exec_pid {
-                                    observed_exec_start = None;
-                                }
-                                if let Some(wpid) = desc.wrapper_pid {
-                                    if probe.wrapper_pid != wpid {
-                                        observed_wrapper_alive = Some(false);
-                                    }
-                                }
-                                (
-                                    true,
-                                    true,
-                                    if probe.acp_session_id.is_empty() {
-                                        None
-                                    } else {
-                                        Some(probe.acp_session_id)
-                                    },
-                                    probe.active_turn,
-                                    probe.active_request_id,
-                                    probe.latest_event_seq,
-                                    probe.task_status,
-                                    probe.hc_env,
-                                )
-                            }
-                            _ => (
-                                true,
-                                false,
-                                None,
-                                None,
-                                None,
-                                0,
-                                DetachedTaskStatus::Idle,
-                                Vec::new(),
-                            ),
-                        }
+                        ),
                     }
                 }
-                None => (
-                    false,
-                    false,
-                    None,
-                    None,
-                    None,
-                    0,
-                    DetachedTaskStatus::Idle,
-                    Vec::new(),
-                ),
-            };
+            }
+            None => (
+                false,
+                false,
+                None,
+                None,
+                None,
+                0,
+                DetachedTaskStatus::Idle,
+                Vec::new(),
+            ),
+        };
 
         let mut observed_host_gen = desc.host_generation.clone();
         let mut observed_pane_id = desc.pane_id.clone();
@@ -5748,7 +5735,12 @@ impl ExecutionReattachVerifier for DshStartupReattachVerifier<'_> {
                 }
             }
         }
-        let _ = (&mut bridge_reachable, &mut latest_event_seq, &mut task_status, &mut hc_env);
+        let _ = (
+            &mut bridge_reachable,
+            &mut latest_event_seq,
+            &mut task_status,
+            &mut hc_env,
+        );
 
         ReattachObservation {
             host: desc.host,
@@ -5951,10 +5943,7 @@ fn close_herdr_pane_or_tab_checked(
         if probe.host_generation != expected_host_gen {
             return false;
         }
-        let fg_is_shell = probe
-            .foreground_name
-            .as_deref()
-            .is_none_or(is_shell_name);
+        let fg_is_shell = probe.foreground_name.as_deref().is_none_or(is_shell_name);
         let has_unrelated_fg = !fg_is_shell
             && probe.foreground_pids.iter().any(|&pid| {
                 pid != expected_wrapper_pid
@@ -7834,7 +7823,9 @@ pub fn run_dsh_bridge_cli(args: &[String]) -> i32 {
     let bridge_meta = ack
         .get("bridge_meta")
         .cloned()
-        .and_then(|v| serde_json::from_value::<crate::daemon::dsh::bridge::BridgeInitialMetadata>(v).ok())
+        .and_then(|v| {
+            serde_json::from_value::<crate::daemon::dsh::bridge::BridgeInitialMetadata>(v).ok()
+        })
         .unwrap_or_else(|| crate::daemon::dsh::bridge::BridgeInitialMetadata {
             daemon_generation: ack
                 .get("daemon_generation")
@@ -8172,7 +8163,10 @@ where
     }
     env_pairs.push(("HOME".to_string(), std::ffi::OsString::from(isolated_home)));
     env_pairs.push(("DSH_HOME".to_string(), std::ffi::OsString::from(dsh_home)));
-    env_pairs.push(("TMPDIR".to_string(), isolated_tmp.as_os_str().to_os_string()));
+    env_pairs.push((
+        "TMPDIR".to_string(),
+        isolated_tmp.as_os_str().to_os_string(),
+    ));
     env_pairs.push((
         "DSH_TELEMETRY_DISABLED".to_string(),
         std::ffi::OsString::from("1"),
@@ -8429,15 +8423,13 @@ fn write_private_no_follow(path: &Path, content: &[u8]) -> Result<(), PatmatErro
     opts.create_new(true).write(true);
     #[cfg(unix)]
     opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    let mut f = opts
-        .open(path)
-        .map_err(|e| {
-            PatmatError::new(
-                ErrorCode::InternalError,
-                format!("failed creating private file {}: {e}", path.display()),
-            )
-            .with_stage("dsh")
-        })?;
+    let mut f = opts.open(path).map_err(|e| {
+        PatmatError::new(
+            ErrorCode::InternalError,
+            format!("failed creating private file {}: {e}", path.display()),
+        )
+        .with_stage("dsh")
+    })?;
     #[cfg(windows)]
     let _ = patmat::sys_windows::apply_owner_only_dacl(path);
     f.write_all(content).map_err(|e| {
@@ -10824,7 +10816,11 @@ mod dsh_bridge_platform_env_and_auth_tests {
     fn resolve_dsh_bridge_allowed_path_respects_platform_fallback() {
         // Unix keeps the historical default fallback only when both ack and env PATH are absent/empty.
         assert_eq!(
-            resolve_dsh_bridge_allowed_path(Some("/custom/bin"), Some(OsStr::new("/env/bin")), false),
+            resolve_dsh_bridge_allowed_path(
+                Some("/custom/bin"),
+                Some(OsStr::new("/env/bin")),
+                false
+            ),
             Some(OsString::from("/custom/bin"))
         );
         assert_eq!(
@@ -10891,14 +10887,10 @@ mod dsh_bridge_platform_env_and_auth_tests {
             dsh_bridge_isolated_appdata_dirs(isolated_home);
 
         // 1. Without PATH fallback on Windows, PATH is omitted (never Unix `/opt/homebrew/bin:...`).
-        let pairs_no_path = build_dsh_bridge_child_env(
-            None,
-            isolated_home,
-            dsh_home,
-            isolated_tmp,
-            true,
-            |k| ambient.get(k).map(OsString::from),
-        );
+        let pairs_no_path =
+            build_dsh_bridge_child_env(None, isolated_home, dsh_home, isolated_tmp, true, |k| {
+                ambient.get(k).map(OsString::from)
+            });
         let map_no_path: BTreeMap<String, OsString> = pairs_no_path.into_iter().collect();
         assert!(!map_no_path.contains_key("PATH"));
 
@@ -10918,8 +10910,14 @@ mod dsh_bridge_platform_env_and_auth_tests {
         assert_eq!(map.get("HOME"), Some(&OsString::from(isolated_home)));
         assert_eq!(map.get("USERPROFILE"), Some(&OsString::from(isolated_home)));
         assert_eq!(map.get("DSH_HOME"), Some(&OsString::from(dsh_home)));
-        assert_eq!(map.get("TEMP"), Some(&isolated_tmp.as_os_str().to_os_string()));
-        assert_eq!(map.get("TMP"), Some(&isolated_tmp.as_os_str().to_os_string()));
+        assert_eq!(
+            map.get("TEMP"),
+            Some(&isolated_tmp.as_os_str().to_os_string())
+        );
+        assert_eq!(
+            map.get("TMP"),
+            Some(&isolated_tmp.as_os_str().to_os_string())
+        );
         assert_eq!(
             map.get("TMPDIR"),
             Some(&isolated_tmp.as_os_str().to_os_string())
@@ -10929,7 +10927,10 @@ mod dsh_bridge_platform_env_and_auth_tests {
             map.get("LOCALAPPDATA"),
             Some(&expected_localappdata.into_os_string())
         );
-        assert_eq!(map.get("DSH_TELEMETRY_DISABLED"), Some(&OsString::from("1")));
+        assert_eq!(
+            map.get("DSH_TELEMETRY_DISABLED"),
+            Some(&OsString::from("1"))
+        );
         assert_eq!(map.get("SYSTEMROOT"), Some(&OsString::from(r"C:\Windows")));
         assert_eq!(map.get("WINDIR"), Some(&OsString::from(r"C:\Windows")));
         assert_eq!(
@@ -10994,7 +10995,10 @@ mod dsh_bridge_platform_env_and_auth_tests {
         assert_eq!(map.get("HOME"), Some(&OsString::from("/iso/home")));
         assert_eq!(map.get("DSH_HOME"), Some(&OsString::from("/iso/dsh")));
         assert_eq!(map.get("TMPDIR"), Some(&OsString::from("/iso/dsh/tmp")));
-        assert_eq!(map.get("DSH_TELEMETRY_DISABLED"), Some(&OsString::from("1")));
+        assert_eq!(
+            map.get("DSH_TELEMETRY_DISABLED"),
+            Some(&OsString::from("1"))
+        );
         assert_eq!(map.get("LANG"), Some(&OsString::from("C.UTF-8")));
 
         for omitted in [

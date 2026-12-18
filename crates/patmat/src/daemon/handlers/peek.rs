@@ -996,7 +996,9 @@ pub fn handle_peek(
     };
     let is_dsh_child = live_child.kind == "dsh"
         || child_inst.kind == "dsh"
-        || state.dsh.has_binding_for(&caller.session, &live_child.pane_id);
+        || state
+            .dsh
+            .has_binding_for(&caller.session, &live_child.pane_id);
     let caps = adapter.capabilities();
 
     let (
@@ -1008,8 +1010,8 @@ pub fn handle_peek(
         read_degradation,
         host_reported_incomplete,
     ) = if is_dsh_child {
-        let obs = dsh::observe_acp_blocking(state, &child_addr)
-            .map_err(|e| RpcError::application(&e))?;
+        let obs =
+            dsh::observe_acp_blocking(state, &child_addr).map_err(|e| RpcError::application(&e))?;
         let total = obs.lines.len();
         let extracted = PeekScreenExtraction {
             lines: obs.lines,

@@ -26,7 +26,9 @@ use patmat_core::queue::{QueueItemState, QueueMessageKind, QueueOriginClass, Sub
 use patmat_core::readiness::compose_first_prompt_body;
 use patmat_core::results::{ResultAvailability, ResultMode, ResultSource, TaskKind};
 use patmat_host::herdr::herdr_codex_spawn_terminal_incarnation;
-use patmat_host::{CardPatch, HostAdapter, HostAddress, HostAgent, VerifiedInstance, WorkspaceSession};
+use patmat_host::{
+    CardPatch, HostAdapter, HostAddress, HostAgent, VerifiedInstance, WorkspaceSession,
+};
 use patmat_proto::{
     AskArgs, AskFromInfo, AskResult, AskToInfo, ClientKind, OrdinaryParams, PendingSlotInfo,
     RequestRecord, RpcError, rpc_code,
@@ -797,7 +799,9 @@ pub fn handle_ask(
             .get_spawn_relation_any(&target_inst.instance_id)
             .ok()
             .flatten()
-            .is_some_and(|r| r.ended_at.is_none() && r.parent_instance_id == caller_inst.instance_id);
+            .is_some_and(|r| {
+                r.ended_at.is_none() && r.parent_instance_id == caller_inst.instance_id
+            });
         let target_addr_preview = target_inst
             .current_name
             .as_deref()

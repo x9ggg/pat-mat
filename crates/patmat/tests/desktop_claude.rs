@@ -1686,7 +1686,8 @@ fn claude_desktop_plan_uses_shared_os_specific_dedicated_config_paths() {
     // Seed distinct dedicated Claude Desktop configs for macOS, Linux, and Windows, plus an
     // unrelated Claude Code `~/.claude.json` that must never be conflated or modified.
     let claude_code_cfg = home.join(".claude.json");
-    let claude_code_orig = r#"{"mcpServers":{"claude-code-only":{"command":"/usr/bin/true","args":[]}}}"#;
+    let claude_code_orig =
+        r#"{"mcpServers":{"claude-code-only":{"command":"/usr/bin/true","args":[]}}}"#;
     fs::write(&claude_code_cfg, claude_code_orig).unwrap();
 
     let cases: [(&str, Option<&Path>, &str); 3] = [
@@ -1752,5 +1753,8 @@ fn claude_desktop_plan_uses_shared_os_specific_dedicated_config_paths() {
         assert!(cl.config.auto_write_allowed);
     }
 
-    assert_eq!(fs::read_to_string(&claude_code_cfg).unwrap(), claude_code_orig);
+    assert_eq!(
+        fs::read_to_string(&claude_code_cfg).unwrap(),
+        claude_code_orig
+    );
 }

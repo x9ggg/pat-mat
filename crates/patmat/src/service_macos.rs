@@ -932,8 +932,7 @@ mod tests {
             );
         }
 
-        let status_enabled =
-            probe_login_autostart_for_platform(&paths, TargetPlatform::MacosArm64);
+        let status_enabled = probe_login_autostart_for_platform(&paths, TargetPlatform::MacosArm64);
         assert_eq!(status_enabled.state, LoginItemState::Enabled);
         assert!(status_enabled.enabled);
         assert!(status_enabled.restart_on_failure_only);

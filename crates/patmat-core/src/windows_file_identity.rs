@@ -148,7 +148,10 @@ impl fmt::Display for WindowsIdentityError {
                 "unexpected Windows object kind (expected {expected:?}, attributes=0x{actual_attributes:08x}, file_type=0x{actual_file_type:04x})"
             ),
             Self::UnstableIdentity => {
-                write!(f, "filesystem did not report a stable non-zero volume/file identity")
+                write!(
+                    f,
+                    "filesystem did not report a stable non-zero volume/file identity"
+                )
             }
             Self::IdentityMismatch { expected, actual } => write!(
                 f,
@@ -436,8 +439,7 @@ mod native {
             .ok_or(WindowsIdentityError::UnstableIdentity)?
         };
 
-        let file_size =
-            (u64::from(info.n_file_size_high) << 32) | u64::from(info.n_file_size_low);
+        let file_size = (u64::from(info.n_file_size_high) << 32) | u64::from(info.n_file_size_low);
         Ok(WindowsInspectedObject {
             kind: expected_kind,
             identity,
@@ -447,7 +449,9 @@ mod native {
 
     /// Inspect a directory without following reparse points and return its stable kernel identity.
     /// The handle is closed immediately so normal renames inside the directory are never blocked.
-    pub fn inspect_dir_identity(path: &Path) -> Result<WindowsInspectedObject, WindowsIdentityError> {
+    pub fn inspect_dir_identity(
+        path: &Path,
+    ) -> Result<WindowsInspectedObject, WindowsIdentityError> {
         let handle = open_raw_no_reparse(path, FILE_READ_ATTRIBUTES)?;
         inspect_handle_raw(handle.0, WindowsObjectKind::Directory)
     }
@@ -703,10 +707,8 @@ mod tests {
         impl ScratchDir {
             fn new(tag: &str) -> Self {
                 let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
-                let path = std::env::temp_dir().join(format!(
-                    "patmat-win-id-{tag}-{}-{seq}",
-                    std::process::id()
-                ));
+                let path = std::env::temp_dir()
+                    .join(format!("patmat-win-id-{tag}-{}-{seq}", std::process::id()));
                 let _ = fs::remove_dir_all(&path);
                 fs::create_dir_all(&path).expect("create scratch dir");
                 Self(path)
@@ -747,7 +749,10 @@ mod tests {
                 remove_regular_file_if_identity_matches(&prev, Some(file_info.identity)),
                 Err(WindowsIdentityError::IdentityMismatch { .. })
             ));
-            assert!(prev.exists(), "mismatched replacement file must not be deleted");
+            assert!(
+                prev.exists(),
+                "mismatched replacement file must not be deleted"
+            );
 
             // Handle-pinned delete removes the file when identity matches.
             let new_info = inspect_regular_file_identity(&prev).unwrap();

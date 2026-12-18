@@ -346,9 +346,7 @@ fn parse_relay_policy_value(obj: &Value) -> HostRelayPolicy {
     {
         return HostRelayPolicy::ExplicitlyForbidden;
     }
-    bool_pol
-        .or(str_pol)
-        .unwrap_or(HostRelayPolicy::Unspecified)
+    bool_pol.or(str_pol).unwrap_or(HostRelayPolicy::Unspecified)
 }
 
 /// Evaluate effective herdr private file-relay policy from `herdr session list --json` output
@@ -1658,7 +1656,6 @@ impl HostAdapter for HerdrAdapter {
     }
 }
 
-
 impl HerdrAdapter {
     fn resolve_main_agent_workspace_id(&self, session: &WorkspaceSession) -> Option<String> {
         if let Ok(ws_val) = self.call(Some(session), &["workspace", "list"]) {
@@ -1750,16 +1747,14 @@ impl HerdrAdapter {
             tab_args.push("--workspace");
             tab_args.push(ws.as_str());
         }
-        tab_args.extend([
-            "--cwd",
-            &spec.cwd,
-            "--label",
-            tab_label,
-            "--no-focus",
-        ]);
+        tab_args.extend(["--cwd", &spec.cwd, "--label", tab_label, "--no-focus"]);
         let tab_val = self.call(Some(session), &tab_args).map_err(|e| {
             PatmatError::new(e.code, format!("Failed to create a new tab: {}", e.message))
-                .with_stage(if parent.is_some() { "spawn" } else { "start_agent" })
+                .with_stage(if parent.is_some() {
+                    "spawn"
+                } else {
+                    "start_agent"
+                })
                 .with_host("herdr")
         })?;
         let tab_id = tab_val
@@ -3796,10 +3791,10 @@ esac
             let dir = tempfile::tempdir().unwrap();
             let mock_herdr = dir.path().join("herdr");
             let log_file = dir.path().join("herdr.log");
-        let sock = dir.path().join("herdr.sock");
-        std::fs::write(&sock, "").unwrap();
-        let script = format!(
-            r#"#!/bin/sh
+            let sock = dir.path().join("herdr.sock");
+            std::fs::write(&sock, "").unwrap();
+            let script = format!(
+                r#"#!/bin/sh
 printf '%s\n' "$*" >> '{}'
 if [ "$1" = pane ] && [ "$2" = get ]; then
   printf '{{"result":{{"pane":{{"pane_id":"w1:p1","workspace_id":"w1"}}}}}}\n'
@@ -3823,65 +3818,65 @@ if [ "$1" = agent ] && [ "$2" = read ]; then
 fi
 printf '{{"result":{{"ok":true}}}}\n'
 "#,
-            log_file.display()
-        );
-        std::fs::write(&mock_herdr, script).unwrap();
-        std::fs::set_permissions(&mock_herdr, std::fs::Permissions::from_mode(0o755)).unwrap();
+                log_file.display()
+            );
+            std::fs::write(&mock_herdr, script).unwrap();
+            std::fs::set_permissions(&mock_herdr, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let env = HostExecEnv {
-            path: format!("{}:/usr/bin:/bin", dir.path().display()),
-            home: Some(dir.path().to_string_lossy().into_owned()),
-            mock_state: None,
-            herdr_bin: Some(mock_herdr),
-            hc_bin: None,
-        };
-        let adapter = HerdrAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), true);
-        let parent = VerifiedInstance {
-            instance_id: "i_parent".into(),
-            session: WorkspaceSession {
-                host: HostKind::Herdr,
-                endpoint: sock.to_string_lossy().into_owned(),
-                session_name: "default".into(),
-                host_generation: "1:1".into(),
-            },
-            pane_id: "w1:p1".into(),
-            kind: "codex".into(),
-            incarnation: Incarnation {
-                kind: "host_session".into(),
-                value: "v1:term_p:uuid-p".into(),
-                source: "herdr:codex".into(),
-            },
-        };
-        let spec = SpawnSpec {
-            kind: "kimi".into(),
-            explicit_name: Some("k-child".into()),
-            base_name: "k-child".into(),
-            short: None,
-            cwd: "/tmp".into(),
-            role: None,
-            args: Vec::new(),
-            context_injection_args: Vec::new(),
-            initial_prompt: None,
-            cli_version: None,
-            hc_scope: None,
-        };
+            let env = HostExecEnv {
+                path: format!("{}:/usr/bin:/bin", dir.path().display()),
+                home: Some(dir.path().to_string_lossy().into_owned()),
+                mock_state: None,
+                herdr_bin: Some(mock_herdr),
+                hc_bin: None,
+            };
+            let adapter = HerdrAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), true);
+            let parent = VerifiedInstance {
+                instance_id: "i_parent".into(),
+                session: WorkspaceSession {
+                    host: HostKind::Herdr,
+                    endpoint: sock.to_string_lossy().into_owned(),
+                    session_name: "default".into(),
+                    host_generation: "1:1".into(),
+                },
+                pane_id: "w1:p1".into(),
+                kind: "codex".into(),
+                incarnation: Incarnation {
+                    kind: "host_session".into(),
+                    value: "v1:term_p:uuid-p".into(),
+                    source: "herdr:codex".into(),
+                },
+            };
+            let spec = SpawnSpec {
+                kind: "kimi".into(),
+                explicit_name: Some("k-child".into()),
+                base_name: "k-child".into(),
+                short: None,
+                cwd: "/tmp".into(),
+                role: None,
+                args: Vec::new(),
+                context_injection_args: Vec::new(),
+                initial_prompt: None,
+                cli_version: None,
+                hc_scope: None,
+            };
 
-        let ev = adapter.spawn(&parent, &spec).unwrap();
-        assert_eq!(ev.readiness, HostSpawnReadiness::Ready);
-        let child = ev.child_agent.expect("child agent");
-        assert_eq!(child.kind, "kimi");
-        assert!(child.identity_verified);
+            let ev = adapter.spawn(&parent, &spec).unwrap();
+            assert_eq!(ev.readiness, HostSpawnReadiness::Ready);
+            let child = ev.child_agent.expect("child agent");
+            assert_eq!(child.kind, "kimi");
+            assert!(child.identity_verified);
 
-        let logged = std::fs::read_to_string(&log_file).unwrap();
-        let start_line = logged
-            .lines()
-            .find(|l| l.starts_with("agent start "))
-            .expect("agent start recorded");
-        assert_eq!(start_line, "agent start k-child --kind kimi --pane w1:p9");
-        assert!(!start_line.contains("--model"));
-        assert!(!start_line.contains("-m"));
-        assert!(!start_line.contains("--yolo"));
-        assert!(!start_line.contains("--auto"));
+            let logged = std::fs::read_to_string(&log_file).unwrap();
+            let start_line = logged
+                .lines()
+                .find(|l| l.starts_with("agent start "))
+                .expect("agent start recorded");
+            assert_eq!(start_line, "agent start k-child --kind kimi --pane w1:p9");
+            assert!(!start_line.contains("--model"));
+            assert!(!start_line.contains("-m"));
+            assert!(!start_line.contains("--yolo"));
+            assert!(!start_line.contains("--auto"));
         }
     }
 

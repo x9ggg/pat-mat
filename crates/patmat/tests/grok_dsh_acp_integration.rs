@@ -524,8 +524,7 @@ process.stdout.write("{}\n");
         raw.lines()
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
             .filter(|v| {
-                v["pane"] == pane_id
-                    && v["text"].as_str().is_some_and(|t| t.contains(needle))
+                v["pane"] == pane_id && v["text"].as_str().is_some_and(|t| t.contains(needle))
             })
             .count()
     }
@@ -670,15 +669,30 @@ fn grok_management_dispatch_outcomes_and_format_specific_failures() {
 
     // Seed summary.json + stale Turn 0 in GROK_MAIN_SID and decoy adjacent/subagent logs.
     sb.write_grok_summary(GROK_MAIN_SID, &sb.project_shared);
-    sb.append_grok_history(GROK_MAIN_SID, &grok_user_entry("<user_info>bootstrap</user_info>", 1000));
+    sb.append_grok_history(
+        GROK_MAIN_SID,
+        &grok_user_entry("<user_info>bootstrap</user_info>", 1000),
+    );
     sb.append_grok_history(GROK_MAIN_SID, &grok_user_entry("old turn 0 prompt", 1010));
-    sb.append_grok_history(GROK_MAIN_SID, &grok_assistant_final_entry("STALE_TURN_0_TEXT", 1050));
+    sb.append_grok_history(
+        GROK_MAIN_SID,
+        &grok_assistant_final_entry("STALE_TURN_0_TEXT", 1050),
+    );
 
     sb.write_grok_summary(GROK_ADJ_SID, &sb.project_shared);
-    sb.append_grok_history(GROK_ADJ_SID, &grok_user_entry("adjacent session task", 1100));
-    sb.append_grok_history(GROK_ADJ_SID, &grok_assistant_final_entry("ADJACENT_DECOY_TEXT", 1150));
+    sb.append_grok_history(
+        GROK_ADJ_SID,
+        &grok_user_entry("adjacent session task", 1100),
+    );
+    sb.append_grok_history(
+        GROK_ADJ_SID,
+        &grok_assistant_final_entry("ADJACENT_DECOY_TEXT", 1150),
+    );
 
-    let nested_dir = sb.grok_session_dir(GROK_MAIN_SID).join("subagents").join("sub-1");
+    let nested_dir = sb
+        .grok_session_dir(GROK_MAIN_SID)
+        .join("subagents")
+        .join("sub-1");
     fs::create_dir_all(&nested_dir).unwrap();
     fs::write(
         nested_dir.join("chat_history.jsonl"),
@@ -691,16 +705,31 @@ fn grok_management_dispatch_outcomes_and_format_specific_failures() {
     .unwrap();
 
     sb.write_grok_summary(GROK_TRUNC_SID, &sb.project_shared);
-    sb.append_grok_history(GROK_TRUNC_SID, &grok_user_entry("seed line 1 for truncation baseline", 1000));
-    sb.append_grok_history(GROK_TRUNC_SID, &grok_assistant_final_entry("OLD_TRUNC_STALE", 1050));
+    sb.append_grok_history(
+        GROK_TRUNC_SID,
+        &grok_user_entry("seed line 1 for truncation baseline", 1000),
+    );
+    sb.append_grok_history(
+        GROK_TRUNC_SID,
+        &grok_assistant_final_entry("OLD_TRUNC_STALE", 1050),
+    );
 
     sb.write_grok_summary(GROK_DUP_SID, &sb.project_shared);
     sb.append_grok_history(GROK_DUP_SID, &grok_user_entry("seed dup baseline", 1000));
-    sb.append_grok_history(GROK_DUP_SID, &grok_assistant_final_entry("OLD_DUP_STALE", 1050));
+    sb.append_grok_history(
+        GROK_DUP_SID,
+        &grok_assistant_final_entry("OLD_DUP_STALE", 1050),
+    );
 
     sb.write_grok_summary(GROK_DRIFT_SID, &sb.project_shared);
-    sb.append_grok_history(GROK_DRIFT_SID, &grok_user_entry("seed drift baseline", 1000));
-    sb.append_grok_history(GROK_DRIFT_SID, &grok_assistant_final_entry("OLD_DRIFT_STALE", 1050));
+    sb.append_grok_history(
+        GROK_DRIFT_SID,
+        &grok_user_entry("seed drift baseline", 1000),
+    );
+    sb.append_grok_history(
+        GROK_DRIFT_SID,
+        &grok_assistant_final_entry("OLD_DRIFT_STALE", 1050),
+    );
 
     sb.write_grok_summary(GROK_AMBIG_A_SID, &sb.project_ambig);
     sb.write_grok_summary(GROK_AMBIG_B_SID, &sb.project_ambig);
@@ -735,18 +764,36 @@ fn grok_management_dispatch_outcomes_and_format_specific_failures() {
     }
     thread::sleep(Duration::from_millis(200));
 
-    let check_peer = parse_json_stdout(&sb.run_peer("w1:p1", &["result", &peer_ask_id, "--json"], None));
+    let check_peer =
+        parse_json_stdout(&sb.run_peer("w1:p1", &["result", &peer_ask_id, "--json"], None));
     assert_eq!(check_peer["data"]["answer"], "pending");
     assert_eq!(check_peer["data"]["result_mode"], "explicit_reply");
     assert!(check_peer["data"]["auto_result"].is_null());
 
-    let check_mgmt = parse_json_stdout(&sb.run_manage(&["manage", "result", &mgmt_ask_id, "--json"], None));
+    let check_mgmt =
+        parse_json_stdout(&sb.run_manage(&["manage", "result", &mgmt_ask_id, "--json"], None));
     assert_eq!(check_mgmt["data"]["answer"], "pending");
     assert_eq!(check_mgmt["data"]["result_mode"], "explicit_reply");
     assert!(check_mgmt["data"]["auto_result"].is_null());
 
-    assert!(sb.run_peer("w1:p2", &["reply", &peer_ask_id, "--json"], Some("Explicit peer answer")).status.success());
-    assert!(sb.run_peer("w1:p2", &["reply", &mgmt_ask_id, "--json"], Some("Explicit mgmt answer")).status.success());
+    assert!(
+        sb.run_peer(
+            "w1:p2",
+            &["reply", &peer_ask_id, "--json"],
+            Some("Explicit peer answer")
+        )
+        .status
+        .success()
+    );
+    assert!(
+        sb.run_peer(
+            "w1:p2",
+            &["reply", &mgmt_ask_id, "--json"],
+            Some("Explicit mgmt answer")
+        )
+        .status
+        .success()
+    );
 
     // 2. Management `send_message` -> excludes adjacent/subagent/tool noise/interim narration +
     //    stays pending while nested `resume_status.json` has pending subagents -> `final_answer`!
@@ -760,7 +807,10 @@ fn grok_management_dispatch_outcomes_and_format_specific_failures() {
     // Decoy marker in adjacent session & nested subagent -> MUST NOT match!
     sb.append_grok_history(
         GROK_ADJ_SID,
-        &grok_user_entry(&format!("[pat&mat send {ask1}] Analyze Grok transcript"), 2900),
+        &grok_user_entry(
+            &format!("[pat&mat send {ask1}] Analyze Grok transcript"),
+            2900,
+        ),
     );
     sb.append_grok_history(
         GROK_ADJ_SID,
@@ -773,7 +823,10 @@ fn grok_management_dispatch_outcomes_and_format_specific_failures() {
     // Append real turn + tool noise + active nested subagent wakeup via updates.jsonl & resume_status.json!
     sb.append_grok_history(
         GROK_MAIN_SID,
-        &grok_user_entry(&format!("<user_query>[pat&mat send {ask1}] Analyze Grok transcript</user_query>"), 3000),
+        &grok_user_entry(
+            &format!("<user_query>[pat&mat send {ask1}] Analyze Grok transcript</user_query>"),
+            3000,
+        ),
     );
     sb.append_grok_history(
         GROK_MAIN_SID,
@@ -836,13 +889,21 @@ fn grok_management_dispatch_outcomes_and_format_specific_failures() {
         &grok_assistant_final_entry("Grok final verified answer.", 3500),
     );
 
-    let res1 = parse_json_stdout(&sb.run_manage(&["manage", "result", &ask1, "--wait", "5", "--json"], None));
+    let res1 = parse_json_stdout(
+        &sb.run_manage(&["manage", "result", &ask1, "--wait", "5", "--json"], None),
+    );
     assert_eq!(res1["data"]["answer"], "answered", "res1={res1}");
     assert_eq!(res1["data"]["result_source"], "auto_transcript");
     assert_eq!(res1["data"]["result_availability"], "available");
     assert_eq!(res1["data"]["auto_result"]["kind"], "final_answer");
-    assert_eq!(res1["data"]["auto_result"]["source"], "grok_chat_history_jsonl");
-    assert_eq!(res1["data"]["auto_result"]["body"], "Grok final verified answer.");
+    assert_eq!(
+        res1["data"]["auto_result"]["source"],
+        "grok_chat_history_jsonl"
+    );
+    assert_eq!(
+        res1["data"]["auto_result"]["body"],
+        "Grok final verified answer."
+    );
     assert!(res1["data"]["elapsed_ms"].as_i64().unwrap_or(-1) >= 0);
 
     // 3. Outcomes: clarification, no_output, failed, interrupted.
@@ -851,10 +912,25 @@ fn grok_management_dispatch_outcomes_and_format_specific_failures() {
         Some("Deploy changes"),
     ));
     let ask_clar = send_clar["data"]["id"].as_str().unwrap().to_string();
-    sb.append_grok_history(GROK_MAIN_SID, &grok_user_entry(&format!("[pat&mat send {ask_clar}] Deploy changes"), 4000));
-    sb.append_grok_history(GROK_MAIN_SID, &grok_assistant_final_entry("Which target environment should I deploy to: staging or prod?", 4200));
-    let res_clar = parse_json_stdout(&sb.run_manage(&["manage", "result", &ask_clar, "--wait", "5", "--json"], None));
-    assert_eq!(res_clar["data"]["result_availability"], "clarification", "res_clar={res_clar}");
+    sb.append_grok_history(
+        GROK_MAIN_SID,
+        &grok_user_entry(&format!("[pat&mat send {ask_clar}] Deploy changes"), 4000),
+    );
+    sb.append_grok_history(
+        GROK_MAIN_SID,
+        &grok_assistant_final_entry(
+            "Which target environment should I deploy to: staging or prod?",
+            4200,
+        ),
+    );
+    let res_clar = parse_json_stdout(&sb.run_manage(
+        &["manage", "result", &ask_clar, "--wait", "5", "--json"],
+        None,
+    ));
+    assert_eq!(
+        res_clar["data"]["result_availability"], "clarification",
+        "res_clar={res_clar}"
+    );
     assert_eq!(res_clar["data"]["auto_result"]["kind"], "clarification");
 
     let send_no = parse_json_stdout(&sb.run_manage(
@@ -862,30 +938,63 @@ fn grok_management_dispatch_outcomes_and_format_specific_failures() {
         Some("Silent tool run"),
     ));
     let ask_no = send_no["data"]["id"].as_str().unwrap().to_string();
-    sb.append_grok_history(GROK_MAIN_SID, &grok_user_entry(&format!("[pat&mat send {ask_no}] Silent tool run"), 5000));
+    sb.append_grok_history(
+        GROK_MAIN_SID,
+        &grok_user_entry(&format!("[pat&mat send {ask_no}] Silent tool run"), 5000),
+    );
     sb.append_grok_history(GROK_MAIN_SID, &grok_assistant_final_entry("   ", 5200));
-    let res_no = parse_json_stdout(&sb.run_manage(&["manage", "result", &ask_no, "--wait", "5", "--json"], None));
-    assert_eq!(res_no["data"]["auto_result"]["kind"], "no_output", "res_no={res_no}");
+    let res_no = parse_json_stdout(&sb.run_manage(
+        &["manage", "result", &ask_no, "--wait", "5", "--json"],
+        None,
+    ));
+    assert_eq!(
+        res_no["data"]["auto_result"]["kind"], "no_output",
+        "res_no={res_no}"
+    );
 
     let send_fail = parse_json_stdout(&sb.run_manage(
         &["manage", "send", "grok-main", "--json"],
         Some("Trigger error"),
     ));
     let ask_fail = send_fail["data"]["id"].as_str().unwrap().to_string();
-    sb.append_grok_history(GROK_MAIN_SID, &grok_user_entry(&format!("[pat&mat send {ask_fail}] Trigger error"), 6000));
-    sb.append_grok_history(GROK_MAIN_SID, &json!({"type": "error", "error": "upstream_rate_limit"}));
-    let res_fail = parse_json_stdout(&sb.run_manage(&["manage", "result", &ask_fail, "--wait", "5", "--json"], None));
-    assert_eq!(res_fail["data"]["auto_result"]["kind"], "failed", "res_fail={res_fail}");
+    sb.append_grok_history(
+        GROK_MAIN_SID,
+        &grok_user_entry(&format!("[pat&mat send {ask_fail}] Trigger error"), 6000),
+    );
+    sb.append_grok_history(
+        GROK_MAIN_SID,
+        &json!({"type": "error", "error": "upstream_rate_limit"}),
+    );
+    let res_fail = parse_json_stdout(&sb.run_manage(
+        &["manage", "result", &ask_fail, "--wait", "5", "--json"],
+        None,
+    ));
+    assert_eq!(
+        res_fail["data"]["auto_result"]["kind"], "failed",
+        "res_fail={res_fail}"
+    );
 
     let send_intr = parse_json_stdout(&sb.run_manage(
         &["manage", "send", "grok-main", "--json"],
         Some("Cancel me"),
     ));
     let ask_intr = send_intr["data"]["id"].as_str().unwrap().to_string();
-    sb.append_grok_history(GROK_MAIN_SID, &grok_user_entry(&format!("[pat&mat send {ask_intr}] Cancel me"), 7000));
-    sb.append_grok_history(GROK_MAIN_SID, &grok_user_entry("[Request interrupted by user]", 7200));
-    let res_intr = parse_json_stdout(&sb.run_manage(&["manage", "result", &ask_intr, "--wait", "5", "--json"], None));
-    assert_eq!(res_intr["data"]["auto_result"]["kind"], "interrupted", "res_intr={res_intr}");
+    sb.append_grok_history(
+        GROK_MAIN_SID,
+        &grok_user_entry(&format!("[pat&mat send {ask_intr}] Cancel me"), 7000),
+    );
+    sb.append_grok_history(
+        GROK_MAIN_SID,
+        &grok_user_entry("[Request interrupted by user]", 7200),
+    );
+    let res_intr = parse_json_stdout(&sb.run_manage(
+        &["manage", "result", &ask_intr, "--wait", "5", "--json"],
+        None,
+    ));
+    assert_eq!(
+        res_intr["data"]["auto_result"]["kind"], "interrupted",
+        "res_intr={res_intr}"
+    );
 
     // 4. Sanitized failure fixtures -> fail closed (`unmatched`), NEVER backfill stale text!
     // 4a. Same-dir multi-instance ambiguity
@@ -894,14 +1003,25 @@ fn grok_management_dispatch_outcomes_and_format_specific_failures() {
         Some("Ambiguous dir prompt"),
     ));
     let ask_ambig = send_ambig["data"]["id"].as_str().unwrap().to_string();
-    sb.append_grok_history(GROK_AMBIG_A_SID, &grok_user_entry(&format!("[pat&mat send {ask_ambig}] Ambiguous dir prompt"), 8000));
-    sb.append_grok_history(GROK_AMBIG_A_SID, &grok_assistant_final_entry("MUST_NOT_GUESS_AMBIGUOUS", 8100));
+    sb.append_grok_history(
+        GROK_AMBIG_A_SID,
+        &grok_user_entry(
+            &format!("[pat&mat send {ask_ambig}] Ambiguous dir prompt"),
+            8000,
+        ),
+    );
+    sb.append_grok_history(
+        GROK_AMBIG_A_SID,
+        &grok_assistant_final_entry("MUST_NOT_GUESS_AMBIGUOUS", 8100),
+    );
     sb.set_agent_status("w1:p4", "idle");
     wait_until(Duration::from_secs(4), "grok-ambig-a unmatched", || {
-        let d = parse_json_stdout(&sb.run_manage(&["manage", "result", &ask_ambig, "--json"], None));
+        let d =
+            parse_json_stdout(&sb.run_manage(&["manage", "result", &ask_ambig, "--json"], None));
         d["data"]["result_availability"] == "unmatched"
     });
-    let res_ambig = parse_json_stdout(&sb.run_manage(&["manage", "result", &ask_ambig, "--json"], None));
+    let res_ambig =
+        parse_json_stdout(&sb.run_manage(&["manage", "result", &ask_ambig, "--json"], None));
     assert!(res_ambig["data"]["auto_result"].is_null());
 
     // 4b. Truncation below baseline offset
@@ -911,17 +1031,23 @@ fn grok_management_dispatch_outcomes_and_format_specific_failures() {
     ));
     let ask_trunc = send_trunc["data"]["id"].as_str().unwrap().to_string();
     fs::write(
-        sb.grok_session_dir(GROK_TRUNC_SID).join("chat_history.jsonl"),
+        sb.grok_session_dir(GROK_TRUNC_SID)
+            .join("chat_history.jsonl"),
         format!("{}\n", grok_user_entry("tiny", 8500)),
     )
     .unwrap();
     sb.set_agent_status("w1:p6", "idle");
     wait_until(Duration::from_secs(4), "grok-trunc unmatched", || {
-        let d = parse_json_stdout(&sb.run_manage(&["manage", "result", &ask_trunc, "--json"], None));
+        let d =
+            parse_json_stdout(&sb.run_manage(&["manage", "result", &ask_trunc, "--json"], None));
         d["data"]["result_availability"] == "unmatched"
     });
-    let res_trunc = parse_json_stdout(&sb.run_manage(&["manage", "result", &ask_trunc, "--json"], None));
-    assert!(res_trunc["data"]["auto_result"].is_null(), "must never backfill OLD_TRUNC_STALE");
+    let res_trunc =
+        parse_json_stdout(&sb.run_manage(&["manage", "result", &ask_trunc, "--json"], None));
+    assert!(
+        res_trunc["data"]["auto_result"].is_null(),
+        "must never backfill OLD_TRUNC_STALE"
+    );
 
     // 4c. Duplicate trailing assistant entry
     let send_dup = parse_json_stdout(&sb.run_manage(
@@ -929,15 +1055,28 @@ fn grok_management_dispatch_outcomes_and_format_specific_failures() {
         Some("Duplicate tail prompt"),
     ));
     let ask_dup = send_dup["data"]["id"].as_str().unwrap().to_string();
-    sb.append_grok_history(GROK_DUP_SID, &grok_user_entry(&format!("[pat&mat send {ask_dup}] Duplicate tail prompt"), 9000));
-    sb.append_grok_history(GROK_DUP_SID, &grok_assistant_final_entry("Duplicate answer A", 9100));
-    sb.append_grok_history(GROK_DUP_SID, &grok_assistant_final_entry("Duplicate answer B", 9150));
+    sb.append_grok_history(
+        GROK_DUP_SID,
+        &grok_user_entry(
+            &format!("[pat&mat send {ask_dup}] Duplicate tail prompt"),
+            9000,
+        ),
+    );
+    sb.append_grok_history(
+        GROK_DUP_SID,
+        &grok_assistant_final_entry("Duplicate answer A", 9100),
+    );
+    sb.append_grok_history(
+        GROK_DUP_SID,
+        &grok_assistant_final_entry("Duplicate answer B", 9150),
+    );
     sb.set_agent_status("w1:p7", "idle");
     wait_until(Duration::from_secs(4), "grok-dup unmatched", || {
         let d = parse_json_stdout(&sb.run_manage(&["manage", "result", &ask_dup, "--json"], None));
         d["data"]["result_availability"] == "unmatched"
     });
-    let res_dup = parse_json_stdout(&sb.run_manage(&["manage", "result", &ask_dup, "--json"], None));
+    let res_dup =
+        parse_json_stdout(&sb.run_manage(&["manage", "result", &ask_dup, "--json"], None));
     assert!(res_dup["data"]["auto_result"].is_null());
 
     // 4d. Schema / format drift -> unmatched + explicit reply fallback still works!
@@ -946,16 +1085,31 @@ fn grok_management_dispatch_outcomes_and_format_specific_failures() {
         Some("Format drift prompt"),
     ));
     let ask_drift = send_drift["data"]["id"].as_str().unwrap().to_string();
-    sb.append_grok_history(GROK_DRIFT_SID, &grok_user_entry(&format!("[pat&mat send {ask_drift}] Format drift prompt"), 9500));
-    sb.append_grok_history(GROK_DRIFT_SID, &json!({"type": "assistant", "content": [{"v2_binary_blob": [1, 2, 3]}]}));
+    sb.append_grok_history(
+        GROK_DRIFT_SID,
+        &grok_user_entry(
+            &format!("[pat&mat send {ask_drift}] Format drift prompt"),
+            9500,
+        ),
+    );
+    sb.append_grok_history(
+        GROK_DRIFT_SID,
+        &json!({"type": "assistant", "content": [{"v2_binary_blob": [1, 2, 3]}]}),
+    );
     sb.set_agent_status("w1:p8", "idle");
     wait_until(Duration::from_secs(4), "grok-drift unmatched", || {
-        let d = parse_json_stdout(&sb.run_manage(&["manage", "result", &ask_drift, "--json"], None));
+        let d =
+            parse_json_stdout(&sb.run_manage(&["manage", "result", &ask_drift, "--json"], None));
         d["data"]["result_availability"] == "unmatched"
     });
-    let fb = sb.run_peer("w1:p8", &["reply", &ask_drift, "--json"], Some("Explicit fallback reply"));
+    let fb = sb.run_peer(
+        "w1:p8",
+        &["reply", &ask_drift, "--json"],
+        Some("Explicit fallback reply"),
+    );
     assert!(fb.status.success());
-    let after_fb = parse_json_stdout(&sb.run_manage(&["manage", "result", &ask_drift, "--json"], None));
+    let after_fb =
+        parse_json_stdout(&sb.run_manage(&["manage", "result", &ask_drift, "--json"], None));
     assert_eq!(after_fb["data"]["answer"], "answered");
     assert_eq!(after_fb["data"]["reply"]["body"], "Explicit fallback reply");
 }
@@ -1011,14 +1165,23 @@ fn grok_parent_child_continuous_turns_reconciliation_and_notifications() {
     let parent_wait = sb.spawn_peer("w1:p1", &["result", &t1_id, "--wait", "5", "--json"]);
     thread::sleep(Duration::from_millis(120));
 
-    sb.append_grok_history(GROK_CHILD_SID, &grok_user_entry(&format!("[pat&mat ask {t1_id}] Grok Turn 1 task"), 10000));
-    sb.append_grok_history(GROK_CHILD_SID, &grok_assistant_final_entry("Grok Turn 1 output", 10200));
+    sb.append_grok_history(
+        GROK_CHILD_SID,
+        &grok_user_entry(&format!("[pat&mat ask {t1_id}] Grok Turn 1 task"), 10000),
+    );
+    sb.append_grok_history(
+        GROK_CHILD_SID,
+        &grok_assistant_final_entry("Grok Turn 1 output", 10200),
+    );
 
     let t1_res = parse_json_stdout(&parent_wait.wait_with_output().unwrap());
     assert_eq!(t1_res["data"]["turn"], 1);
     assert_eq!(t1_res["data"]["turn_state"], "closed");
     assert_eq!(t1_res["data"]["result_source"], "auto_transcript");
-    assert_eq!(t1_res["data"]["auto_result"]["source"], "grok_chat_history_jsonl");
+    assert_eq!(
+        t1_res["data"]["auto_result"]["source"],
+        "grok_chat_history_jsonl"
+    );
     assert_eq!(t1_res["data"]["auto_result"]["body"], "Grok Turn 1 output");
     assert_eq!(t1_res["data"]["notification_suppressed"], true);
     thread::sleep(Duration::from_millis(180));
@@ -1026,56 +1189,126 @@ fn grok_parent_child_continuous_turns_reconciliation_and_notifications() {
 
     // Turn 2: continuous `ask grok-child`; bystander `manage result` does NOT consume notification!
     sb.set_agent_status(&child_pane, "idle");
-    let t2 = parse_json_stdout(&sb.run_peer("w1:p1", &["ask", "grok-child", "--json"], Some("Grok Turn 2")));
+    let t2 = parse_json_stdout(&sb.run_peer(
+        "w1:p1",
+        &["ask", "grok-child", "--json"],
+        Some("Grok Turn 2"),
+    ));
     assert_eq!(t2["ok"], true, "ask turn 2 failed: {t2}");
     let t2_id = t2["data"]["id"].as_str().unwrap().to_string();
-    sb.append_grok_history(GROK_CHILD_SID, &grok_user_entry(&format!("[pat&mat ask {t2_id}] Grok Turn 2"), 11000));
-    sb.append_grok_history(GROK_CHILD_SID, &grok_assistant_final_entry("Grok Turn 2 output", 11200));
+    sb.append_grok_history(
+        GROK_CHILD_SID,
+        &grok_user_entry(&format!("[pat&mat ask {t2_id}] Grok Turn 2"), 11000),
+    );
+    sb.append_grok_history(
+        GROK_CHILD_SID,
+        &grok_assistant_final_entry("Grok Turn 2 output", 11200),
+    );
 
     let _ = sb.run_manage(&["manage", "tasks", "--json"], None);
-    let bystander = parse_json_stdout(&sb.run_manage(&["manage", "result", &t2_id, "--wait", "5", "--json"], None));
-    assert_eq!(bystander["data"]["auto_result"]["body"], "Grok Turn 2 output");
+    let bystander = parse_json_stdout(
+        &sb.run_manage(&["manage", "result", &t2_id, "--wait", "5", "--json"], None),
+    );
+    assert_eq!(
+        bystander["data"]["auto_result"]["body"],
+        "Grok Turn 2 output"
+    );
     assert!(bystander["data"]["notification_suppressed"].is_null());
-    wait_until(Duration::from_secs(4), "parent receives Turn 2 push", || {
-        sb.count_deliveries_to("w1:p1", &t2_id) == 1
-    });
+    wait_until(
+        Duration::from_secs(4),
+        "parent receives Turn 2 push",
+        || sb.count_deliveries_to("w1:p1", &t2_id) == 1,
+    );
 
     // Turn 3: clarification notifies initiator even if pulled!
-    let t3 = parse_json_stdout(&sb.run_peer("w1:p1", &["ask", "grok-child", "--json"], Some("Grok Turn 3")));
+    let t3 = parse_json_stdout(&sb.run_peer(
+        "w1:p1",
+        &["ask", "grok-child", "--json"],
+        Some("Grok Turn 3"),
+    ));
     let t3_id = t3["data"]["id"].as_str().unwrap().to_string();
-    sb.append_grok_history(GROK_CHILD_SID, &grok_user_entry(&format!("[pat&mat ask {t3_id}] Grok Turn 3"), 12000));
-    sb.append_grok_history(GROK_CHILD_SID, &grok_assistant_final_entry("Should I modify schema v2 or keep v1?", 12200));
-    let t3_res = parse_json_stdout(&sb.run_peer("w1:p1", &["result", &t3_id, "--wait", "5", "--json"], None));
+    sb.append_grok_history(
+        GROK_CHILD_SID,
+        &grok_user_entry(&format!("[pat&mat ask {t3_id}] Grok Turn 3"), 12000),
+    );
+    sb.append_grok_history(
+        GROK_CHILD_SID,
+        &grok_assistant_final_entry("Should I modify schema v2 or keep v1?", 12200),
+    );
+    let t3_res = parse_json_stdout(&sb.run_peer(
+        "w1:p1",
+        &["result", &t3_id, "--wait", "5", "--json"],
+        None,
+    ));
     assert_eq!(t3_res["data"]["turn"], 3);
     assert_eq!(t3_res["data"]["result_availability"], "clarification");
-    wait_until(Duration::from_secs(4), "parent receives Turn 3 clarification push", || {
-        sb.count_deliveries_to("w1:p1", &t3_id) == 1
-    });
+    wait_until(
+        Duration::from_secs(4),
+        "parent receives Turn 3 clarification push",
+        || sb.count_deliveries_to("w1:p1", &t3_id) == 1,
+    );
 
     // Turn 4: auto-result FIRST, open Turn 5, then late explicit correction on Turn 4 ->
     // supersedes Turn 4 with discrepancy trace and NEVER harms Turn 5!
-    let t4 = parse_json_stdout(&sb.run_peer("w1:p1", &["ask", "grok-child", "--json"], Some("Grok Turn 4")));
+    let t4 = parse_json_stdout(&sb.run_peer(
+        "w1:p1",
+        &["ask", "grok-child", "--json"],
+        Some("Grok Turn 4"),
+    ));
     let t4_id = t4["data"]["id"].as_str().unwrap().to_string();
-    sb.append_grok_history(GROK_CHILD_SID, &grok_user_entry(&format!("[pat&mat ask {t4_id}] Grok Turn 4"), 13000));
-    sb.append_grok_history(GROK_CHILD_SID, &grok_assistant_final_entry("Grok Turn 4 auto draft", 13200));
-    let t4_auto = parse_json_stdout(&sb.run_peer("w1:p1", &["result", &t4_id, "--wait", "5", "--json"], None));
+    sb.append_grok_history(
+        GROK_CHILD_SID,
+        &grok_user_entry(&format!("[pat&mat ask {t4_id}] Grok Turn 4"), 13000),
+    );
+    sb.append_grok_history(
+        GROK_CHILD_SID,
+        &grok_assistant_final_entry("Grok Turn 4 auto draft", 13200),
+    );
+    let t4_auto = parse_json_stdout(&sb.run_peer(
+        "w1:p1",
+        &["result", &t4_id, "--wait", "5", "--json"],
+        None,
+    ));
     assert_eq!(t4_auto["data"]["turn"], 4);
     assert_eq!(t4_auto["data"]["turn_state"], "closed");
 
-    let t5 = parse_json_stdout(&sb.run_peer("w1:p1", &["ask", "grok-child", "--json"], Some("Grok Turn 5")));
+    let t5 = parse_json_stdout(&sb.run_peer(
+        "w1:p1",
+        &["ask", "grok-child", "--json"],
+        Some("Grok Turn 5"),
+    ));
     assert_eq!(t5["data"]["turn"], 5);
     let t5_id = t5["data"]["id"].as_str().unwrap().to_string();
     sb.set_agent_status(&child_pane, "working");
 
     // Late explicit correction on Turn 4!
-    let late4 = sb.run_peer(&child_pane, &["reply", &t4_id, "--json"], Some("Grok Turn 4 authoritative correction"));
+    let late4 = sb.run_peer(
+        &child_pane,
+        &["reply", &t4_id, "--json"],
+        Some("Grok Turn 4 authoritative correction"),
+    );
     assert!(late4.status.success());
     let t4_after = parse_json_stdout(&sb.run_peer("w1:p1", &["result", &t4_id, "--json"], None));
-    assert_eq!(t4_after["data"]["result_source"], "explicit_reply_corrected");
-    assert_eq!(t4_after["data"]["reply"]["body"], "Grok Turn 4 authoritative correction");
-    assert_eq!(t4_after["data"]["auto_result"]["body"], "Grok Turn 4 auto draft");
+    assert_eq!(
+        t4_after["data"]["result_source"],
+        "explicit_reply_corrected"
+    );
+    assert_eq!(
+        t4_after["data"]["reply"]["body"],
+        "Grok Turn 4 authoritative correction"
+    );
+    assert_eq!(
+        t4_after["data"]["auto_result"]["body"],
+        "Grok Turn 4 auto draft"
+    );
     assert_eq!(t4_after["data"]["discrepancy"]["detected"], true);
-    assert_eq!(t4_after["data"]["discrepancy"]["revisions"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        t4_after["data"]["discrepancy"]["revisions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
 
     // Turn 5 must remain active!
     let t5_mid = parse_json_stdout(&sb.run_peer("w1:p1", &["result", &t5_id, "--json"], None));
@@ -1083,18 +1316,45 @@ fn grok_parent_child_continuous_turns_reconciliation_and_notifications() {
     assert_eq!(t5_mid["data"]["turn_state"], "active");
 
     // Reverse arrival order on Turn 5: explicit FIRST, then differing transcript tail!
-    assert!(sb.run_peer(&child_pane, &["reply", &t5_id, "--json"], Some("Grok Turn 5 explicit first")).status.success());
-    sb.append_grok_history(GROK_CHILD_SID, &grok_user_entry(&format!("[pat&mat ask {t5_id}] Grok Turn 5"), 14000));
-    sb.append_grok_history(GROK_CHILD_SID, &grok_assistant_final_entry("Grok Turn 5 late differing auto", 14200));
-    wait_until(Duration::from_secs(4), "Turn 5 late differing auto observed", || {
-        let d = parse_json_stdout(&sb.run_peer("w1:p1", &["result", &t5_id, "--json"], None));
-        d["data"]["auto_result"]["body"] == "Grok Turn 5 late differing auto"
-    });
+    assert!(
+        sb.run_peer(
+            &child_pane,
+            &["reply", &t5_id, "--json"],
+            Some("Grok Turn 5 explicit first")
+        )
+        .status
+        .success()
+    );
+    sb.append_grok_history(
+        GROK_CHILD_SID,
+        &grok_user_entry(&format!("[pat&mat ask {t5_id}] Grok Turn 5"), 14000),
+    );
+    sb.append_grok_history(
+        GROK_CHILD_SID,
+        &grok_assistant_final_entry("Grok Turn 5 late differing auto", 14200),
+    );
+    wait_until(
+        Duration::from_secs(4),
+        "Turn 5 late differing auto observed",
+        || {
+            let d = parse_json_stdout(&sb.run_peer("w1:p1", &["result", &t5_id, "--json"], None));
+            d["data"]["auto_result"]["body"] == "Grok Turn 5 late differing auto"
+        },
+    );
     let t5_final = parse_json_stdout(&sb.run_peer("w1:p1", &["result", &t5_id, "--json"], None));
     assert_eq!(t5_final["data"]["result_source"], "explicit_reply");
-    assert_eq!(t5_final["data"]["reply"]["body"], "Grok Turn 5 explicit first");
+    assert_eq!(
+        t5_final["data"]["reply"]["body"],
+        "Grok Turn 5 explicit first"
+    );
     assert_eq!(t5_final["data"]["discrepancy"]["detected"], true);
-    assert_eq!(t5_final["data"]["discrepancy"]["revisions"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        t5_final["data"]["discrepancy"]["revisions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
 }
 
 // ============================================================================
@@ -1844,16 +2104,28 @@ fn dsh_formal_dual_role_herdr_and_hc_full_lifecycle_acp_only() {
             ],
             None,
         ));
-        assert_eq!(started["ok"], true, "start_agent dsh on {host} failed: {started}");
+        assert_eq!(
+            started["ok"], true,
+            "start_agent dsh on {host} failed: {started}"
+        );
         let main_pane = started["data"]["pane_id"].as_str().unwrap().to_string();
         let main_inst = started["data"]["instance_id"].as_str().unwrap().to_string();
-        let first_ask = started["data"]["initial_ask_id"].as_str().unwrap().to_string();
+        let first_ask = started["data"]["initial_ask_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
 
         // Turn 1 auto-result via ACP stream!
         let r1 = sb.wait_manage_result(&first_ask);
         assert_eq!(r1["data"]["answer"], "answered", "host={host} r1={r1}");
-        assert_eq!(r1["data"]["result_source"], "auto_transcript", "host={host} r1={r1}");
-        assert_eq!(r1["data"]["auto_result"]["kind"], "final_answer", "host={host} r1={r1}");
+        assert_eq!(
+            r1["data"]["result_source"], "auto_transcript",
+            "host={host} r1={r1}"
+        );
+        assert_eq!(
+            r1["data"]["auto_result"]["kind"], "final_answer",
+            "host={host} r1={r1}"
+        );
         assert_eq!(r1["data"]["auto_result"]["source"], "dsh_acp_events");
         assert_eq!(r1["data"]["auto_result"]["body"], "formal main turn 1");
 
@@ -1883,7 +2155,10 @@ fn dsh_formal_dual_role_herdr_and_hc_full_lifecycle_acp_only() {
             Some("DIRECTIVE:CLARIFY Which branch should I audit?"),
         ));
         let clar_res = sb.wait_manage_result(clar["data"]["id"].as_str().unwrap());
-        assert_eq!(clar_res["data"]["auto_result"]["kind"], "clarification", "host={host} clar={clar_res}");
+        assert_eq!(
+            clar_res["data"]["auto_result"]["kind"], "clarification",
+            "host={host} clar={clar_res}"
+        );
 
         let no_out = parse_json_stdout(&sb.run_manage(
             &["manage", "send", &renamed_name, "--json"],
@@ -1891,9 +2166,16 @@ fn dsh_formal_dual_role_herdr_and_hc_full_lifecycle_acp_only() {
         ));
         let (no_out_proc, no_out_res) =
             sb.wait_manage_result_raw(no_out["data"]["id"].as_str().unwrap());
-        assert_eq!(no_out_proc.status.code(), Some(14), "host={host} no_out={no_out_res}");
+        assert_eq!(
+            no_out_proc.status.code(),
+            Some(14),
+            "host={host} no_out={no_out_res}"
+        );
         assert_eq!(no_out_res["data"]["result_availability"], "no_output");
-        assert_eq!(no_out_res["data"]["auto_result"]["kind"], "no_output", "host={host} no_out={no_out_res}");
+        assert_eq!(
+            no_out_res["data"]["auto_result"]["kind"], "no_output",
+            "host={host} no_out={no_out_res}"
+        );
 
         let fail_turn = parse_json_stdout(&sb.run_manage(
             &["manage", "send", &renamed_name, "--json"],
@@ -1901,19 +2183,32 @@ fn dsh_formal_dual_role_herdr_and_hc_full_lifecycle_acp_only() {
         ));
         let (fail_proc, fail_res) =
             sb.wait_manage_result_raw(fail_turn["data"]["id"].as_str().unwrap());
-        assert_eq!(fail_proc.status.code(), Some(14), "host={host} fail={fail_res}");
+        assert_eq!(
+            fail_proc.status.code(),
+            Some(14),
+            "host={host} fail={fail_res}"
+        );
         assert_eq!(fail_res["data"]["result_availability"], "failed");
-        assert_eq!(fail_res["data"]["auto_result"]["kind"], "failed", "host={host} fail={fail_res}");
+        assert_eq!(
+            fail_res["data"]["auto_result"]["kind"], "failed",
+            "host={host} fail={fail_res}"
+        );
 
         // Explicit `manage ask` (`ask_agent`) completed by real nested MCP `reply` from inside `dsh`!
         let exp_ask = parse_json_stdout(&sb.run_manage(
             &["manage", "ask", &renamed_name, "--json"],
             Some("DIRECTIVE:REPLY"),
         ));
-        assert_eq!(exp_ask["ok"], true, "manage ask dsh on {host} failed: {exp_ask}");
+        assert_eq!(
+            exp_ask["ok"], true,
+            "manage ask dsh on {host} failed: {exp_ask}"
+        );
         let exp_ask_id = exp_ask["data"]["id"].as_str().unwrap().to_string();
         let exp_res = sb.wait_manage_result(&exp_ask_id);
-        assert_eq!(exp_res["data"]["result_source"], "explicit_reply", "host={host} exp={exp_res}");
+        assert_eq!(
+            exp_res["data"]["result_source"], "explicit_reply",
+            "host={host} exp={exp_res}"
+        );
         assert!(
             exp_res["data"]["reply"]["body"]
                 .as_str()
@@ -1934,7 +2229,9 @@ fn dsh_formal_dual_role_herdr_and_hc_full_lifecycle_acp_only() {
             Duration::from_secs(6),
             &format!("main dsh on {host} enters ACP approval block"),
             || {
-                let pk = parse_json_stdout(&sb.run_manage(&["manage", "peek", &renamed_name, "--json"], None));
+                let pk = parse_json_stdout(
+                    &sb.run_manage(&["manage", "peek", &renamed_name, "--json"], None),
+                );
                 if pk["ok"] == true && pk["data"]["host_status"] == "blocked" {
                     if let Some(pid) = pk["data"]["blocking"]["prompt_id"].as_str() {
                         main_prompt_id = pid.to_string();
@@ -1944,8 +2241,12 @@ fn dsh_formal_dual_role_herdr_and_hc_full_lifecycle_acp_only() {
                 false
             },
         );
-        let still_pend = parse_json_stdout(&sb.run_manage(&["manage", "result", &perm_ask, "--json"], None));
-        assert_eq!(still_pend["data"]["answer"], "pending", "approval must NEVER auto-approve!");
+        let still_pend =
+            parse_json_stdout(&sb.run_manage(&["manage", "result", &perm_ask, "--json"], None));
+        assert_eq!(
+            still_pend["data"]["answer"], "pending",
+            "approval must NEVER auto-approve!"
+        );
 
         let ans_main = parse_json_stdout(&sb.run_manage(
             &[
@@ -1960,9 +2261,15 @@ fn dsh_formal_dual_role_herdr_and_hc_full_lifecycle_acp_only() {
             ],
             None,
         ));
-        assert_eq!(ans_main["ok"], true, "manage answer dsh on {host} failed: {ans_main}");
+        assert_eq!(
+            ans_main["ok"], true,
+            "manage answer dsh on {host} failed: {ans_main}"
+        );
         let perm_done = sb.wait_manage_result(&perm_ask);
-        assert_eq!(perm_done["data"]["auto_result"]["kind"], "final_answer", "perm_done={perm_done}");
+        assert_eq!(
+            perm_done["data"]["auto_result"]["kind"], "final_answer",
+            "perm_done={perm_done}"
+        );
         assert!(
             perm_done["data"]["auto_result"]["body"]
                 .as_str()
@@ -1981,15 +2288,19 @@ fn dsh_formal_dual_role_herdr_and_hc_full_lifecycle_acp_only() {
             Duration::from_secs(5),
             &format!("main dsh on {host} working on SLOW turn"),
             || {
-                let pk = parse_json_stdout(&sb.run_manage(&["manage", "peek", &renamed_name, "--json"], None));
+                let pk = parse_json_stdout(
+                    &sb.run_manage(&["manage", "peek", &renamed_name, "--json"], None),
+                );
                 pk["data"]["host_status"] == "working"
             },
         );
-        let intr = parse_json_stdout(&sb.run_manage(
-            &["manage", "interrupt", &renamed_name, "--json"],
-            None,
-        ));
-        assert_eq!(intr["ok"], true, "manage interrupt dsh on {host} failed: {intr}");
+        let intr = parse_json_stdout(
+            &sb.run_manage(&["manage", "interrupt", &renamed_name, "--json"], None),
+        );
+        assert_eq!(
+            intr["ok"], true,
+            "manage interrupt dsh on {host} failed: {intr}"
+        );
         assert_eq!(intr["data"]["stop_status"], "interrupted");
         assert_eq!(intr["data"]["session_preserved"], true);
 
@@ -1999,7 +2310,10 @@ fn dsh_formal_dual_role_herdr_and_hc_full_lifecycle_acp_only() {
             Some("DIRECTIVE:ANSWER survived interrupt"),
         ));
         let after_intr_res = sb.wait_manage_result(after_intr["data"]["id"].as_str().unwrap());
-        assert_eq!(after_intr_res["data"]["auto_result"]["body"], "survived interrupt");
+        assert_eq!(
+            after_intr_res["data"]["auto_result"]["body"],
+            "survived interrupt"
+        );
 
         // ------------------------------------------------------------------
         // B. Managed Sub-Agent via formal parent `spawn dsh`
@@ -2034,17 +2348,26 @@ fn dsh_formal_dual_role_herdr_and_hc_full_lifecycle_acp_only() {
             String::from_utf8_lossy(&sp_out.stderr)
         );
         let sp_doc = parse_json_stdout(&sp_out);
-        let sub_ask1 = sp_doc["data"]["initial_ask_id"].as_str().unwrap().to_string();
+        let sub_ask1 = sp_doc["data"]["initial_ask_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
         let sub_r1 = sb.wait_manage_result(&sub_ask1);
         assert_eq!(sub_r1["data"]["result_source"], "auto_transcript");
-        assert_eq!(sub_r1["data"]["auto_result"]["body"], "formal subagent turn 1");
+        assert_eq!(
+            sub_r1["data"]["auto_result"]["body"],
+            "formal subagent turn 1"
+        );
 
         // Sub-agent approval block via parent `peek` + parent `answer` (strictly ACP)!
         let sub_perm = parse_json_stdout(&run_parent(
             &["ask", &sub_name, "--json"],
             Some("DIRECTIVE:PERMISSION ANSWER=approved sub tool"),
         ));
-        assert_eq!(sub_perm["ok"], true, "ask dsh sub on {host} failed: {sub_perm}");
+        assert_eq!(
+            sub_perm["ok"], true,
+            "ask dsh sub on {host} failed: {sub_perm}"
+        );
         let sub_perm_ask = sub_perm["data"]["id"].as_str().unwrap().to_string();
         let mut sub_prompt_id = String::new();
         wait_until(
@@ -2073,7 +2396,10 @@ fn dsh_formal_dual_role_herdr_and_hc_full_lifecycle_acp_only() {
             ],
             None,
         ));
-        assert_eq!(sub_ans["ok"], true, "parent answer dsh on {host} failed: {sub_ans}");
+        assert_eq!(
+            sub_ans["ok"], true,
+            "parent answer dsh on {host} failed: {sub_ans}"
+        );
         let sub_perm_done = sb.wait_manage_result(&sub_perm_ask);
         assert_eq!(sub_perm_done["data"]["auto_result"]["kind"], "final_answer");
 
@@ -2101,7 +2427,10 @@ fn dsh_formal_dual_role_herdr_and_hc_full_lifecycle_acp_only() {
             "dsh working steer must truthfully report unsupported: {steer_busy_doc}"
         );
         let sub_stop = parse_json_stdout(&run_parent(&["stop", &sub_name, "--json"], None));
-        assert_eq!(sub_stop["ok"], true, "stop dsh sub on {host} failed: {sub_stop}");
+        assert_eq!(
+            sub_stop["ok"], true,
+            "stop dsh sub on {host} failed: {sub_stop}"
+        );
         assert_eq!(sub_stop["data"]["stop_status"], "interrupted");
         assert_eq!(sub_stop["data"]["turn_state"], "closed");
         assert_eq!(sub_stop["data"]["terminal_outcome"], "interrupted");
@@ -2117,7 +2446,8 @@ fn dsh_formal_dual_role_herdr_and_hc_full_lifecycle_acp_only() {
             Duration::from_secs(6),
             &format!("sub dsh on {host} enters idle/awaiting_reply"),
             || {
-                let res = parse_json_stdout(&run_parent(&["result", &wait_steer_ask, "--json"], None));
+                let res =
+                    parse_json_stdout(&run_parent(&["result", &wait_steer_ask, "--json"], None));
                 res["data"]["turn_state"] == "awaiting_reply"
             },
         );
@@ -2125,23 +2455,28 @@ fn dsh_formal_dual_role_herdr_and_hc_full_lifecycle_acp_only() {
             &["steer", &sub_name, "--json"],
             Some("STEER_REPLY:steered via ACP cleanly"),
         ));
-        assert_eq!(steer_ok["ok"], true, "steer awaiting_reply dsh on {host} failed: {steer_ok}");
+        assert_eq!(
+            steer_ok["ok"], true,
+            "steer awaiting_reply dsh on {host} failed: {steer_ok}"
+        );
         assert_eq!(steer_ok["data"]["steer_status"], "injected");
         let mut steered_res = Value::Null;
         wait_until(
             Duration::from_secs(6),
             &format!("steered dsh sub on {host} delivers explicit reply"),
             || {
-                let d = parse_json_stdout(&sb.run_manage(
-                    &["manage", "result", &wait_steer_ask, "--json"],
-                    None,
-                ));
+                let d = parse_json_stdout(
+                    &sb.run_manage(&["manage", "result", &wait_steer_ask, "--json"], None),
+                );
                 let ok = d["data"]["answer"] == "answered";
                 steered_res = d;
                 ok
             },
         );
-        assert_eq!(steered_res["data"]["reply"]["body"], "steered via ACP cleanly");
+        assert_eq!(
+            steered_res["data"]["reply"]["body"],
+            "steered via ACP cleanly"
+        );
 
         // Verified `dismiss` cleanly closes the sub-agent!
         let dis = parse_json_stdout(&run_parent(&["dismiss", &sub_name, "--json"], None));
@@ -2194,7 +2529,10 @@ fn dsh_formal_dual_role_herdr_and_hc_full_lifecycle_acp_only() {
     );
     let dsh_homes_dir = sb.state_dir.join("dsh-homes");
     assert!(dsh_homes_dir.is_dir());
-    assert_eq!(fs::metadata(&dsh_homes_dir).unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(
+        fs::metadata(&dsh_homes_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
     for (p, v) in sb.exec_handle_files() {
         assert!(
             !v.to_string().contains(DSH_SECRET_CANARY),
@@ -2228,8 +2566,20 @@ fn dsh_cross_restart_reattach_completed_blocked_and_continuity_gaps_herdr_and_hc
     // ------------------------------------------------------------------
     let m_herdr = parse_json_stdout(&sb.run_manage(
         &[
-            "manage", "start", "--host", "herdr", "--session", "main", "--kind", "dsh",
-            "--cwd", sb.work.to_str().unwrap(), "--full-name", "main-herdr", "--no-prompt", "--json",
+            "manage",
+            "start",
+            "--host",
+            "herdr",
+            "--session",
+            "main",
+            "--kind",
+            "dsh",
+            "--cwd",
+            sb.work.to_str().unwrap(),
+            "--full-name",
+            "main-herdr",
+            "--no-prompt",
+            "--json",
         ],
         None,
     ));
@@ -2238,17 +2588,38 @@ fn dsh_cross_restart_reattach_completed_blocked_and_continuity_gaps_herdr_and_hc
 
     let s_hc = parse_json_stdout(&sb.run_hc_parent(
         &[
-            "spawn", "dsh", "--cwd", sb.work.to_str().unwrap(), "--full-name", "sub-hc", "--json",
+            "spawn",
+            "dsh",
+            "--cwd",
+            sb.work.to_str().unwrap(),
+            "--full-name",
+            "sub-hc",
+            "--json",
         ],
         None,
     ));
     assert_eq!(s_hc["ok"], true, "spawn sub-hc failed: {s_hc}");
-    let s_hc_inst = s_hc["data"]["child_instance_id"].as_str().unwrap().to_string();
+    let s_hc_inst = s_hc["data"]["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let m_hc = parse_json_stdout(&sb.run_manage(
         &[
-            "manage", "start", "--host", "hc", "--session", "app", "--kind", "dsh",
-            "--cwd", sb.work.to_str().unwrap(), "--full-name", "main-hc", "--no-prompt", "--json",
+            "manage",
+            "start",
+            "--host",
+            "hc",
+            "--session",
+            "app",
+            "--kind",
+            "dsh",
+            "--cwd",
+            sb.work.to_str().unwrap(),
+            "--full-name",
+            "main-hc",
+            "--no-prompt",
+            "--json",
         ],
         None,
     ));
@@ -2257,12 +2628,21 @@ fn dsh_cross_restart_reattach_completed_blocked_and_continuity_gaps_herdr_and_hc
 
     let s_herdr = parse_json_stdout(&sb.run_herdr_parent(
         &[
-            "spawn", "dsh", "--cwd", sb.work.to_str().unwrap(), "--full-name", "sub-herdr", "--json",
+            "spawn",
+            "dsh",
+            "--cwd",
+            sb.work.to_str().unwrap(),
+            "--full-name",
+            "sub-herdr",
+            "--json",
         ],
         None,
     ));
     assert_eq!(s_herdr["ok"], true, "spawn sub-herdr failed: {s_herdr}");
-    let s_herdr_inst = s_herdr["data"]["child_instance_id"].as_str().unwrap().to_string();
+    let s_herdr_inst = s_herdr["data"]["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let find_handle = |inst_id: &str| -> (PathBuf, Value) {
         sb.exec_handle_files()
@@ -2276,10 +2656,30 @@ fn dsh_cross_restart_reattach_completed_blocked_and_continuity_gaps_herdr_and_hc
     let (_, h_s_herdr) = find_handle(&s_herdr_inst);
 
     let orig_pids = [
-        ("main-herdr", h_m_herdr["exec_pid"].as_u64().unwrap() as u32, h_m_herdr["wrapper_pid"].as_u64().unwrap() as u32, h_m_herdr["acp_session_id"].as_str().unwrap().to_string()),
-        ("sub-hc",     h_s_hc["exec_pid"].as_u64().unwrap() as u32,    h_s_hc["wrapper_pid"].as_u64().unwrap() as u32,    h_s_hc["acp_session_id"].as_str().unwrap().to_string()),
-        ("main-hc",    h_m_hc["exec_pid"].as_u64().unwrap() as u32,    h_m_hc["wrapper_pid"].as_u64().unwrap() as u32,    h_m_hc["acp_session_id"].as_str().unwrap().to_string()),
-        ("sub-herdr",  h_s_herdr["exec_pid"].as_u64().unwrap() as u32, h_s_herdr["wrapper_pid"].as_u64().unwrap() as u32, h_s_herdr["acp_session_id"].as_str().unwrap().to_string()),
+        (
+            "main-herdr",
+            h_m_herdr["exec_pid"].as_u64().unwrap() as u32,
+            h_m_herdr["wrapper_pid"].as_u64().unwrap() as u32,
+            h_m_herdr["acp_session_id"].as_str().unwrap().to_string(),
+        ),
+        (
+            "sub-hc",
+            h_s_hc["exec_pid"].as_u64().unwrap() as u32,
+            h_s_hc["wrapper_pid"].as_u64().unwrap() as u32,
+            h_s_hc["acp_session_id"].as_str().unwrap().to_string(),
+        ),
+        (
+            "main-hc",
+            h_m_hc["exec_pid"].as_u64().unwrap() as u32,
+            h_m_hc["wrapper_pid"].as_u64().unwrap() as u32,
+            h_m_hc["acp_session_id"].as_str().unwrap().to_string(),
+        ),
+        (
+            "sub-herdr",
+            h_s_herdr["exec_pid"].as_u64().unwrap() as u32,
+            h_s_herdr["wrapper_pid"].as_u64().unwrap() as u32,
+            h_s_herdr["acp_session_id"].as_str().unwrap().to_string(),
+        ),
     ];
 
     // ------------------------------------------------------------------
@@ -2292,31 +2692,59 @@ fn dsh_cross_restart_reattach_completed_blocked_and_continuity_gaps_herdr_and_hc
 
     let ask_m_herdr = parse_json_stdout(&sb.run_manage(
         &["manage", "send", "main-herdr", "--json"],
-        Some(&format!("DIRECTIVE:WAIT_FILE {} completed herdr main while detached", gate_m_herdr.display())),
-    ))["data"]["id"].as_str().unwrap().to_string();
+        Some(&format!(
+            "DIRECTIVE:WAIT_FILE {} completed herdr main while detached",
+            gate_m_herdr.display()
+        )),
+    ))["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let ask_s_hc = parse_json_stdout(&sb.run_hc_parent(
         &["ask", "sub-hc", "--json"],
-        Some(&format!("DIRECTIVE:WAIT_FILE {} completed hc sub while detached", gate_s_hc.display())),
-    ))["data"]["id"].as_str().unwrap().to_string();
+        Some(&format!(
+            "DIRECTIVE:WAIT_FILE {} completed hc sub while detached",
+            gate_s_hc.display()
+        )),
+    ))["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let ask_m_hc = parse_json_stdout(&sb.run_manage(
         &["manage", "send", "main-hc", "--json"],
-        Some(&format!("DIRECTIVE:WAIT_FILE_PERMISSION {} unblocked hc main after restart", gate_m_hc.display())),
-    ))["data"]["id"].as_str().unwrap().to_string();
+        Some(&format!(
+            "DIRECTIVE:WAIT_FILE_PERMISSION {} unblocked hc main after restart",
+            gate_m_hc.display()
+        )),
+    ))["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let ask_s_herdr = parse_json_stdout(&sb.run_herdr_parent(
         &["ask", "sub-herdr", "--json"],
-        Some(&format!("DIRECTIVE:WAIT_FILE_PERMISSION {} unblocked herdr sub after restart", gate_s_herdr.display())),
-    ))["data"]["id"].as_str().unwrap().to_string();
+        Some(&format!(
+            "DIRECTIVE:WAIT_FILE_PERMISSION {} unblocked herdr sub after restart",
+            gate_s_herdr.display()
+        )),
+    ))["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
-    wait_until(Duration::from_secs(6), "all 4 prompts received before stop", || {
-        sb.acp_events()
-            .iter()
-            .filter(|e| e["event"] == "prompt_received")
-            .count()
-            >= 4
-    });
+    wait_until(
+        Duration::from_secs(6),
+        "all 4 prompts received before stop",
+        || {
+            sb.acp_events()
+                .iter()
+                .filter(|e| e["event"] == "prompt_received")
+                .count()
+                >= 4
+        },
+    );
 
     // Manual `patmat daemon stop`!
     let stop_doc = sb.stop_daemon_gracefully();
@@ -2324,8 +2752,14 @@ fn dsh_cross_restart_reattach_completed_blocked_and_continuity_gaps_herdr_and_hc
 
     // ALL 4 original `dsh_pid` & `wrapper_pid` processes MUST survive Daemon stop!
     for (label, dsh_pid, wrap_pid, _) in &orig_pids {
-        assert!(is_pid_alive(*dsh_pid), "{label} dsh_pid={dsh_pid} died on daemon stop!");
-        assert!(is_pid_alive(*wrap_pid), "{label} wrapper_pid={wrap_pid} died on daemon stop!");
+        assert!(
+            is_pid_alive(*dsh_pid),
+            "{label} dsh_pid={dsh_pid} died on daemon stop!"
+        );
+        assert!(
+            is_pid_alive(*wrap_pid),
+            "{label} wrapper_pid={wrap_pid} died on daemon stop!"
+        );
     }
 
     // Trigger all 4 gates WHILE DAEMON IS COMPLETELY STOPPED!
@@ -2355,60 +2789,131 @@ fn dsh_cross_restart_reattach_completed_blocked_and_continuity_gaps_herdr_and_hc
             .unwrap_or_else(|| panic!("missing reattach decision for {inst_id}: {decisions:?}"))
     };
     assert_eq!(find_dec(&m_herdr_inst)["outcome"], "reattached");
-    assert_eq!(find_dec(&m_herdr_inst)["task_status"], "completed_while_detached");
+    assert_eq!(
+        find_dec(&m_herdr_inst)["task_status"],
+        "completed_while_detached"
+    );
     assert_eq!(find_dec(&s_hc_inst)["outcome"], "reattached");
-    assert_eq!(find_dec(&s_hc_inst)["task_status"], "completed_while_detached");
+    assert_eq!(
+        find_dec(&s_hc_inst)["task_status"],
+        "completed_while_detached"
+    );
     assert_eq!(find_dec(&m_hc_inst)["outcome"], "reattached");
-    assert_eq!(find_dec(&m_hc_inst)["task_status"], "blocked_while_detached");
+    assert_eq!(
+        find_dec(&m_hc_inst)["task_status"],
+        "blocked_while_detached"
+    );
     assert_eq!(find_dec(&s_herdr_inst)["outcome"], "reattached");
-    assert_eq!(find_dec(&s_herdr_inst)["task_status"], "blocked_while_detached");
+    assert_eq!(
+        find_dec(&s_herdr_inst)["task_status"],
+        "blocked_while_detached"
+    );
 
     // 3a. `CompletedWhileDetached` results collected immediately without re-dispatch!
     let res_m_herdr = sb.wait_manage_result(&ask_m_herdr);
-    assert_eq!(res_m_herdr["data"]["auto_result"]["body"], "completed herdr main while detached");
+    assert_eq!(
+        res_m_herdr["data"]["auto_result"]["body"],
+        "completed herdr main while detached"
+    );
     let res_s_hc = sb.wait_manage_result(&ask_s_hc);
-    assert_eq!(res_s_hc["data"]["auto_result"]["body"], "completed hc sub while detached");
+    assert_eq!(
+        res_s_hc["data"]["auto_result"]["body"],
+        "completed hc sub while detached"
+    );
 
     // 3b. `BlockedWhileDetached` stays pending (NEVER auto-approved!), then authorized
     //     `manage answer` (for `main-hc`) and parent `answer` (for `sub-herdr`) unblock them!
-    let pend_m_hc = parse_json_stdout(&sb.run_manage(&["manage", "result", &ask_m_hc, "--json"], None));
+    let pend_m_hc =
+        parse_json_stdout(&sb.run_manage(&["manage", "result", &ask_m_hc, "--json"], None));
     assert_eq!(pend_m_hc["data"]["answer"], "pending");
-    let pend_s_herdr = parse_json_stdout(&sb.run_manage(&["manage", "result", &ask_s_herdr, "--json"], None));
+    let pend_s_herdr =
+        parse_json_stdout(&sb.run_manage(&["manage", "result", &ask_s_herdr, "--json"], None));
     assert_eq!(pend_s_herdr["data"]["answer"], "pending");
 
     let pk_m_hc = parse_json_stdout(&sb.run_manage(&["manage", "peek", "main-hc", "--json"], None));
-    assert_eq!(pk_m_hc["data"]["host_status"], "blocked", "main-hc peek: {pk_m_hc}");
-    let pid_m_hc = pk_m_hc["data"]["blocking"]["prompt_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        pk_m_hc["data"]["host_status"], "blocked",
+        "main-hc peek: {pk_m_hc}"
+    );
+    let pid_m_hc = pk_m_hc["data"]["blocking"]["prompt_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let ans_m_hc = parse_json_stdout(&sb.run_manage(
-        &["manage", "answer", "main-hc", "--prompt-id", &pid_m_hc, "--choice", "yes", "--json"],
+        &[
+            "manage",
+            "answer",
+            "main-hc",
+            "--prompt-id",
+            &pid_m_hc,
+            "--choice",
+            "yes",
+            "--json",
+        ],
         None,
     ));
-    assert_eq!(ans_m_hc["ok"], true, "manage answer main-hc after restart failed: {ans_m_hc}");
+    assert_eq!(
+        ans_m_hc["ok"], true,
+        "manage answer main-hc after restart failed: {ans_m_hc}"
+    );
     let res_m_hc = sb.wait_manage_result(&ask_m_hc);
-    assert_eq!(res_m_hc["data"]["auto_result"]["body"], "unblocked hc main after restart");
+    assert_eq!(
+        res_m_hc["data"]["auto_result"]["body"],
+        "unblocked hc main after restart"
+    );
 
-    let pk_s_herdr = parse_json_stdout(&sb.run_herdr_parent(&["peek", "sub-herdr", "--json"], None));
-    assert_eq!(pk_s_herdr["data"]["host_status"], "blocked", "sub-herdr peek: {pk_s_herdr}");
-    let pid_s_herdr = pk_s_herdr["data"]["blocking"]["prompt_id"].as_str().unwrap().to_string();
+    let pk_s_herdr =
+        parse_json_stdout(&sb.run_herdr_parent(&["peek", "sub-herdr", "--json"], None));
+    assert_eq!(
+        pk_s_herdr["data"]["host_status"], "blocked",
+        "sub-herdr peek: {pk_s_herdr}"
+    );
+    let pid_s_herdr = pk_s_herdr["data"]["blocking"]["prompt_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let ans_s_herdr = parse_json_stdout(&sb.run_herdr_parent(
-        &["answer", "sub-herdr", "--prompt-id", &pid_s_herdr, "--choice", "1", "--json"],
+        &[
+            "answer",
+            "sub-herdr",
+            "--prompt-id",
+            &pid_s_herdr,
+            "--choice",
+            "1",
+            "--json",
+        ],
         None,
     ));
-    assert_eq!(ans_s_herdr["ok"], true, "parent answer sub-herdr after restart failed: {ans_s_herdr}");
+    assert_eq!(
+        ans_s_herdr["ok"], true,
+        "parent answer sub-herdr after restart failed: {ans_s_herdr}"
+    );
     let res_s_herdr = sb.wait_manage_result(&ask_s_herdr);
-    assert_eq!(res_s_herdr["data"]["auto_result"]["body"], "unblocked herdr sub after restart");
+    assert_eq!(
+        res_s_herdr["data"]["auto_result"]["body"],
+        "unblocked herdr sub after restart"
+    );
 
     // 3c. Verify ORIGINAL PIDs + ACP session IDs unchanged AND EXACT 1 `prompt_received` per turn!
     let evs_after = sb.acp_events();
-    let prompt_count_after = evs_after.iter().filter(|e| e["event"] == "prompt_received").count();
+    let prompt_count_after = evs_after
+        .iter()
+        .filter(|e| e["event"] == "prompt_received")
+        .count();
     assert_eq!(
         prompt_count_after, 4,
         "MUST have EXACT 1 execution per detached turn (4 total, ZERO re-dispatch!); events={evs_after:?}"
     );
-    for (idx, inst_id) in [&m_herdr_inst, &s_hc_inst, &m_hc_inst, &s_herdr_inst].iter().enumerate() {
+    for (idx, inst_id) in [&m_herdr_inst, &s_hc_inst, &m_hc_inst, &s_herdr_inst]
+        .iter()
+        .enumerate()
+    {
         let (_, cur_h) = find_handle(inst_id);
         assert_eq!(cur_h["exec_pid"].as_u64().unwrap() as u32, orig_pids[idx].1);
-        assert_eq!(cur_h["wrapper_pid"].as_u64().unwrap() as u32, orig_pids[idx].2);
+        assert_eq!(
+            cur_h["wrapper_pid"].as_u64().unwrap() as u32,
+            orig_pids[idx].2
+        );
         assert_eq!(cur_h["acp_session_id"].as_str().unwrap(), orig_pids[idx].3);
     }
 
@@ -2452,7 +2957,10 @@ fn dsh_cross_restart_reattach_completed_blocked_and_continuity_gaps_herdr_and_hc
 
     for inst_id in [&m_herdr_inst, &s_hc_inst, &m_hc_inst, &s_herdr_inst] {
         let d = find_dec2(inst_id);
-        assert_eq!(d["outcome"], "continuity_gap", "expected continuity_gap for {inst_id}: {d}");
+        assert_eq!(
+            d["outcome"], "continuity_gap",
+            "expected continuity_gap for {inst_id}: {d}"
+        );
         assert_eq!(
             d["allow_silent_redispatch"], false,
             "allow_silent_redispatch MUST be false: {d}"
@@ -2467,7 +2975,10 @@ fn dsh_cross_restart_reattach_completed_blocked_and_continuity_gaps_herdr_and_hc
     );
     let evs_final = sb.acp_events();
     assert_eq!(
-        evs_final.iter().filter(|e| e["event"] == "prompt_received").count(),
+        evs_final
+            .iter()
+            .filter(|e| e["event"] == "prompt_received")
+            .count(),
         4,
         "continuity gaps MUST NEVER trigger silent re-dispatch!"
     );
@@ -2524,7 +3035,14 @@ fn grok_background_auto_result_persists_without_get_result_and_no_output_keeps_o
     let bg_send_id = bg_send["data"]["id"].as_str().unwrap().to_string();
 
     let bg_exp = parse_json_stdout(&sb.run_manage(
-        &["manage", "ask", "grok-main", "-s", "Grok explicit", "--json"],
+        &[
+            "manage",
+            "ask",
+            "grok-main",
+            "-s",
+            "Grok explicit",
+            "--json",
+        ],
         Some("Explicit Grok question"),
     ));
     assert_eq!(bg_exp["ok"], true, "manage ask failed: {bg_exp}");
@@ -2533,7 +3051,10 @@ fn grok_background_auto_result_persists_without_get_result_and_no_output_keeps_o
     // Append final Grok responses to transcript while ZERO management connections exist.
     sb.append_grok_history(
         GROK_MAIN_SID,
-        &grok_user_entry(&format!("[pat&mat send {bg_send_id}] Background Grok task"), 2000),
+        &grok_user_entry(
+            &format!("[pat&mat send {bg_send_id}] Background Grok task"),
+            2000,
+        ),
     );
     sb.append_grok_history(
         GROK_MAIN_SID,
@@ -2541,7 +3062,10 @@ fn grok_background_auto_result_persists_without_get_result_and_no_output_keeps_o
     );
     sb.append_grok_history(
         GROK_MAIN_SID,
-        &grok_user_entry(&format!("[pat&mat ask {bg_exp_id}] Explicit Grok question"), 2300),
+        &grok_user_entry(
+            &format!("[pat&mat ask {bg_exp_id}] Explicit Grok question"),
+            2300,
+        ),
     );
     sb.append_grok_history(
         GROK_MAIN_SID,
@@ -2570,7 +3094,10 @@ fn grok_background_auto_result_persists_without_get_result_and_no_output_keeps_o
     let send_meta = saved_send.task_meta.as_ref().unwrap();
     assert_eq!(send_meta.result_source, ResultSource::AutoTranscript);
     assert_eq!(send_meta.result_availability, ResultAvailability::Available);
-    assert_eq!(send_meta.auto_result_kind, Some(AutoResultKind::FinalAnswer));
+    assert_eq!(
+        send_meta.auto_result_kind,
+        Some(AutoResultKind::FinalAnswer)
+    );
     assert_eq!(
         send_meta.auto_result_body.as_deref(),
         Some("Grok background observer persisted answer.")
@@ -2609,7 +3136,10 @@ fn grok_background_auto_result_persists_without_get_result_and_no_output_keeps_o
 
     sb.append_grok_history(
         GROK_CHILD_SID,
-        &grok_user_entry(&format!("[pat&mat ask {sub_ask_id}] Silent grok sub turn"), 3000),
+        &grok_user_entry(
+            &format!("[pat&mat ask {sub_ask_id}] Silent grok sub turn"),
+            3000,
+        ),
     );
     sb.append_grok_history(GROK_CHILD_SID, &grok_assistant_final_entry("   ", 3100));
 
@@ -2633,7 +3163,10 @@ fn grok_background_auto_result_persists_without_get_result_and_no_output_keeps_o
     let sub_no_rec = ro_store.get_ask_record(&sub_ask_id).unwrap().unwrap();
     let sub_no_meta = sub_no_rec.task_meta.as_ref().unwrap();
     assert_eq!(sub_no_meta.auto_result_kind, Some(AutoResultKind::NoOutput));
-    assert_eq!(sub_no_meta.result_availability, ResultAvailability::NoOutput);
+    assert_eq!(
+        sub_no_meta.result_availability,
+        ResultAvailability::NoOutput
+    );
     assert_eq!(sub_no_meta.result_source, ResultSource::AutoTranscript);
     assert_eq!(sub_no_meta.completed_at, None);
     assert_eq!(sub_no_rec.turn_state, Some(ManagedTurnState::AwaitingReply));
@@ -2664,7 +3197,14 @@ fn grok_background_auto_result_persists_without_get_result_and_no_output_keeps_o
     let ro_store = Store::open_readonly(&sb.state_dir).unwrap();
     let sub_replied = ro_store.get_ask_record(&sub_ask_id).unwrap().unwrap();
     assert_eq!(sub_replied.turn_state, Some(ManagedTurnState::Closed));
-    assert!(sub_replied.task_meta.as_ref().unwrap().completed_at.is_some());
+    assert!(
+        sub_replied
+            .task_meta
+            .as_ref()
+            .unwrap()
+            .completed_at
+            .is_some()
+    );
 }
 
 // ============================================================================
@@ -2711,11 +3251,15 @@ fn dsh_background_auto_result_persists_without_get_result_and_no_output_reports_
     assert_eq!(sent["ok"], true, "manage send dsh-bg-main failed: {sent}");
     let bg_ask_id = sent["data"]["id"].as_str().unwrap().to_string();
 
-    wait_until(Duration::from_secs(6), "dsh-bg-main receives prompt", || {
-        sb.acp_events()
-            .iter()
-            .any(|e| e["event"] == "prompt_received")
-    });
+    wait_until(
+        Duration::from_secs(6),
+        "dsh-bg-main receives prompt",
+        || {
+            sb.acp_events()
+                .iter()
+                .any(|e| e["event"] == "prompt_received")
+        },
+    );
 
     // Release the ACP peer while ZERO management connections exist and ZERO get_result/list_tasks calls happen!
     fs::write(&gate, "go\n").unwrap();
@@ -2798,7 +3342,10 @@ fn dsh_background_auto_result_persists_without_get_result_and_no_output_reports_
     let parent_res_out = sb.run_herdr_parent(&["result", &sub_ask_id, "--json"], None);
     assert_eq!(parent_res_out.status.code(), Some(14));
     let parent_res = parse_json_stdout(&parent_res_out);
-    assert_eq!(parent_res["error"]["code"], "no_reply", "parent_res={parent_res}");
+    assert_eq!(
+        parent_res["error"]["code"], "no_reply",
+        "parent_res={parent_res}"
+    );
     assert!(
         parent_res["error"]["message"]
             .as_str()
@@ -2861,10 +3408,16 @@ fn fix10_dsh_busy_reply_nonblocking_and_restart_recovers_pending_notification_wi
         &["manage", "send", "dsh-req", "--json"],
         Some("Patmat selftest S1 to=\"herdr-parent\" subject=\"restart-notif\" body=\"Ask from formal dsh\""),
     ));
-    assert_eq!(ask_trigger["ok"], true, "manage send DIRECTIVE:ASK failed: {ask_trigger}");
+    assert_eq!(
+        ask_trigger["ok"], true,
+        "manage send DIRECTIVE:ASK failed: {ask_trigger}"
+    );
     let ask_trigger_id = ask_trigger["data"]["id"].as_str().unwrap().to_string();
     let ask_trigger_res = sb.wait_manage_result(&ask_trigger_id);
-    assert_eq!(ask_trigger_res["data"]["answer"], "answered", "ask_trigger_res={ask_trigger_res}");
+    assert_eq!(
+        ask_trigger_res["data"]["answer"], "answered",
+        "ask_trigger_res={ask_trigger_res}"
+    );
 
     let peer_ask_id: String = {
         let ro = Store::open_readonly(&sb.state_dir).unwrap();
@@ -2894,7 +3447,10 @@ fn fix10_dsh_busy_reply_nonblocking_and_restart_recovers_pending_notification_wi
             gate.display()
         )),
     ));
-    assert_eq!(busy_send["ok"], true, "manage send WAIT_FILE failed: {busy_send}");
+    assert_eq!(
+        busy_send["ok"], true,
+        "manage send WAIT_FILE failed: {busy_send}"
+    );
     let busy_task_id = busy_send["data"]["id"].as_str().unwrap().to_string();
 
     wait_until(
@@ -2928,7 +3484,10 @@ fn fix10_dsh_busy_reply_nonblocking_and_restart_recovers_pending_notification_wi
         "reply to busy dsh MUST return immediately (non-blocking), took {reply_elapsed:?}"
     );
     let rep_doc = parse_json_stdout(&rep_out);
-    assert_eq!(rep_doc["data"]["notification"], "pending", "rep_doc={rep_doc}");
+    assert_eq!(
+        rep_doc["data"]["notification"], "pending",
+        "rep_doc={rep_doc}"
+    );
     assert_eq!(
         sb.acp_events()
             .iter()
@@ -2941,8 +3500,14 @@ fn fix10_dsh_busy_reply_nonblocking_and_restart_recovers_pending_notification_wi
     //    `pending` -> `detach_without_closing()` keeps `dsh-req` alive and preserves SQLite `pending`!
     let stop_doc = sb.stop_daemon_gracefully();
     assert_eq!(stop_doc["ok"], true, "daemon stop failed: {stop_doc}");
-    assert!(is_pid_alive(orig_dsh_pid), "dsh exec_pid must survive daemon stop");
-    assert!(is_pid_alive(orig_wrap_pid), "dsh wrapper_pid must survive daemon stop");
+    assert!(
+        is_pid_alive(orig_dsh_pid),
+        "dsh exec_pid must survive daemon stop"
+    );
+    assert!(
+        is_pid_alive(orig_wrap_pid),
+        "dsh wrapper_pid must survive daemon stop"
+    );
 
     {
         let ro = Store::open_readonly(&sb.state_dir).unwrap();
@@ -2987,7 +3552,10 @@ fn fix10_dsh_busy_reply_nonblocking_and_restart_recovers_pending_notification_wi
     //    delivers EXACTLY ONCE over the reattached ACP session!
     fs::write(&gate, "go\n").unwrap();
     let busy_res = sb.wait_manage_result(&busy_task_id);
-    assert_eq!(busy_res["data"]["auto_result"]["body"], "original task finished once");
+    assert_eq!(
+        busy_res["data"]["auto_result"]["body"],
+        "original task finished once"
+    );
 
     wait_until(
         Duration::from_secs(8),
@@ -3009,14 +3577,15 @@ fn fix10_dsh_busy_reply_nonblocking_and_restart_recovers_pending_notification_wi
     );
 
     thread::sleep(Duration::from_millis(300));
-    let final_peer_res = parse_json_stdout(&sb.run_manage(
-        &["manage", "result", &peer_ask_id, "--json"],
-        None,
-    ));
+    let final_peer_res =
+        parse_json_stdout(&sb.run_manage(&["manage", "result", &peer_ask_id, "--json"], None));
     assert_eq!(final_peer_res["data"]["notification"], "delivered");
 
     let evs = sb.acp_events();
-    let prompt_count = evs.iter().filter(|e| e["event"] == "prompt_received").count();
+    let prompt_count = evs
+        .iter()
+        .filter(|e| e["event"] == "prompt_received")
+        .count();
     assert_eq!(
         prompt_count, 3,
         "expected EXACTLY 3 ACP prompts (1 DIRECTIVE:ASK + 1 original WAIT_FILE + 1 recovered reply notification); events={evs:?}"

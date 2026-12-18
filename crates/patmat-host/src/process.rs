@@ -702,8 +702,9 @@ pub fn process_start_time_and_ppid(pid: i32) -> Option<(u64, i32)> {
             Some(((create_ft.high as u64) << 32) | (create_ft.low as u64))
         },
         || {
-            let snap =
-                OwnedWinHandle::from_raw(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) })?;
+            let snap = OwnedWinHandle::from_raw(unsafe {
+                CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+            })?;
             let mut entry: ProcessEntry32W = unsafe { std::mem::zeroed() };
             entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
             if unsafe { Process32FirstW(snap.0, &raw mut entry) } != 0 {
@@ -1112,13 +1113,15 @@ mod tests {
             ("AWS_SECRET_ACCESS_KEY", "secret-key"),
         ]);
 
-        let kept: HashMap<&str, String> = collect_windows_host_env(&exec_env, |k| {
-            parent_env.get(k).map(|v| (*v).to_string())
-        })
-        .into_iter()
-        .collect();
+        let kept: HashMap<&str, String> =
+            collect_windows_host_env(&exec_env, |k| parent_env.get(k).map(|v| (*v).to_string()))
+                .into_iter()
+                .collect();
 
-        assert_eq!(kept.get("SYSTEMROOT").map(String::as_str), Some(r"C:\Windows"));
+        assert_eq!(
+            kept.get("SYSTEMROOT").map(String::as_str),
+            Some(r"C:\Windows")
+        );
         assert_eq!(kept.get("WINDIR").map(String::as_str), Some(r"C:\Windows"));
         assert_eq!(
             kept.get("COMSPEC").map(String::as_str),
@@ -1174,7 +1177,10 @@ mod tests {
             || Some(create_ft_100ns),
             || Some(4242),
         );
-        assert_eq!(checks, 2, "must check WaitForSingleObject before AND after snapshot");
+        assert_eq!(
+            checks, 2,
+            "must check WaitForSingleObject before AND after snapshot"
+        );
         assert_eq!(live, Some((1_700_000_000_000_000, 4242)));
 
         // 2. Exited BEFORE snapshot (`WAIT_OBJECT_0`) fails closed without calling snapshot.
@@ -1191,11 +1197,8 @@ mod tests {
         assert!(!snap_called);
 
         // 3. `WAIT_FAILED` before snapshot fails closed.
-        let failed_pre = probe_windows_process_with(
-            || WIN_WAIT_FAILED,
-            || Some(create_ft_100ns),
-            || Some(4242),
-        );
+        let failed_pre =
+            probe_windows_process_with(|| WIN_WAIT_FAILED, || Some(create_ft_100ns), || Some(4242));
         assert_eq!(failed_pre, None);
 
         // 4. Process exits DURING snapshot (`WAIT_TIMEOUT` then `WAIT_OBJECT_0`) -> returns None!

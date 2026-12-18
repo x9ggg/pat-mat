@@ -399,7 +399,12 @@ pub fn derive_task_summary_status(
             AutoResultKind::Interrupted => return "interrupted",
         }
     }
-    if delivery == "failed" || matches!(queue_state, Some("failed" | "ended_target_gone" | "cancelled")) {
+    if delivery == "failed"
+        || matches!(
+            queue_state,
+            Some("failed" | "ended_target_gone" | "cancelled")
+        )
+    {
         return "failed";
     }
     if turn_state == Some(ManagedTurnState::Closed) {
@@ -437,7 +442,13 @@ pub fn derive_task_summary_status(
 pub fn is_in_flight_task_status(status: &str) -> bool {
     matches!(
         status,
-        "queued" | "sending" | "running" | "awaiting_reply" | "blocked" | "stopping" | "delivery_unknown"
+        "queued"
+            | "sending"
+            | "running"
+            | "awaiting_reply"
+            | "blocked"
+            | "stopping"
+            | "delivery_unknown"
     )
 }
 
@@ -480,13 +491,12 @@ pub fn extract_transcript_session_id(target_kind: &str, inc: &Incarnation) -> Op
     if !matches!(target_kind, "agy" | "claude" | "grok") {
         return None;
     }
-    if matches!(
-        inc.kind.as_str(),
-        "host_terminal" | "process" | "terminal"
-    ) || matches!(
-        inc.source.as_str(),
-        "herdr:spawn_terminal" | "herdr:terminal_id"
-    ) {
+    if matches!(inc.kind.as_str(), "host_terminal" | "process" | "terminal")
+        || matches!(
+            inc.source.as_str(),
+            "herdr:spawn_terminal" | "herdr:terminal_id"
+        )
+    {
         return None;
     }
     let val = inc.value.trim();
@@ -734,7 +744,10 @@ mod tests {
 
     #[test]
     fn task_kind_default_result_modes_match_ac2() {
-        assert_eq!(TaskKind::PeerAsk.default_result_mode(), ResultMode::ExplicitReply);
+        assert_eq!(
+            TaskKind::PeerAsk.default_result_mode(),
+            ResultMode::ExplicitReply
+        );
         assert_eq!(
             TaskKind::ManagementAsk.default_result_mode(),
             ResultMode::ExplicitReply

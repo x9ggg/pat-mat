@@ -1083,7 +1083,8 @@ fn claude_disclaimer_chain(app_path: &Path, patmat_bin: &Path) -> VerifiedChain 
         SigningPolicy::AppleGenericDeveloperId,
         false,
     );
-    let helper = desktop_common::mock_process_node_with_role(0, 0, 0, disclaimer_exe, true, sig, role);
+    let helper =
+        desktop_common::mock_process_node_with_role(0, 0, 0, disclaimer_exe, true, sig, role);
     desktop_common::mock_helper_launch_chain(
         &canonical_app,
         patmat::desktop::claude::EXPECTED_BUNDLE_ID,
@@ -1219,7 +1220,10 @@ fn ac1_direct_close_impact_confirmation_zero_draft_leak_and_reverify_dual_host()
     // Clear draft on `hc-main` back to clean plain-text placeholder -> direct close SUCCEEDS!
     sb.set_hc_screen("t1", "Previous output\n› Ask anything...\n");
     let hc_ok = claude.call_tool(11, "close_agent", json!({"to": "hc-main"}));
-    assert_ne!(hc_ok["result"]["isError"], true, "hc direct close failed: {hc_ok}");
+    assert_ne!(
+        hc_ok["result"]["isError"], true,
+        "hc direct close failed: {hc_ok}"
+    );
     assert_eq!(
         hc_ok["result"]["structuredContent"]["data"]["status"],
         "closed"
@@ -1244,7 +1248,10 @@ fn ac1_direct_close_impact_confirmation_zero_draft_leak_and_reverify_dual_host()
     let cli_draft_doc = parse_json_stdout(&cli_draft);
     assert_eq!(cli_draft_doc["ok"], false);
     assert_eq!(cli_draft_doc["data"]["status"], "confirmation_required");
-    assert_eq!(cli_draft_doc["data"]["impact"]["target_has_unsent_draft"], true);
+    assert_eq!(
+        cli_draft_doc["data"]["impact"]["target_has_unsent_draft"],
+        true
+    );
     assert_eq!(sb.log_lines("herdr_closes.log").len(), 0);
 
     // Unverified idle (`read_fail_w1:p2`) MUST refuse direct close even when host status == idle!
@@ -1276,7 +1283,14 @@ fn ac1_direct_close_impact_confirmation_zero_draft_leak_and_reverify_dual_host()
     // "sub_agent"`) while leaving its parent Main Agent `lead` untouched!
     let sp_idle_sub = sb.run_herdr_as(
         "w1:p1",
-        &["spawn", "claude", "--name", "idle-sub", "--no-prompt", "--json"],
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "idle-sub",
+            "--no-prompt",
+            "--json",
+        ],
         None,
     );
     assert!(sp_idle_sub.status.success());
@@ -1306,7 +1320,14 @@ fn ac1_direct_close_impact_confirmation_zero_draft_leak_and_reverify_dual_host()
     // only after `sub-work` is idle; if `sub-work` is working, `lead` refuses direct close!
     let sp_sub = sb.run_herdr_as(
         "w1:p1",
-        &["spawn", "claude", "--name", "sub-work", "--no-prompt", "--json"],
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "sub-work",
+            "--no-prompt",
+            "--json",
+        ],
         None,
     );
     assert!(sp_sub.status.success());
@@ -1413,7 +1434,10 @@ fn ac1_direct_close_impact_confirmation_zero_draft_leak_and_reverify_dual_host()
     let closed_data = &closed_ok["result"]["structuredContent"]["data"];
     assert_eq!(closed_data["status"], "closed");
     assert_eq!(closed_data["all_succeeded"], true);
-    assert_eq!(closed_data["subagent_outcomes"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        closed_data["subagent_outcomes"].as_array().unwrap().len(),
+        1
+    );
     assert_eq!(closed_data["subagent_outcomes"][0]["outcome"], "closed");
     assert_eq!(closed_data["target_outcome"]["outcome"], "closed");
 
@@ -1587,7 +1611,14 @@ fn ac2_stale_close_parent_management_boundary_peer_auth_ambiguous_origin_yes_and
     sb.set_herdr_status("w1:p1", "idle");
     let sp = sb.run_herdr_as(
         "w1:p1",
-        &["spawn", "claude", "--name", "sub-m", "--no-prompt", "--json"],
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "sub-m",
+            "--no-prompt",
+            "--json",
+        ],
         None,
     );
     assert!(sp.status.success());
@@ -1641,7 +1672,12 @@ fn ac2_stale_close_parent_management_boundary_peer_auth_ambiguous_origin_yes_and
     assert!(rep.status.success());
     sb.set_herdr_status(&sub_pane, "idle");
 
-    fs::write(sb.mock_state.join(format!("prompt_stalled_once_{sub_pane}")), "1").unwrap();
+    fs::write(
+        sb.mock_state
+            .join(format!("prompt_stalled_once_{sub_pane}")),
+        "1",
+    )
+    .unwrap();
     let unk_send = claude.call_tool(
         14,
         "send_message",
@@ -1679,7 +1715,10 @@ fn ac2_stale_close_parent_management_boundary_peer_auth_ambiguous_origin_yes_and
         "close_agent",
         json!({"to": "sub-m", "force": true, "confirm_snapshot_id": unk_snap}),
     );
-    assert_ne!(unk_close["result"]["isError"], true, "close sub-m failed: {unk_close}");
+    assert_ne!(
+        unk_close["result"]["isError"], true,
+        "close sub-m failed: {unk_close}"
+    );
     let unk_affected = unk_close["result"]["structuredContent"]["data"]["affected_tasks"]
         .as_array()
         .unwrap();
@@ -1795,7 +1834,8 @@ fn ac2_stale_close_parent_management_boundary_peer_auth_ambiguous_origin_yes_and
 // ---------------------------------------------------------------------------
 
 #[test]
-fn ac3_main_close_and_confirmed_parent_exit_cascade_waiters_originators_partial_failure_and_colleagues() {
+fn ac3_main_close_and_confirmed_parent_exit_cascade_waiters_originators_partial_failure_and_colleagues()
+ {
     let sb = CloseSandbox::new("pm38-ac3-");
     sb.setup_desktop_clients();
 
@@ -1803,7 +1843,14 @@ fn ac3_main_close_and_confirmed_parent_exit_cascade_waiters_originators_partial_
     //    Independent colleague `peer` gets an independent management delegation.
     let sp1 = sb.run_herdr_as(
         "w1:p1",
-        &["spawn", "claude", "--name", "worker1", "--no-prompt", "--json"],
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "worker1",
+            "--no-prompt",
+            "--json",
+        ],
         None,
     );
     assert!(sp1.status.success());
@@ -1814,7 +1861,14 @@ fn ac3_main_close_and_confirmed_parent_exit_cascade_waiters_originators_partial_
 
     let sp2 = sb.run_herdr_as(
         "w1:p1",
-        &["spawn", "claude", "--name", "worker2", "--no-prompt", "--json"],
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "worker2",
+            "--no-prompt",
+            "--json",
+        ],
         None,
     );
     assert!(sp2.status.success());
@@ -1936,7 +1990,8 @@ fn ac3_main_close_and_confirmed_parent_exit_cascade_waiters_originators_partial_
     assert!(
         affected
             .iter()
-            .any(|t| t["task_id"] == peer_tell_id && t["actual_outcome"] == "queue_ended_target_gone"),
+            .any(|t| t["task_id"] == peer_tell_id
+                && t["actual_outcome"] == "queue_ended_target_gone"),
         "peer queued tell must report queue_ended_target_gone: {affected:?}"
     );
 
@@ -1953,9 +2008,9 @@ fn ac3_main_close_and_confirmed_parent_exit_cascade_waiters_originators_partial_
     // `tell` `target_closed` notice is input-protected (`originator_notified == "pending"`, 0
     // closed notices delivered while `peer` is working), then delivers once `peer` becomes `idle`!
     assert!(
-        affected.iter().any(|t| {
-            t["task_id"] == peer_tell_id && t["originator_notified"] == "pending"
-        }),
+        affected
+            .iter()
+            .any(|t| { t["task_id"] == peer_tell_id && t["originator_notified"] == "pending" }),
         "working peer originator must defer tell target_closed notice as pending: {affected:?}"
     );
     let peer_closed_while_working = sb
@@ -1963,9 +2018,9 @@ fn ac3_main_close_and_confirmed_parent_exit_cascade_waiters_originators_partial_
         .into_iter()
         .filter(|d| {
             d["pane"] == "w1:p2"
-                && d["text"]
-                    .as_str()
-                    .is_some_and(|txt| txt.contains("[pat&mat closed") && txt.contains(&peer_tell_id))
+                && d["text"].as_str().is_some_and(|txt| {
+                    txt.contains("[pat&mat closed") && txt.contains(&peer_tell_id)
+                })
         })
         .count();
     assert_eq!(
@@ -1979,9 +2034,9 @@ fn ac3_main_close_and_confirmed_parent_exit_cascade_waiters_originators_partial_
     while Instant::now() < deadline {
         if sb.herdr_deliveries().iter().any(|d| {
             d["pane"] == "w1:p2"
-                && d["text"]
-                    .as_str()
-                    .is_some_and(|txt| txt.contains("[pat&mat closed") && txt.contains(&peer_tell_id))
+                && d["text"].as_str().is_some_and(|txt| {
+                    txt.contains("[pat&mat closed") && txt.contains(&peer_tell_id)
+                })
         }) {
             peer_delivered = true;
             break;
@@ -1999,14 +2054,18 @@ fn ac3_main_close_and_confirmed_parent_exit_cascade_waiters_originators_partial_
         "live originator peer must receive closed outcome notice for {peer_tell_id} once idle: {peer_deliveries:?}"
     );
     assert!(
-        !peer_deliveries.iter().any(|txt| txt.contains(MGMT_SECRET_BODY)),
+        !peer_deliveries
+            .iter()
+            .any(|txt| txt.contains(MGMT_SECRET_BODY)),
         "management secret body must NEVER leak to peer!"
     );
 
     // Independent colleague `peer` MUST NOT have been closed!
     let closes = sb.log_lines("herdr_closes.log");
     assert!(
-        !closes.iter().any(|c| c.contains("w1:p2") || c.contains("tab-2")),
+        !closes
+            .iter()
+            .any(|c| c.contains("w1:p2") || c.contains("tab-2")),
         "independent colleague peer must remain running untouched: {closes:?}"
     );
 
@@ -2063,7 +2122,14 @@ fn ac3_main_close_and_confirmed_parent_exit_cascade_waiters_originators_partial_
     sb.add_or_replace_herdr_agent("w1:p3", "boss", "sess-boss-1", "term_boss_1", "idle");
     let sp_boss = sb.run_herdr_as(
         "w1:p3",
-        &["spawn", "claude", "--name", "sub-boss", "--no-prompt", "--json"],
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "sub-boss",
+            "--no-prompt",
+            "--json",
+        ],
         None,
     );
     assert!(sp_boss.status.success());
@@ -2078,7 +2144,14 @@ fn ac3_main_close_and_confirmed_parent_exit_cascade_waiters_originators_partial_
 
     let sp_hc = sb.run_hc_as(
         "t1",
-        &["spawn", "claude", "--name", "hc-sub", "--no-prompt", "--json"],
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "hc-sub",
+            "--no-prompt",
+            "--json",
+        ],
         None,
     );
     assert!(sp_hc.status.success());
@@ -2127,7 +2200,10 @@ fn ac3_main_close_and_confirmed_parent_exit_cascade_waiters_originators_partial_
             .get_active_spawn_relation(&sub_boss_inst)
             .unwrap()
             .unwrap();
-        let parent_inst = store.get_instance(&rel.parent_instance_id).unwrap().unwrap();
+        let parent_inst = store
+            .get_instance(&rel.parent_instance_id)
+            .unwrap()
+            .unwrap();
         let resv = store
             .reserve_spawn_operation_and_slot(
                 &NewSpawnReservationParams {
@@ -2167,8 +2243,17 @@ fn ac3_main_close_and_confirmed_parent_exit_cascade_waiters_originators_partial_
         .stderr(Stdio::piped());
     let peer_wait_start = Instant::now();
     let peer_wait_handle = thread::spawn(move || peer_waiter_cmd.output().unwrap());
-    let mut mgmt_waiter_cmd = sb.cmd(&["manage", "result", &sub_boss_mgmt_id, "--wait", "10", "--json"]);
-    mgmt_waiter_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut mgmt_waiter_cmd = sb.cmd(&[
+        "manage",
+        "result",
+        &sub_boss_mgmt_id,
+        "--wait",
+        "10",
+        "--json",
+    ]);
+    mgmt_waiter_cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mgmt_wait_handle = thread::spawn(move || mgmt_waiter_cmd.output().unwrap());
     thread::sleep(Duration::from_millis(150));
 
@@ -2256,7 +2341,14 @@ fn ac4_disconnect_unreachable_rebuild_and_concurrent_close_send_cancel_races() {
 
     let sp_hc = sb.run_hc_as(
         "t1",
-        &["spawn", "claude", "--name", "hc-sub", "--no-prompt", "--json"],
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "hc-sub",
+            "--no-prompt",
+            "--json",
+        ],
         None,
     );
     assert!(sp_hc.status.success());
@@ -2345,7 +2437,13 @@ fn ac4_disconnect_unreachable_rebuild_and_concurrent_close_send_cancel_races() {
 
     // Rebuild same-name `lead` on exact same pane `w1:p1` and spawn same-name `sub1`!
     let closes_after_first = sb.log_lines("herdr_closes.log").len();
-    sb.add_or_replace_herdr_agent("w1:p1", "lead", "sess-lead-rebuilt-99", "term_lead_99", "idle");
+    sb.add_or_replace_herdr_agent(
+        "w1:p1",
+        "lead",
+        "sess-lead-rebuilt-99",
+        "term_lead_99",
+        "idle",
+    );
     let sp_rebuilt = sb.run_herdr_as(
         "w1:p1",
         &["spawn", "claude", "--name", "sub1", "--no-prompt", "--json"],
@@ -2360,7 +2458,11 @@ fn ac4_disconnect_unreachable_rebuild_and_concurrent_close_send_cancel_races() {
 
     // Stale close targeting old `lead` or old `sub1` instance MUST fail closed with 0 new closes!
     for old_id in [&old_lead_inst, &sub1_inst] {
-        let stale = claude.call_tool(13, "close_agent", json!({"to": format!("instance:{old_id}")}));
+        let stale = claude.call_tool(
+            13,
+            "close_agent",
+            json!({"to": format!("instance:{old_id}")}),
+        );
         assert_eq!(stale["result"]["isError"], true);
     }
     thread::sleep(Duration::from_millis(220));
@@ -2370,7 +2472,11 @@ fn ac4_disconnect_unreachable_rebuild_and_concurrent_close_send_cancel_races() {
         "rebuilt same-name parent/child must remain completely untouched"
     );
     // Old task MUST remain exited and NEVER resurrect onto rebuilt `lead`!
-    let old_res = claude.call_tool(14, "get_result", json!({"id": old_task_id, "wait_seconds": 0}));
+    let old_res = claude.call_tool(
+        14,
+        "get_result",
+        json!({"id": old_task_id, "wait_seconds": 0}),
+    );
     assert_eq!(
         old_res["result"]["structuredContent"]["data"]["result_availability"],
         "exited"
@@ -2416,12 +2522,22 @@ fn ac4_disconnect_unreachable_rebuild_and_concurrent_close_send_cancel_races() {
     };
 
     let t_close = spawn_cli(
-        vec!["manage".into(), "close".into(), "peer".into(), "--json".into()],
+        vec![
+            "manage".into(),
+            "close".into(),
+            "peer".into(),
+            "--json".into(),
+        ],
         None,
         Arc::clone(&barrier1),
     );
     let t_send = spawn_cli(
-        vec!["manage".into(), "send".into(), "peer".into(), "--json".into()],
+        vec![
+            "manage".into(),
+            "send".into(),
+            "peer".into(),
+            "--json".into(),
+        ],
         Some("concurrent send racing close".into()),
         Arc::clone(&barrier1),
     );
@@ -2491,7 +2607,12 @@ fn ac4_disconnect_unreachable_rebuild_and_concurrent_close_send_cancel_races() {
         Arc::clone(&barrier2),
     );
     let t_cancel = spawn_cli(
-        vec!["manage".into(), "cancel".into(), q_id.clone(), "--json".into()],
+        vec![
+            "manage".into(),
+            "cancel".into(),
+            q_id.clone(),
+            "--json".into(),
+        ],
         None,
         Arc::clone(&barrier2),
     );
@@ -2558,7 +2679,14 @@ fn fix06_parent_verified_unverified_verified_zero_host_closes() {
     // 1. Both verified parents (`herdr` `lead` on `w1:p1`, `hc` `hc-main` on `t1`) spawn children.
     let sp_h = sb.run_herdr_as(
         "w1:p1",
-        &["spawn", "claude", "--name", "sub-h-unv", "--no-prompt", "--json"],
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "sub-h-unv",
+            "--no-prompt",
+            "--json",
+        ],
         None,
     );
     assert!(
@@ -2575,7 +2703,14 @@ fn fix06_parent_verified_unverified_verified_zero_host_closes() {
 
     let sp_hc = sb.run_hc_as(
         "t1",
-        &["spawn", "claude", "--name", "sub-hc-unv", "--no-prompt", "--json"],
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "sub-hc-unv",
+            "--no-prompt",
+            "--json",
+        ],
         None,
     );
     assert!(
@@ -2725,8 +2860,22 @@ fn fix06_parent_verified_unverified_verified_zero_host_closes() {
     );
 
     let store = Store::open(&sb.state_dir, 1_700_000_000_000).unwrap();
-    assert!(store.get_instance(&sub_h_inst).unwrap().unwrap().ended_at.is_none());
-    assert!(store.get_instance(&sub_hc_inst).unwrap().unwrap().ended_at.is_none());
+    assert!(
+        store
+            .get_instance(&sub_h_inst)
+            .unwrap()
+            .unwrap()
+            .ended_at
+            .is_none()
+    );
+    assert!(
+        store
+            .get_instance(&sub_hc_inst)
+            .unwrap()
+            .unwrap()
+            .ended_at
+            .is_none()
+    );
 }
 
 #[test]
@@ -2736,7 +2885,14 @@ fn fix06_formal_dsh_reconnect_window_none_binding_zero_host_closes() {
     // 1. Spawn a real child on `herdr` so it exists in both `agents.json` and SQLite.
     let sp = sb.run_herdr_as(
         "w1:p1",
-        &["spawn", "claude", "--name", "dsh-sub", "--no-prompt", "--json"],
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "dsh-sub",
+            "--no-prompt",
+            "--json",
+        ],
         None,
     );
     assert!(
@@ -2839,7 +2995,14 @@ fn fix06_formal_dsh_reconnect_window_none_binding_zero_host_closes() {
         "dsh-owned child must remain live during dsh reconnect window"
     );
     let store = Store::open(&sb.state_dir, 1_700_000_000_000).unwrap();
-    assert!(store.get_instance(&child_inst).unwrap().unwrap().ended_at.is_none());
+    assert!(
+        store
+            .get_instance(&child_inst)
+            .unwrap()
+            .unwrap()
+            .ended_at
+            .is_none()
+    );
 }
 
 #[test]
@@ -2854,7 +3017,14 @@ fn fix06_verified_replacement_incarnation_reclaims_old_children_without_touching
     // 1. Original parent `lead` (`w1:p1`, `sess-lead-1`) spawns owned `old-sub`.
     let sp = sb.run_herdr_as(
         "w1:p1",
-        &["spawn", "claude", "--name", "old-sub", "--no-prompt", "--json"],
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "old-sub",
+            "--no-prompt",
+            "--json",
+        ],
         None,
     );
     assert!(sp.status.success());
@@ -2913,24 +3083,42 @@ fn fix06_verified_replacement_incarnation_reclaims_old_children_without_touching
     // on `w1:p1` MUST remain completely untouched!
     let closes = sb.log_lines("herdr_closes.log");
     assert!(
-        !closes.iter().any(|c| c.contains("w1:p1") || c.contains("tab-1")),
+        !closes
+            .iter()
+            .any(|c| c.contains("w1:p1") || c.contains("tab-1")),
         "new incarnation reusing pane w1:p1 MUST NOT be closed: {closes:?}"
     );
     let agents_doc: Value =
         serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
             .unwrap();
     assert!(
-        agents_doc["result"]["agents"].as_array().unwrap().iter().any(|a| {
-            a["pane_id"] == "w1:p1" && a["agent_session"]["value"] == "sess-lead-2"
-        }),
+        agents_doc["result"]["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| { a["pane_id"] == "w1:p1" && a["agent_session"]["value"] == "sess-lead-2" }),
         "new incarnation sess-lead-2 on w1:p1 must stay live: {agents_doc}"
     );
 
     // SQLite truth: old parent and old child are ended; spawn_relation ended.
     {
         let store = Store::open(&sb.state_dir, 1_700_000_000_000).unwrap();
-        assert!(store.get_instance(&old_lead_inst).unwrap().unwrap().ended_at.is_some());
-        assert!(store.get_instance(&old_sub_inst).unwrap().unwrap().ended_at.is_some());
+        assert!(
+            store
+                .get_instance(&old_lead_inst)
+                .unwrap()
+                .unwrap()
+                .ended_at
+                .is_some()
+        );
+        assert!(
+            store
+                .get_instance(&old_sub_inst)
+                .unwrap()
+                .unwrap()
+                .ended_at
+                .is_some()
+        );
         assert!(
             store
                 .get_active_spawn_relation(&old_sub_inst)
@@ -2942,7 +3130,14 @@ fn fix06_verified_replacement_incarnation_reclaims_old_children_without_touching
     // New incarnation on `w1:p1` can spawn its own fresh child and stays live!
     let sp_new = sb.run_herdr_as(
         "w1:p1",
-        &["spawn", "claude", "--name", "new-sub", "--no-prompt", "--json"],
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "new-sub",
+            "--no-prompt",
+            "--json",
+        ],
         None,
     );
     assert!(
@@ -2958,7 +3153,14 @@ fn fix06_verified_replacement_incarnation_reclaims_old_children_without_touching
     thread::sleep(Duration::from_millis(240));
     assert_eq!(sb.log_lines("herdr_closes.log").len(), closes_after_new);
     let store = Store::open(&sb.state_dir, 1_700_000_000_000).unwrap();
-    assert!(store.get_instance(&new_sub_inst).unwrap().unwrap().ended_at.is_none());
+    assert!(
+        store
+            .get_instance(&new_sub_inst)
+            .unwrap()
+            .unwrap()
+            .ended_at
+            .is_none()
+    );
 }
 
 #[test]
@@ -2973,7 +3175,14 @@ fn fix06_authoritative_session_disappearance_reclaims_children() {
     // 1. Spawn child under `lead` (`herdr/main`) AND an unrelated child under `hc-main` (`hc/app`).
     let sp_h = sb.run_herdr_as(
         "w1:p1",
-        &["spawn", "claude", "--name", "sess-sub", "--no-prompt", "--json"],
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "sess-sub",
+            "--no-prompt",
+            "--json",
+        ],
         None,
     );
     assert!(sp_h.status.success());
@@ -2993,7 +3202,14 @@ fn fix06_authoritative_session_disappearance_reclaims_children() {
 
     let sp_hc = sb.run_hc_as(
         "t1",
-        &["spawn", "claude", "--name", "hc-other-sub", "--no-prompt", "--json"],
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "hc-other-sub",
+            "--no-prompt",
+            "--json",
+        ],
         None,
     );
     assert!(sp_hc.status.success());
@@ -3041,8 +3257,22 @@ fn fix06_authoritative_session_disappearance_reclaims_children() {
     assert_eq!(waiter_doc["data"]["result_availability"], "exited");
 
     let store = Store::open(&sb.state_dir, 1_700_000_000_000).unwrap();
-    assert!(store.get_instance(&lead_inst).unwrap().unwrap().ended_at.is_some());
-    assert!(store.get_instance(&sub_h_inst).unwrap().unwrap().ended_at.is_some());
+    assert!(
+        store
+            .get_instance(&lead_inst)
+            .unwrap()
+            .unwrap()
+            .ended_at
+            .is_some()
+    );
+    assert!(
+        store
+            .get_instance(&sub_h_inst)
+            .unwrap()
+            .unwrap()
+            .ended_at
+            .is_some()
+    );
     assert!(
         store
             .get_active_spawn_relation(&sub_h_inst)
@@ -3058,7 +3288,14 @@ fn fix06_authoritative_session_disappearance_reclaims_children() {
 
     // Unrelated `hc` session and its sub-agent MUST remain completely untouched!
     assert_eq!(sb.log_lines("hc_kills.log").len(), 0);
-    assert!(store.get_instance(&hc_other_inst).unwrap().unwrap().ended_at.is_none());
+    assert!(
+        store
+            .get_instance(&hc_other_inst)
+            .unwrap()
+            .unwrap()
+            .ended_at
+            .is_none()
+    );
 }
 
 #[test]
@@ -3125,7 +3362,9 @@ fn fix10_tell_target_closed_notification_obeys_input_protection() {
     let tell_item = affected
         .iter()
         .find(|t| t["task_id"] == peer_tell_id)
-        .unwrap_or_else(|| panic!("missing peer_tell_id {peer_tell_id} in affected_tasks: {affected:?}"));
+        .unwrap_or_else(|| {
+            panic!("missing peer_tell_id {peer_tell_id} in affected_tasks: {affected:?}")
+        });
     assert_eq!(tell_item["actual_outcome"], "queue_ended_target_gone");
     assert_eq!(
         tell_item["originator_notified"], "pending",

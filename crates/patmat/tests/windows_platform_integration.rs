@@ -1562,7 +1562,6 @@ fn windows_file_identity_contract_and_constant_time_credential_compare() {
 #[cfg(windows)]
 #[test]
 fn windows_native_identity_junction_store_reconcile_and_dacl_fail_closed() {
-    use std::io::Write;
     use patmat::sys_windows::{
         apply_owner_only_dacl, create_private_dir_new_windows, create_private_file_new_windows,
         ensure_private_dir_windows, open_private_file_windows, verify_owner_only_path,
@@ -1573,6 +1572,7 @@ fn windows_native_identity_junction_store_reconcile_and_dacl_fail_closed() {
         remove_empty_dir_if_identity_matches, remove_regular_file_if_identity_matches,
         verify_dir_identity, verify_regular_file_identity,
     };
+    use std::io::Write;
 
     let tmp = TempDir::new().unwrap();
 
@@ -1584,8 +1584,11 @@ fn windows_native_identity_junction_store_reconcile_and_dacl_fail_closed() {
 
     let tok = creds_dir.join("claude-desktop.token");
     let prev = creds_dir.join(".claude-desktop.prev");
-    fs::write(&tok, "1111111111111111111111111111111111111111111111111111111111111111\n")
-        .unwrap();
+    fs::write(
+        &tok,
+        "1111111111111111111111111111111111111111111111111111111111111111\n",
+    )
+    .unwrap();
     let tok_info = inspect_regular_file_identity(&tok).unwrap();
 
     fs::rename(&tok, &prev).unwrap();
@@ -1690,8 +1693,9 @@ fn windows_native_identity_junction_store_reconcile_and_dacl_fail_closed() {
             verify_owner_only_path(&file_symlink, "auth").is_err(),
             "verify_owner_only_path must reject Windows file symlink"
         );
-        let sym_open_err = open_private_file_windows(&file_symlink, false, true, false, false, false)
-            .expect_err("open_private_file_windows must refuse file symlink");
+        let sym_open_err =
+            open_private_file_windows(&file_symlink, false, true, false, false, false)
+                .expect_err("open_private_file_windows must refuse file symlink");
         assert_eq!(sym_open_err.kind(), std::io::ErrorKind::PermissionDenied);
         assert_eq!(
             fs::read_to_string(&victim_tok).unwrap(),
@@ -2260,9 +2264,10 @@ fn windows_native_path_discovery_multi_drive_spaces_non_ascii_and_case() {
         "multi-drive entry must not be split on ':': {isolated_dirs:?}"
     );
     assert!(
-        isolated_dirs
-            .iter()
-            .all(|d| !matches!(d.as_str(), "/opt/homebrew/bin" | "/usr/local/bin" | "/usr/bin" | "/bin")),
+        isolated_dirs.iter().all(|d| !matches!(
+            d.as_str(),
+            "/opt/homebrew/bin" | "/usr/local/bin" | "/usr/bin" | "/bin"
+        )),
         "Windows PATH must never append Unix system dirs: {isolated_dirs:?}"
     );
 
@@ -2304,9 +2309,10 @@ fn windows_native_path_discovery_multi_drive_spaces_non_ascii_and_case() {
         "production Windows PATH should append .kimi-code\\bin: {prod_dirs:?}"
     );
     assert!(
-        prod_dirs
-            .iter()
-            .all(|d| !matches!(d.as_str(), "/opt/homebrew/bin" | "/usr/local/bin" | "/usr/bin" | "/bin")),
+        prod_dirs.iter().all(|d| !matches!(
+            d.as_str(),
+            "/opt/homebrew/bin" | "/usr/local/bin" | "/usr/bin" | "/bin"
+        )),
         "production Windows PATH must never append Unix system dirs: {prod_dirs:?}"
     );
 }
@@ -2459,7 +2465,10 @@ fn windows_native_isolated_host_and_dsh_child_environments() {
         normalize_windows_key_path(Path::new(host_kv.get("HOME").unwrap())),
         normalize_windows_key_path(&host_home)
     );
-    assert_eq!(host_kv.get("EXTRA_PROBE_KEY").map(String::as_str), Some("ok"));
+    assert_eq!(
+        host_kv.get("EXTRA_PROBE_KEY").map(String::as_str),
+        Some("ok")
+    );
     assert_eq!(
         host_kv.get("CARGO_MANIFEST_DIR").map(String::as_str),
         Some(""),
@@ -2626,9 +2635,7 @@ fn windows_native_isolated_host_and_dsh_child_environments() {
         Some("")
     );
     assert!(
-        !relayed
-            .to_ascii_lowercase()
-            .contains("real-user-profile"),
+        !relayed.to_ascii_lowercase().contains("real-user-profile"),
         "real user profile/APPDATA must NEVER leak into dsh child: {relayed}"
     );
 }
@@ -3625,7 +3632,11 @@ mod sandbox_e2e {
             "expected host_missing in warnings: {inst_doc}"
         );
         assert!(
-            !sb.home.join(".config").join("herdr").join("config.toml").exists(),
+            !sb.home
+                .join(".config")
+                .join("herdr")
+                .join("config.toml")
+                .exists(),
             "hostless install must not create fake herdr config"
         );
         assert!(
@@ -3770,10 +3781,8 @@ mod sandbox_e2e {
         assert!(ok_reinst, "clean reinstall failed: {reinst_doc}");
         assert!(unit_path.is_file());
 
-        let (ok_dis, dis_doc) = sb.run_json(
-            &["install", "--no-login-autostart", "--json"],
-            &install_env,
-        );
+        let (ok_dis, dis_doc) =
+            sb.run_json(&["install", "--no-login-autostart", "--json"], &install_env);
         assert!(ok_dis, "install --no-login-autostart failed: {dis_doc}");
         assert!(
             !unit_path.exists(),
@@ -3811,8 +3820,7 @@ mod sandbox_e2e {
             .join("antigravity")
             .join("mcp_config.json");
         fs::create_dir_all(agy_cfg.parent().unwrap()).unwrap();
-        let orig_agy =
-            "{\n  \"mcpServers\": {\n    \"github\": { \"command\": \"npx\", \"args\": [\"@mcp/github\"] }\n  }\n}\n";
+        let orig_agy = "{\n  \"mcpServers\": {\n    \"github\": { \"command\": \"npx\", \"args\": [\"@mcp/github\"] }\n  }\n}\n";
         fs::write(&agy_cfg, orig_agy).unwrap();
 
         let codex_cfg = sb.home.join(".codex").join("config.toml");
@@ -3935,14 +3943,10 @@ mod sandbox_e2e {
                 "OS pairing must be skipped before auth on unsupported Windows for {cid}"
             );
             assert!(
-                real_doc["warnings"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|w| {
-                        let s = w.as_str().unwrap_or("");
-                        s.contains(cid) && s.contains("pairing skipped")
-                    }),
+                real_doc["warnings"].as_array().unwrap().iter().any(|w| {
+                    let s = w.as_str().unwrap_or("");
+                    s.contains(cid) && s.contains("pairing skipped")
+                }),
                 "expected pre-pairing skip warning for {cid}: {real_doc}"
             );
         }
@@ -3970,7 +3974,8 @@ mod sandbox_e2e {
         assert!(
             !entries
                 .iter()
-                .any(|e| e["id"] == "desktop:antigravity-desktop" || e["id"] == "desktop:codex-desktop"),
+                .any(|e| e["id"] == "desktop:antigravity-desktop"
+                    || e["id"] == "desktop:codex-desktop"),
             "blocked shared desktop clients must not record desktop manifest entries: {manifest}"
         );
     }
@@ -4001,7 +4006,10 @@ mod sandbox_e2e {
             ("MOCK_STATE", mock_state.as_str()),
         ];
         let (ok_start, start_doc) = sb.run_json(&["daemon", "start", "--json"], &daemon_env);
-        assert!(ok_start, "daemon start with relay enabled failed: {start_doc}");
+        assert!(
+            ok_start,
+            "daemon start with relay enabled failed: {start_doc}"
+        );
 
         let relay_desc = sb.state_dir.join("relay").join("relay.json");
         assert!(relay_desc.is_file(), "expected relay/relay.json to exist");
@@ -4017,8 +4025,7 @@ mod sandbox_e2e {
             ("HERDR_PANE_ID", "w1:p1"),
             ("PATMAT_TEST_RESTRICT_DIRECT_IPC", "1"),
         ];
-        let (ok_presets, presets_doc) =
-            sb.run_json(&["presets", "--json"], &restricted_herdr_env);
+        let (ok_presets, presets_doc) = sb.run_json(&["presets", "--json"], &restricted_herdr_env);
         assert!(
             ok_presets,
             "ordinary presets under direct-IPC restriction must succeed via relay: {presets_doc}"
@@ -4123,8 +4130,7 @@ mod sandbox_e2e {
         tampered_desc["mac_key_hex"] = Value::String(bad_key);
         fs::write(&relay_desc, serde_json::to_vec(&tampered_desc).unwrap()).unwrap();
         apply_owner_only_dacl(&relay_desc).unwrap();
-        let (ok_bad_mac, bad_mac_doc) =
-            sb.run_json(&["presets", "--json"], &restricted_herdr_env);
+        let (ok_bad_mac, bad_mac_doc) = sb.run_json(&["presets", "--json"], &restricted_herdr_env);
         assert!(
             !ok_bad_mac,
             "tampered relay mac_key_hex must fail closed: {bad_mac_doc}"
@@ -4138,8 +4144,7 @@ mod sandbox_e2e {
             .args([relay_desc.to_str().unwrap(), "/grant", "*S-1-1-0:R"])
             .output();
         if icacls_relay.is_ok_and(|out| out.status.success()) {
-            let (ok_wide, wide_doc) =
-                sb.run_json(&["presets", "--json"], &restricted_herdr_env);
+            let (ok_wide, wide_doc) = sb.run_json(&["presets", "--json"], &restricted_herdr_env);
             assert!(
                 !ok_wide,
                 "Everyone-readable relay.json must fail closed: {wide_doc}"
@@ -4224,7 +4229,10 @@ mod sandbox_e2e {
             ("MOCK_STATE", mock_state.as_str()),
         ];
         let (ok_start, start_doc) = sb.run_json(&["daemon", "start", "--json"], &daemon_env);
-        assert!(ok_start, "daemon start with loopback HTTP failed: {start_doc}");
+        assert!(
+            ok_start,
+            "daemon start with loopback HTTP failed: {start_doc}"
+        );
 
         let addr = fs::read_to_string(sb.runtime_dir.join("loopback.addr"))
             .unwrap()
@@ -4249,7 +4257,10 @@ mod sandbox_e2e {
 
         // 1. Baseline HTTP 200 works cleanly.
         let (st_ok, raw_ok, _) = http_rpc_post(&addr, &token, &presets_body);
-        assert_eq!(st_ok, 200, "baseline loopback HTTP presets failed: {raw_ok}");
+        assert_eq!(
+            st_ok, 200,
+            "baseline loopback HTTP presets failed: {raw_ok}"
+        );
 
         // 2. Slowloris header trickle hits absolute read deadline (HTTP 408) in < 9s.
         let addr_slow = addr.clone();
@@ -4324,9 +4335,15 @@ mod sandbox_e2e {
 
         // While all 16 HTTP slots are saturated, direct local IPC MUST still succeed cleanly.
         let (ok_ipc_st, ipc_st_doc) = sb.run_json(&["daemon", "status", "--json"], &[]);
-        assert!(ok_ipc_st, "direct IPC status must succeed while HTTP is saturated: {ipc_st_doc}");
+        assert!(
+            ok_ipc_st,
+            "direct IPC status must succeed while HTTP is saturated: {ipc_st_doc}"
+        );
         let (ok_ipc_pr, ipc_pr_doc) = sb.run_json(&["presets", "--json"], &[]);
-        assert!(ok_ipc_pr, "direct IPC presets must succeed while HTTP is saturated: {ipc_pr_doc}");
+        assert!(
+            ok_ipc_pr,
+            "direct IPC presets must succeed while HTTP is saturated: {ipc_pr_doc}"
+        );
 
         // Drop all 16 held streams -> HTTP permits release and 200 OK recovers cleanly.
         drop(held_streams);

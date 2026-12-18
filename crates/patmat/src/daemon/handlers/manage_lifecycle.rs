@@ -51,9 +51,8 @@ use serde_json::Value;
 use crate::daemon::auto_result;
 use crate::daemon::dsh;
 use crate::daemon::handlers::manage::{
-    ManagementAuthRequest, MutationGuard, VerifiedManagementCaller,
-    authorize_management_operation, classify_missing_management_target,
-    discover_all_workspace_agents,
+    ManagementAuthRequest, MutationGuard, VerifiedManagementCaller, authorize_management_operation,
+    classify_missing_management_target, discover_all_workspace_agents,
 };
 use crate::daemon::queue::{DispatchOutcome, try_dispatch_item_now};
 use crate::daemon::state::DaemonState;
@@ -85,10 +84,11 @@ fn sanitize_non_empty_field(raw: &str, field: &str) -> Result<String, PatmatErro
         .with_stage("validation")
     })?;
     if clean.is_empty() {
-        return Err(
-            PatmatError::new(ErrorCode::InvalidArgument, format!("{field} cannot be empty"))
-                .with_stage("validation"),
-        );
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("{field} cannot be empty"),
+        )
+        .with_stage("validation"));
     }
     Ok(clean)
 }
@@ -103,7 +103,10 @@ pub(super) fn start_agent_auth_summary(
         parts.push(sanitize_non_empty_field(sess, "session")?);
     }
     if let Some(preset) = args.preset.as_deref().filter(|s| !s.trim().is_empty()) {
-        parts.push(format!("preset:{}", sanitize_non_empty_field(preset, "preset")?));
+        parts.push(format!(
+            "preset:{}",
+            sanitize_non_empty_field(preset, "preset")?
+        ));
     } else if let Some(kind) = args.kind.as_deref().filter(|s| !s.trim().is_empty()) {
         parts.push(sanitize_non_empty_field(kind, "kind")?);
     }
@@ -263,14 +266,11 @@ fn resolve_target_session(
         // Also allow selecting a running session by persisted `session_id` (`s_...`).
         let stored_endpoint_for_id: Option<String> = {
             let store = state.store();
-            store
-                .list_workspace_sessions()
-                .ok()
-                .and_then(|rows| {
-                    rows.into_iter()
-                        .find(|r| r.host == host && r.session_id == sel)
-                        .map(|r| r.endpoint)
-                })
+            store.list_workspace_sessions().ok().and_then(|rows| {
+                rows.into_iter()
+                    .find(|r| r.host == host && r.session_id == sel)
+                    .map(|r| r.endpoint)
+            })
         };
         let matches: Vec<WorkspaceSession> = running
             .iter()
@@ -298,7 +298,10 @@ fn resolve_target_session(
                 }
                 let avail: Vec<&str> = running.iter().map(|s| s.session_name.as_str()).collect();
                 let hint = if avail.is_empty() {
-                    format!("No running {} workspace sessions were discovered.", host.as_str())
+                    format!(
+                        "No running {} workspace sessions were discovered.",
+                        host.as_str()
+                    )
                 } else {
                     format!(
                         "Available running {} sessions: {}.",
@@ -332,7 +335,10 @@ fn resolve_target_session(
             1 => Ok(running.into_iter().next().unwrap()),
             0 => Err(PatmatError::new(
                 ErrorCode::HostUnavailable,
-                format!("No running {} workspace sessions were discovered.", host.as_str()),
+                format!(
+                    "No running {} workspace sessions were discovered.",
+                    host.as_str()
+                ),
             )
             .with_stage("discovery")
             .with_host(host.as_str())
@@ -361,10 +367,7 @@ fn resolve_target_session(
     }
 }
 
-fn format_start_agent_message(
-    res: &StartAgentResult,
-    prompt_note: Option<&str>,
-) -> String {
+fn format_start_agent_message(res: &StartAgentResult, prompt_note: Option<&str>) -> String {
     let base = format!(
         "Started independent Main Agent {} ({}, {}, {}, id={}) in {}/{} (readiness={:?}, stage={}).",
         res.full_name,
@@ -640,7 +643,11 @@ pub fn handle_start_agent(
     };
 
     // 4. Validate `cwd` strictly (must be an absolute existing directory; never daemon `/`).
-    let resolved_cwd = match resolved_cwd_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let resolved_cwd = match resolved_cwd_opt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(raw) => {
             let clean = sanitize_non_empty_field(raw, "cwd")
                 .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?;
@@ -722,29 +729,30 @@ pub fn handle_start_agent(
         _ => None,
     };
 
-    let first_prompt_spec: Option<(String, String, SubjectSource)> = match parsed.args.prompt.as_deref() {
-        Some(raw_prompt) => {
-            let normalized = normalize_body(raw_prompt)
-                .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?;
-            let (stored_subject, subject_source) =
-                derive_stored_subject(parsed.args.subject.as_deref(), &normalized)
+    let first_prompt_spec: Option<(String, String, SubjectSource)> =
+        match parsed.args.prompt.as_deref() {
+            Some(raw_prompt) => {
+                let normalized = normalize_body(raw_prompt)
                     .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?;
-            let preview_body = match preset_first_prompt.as_deref() {
-                Some(prefix) => compose_first_prompt_body(prefix, &normalized),
-                None => normalized.clone(),
-            };
-            render_management_send_envelope(
-                "mgmt-00000000000000000000000000000000",
-                &caller.address,
-                &stored_subject,
-                subject_source,
-                &preview_body,
-            )
-            .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?;
-            Some((normalized, stored_subject, subject_source))
-        }
-        None => None,
-    };
+                let (stored_subject, subject_source) =
+                    derive_stored_subject(parsed.args.subject.as_deref(), &normalized)
+                        .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?;
+                let preview_body = match preset_first_prompt.as_deref() {
+                    Some(prefix) => compose_first_prompt_body(prefix, &normalized),
+                    None => normalized.clone(),
+                };
+                render_management_send_envelope(
+                    "mgmt-00000000000000000000000000000000",
+                    &caller.address,
+                    &stored_subject,
+                    subject_source,
+                    &preview_body,
+                )
+                .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?;
+                Some((normalized, stored_subject, subject_source))
+            }
+            None => None,
+        };
 
     // 8. Discover and resolve the exact running workspace session on `host_kind`.
     let now = daemon_now_ms(&state.paths);
@@ -1165,15 +1173,12 @@ pub fn handle_start_agent(
                     .unwrap_or(false)
             };
             if claimed {
-                let seq_before = evidence
-                    .child_agent
-                    .as_ref()
-                    .and_then(|a| {
-                        a.raw
-                            .get("state_change_seq")
-                            .or_else(|| a.raw.get("turn"))
-                            .and_then(Value::as_i64)
-                    });
+                let seq_before = evidence.child_agent.as_ref().and_then(|a| {
+                    a.raw
+                        .get("state_change_seq")
+                        .or_else(|| a.raw.get("turn"))
+                        .and_then(Value::as_i64)
+                });
                 let (as_state, as_err_code) = match if canonical_kind == "dsh" {
                     let verified_ps = VerifiedInstance {
                         instance_id: inst_rec.instance_id.clone(),
@@ -1190,7 +1195,12 @@ pub fn handle_start_agent(
                     };
                     dsh::deliver_or_host(state, adapter, &verified_ps, &ps_env)
                 } else {
-                    adapter.send_post_start_once(&target_addr, &evidence.name, seq_before, post_text)
+                    adapter.send_post_start_once(
+                        &target_addr,
+                        &evidence.name,
+                        seq_before,
+                        post_text,
+                    )
                 } {
                     Ok(ev) => match ev.classification.delivery {
                         DeliveryState::Delivered => (AfterStartState::Confirmed, None),
@@ -1277,7 +1287,8 @@ pub fn handle_start_agent(
                             update_dialog_skipped: evidence.update_dialog_skipped,
                             fresh_hc_placeholder_allowed: false,
                         });
-                        readiness = map_spawn_readiness(HostSpawnReadiness::from(decision.readiness));
+                        readiness =
+                            map_spawn_readiness(HostSpawnReadiness::from(decision.readiness));
                         identity_stage = decision.identity_stage;
                         safe_for_post_start = decision.safe_for_post_start_once;
                         result.readiness = readiness;
@@ -1408,13 +1419,9 @@ fn persist_start_agent_outcome(
 ) {
     if let Ok(json_str) = serde_json::to_string(result) {
         let mut store = state.store();
-        if let Err(se) = store.finish_operation(
-            op_id,
-            op_state,
-            linked_ask,
-            Some(&json_str),
-            now_utc_ms(),
-        ) {
+        if let Err(se) =
+            store.finish_operation(op_id, op_state, linked_ask, Some(&json_str), now_utc_ms())
+        {
             result.warnings.push(format!(
                 "Failed to persist final start_agent operation {op_id}: {}.",
                 se.message
@@ -1572,7 +1579,10 @@ fn dispatch_start_agent_first_prompt(
         let auth_scope = caller.management_auth_scope();
         let target_codex_sid = auto_result::extract_transcript_session_id_from_target(
             canonical_kind,
-            fresh_agent.incarnation.as_ref().or(Some(active_incarnation)),
+            fresh_agent
+                .incarnation
+                .as_ref()
+                .or(Some(active_incarnation)),
             Some(&fresh_agent.raw),
         );
         let queue_meta = QueueEnqueueMeta {
@@ -1663,9 +1673,7 @@ fn dispatch_start_agent_first_prompt(
                 let _ = store.link_spawn_operation_request_id(start_op_id, &ask_id, admit_now);
                 ask_id
             }
-            Ok(AskAdmission::Replay { request_id, .. }) => {
-                request_id.unwrap_or_default()
-            }
+            Ok(AskAdmission::Replay { request_id, .. }) => request_id.unwrap_or_default(),
             Err(err) => {
                 drop(target_guard);
                 let err = err
@@ -1799,23 +1807,22 @@ fn dispatch_start_agent_first_prompt(
                         error_code: None,
                     });
                 }
-                let rec = {
-                    let store = state.store();
-                    store
-                        .get_ask_record(&ask_id)
-                        .ok()
-                        .flatten()
-                        .map(|p| crate::daemon::handlers::reply::persisted_to_request_record(&p))
-                }
-                .unwrap_or_else(|| {
-                    build_record(
-                        DeliveryState::Unknown.as_str(),
-                        ExecutionState::Unknown.as_str(),
-                        Some(QueueItemState::DeliveryUnknown.as_str()),
-                        None,
-                        None,
-                    )
-                });
+                let rec =
+                    {
+                        let store = state.store();
+                        store.get_ask_record(&ask_id).ok().flatten().map(|p| {
+                            crate::daemon::handlers::reply::persisted_to_request_record(&p)
+                        })
+                    }
+                    .unwrap_or_else(|| {
+                        build_record(
+                            DeliveryState::Unknown.as_str(),
+                            ExecutionState::Unknown.as_str(),
+                            Some(QueueItemState::DeliveryUnknown.as_str()),
+                            None,
+                            None,
+                        )
+                    });
                 result.stage = StartAgentStage::FirstPromptDelivered;
                 result.failure_stage = None;
                 result.initial_ask_id = Some(ask_id.clone());
@@ -2188,7 +2195,10 @@ fn dispatch_start_agent_first_prompt(
         if crash_flag.exists() {
             let _ = std::fs::remove_file(&crash_flag);
             let _ = std::fs::write(
-                state.paths.state_dir.join("test_crashed_after_claim.marker"),
+                state
+                    .paths
+                    .state_dir
+                    .join("test_crashed_after_claim.marker"),
                 &ask_id,
             );
             std::process::exit(99);
@@ -2256,7 +2266,8 @@ fn dispatch_start_agent_first_prompt(
         match dsh::deliver_or_host(state, adapter, &verified, &envelope) {
             Ok(ev) => {
                 let class = ev.classification;
-                let ev_json = serde_json::to_string(&class.evidence).unwrap_or_else(|_| "{}".into());
+                let ev_json =
+                    serde_json::to_string(&class.evidence).unwrap_or_else(|_| "{}".into());
                 let err_opt = if class.delivery == DeliveryState::Delivered {
                     None
                 } else {
@@ -2284,7 +2295,13 @@ fn dispatch_start_agent_first_prompt(
                         .normalized();
                     Some(err)
                 };
-                (class.delivery, class.execution, class.host_code, ev_json, err_opt)
+                (
+                    class.delivery,
+                    class.execution,
+                    class.host_code,
+                    ev_json,
+                    err_opt,
+                )
             }
             Err(err) => {
                 let d = classify_deliver_err_certainty(&err);
@@ -2728,14 +2745,15 @@ pub fn handle_rename_agent(
             outcome_json,
             ..
         }) = store
-            .check_operation_replay(&op_id, &caller.principal_id, "rename_agent", &canonical_args)
+            .check_operation_replay(
+                &op_id,
+                &caller.principal_id,
+                "rename_agent",
+                &canonical_args,
+            )
             .map_err(|e| RpcError::application(&e))?
         {
-            return replay_rename_agent_operation(
-                &op_id,
-                &op_state,
-                outcome_json.as_deref(),
-            );
+            return replay_rename_agent_operation(&op_id, &op_state, outcome_json.as_deref());
         }
     }
 
@@ -2743,13 +2761,23 @@ pub fn handle_rename_agent(
     let now = daemon_now_ms(&state.paths);
     let snapshot = discover_all_workspace_agents(state, now);
     let discovery_complete = snapshot.unavailable_sessions.is_empty();
-    let candidates: Vec<_> = snapshot.agents.iter().map(|a| a.candidate.clone()).collect();
-    let matched_cand = match resolve_management_target(&parsed.args.to, &candidates, discovery_complete) {
+    let candidates: Vec<_> = snapshot
+        .agents
+        .iter()
+        .map(|a| a.candidate.clone())
+        .collect();
+    let matched_cand = match resolve_management_target(
+        &parsed.args.to,
+        &candidates,
+        discovery_complete,
+    ) {
         Ok(c) => c,
         Err(err) => {
-            if let Some(classified) =
-                classify_missing_management_target(&target_query, &parsed.args.to, &snapshot.sessions)
-            {
+            if let Some(classified) = classify_missing_management_target(
+                &target_query,
+                &parsed.args.to,
+                &snapshot.sessions,
+            ) {
                 return Err(RpcError::application(&classified));
             }
             // If caller targeted `instance:<id>` and SQLite already recorded that instance as
@@ -2889,11 +2917,7 @@ pub fn handle_rename_agent(
                 outcome_json,
                 ..
             } => {
-                return replay_rename_agent_operation(
-                    &op_id,
-                    &op_state,
-                    outcome_json.as_deref(),
-                );
+                return replay_rename_agent_operation(&op_id, &op_state, outcome_json.as_deref());
             }
         }
     }

@@ -215,12 +215,7 @@ impl TcpPeerState {
 fn is_wsa_disconnect_error(code: i32) -> bool {
     matches!(
         code,
-        WSAECONNRESET
-            | WSAECONNABORTED
-            | WSAENETRESET
-            | WSAENOTCONN
-            | WSAESHUTDOWN
-            | WSAENOTSOCK
+        WSAECONNRESET | WSAECONNABORTED | WSAENETRESET | WSAENOTCONN | WSAESHUTDOWN | WSAENOTSOCK
     )
 }
 
@@ -1256,8 +1251,7 @@ mod native {
 #[cfg(windows)]
 pub use native::{
     WindowsIpcListener, WindowsIpcStream, is_raw_pipe_handle_disconnected,
-    is_windows_tcp_disconnected, is_windows_write_pipe_handle_closed,
-    probe_windows_tcp_peer_state,
+    is_windows_tcp_disconnected, is_windows_write_pipe_handle_closed, probe_windows_tcp_peer_state,
 };
 
 #[cfg(test)]

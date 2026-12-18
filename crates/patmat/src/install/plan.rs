@@ -1200,9 +1200,9 @@ struct LiveDaemonWorkInventoryWire {
 impl QueueInventory {
     pub(crate) fn into_work(self) -> UninstallWorkSummary {
         match self {
-            Self::Complete { work, .. }
-            | Self::Absent { work }
-            | Self::Incomplete { work, .. } => work,
+            Self::Complete { work, .. } | Self::Absent { work } | Self::Incomplete { work, .. } => {
+                work
+            }
         }
     }
 }
@@ -1579,7 +1579,10 @@ pub fn plan_install_with_options(
             expected_source: None,
             expected_version: None,
             message,
-            next_step: Some("Install herdr or the Herdr app from https://herdr.dev, then rerun patmat install.".to_string()),
+            next_step: Some(
+                "Install herdr or the Herdr app from https://herdr.dev, then rerun patmat install."
+                    .to_string(),
+            ),
         });
     }
 
@@ -1763,7 +1766,9 @@ pub fn plan_install_with_options(
             preserves_symlink: false,
             permissions: None,
             backup_planned: false,
-            summary: "Windows native launcher ready (no symlink required; install.ps1 adds bin to PATH)".to_string(),
+            summary:
+                "Windows native launcher ready (no symlink required; install.ps1 adds bin to PATH)"
+                    .to_string(),
         });
         if let Some(bin_dir) = launcher_path.parent() {
             let expected_norm = patmat::sys_windows::normalize_windows_key_path(bin_dir);
@@ -2976,8 +2981,8 @@ pub fn plan_install_with_options(
                             }
                         }
                     }
-                    let changed = !preserve_user_modified
-                        && (!snap.existed || snap.orig_bytes != new_bytes);
+                    let changed =
+                        !preserve_user_modified && (!snap.existed || snap.orig_bytes != new_bytes);
                     if let Some(svc_item) = plan
                         .items
                         .iter_mut()
@@ -3058,11 +3063,7 @@ pub fn plan_install_with_options(
                             snap.as_ref().is_some_and(|s| s.existed),
                         )
                     } else {
-                        (
-                            "in-app-connectors-ui".to_string(),
-                            false,
-                            false,
-                        )
+                        ("in-app-connectors-ui".to_string(), false, false)
                     };
                     let backup_planned = existed
                         && dc.config_strategy != DesktopConfigStrategy::InAppSettingsGuidanceOnly;
@@ -3444,8 +3445,8 @@ pub fn plan_uninstall_with_provider(
 
     // 1. `~/.local/bin/patmat` symlink (Unix default; on Windows only clean up if a legacy symlink exists)
     let bin_link = env.home.join(".local/bin/patmat");
-    let should_check_bin_symlink = !cfg!(windows)
-        || fs::symlink_metadata(&bin_link).is_ok_and(|m| m.file_type().is_symlink());
+    let should_check_bin_symlink =
+        !cfg!(windows) || fs::symlink_metadata(&bin_link).is_ok_and(|m| m.file_type().is_symlink());
     if should_check_bin_symlink {
         let bin_ev = loaded_manifest.classify(&["bin:patmat"], EntryKind::Symlink, &bin_link);
         plan_symlink_uninstall(
@@ -4439,8 +4440,8 @@ pub fn plan_uninstall_with_provider(
     //     any user-modified plist; Issue #49 AC1).
     if platform == TargetPlatform::MacosArm64 {
         let plist_exists = fs::symlink_metadata(&unit_path).is_ok();
-        let plist_is_symlink = fs::symlink_metadata(&unit_path)
-            .is_ok_and(|m| m.file_type().is_symlink());
+        let plist_is_symlink =
+            fs::symlink_metadata(&unit_path).is_ok_and(|m| m.file_type().is_symlink());
         if plist_exists && !plist_is_symlink {
             match FileSnapshot::capture(&unit_path) {
                 Ok(snap) => {
@@ -5698,9 +5699,9 @@ pub(crate) fn plan_windows_login_item_install(
     ops: &mut Vec<PlannedOp>,
 ) {
     let exe_str = exe_path.to_string_lossy().into_owned();
-    if let Err(msg) = patmat::service_windows::validate_windows_cmd_path(&exe_str)
-        .and_then(|()| patmat::service_windows::validate_windows_cmd_path(&install_root.to_string_lossy()))
-    {
+    if let Err(msg) = patmat::service_windows::validate_windows_cmd_path(&exe_str).and_then(|()| {
+        patmat::service_windows::validate_windows_cmd_path(&install_root.to_string_lossy())
+    }) {
         plan.parse_errors.push(ParseErrorItem {
             path: unit_path.to_string_lossy().into_owned(),
             format: "windows_cmd".to_string(),
@@ -5960,7 +5961,9 @@ pub(crate) fn plan_windows_login_item_uninstall(
                 preserve_reason: None,
             });
         }
-        patmat::service_windows::WindowsLoginItemRemovalDecision::RemoveOwned { sha256, .. } => {
+        patmat::service_windows::WindowsLoginItemRemovalDecision::RemoveOwned {
+            sha256, ..
+        } => {
             plan.items.push(PlanItem {
                 id: "service:windows_login_item".to_string(),
                 kind: "service".to_string(),
@@ -6036,8 +6039,9 @@ pub(crate) fn plan_skill_copy_install(
                 path: src_path.to_string_lossy().into_owned(),
                 format: "filesystem".to_string(),
                 reason: format!("missing repository SKILL.md: {e}"),
-                next_step: "Run patmat install from a complete pat-mat repository or release bundle."
-                    .to_string(),
+                next_step:
+                    "Run patmat install from a complete pat-mat repository or release bundle."
+                        .to_string(),
             });
             return false;
         }
@@ -7729,7 +7733,7 @@ mod tests {
 
     #[test]
     fn inspect_queue_inventory_captures_independent_notification_cutoff_and_fails_closed_on_incomplete()
-    {
+     {
         use patmat_core::identity::{HostKind, Incarnation};
         use patmat_store::{
             EnqueueNotificationJobParams, NotificationJobCasKey, NotificationJobEnqueueOutcome,

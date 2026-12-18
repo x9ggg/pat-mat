@@ -18,10 +18,10 @@
 //!   and sweeps all temporary files cleanly while already-submitted tasks continue.
 
 use std::collections::HashMap;
-#[cfg(unix)]
-use std::fs::{self, OpenOptions};
 #[cfg(not(unix))]
 use std::fs;
+#[cfg(unix)]
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -140,7 +140,10 @@ pub fn start_private_relay_server(
         max_request_bytes,
         default_ttl_ms: config.request_ttl_ms(),
         max_ttl_ms: (MAX_RELAY_WAIT_TTL_SECS * 1000) as i64,
-        capabilities: DAEMON_CAPABILITIES.iter().map(|s| (*s).to_string()).collect(),
+        capabilities: DAEMON_CAPABILITIES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
         mac_key_hex: hex(&mac_key),
     };
     let desc_bytes = serde_json::to_vec(&descriptor).map_err(|e| {
@@ -321,17 +324,21 @@ fn poll_relay_requests(inner: &Arc<RelayServerInner>) {
             }
         }
 
-        let processing_path = req_dir.join(format!(
-            ".processing.{relay_id}.{}.json",
-            hex(&random_16())
-        ));
+        let processing_path =
+            req_dir.join(format!(".processing.{relay_id}.{}.json", hex(&random_16())));
         if fs::rename(&req_path, &processing_path).is_err() {
             continue;
         }
 
-        let prev = inner.state.active_connections.fetch_add(1, Ordering::SeqCst);
+        let prev = inner
+            .state
+            .active_connections
+            .fetch_add(1, Ordering::SeqCst);
         if prev >= MAX_IPC_CONNECTIONS {
-            inner.state.active_connections.fetch_sub(1, Ordering::SeqCst);
+            inner
+                .state
+                .active_connections
+                .fetch_sub(1, Ordering::SeqCst);
             let _ = fs::remove_file(&processing_path);
             let busy = PatmatError::new(
                 ErrorCode::Busy,
@@ -352,7 +359,10 @@ fn poll_relay_requests(inner: &Arc<RelayServerInner>) {
             })
             .is_err()
         {
-            inner.state.active_connections.fetch_sub(1, Ordering::SeqCst);
+            inner
+                .state
+                .active_connections
+                .fetch_sub(1, Ordering::SeqCst);
             let _ = fs::remove_file(&processing_path);
         }
     }
@@ -380,22 +390,26 @@ fn process_claimed_relay_file(
 
     // Open with O_NOFOLLOW, verify fstat, read bounded bytes, and delete immediately so no
     // request body sits on disk while the handler runs.
-    let raw_bytes = match read_private_file_bounded(
-        &processing_path,
-        inner.state.paths.uid,
-        max_bytes,
-    ) {
-        Ok(b) => {
-            let _ = fs::remove_file(&processing_path);
-            b
-        }
-        Err(err) => {
-            let _ = fs::remove_file(&processing_path);
-            let _ = write_signed_error_response(&inner, &filename_relay_id, "", &err, false);
-            log_relay_outcome(&inner, "relay_read", None, Some(err.code.as_str()), start, 0);
-            return;
-        }
-    };
+    let raw_bytes =
+        match read_private_file_bounded(&processing_path, inner.state.paths.uid, max_bytes) {
+            Ok(b) => {
+                let _ = fs::remove_file(&processing_path);
+                b
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&processing_path);
+                let _ = write_signed_error_response(&inner, &filename_relay_id, "", &err, false);
+                log_relay_outcome(
+                    &inner,
+                    "relay_read",
+                    None,
+                    Some(err.code.as_str()),
+                    start,
+                    0,
+                );
+                return;
+            }
+        };
     let byte_count = raw_bytes.len();
 
     let envelope: RelayRequestEnvelope = match serde_json::from_slice(&raw_bytes) {
@@ -430,13 +444,8 @@ fn process_claimed_relay_file(
             "private file-relay envelope relay_id does not match filename",
         )
         .with_stage("relay");
-        let _ = write_signed_error_response(
-            &inner,
-            &filename_relay_id,
-            &nonce_for_resp,
-            &err,
-            false,
-        );
+        let _ =
+            write_signed_error_response(&inner, &filename_relay_id, &nonce_for_resp, &err, false);
         log_relay_outcome(
             &inner,
             &method_for_log,
@@ -462,13 +471,8 @@ fn process_claimed_relay_file(
             "management and restricted client kinds are forbidden over private file-relay; global management requires direct verifiable IPC.",
         )
         .with_stage("auth");
-        let _ = write_signed_error_response(
-            &inner,
-            &filename_relay_id,
-            &nonce_for_resp,
-            &err,
-            false,
-        );
+        let _ =
+            write_signed_error_response(&inner, &filename_relay_id, &nonce_for_resp, &err, false);
         log_relay_outcome(
             &inner,
             &method_for_log,
@@ -491,13 +495,8 @@ fn process_claimed_relay_file(
             ),
         )
         .with_stage("auth");
-        let _ = write_signed_error_response(
-            &inner,
-            &filename_relay_id,
-            &nonce_for_resp,
-            &err,
-            false,
-        );
+        let _ =
+            write_signed_error_response(&inner, &filename_relay_id, &nonce_for_resp, &err, false);
         log_relay_outcome(
             &inner,
             &method_for_log,
@@ -516,13 +515,8 @@ fn process_claimed_relay_file(
             "private file-relay request targets a different or stale daemon incarnation",
         )
         .with_stage("relay");
-        let _ = write_signed_error_response(
-            &inner,
-            &filename_relay_id,
-            &nonce_for_resp,
-            &err,
-            false,
-        );
+        let _ =
+            write_signed_error_response(&inner, &filename_relay_id, &nonce_for_resp, &err, false);
         log_relay_outcome(
             &inner,
             &method_for_log,
@@ -562,13 +556,8 @@ fn process_claimed_relay_file(
             "forged or tampered private file-relay request (MAC verification failed)",
         )
         .with_stage("relay");
-        let _ = write_signed_error_response(
-            &inner,
-            &filename_relay_id,
-            &nonce_for_resp,
-            &err,
-            false,
-        );
+        let _ =
+            write_signed_error_response(&inner, &filename_relay_id, &nonce_for_resp, &err, false);
         log_relay_outcome(
             &inner,
             &method_for_log,
@@ -584,13 +573,8 @@ fn process_claimed_relay_file(
     let now_ms = daemon_now_ms(&inner.state.paths);
     let max_ttl_ms = (MAX_RELAY_WAIT_TTL_SECS * 1000) as i64;
     if let Err(err) = validate_relay_request_timing_and_ids(&envelope, now_ms, max_ttl_ms) {
-        let _ = write_signed_error_response(
-            &inner,
-            &filename_relay_id,
-            &nonce_for_resp,
-            &err,
-            false,
-        );
+        let _ =
+            write_signed_error_response(&inner, &filename_relay_id, &nonce_for_resp, &err, false);
         log_relay_outcome(
             &inner,
             &method_for_log,
@@ -604,13 +588,8 @@ fn process_claimed_relay_file(
 
     // 5. Anti-replay verification (atomic insert under mutex).
     if let Err(err) = check_and_record_relay_nonce(&inner, &envelope, now_ms) {
-        let _ = write_signed_error_response(
-            &inner,
-            &filename_relay_id,
-            &nonce_for_resp,
-            &err,
-            false,
-        );
+        let _ =
+            write_signed_error_response(&inner, &filename_relay_id, &nonce_for_resp, &err, false);
         log_relay_outcome(
             &inner,
             &method_for_log,
@@ -652,13 +631,8 @@ fn process_claimed_relay_file(
         .adapter(envelope.host)
         .private_relay_policy(&verified.policy_query);
     if let Err(err) = evaluate_relay_permission(&inner.config, envelope.host, host_policy) {
-        let _ = write_signed_error_response(
-            &inner,
-            &filename_relay_id,
-            &nonce_for_resp,
-            &err,
-            false,
-        );
+        let _ =
+            write_signed_error_response(&inner, &filename_relay_id, &nonce_for_resp, &err, false);
         log_relay_outcome(
             &inner,
             &method_for_log,
@@ -678,13 +652,8 @@ fn process_claimed_relay_file(
             ),
         )
         .with_stage("relay");
-        let _ = write_signed_error_response(
-            &inner,
-            &filename_relay_id,
-            &nonce_for_resp,
-            &err,
-            false,
-        );
+        let _ =
+            write_signed_error_response(&inner, &filename_relay_id, &nonce_for_resp, &err, false);
         log_relay_outcome(
             &inner,
             &method_for_log,
@@ -941,10 +910,7 @@ fn check_and_record_relay_nonce(
     envelope: &RelayRequestEnvelope,
     now_ms: i64,
 ) -> Result<(), PatmatError> {
-    let mut map = inner
-        .seen_keys
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut map = inner.seen_keys.lock().unwrap_or_else(|e| e.into_inner());
     let prune_cutoff = now_ms.saturating_sub(MAX_RELAY_CLOCK_SKEW_MS);
     map.retain(|_, exp| *exp >= prune_cutoff);
 
@@ -976,7 +942,10 @@ fn write_signed_error_response(
     err: &PatmatError,
     had_lease: bool,
 ) -> Result<(), PatmatError> {
-    let rpc = RpcResponse::err(Value::from(1u64), RpcError::application(&err.clone().normalized()));
+    let rpc = RpcResponse::err(
+        Value::from(1u64),
+        RpcError::application(&err.clone().normalized()),
+    );
     write_signed_rpc_response(inner, relay_id, nonce, &rpc, had_lease)
 }
 
@@ -996,12 +965,18 @@ fn write_signed_rpc_response(
         .with_stage("relay"));
     }
     let response_val = serde_json::to_value(rpc_resp).map_err(|e| {
-        PatmatError::new(ErrorCode::InternalError, format!("serialize rpc response: {e}"))
-            .with_stage("relay")
+        PatmatError::new(
+            ErrorCode::InternalError,
+            format!("serialize rpc response: {e}"),
+        )
+        .with_stage("relay")
     })?;
     let response_bytes = serde_json::to_vec(&response_val).map_err(|e| {
-        PatmatError::new(ErrorCode::InternalError, format!("encode rpc response: {e}"))
-            .with_stage("relay")
+        PatmatError::new(
+            ErrorCode::InternalError,
+            format!("encode rpc response: {e}"),
+        )
+        .with_stage("relay")
     })?;
     let response_sha_hex = hex(&Sha256::digest(&response_bytes));
     let mut env = RelayResponseEnvelope {
@@ -1199,16 +1174,15 @@ pub fn read_private_file_bounded(
 ) -> Result<Vec<u8>, PatmatError> {
     let meta =
         patmat::sys_windows::verify_private_regular_file_windows(path, max_bytes as u64, "relay")?;
-    let file = patmat::sys_windows::open_private_file_windows(
-        path, true, false, false, false, false,
-    )
-    .map_err(|e| {
-        PatmatError::new(
-            ErrorCode::AuthDenied,
-            format!("cannot open private relay file {}: {e}", path.display()),
-        )
-        .with_stage("relay")
-    })?;
+    let file =
+        patmat::sys_windows::open_private_file_windows(path, true, false, false, false, false)
+            .map_err(|e| {
+                PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!("cannot open private relay file {}: {e}", path.display()),
+                )
+                .with_stage("relay")
+            })?;
     let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
     let mut limited = file.take((max_bytes as u64).saturating_add(1));
     limited.read_to_end(&mut buf).map_err(|e| {
@@ -1312,16 +1286,18 @@ pub fn write_private_file_atomic(
     payload: &[u8],
 ) -> Result<(), PatmatError> {
     let tmp_path = dir.join(format!(".tmp.{prefix}.{}", hex(&random_16())));
-    let mut file = patmat::sys_windows::open_private_file_windows(
-        &tmp_path, false, true, false, true, false,
-    )
-    .map_err(|e| {
-        PatmatError::new(
-            ErrorCode::IpcError,
-            format!("cannot create private temp file {}: {e}", tmp_path.display()),
-        )
-        .with_stage("relay")
-    })?;
+    let mut file =
+        patmat::sys_windows::open_private_file_windows(&tmp_path, false, true, false, true, false)
+            .map_err(|e| {
+                PatmatError::new(
+                    ErrorCode::IpcError,
+                    format!(
+                        "cannot create private temp file {}: {e}",
+                        tmp_path.display()
+                    ),
+                )
+                .with_stage("relay")
+            })?;
     if let Err(e) = file.write_all(payload).and_then(|_| file.flush()) {
         let _ = fs::remove_file(&tmp_path);
         return Err(PatmatError::new(
@@ -1362,7 +1338,10 @@ pub fn write_private_file_atomic(
         .map_err(|e| {
             PatmatError::new(
                 ErrorCode::IpcError,
-                format!("cannot create private temp file {}: {e}", tmp_path.display()),
+                format!(
+                    "cannot create private temp file {}: {e}",
+                    tmp_path.display()
+                ),
             )
             .with_stage("relay")
         })?;
@@ -1507,7 +1486,9 @@ mod tests {
         // Non-object params -> invalid_argument.
         let non_obj = sample_envelope("presets", HostKind::Herdr, None, None, json!(["bad"]));
         assert_eq!(
-            verify_envelope_caller_consistency(&non_obj).unwrap_err().code,
+            verify_envelope_caller_consistency(&non_obj)
+                .unwrap_err()
+                .code,
             ErrorCode::InvalidArgument
         );
 

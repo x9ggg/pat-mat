@@ -1,9 +1,9 @@
 //! Unix socket peer credential verification (`getpeereid` + `LOCAL_PEERPID` on macOS),
 //! `flock` wrapper, CSPRNG helper, and redacted structured logging (rulings Q5, Q7, Q10).
 
-use std::fs::{self, File};
 #[cfg(unix)]
 use std::fs::OpenOptions;
+use std::fs::{self, File};
 use std::io::Write;
 use std::net::TcpStream;
 #[cfg(unix)]
@@ -193,8 +193,10 @@ pub struct FlockGuard {
 #[cfg(windows)]
 impl FlockGuard {
     pub fn try_lock_exclusive(file: File) -> Result<Option<Self>, PatmatError> {
-        Ok(patmat::sys_windows::WindowsFileLockGuard::try_lock_exclusive(file)?
-            .map(|inner| Self { _inner: inner }))
+        Ok(
+            patmat::sys_windows::WindowsFileLockGuard::try_lock_exclusive(file)?
+                .map(|inner| Self { _inner: inner }),
+        )
     }
 
     pub fn lock_exclusive_blocking(file: File) -> Result<Self, PatmatError> {
@@ -539,9 +541,9 @@ pub fn is_relay_lease_held(lease_path: &Path, _expected_uid: u32) -> bool {
     if patmat::sys_windows::verify_owner_only_path(lease_path, "relay").is_err() {
         return false;
     }
-    let Ok(file) = patmat::sys_windows::open_private_file_windows(
-        lease_path, true, true, false, false, false,
-    ) else {
+    let Ok(file) =
+        patmat::sys_windows::open_private_file_windows(lease_path, true, true, false, false, false)
+    else {
         return false;
     };
     matches!(FlockGuard::try_lock_exclusive(file), Ok(None))

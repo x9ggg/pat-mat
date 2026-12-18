@@ -742,9 +742,7 @@ pub fn match_dsh_acp_turn_from_bytes(
     }
 
     let turn_id = matched_prompt_id.map(|p| format!("acp-prompt-{p}"));
-    let duration_ms = started_ts_ms
-        .zip(ended_ts_ms)
-        .map(|(s, e)| (e - s).max(0));
+    let duration_ms = started_ts_ms.zip(ended_ts_ms).map(|(s, e)| (e - s).max(0));
     let Some(session_id) = resolved_sid else {
         return DshMatchOutcome::Unmatched {
             reason: "session_id_unverified",
@@ -1002,7 +1000,8 @@ mod tests {
     }
 
     #[test]
-    fn dsh_fail_closed_on_truncation_drift_duplicate_tail_closed_transport_and_same_dir_ambiguity() {
+    fn dsh_fail_closed_on_truncation_drift_duplicate_tail_closed_transport_and_same_dir_ambiguity()
+    {
         let sid = "acp-sess-33334444";
 
         // 1. Truncated below baseline

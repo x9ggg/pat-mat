@@ -777,7 +777,10 @@ impl AcpClient {
         let deadline = Instant::now() + timeout;
         let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if matches!(g.state, AcpSessionState::Idle | AcpSessionState::Closed { .. }) {
+            if matches!(
+                g.state,
+                AcpSessionState::Idle | AcpSessionState::Closed { .. }
+            ) {
                 return g.state.clone();
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1728,13 +1731,8 @@ fn handle_incoming_message(shared: &Arc<AcpShared>, writer: &SharedWriter, val: 
                         observed_at_ms: obs_now,
                     });
                     let seq = g.next_turn_seq();
-                    let line = encode_dsh_permission_requested(
-                        seq,
-                        obs_now,
-                        &sid,
-                        cur_pid,
-                        &tool_call_id,
-                    );
+                    let line =
+                        encode_dsh_permission_requested(seq, obs_now, &sid, cur_pid, &tool_call_id);
                     g.push_turn_event_bytes(&line);
                     g.state = AcpSessionState::BlockedApproval {
                         request_id: req_id,

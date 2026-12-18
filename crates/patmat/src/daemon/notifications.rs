@@ -280,7 +280,8 @@ pub fn drain_one_pending_notification_for_target(
             Ok(_) => {}
             Err(_) => return NotificationDrainStep::DeferredBackoff,
         }
-        match store.list_pending_notification_jobs_for_target(target_instance_id, notif_cutoff, 64) {
+        match store.list_pending_notification_jobs_for_target(target_instance_id, notif_cutoff, 64)
+        {
             Ok(list) => list,
             Err(_) => return NotificationDrainStep::DeferredBackoff,
         }
@@ -339,10 +340,7 @@ pub fn drain_one_pending_notification_for_target(
 /// True iff `target_instance_id` currently has at least one ungated `pending` v6 notification job
 /// that is NOT already owned by a live `dsh` `DshReplyQueue` worker (used by `D/queue.rs`'s
 /// `worker_loop` exit re-check so concurrent nudges never strand deferred notifications).
-pub fn has_actionable_pending_notifications(
-    state: &DaemonState,
-    target_instance_id: &str,
-) -> bool {
+pub fn has_actionable_pending_notifications(state: &DaemonState, target_instance_id: &str) -> bool {
     let notif_cutoff = notification_cutoff_from_gate_state(&state.queue_resume_gate_state());
     if matches!(notif_cutoff, Some(None)) {
         return false;
@@ -354,7 +352,8 @@ pub fn has_actionable_pending_notifications(
             Ok(_) => {}
             Err(_) => return true,
         }
-        match store.list_pending_notification_jobs_for_target(target_instance_id, notif_cutoff, 64) {
+        match store.list_pending_notification_jobs_for_target(target_instance_id, notif_cutoff, 64)
+        {
             Ok(list) => list,
             Err(_) => return true,
         }
@@ -1040,10 +1039,7 @@ fn reconstruct_target_closed_envelope(
         .or_else(|| ask_opt.as_ref().map(|a| a.subject.clone()))
         .unwrap_or_default();
 
-    let actual_outcome = payload
-        .actual_outcome
-        .as_deref()
-        .unwrap_or("ask_exited");
+    let actual_outcome = payload.actual_outcome.as_deref().unwrap_or("ask_exited");
 
     let detail = match actual_outcome {
         "delivery_unknown_target_closed" => format!(
@@ -1095,7 +1091,10 @@ fn reconstruct_ask_result_or_reply_envelope(
         let Some(ask) = store.get_ask_record(&job.task_id).ok().flatten() else {
             return Err((
                 "ask_record_missing".to_string(),
-                format!("ask {} not found while reconstructing notification", job.task_id),
+                format!(
+                    "ask {} not found while reconstructing notification",
+                    job.task_id
+                ),
             ));
         };
         let sender_id = ask
@@ -1198,7 +1197,10 @@ fn reconstruct_ask_reply_envelope(
         let Some(ask) = store.get_ask_record(&job.task_id).ok().flatten() else {
             return Err((
                 "ask_record_missing".to_string(),
-                format!("ask {} not found while reconstructing notification", job.task_id),
+                format!(
+                    "ask {} not found while reconstructing notification",
+                    job.task_id
+                ),
             ));
         };
         let sender_id = ask
@@ -1221,7 +1223,10 @@ fn reconstruct_ask_reply_envelope_loaded(
     let Some(ref reply) = ask.reply else {
         return Err((
             "reply_record_missing".to_string(),
-            format!("reply for ask {} not found while reconstructing notification", ask.id),
+            format!(
+                "reply for ask {} not found while reconstructing notification",
+                ask.id
+            ),
         ));
     };
     let sender_pane = sender_inst
@@ -1240,7 +1245,11 @@ fn reconstruct_ask_reply_envelope_loaded(
         .unwrap_or(sender_pane);
     let sender_kind = sender_inst
         .map(|i| i.kind.as_str())
-        .or_else(|| ask.task_meta.as_ref().and_then(|m| m.target_kind.as_deref()))
+        .or_else(|| {
+            ask.task_meta
+                .as_ref()
+                .and_then(|m| m.target_kind.as_deref())
+        })
         .unwrap_or("agent");
     let sender_cwd = ask.task_meta.as_ref().and_then(|m| m.target_cwd.as_deref());
     let from_desc = format_sender_desc(

@@ -178,9 +178,7 @@ pub fn ensure_manage_target_allowed(
         if rel.ended_at.is_some() {
             return Err(PatmatError::new(
                 ErrorCode::StaleInstance,
-                format!(
-                    "sub-agent {target_label} ownership has ended; request was not delivered."
-                ),
+                format!("sub-agent {target_label} ownership has ended; request was not delivered."),
             )
             .with_stage("admission")
             .with_host(host.as_str())

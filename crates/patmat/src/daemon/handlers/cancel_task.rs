@@ -193,8 +193,7 @@ pub fn handle_ordinary_cancel_task(
         from_instance_id: &caller_inst.instance_id,
     };
     #[cfg(feature = "test-support")]
-    let inject_fault =
-        crate::daemon::queue::take_test_queue_commit_fault(&state.paths, "cancel");
+    let inject_fault = crate::daemon::queue::take_test_queue_commit_fault(&state.paths, "cancel");
     let cancelled = {
         let mut store = state.store();
         #[cfg(feature = "test-support")]

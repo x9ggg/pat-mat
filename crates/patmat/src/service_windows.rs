@@ -1363,11 +1363,15 @@ mod tests {
 
         // Absent + enabled -> CreateNew; absent + disabled -> NoopAbsentDisabled.
         assert_eq!(
-            evaluate_windows_login_item_install(&unit_path, root_a, exe_a, None, None, true, false, true),
+            evaluate_windows_login_item_install(
+                &unit_path, root_a, exe_a, None, None, true, false, true
+            ),
             WindowsLoginItemInstallDecision::CreateNew
         );
         assert_eq!(
-            evaluate_windows_login_item_install(&unit_path, root_a, exe_a, None, None, true, false, false),
+            evaluate_windows_login_item_install(
+                &unit_path, root_a, exe_a, None, None, true, false, false
+            ),
             WindowsLoginItemInstallDecision::NoopAbsentDisabled
         );
 
@@ -1393,14 +1397,7 @@ mod tests {
         ));
         assert!(matches!(
             evaluate_windows_login_item_install(
-                &unit_path,
-                root_a,
-                exe_a,
-                None,
-                None,
-                true,
-                false,
-                false,
+                &unit_path, root_a, exe_a, None, None, true, false, false,
             ),
             WindowsLoginItemInstallDecision::UpdateOrDisableOwned {
                 adopted_legacy: true,
@@ -1431,14 +1428,7 @@ mod tests {
         ));
         assert!(matches!(
             evaluate_windows_login_item_install(
-                &unit_path,
-                root_a,
-                exe_a,
-                None,
-                None,
-                true,
-                false,
-                true,
+                &unit_path, root_a, exe_a, None, None, true, false, true,
             ),
             WindowsLoginItemInstallDecision::Preserve { .. }
         ));
@@ -1449,7 +1439,9 @@ mod tests {
 
         // Foreign install MUST be preserved.
         assert!(matches!(
-            evaluate_windows_login_item_install(&unit_path, root_b, exe_b, None, None, true, false, true),
+            evaluate_windows_login_item_install(
+                &unit_path, root_b, exe_b, None, None, true, false, true
+            ),
             WindowsLoginItemInstallDecision::Preserve { .. }
         ));
 
@@ -1461,7 +1453,9 @@ mod tests {
             let sym = dir.path().join("sym-patmat-daemon.cmd");
             std::os::unix::fs::symlink(&target, &sym).unwrap();
             assert!(matches!(
-                evaluate_windows_login_item_install(&sym, root_a, exe_a, None, None, true, false, true),
+                evaluate_windows_login_item_install(
+                    &sym, root_a, exe_a, None, None, true, false, true
+                ),
                 WindowsLoginItemInstallDecision::RefuseUnsafe { .. }
             ));
         }

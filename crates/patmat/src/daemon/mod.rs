@@ -123,10 +123,7 @@ fn effective_shutdown_drain_timeout(#[allow(unused_variables)] paths: &RuntimePa
         let cfg_path = paths.state_dir.join("test_ipc_config.json");
         if let Ok(raw) = fs::read_to_string(&cfg_path) {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-                if let Some(ms) = v
-                    .get("shutdown_drain_timeout_ms")
-                    .and_then(|x| x.as_u64())
-                {
+                if let Some(ms) = v.get("shutdown_drain_timeout_ms").and_then(|x| x.as_u64()) {
                     return Duration::from_millis(ms.clamp(50, 60_000));
                 }
             }
@@ -142,10 +139,7 @@ enum DesktopControlPoll {
 }
 
 #[cfg(unix)]
-fn poll_desktop_control_wait(
-    stream: &LocalIpcStream,
-    timeout: Duration,
-) -> DesktopControlPoll {
+fn poll_desktop_control_wait(stream: &LocalIpcStream, timeout: Duration) -> DesktopControlPoll {
     let fd = stream.as_raw_fd();
     let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
     let mut pfd = libc::pollfd {
@@ -176,10 +170,7 @@ fn poll_desktop_control_wait(
 }
 
 #[cfg(windows)]
-fn poll_desktop_control_wait(
-    stream: &LocalIpcStream,
-    timeout: Duration,
-) -> DesktopControlPoll {
+fn poll_desktop_control_wait(stream: &LocalIpcStream, timeout: Duration) -> DesktopControlPoll {
     match stream.poll_readable(timeout) {
         patmat::transport_windows::WindowsPipePoll::Readable => DesktopControlPoll::Readable,
         patmat::transport_windows::WindowsPipePoll::Disconnected => {
@@ -460,27 +451,29 @@ pub fn run_foreground_with_options(opts: DaemonRunOptions) -> Result<(), PatmatE
     //     Cross-service-switch execution handle reconciliation runs right after `DaemonState::new`
     //     so detached `dsh` ACP bridges can reattach with live host/process/session/turn checks
     //     BEFORE binding the IPC socket or resuming target queues (ADR 0009, #45, #47).
-    let (queue_resume_gate_state, gate_load_error) =
-        match QueueResumeGateStore::load_readonly(&paths.state_dir, paths.uid) {
-            Ok(Some(gate)) => (QueueResumeGateState::Loaded(gate), None),
-            Ok(None) => (QueueResumeGateState::None, None),
-            Err(reason) => {
-                append_redacted_log(
-                    &daemon_log,
-                    true,
-                    &RedactedLogEntry {
-                        direction: "internal",
-                        method: "load_queue_resume_gate",
-                        request_id: None,
-                        operation_id: None,
-                        host: None,
-                        stage: Some("daemon"),
-                        error_code: Some(ErrorCode::DaemonUnavailable.as_str()),
-                        duration_ms: None,
-                        byte_count: None,
-                    },
-                );
-                let err_rec = LastDaemonError::redacted(
+    let (queue_resume_gate_state, gate_load_error) = match QueueResumeGateStore::load_readonly(
+        &paths.state_dir,
+        paths.uid,
+    ) {
+        Ok(Some(gate)) => (QueueResumeGateState::Loaded(gate), None),
+        Ok(None) => (QueueResumeGateState::None, None),
+        Err(reason) => {
+            append_redacted_log(
+                &daemon_log,
+                true,
+                &RedactedLogEntry {
+                    direction: "internal",
+                    method: "load_queue_resume_gate",
+                    request_id: None,
+                    operation_id: None,
+                    host: None,
+                    stage: Some("daemon"),
+                    error_code: Some(ErrorCode::DaemonUnavailable.as_str()),
+                    duration_ms: None,
+                    byte_count: None,
+                },
+            );
+            let err_rec = LastDaemonError::redacted(
                     now_utc_ms(),
                     ErrorCode::DaemonUnavailable.as_str(),
                     Some("daemon".to_string()),
@@ -491,9 +484,9 @@ pub fn run_foreground_with_options(opts: DaemonRunOptions) -> Result<(), PatmatE
                             .to_string(),
                     ),
                 );
-                (QueueResumeGateState::LoadFailed { reason }, Some(err_rec))
-            }
-        };
+            (QueueResumeGateState::LoadFailed { reason }, Some(err_rec))
+        }
+    };
 
     // 3. Validate runtime directory and remove a stale socket ONLY after holding daemon.lock
     //    and confirming no listener answers (rulings Q7).

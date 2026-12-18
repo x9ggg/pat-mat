@@ -58,9 +58,9 @@ pub use turns::{
 use std::collections::BTreeSet;
 #[cfg(unix)]
 use std::ffi::{CStr, CString};
+use std::fs;
 #[cfg(unix)]
 use std::fs::OpenOptions;
-use std::fs;
 use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -751,7 +751,8 @@ impl Store {
         // - `queued` management items for revoked/superseded clients are cancelled (`credential_revoked`);
         // - remaining `queued` items stay `queued` (`confirmed_not_sent`) and are NOT flipped to `failed`.
         let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
-        let _ = queue::recover_queue_on_startup_in_tx(&tx, self.schema_version, answered_ms, now_ms)?;
+        let _ =
+            queue::recover_queue_on_startup_in_tx(&tx, self.schema_version, answered_ms, now_ms)?;
 
         let queued_op_sql = if self.schema_version >= 3 {
             "UPDATE operations SET state = 'failed', updated_at = ?1
@@ -808,8 +809,12 @@ impl Store {
         } else {
             "UPDATE deliveries SET state = 'failed', host_code = 'interrupted_before_send', finished_at = ?1 WHERE state = 'queued'"
         };
-        tx.execute(queued_deliv_sql, params![now_ms])
-            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("recover queued deliveries: {e}")))?;
+        tx.execute(queued_deliv_sql, params![now_ms]).map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("recover queued deliveries: {e}"),
+            )
+        })?;
         tx.execute(
             "UPDATE deliveries SET state = 'unknown', host_code = 'interrupted_during_send', finished_at = ?1 WHERE state = 'sending'",
             params![now_ms],
@@ -2625,9 +2630,9 @@ impl Store {
                 request_id,
                 outcome_json,
             }),
-            QueuedNoticeAdmission::PendingSlotOccupied(_) => unreachable!(
-                "PendingSlotPolicy::default() never returns PendingSlotOccupied"
-            ),
+            QueuedNoticeAdmission::PendingSlotOccupied(_) => {
+                unreachable!("PendingSlotPolicy::default() never returns PendingSlotOccupied")
+            }
         }
     }
 
@@ -2675,9 +2680,9 @@ impl Store {
                 request_id,
                 outcome_json,
             }),
-            QueuedNoticeAdmission::PendingSlotOccupied(_) => unreachable!(
-                "PendingSlotPolicy::default() never returns PendingSlotOccupied"
-            ),
+            QueuedNoticeAdmission::PendingSlotOccupied(_) => {
+                unreachable!("PendingSlotPolicy::default() never returns PendingSlotOccupied")
+            }
         }
     }
 
@@ -3388,7 +3393,14 @@ impl Store {
             })?;
 
         // 1. Replay / conflict check on `req.operation_id`.
-        type OpRow = (String, String, String, String, Option<String>, Option<String>);
+        type OpRow = (
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+        );
         let existing: Option<OpRow> = tx
             .query_row(
                 "SELECT principal_id, method, args_sha256, state, request_id, outcome_json
@@ -3777,14 +3789,13 @@ impl Store {
             }
         }
 
-        let item =
-            queue::load_queue_item_by_message_id_in_conn(&tx, self.schema_version, &ask_id)?
-                .ok_or_else(|| {
-                    store_err(
-                        ErrorCode::StoreFailure,
-                        format!("newly claimed pre-turn-1 queue item {ask_id} missing"),
-                    )
-                })?;
+        let item = queue::load_queue_item_by_message_id_in_conn(&tx, self.schema_version, &ask_id)?
+            .ok_or_else(|| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("newly claimed pre-turn-1 queue item {ask_id} missing"),
+                )
+            })?;
 
         tx.commit().map_err(|e| {
             store_err(
@@ -4101,9 +4112,8 @@ impl Store {
                 eff_meta.input_marker = rendered_marker_for_meta.as_deref();
             }
             if eff_meta.parent_instance_id.is_none() {
-                eff_meta.parent_instance_id = pending_turn
-                    .as_ref()
-                    .map(|p| p.parent_instance_id.as_str());
+                eff_meta.parent_instance_id =
+                    pending_turn.as_ref().map(|p| p.parent_instance_id.as_str());
             }
             results::insert_task_results_meta_in_tx(
                 &tx,
@@ -4348,7 +4358,10 @@ impl Store {
         };
 
         // 3. Check open-request expiry and cancelled/replaced status before accepting a reply (Q10, #40).
-        if matches!(ask.queue_state.as_deref(), Some("cancelled") | Some("replaced")) {
+        if matches!(
+            ask.queue_state.as_deref(),
+            Some("cancelled") | Some("replaced")
+        ) {
             let (code, msg) = if ask.queue_state.as_deref() == Some("replaced") {
                 (
                     ErrorCode::Replaced,
@@ -5704,7 +5717,9 @@ impl Store {
         if rec.revoked_at.is_some() {
             return Err(PatmatError::new(
                 ErrorCode::CredentialRevoked,
-                format!("management client {client_id} has been revoked; pair again before upgrading"),
+                format!(
+                    "management client {client_id} has been revoked; pair again before upgrading"
+                ),
             )
             .with_stage("auth")
             .with_target(client_id));
@@ -5712,7 +5727,9 @@ impl Store {
         if rec.paired_at != expected_paired_at {
             return Err(PatmatError::new(
                 ErrorCode::OperationConflict,
-                format!("management client {client_id} pairing changed concurrently; retry upgrade"),
+                format!(
+                    "management client {client_id} pairing changed concurrently; retry upgrade"
+                ),
             )
             .with_stage("auth")
             .with_target(client_id));
@@ -6623,7 +6640,9 @@ impl Store {
             "SELECT id FROM asks WHERE expires_at <= ?1".to_string()
         };
         let expiring_notices_subquery = if self.schema_version >= 3 {
-            format!("SELECT id FROM notices WHERE expires_at <= ?1 AND id NOT IN ({active_or_paused_queue_ids_sql})")
+            format!(
+                "SELECT id FROM notices WHERE expires_at <= ?1 AND id NOT IN ({active_or_paused_queue_ids_sql})"
+            )
         } else {
             "SELECT id FROM notices WHERE expires_at <= ?1".to_string()
         };
@@ -6834,7 +6853,9 @@ impl Store {
                 )
             })?;
             tx.execute(
-                &format!("DELETE FROM task_results_meta WHERE ask_id IN ({expiring_asks_subquery})"),
+                &format!(
+                    "DELETE FROM task_results_meta WHERE ask_id IN ({expiring_asks_subquery})"
+                ),
                 params![now_ms],
             )
             .map_err(|e| {
@@ -7750,7 +7771,12 @@ fn load_ask_in_conn(
         rec.turn_state = turn_state;
         rec.terminal_outcome = terminal_outcome;
         let (queue_state, defer_reason, last_attempt_at, target_paused_reason) =
-            queue::load_ask_queue_summary_in_conn(conn, schema_version, ask_id, &rec.to_instance_id)?;
+            queue::load_ask_queue_summary_in_conn(
+                conn,
+                schema_version,
+                ask_id,
+                &rec.to_instance_id,
+            )?;
         rec.queue_state = queue_state;
         rec.defer_reason = defer_reason;
         rec.last_attempt_at = last_attempt_at;
@@ -8282,7 +8308,9 @@ fn restore_private_prev_to_token_at(
         Err(e) => {
             return Err(store_err(
                 ErrorCode::StoreFailure,
-                format!("cannot inspect credential file for client {client_id} before restore: {e}"),
+                format!(
+                    "cannot inspect credential file for client {client_id} before restore: {e}"
+                ),
             ));
         }
     }
@@ -11245,7 +11273,10 @@ mod tests {
 
         let mut upgraded = Store::open(legacy_dir.path(), t0 + 100).unwrap();
         assert_eq!(upgraded.schema_version(), SCHEMA_VERSION);
-        let lp = upgraded.get_ask_record(&legacy_pending_id).unwrap().unwrap();
+        let lp = upgraded
+            .get_ask_record(&legacy_pending_id)
+            .unwrap()
+            .unwrap();
         assert_eq!(lp.notification_state.as_deref(), Some("failed"));
         assert_eq!(
             lp.notification_error.as_deref(),
@@ -11256,7 +11287,10 @@ mod tests {
                 .claim_notification(&legacy_pending_id, t0 + 110)
                 .unwrap()
         );
-        let lc = upgraded.get_ask_record(&legacy_claimed_id).unwrap().unwrap();
+        let lc = upgraded
+            .get_ask_record(&legacy_claimed_id)
+            .unwrap()
+            .unwrap();
         assert_eq!(lc.notification_state.as_deref(), Some("unknown"));
         assert_eq!(
             lc.notification_error.as_deref(),
@@ -14732,7 +14766,8 @@ mod tests {
         // 1. Create a resolved `delivery_unknown` ask AND a resolved `delivery_unknown` notice on
         //    `target_resolved`, plus a PENDING `delivery_unknown` ask on `target_pending`.
         let resolved_ask_op = "op_d6000000000000000000000000000001";
-        let resolved_ask_id = admit_unknown_ask(&mut store, resolved_ask_op, &target_resolved, 0x71, t0 + 10);
+        let resolved_ask_id =
+            admit_unknown_ask(&mut store, resolved_ask_op, &target_resolved, 0x71, t0 + 10);
 
         let resolved_notice_op = "op_d6000000000000000000000000000002";
         let resolved_notice_id = match store
@@ -14802,7 +14837,11 @@ mod tests {
             )
             .unwrap();
         let claimed_notice = match store
-            .claim_next_delivery_batch(&target_resolved.instance_id, Some(&resolved_notice_id), t0 + 31)
+            .claim_next_delivery_batch(
+                &target_resolved.instance_id,
+                Some(&resolved_notice_id),
+                t0 + 31,
+            )
             .unwrap()
         {
             QueueBatchClaimResult::Claimed { items, .. } => items,
@@ -14845,16 +14884,25 @@ mod tests {
             .unwrap();
 
         let pending_ask_op = "op_d6000000000000000000000000000003";
-        let pending_ask_id = admit_unknown_ask(&mut store, pending_ask_op, &target_pending, 0x73, t0 + 40);
+        let pending_ask_id =
+            admit_unknown_ask(&mut store, pending_ask_op, &target_pending, 0x73, t0 + 40);
 
         // Confirm `delivery_queue.state` is STILL `'delivery_unknown'` on the resolved rows
         // (matching #42's intentional audit invariant).
         assert_eq!(
-            store.get_queue_item(&resolved_ask_id).unwrap().unwrap().state,
+            store
+                .get_queue_item(&resolved_ask_id)
+                .unwrap()
+                .unwrap()
+                .state,
             patmat_core::queue::QueueItemState::DeliveryUnknown
         );
         assert_eq!(
-            store.get_queue_item(&resolved_notice_id).unwrap().unwrap().state,
+            store
+                .get_queue_item(&resolved_notice_id)
+                .unwrap()
+                .unwrap()
+                .state,
             patmat_core::queue::QueueItemState::DeliveryUnknown
         );
 
@@ -14863,7 +14911,11 @@ mod tests {
             .conn
             .execute(
                 "UPDATE instances SET ended_at = ?1 WHERE instance_id IN (?2, ?3)",
-                params![t0 + 100, &target_resolved.instance_id, &target_pending.instance_id],
+                params![
+                    t0 + 100,
+                    &target_resolved.instance_id,
+                    &target_pending.instance_id
+                ],
             )
             .unwrap();
 
@@ -14888,8 +14940,18 @@ mod tests {
 
         // Resolved `delivery_unknown` ask, notice, resolutions, queue rows, ended instance, and
         // operations MUST all be pruned!
-        assert!(store.get_delivery_resolution(&resolved_ask_id).unwrap().is_none());
-        assert!(store.get_delivery_resolution(&resolved_notice_id).unwrap().is_none());
+        assert!(
+            store
+                .get_delivery_resolution(&resolved_ask_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_delivery_resolution(&resolved_notice_id)
+                .unwrap()
+                .is_none()
+        );
         assert!(store.get_queue_item(&resolved_ask_id).unwrap().is_none());
         assert!(store.get_queue_item(&resolved_notice_id).unwrap().is_none());
         assert!(store.get_ask_record(&resolved_ask_id).unwrap().is_none());
@@ -14901,9 +14963,15 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(notice_count, 0, "resolved delivery_unknown notice must be pruned");
+        assert_eq!(
+            notice_count, 0,
+            "resolved delivery_unknown notice must be pruned"
+        );
         assert!(
-            store.get_instance(&target_resolved.instance_id).unwrap().is_none(),
+            store
+                .get_instance(&target_resolved.instance_id)
+                .unwrap()
+                .is_none(),
             "ended instance whose delivery_unknown rows were all resolved must be pruned"
         );
         let resolved_ops_left: i64 = store
@@ -14921,10 +14989,20 @@ mod tests {
 
         // Meanwhile, PENDING `delivery_unknown` ask + resolution + queue row + target_pending +
         // operation MUST ALL stay pinned!
-        assert!(store.get_delivery_resolution(&pending_ask_id).unwrap().is_some());
+        assert!(
+            store
+                .get_delivery_resolution(&pending_ask_id)
+                .unwrap()
+                .is_some()
+        );
         assert!(store.get_queue_item(&pending_ask_id).unwrap().is_some());
         assert!(store.get_ask_record(&pending_ask_id).unwrap().is_some());
-        assert!(store.get_instance(&target_pending.instance_id).unwrap().is_some());
+        assert!(
+            store
+                .get_instance(&target_pending.instance_id)
+                .unwrap()
+                .is_some()
+        );
         let pending_op_left: i64 = store
             .conn
             .query_row(
@@ -14933,7 +15011,10 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(pending_op_left, 1, "pending delivery_unknown operation must stay pinned");
+        assert_eq!(
+            pending_op_left, 1,
+            "pending delivery_unknown operation must stay pinned"
+        );
     }
 }
 

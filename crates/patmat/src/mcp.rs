@@ -35,6 +35,8 @@ use patmat_core::presets::{PresetScopeFilter, render_presets_text};
 use patmat_core::projection::{PEEK_MAX_LINES, PEEK_MIN_LINES, validate_peek_lines};
 use patmat_core::queue::ResolveDeliveryAction;
 use patmat_core::roster::RosterScope;
+#[cfg(test)]
+use patmat_proto::management_mcp_tools;
 use patmat_proto::{
     AnswerArgs, AnswerDialogArgs, AskArgs, CancelTaskArgs, CardArgs, ClientKind, CloseAgentArgs,
     DismissArgs, GetResultArgs, InterruptAgentArgs, ListTasksArgs, MAX_STOP_TIMEOUT_SECONDS,
@@ -43,8 +45,6 @@ use patmat_proto::{
     SendMessageArgs, SpawnArgs, StartAgentArgs, SteerArgs, StopArgs, TellArgs, WhoArgs,
     management_mcp_tools_for_scope, management_tool_descriptor, ordinary_mcp_tools, rpc_code,
 };
-#[cfg(test)]
-use patmat_proto::management_mcp_tools;
 use serde_json::{Map, Value, json};
 
 use crate::cli::{
@@ -372,10 +372,7 @@ where
     let tracked_session = call.tracked_mgmt_session();
     let handle = spawn_worker(Box::new(move || {
         let outcome = execute_tool_call(call, Some(&token));
-        reconcile_mgmt_auth_invalidation(
-            tracked_session.as_ref(),
-            outcome.error_code.as_deref(),
-        );
+        reconcile_mgmt_auth_invalidation(tracked_session.as_ref(), outcome.error_code.as_deref());
         inflight_c.unregister(&worker_key);
         // Per MCP 2025-06-18, do not emit a response for a cancelled request.
         if token.is_cancelled() {
@@ -3604,7 +3601,11 @@ fn execute_management_tool(call: ManagementToolCall, cancel: Option<&CancelToken
                     let data = serde_json::to_value(&res).unwrap_or(Value::Null);
                     if let Some(ref err) = res.error {
                         let err = err.clone().normalized();
-                        ToolOutcome::err_with_data(format!("{text}\n{}", err.cli_text()), data, &err)
+                        ToolOutcome::err_with_data(
+                            format!("{text}\n{}", err.cli_text()),
+                            data,
+                            &err,
+                        )
                     } else {
                         ToolOutcome::ok(text, data, res.warnings)
                     }
@@ -3696,11 +3697,7 @@ fn execute_management_tool(call: ManagementToolCall, cancel: Option<&CancelToken
                 let data = serde_json::to_value(&start_res).unwrap_or(Value::Null);
                 return ToolOutcome::ok(text, data, start_res.warnings);
             }
-            let Some(ask_id) = start_res
-                .initial_ask_id
-                .clone()
-                .filter(|s| !s.is_empty())
-            else {
+            let Some(ask_id) = start_res.initial_ask_id.clone().filter(|s| !s.is_empty()) else {
                 let data = serde_json::to_value(&start_res).unwrap_or(Value::Null);
                 let text = format_start_agent_text(&start_res);
                 return ToolOutcome::ok(text, data, start_res.warnings);
@@ -3724,28 +3721,26 @@ fn execute_management_tool(call: ManagementToolCall, cancel: Option<&CancelToken
                 Err(err) => ToolOutcome::err(&err),
             }
         }
-        ParsedManagementTool::CloseAgent(args) => {
-            match call_desktop_close_agent(call.auth, args) {
-                Ok(res) => {
-                    let data = serde_json::to_value(&res).unwrap_or(Value::Null);
-                    match res.error {
-                        None => {
-                            let text = append_mcp_warnings(res.render_text(), &res.warnings);
-                            ToolOutcome::ok(text, data, res.warnings)
-                        }
-                        Some(ref err) => {
-                            let err = err.clone().normalized();
-                            let text = append_mcp_warnings(
-                                format!("{}\n{}", res.render_text(), err.cli_text()),
-                                &res.warnings,
-                            );
-                            ToolOutcome::err_with_data(text, data, &err)
-                        }
+        ParsedManagementTool::CloseAgent(args) => match call_desktop_close_agent(call.auth, args) {
+            Ok(res) => {
+                let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                match res.error {
+                    None => {
+                        let text = append_mcp_warnings(res.render_text(), &res.warnings);
+                        ToolOutcome::ok(text, data, res.warnings)
+                    }
+                    Some(ref err) => {
+                        let err = err.clone().normalized();
+                        let text = append_mcp_warnings(
+                            format!("{}\n{}", res.render_text(), err.cli_text()),
+                            &res.warnings,
+                        );
+                        ToolOutcome::err_with_data(text, data, &err)
                     }
                 }
-                Err(err) => ToolOutcome::err(&err),
             }
-        }
+            Err(err) => ToolOutcome::err(&err),
+        },
         ParsedManagementTool::ListTasks(args) => match call_desktop_list_tasks(call.auth, args) {
             Ok(res) => {
                 let text = format_list_tasks_text(&res);
@@ -3757,15 +3752,13 @@ fn execute_management_tool(call: ManagementToolCall, cancel: Option<&CancelToken
         ParsedManagementTool::GetResult(args) => {
             run_mcp_manage_get_result(call.auth, args, None, cancel)
         }
-        ParsedManagementTool::CancelTask(args) => {
-            match call_desktop_cancel_task(call.auth, args) {
-                Ok(res) => {
-                    let data = serde_json::to_value(&res).unwrap_or(Value::Null);
-                    ToolOutcome::ok(res.cli_line(), data, Vec::new())
-                }
-                Err(err) => ToolOutcome::err(&err),
+        ParsedManagementTool::CancelTask(args) => match call_desktop_cancel_task(call.auth, args) {
+            Ok(res) => {
+                let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                ToolOutcome::ok(res.cli_line(), data, Vec::new())
             }
-        }
+            Err(err) => ToolOutcome::err(&err),
+        },
         ParsedManagementTool::ResolveDelivery(args) => {
             match call_desktop_resolve_delivery(call.auth, args) {
                 Ok(res) => {
@@ -4874,8 +4867,10 @@ mod tests {
             ManagementScope::Full,
             Some("auth_denied"),
             || {
-                Err(PatmatError::new(ErrorCode::AuthDenied, "origin verification failed")
-                    .with_stage("auth"))
+                Err(
+                    PatmatError::new(ErrorCode::AuthDenied, "origin verification failed")
+                        .with_stage("auth"),
+                )
             },
         );
         assert_eq!(
@@ -4983,11 +4978,17 @@ mod tests {
     struct FailingWriter;
     impl Write for FailingWriter {
         fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-            Err(io::Error::new(io::ErrorKind::BrokenPipe, "simulated broken stdout"))
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "simulated broken stdout",
+            ))
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            Err(io::Error::new(io::ErrorKind::BrokenPipe, "simulated broken stdout"))
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "simulated broken stdout",
+            ))
         }
     }
 
@@ -5008,7 +5009,10 @@ mod tests {
             Some(1),
         );
         assert!(!ok, "broken pipe writer must return false");
-        assert!(sink.is_closed(), "sink must latch closed after write failure");
+        assert!(
+            sink.is_closed(),
+            "sink must latch closed after write failure"
+        );
         if sink.is_closed() {
             inflight.cancel_all();
         }

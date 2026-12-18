@@ -275,8 +275,7 @@ pub fn match_codex_turn_from_bytes(
 
     let header_slice = &full_bytes[..full_bytes.len().min(32 * 1024)];
     let meta = parse_codex_session_meta(header_slice);
-    if let (Some(meta), Some(expected_sid)) =
-        (&meta, expected_session_id.filter(|s| !s.is_empty()))
+    if let (Some(meta), Some(expected_sid)) = (&meta, expected_session_id.filter(|s| !s.is_empty()))
     {
         if meta.session_id != expected_sid {
             return CodexMatchOutcome::Unmatched {
@@ -985,8 +984,12 @@ mod tests {
             ),
             json!({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1", "last_agent_message": "Before I proceed, please confirm: should I target staging or production?"}}),
         ]);
-        match match_codex_turn_from_bytes(&clar, Some("sid-clar-1111"), "[pat&mat send mgr-clar]", 0)
-        {
+        match match_codex_turn_from_bytes(
+            &clar,
+            Some("sid-clar-1111"),
+            "[pat&mat send mgr-clar]",
+            0,
+        ) {
             CodexMatchOutcome::Matched { kind, .. } => {
                 assert_eq!(kind, AutoResultKind::Clarification);
             }
@@ -1000,8 +1003,12 @@ mod tests {
             assistant_msg(Some("commentary"), "Working..."),
             json!({"type": "event_msg", "payload": {"type": "turn_aborted", "reason": "interrupted"}}),
         ]);
-        match match_codex_turn_from_bytes(&intr, Some("sid-intr-1111"), "[pat&mat send mgr-intr]", 0)
-        {
+        match match_codex_turn_from_bytes(
+            &intr,
+            Some("sid-intr-1111"),
+            "[pat&mat send mgr-intr]",
+            0,
+        ) {
             CodexMatchOutcome::Matched { kind, .. } => {
                 assert_eq!(kind, AutoResultKind::Interrupted);
             }
@@ -1027,7 +1034,12 @@ mod tests {
 
         // 4. Session ID mismatch -> Unmatched
         assert_eq!(
-            match_codex_turn_from_bytes(&clar, Some("sid-other-9999"), "[pat&mat send mgr-clar]", 0),
+            match_codex_turn_from_bytes(
+                &clar,
+                Some("sid-other-9999"),
+                "[pat&mat send mgr-clar]",
+                0
+            ),
             CodexMatchOutcome::Unmatched {
                 reason: "session_id_mismatch"
             }
@@ -1131,7 +1143,7 @@ mod tests {
 
     #[test]
     fn corrupt_complete_middle_lines_fail_closed_across_all_match_paths_while_partial_trailing_waits()
-    {
+     {
         let sid = "sid-corrupt-1111";
         let marker = "[pat&mat send mgr-corrupt]";
         let header = jsonl(&[session_meta_line(sid, "/repo")]);

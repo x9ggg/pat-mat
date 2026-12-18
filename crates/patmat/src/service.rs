@@ -96,8 +96,8 @@ pub fn read_private_json_readonly<T: DeserializeOwned>(
             path.display()
         ));
     }
-    let raw = String::from_utf8(buf)
-        .map_err(|e| format!("invalid UTF-8 in {}: {e}", path.display()))?;
+    let raw =
+        String::from_utf8(buf).map_err(|e| format!("invalid UTF-8 in {}: {e}", path.display()))?;
     let parsed = serde_json::from_str(&raw)
         .map_err(|e| format!("invalid JSON in {}: {e}", path.display()))?;
     Ok(Some(parsed))
@@ -181,16 +181,15 @@ pub fn write_private_json_atomic<T: Serialize>(
             .with_stage("daemon")
         })?;
     #[cfg(windows)]
-    let mut f = patmat::sys_windows::open_private_file_windows(
-        &tmp_path, false, true, false, true, false,
-    )
-    .map_err(|e| {
-        PatmatError::new(
-            ErrorCode::DaemonUnavailable,
-            format!("failed to create temp file {}: {e}", tmp_path.display()),
-        )
-        .with_stage("daemon")
-    })?;
+    let mut f =
+        patmat::sys_windows::open_private_file_windows(&tmp_path, false, true, false, true, false)
+            .map_err(|e| {
+                PatmatError::new(
+                    ErrorCode::DaemonUnavailable,
+                    format!("failed to create temp file {}: {e}", tmp_path.display()),
+                )
+                .with_stage("daemon")
+            })?;
     if let Err(e) = f.write_all(&bytes).and_then(|()| f.sync_all()) {
         let _ = fs::remove_file(&tmp_path);
         return Err(PatmatError::new(
@@ -1156,7 +1155,8 @@ mod tests {
 
         // 2. Direct `write_private_json_atomic` MUST reject any payload > 256 KiB before writing!
         let huge_path = paths.state_dir.join("oversized.json");
-        let huge_val = serde_json::json!({ "blob": "a".repeat((MAX_STATE_JSON_BYTES as usize) + 1024) });
+        let huge_val =
+            serde_json::json!({ "blob": "a".repeat((MAX_STATE_JSON_BYTES as usize) + 1024) });
         let write_err = write_private_json_atomic(&huge_path, paths.uid, &huge_val).unwrap_err();
         assert!(write_err.message.contains("exceeds max state JSON size"));
         assert!(!huge_path.exists());

@@ -661,19 +661,19 @@ pub fn handle_dismiss(
         None => adapter.inspect(&dismiss_addr, now_utc_ms()),
     }
     .map_err(|e| {
-            let mapped = if e.code == ErrorCode::TargetNotFound {
-                PatmatError::new(
-                    ErrorCode::TargetGone,
-                    format!("{target_input} ({}) is already gone.", target_agent.pane_id),
-                )
-                .with_stage("dismiss")
-                .with_host(host_kind.as_str())
-                .with_target(&target_agent.pane_id)
-            } else {
-                e
-            };
-            fail_op(mapped)
-        })?;
+        let mapped = if e.code == ErrorCode::TargetNotFound {
+            PatmatError::new(
+                ErrorCode::TargetGone,
+                format!("{target_input} ({}) is already gone.", target_agent.pane_id),
+            )
+            .with_stage("dismiss")
+            .with_host(host_kind.as_str())
+            .with_target(&target_agent.pane_id)
+        } else {
+            e
+        };
+        fail_op(mapped)
+    })?;
 
     // MF-04: require live child to remain listed AND match its verified incarnation (or matching
     // pre-turn-1 `herdr:spawn_terminal` terminal_id / its exact turn-1 `herdr:codex` upgrade)
@@ -893,13 +893,13 @@ pub fn handle_dismiss(
         },
     )
     .map_err(|err| {
-            let op_state = if err.code == ErrorCode::OperationUnknown {
-                "unknown"
-            } else {
-                "failed"
-            };
-            finish_dismiss_op_err(state, &operation_id, op_state, err)
-        })?;
+        let op_state = if err.code == ErrorCode::OperationUnknown {
+            "unknown"
+        } else {
+            "failed"
+        };
+        finish_dismiss_op_err(state, &operation_id, op_state, err)
+    })?;
 
     let resolved_name = target_agent
         .name

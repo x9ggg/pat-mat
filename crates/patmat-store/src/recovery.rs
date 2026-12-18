@@ -130,7 +130,10 @@ fn read_regular_owned_file_bytes(
         Err(e) => return Err(format!("cannot stat {}: {e}", src.display())),
     };
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(format!("refusing symlink or non-regular file {}", src.display()));
+        return Err(format!(
+            "refusing symlink or non-regular file {}",
+            src.display()
+        ));
     }
     #[cfg(unix)]
     if meta.uid() != expected_uid {
@@ -290,7 +293,9 @@ fn apply_wal_overlay_in_memory(
         let format_ver =
             u32::from_be_bytes([wal_bytes[4], wal_bytes[5], wal_bytes[6], wal_bytes[7]]);
         if format_ver != SQLITE_WAL_FORMAT_VERSION {
-            return Err(format!("unsupported SQLite WAL format version {format_ver}"));
+            return Err(format!(
+                "unsupported SQLite WAL format version {format_ver}"
+            ));
         }
         let wal_page_size =
             u32::from_be_bytes([wal_bytes[8], wal_bytes[9], wal_bytes[10], wal_bytes[11]]) as usize;
@@ -299,8 +304,10 @@ fn apply_wal_overlay_in_memory(
                 "WAL page size {wal_page_size} does not match DB page size {page_size}"
             ));
         }
-        let salt1 = u32::from_be_bytes([wal_bytes[16], wal_bytes[17], wal_bytes[18], wal_bytes[19]]);
-        let salt2 = u32::from_be_bytes([wal_bytes[20], wal_bytes[21], wal_bytes[22], wal_bytes[23]]);
+        let salt1 =
+            u32::from_be_bytes([wal_bytes[16], wal_bytes[17], wal_bytes[18], wal_bytes[19]]);
+        let salt2 =
+            u32::from_be_bytes([wal_bytes[20], wal_bytes[21], wal_bytes[22], wal_bytes[23]]);
         let hdr_cksum1 =
             u32::from_be_bytes([wal_bytes[24], wal_bytes[25], wal_bytes[26], wal_bytes[27]]);
         let hdr_cksum2 =
@@ -844,15 +851,13 @@ fn inspect_active_work_readonly_with_limit(
             // `sqlite3_deserialize(..., READONLY)` with ZERO filesystem writes in `state_dir`,
             // `PATMAT_HOME`, or `TMPDIR`/`/tmp` (Standards #9).
             let uid = effective_uid();
-            let wal_res =
-                read_db_and_wal_consistent(&db_path, &wal_path, uid, max_wal_snap_bytes).and_then(
-                    |(mut db_bytes, wal_bytes)| {
-                        apply_wal_overlay_in_memory(&mut db_bytes, &wal_bytes, max_wal_snap_bytes)?;
-                        query_deserialized_readonly(&db_bytes, |conn| {
-                            inspect_active_work_in_conn(conn, "readonly_store_wal_memory")
-                        })
-                    },
-                );
+            let wal_res = read_db_and_wal_consistent(&db_path, &wal_path, uid, max_wal_snap_bytes)
+                .and_then(|(mut db_bytes, wal_bytes)| {
+                    apply_wal_overlay_in_memory(&mut db_bytes, &wal_bytes, max_wal_snap_bytes)?;
+                    query_deserialized_readonly(&db_bytes, |conn| {
+                        inspect_active_work_in_conn(conn, "readonly_store_wal_memory")
+                    })
+                });
             match wal_res {
                 Ok(snap) => {
                     return ActiveWorkSnapshot {
@@ -872,7 +877,10 @@ fn inspect_active_work_readonly_with_limit(
         }
         Ok(_) => None,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => Some(format!("cannot stat WAL sidecar {}: {e}", wal_path.display())),
+        Err(e) => Some(format!(
+            "cannot stat WAL sidecar {}: {e}",
+            wal_path.display()
+        )),
     };
 
     // Standard zero-write immutable read-only open when WAL is clean (or degraded display-only
@@ -1209,12 +1217,14 @@ impl Store {
                     format!("prepare isolated unknown items on resume: {e}"),
                 )
             })?;
-            let rows = stmt.query_map([], |row| row.get::<_, String>(0)).map_err(|e| {
-                store_err(
-                    ErrorCode::StoreFailure,
-                    format!("query isolated unknown items on resume: {e}"),
-                )
-            })?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("query isolated unknown items on resume: {e}"),
+                    )
+                })?;
             for row in rows {
                 out.isolated_delivery_unknown_ids.push(row.map_err(|e| {
                     store_err(
@@ -1335,7 +1345,9 @@ impl Store {
                         row.get::<_, Option<String>>(4)?,
                     ))
                 })
-                .map_err(|e| store_err(ErrorCode::StoreFailure, format!("query live queued: {e}")))?;
+                .map_err(|e| {
+                    store_err(ErrorCode::StoreFailure, format!("query live queued: {e}"))
+                })?;
             rows.collect::<Result<Vec<_>, _>>()
                 .map_err(|e| store_err(ErrorCode::StoreFailure, format!("read live queued: {e}")))?
         };
@@ -1344,7 +1356,8 @@ impl Store {
         for (message_id, origin_class, auth_scope, target_instance_id, paused_reason) in live_queued
         {
             if origin_class == "management" {
-                if let Some((client_id, exp_paired)) = parse_management_client_auth_scope(&auth_scope)
+                if let Some((client_id, exp_paired)) =
+                    parse_management_client_auth_scope(&auth_scope)
                 {
                     let row: Option<(i64, Option<i64>)> = self
                         .conn
@@ -1401,9 +1414,9 @@ impl Store {
                 .query_map([], |r| r.get::<_, String>(0))
                 .map_err(|e| store_err(ErrorCode::StoreFailure, format!("query unknown: {e}")))?;
             for r in rows {
-                out.isolated_delivery_unknown_ids.push(
-                    r.map_err(|e| store_err(ErrorCode::StoreFailure, format!("read unknown: {e}")))?,
-                );
+                out.isolated_delivery_unknown_ids.push(r.map_err(|e| {
+                    store_err(ErrorCode::StoreFailure, format!("read unknown: {e}"))
+                })?);
             }
         }
 
@@ -1634,19 +1647,14 @@ mod tests {
 
     #[test]
     fn active_work_inventory_and_wal_snapshot_preserve_zero_mutation_and_classify_all_three_categories()
-    {
+     {
         let dir = TempDir::new().unwrap();
         let t0 = 1_700_000_000_000i64;
         let mut store = Store::open(dir.path(), t0).unwrap();
         let sess = store
-            .upsert_workspace_session(
-                HostKind::Herdr,
-                "dev",
-                "/tmp/dev.sock",
-                "g1",
-                t0,
-                || [0x11; 16],
-            )
+            .upsert_workspace_session(HostKind::Herdr, "dev", "/tmp/dev.sock", "g1", t0, || {
+                [0x11; 16]
+            })
             .unwrap();
         let from_inst = store
             .reconcile_instance(
@@ -1732,7 +1740,8 @@ mod tests {
                 id_prefix: "mgmt",
                 now_ms: now,
             };
-            let auth_scope = patmat_core::queue::format_management_client_auth_scope("claude-desktop", t0);
+            let auth_scope =
+                patmat_core::queue::format_management_client_auth_scope("claude-desktop", t0);
             let target_label = target.current_name.as_deref().unwrap_or(&target.pane_id);
             let qmeta = QueueEnqueueMeta {
                 message_kind: QueueMessageKind::SendMessage,
@@ -1899,10 +1908,25 @@ mod tests {
         assert_eq!(live.summary.delivery_unknown_count, 1);
         assert!(live.max_queue_seq.unwrap() >= 4);
         let live_json = serde_json::to_string(&live.summary).unwrap();
-        assert!(!live_json.contains("SECRET_BODY_"), "must never leak body: {live_json}");
-        assert!(live.summary.items.iter().any(|i| i.task_id == running_id && i.category == UninstallWorkCategory::Running));
-        assert!(live.summary.items.iter().any(|i| i.task_id == queued_id && i.category == UninstallWorkCategory::Queued));
-        assert!(live.summary.items.iter().any(|i| i.task_id == unknown_id && i.category == UninstallWorkCategory::DeliveryUnknown));
+        assert!(
+            !live_json.contains("SECRET_BODY_"),
+            "must never leak body: {live_json}"
+        );
+        assert!(
+            live.summary
+                .items
+                .iter()
+                .any(|i| i.task_id == running_id && i.category == UninstallWorkCategory::Running)
+        );
+        assert!(
+            live.summary
+                .items
+                .iter()
+                .any(|i| i.task_id == queued_id && i.category == UninstallWorkCategory::Queued)
+        );
+        assert!(live.summary.items.iter().any(
+            |i| i.task_id == unknown_id && i.category == UninstallWorkCategory::DeliveryUnknown
+        ));
 
         // Zero-mutation WAL-snapshot read-only inspection sees the EXACT SAME counts WITHOUT
         // touching state.sqlite3 / -wal / -shm bytes or mtime!
@@ -1914,10 +1938,21 @@ mod tests {
             let m = fs::metadata(p).unwrap();
             (m.len(), m.modified().unwrap())
         };
-        let before = (snap_stat(&db_path), snap_stat(&wal_path), snap_stat(&shm_path));
+        let before = (
+            snap_stat(&db_path),
+            snap_stat(&wal_path),
+            snap_stat(&shm_path),
+        );
         let ro = inspect_active_work_readonly(dir.path());
-        let after = (snap_stat(&db_path), snap_stat(&wal_path), snap_stat(&shm_path));
-        assert_eq!(before, after, "readonly inspection MUST NOT mutate state_dir files/mtimes");
+        let after = (
+            snap_stat(&db_path),
+            snap_stat(&wal_path),
+            snap_stat(&shm_path),
+        );
+        assert_eq!(
+            before, after,
+            "readonly inspection MUST NOT mutate state_dir files/mtimes"
+        );
         assert!(ro.db_readable);
         assert_eq!(ro.summary.source, "readonly_store_wal_memory");
         assert!(ro.warning.is_none());
@@ -1989,7 +2024,10 @@ mod tests {
             mem_conn.query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))
         })
         .unwrap();
-        assert_eq!(count, 25, "all 25 committed rows across new WAL pages must be visible");
+        assert_eq!(
+            count, 25,
+            "all 25 committed rows across new WAL pages must be visible"
+        );
     }
 
     #[test]
@@ -2085,7 +2123,8 @@ mod tests {
             id_prefix: "mgmt",
             now_ms: t0 + 10,
         };
-        let auth_scope = patmat_core::queue::format_management_client_auth_scope("claude-desktop", t0);
+        let auth_scope =
+            patmat_core::queue::format_management_client_auth_scope("claude-desktop", t0);
         let qmeta = QueueEnqueueMeta {
             message_kind: QueueMessageKind::SendMessage,
             origin_class: QueueOriginClass::Management,
@@ -2212,7 +2251,8 @@ mod tests {
                     id_prefix: "mgmt",
                     now_ms: now,
                 };
-                let scope = patmat_core::queue::format_management_client_auth_scope("claude-desktop", t0);
+                let scope =
+                    patmat_core::queue::format_management_client_auth_scope("claude-desktop", t0);
                 let qmeta = QueueEnqueueMeta {
                     message_kind: QueueMessageKind::SendMessage,
                     origin_class: QueueOriginClass::Management,
@@ -2240,13 +2280,22 @@ mod tests {
                     .unwrap()
             };
 
-            let _seq1 = admit(&mut store, "op_46000000000000000000000000000101", 0x43, t0 + 1);
+            let _seq1 = admit(
+                &mut store,
+                "op_46000000000000000000000000000101",
+                0x43,
+                t0 + 1,
+            );
             store
                 .connection()
                 .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint = 0;")
                 .unwrap();
-            let _seq2_wal_only =
-                admit(&mut store, "op_46000000000000000000000000000102", 0x44, t0 + 2);
+            let _seq2_wal_only = admit(
+                &mut store,
+                "op_46000000000000000000000000000102",
+                0x44,
+                t0 + 2,
+            );
 
             let db_snap = fs::read(&db_path).unwrap();
             let wal_snap = fs::read(&wal_path).unwrap();
@@ -2287,12 +2336,9 @@ mod tests {
         for trunc_len in [1usize, 16, 31] {
             let mut db_copy = valid_db.clone();
             let short_wal = vec![0x37u8; trunc_len];
-            let err = apply_wal_overlay_in_memory(
-                &mut db_copy,
-                &short_wal,
-                MAX_WAL_SNAP_MEMORY_BYTES,
-            )
-            .unwrap_err();
+            let err =
+                apply_wal_overlay_in_memory(&mut db_copy, &short_wal, MAX_WAL_SNAP_MEMORY_BYTES)
+                    .unwrap_err();
             assert!(
                 err.contains("truncated SQLite WAL header"),
                 "len={trunc_len} expected truncated header error, got {err}"
@@ -2416,7 +2462,8 @@ mod tests {
                 id_prefix: "mgmt",
                 now_ms: now,
             };
-            let scope = patmat_core::queue::format_management_client_auth_scope("claude-desktop", t0);
+            let scope =
+                patmat_core::queue::format_management_client_auth_scope("claude-desktop", t0);
             let label = target.current_name.as_deref().unwrap_or(&target.pane_id);
             let qmeta = QueueEnqueueMeta {
                 message_kind: QueueMessageKind::SendMessage,
@@ -2450,12 +2497,30 @@ mod tests {
         };
 
         // Old A (seq=1), then gate cutoff = Some(1), then New A (seq=2), New B (seq=3).
-        let old_a = admit(&mut store, "op_46000000000000000000000000000201", &target_a, 0x54, t0 + 1);
+        let old_a = admit(
+            &mut store,
+            "op_46000000000000000000000000000201",
+            &target_a,
+            0x54,
+            t0 + 1,
+        );
         let cutoff = store.inspect_active_work().unwrap().max_queue_seq.unwrap();
         assert_eq!(cutoff, 1);
 
-        let new_a = admit(&mut store, "op_46000000000000000000000000000202", &target_a, 0x55, t0 + 2);
-        let new_b = admit(&mut store, "op_46000000000000000000000000000203", &target_b, 0x56, t0 + 3);
+        let new_a = admit(
+            &mut store,
+            "op_46000000000000000000000000000202",
+            &target_a,
+            0x55,
+            t0 + 2,
+        );
+        let new_b = admit(
+            &mut store,
+            "op_46000000000000000000000000000203",
+            &target_b,
+            0x56,
+            t0 + 3,
+        );
 
         // Give `new_b` an artificial low `priority_seq = 0` to verify gate checks real `seq`, NEVER `priority_seq`.
         store
@@ -2736,7 +2801,10 @@ mod tests {
             .preview_notification_resume_eligibility(Some(None))
             .unwrap();
         assert_eq!(prev_all.eligible_job_seqs, vec![j_live.seq, j_new.seq]);
-        assert_eq!(prev_all.eligible_target_ids, vec![live_t.instance_id.clone()]);
+        assert_eq!(
+            prev_all.eligible_target_ids,
+            vec![live_t.instance_id.clone()]
+        );
         assert_eq!(prev_all.excluded_ended_job_seqs, vec![j_ended.seq]);
         assert_eq!(prev_all.paused_target_job_seqs, vec![j_paused.seq]);
 
@@ -2746,7 +2814,10 @@ mod tests {
             .preview_notification_resume_eligibility(Some(Some(cutoff_n)))
             .unwrap();
         assert_eq!(prev_cut.eligible_job_seqs, vec![j_live.seq]);
-        assert_eq!(prev_cut.eligible_target_ids, vec![live_t.instance_id.clone()]);
+        assert_eq!(
+            prev_cut.eligible_target_ids,
+            vec![live_t.instance_id.clone()]
+        );
         assert_eq!(prev_cut.excluded_ended_job_seqs, vec![j_ended.seq]);
         assert_eq!(prev_cut.paused_target_job_seqs, vec![j_paused.seq]);
 

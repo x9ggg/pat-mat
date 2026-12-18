@@ -535,11 +535,12 @@ pub(crate) fn resolve_live_child_for_parent(
                                 session: session.clone(),
                                 pane_id: inst.pane_id.clone(),
                             };
-                            if let Ok(live) = match crate::daemon::dsh::inspect_if_dsh(state, &paddr)
+                            if let Ok(live) =
+                                match crate::daemon::dsh::inspect_if_dsh(state, &paddr) {
+                                    Some(res) => res,
+                                    None => adapter.inspect(&paddr, now),
+                                }
                             {
-                                Some(res) => res,
-                                None => adapter.inspect(&paddr, now),
-                            } {
                                 let matches_short =
                                     live.raw.pointer("/tokens/short").and_then(Value::as_str)
                                         == Some(selector);

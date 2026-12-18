@@ -3501,7 +3501,10 @@ mod tests {
             .unwrap();
         match corr_a {
             ReplyCommitOutcome::Committed(rec) => {
-                assert_eq!(rec.last_reply_reconcile, Some(ReplyReconcileMode::CorrectedAuto));
+                assert_eq!(
+                    rec.last_reply_reconcile,
+                    Some(ReplyReconcileMode::CorrectedAuto)
+                );
                 assert_eq!(rec.notification_state.as_deref(), Some("pending"));
             }
             other => panic!("expected Committed, got {other:?}"),
@@ -3658,7 +3661,10 @@ mod tests {
             other => panic!("expected Committed, got {other:?}"),
         }
         assert_eq!(
-            fx.store.list_notification_jobs_for_task(&ask_c).unwrap().len(),
+            fx.store
+                .list_notification_jobs_for_task(&ask_c)
+                .unwrap()
+                .len(),
             1
         );
 
@@ -3937,7 +3943,9 @@ mod tests {
         // End `ephemeral` at t0 + 240, and run cleanup with a short `ended_instance_days = 2`
         // while `notice_days = 7` -> at +3d, `ephemeral` is past ended_instance_days (2d) YET
         // STILL referenced by `ephem_job` (<7d), so `instances` cleanup MUST protect it!
-        store.end_instance(&ephemeral.instance_id, t0 + 240).unwrap();
+        store
+            .end_instance(&ephemeral.instance_id, t0 + 240)
+            .unwrap();
         let policy = RetentionConfig {
             notice_days: 7,
             tombstone_days: 7,
@@ -3951,7 +3959,12 @@ mod tests {
             .run_cleanup_with_policy(t0 + 3 * day_ms, &policy)
             .unwrap();
         assert_eq!(r_3d.expired_notification_jobs, 0);
-        assert!(store.get_instance(&ephemeral.instance_id).unwrap().is_some());
+        assert!(
+            store
+                .get_instance(&ephemeral.instance_id)
+                .unwrap()
+                .is_some()
+        );
         assert_eq!(fk_count(&store), 0);
 
         // At +8d (> 7d notice_days): `prune_expired_notification_jobs_in_tx` deletes `ephem_job`
@@ -3961,7 +3974,12 @@ mod tests {
             .unwrap();
         assert_eq!(r_8d.expired_notification_jobs, 1);
         assert_eq!(r_8d.expired_instances, 1);
-        assert!(store.get_instance(&ephemeral.instance_id).unwrap().is_none());
+        assert!(
+            store
+                .get_instance(&ephemeral.instance_id)
+                .unwrap()
+                .is_none()
+        );
         assert!(
             store
                 .get_notification_job(&ephem_job.cas_key())

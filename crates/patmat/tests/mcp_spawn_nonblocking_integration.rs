@@ -971,8 +971,7 @@ fn fix16_mcp_auth_latch_consistency_and_scope_aware_initialize_instructions() {
         SigningPolicy::AppleGenericDeveloperId,
     );
     let disclaimer_exe = claude_app.join(DISCLAIMER_HELPER_RELATIVE_PATH);
-    let peer_exe =
-        fs::canonicalize(sb.patmat_bin()).unwrap_or_else(|_| sb.patmat_bin());
+    let peer_exe = fs::canonicalize(sb.patmat_bin()).unwrap_or_else(|_| sb.patmat_bin());
     let peer_ctx = PeerArgvContext {
         canonical_peer_executable: &peer_exe,
         trusted_patmat_executable: &peer_exe,
@@ -1049,7 +1048,11 @@ fn fix16_mcp_auth_latch_consistency_and_scope_aware_initialize_instructions() {
 
     // 2. Pair both clients (default `legacy_basic` scope): `initialize` instructions MUST describe
     //    ONLY the 3 legacy tools and MUST NOT claim all 13 Phase 3 operations.
-    assert!(sb.pair_desktop(CLAUDE_CLIENT_ID, &claude_app).status.success());
+    assert!(
+        sb.pair_desktop(CLAUDE_CLIENT_ID, &claude_app)
+            .status
+            .success()
+    );
     assert!(
         sb.pair_desktop(DEEPSEEK_CLIENT_ID, &deepseek_app)
             .status
@@ -1094,9 +1097,13 @@ fn fix16_mcp_auth_latch_consistency_and_scope_aware_initialize_instructions() {
 
     // 3. Upgrade both clients to `full` scope -> `initialize` instructions reflect all 13 ops.
     assert!(
-        sb.run_cmd(&["manage", "upgrade", CLAUDE_CLIENT_ID, "--json"], &[], None)
-            .status
-            .success()
+        sb.run_cmd(
+            &["manage", "upgrade", CLAUDE_CLIENT_ID, "--json"],
+            &[],
+            None
+        )
+        .status
+        .success()
     );
     assert!(
         sb.run_cmd(
@@ -1303,8 +1310,7 @@ fn fix16_mcp_auth_latch_consistency_and_scope_aware_initialize_instructions() {
         let after_restore = async_latch_mcp.call_tool(5, "list_agents", json!({}), None);
         assert_eq!(after_restore["result"]["isError"], true);
         assert_eq!(
-            after_restore["result"]["structuredContent"]["error"]["code"],
-            "auth_denied",
+            after_restore["result"]["structuredContent"]["error"]["code"], "auth_denied",
             "async auth_denied latch must stay sticky after origin is restored: {after_restore}"
         );
         async_latch_mcp.close_and_wait();
@@ -1339,11 +1345,19 @@ fn fix16_mcp_auth_latch_consistency_and_scope_aware_initialize_instructions() {
             "credential_revoked"
         );
 
-        assert!(sb.pair_desktop(CLAUDE_CLIENT_ID, &claude_app).status.success());
         assert!(
-            sb.run_cmd(&["manage", "upgrade", CLAUDE_CLIENT_ID, "--json"], &[], None)
+            sb.pair_desktop(CLAUDE_CLIENT_ID, &claude_app)
                 .status
                 .success()
+        );
+        assert!(
+            sb.run_cmd(
+                &["manage", "upgrade", CLAUDE_CLIENT_ID, "--json"],
+                &[],
+                None
+            )
+            .status
+            .success()
         );
         assert_eq!(
             rev_mcp.tools_list(4)["result"]["tools"],

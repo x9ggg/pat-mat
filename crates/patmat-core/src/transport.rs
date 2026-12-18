@@ -275,9 +275,11 @@ pub fn validate_loopback_listen_addr(raw: &str) -> Result<SocketAddr, PatmatErro
 /// whitespace, path, query, fragment, userinfo, or non-loopback host.
 fn parse_strict_loopback_authority(authority: &str) -> Option<(String, Option<u16>)> {
     if authority.is_empty()
-        || authority
-            .bytes()
-            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\'))
+        || authority.bytes().any(|b| {
+            b.is_ascii_whitespace()
+                || b.is_ascii_control()
+                || matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\')
+        })
     {
         return None;
     }
@@ -369,7 +371,10 @@ pub fn validate_configured_loopback_origin(raw: &str) -> Result<String, PatmatEr
 }
 
 /// Validate the HTTP `Host` header against loopback DNS-rebinding attacks.
-pub fn validate_loopback_host_header(host_header: &str, bound_port: u16) -> Result<(), PatmatError> {
+pub fn validate_loopback_host_header(
+    host_header: &str,
+    bound_port: u16,
+) -> Result<(), PatmatError> {
     let trimmed = host_header.trim();
     let Some((_host, port_opt)) = parse_strict_loopback_authority(trimmed) else {
         return Err(PatmatError::new(
@@ -450,11 +455,10 @@ pub fn validate_bearer_token(
     expected_token: &str,
 ) -> Result<(), PatmatError> {
     let Some(raw) = auth_header else {
-        return Err(PatmatError::new(
-            ErrorCode::AuthDenied,
-            "missing Authorization bearer token",
-        )
-        .with_stage("loopback_http"));
+        return Err(
+            PatmatError::new(ErrorCode::AuthDenied, "missing Authorization bearer token")
+                .with_stage("loopback_http"),
+        );
     };
     let trimmed = raw.trim();
     let Some((scheme, token)) = trimmed.split_once(' ') else {
@@ -547,10 +551,7 @@ pub struct RelayResponseEnvelope {
 ///
 /// Binds every security-sensitive header field plus the exact SHA-256 hex digest of `params` so
 /// any tampering, method substitution, host/pane spoofing, or expiry extension breaks verification.
-pub fn relay_request_signing_input(
-    req: &RelayRequestEnvelope,
-    params_sha256_hex: &str,
-) -> Vec<u8> {
+pub fn relay_request_signing_input(req: &RelayRequestEnvelope, params_sha256_hex: &str) -> Vec<u8> {
     format!(
         "patmat-relay-req-v1\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
         req.version,
@@ -636,7 +637,9 @@ pub fn validate_relay_request_timing_and_ids(
     if ttl_ms > ceiling_ms {
         return Err(PatmatError::new(
             ErrorCode::AuthDenied,
-            format!("private file-relay request TTL {ttl_ms}ms exceeds maximum allowed {ceiling_ms}ms"),
+            format!(
+                "private file-relay request TTL {ttl_ms}ms exceeds maximum allowed {ceiling_ms}ms"
+            ),
         )
         .with_stage("relay"));
     }

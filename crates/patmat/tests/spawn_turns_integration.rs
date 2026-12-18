@@ -801,8 +801,7 @@ fn ac1_centralized_single_layer_isolation_and_historical_reply() {
         let resp: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(resp["result"]["isError"], true);
         assert_eq!(
-            resp["result"]["structuredContent"]["error"]["code"],
-            "not_authorized",
+            resp["result"]["structuredContent"]["error"]["code"], "not_authorized",
             "legacy_basic desktop pairing must still be rejected when targeting sub-agents: {resp:?}"
         );
         drop(stdin);
@@ -2013,7 +2012,8 @@ fn hc_host_parity_spawn_prompt_multiturn_isolation_and_dismiss() {
     // Child finishes Turn 1 and returns to idle before parent sends Turn 2.
     {
         let term_path = sb.mock_state.join("terminals.json");
-        let mut tdoc: Value = serde_json::from_str(&fs::read_to_string(&term_path).unwrap()).unwrap();
+        let mut tdoc: Value =
+            serde_json::from_str(&fs::read_to_string(&term_path).unwrap()).unwrap();
         for t in tdoc["result"]["terminals"].as_array_mut().unwrap() {
             if t["address"].as_str() == Some(child_addr.as_str()) {
                 t["status"]["state"] = json!("idle");
@@ -3353,7 +3353,10 @@ fn fix07_multiturn_stop_auth_before_idle_sync_and_valid_idle_transition() {
         let store = Store::open_readonly(&sb.state_dir).unwrap();
         store.get_managed_turn_by_ask_id(&ask3_id).unwrap().unwrap()
     };
-    assert_eq!(t3_after.state, patmat_store::ManagedTurnState::AwaitingReply);
+    assert_eq!(
+        t3_after.state,
+        patmat_store::ManagedTurnState::AwaitingReply
+    );
     assert!(t3_after.updated_at > t3_before.updated_at);
 
     // Verify ZERO `send-keys` (Ctrl+C) calls occurred across the entire run!

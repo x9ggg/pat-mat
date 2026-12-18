@@ -149,7 +149,10 @@ impl SendClaimState {
 
     /// True when host dispatch may already have happened and automatic resend is forbidden.
     pub fn is_possibly_sent(self) -> bool {
-        matches!(self, SendClaimState::Claimed | SendClaimState::UncertainSent)
+        matches!(
+            self,
+            SendClaimState::Claimed | SendClaimState::UncertainSent
+        )
     }
 }
 
@@ -308,7 +311,9 @@ impl DeliveryDeferReason {
             DeliveryDeferReason::TargetPaused => {
                 "target queue is paused pending uncertain delivery resolution"
             }
-            DeliveryDeferReason::QueueAhead => "waiting behind earlier queued items for this target",
+            DeliveryDeferReason::QueueAhead => {
+                "waiting behind earlier queued items for this target"
+            }
             DeliveryDeferReason::TurnActive => {
                 "sub-agent has an active managed turn; queued behind it"
             }
@@ -581,7 +586,10 @@ pub fn is_ordinary_shared_slot_item(
     message_kind: QueueMessageKind,
 ) -> bool {
     from_type == "agent"
-        && matches!(origin_class, QueueOriginClass::Peer | QueueOriginClass::Parent)
+        && matches!(
+            origin_class,
+            QueueOriginClass::Peer | QueueOriginClass::Parent
+        )
         && matches!(message_kind, QueueMessageKind::Ask | QueueMessageKind::Tell)
 }
 
@@ -814,7 +822,10 @@ pub fn classify_non_cancellable_state(ctx: &CancelRejectionContext<'_>) -> Patma
             ),
         ),
         QueueItemState::Queued => (
-            format!("Cannot {action} {}: unexpected queued state.", ctx.message_id),
+            format!(
+                "Cannot {action} {}: unexpected queued state.",
+                ctx.message_id
+            ),
             DeliveryCertainty::Queued,
             ErrorRecovery::NeedsUser,
             "Retry the operation.".to_string(),
@@ -1213,7 +1224,10 @@ pub struct AutoVerificationReport {
 pub fn evaluate_auto_verification(input: &AutoVerificationInput) -> AutoVerificationReport {
     let codex_matched = input.codex_transcript_matched || input.codex_transcript_in_progress;
     let (verdict, basis) = if input.reply_committed {
-        (AutoVerificationVerdict::ConfirmedReceived, "reply_committed")
+        (
+            AutoVerificationVerdict::ConfirmedReceived,
+            "reply_committed",
+        )
     } else if input.auto_result_committed {
         (
             AutoVerificationVerdict::ConfirmedReceived,
@@ -1246,7 +1260,10 @@ pub fn evaluate_auto_verification(input: &AutoVerificationInput) -> AutoVerifica
             "instance_marker_turn_verified",
         )
     } else if input.marker_only_in_draft {
-        (AutoVerificationVerdict::Inconclusive, "marker_only_in_draft")
+        (
+            AutoVerificationVerdict::Inconclusive,
+            "marker_only_in_draft",
+        )
     } else if !input.original_instance_verified {
         (
             AutoVerificationVerdict::Inconclusive,
@@ -1609,7 +1626,10 @@ mod tests {
         assert_eq!(qerr.code, ErrorCode::ChildWorking);
         assert_eq!(qerr.exit_code, 11);
         assert!(qerr.message.contains("2 pending management task(s)"));
-        assert!(qerr.message.contains("mgr-0123456789abcdef0123456789abcdef"));
+        assert!(
+            qerr.message
+                .contains("mgr-0123456789abcdef0123456789abcdef")
+        );
         assert!(qerr.message.contains("mgr:desktop"));
         assert_eq!(
             qerr.request_id(),
@@ -1699,7 +1719,13 @@ mod tests {
         });
         assert_eq!(e_unk.delivery, Some(DeliveryCertainty::Unknown));
         assert!(!e_unk.retry_safe);
-        assert!(e_unk.next_step.as_deref().unwrap().contains("resolve_delivery"));
+        assert!(
+            e_unk
+                .next_step
+                .as_deref()
+                .unwrap()
+                .contains("resolve_delivery")
+        );
 
         let e_run = classify_non_cancellable_state(&CancelRejectionContext {
             state: QueueItemState::Delivered,
@@ -1708,7 +1734,13 @@ mod tests {
         });
         assert_eq!(e_run.delivery, Some(DeliveryCertainty::Delivered));
         assert!(e_run.message.contains("interrupt"));
-        assert!(e_run.next_step.as_deref().unwrap().contains("interrupt_agent"));
+        assert!(
+            e_run
+                .next_step
+                .as_deref()
+                .unwrap()
+                .contains("interrupt_agent")
+        );
 
         let e_parent_run = classify_non_cancellable_state(&CancelRejectionContext {
             state: QueueItemState::Delivered,
@@ -1717,7 +1749,13 @@ mod tests {
             is_parent_target: true,
             ..base
         });
-        assert!(e_parent_run.next_step.as_deref().unwrap().contains("patmat stop"));
+        assert!(
+            e_parent_run
+                .next_step
+                .as_deref()
+                .unwrap()
+                .contains("patmat stop")
+        );
     }
 
     #[test]

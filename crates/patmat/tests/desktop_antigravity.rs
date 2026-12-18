@@ -1267,7 +1267,10 @@ fn antigravity_unified_platform_isolation_policy_blocks_non_macos_without_writes
             .iter()
             .find(|c| c.client_id == CLIENT_ID)
             .unwrap();
-        assert_eq!(ag.config.isolation_kind, DesktopIsolationKind::SharedWithCli);
+        assert_eq!(
+            ag.config.isolation_kind,
+            DesktopIsolationKind::SharedWithCli
+        );
         assert!(ag.config.entry_is_symlink);
         assert!(!ag.config.isolation_proof.is_proven());
         assert!(!ag.config.auto_write_allowed);

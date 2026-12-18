@@ -75,8 +75,15 @@ fn is_allowed_for_management_client(method: Method) -> bool {
 /// - ONLY ordinary `ClientKind::Cli` or `ClientKind::Mcp` (NEVER `ManageCli`, `ManageMcp`, `Selftest`).
 /// - ONLY ordinary collaboration & already-permitted parent/child operations.
 /// - NEVER management RPCs, NEVER `get_result` carrying management `auth`, NEVER `daemon_stop` or `selftest`.
-pub fn is_allowed_on_private_relay(method: Method, params: &Value, client_kind: ClientKind) -> bool {
-    if !matches!(client_kind, ClientKind::Cli | ClientKind::Mcp | ClientKind::Doctor) {
+pub fn is_allowed_on_private_relay(
+    method: Method,
+    params: &Value,
+    client_kind: ClientKind,
+) -> bool {
+    if !matches!(
+        client_kind,
+        ClientKind::Cli | ClientKind::Mcp | ClientKind::Doctor
+    ) {
         return false;
     }
     if params.get("auth").is_some() {
@@ -108,7 +115,11 @@ pub fn is_allowed_on_private_relay(method: Method, params: &Value, client_kind: 
 /// - NEVER allows management clients, management operations, management sessions, `daemon_stop`,
 ///   or `selftest` (global management strictly requires direct kernel-verifiable local IPC).
 /// - Shares the exact same daemon ordinary caller verification & authorization judgment as IPC/MCP.
-pub fn is_allowed_on_loopback_http(method: Method, params: &Value, client_kind: ClientKind) -> bool {
+pub fn is_allowed_on_loopback_http(
+    method: Method,
+    params: &Value,
+    client_kind: ClientKind,
+) -> bool {
     if matches!(
         client_kind,
         ClientKind::ManageCli | ClientKind::ManageMcp | ClientKind::Selftest
@@ -306,14 +317,9 @@ pub fn dispatch_on_transport(
             transport,
             req.params,
         ),
-        Method::ManagePair => manage::handle_manage_pair(
-            state,
-            client_kind,
-            ipc_conn_id,
-            peer,
-            transport,
-            req.params,
-        ),
+        Method::ManagePair => {
+            manage::handle_manage_pair(state, client_kind, ipc_conn_id, peer, transport, req.params)
+        }
         Method::ManageUpgrade => manage::handle_manage_upgrade(
             state,
             client_kind,
@@ -338,22 +344,12 @@ pub fn dispatch_on_transport(
             transport,
             req.params,
         ),
-        Method::ListAgents => manage::handle_list_agents(
-            state,
-            client_kind,
-            ipc_conn_id,
-            peer,
-            transport,
-            req.params,
-        ),
-        Method::AskAgent => manage::handle_ask_agent(
-            state,
-            client_kind,
-            ipc_conn_id,
-            peer,
-            transport,
-            req.params,
-        ),
+        Method::ListAgents => {
+            manage::handle_list_agents(state, client_kind, ipc_conn_id, peer, transport, req.params)
+        }
+        Method::AskAgent => {
+            manage::handle_ask_agent(state, client_kind, ipc_conn_id, peer, transport, req.params)
+        }
         Method::SendMessage => manage::handle_send_message(
             state,
             client_kind,
@@ -386,14 +382,9 @@ pub fn dispatch_on_transport(
             transport,
             req.params,
         ),
-        Method::ListTasks => manage::handle_list_tasks(
-            state,
-            client_kind,
-            ipc_conn_id,
-            peer,
-            transport,
-            req.params,
-        ),
+        Method::ListTasks => {
+            manage::handle_list_tasks(state, client_kind, ipc_conn_id, peer, transport, req.params)
+        }
         Method::PeekAgent => manage_control::handle_peek_agent(
             state,
             client_kind,

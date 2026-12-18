@@ -196,11 +196,7 @@ impl DesktopProfile for DeepSeekDesktopProfile {
         evaluate_against_allowed_chain(chain, &self.allowed_launch_chain())
     }
 
-    fn provenance_ambiguity(
-        &self,
-        _chain: &VerifiedChain,
-        verified_role: &str,
-    ) -> Option<String> {
+    fn provenance_ambiguity(&self, _chain: &VerifiedChain, verified_role: &str) -> Option<String> {
         // ADR 0005 / Q5 / Q29: DeepSeek Harness Desktop shares its Electron main process /
         // generic utility helper across desktop execution contexts without an MCP-only argv
         // contract, so newly added sensitive Phase 3 management operations require independent

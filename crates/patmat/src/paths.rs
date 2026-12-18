@@ -518,10 +518,7 @@ impl RuntimePaths {
             Err(io) => Err(PrivatePathCheckError::OsIo {
                 error: PatmatError::new(
                     ErrorCode::DaemonUnavailable,
-                    format!(
-                        "cannot inspect socket {}: {io}",
-                        self.socket_path.display()
-                    ),
+                    format!("cannot inspect socket {}: {io}", self.socket_path.display()),
                 )
                 .with_stage("daemon"),
                 io,
@@ -928,14 +925,15 @@ pub(crate) fn ensure_private_dir_classified(
         if !parent.exists() {
             let mut pb = DirBuilder::new();
             pb.recursive(true).mode(0o700);
-            pb.create(parent).map_err(|io| PrivatePathCheckError::OsIo {
-                error: PatmatError::new(
-                    ErrorCode::DaemonUnavailable,
-                    format!("failed to create parent {}: {io}", parent.display()),
-                )
-                .with_stage("daemon"),
-                io,
-            })?;
+            pb.create(parent)
+                .map_err(|io| PrivatePathCheckError::OsIo {
+                    error: PatmatError::new(
+                        ErrorCode::DaemonUnavailable,
+                        format!("failed to create parent {}: {io}", parent.display()),
+                    )
+                    .with_stage("daemon"),
+                    io,
+                })?;
         }
     }
     let mut db = DirBuilder::new();

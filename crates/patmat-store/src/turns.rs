@@ -354,11 +354,9 @@ pub(crate) fn allocate_managed_turn_in_tx(
 
     // 3. Enforce single open managed turn AND pending management queue / paused target guard
     //    per child instance (`ChildWorking`, exit 11; Issue #39 AC3 / #43).
-    if let Some(busy) = crate::queue::check_subagent_busy_in_conn(
-        tx,
-        schema_version,
-        req.to_instance_id,
-    )? {
+    if let Some(busy) =
+        crate::queue::check_subagent_busy_in_conn(tx, schema_version, req.to_instance_id)?
+    {
         return Err(busy.into_error(req.to_address, None));
     }
 
@@ -1109,13 +1107,7 @@ impl Store {
                 outcome.as_str(),
                 now_ms,
             )?;
-            sync_task_meta_on_turn_close_in_tx(
-                &tx,
-                self.schema_version,
-                ask_id,
-                outcome,
-                now_ms,
-            )?;
+            sync_task_meta_on_turn_close_in_tx(&tx, self.schema_version, ask_id, outcome, now_ms)?;
         }
         tx.commit().map_err(|e| {
             store_err(
@@ -2108,7 +2100,9 @@ impl Store {
                     }
                     return Err(PatmatError::new(
                         ErrorCode::UnknownId,
-                        format!("sub-agent {target_label} has no managed turn for ask {req_ask_id}."),
+                        format!(
+                            "sub-agent {target_label} has no managed turn for ask {req_ask_id}."
+                        ),
                     )
                     .with_stage("request")
                     .with_target(target_label)
@@ -4180,7 +4174,12 @@ mod tests {
                 },
                 &meta,
                 || Ok([0x81; 16]),
-                |id| Ok((format!("[pat&mat ask {id}]"), format!("[pat&mat ask {id}]\nmanagement work"))),
+                |id| {
+                    Ok((
+                        format!("[pat&mat ask {id}]"),
+                        format!("[pat&mat ask {id}]\nmanagement work"),
+                    ))
+                },
             )
             .unwrap()
         {
@@ -4414,7 +4413,13 @@ mod tests {
         // then repeated call with `child_already_idle = true` preserves `was_already_stopping = true`!
         let _ = fx
             .store
-            .abandon_managed_turn(&fx.child.instance_id, &fx.parent.instance_id, "reviewer", 2, t0 + 250)
+            .abandon_managed_turn(
+                &fx.child.instance_id,
+                &fx.parent.instance_id,
+                "reviewer",
+                2,
+                t0 + 250,
+            )
             .unwrap();
         let parent_ask3 = admit_parent_ask(
             &mut fx,

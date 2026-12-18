@@ -368,9 +368,7 @@ fn parse_hc_relay_policy_object(obj: &Value) -> HostRelayPolicy {
     {
         return HostRelayPolicy::ExplicitlyForbidden;
     }
-    bool_pol
-        .or(str_pol)
-        .unwrap_or(HostRelayPolicy::Unspecified)
+    bool_pol.or(str_pol).unwrap_or(HostRelayPolicy::Unspecified)
 }
 
 /// Parse `hc info --json` private file-relay policy across root, `result`, `core`, and
@@ -1636,7 +1634,6 @@ impl HostAdapter for HcAdapter {
     }
 }
 
-
 impl HcAdapter {
     fn spawn_internal(
         &self,
@@ -1719,7 +1716,11 @@ impl HcAdapter {
                         ErrorCode::OperationConflict,
                         format!("another agent is named {candidate}"),
                     )
-                    .with_stage(if parent.is_some() { "spawn" } else { "start_agent" })
+                    .with_stage(if parent.is_some() {
+                        "spawn"
+                    } else {
+                        "start_agent"
+                    })
                     .with_host("hc"),
                 );
                 if spec.explicit_name.is_some() {

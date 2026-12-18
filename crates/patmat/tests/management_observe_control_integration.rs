@@ -1099,7 +1099,8 @@ fn claude_disclaimer_chain(app_path: &Path, patmat_bin: &Path) -> VerifiedChain 
         SigningPolicy::AppleGenericDeveloperId,
         false,
     );
-    let helper = desktop_common::mock_process_node_with_role(0, 0, 0, disclaimer_exe, true, sig, role);
+    let helper =
+        desktop_common::mock_process_node_with_role(0, 0, 0, disclaimer_exe, true, sig, role);
     desktop_common::mock_helper_launch_chain(
         &canonical_app,
         patmat::desktop::claude::EXPECTED_BUNDLE_ID,
@@ -1294,7 +1295,10 @@ fn ac1_dual_entry_peek_and_turn_scoped_interrupt_herdr_and_hc() {
 
     // 4. Dual-entry observation on the SAME target (`worker-h`): Desktop MCP + explicit CLI.
     let mcp_peek_h = claude_mcp.call_tool(10, "peek_agent", json!({"to": "worker-h", "lines": 12}));
-    assert_ne!(mcp_peek_h["result"]["isError"], true, "mcp peek: {mcp_peek_h}");
+    assert_ne!(
+        mcp_peek_h["result"]["isError"], true,
+        "mcp peek: {mcp_peek_h}"
+    );
     let d_mcp = &mcp_peek_h["result"]["structuredContent"]["data"];
     assert_eq!(d_mcp["agent_role"], "sub_agent");
     assert_eq!(d_mcp["turn"], 1);
@@ -1303,13 +1307,21 @@ fn ac1_dual_entry_peek_and_turn_scoped_interrupt_herdr_and_hc() {
     assert!(d_mcp["lines"].as_array().unwrap().len() <= 12);
     assert_eq!(d_mcp["truncated"], true);
     assert_eq!(d_mcp["blocking"]["management_answerable"], true);
-    assert!(d_mcp["blocking"]["prompt_id"].as_str().unwrap().starts_with("prm_"));
+    assert!(
+        d_mcp["blocking"]["prompt_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("prm_")
+    );
     assert_eq!(
         d_mcp["blocking"]["allowed_actions"],
         json!(["1", "2", "3", "cancel"])
     );
 
-    let cli_peek_h_out = sb.run_manage(&["manage", "peek", "worker-h", "--lines", "12", "--json"], None);
+    let cli_peek_h_out = sb.run_manage(
+        &["manage", "peek", "worker-h", "--lines", "12", "--json"],
+        None,
+    );
     assert!(
         cli_peek_h_out.status.success(),
         "cli peek failed: {}",
@@ -1321,13 +1333,22 @@ fn ac1_dual_entry_peek_and_turn_scoped_interrupt_herdr_and_hc() {
     assert_eq!(d_cli["host_status"], "blocked");
     assert_eq!(d_cli["blocking"]["management_answerable"], true);
     // Distinct caller-bound prompt_ids on the same prompt!
-    assert_ne!(d_cli["blocking"]["prompt_id"], d_mcp["blocking"]["prompt_id"]);
+    assert_ne!(
+        d_cli["blocking"]["prompt_id"],
+        d_mcp["blocking"]["prompt_id"]
+    );
 
     // Also verify dual-entry observation on `hc` Main Agent (`hc-main`) and `hc` Sub-Agent (`worker-hc`).
     let mcp_peek_hc = claude_mcp.call_tool(11, "peek_agent", json!({"to": "hc-main", "lines": 10}));
     assert_ne!(mcp_peek_hc["result"]["isError"], true);
-    assert_eq!(mcp_peek_hc["result"]["structuredContent"]["data"]["agent_role"], "main");
-    assert_eq!(mcp_peek_hc["result"]["structuredContent"]["data"]["host"], "hc");
+    assert_eq!(
+        mcp_peek_hc["result"]["structuredContent"]["data"]["agent_role"],
+        "main"
+    );
+    assert_eq!(
+        mcp_peek_hc["result"]["structuredContent"]["data"]["host"],
+        "hc"
+    );
     assert!(
         mcp_peek_hc["result"]["structuredContent"]["data"]["lines"]
             .as_array()
@@ -1337,12 +1358,20 @@ fn ac1_dual_entry_peek_and_turn_scoped_interrupt_herdr_and_hc() {
     );
     let cli_peek_hc_sub = sb.run_manage(&["manage", "peek", "worker-hc", "--poll", "--json"], None);
     assert!(cli_peek_hc_sub.status.success());
-    assert_eq!(parse_json_stdout(&cli_peek_hc_sub)["data"]["agent_role"], "sub_agent");
+    assert_eq!(
+        parse_json_stdout(&cli_peek_hc_sub)["data"]["agent_role"],
+        "sub_agent"
+    );
 
     // 5. Turn-scoped `interrupt_agent` on `worker-h` (Turn 1):
     //    First test UNCONFIRMED stop (`stay_working` -> `unknown` + blocks queued next task).
     sb.set_herdr_status(&worker_h_pane, "working");
-    fs::write(sb.mock_state.join(format!("interrupt_stay_working_{worker_h_pane}")), "1").unwrap();
+    fs::write(
+        sb.mock_state
+            .join(format!("interrupt_stay_working_{worker_h_pane}")),
+        "1",
+    )
+    .unwrap();
 
     let int_unk = claude_mcp.call_tool(
         20,
@@ -1374,27 +1403,46 @@ fn ac1_dual_entry_peek_and_turn_scoped_interrupt_herdr_and_hc() {
         queued_send["result"]["structuredContent"]["data"]["delivery"],
         "queued"
     );
-    assert_eq!(sb.log_lines("herdr_deliveries.jsonl").len(), deliveries_before_q);
+    assert_eq!(
+        sb.log_lines("herdr_deliveries.jsonl").len(),
+        deliveries_before_q
+    );
 
     // Attempting to interrupt the queued-not-started ask MUST fail with `operation_conflict` and 0 interrupts!
     let int_queued = sb.run_manage(
-        &["manage", "interrupt", "worker-h", "--ask", &queued_ask_id, "--json"],
+        &[
+            "manage",
+            "interrupt",
+            "worker-h",
+            "--ask",
+            &queued_ask_id,
+            "--json",
+        ],
         None,
     );
     assert_ne!(int_queued.status.code(), Some(0));
-    assert_eq!(parse_json_stdout(&int_queued)["error"]["code"], "operation_conflict");
+    assert_eq!(
+        parse_json_stdout(&int_queued)["error"]["code"],
+        "operation_conflict"
+    );
     assert_eq!(sb.log_count_for("herdr_interrupts.log", &worker_h_pane), 1);
 
     // Now target transitions to `idle`; retrying `interrupt_agent` confirms Turn 1 cleanly
     // WITHOUT sending a duplicate ctrl+c (interrupt count stays 1)!
-    let _ = fs::remove_file(sb.mock_state.join(format!("interrupt_stay_working_{worker_h_pane}")));
+    let _ = fs::remove_file(
+        sb.mock_state
+            .join(format!("interrupt_stay_working_{worker_h_pane}")),
+    );
     sb.set_herdr_status(&worker_h_pane, "idle");
     let int_confirm = claude_mcp.call_tool(
         22,
         "interrupt_agent",
         json!({"to": "worker-h", "turn": 1, "timeout_seconds": 2}),
     );
-    assert_ne!(int_confirm["result"]["isError"], true, "confirm: {int_confirm}");
+    assert_ne!(
+        int_confirm["result"]["isError"], true,
+        "confirm: {int_confirm}"
+    );
     assert_eq!(
         int_confirm["result"]["structuredContent"]["data"]["stop_status"],
         "interrupted"
@@ -1441,13 +1489,33 @@ fn ac1_dual_entry_peek_and_turn_scoped_interrupt_herdr_and_hc() {
     );
 
     // 6. Verify `--abandon` validation and clean abandon on `hc` sub-agent (`worker-hc`).
-    let bad_abandon = sb.run_manage(&["manage", "interrupt", "worker-hc", "--abandon", "--json"], None);
+    let bad_abandon = sb.run_manage(
+        &["manage", "interrupt", "worker-hc", "--abandon", "--json"],
+        None,
+    );
     assert_eq!(bad_abandon.status.code(), Some(2));
-    assert_eq!(parse_json_stdout(&bad_abandon)["error"]["code"], "invalid_argument");
+    assert_eq!(
+        parse_json_stdout(&bad_abandon)["error"]["code"],
+        "invalid_argument"
+    );
 
-    fs::write(sb.mock_state.join(format!("hc_interrupt_stay_working_{worker_hc_addr}")), "1").unwrap();
+    fs::write(
+        sb.mock_state
+            .join(format!("hc_interrupt_stay_working_{worker_hc_addr}")),
+        "1",
+    )
+    .unwrap();
     let hc_unk = sb.run_manage(
-        &["manage", "interrupt", "worker-hc", "--turn", "1", "--timeout", "1", "--json"],
+        &[
+            "manage",
+            "interrupt",
+            "worker-hc",
+            "--turn",
+            "1",
+            "--timeout",
+            "1",
+            "--json",
+        ],
         None,
     );
     assert_eq!(hc_unk.status.code(), Some(7));
@@ -1455,16 +1523,35 @@ fn ac1_dual_entry_peek_and_turn_scoped_interrupt_herdr_and_hc() {
     assert_eq!(sb.log_count_for("hc_interrupts.log", &worker_hc_addr), 1);
 
     let hc_abandon = sb.run_manage(
-        &["manage", "interrupt", "worker-hc", "--turn", "1", "--abandon", "--json"],
+        &[
+            "manage",
+            "interrupt",
+            "worker-hc",
+            "--turn",
+            "1",
+            "--abandon",
+            "--json",
+        ],
         None,
     );
-    assert!(hc_abandon.status.success(), "abandon failed: {}", String::from_utf8_lossy(&hc_abandon.stderr));
-    assert_eq!(parse_json_stdout(&hc_abandon)["data"]["stop_status"], "abandoned");
+    assert!(
+        hc_abandon.status.success(),
+        "abandon failed: {}",
+        String::from_utf8_lossy(&hc_abandon.stderr)
+    );
+    assert_eq!(
+        parse_json_stdout(&hc_abandon)["data"]["stop_status"],
+        "abandoned"
+    );
     assert_eq!(sb.log_count_for("hc_interrupts.log", &worker_hc_addr), 1);
 
     // 7. Verify turn-scoped Main Agent `interrupt_agent` on `peer` (`herdr`) and `hc-main` (`hc`),
     //    including session preservation AND late-ask-id non-interference on Main Agent!
-    let peer_t1 = claude_mcp.call_tool(30, "send_message", json!({"to": "peer", "body": "main task 1"}));
+    let peer_t1 = claude_mcp.call_tool(
+        30,
+        "send_message",
+        json!({"to": "peer", "body": "main task 1"}),
+    );
     assert_ne!(peer_t1["result"]["isError"], true);
     let peer_ask1 = peer_t1["result"]["structuredContent"]["data"]["id"]
         .as_str()
@@ -1475,7 +1562,10 @@ fn ac1_dual_entry_peek_and_turn_scoped_interrupt_herdr_and_hc() {
         "interrupt_agent",
         json!({"to": "peer", "ask_id": peer_ask1, "timeout_seconds": 2}),
     );
-    assert_ne!(int_peer1["result"]["isError"], true, "int peer1: {int_peer1}");
+    assert_ne!(
+        int_peer1["result"]["isError"], true,
+        "int peer1: {int_peer1}"
+    );
     assert_eq!(
         int_peer1["result"]["structuredContent"]["data"]["stop_status"],
         "interrupted"
@@ -1487,7 +1577,11 @@ fn ac1_dual_entry_peek_and_turn_scoped_interrupt_herdr_and_hc() {
     assert_eq!(sb.log_count_for("herdr_interrupts.log", "w1:p2"), 1);
 
     // Start Main Agent Turn 2 on `peer` -> late interrupt for `peer_ask1` MUST NOT harm Turn 2!
-    let peer_t2 = claude_mcp.call_tool(32, "send_message", json!({"to": "peer", "body": "main task 2"}));
+    let peer_t2 = claude_mcp.call_tool(
+        32,
+        "send_message",
+        json!({"to": "peer", "body": "main task 2"}),
+    );
     assert_ne!(peer_t2["result"]["isError"], true);
     let late_peer = claude_mcp.call_tool(
         33,
@@ -1513,14 +1607,22 @@ fn ac1_dual_entry_peek_and_turn_scoped_interrupt_herdr_and_hc() {
         None,
     );
     assert!(int_hc_main.status.success());
-    assert_eq!(parse_json_stdout(&int_hc_main)["data"]["stop_status"], "interrupted");
-    assert_eq!(parse_json_stdout(&int_hc_main)["data"]["session_preserved"], true);
+    assert_eq!(
+        parse_json_stdout(&int_hc_main)["data"]["stop_status"],
+        "interrupted"
+    );
+    assert_eq!(
+        parse_json_stdout(&int_hc_main)["data"]["session_preserved"],
+        true
+    );
     assert_eq!(sb.log_count_for("hc_interrupts.log", "t1"), 1);
 
     // Confirm `peer`, `worker-h`, `hc-main` sessions are ALL preserved in `list_agents`.
     let listed = claude_mcp.call_tool(34, "list_agents", json!({}));
     let list_str = listed.to_string();
-    assert!(list_str.contains("peer") && list_str.contains("worker-h") && list_str.contains("hc-main"));
+    assert!(
+        list_str.contains("peer") && list_str.contains("worker-h") && list_str.contains("hc-main")
+    );
 
     claude_mcp.close();
 }
@@ -1557,14 +1659,20 @@ fn ac2_ac3_answer_dialog_one_shot_race_identical_popup_states_and_zero_persisten
     for (label, screen) in [
         ("login", LOGIN_SCREEN.to_string()),
         ("directory_trust", DIRECTORY_TRUST_SCREEN.to_string()),
-        ("hook", format!("{HOOK_SCREEN}\nsecret={canary_hook_body}\n")),
+        (
+            "hook",
+            format!("{HOOK_SCREEN}\nsecret={canary_hook_body}\n"),
+        ),
     ] {
         sb.set_herdr_status("w1:p2", "blocked");
         sb.set_herdr_screen("w1:p2", &screen);
         let pk = claude_mcp.call_tool(10, "peek_agent", json!({"to": "peer"}));
         assert_ne!(pk["result"]["isError"], true, "{label} peek failed: {pk}");
         let d = &pk["result"]["structuredContent"]["data"];
-        assert_eq!(d["blocking"]["requires_human"], true, "{label} must require human");
+        assert_eq!(
+            d["blocking"]["requires_human"], true,
+            "{label} must require human"
+        );
         assert_eq!(
             d["blocking"]["management_answerable"], false,
             "{label} must not be management_answerable"
@@ -1581,9 +1689,8 @@ fn ac2_ac3_answer_dialog_one_shot_race_identical_popup_states_and_zero_persisten
     }
 
     // 2. Recognized prompt with screen canary + strict choice & arbitrary input rejections.
-    let dialog_screen_1 = format!(
-        "Context {canary_screen_peek}\n{canary_dialog_body}\n{APPROVAL_MENU_SCREEN}"
-    );
+    let dialog_screen_1 =
+        format!("Context {canary_screen_peek}\n{canary_dialog_body}\n{APPROVAL_MENU_SCREEN}");
     sb.set_herdr_status("w1:p2", "blocked");
     sb.set_herdr_screen("w1:p2", &dialog_screen_1);
 
@@ -1603,7 +1710,10 @@ fn ac2_ac3_answer_dialog_one_shot_race_identical_popup_states_and_zero_persisten
         json!({"to": "peer", "prompt_id": p_mcp_1, "choice": "9"}),
     );
     assert_eq!(bad_opt["result"]["isError"], true);
-    assert_eq!(bad_opt["result"]["structuredContent"]["error"]["code"], "invalid_argument");
+    assert_eq!(
+        bad_opt["result"]["structuredContent"]["error"]["code"],
+        "invalid_argument"
+    );
 
     let bad_arb = claude_mcp.call_tool(
         22,
@@ -1624,9 +1734,39 @@ fn ac2_ac3_answer_dialog_one_shot_race_identical_popup_states_and_zero_persisten
     // CLI arbitrary choice / `--keys` / unknown `--foo=CANARY`: ZERO keys, ZERO echo!
     let bogus_flag = format!("--bogus={canary_unknown_flag}");
     for bad_cli_args in [
-        vec!["manage", "answer", "peer", "--prompt-id", &p_mcp_1, "--choice", canary_choice_cli, "--json"],
-        vec!["manage", "answer", "peer", "--prompt-id", &p_mcp_1, "--choice", "1", "--keys", canary_keys_cli, "--json"],
-        vec!["manage", "answer", "peer", "--prompt-id", &p_mcp_1, "--choice", "1", &bogus_flag, "--json"],
+        vec![
+            "manage",
+            "answer",
+            "peer",
+            "--prompt-id",
+            &p_mcp_1,
+            "--choice",
+            canary_choice_cli,
+            "--json",
+        ],
+        vec![
+            "manage",
+            "answer",
+            "peer",
+            "--prompt-id",
+            &p_mcp_1,
+            "--choice",
+            "1",
+            "--keys",
+            canary_keys_cli,
+            "--json",
+        ],
+        vec![
+            "manage",
+            "answer",
+            "peer",
+            "--prompt-id",
+            &p_mcp_1,
+            "--choice",
+            "1",
+            &bogus_flag,
+            "--json",
+        ],
     ] {
         let out = sb.run_manage(&bad_cli_args, None);
         assert_eq!(out.status.code(), Some(2));
@@ -1652,11 +1792,23 @@ fn ac2_ac3_answer_dialog_one_shot_race_identical_popup_states_and_zero_persisten
 
     // CLI tries Desktop's `prompt_id` -> `not_authorized`, 0 keys, does NOT consume `p_mcp_1`!
     let theft_cli = sb.run_manage(
-        &["manage", "answer", "peer", "--prompt-id", &p_mcp_1, "--choice", "1", "--json"],
+        &[
+            "manage",
+            "answer",
+            "peer",
+            "--prompt-id",
+            &p_mcp_1,
+            "--choice",
+            "1",
+            "--json",
+        ],
         None,
     );
     assert_ne!(theft_cli.status.code(), Some(0));
-    assert_eq!(parse_json_stdout(&theft_cli)["error"]["code"], "not_authorized");
+    assert_eq!(
+        parse_json_stdout(&theft_cli)["error"]["code"],
+        "not_authorized"
+    );
 
     // Desktop tries CLI's `prompt_id` -> `not_authorized`, 0 keys, does NOT consume `p_cli_1`!
     let theft_mcp = claude_mcp.call_tool(
@@ -1665,14 +1817,21 @@ fn ac2_ac3_answer_dialog_one_shot_race_identical_popup_states_and_zero_persisten
         json!({"to": "peer", "prompt_id": p_cli_1, "choice": "1"}),
     );
     assert_eq!(theft_mcp["result"]["isError"], true);
-    assert_eq!(theft_mcp["result"]["structuredContent"]["error"]["code"], "not_authorized");
+    assert_eq!(
+        theft_mcp["result"]["structuredContent"]["error"]["code"],
+        "not_authorized"
+    );
     assert_eq!(sb.log_count_for("herdr_dialog_keys.log", "w1:p2"), 0);
 
     // Concurrent race: Desktop answers `p_mcp_1` and CLI answers `p_cli_1` simultaneously!
     // Host transitions to IDENTICAL popup #2 (`still_blocked`) after the winning key send so we
     // test BOTH the concurrent race AND consecutive identical popups cleanly!
     fs::write(sb.mock_state.join("send_keys_delay_ms_w1:p2"), "1").unwrap();
-    fs::write(sb.mock_state.join("screen_after_keys_w1:p2"), &dialog_screen_1).unwrap();
+    fs::write(
+        sb.mock_state.join("screen_after_keys_w1:p2"),
+        &dialog_screen_1,
+    )
+    .unwrap();
     fs::write(sb.mock_state.join("status_after_keys_w1:p2"), "blocked").unwrap();
 
     let barrier = Arc::new(Barrier::new(2));
@@ -1749,9 +1908,17 @@ fn ac2_ac3_answer_dialog_one_shot_race_identical_popup_states_and_zero_persisten
     };
     assert_eq!(loser_code, "operation_conflict");
     assert_eq!(winner_data["status"], "still_blocked");
-    let gen_2 = winner_data["blocking"]["prompt_generation"].as_u64().unwrap();
-    assert!(gen_2 > gen_1, "identical second popup must bump prompt_generation");
-    let p_gen2 = winner_data["blocking"]["prompt_id"].as_str().unwrap().to_string();
+    let gen_2 = winner_data["blocking"]["prompt_generation"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        gen_2 > gen_1,
+        "identical second popup must bump prompt_generation"
+    );
+    let p_gen2 = winner_data["blocking"]["prompt_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert_ne!(p_gen2, p_mcp_1);
     assert_ne!(p_gen2, p_cli_1);
 
@@ -1769,7 +1936,11 @@ fn ac2_ac3_answer_dialog_one_shot_race_identical_popup_states_and_zero_persisten
     assert_eq!(sb.log_count_for("herdr_dialog_keys.log", "w1:p2"), 1);
 
     // Answer identical popup #2 cleanly -> transitions to `working` -> readback returns `unblocked`!
-    fs::write(sb.mock_state.join("screen_after_keys_w1:p2"), "Resumed working...\n").unwrap();
+    fs::write(
+        sb.mock_state.join("screen_after_keys_w1:p2"),
+        "Resumed working...\n",
+    )
+    .unwrap();
     fs::write(sb.mock_state.join("status_after_keys_w1:p2"), "working").unwrap();
     if mcp_won {
         let r2 = claude_mcp.call_tool(
@@ -1778,10 +1949,22 @@ fn ac2_ac3_answer_dialog_one_shot_race_identical_popup_states_and_zero_persisten
             json!({"to": "peer", "prompt_id": p_gen2, "choice": "2"}),
         );
         assert_ne!(r2["result"]["isError"], true, "r2: {r2}");
-        assert_eq!(r2["result"]["structuredContent"]["data"]["status"], "unblocked");
+        assert_eq!(
+            r2["result"]["structuredContent"]["data"]["status"],
+            "unblocked"
+        );
     } else {
         let r2 = sb.run_manage(
-            &["manage", "answer", "peer", "--prompt-id", &p_gen2, "--choice", "2", "--json"],
+            &[
+                "manage",
+                "answer",
+                "peer",
+                "--prompt-id",
+                &p_gen2,
+                "--choice",
+                "2",
+                "--json",
+            ],
             None,
         );
         assert!(r2.status.success());
@@ -1827,7 +2010,10 @@ fn ac2_ac3_answer_dialog_one_shot_race_identical_popup_states_and_zero_persisten
         json!({"to": "peer", "prompt_id": p_drift, "choice": "yes"}),
     );
     assert_eq!(ans_drift["result"]["isError"], true);
-    assert_eq!(ans_drift["result"]["structuredContent"]["error"]["code"], "blocked");
+    assert_eq!(
+        ans_drift["result"]["structuredContent"]["error"]["code"],
+        "blocked"
+    );
     assert_eq!(sb.log_count_for("herdr_dialog_keys.log", "w1:p2"), 2);
 
     // 7. Expired `prompt_id` (advance `test_clock_ms.txt` past 120s TTL) -> `request_expired`, 0 keys!
@@ -1889,8 +2075,14 @@ fn ac2_ac3_answer_dialog_one_shot_race_identical_popup_states_and_zero_persisten
         json!({"to": "hc-main", "prompt_id": p_hc, "choice": "y"}),
     );
     assert_eq!(ans_hc_unk["result"]["isError"], true);
-    assert_eq!(ans_hc_unk["result"]["structuredContent"]["data"]["status"], "unknown");
-    assert_eq!(ans_hc_unk["result"]["structuredContent"]["data"]["retry_safe"], false);
+    assert_eq!(
+        ans_hc_unk["result"]["structuredContent"]["data"]["status"],
+        "unknown"
+    );
+    assert_eq!(
+        ans_hc_unk["result"]["structuredContent"]["data"]["retry_safe"],
+        false
+    );
     assert_eq!(
         ans_hc_unk["result"]["structuredContent"]["error"]["code"],
         "operation_unknown"
@@ -1956,7 +2148,10 @@ fn ac2_ac3_answer_dialog_one_shot_race_identical_popup_states_and_zero_persisten
             .unwrap()
             .map(Result::unwrap)
             .collect();
-        assert!(!rows.is_empty(), "expected persisted answer_dialog operation rows");
+        assert!(
+            !rows.is_empty(),
+            "expected persisted answer_dialog operation rows"
+        );
         for (sha, _st, outcome) in &rows {
             assert_eq!(sha.len(), 64);
             if let Some(json_str) = outcome {
@@ -1998,7 +2193,8 @@ fn ac2_ac3_answer_dialog_one_shot_race_identical_popup_states_and_zero_persisten
     assert!(
         files_to_scan
             .iter()
-            .any(|p| p.file_name().and_then(|n| n.to_str()) == Some("verify-manage-answer-backup.sqlite3")),
+            .any(|p| p.file_name().and_then(|n| n.to_str())
+                == Some("verify-manage-answer-backup.sqlite3")),
         "expected SQLite backup under state_dir/backups"
     );
     for file in &files_to_scan {
@@ -2028,10 +2224,21 @@ fn ac4_parent_observability_management_turn_isolation_peers_legacy_and_auth_deni
     // 1. Parent `lead` spawns sub-agent `worker` without an initial prompt.
     let sp = sb.run_herdr_as(
         "w1:p1",
-        &["spawn", "claude", "--name", "worker", "--no-prompt", "--json"],
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "worker",
+            "--no-prompt",
+            "--json",
+        ],
         None,
     );
-    assert!(sp.status.success(), "spawn failed: {}", String::from_utf8_lossy(&sp.stderr));
+    assert!(
+        sp.status.success(),
+        "spawn failed: {}",
+        String::from_utf8_lossy(&sp.stderr)
+    );
     let worker_pane = parse_json_stdout(&sp)["data"]["pane_id"]
         .as_str()
         .unwrap()
@@ -2083,11 +2290,17 @@ fn ac4_parent_observability_management_turn_isolation_peers_legacy_and_auth_deni
     let deliv_before = sb.log_lines("herdr_deliveries.jsonl").len();
     let parent_steer = sb.run_herdr_as("w1:p1", &["steer", "worker", "--json"], Some("hijack"));
     assert_ne!(parent_steer.status.code(), Some(0));
-    assert_eq!(parse_json_stdout(&parent_steer)["error"]["code"], "not_authorized");
+    assert_eq!(
+        parse_json_stdout(&parent_steer)["error"]["code"],
+        "not_authorized"
+    );
 
     let parent_stop = sb.run_herdr_as("w1:p1", &["stop", "worker", "--json"], None);
     assert_ne!(parent_stop.status.code(), Some(0));
-    assert_eq!(parse_json_stdout(&parent_stop)["error"]["code"], "not_authorized");
+    assert_eq!(
+        parse_json_stdout(&parent_stop)["error"]["code"],
+        "not_authorized"
+    );
 
     let parent_abandon = sb.run_herdr_as(
         "w1:p1",
@@ -2095,11 +2308,22 @@ fn ac4_parent_observability_management_turn_isolation_peers_legacy_and_auth_deni
         None,
     );
     assert_ne!(parent_abandon.status.code(), Some(0));
-    assert_eq!(parse_json_stdout(&parent_abandon)["error"]["code"], "not_authorized");
+    assert_eq!(
+        parse_json_stdout(&parent_abandon)["error"]["code"],
+        "not_authorized"
+    );
 
     let parent_ans = sb.run_herdr_as(
         "w1:p1",
-        &["answer", "worker", "--prompt-id", &p_mgmt, "--choice", "1", "--json"],
+        &[
+            "answer",
+            "worker",
+            "--prompt-id",
+            &p_mgmt,
+            "--choice",
+            "1",
+            "--json",
+        ],
         None,
     );
     assert_ne!(parent_ans.status.code(), Some(0));
@@ -2112,9 +2336,13 @@ fn ac4_parent_observability_management_turn_isolation_peers_legacy_and_auth_deni
         "unexpected parent answer rejection code: {pa_code}"
     );
 
-    let parent_dismiss = sb.run_herdr_as("w1:p1", &["dismiss", "worker", "--force", "--json"], None);
+    let parent_dismiss =
+        sb.run_herdr_as("w1:p1", &["dismiss", "worker", "--force", "--json"], None);
     assert_ne!(parent_dismiss.status.code(), Some(0));
-    assert_eq!(parse_json_stdout(&parent_dismiss)["error"]["code"], "not_authorized");
+    assert_eq!(
+        parse_json_stdout(&parent_dismiss)["error"]["code"],
+        "not_authorized"
+    );
 
     assert_eq!(sb.log_lines("herdr_deliveries.jsonl").len(), deliv_before);
     assert_eq!(sb.log_count_for("herdr_interrupts.log", &worker_pane), 0);
@@ -2123,12 +2351,14 @@ fn ac4_parent_observability_management_turn_isolation_peers_legacy_and_auth_deni
 
     // Management's original `p_mgmt` MUST STILL BE VALID after parent's peek & rejected answer!
     fs::write(
-        sb.mock_state.join(format!("screen_after_keys_{worker_pane}")),
+        sb.mock_state
+            .join(format!("screen_after_keys_{worker_pane}")),
         "Resumed management turn...\n",
     )
     .unwrap();
     fs::write(
-        sb.mock_state.join(format!("status_after_keys_{worker_pane}")),
+        sb.mock_state
+            .join(format!("status_after_keys_{worker_pane}")),
         "working",
     )
     .unwrap();
@@ -2137,8 +2367,14 @@ fn ac4_parent_observability_management_turn_isolation_peers_legacy_and_auth_deni
         "answer_dialog",
         json!({"to": "worker", "prompt_id": p_mgmt, "choice": "1"}),
     );
-    assert_ne!(mgmt_ans["result"]["isError"], true, "p_mgmt must survive parent peek/denials: {mgmt_ans}");
-    assert_eq!(mgmt_ans["result"]["structuredContent"]["data"]["status"], "unblocked");
+    assert_ne!(
+        mgmt_ans["result"]["isError"], true,
+        "p_mgmt must survive parent peek/denials: {mgmt_ans}"
+    );
+    assert_eq!(
+        mgmt_ans["result"]["structuredContent"]["data"]["status"],
+        "unblocked"
+    );
     assert_eq!(sb.log_count_for("herdr_dialog_keys.log", &worker_pane), 1);
 
     // Management interrupts Turn 1 cleanly so parent can start Turn 2.
@@ -2164,32 +2400,64 @@ fn ac4_parent_observability_management_turn_isolation_peers_legacy_and_auth_deni
         .as_str()
         .unwrap()
         .to_string();
-    assert_eq!(parse_json_stdout(&p_pk2)["data"]["blocking"]["parent_answerable"], true);
+    assert_eq!(
+        parse_json_stdout(&p_pk2)["data"]["blocking"]["parent_answerable"],
+        true
+    );
 
     fs::write(
-        sb.mock_state.join(format!("screen_after_keys_{worker_pane}")),
+        sb.mock_state
+            .join(format!("screen_after_keys_{worker_pane}")),
         "Working on parent turn 2...\n",
     )
     .unwrap();
     fs::write(
-        sb.mock_state.join(format!("status_after_keys_{worker_pane}")),
+        sb.mock_state
+            .join(format!("status_after_keys_{worker_pane}")),
         "working",
     )
     .unwrap();
     let p_ans2 = sb.run_herdr_as(
         "w1:p1",
-        &["answer", "worker", "--prompt-id", &p_prompt2, "--choice", "1", "--json"],
+        &[
+            "answer",
+            "worker",
+            "--prompt-id",
+            &p_prompt2,
+            "--choice",
+            "1",
+            "--json",
+        ],
         None,
     );
-    assert!(p_ans2.status.success(), "parent answer on own turn failed: {}", String::from_utf8_lossy(&p_ans2.stderr));
+    assert!(
+        p_ans2.status.success(),
+        "parent answer on own turn failed: {}",
+        String::from_utf8_lossy(&p_ans2.stderr)
+    );
     assert_eq!(parse_json_stdout(&p_ans2)["data"]["status"], "unblocked");
 
-    let p_steer2 = sb.run_herdr_as("w1:p1", &["steer", "worker", "--json"], Some("focus on tests"));
-    assert!(p_steer2.status.success(), "parent steer on own turn failed: {}", String::from_utf8_lossy(&p_steer2.stderr));
+    let p_steer2 = sb.run_herdr_as(
+        "w1:p1",
+        &["steer", "worker", "--json"],
+        Some("focus on tests"),
+    );
+    assert!(
+        p_steer2.status.success(),
+        "parent steer on own turn failed: {}",
+        String::from_utf8_lossy(&p_steer2.stderr)
+    );
 
     let p_stop2 = sb.run_herdr_as("w1:p1", &["stop", "worker", "--turn", "2", "--json"], None);
-    assert!(p_stop2.status.success(), "parent stop on own turn failed: {}", String::from_utf8_lossy(&p_stop2.stderr));
-    assert_eq!(parse_json_stdout(&p_stop2)["data"]["stop_status"], "interrupted");
+    assert!(
+        p_stop2.status.success(),
+        "parent stop on own turn failed: {}",
+        String::from_utf8_lossy(&p_stop2.stderr)
+    );
+    assert_eq!(
+        parse_json_stdout(&p_stop2)["data"]["stop_status"],
+        "interrupted"
+    );
 
     // 6. Ordinary peer (`w1:p2`) MUST NOT observe/control `worker` or invoke management RPCs!
     let peer_pk = sb.run_herdr_as("w1:p2", &["peek", "worker", "--json"], None);
@@ -2224,12 +2492,21 @@ fn ac4_parent_observability_management_turn_isolation_peers_legacy_and_auth_deni
     assert_eq!(legacy_tools, vec!["list_agents", "ask_agent", "get_result"]);
     for t in ["peek_agent", "interrupt_agent", "answer_dialog"] {
         let r = ds_legacy.call_tool(3, t, json!({"to": "peer"}));
-        assert_eq!(r["error"]["code"], -32602, "LegacyBasic must return -32602 for {t}");
+        assert_eq!(
+            r["error"]["code"], -32602,
+            "LegacyBasic must return -32602 for {t}"
+        );
     }
     ds_legacy.close();
     assert_eq!(sb.log_lines("herdr_reads.log").len(), reads_before_legacy);
-    assert_eq!(sb.log_lines("herdr_interrupts.log").len(), ints_before_legacy);
-    assert_eq!(sb.log_lines("herdr_dialog_keys.log").len(), keys_before_legacy);
+    assert_eq!(
+        sb.log_lines("herdr_interrupts.log").len(),
+        ints_before_legacy
+    );
+    assert_eq!(
+        sb.log_lines("herdr_dialog_keys.log").len(),
+        keys_before_legacy
+    );
 
     // 8. Upgrade `deepseek-desktop` (ambiguous provenance) to `Full`:
     //    Canceled local confirmation (`test_sensitive_auth_policy.json = {"mode":"deny"}`) MUST
@@ -2251,11 +2528,17 @@ fn ac4_parent_observability_management_turn_isolation_peers_legacy_and_auth_deni
 
     let ds_pk_deny = ds_full.call_tool(20, "peek_agent", json!({"to": "peer"}));
     assert_eq!(ds_pk_deny["result"]["isError"], true);
-    assert_eq!(ds_pk_deny["result"]["structuredContent"]["error"]["code"], "auth_denied");
+    assert_eq!(
+        ds_pk_deny["result"]["structuredContent"]["error"]["code"],
+        "auth_denied"
+    );
 
     let ds_int_deny = ds_full.call_tool(21, "interrupt_agent", json!({"to": "peer"}));
     assert_eq!(ds_int_deny["result"]["isError"], true);
-    assert_eq!(ds_int_deny["result"]["structuredContent"]["error"]["code"], "auth_denied");
+    assert_eq!(
+        ds_int_deny["result"]["structuredContent"]["error"]["code"],
+        "auth_denied"
+    );
 
     let ds_ans_deny = ds_full.call_tool(
         22,
@@ -2267,7 +2550,10 @@ fn ac4_parent_observability_management_turn_isolation_peers_legacy_and_auth_deni
         }),
     );
     assert_eq!(ds_ans_deny["result"]["isError"], true);
-    assert_eq!(ds_ans_deny["result"]["structuredContent"]["error"]["code"], "auth_denied");
+    assert_eq!(
+        ds_ans_deny["result"]["structuredContent"]["error"]["code"],
+        "auth_denied"
+    );
 
     assert_eq!(sb.log_lines("herdr_reads.log").len(), r_before_deny);
     assert_eq!(sb.log_lines("herdr_interrupts.log").len(), i_before_deny);
@@ -2295,7 +2581,10 @@ fn ac4_parent_observability_management_turn_isolation_peers_legacy_and_auth_deni
     let r_before_cli_deny = sb.log_lines("herdr_reads.log").len();
     let cli_pk_deny = sb.run_manage(&["manage", "peek", "peer", "--json"], None);
     assert_eq!(cli_pk_deny.status.code(), Some(9));
-    assert_eq!(parse_json_stdout(&cli_pk_deny)["error"]["code"], "auth_denied");
+    assert_eq!(
+        parse_json_stdout(&cli_pk_deny)["error"]["code"],
+        "auth_denied"
+    );
     let cli_int_deny = sb.run_manage(&["manage", "interrupt", "peer", "--json"], None);
     assert_eq!(cli_int_deny.status.code(), Some(9));
     let cli_ans_deny = sb.run_manage(
@@ -2327,11 +2616,17 @@ fn ac4_parent_observability_management_turn_isolation_peers_legacy_and_auth_deni
     let dsh_pk = claude_mcp.call_tool(30, "peek_agent", json!({"to": "dsh-agent"}));
     assert_ne!(dsh_pk["result"]["isError"], true);
     assert!(dsh_pk["result"]["structuredContent"]["data"]["blocking"].is_null());
-    assert_eq!(sb.log_count_for("herdr_reads.log", "w1:p9"), dsh_reads_before);
+    assert_eq!(
+        sb.log_count_for("herdr_reads.log", "w1:p9"),
+        dsh_reads_before
+    );
 
     let dsh_int = sb.run_manage(&["manage", "interrupt", "dsh-agent", "--json"], None);
     assert_eq!(dsh_int.status.code(), Some(12));
-    assert_eq!(parse_json_stdout(&dsh_int)["error"]["code"], "client_unsupported");
+    assert_eq!(
+        parse_json_stdout(&dsh_int)["error"]["code"],
+        "client_unsupported"
+    );
     assert_eq!(sb.log_count_for("herdr_interrupts.log", "w1:p9"), 0);
 
     let dsh_ans = sb.run_manage(
@@ -2348,7 +2643,10 @@ fn ac4_parent_observability_management_turn_isolation_peers_legacy_and_auth_deni
         None,
     );
     assert_eq!(dsh_ans.status.code(), Some(12));
-    assert_eq!(parse_json_stdout(&dsh_ans)["error"]["code"], "client_unsupported");
+    assert_eq!(
+        parse_json_stdout(&dsh_ans)["error"]["code"],
+        "client_unsupported"
+    );
     assert_eq!(sb.log_count_for("herdr_dialog_keys.log", "w1:p9"), 0);
 
     claude_mcp.close();
@@ -2394,10 +2692,8 @@ fn legacy_daemon_without_observe_control_capability_fails_closed_exit_12() {
                                     daemon_binary_sha256: None,
                                     capabilities: legacy_caps.clone(),
                                 };
-                                let resp = RpcResponse::ok(
-                                    req.id,
-                                    serde_json::to_value(res).unwrap(),
-                                );
+                                let resp =
+                                    RpcResponse::ok(req.id, serde_json::to_value(res).unwrap());
                                 let bytes = serde_json::to_vec(&resp).unwrap();
                                 let _ = write_frame(&mut writer, &bytes);
                             } else {
@@ -2450,7 +2746,12 @@ fn legacy_daemon_without_observe_control_capability_fails_closed_exit_12() {
     let _ = handle.join();
 }
 
-fn raw_ipc_call(socket: &Path, client_kind: ClientKind, method: &str, params: Value) -> RpcResponse {
+fn raw_ipc_call(
+    socket: &Path,
+    client_kind: ClientKind,
+    method: &str,
+    params: Value,
+) -> RpcResponse {
     let stream = UnixStream::connect(socket).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))

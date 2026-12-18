@@ -249,11 +249,7 @@ pub trait DesktopProfile: Send + Sync {
     /// (Issue #35; ADR 0005 / Q5 / Q29). Newly added sensitive Phase 3 operations from an
     /// ambiguous origin MUST require independent local user confirmation (cancel = zero side
     /// effects). Defaults to `None` for unambiguous MCP-only launch chains.
-    fn provenance_ambiguity(
-        &self,
-        _chain: &VerifiedChain,
-        _verified_role: &str,
-    ) -> Option<String> {
+    fn provenance_ambiguity(&self, _chain: &VerifiedChain, _verified_role: &str) -> Option<String> {
         None
     }
 

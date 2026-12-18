@@ -234,12 +234,9 @@ impl RpcError {
     /// An application failure carrying the Q20 error object plus one structured extra payload
     /// field (e.g. `pending_item` for `pending_slot_occupied`). Standard [`Self::into_patmat_error`]
     /// continues to deserialize [`PatmatError`] cleanly while rich callers can read the extra field.
-    pub fn application_with_extra(
-        err: &PatmatError,
-        extra_key: &str,
-        extra_val: Value,
-    ) -> Self {
-        let mut data = serde_json::to_value(err).unwrap_or_else(|_| Value::Object(Default::default()));
+    pub fn application_with_extra(err: &PatmatError, extra_key: &str, extra_val: Value) -> Self {
+        let mut data =
+            serde_json::to_value(err).unwrap_or_else(|_| Value::Object(Default::default()));
         if let Some(obj) = data.as_object_mut() {
             obj.insert(extra_key.to_string(), extra_val);
         }
@@ -1102,7 +1099,10 @@ impl TellResult {
                 self.id, self.to_brief, rep_suffix, reason_suffix
             );
         }
-        format!("Delivered tell {} → {}{}.", self.id, self.to_brief, rep_suffix)
+        format!(
+            "Delivered tell {} → {}{}.",
+            self.id, self.to_brief, rep_suffix
+        )
     }
 }
 
@@ -1366,9 +1366,7 @@ impl RequestRecord {
         if let Some(ref r) = self.reply {
             return Some(r.body.as_str());
         }
-        self.auto_result
-            .as_ref()
-            .and_then(|a| a.body.as_deref())
+        self.auto_result.as_ref().and_then(|a| a.body.as_deref())
     }
 }
 
@@ -1403,7 +1401,12 @@ impl AskResult {
             };
             return format!(
                 "Queued ask {} → {}{}{}{}. Will deliver automatically when target is safe idle; inspect with \"patmat result {}\".",
-                self.record.id, self.to_brief, turn_suffix, rep_suffix, reason_suffix, self.record.id
+                self.record.id,
+                self.to_brief,
+                turn_suffix,
+                rep_suffix,
+                reason_suffix,
+                self.record.id
             );
         }
         format!(
@@ -3863,10 +3866,7 @@ pub struct InterruptAgentResult {
 impl InterruptAgentResult {
     pub fn render_text(&self) -> String {
         let mut out = vec![self.message.clone()];
-        let turn_str = self
-            .turn
-            .map(|t| format!("  turn={t}"))
-            .unwrap_or_default();
+        let turn_str = self.turn.map(|t| format!("  turn={t}")).unwrap_or_default();
         let ask_str = self
             .ask_id
             .as_deref()

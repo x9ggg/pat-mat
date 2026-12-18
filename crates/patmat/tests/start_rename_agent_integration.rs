@@ -690,7 +690,12 @@ esac
         cmd
     }
 
-    fn run_cli(&self, args: &[&str], extra_env: &[(&str, &str)], stdin_body: Option<&str>) -> Output {
+    fn run_cli(
+        &self,
+        args: &[&str],
+        extra_env: &[(&str, &str)],
+        stdin_body: Option<&str>,
+    ) -> Output {
         let mut cmd = self.base_cmd();
         cmd.args(args);
         for (k, v) in extra_env {
@@ -994,7 +999,8 @@ fn claude_disclaimer_chain(app_path: &Path, patmat_bin: &Path) -> VerifiedChain 
         SigningPolicy::AppleGenericDeveloperId,
         false,
     );
-    let helper = desktop_common::mock_process_node_with_role(0, 0, 0, disclaimer_exe, true, sig, role);
+    let helper =
+        desktop_common::mock_process_node_with_role(0, 0, 0, disclaimer_exe, true, sig, role);
     desktop_common::mock_helper_launch_chain(
         &canonical_app,
         patmat::desktop::claude::EXPECTED_BUNDLE_ID,
@@ -1188,7 +1194,9 @@ text = "Always cite file paths."
     // Verify `herdr` received NO `--token parent=...` and received preset `--search`!
     let meta_rows = sb.read_jsonl("herdr_meta.jsonl");
     assert!(
-        meta_rows.iter().all(|r| !r["args"].as_str().unwrap().contains("parent=")),
+        meta_rows
+            .iter()
+            .all(|r| !r["args"].as_str().unwrap().contains("parent=")),
         "independent Main Agent must NEVER project parent=... token: {meta_rows:?}"
     );
     let starts = sb.read_jsonl("herdr_starts.jsonl");
@@ -1213,7 +1221,12 @@ text = "Always cite file paths."
             .contains("Always cite file paths."),
         "first_prompt_prefix must apply to Main Agent first prompt"
     );
-    assert!(delivs[0]["text"].as_str().unwrap().contains("Audit API handlers"));
+    assert!(
+        delivs[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Audit API handlers")
+    );
 
     // 7. Launch independent Main Agent on `hc` via Explicit Management CLI (`patmat manage start`)!
     let hc_out = sb.run_cli(
@@ -1288,7 +1301,11 @@ text = "Always cite file paths."
 
     // 9. Ambiguous-provenance desktop (`deepseek-desktop` upgraded to `Full`) requires local user
     //    confirmation for `start_agent` (`deny` -> `auth_denied` with 0 new starts; `approve` -> ok).
-    let upg = sb.run_cli(&["manage", "upgrade", "deepseek-desktop", "--json"], &[], None);
+    let upg = sb.run_cli(
+        &["manage", "upgrade", "deepseek-desktop", "--json"],
+        &[],
+        None,
+    );
     assert!(upg.status.success());
     fs::write(
         sb.state_dir.join("test_sensitive_auth_policy.json"),
@@ -1323,10 +1340,19 @@ text = "Always cite file paths."
         let inst_id = hd["instance_id"].as_str().unwrap();
         let sess_id = hd["session_id"].as_str().unwrap();
         let pane_id = hd["pane_id"].as_str().unwrap();
-        assert!(!store.is_sub_agent_instance(inst_id, sess_id, pane_id).unwrap());
+        assert!(
+            !store
+                .is_sub_agent_instance(inst_id, sess_id, pane_id)
+                .unwrap()
+        );
         assert!(store.get_active_spawn_relation(inst_id).unwrap().is_none());
         let hc_inst_id = hc_data["instance_id"].as_str().unwrap();
-        assert!(store.get_active_spawn_relation(hc_inst_id).unwrap().is_none());
+        assert!(
+            store
+                .get_active_spawn_relation(hc_inst_id)
+                .unwrap()
+                .is_none()
+        );
     }
 }
 
@@ -1364,7 +1390,12 @@ fn ac2_start_agent_failure_stage_recovery_and_unknown_ack_never_redispatches() {
     assert_eq!(sc["data"]["failure_stage"], "first_prompt");
     assert_eq!(sc["data"]["full_name"], "recov-main");
     assert_eq!(sc["data"]["agent_role"], "main");
-    assert!(sc["data"]["operation_id"].as_str().unwrap().starts_with("op_"));
+    assert!(
+        sc["data"]["operation_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("op_")
+    );
     let recov_id = sc["data"]["instance_id"].as_str().unwrap().to_string();
     assert!(recov_id.starts_with("i_"));
     assert_eq!(sc["error"]["code"], "delivery_failed");
@@ -1376,9 +1407,9 @@ fn ac2_start_agent_failure_stage_recovery_and_unknown_ack_never_redispatches() {
         .as_array()
         .unwrap();
     assert!(
-        agents
-            .iter()
-            .any(|a| a["instance_id"] == recov_id && a["name"] == "recov-main" && a["agent_role"] == "main"),
+        agents.iter().any(|a| a["instance_id"] == recov_id
+            && a["name"] == "recov-main"
+            && a["agent_role"] == "main"),
         "launched Main Agent must stay live & discoverable after first-prompt failure: {agents:?}"
     );
     let resend_ok = claude.call_tool(
@@ -1507,7 +1538,10 @@ fn ac3_closing_initiator_preserves_main_agent_with_input_protection_and_result_r
             "subject": "Architecture summary"
         }),
     );
-    assert_ne!(queued_start["result"]["isError"], true, "got {queued_start}");
+    assert_ne!(
+        queued_start["result"]["isError"], true,
+        "got {queued_start}"
+    );
     let qd = &queued_start["result"]["structuredContent"]["data"];
     assert_eq!(qd["stage"], "first_prompt_queued");
     assert_eq!(qd["initial_delivery"], "queued");
@@ -1531,10 +1565,7 @@ fn ac3_closing_initiator_preserves_main_agent_with_input_protection_and_result_r
     let deadline = Instant::now() + Duration::from_secs(6);
     let delivered_text = loop {
         let rows = sb.read_jsonl("deliveries.jsonl");
-        if let Some(row) = rows
-            .into_iter()
-            .find(|r| r["pane"] == survive_prompt_pane)
-        {
+        if let Some(row) = rows.into_iter().find(|r| r["pane"] == survive_prompt_pane) {
             break row["text"].as_str().unwrap().to_string();
         }
         assert!(
@@ -1584,19 +1615,15 @@ fn ac3_closing_initiator_preserves_main_agent_with_input_protection_and_result_r
     let mut mcp3 = sb.spawn_manage_mcp("claude-desktop");
     let _ = mcp3.initialize();
 
-    let agents = mcp3.call_tool(2, "list_agents", json!({}))["result"]["structuredContent"]
-        ["data"]["agents"]
+    let agents = mcp3.call_tool(2, "list_agents", json!({}))["result"]["structuredContent"]["data"]
+        ["agents"]
         .as_array()
         .unwrap()
         .clone();
     assert!(agents.iter().any(|a| a["instance_id"] == survive_only_id));
     assert!(agents.iter().any(|a| a["instance_id"] == survive_prompt_id));
 
-    let by_ask = mcp3.call_tool(
-        3,
-        "get_result",
-        json!({"id": ask_id, "wait_seconds": 5}),
-    );
+    let by_ask = mcp3.call_tool(3, "get_result", json!({"id": ask_id, "wait_seconds": 5}));
     assert_ne!(by_ask["result"]["isError"], true, "got {by_ask}");
     assert_eq!(
         by_ask["result"]["structuredContent"]["data"]["auto_result"]["body"],
@@ -1727,11 +1754,11 @@ fn ac4_rename_agent_preserves_state_rejects_invalid_targets_and_keeps_long_term_
         Some("Please review before rename"),
     );
     assert!(ask_to_alpha_out.status.success());
-    let ask_to_alpha_id = serde_json::from_slice::<Value>(&ask_to_alpha_out.stdout).unwrap()
-        ["data"]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let ask_to_alpha_id =
+        serde_json::from_slice::<Value>(&ask_to_alpha_out.stdout).unwrap()["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
 
     let ask_from_alpha_out = sb.run_cli(
         &["ask", "peer", "-s", "FromAlpha", "--json"],
@@ -1739,11 +1766,11 @@ fn ac4_rename_agent_preserves_state_rejects_invalid_targets_and_keeps_long_term_
         Some("Question from alpha before rename"),
     );
     assert!(ask_from_alpha_out.status.success());
-    let ask_from_alpha_id = serde_json::from_slice::<Value>(&ask_from_alpha_out.stdout).unwrap()
-        ["data"]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let ask_from_alpha_id =
+        serde_json::from_slice::<Value>(&ask_from_alpha_out.stdout).unwrap()["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
 
     // 4. Create a PENDING `delivery_queue` item targeting `alpha` (held back by input draft!).
     fs::write(
@@ -1928,7 +1955,8 @@ fn ac4_rename_agent_preserves_state_rejects_invalid_targets_and_keeps_long_term_
     assert!(
         post_delivs[pre_notif..]
             .iter()
-            .any(|d| d["pane"] == "w1:p1" && d["text"].as_str().unwrap().contains(&ask_from_alpha_id)),
+            .any(|d| d["pane"] == "w1:p1"
+                && d["text"].as_str().unwrap().contains(&ask_from_alpha_id)),
         "reply notification must still route to renamed requester w1:p1"
     );
 
@@ -1966,9 +1994,13 @@ fn ac4_rename_agent_preserves_state_rejects_invalid_targets_and_keeps_long_term_
     // 12. Verify ambiguous-provenance desktop (`deepseek-desktop`) requires local confirmation for
     //     `rename_agent` (`deny` -> `auth_denied` with 0 renames).
     assert!(
-        sb.run_cli(&["manage", "upgrade", "deepseek-desktop", "--json"], &[], None)
-            .status
-            .success()
+        sb.run_cli(
+            &["manage", "upgrade", "deepseek-desktop", "--json"],
+            &[],
+            None
+        )
+        .status
+        .success()
     );
     fs::write(
         sb.state_dir.join("test_sensitive_auth_policy.json"),
@@ -2118,7 +2150,11 @@ fn ac5_cli_mid_launch_close_same_name_impostor_isolation_and_yes_bypass_rejectio
         thread::sleep(Duration::from_millis(80));
     };
     // Have `cli-survivor` reply explicitly -> original CLI initiator recovers result via `manage tasks` + `manage result`!
-    let tasks_out = sb.run_cli(&["manage", "tasks", "--agent", "cli-survivor", "--json"], &[], None);
+    let tasks_out = sb.run_cli(
+        &["manage", "tasks", "--agent", "cli-survivor", "--json"],
+        &[],
+        None,
+    );
     assert!(tasks_out.status.success());
     let tasks_doc: Value = serde_json::from_slice(&tasks_out.stdout).unwrap();
     let survivor_ask_id = tasks_doc["data"]["tasks"][0]["id"]
@@ -2165,7 +2201,13 @@ fn ac5_cli_mid_launch_close_same_name_impostor_isolation_and_yes_bypass_rejectio
         .to_string();
 
     let rn = sb.run_cli(
-        &["manage", "rename", "herdr/main/alpha@w1:p1", "alpha-real", "--json"],
+        &[
+            "manage",
+            "rename",
+            "herdr/main/alpha@w1:p1",
+            "alpha-real",
+            "--json",
+        ],
         &[],
         None,
     );
@@ -2191,11 +2233,11 @@ fn ac5_cli_mid_launch_close_same_name_impostor_isolation_and_yes_bypass_rejectio
         None,
     );
     assert!(impostor_start.status.success());
-    let impostor_pane = serde_json::from_slice::<Value>(&impostor_start.stdout).unwrap()["data"]
-        ["pane_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let impostor_pane =
+        serde_json::from_slice::<Value>(&impostor_start.stdout).unwrap()["data"]["pane_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
     let impostor_env = [
         ("HERDR_ENV", "1"),
         ("HERDR_PANE_ID", impostor_pane.as_str()),
@@ -2214,7 +2256,13 @@ fn ac5_cli_mid_launch_close_same_name_impostor_isolation_and_yes_bypass_rejectio
 
     // Renaming `alpha-real` back to `alpha` while impostor holds `alpha` -> `operation_conflict`!
     let collide = sb.run_cli(
-        &["manage", "rename", "herdr/main/alpha-real@w1:p1", "alpha", "--json"],
+        &[
+            "manage",
+            "rename",
+            "herdr/main/alpha-real@w1:p1",
+            "alpha",
+            "--json",
+        ],
         &[],
         None,
     );
@@ -2391,7 +2439,11 @@ text = "BRANCH_B_PREFIX_RULE: Stay deterministic."
     let mut claude = sb.spawn_manage_mcp("claude-desktop");
     let _ = claude.initialize();
     const UPGRADE_SID_1: &str = "11111111-2222-3333-4444-555555555551";
-    fs::write(sb.mock_state.join("codex_upgrade_on_prompt.sid"), UPGRADE_SID_1).unwrap();
+    fs::write(
+        sb.mock_state.join("codex_upgrade_on_prompt.sid"),
+        UPGRADE_SID_1,
+    )
+    .unwrap();
     fs::write(sb.mock_state.join("prompt_fail_new.mode"), "unknown").unwrap();
     let delivs_before_1 = sb.read_jsonl("deliveries.jsonl").len();
     let lost_res = claude.call_tool(
@@ -2429,11 +2481,17 @@ text = "BRANCH_B_PREFIX_RULE: Stay deterministic."
 
     {
         let store = Store::open_readonly(&sb.state_dir).unwrap();
-        let q = store.get_queue_item(&lost_ask_id).unwrap().expect("Branch B queue row must exist");
+        let q = store
+            .get_queue_item(&lost_ask_id)
+            .unwrap()
+            .expect("Branch B queue row must exist");
         assert_eq!(q.state, QueueItemState::DeliveryUnknown);
         assert_eq!(q.claim_state, SendClaimState::UncertainSent);
         assert_eq!(q.target_instance_id, lost_inst_id);
-        let tqs = store.get_target_queue_state(&lost_inst_id).unwrap().unwrap();
+        let tqs = store
+            .get_target_queue_state(&lost_inst_id)
+            .unwrap()
+            .unwrap();
         assert_eq!(tqs.paused_reason.as_deref(), Some("delivery_unknown"));
         assert_eq!(tqs.paused_item_id.as_deref(), Some(lost_ask_id.as_str()));
         let inst_rec = store.get_instance(&lost_inst_id).unwrap().unwrap();
@@ -2526,7 +2584,11 @@ text = "BRANCH_B_PREFIX_RULE: Stay deterministic."
     //    ZERO host prompt calls, original Main Agent preserved!
     // -------------------------------------------------------------------------
     let delivs_before_rev = sb.read_jsonl("deliveries.jsonl").len();
-    fs::write(sb.state_dir.join("test_pause_branch_b_before_claim.flag"), "1").unwrap();
+    fs::write(
+        sb.state_dir.join("test_pause_branch_b_before_claim.flag"),
+        "1",
+    )
+    .unwrap();
     let proj_str = sb.project_alpha.display().to_string();
     let t_rev_start = thread::spawn(move || {
         let resp = claude.call_tool(
@@ -2544,14 +2606,31 @@ text = "BRANCH_B_PREFIX_RULE: Stay deterministic."
         claude.close();
         resp
     });
-    wait_file(&sb.state_dir.join("test_paused_branch_b_before_claim.marker"));
+    wait_file(
+        &sb.state_dir
+            .join("test_paused_branch_b_before_claim.marker"),
+    );
     let rev_out = sb.run_cli(&["manage", "revoke", "claude-desktop", "--json"], &[], None);
     assert!(rev_out.status.success(), "revoke failed: {:?}", rev_out);
-    fs::write(sb.state_dir.join("test_pause_branch_b_before_claim.release"), "1").unwrap();
+    fs::write(
+        sb.state_dir
+            .join("test_pause_branch_b_before_claim.release"),
+        "1",
+    )
+    .unwrap();
     let rev_start_res = t_rev_start.join().unwrap();
-    let _ = fs::remove_file(sb.state_dir.join("test_paused_branch_b_before_claim.marker"));
-    let _ = fs::remove_file(sb.state_dir.join("test_pause_branch_b_before_claim.release"));
-    assert_eq!(rev_start_res["result"]["isError"], true, "got {rev_start_res}");
+    let _ = fs::remove_file(
+        sb.state_dir
+            .join("test_paused_branch_b_before_claim.marker"),
+    );
+    let _ = fs::remove_file(
+        sb.state_dir
+            .join("test_pause_branch_b_before_claim.release"),
+    );
+    assert_eq!(
+        rev_start_res["result"]["isError"], true,
+        "got {rev_start_res}"
+    );
     let rsc = &rev_start_res["result"]["structuredContent"];
     assert_eq!(rsc["data"]["stage"], "first_prompt_failed");
     assert_eq!(rsc["error"]["code"], "credential_revoked");
@@ -2596,7 +2675,10 @@ text = "BRANCH_B_PREFIX_RULE: Stay deterministic."
     });
     let crash_marker = sb.state_dir.join("test_crashed_after_claim.marker");
     wait_file(&crash_marker);
-    let crashed_ask_id = fs::read_to_string(&crash_marker).unwrap().trim().to_string();
+    let crashed_ask_id = fs::read_to_string(&crash_marker)
+        .unwrap()
+        .trim()
+        .to_string();
     let _ = fs::remove_file(&crash_marker);
     let _ = t_crash.join();
     assert_eq!(
@@ -2611,11 +2693,20 @@ text = "BRANCH_B_PREFIX_RULE: Stay deterministic."
     let _ = claude2.call_tool(21, "list_agents", json!({}));
     {
         let store = Store::open_readonly(&sb.state_dir).unwrap();
-        let q = store.get_queue_item(&crashed_ask_id).unwrap().expect("recovered Branch B queue row");
+        let q = store
+            .get_queue_item(&crashed_ask_id)
+            .unwrap()
+            .expect("recovered Branch B queue row");
         assert_eq!(q.state, QueueItemState::DeliveryUnknown);
         assert_eq!(q.claim_state, SendClaimState::UncertainSent);
-        assert_eq!(q.last_error_code.as_deref(), Some("interrupted_during_send"));
-        let tqs = store.get_target_queue_state(&q.target_instance_id).unwrap().unwrap();
+        assert_eq!(
+            q.last_error_code.as_deref(),
+            Some("interrupted_during_send")
+        );
+        let tqs = store
+            .get_target_queue_state(&q.target_instance_id)
+            .unwrap()
+            .unwrap();
         assert_eq!(tqs.paused_reason.as_deref(), Some("delivery_unknown"));
         assert_eq!(tqs.paused_item_id.as_deref(), Some(crashed_ask_id.as_str()));
         assert_eq!(
@@ -2637,7 +2728,10 @@ text = "BRANCH_B_PREFIX_RULE: Stay deterministic."
             "user_confirmed": true
         }),
     );
-    assert_ne!(crash_abandon["result"]["isError"], true, "got {crash_abandon}");
+    assert_ne!(
+        crash_abandon["result"]["isError"], true,
+        "got {crash_abandon}"
+    );
     assert_eq!(
         crash_abandon["result"]["structuredContent"]["data"]["target_unpaused"],
         true
@@ -2671,23 +2765,35 @@ text = "BRANCH_B_PREFIX_RULE: Stay deterministic."
     let late_inst_id = late_data["instance_id"].as_str().unwrap().to_string();
     let late_pane_id = late_data["pane_id"].as_str().unwrap().to_string();
     let late_ask_id = late_data["initial_ask_id"].as_str().unwrap().to_string();
-    assert_eq!(sb.read_jsonl("deliveries.jsonl").len(), delivs_before_late + 1);
+    assert_eq!(
+        sb.read_jsonl("deliveries.jsonl").len(),
+        delivs_before_late + 1
+    );
 
     // Confirm instance is still `host_terminal` right after `start_agent` returned.
     let late_marker = {
         let store = Store::open_readonly(&sb.state_dir).unwrap();
         assert_eq!(
-            store.get_instance(&late_inst_id).unwrap().unwrap().incarnation_kind,
+            store
+                .get_instance(&late_inst_id)
+                .unwrap()
+                .unwrap()
+                .incarnation_kind,
             "host_terminal"
         );
-        store.get_queue_item(&late_ask_id).unwrap().unwrap().input_marker
+        store
+            .get_queue_item(&late_ask_id)
+            .unwrap()
+            .unwrap()
+            .input_marker
     };
 
     // Now Codex finishes Turn 1 asynchronously: live `herdr` reports real `codex` session ID
     // AND real Codex rollout JSONL contains the exact `input_marker` + `task_complete`!
     const LATE_CODEX_SID: &str = "11111111-2222-3333-4444-555555555559";
     let agents_path = sb.mock_state.join("agents_main.json");
-    let mut agents_doc: Value = serde_json::from_str(&fs::read_to_string(&agents_path).unwrap()).unwrap();
+    let mut agents_doc: Value =
+        serde_json::from_str(&fs::read_to_string(&agents_path).unwrap()).unwrap();
     for ag in agents_doc["result"]["agents"].as_array_mut().unwrap() {
         if ag["pane_id"].as_str() == Some(late_pane_id.as_str()) {
             ag["agent_session"] = json!({
@@ -2698,7 +2804,11 @@ text = "BRANCH_B_PREFIX_RULE: Stay deterministic."
             });
         }
     }
-    fs::write(&agents_path, serde_json::to_string_pretty(&agents_doc).unwrap()).unwrap();
+    fs::write(
+        &agents_path,
+        serde_json::to_string_pretty(&agents_doc).unwrap(),
+    )
+    .unwrap();
     sb.append_codex_rollout_lines(
         LATE_CODEX_SID,
         &[
@@ -2739,24 +2849,38 @@ text = "BRANCH_B_PREFIX_RULE: Stay deterministic."
             "user_confirmed": true
         }),
     );
-    assert_eq!(late_redispatch["result"]["isError"], true, "got {late_redispatch}");
     assert_eq!(
-        late_redispatch["result"]["structuredContent"]["error"]["code"],
-        "operation_conflict",
+        late_redispatch["result"]["isError"], true,
+        "got {late_redispatch}"
+    );
+    assert_eq!(
+        late_redispatch["result"]["structuredContent"]["error"]["code"], "operation_conflict",
         "late real evidence MUST block duplicate redispatch: {late_redispatch}"
     );
 
     // Single `instance_id` preserved on in-place upgrade, resolution auto-confirmed, target unpaused,
     // and host delivery count stays strictly 1 (zero duplicate send)!
-    assert_eq!(sb.read_jsonl("deliveries.jsonl").len(), delivs_before_late + 1);
+    assert_eq!(
+        sb.read_jsonl("deliveries.jsonl").len(),
+        delivs_before_late + 1
+    );
     {
         let store = Store::open_readonly(&sb.state_dir).unwrap();
         let inst_after = store.get_instance(&late_inst_id).unwrap().unwrap();
         assert_eq!(inst_after.incarnation_kind, "host_session");
         assert!(inst_after.incarnation_value.contains(LATE_CODEX_SID));
-        let res_after = store.get_delivery_resolution(&late_ask_id).unwrap().unwrap();
-        assert_eq!(res_after.resolution_state, ResolutionState::AutoConfirmedReceived);
-        let tqs_after = store.get_target_queue_state(&late_inst_id).unwrap().unwrap();
+        let res_after = store
+            .get_delivery_resolution(&late_ask_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            res_after.resolution_state,
+            ResolutionState::AutoConfirmedReceived
+        );
+        let tqs_after = store
+            .get_target_queue_state(&late_inst_id)
+            .unwrap()
+            .unwrap();
         assert_eq!(tqs_after.paused_reason, None);
     }
 
@@ -2793,11 +2917,18 @@ fn fix07_2_rename_agent_linearization_partial_failure_and_same_name_replacement(
     let _ = claude1.call_tool(1, "list_agents", json!({}));
 
     let renames_before_1 = sb.read_jsonl("herdr_renames.jsonl").len();
-    fs::write(sb.state_dir.join("test_pause_revoke_in_client_lock.flag"), "1").unwrap();
+    fs::write(
+        sb.state_dir.join("test_pause_revoke_in_client_lock.flag"),
+        "1",
+    )
+    .unwrap();
     let mut rev_cmd = sb.base_cmd();
     rev_cmd.args(["manage", "revoke", "claude-desktop", "--json"]);
     let t_revoke_1 = thread::spawn(move || rev_cmd.output().unwrap());
-    wait_file(&sb.state_dir.join("test_paused_revoke_in_client_lock.marker"));
+    wait_file(
+        &sb.state_dir
+            .join("test_paused_revoke_in_client_lock.marker"),
+    );
 
     // Start `rename_agent` while `revoke` holds `client_mutation_lock` (client NOT yet revoked
     // in SQLite, so `rename_agent` passes Stage 0 auth and blocks directly on `client_mutation_lock`!).
@@ -2811,18 +2942,35 @@ fn fix07_2_rename_agent_linearization_partial_failure_and_same_name_replacement(
         res
     });
     thread::sleep(Duration::from_millis(150));
-    fs::write(sb.state_dir.join("test_pause_revoke_in_client_lock.release"), "1").unwrap();
+    fs::write(
+        sb.state_dir
+            .join("test_pause_revoke_in_client_lock.release"),
+        "1",
+    )
+    .unwrap();
 
     let rev_out_1 = t_revoke_1.join().unwrap();
     let rename_res_1 = t_rename_1.join().unwrap();
-    let _ = fs::remove_file(sb.state_dir.join("test_paused_revoke_in_client_lock.marker"));
-    let _ = fs::remove_file(sb.state_dir.join("test_pause_revoke_in_client_lock.release"));
+    let _ = fs::remove_file(
+        sb.state_dir
+            .join("test_paused_revoke_in_client_lock.marker"),
+    );
+    let _ = fs::remove_file(
+        sb.state_dir
+            .join("test_pause_revoke_in_client_lock.release"),
+    );
 
-    assert!(rev_out_1.status.success(), "revoke 1 failed: {:?}", rev_out_1);
-    assert_eq!(rename_res_1["result"]["isError"], true, "got {rename_res_1}");
+    assert!(
+        rev_out_1.status.success(),
+        "revoke 1 failed: {:?}",
+        rev_out_1
+    );
     assert_eq!(
-        rename_res_1["result"]["structuredContent"]["error"]["code"],
-        "credential_revoked",
+        rename_res_1["result"]["isError"], true,
+        "got {rename_res_1}"
+    );
+    assert_eq!(
+        rename_res_1["result"]["structuredContent"]["error"]["code"], "credential_revoked",
         "rename waiting on lock behind revoke MUST return credential_revoked: {rename_res_1}"
     );
     assert_eq!(
@@ -2840,7 +2988,11 @@ fn fix07_2_rename_agent_linearization_partial_failure_and_same_name_replacement(
     let mut claude2 = sb.spawn_manage_mcp("claude-desktop");
     let _ = claude2.initialize();
 
-    fs::write(sb.state_dir.join("test_pause_rename_in_client_lock.flag"), "1").unwrap();
+    fs::write(
+        sb.state_dir.join("test_pause_rename_in_client_lock.flag"),
+        "1",
+    )
+    .unwrap();
     let t_rename_2 = thread::spawn(move || {
         let res = claude2.call_tool(
             10,
@@ -2849,7 +3001,10 @@ fn fix07_2_rename_agent_linearization_partial_failure_and_same_name_replacement(
         );
         (claude2, res)
     });
-    wait_file(&sb.state_dir.join("test_paused_rename_in_client_lock.marker"));
+    wait_file(
+        &sb.state_dir
+            .join("test_paused_rename_in_client_lock.marker"),
+    );
 
     let mut rev_cmd2 = sb.base_cmd();
     rev_cmd2.args(["manage", "revoke", "claude-desktop", "--json"]);
@@ -2865,19 +3020,37 @@ fn fix07_2_rename_agent_linearization_partial_failure_and_same_name_replacement(
         !rev_done.load(std::sync::atomic::Ordering::SeqCst),
         "revoke MUST wait for rename's client_mutation_lock critical section"
     );
-    fs::write(sb.state_dir.join("test_pause_rename_in_client_lock.release"), "1").unwrap();
+    fs::write(
+        sb.state_dir
+            .join("test_pause_rename_in_client_lock.release"),
+        "1",
+    )
+    .unwrap();
 
     let (mut claude2, rename_res_2) = t_rename_2.join().unwrap();
     let rev_out_2 = t_revoke_2.join().unwrap();
-    let _ = fs::remove_file(sb.state_dir.join("test_paused_rename_in_client_lock.marker"));
-    let _ = fs::remove_file(sb.state_dir.join("test_pause_rename_in_client_lock.release"));
+    let _ = fs::remove_file(
+        sb.state_dir
+            .join("test_paused_rename_in_client_lock.marker"),
+    );
+    let _ = fs::remove_file(
+        sb.state_dir
+            .join("test_pause_rename_in_client_lock.release"),
+    );
 
-    assert_ne!(rename_res_2["result"]["isError"], true, "got {rename_res_2}");
+    assert_ne!(
+        rename_res_2["result"]["isError"], true,
+        "got {rename_res_2}"
+    );
     assert_eq!(
         rename_res_2["result"]["structuredContent"]["data"]["full_name"],
         "alpha-won-lock"
     );
-    assert!(rev_out_2.status.success(), "revoke 2 failed: {:?}", rev_out_2);
+    assert!(
+        rev_out_2.status.success(),
+        "revoke 2 failed: {:?}",
+        rev_out_2
+    );
 
     // Verify zero split-brain: BOTH host and DB record `alpha-won-lock`, and next desktop call is revoked!
     let host_doc: Value =
@@ -2944,7 +3117,10 @@ fn fix07_2_rename_agent_linearization_partial_failure_and_same_name_replacement(
         "expected explicit partial-failure reconcile message, got {fault_res}"
     );
     // Host card changed ONCE, ZERO blind rollback rename call!
-    assert_eq!(sb.read_jsonl("herdr_renames.jsonl").len(), renames_before_fault + 1);
+    assert_eq!(
+        sb.read_jsonl("herdr_renames.jsonl").len(),
+        renames_before_fault + 1
+    );
     // Reconcile via `list_agents` brings DB in sync with host (`alpha-partial`).
     let _ = claude3.call_tool(21, "list_agents", json!({}));
 
@@ -2955,7 +3131,11 @@ fn fix07_2_rename_agent_linearization_partial_failure_and_same_name_replacement(
     //    and ZERO host rename calls!
     // -------------------------------------------------------------------------
     let renames_before_replace = sb.read_jsonl("herdr_renames.jsonl").len();
-    fs::write(sb.state_dir.join("test_pause_rename_in_client_lock.flag"), "1").unwrap();
+    fs::write(
+        sb.state_dir.join("test_pause_rename_in_client_lock.flag"),
+        "1",
+    )
+    .unwrap();
     let t_rename_4 = thread::spawn(move || {
         let res = claude3.call_tool(
             30,
@@ -2965,10 +3145,14 @@ fn fix07_2_rename_agent_linearization_partial_failure_and_same_name_replacement(
         claude3.close();
         res
     });
-    wait_file(&sb.state_dir.join("test_paused_rename_in_client_lock.marker"));
+    wait_file(
+        &sb.state_dir
+            .join("test_paused_rename_in_client_lock.marker"),
+    );
 
     let agents_path = sb.mock_state.join("agents_main.json");
-    let mut agents_doc: Value = serde_json::from_str(&fs::read_to_string(&agents_path).unwrap()).unwrap();
+    let mut agents_doc: Value =
+        serde_json::from_str(&fs::read_to_string(&agents_path).unwrap()).unwrap();
     for ag in agents_doc["result"]["agents"].as_array_mut().unwrap() {
         if ag["pane_id"] == "w1:p1" {
             ag["agent_session"] = json!({
@@ -2979,16 +3163,30 @@ fn fix07_2_rename_agent_linearization_partial_failure_and_same_name_replacement(
             });
         }
     }
-    fs::write(&agents_path, serde_json::to_string_pretty(&agents_doc).unwrap()).unwrap();
-    fs::write(sb.state_dir.join("test_pause_rename_in_client_lock.release"), "1").unwrap();
+    fs::write(
+        &agents_path,
+        serde_json::to_string_pretty(&agents_doc).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        sb.state_dir
+            .join("test_pause_rename_in_client_lock.release"),
+        "1",
+    )
+    .unwrap();
 
     let replace_res = t_rename_4.join().unwrap();
-    let _ = fs::remove_file(sb.state_dir.join("test_paused_rename_in_client_lock.marker"));
-    let _ = fs::remove_file(sb.state_dir.join("test_pause_rename_in_client_lock.release"));
+    let _ = fs::remove_file(
+        sb.state_dir
+            .join("test_paused_rename_in_client_lock.marker"),
+    );
+    let _ = fs::remove_file(
+        sb.state_dir
+            .join("test_pause_rename_in_client_lock.release"),
+    );
     assert_eq!(replace_res["result"]["isError"], true, "got {replace_res}");
     assert_eq!(
-        replace_res["result"]["structuredContent"]["error"]["code"],
-        "stale_instance",
+        replace_res["result"]["structuredContent"]["error"]["code"], "stale_instance",
         "new same-name instance MUST reject stale rename: {replace_res}"
     );
     assert_eq!(
