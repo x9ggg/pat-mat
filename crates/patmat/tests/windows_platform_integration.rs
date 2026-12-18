@@ -25,11 +25,16 @@
 //!    unrelated entry preservation, and pending-until-connected status.
 //! 6. Static contract checks for `install.ps1`, `scripts/patmat.cmd`,
 //!    `scripts/package-windows-bundle.ps1`, and `.github/workflows/windows-x64.yml`.
-//! 7. Sandboxed compiled `patmat-rs` lifecycle tests (`feature = "test-support"`): passive zero-wake
-//!    status/doctor, concurrent wake single-instance lock, manual stop + same-logon-session
-//!    suppression + re-login wake, restart handoff, `--yes` rejection, 13 management CLI operations,
-//!    auth cancel/timeout negatives, upgrade data preservation, uninstall active-work pause,
-//!    reinstall old-queue pause gate, and explicit purge.
+//! 7. Native Windows file/dir identity, rename stability, replacement/junction/symlink rejection,
+//!    DACL fail-closed without sensitive bytes on disk, and Windows drive/UNC worktree tests (FIX-03).
+//! 8. Native Windows overlapped Named Pipe write `BrokenPipe` vs read EOF and real loopback TCP
+//!    peer disconnect probe (`NoData` / `ReadableBytes` / `CleanEof` / `ConnectionReset`) (FIX-16).
+//! 9. Native Windows multi-drive/spaced/non-ASCII/case-insensitive `PATH` discovery, live vs exited
+//!    process `WaitForSingleObject(handle, 0)` checks, isolated host & `dsh-bridge` child env,
+//!    and `patmat.cmd` missing `PATMAT_BIN` exit-4 launcher verification (FIX-04, FIX-17).
+//! 10. Sandboxed compiled `patmat-rs` lifecycle, install-layer (hostless, skill copy, login item,
+//!     shared-config desktop pre-pairing block), loopback HTTP 16-cap/deadline/disconnect, and
+//!     Windows relay restriction vs integrity/corrupt-credential tests (`feature = "test-support"`).
 
 use std::collections::HashMap;
 use std::fs;
@@ -1339,6 +1344,22 @@ fn windows_desktop_client_plans_config_isolation_zero_credentials_and_pending_st
         codex2.verification_status,
         DesktopVerificationStatus::PendingPairing
     );
+
+    // 3. FIX-14 unified registration policy ALWAYS fails closed for shared-CLI clients on Windows,
+    //    even if `safe_to_suggest_shared_write` or an override attempts to claim `Proven`.
+    assert!(!patmat::desktop::registration::target_os_supports_shared_cli_isolation("windows"));
+    assert!(
+        !patmat::desktop::registration::evaluate_shared_cli_static_isolation(
+            false,
+            true,
+            Some(true),
+        ),
+        "Windows shared-CLI isolation policy must fail closed regardless of override"
+    );
+    assert!(
+        !patmat::desktop::registration::evaluate_shared_cli_static_isolation(false, false, None),
+        "Windows shared-CLI isolation policy must fail closed by default"
+    );
 }
 
 // =============================================================================
@@ -1410,24 +1431,43 @@ fn windows_installer_and_ci_artifacts_static_contract_checks() {
         );
     }
 
-    // 4. Dedicated Windows x64 CI workflow contract.
+    // 4. Dedicated Windows x64 CI workflow contract (FIX-04.6 & §1.4 F).
     let ci_yml = fs::read_to_string(root.join(".github/workflows/windows-x64.yml")).unwrap();
     for required_token in [
         "windows-latest",
         "x86_64-pc-windows-msvc",
-        "cargo clippy",
+        "cargo clippy --workspace --lib --bins --locked -- -D warnings",
+        "cargo test --workspace --lib --bins --locked",
         "windows_platform_integration",
         "package-windows-bundle.ps1",
         "install.ps1",
         "-DryRun",
+        "$LASTEXITCODE",
+        "PATMAT_RELEASE_VERSION",
         "$statusExit -ne 4",
         "state -ne \"stopped\"",
+        "host_unavailable",
+        "-NoLoginAutostart",
+        "-SkipPathUpdate",
+        "user-custom-startup-edit",
+        "service:windows_login_item",
+        "service_login_item",
+        "Runner is Administrator",
+        "herdr.cmd",
     ] {
         assert!(
             ci_yml.contains(required_token),
             ".github/workflows/windows-x64.yml missing required token: {required_token}"
         );
     }
+    assert!(
+        !ci_yml.contains("-Version 0.1.0"),
+        ".github/workflows/windows-x64.yml must derive version dynamically (no hardcoded -Version 0.1.0)"
+    );
+    assert!(
+        !ci_yml.contains("--all-targets --all-features"),
+        ".github/workflows/windows-x64.yml must preserve §1.4 F target split on Windows"
+    );
 }
 
 // =============================================================================
@@ -1522,9 +1562,10 @@ fn windows_file_identity_contract_and_constant_time_credential_compare() {
 #[cfg(windows)]
 #[test]
 fn windows_native_identity_junction_store_reconcile_and_dacl_fail_closed() {
+    use std::io::Write;
     use patmat::sys_windows::{
         apply_owner_only_dacl, create_private_dir_new_windows, create_private_file_new_windows,
-        verify_owner_only_path,
+        ensure_private_dir_windows, open_private_file_windows, verify_owner_only_path,
     };
     use patmat_core::windows_file_identity::{
         WindowsIdentityError, inspect_dir_identity, inspect_file_handle_identity,
@@ -1536,7 +1577,7 @@ fn windows_native_identity_junction_store_reconcile_and_dacl_fail_closed() {
     let tmp = TempDir::new().unwrap();
 
     // 1. Directory & file identity stay stable across child rename (even when dir mtime changes),
-    //    and fail closed on replacement or NTFS junction.
+    //    and fail closed on file/dir replacement, NTFS junction, or Windows symlink.
     let creds_dir = tmp.path().join("creds");
     fs::create_dir(&creds_dir).unwrap();
     let dir_info = inspect_dir_identity(&creds_dir).unwrap();
@@ -1566,6 +1607,20 @@ fn windows_native_identity_junction_store_reconcile_and_dacl_fail_closed() {
         Err(WindowsIdentityError::IdentityMismatch { .. })
     ));
     assert_eq!(fs::read_to_string(&prev).unwrap(), "DECOY_BACKUP");
+
+    // Replacing the directory itself changes directory identity and blocks identity-checked rmdir.
+    let kept_old_dir = tmp.path().join("kept-old-creds-dir");
+    fs::rename(&creds_dir, &kept_old_dir).unwrap();
+    fs::create_dir(&creds_dir).unwrap();
+    assert!(matches!(
+        verify_dir_identity(&creds_dir, dir_info.identity),
+        Err(WindowsIdentityError::IdentityMismatch { .. })
+    ));
+    assert!(matches!(
+        remove_empty_dir_if_identity_matches(&creds_dir, dir_info.identity),
+        Err(WindowsIdentityError::IdentityMismatch { .. })
+    ));
+    assert!(creds_dir.is_dir(), "replaced directory must not be removed");
 
     // NTFS directory junction (unprivileged `mklink /J`) must be rejected as ReparsePoint.
     let victim_dir = tmp.path().join("victim-dir");
@@ -1609,8 +1664,58 @@ fn windows_native_identity_junction_store_reconcile_and_dacl_fail_closed() {
         verify_owner_only_path(&junction, "auth").is_err(),
         "verify_owner_only_path must reject NTFS junction"
     );
+    assert!(
+        ensure_private_dir_windows(&junction).is_err(),
+        "ensure_private_dir_windows must reject NTFS junction"
+    );
+    assert!(
+        open_private_file_windows(&junction, false, true, false, false, false).is_err(),
+        "open_private_file_windows must reject NTFS junction without writing"
+    );
 
-    // 2. Store credential reconciliation works natively on Windows and refuses junctions.
+    // When runner privileges permit Windows symlinks (e.g. Developer Mode or CI Admin),
+    // verify BOTH file and directory symlinks are rejected fail-closed without touching targets.
+    let file_symlink = tmp.path().join("file-symlink.token");
+    let created_file_sym = std::os::windows::fs::symlink_file(&victim_tok, &file_symlink).is_ok();
+    if created_file_sym {
+        assert!(matches!(
+            inspect_regular_file_identity(&file_symlink),
+            Err(WindowsIdentityError::ReparsePoint)
+        ));
+        assert!(matches!(
+            open_regular_file_no_reparse(&file_symlink),
+            Err(WindowsIdentityError::ReparsePoint)
+        ));
+        assert!(
+            verify_owner_only_path(&file_symlink, "auth").is_err(),
+            "verify_owner_only_path must reject Windows file symlink"
+        );
+        let sym_open_err = open_private_file_windows(&file_symlink, false, true, false, false, false)
+            .expect_err("open_private_file_windows must refuse file symlink");
+        assert_eq!(sym_open_err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            fs::read_to_string(&victim_tok).unwrap(),
+            "VICTIM_TOKEN_KEEP\n"
+        );
+    }
+    let dir_symlink = tmp.path().join("dir-symlink-creds");
+    let created_dir_sym = std::os::windows::fs::symlink_dir(&victim_dir, &dir_symlink).is_ok();
+    if created_dir_sym {
+        assert!(matches!(
+            inspect_dir_identity(&dir_symlink),
+            Err(WindowsIdentityError::ReparsePoint)
+        ));
+        assert!(
+            verify_owner_only_path(&dir_symlink, "auth").is_err(),
+            "verify_owner_only_path must reject Windows dir symlink"
+        );
+        assert!(
+            ensure_private_dir_windows(&dir_symlink).is_err(),
+            "ensure_private_dir_windows must reject Windows dir symlink"
+        );
+    }
+
+    // 2. Store credential reconciliation works natively on Windows and refuses junctions/symlinks.
     let state_dir = tmp.path().join("state");
     fs::create_dir_all(&state_dir).unwrap();
     let tok_active = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1632,6 +1737,12 @@ fn windows_native_identity_junction_store_reconcile_and_dacl_fail_closed() {
             .reconcile_management_credentials(&junction)
             .expect_err("store reconcile must refuse junction credentials_dir");
         assert_eq!(junction_err.code, ErrorCode::StoreFailure);
+        if created_dir_sym {
+            let sym_err = store
+                .reconcile_management_credentials(&dir_symlink)
+                .expect_err("store reconcile must refuse symlinked credentials_dir");
+            assert_eq!(sym_err.code, ErrorCode::StoreFailure);
+        }
         assert_eq!(
             fs::read_to_string(&victim_tok).unwrap(),
             "VICTIM_TOKEN_KEEP\n"
@@ -1666,32 +1777,921 @@ fn windows_native_identity_junction_store_reconcile_and_dacl_fail_closed() {
     assert!(!state_creds.join(".claude-desktop.prev").exists());
     assert!(!state_creds.join(".claude-desktop.stray.tmp").exists());
 
-    // 3. Private dir & file creation enforces verified owner-only DACL, and broadened ACL fails closed.
+    // 3. Private dir & file creation enforces verified owner-only DACL BEFORE any sensitive bytes
+    //    hit disk, and broadened ACL fails closed on both files and directories.
     let priv_dir = tmp.path().join("private-dir");
     create_private_dir_new_windows(&priv_dir).unwrap();
     apply_owner_only_dacl(&priv_dir).unwrap();
     verify_owner_only_path(&priv_dir, "install").unwrap();
 
     let priv_file = priv_dir.join("secret.tmp");
-    let file = create_private_file_new_windows(&priv_file).unwrap();
+    let mut file = create_private_file_new_windows(&priv_file).unwrap();
     let handle_info = inspect_file_handle_identity(&file).unwrap();
+    assert_eq!(
+        fs::metadata(&priv_file).unwrap().len(),
+        0,
+        "private temp file must stay empty before DACL verification completes"
+    );
     apply_owner_only_dacl(&priv_file).unwrap();
     verify_owner_only_path(&priv_file, "install").unwrap();
     verify_regular_file_identity(&priv_file, handle_info.identity).unwrap();
+    file.write_all(b"sensitive-only-after-verified-dacl\n")
+        .unwrap();
+    file.flush().unwrap();
     drop(file);
 
     let icacls = Command::new("icacls")
         .args([priv_file.to_str().unwrap(), "/grant", "*S-1-1-0:R"])
         .output();
-    if let Ok(out) = icacls {
-        if out.status.success() {
-            let audit_err = verify_owner_only_path(&priv_file, "install")
-                .expect_err("Everyone-readable private file must fail DACL verification");
-            assert_eq!(audit_err.code, ErrorCode::AuthDenied);
-        }
+    if icacls.is_ok_and(|out| out.status.success()) {
+        let audit_err = verify_owner_only_path(&priv_file, "install")
+            .expect_err("Everyone-readable private file must fail DACL verification");
+        assert_eq!(audit_err.code, ErrorCode::AuthDenied);
     }
 
+    let open_dir = tmp.path().join("broad-acl-dir");
+    fs::create_dir(&open_dir).unwrap();
+    let icacls_dir = Command::new("icacls")
+        .args([open_dir.to_str().unwrap(), "/grant", "*S-1-1-0:R"])
+        .output();
+    if icacls_dir.is_ok_and(|out| out.status.success()) {
+        let dir_err = ensure_private_dir_windows(&open_dir)
+            .expect_err("Everyone-readable dir must fail ensure_private_dir_windows");
+        assert_eq!(dir_err.code, ErrorCode::AuthDenied);
+    }
+
+    if created_file_sym {
+        let _ = fs::remove_file(&file_symlink);
+    }
+    if created_dir_sym {
+        let _ = fs::remove_dir(&dir_symlink);
+    }
     let _ = fs::remove_dir(&junction);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_native_worktree_drive_and_unc_normalization_and_overlap() {
+    use patmat_core::worktree::{
+        ActiveWritePeer, GitPathProbe, TaskWriteMode, WorktreeOverlapKind, detect_root_overlap,
+        detect_worktree_conflicts, normalize_lexical_path, resolve_worktree_identity,
+    };
+
+    // 1. Drive-letter roots, mixed slashes, dot/parent segments, and UNC share roots.
+    assert_eq!(normalize_lexical_path(r"C:\").unwrap(), r"C:\");
+    assert_eq!(normalize_lexical_path(r"D:\").unwrap(), r"D:\");
+    assert_eq!(
+        normalize_lexical_path(r"C:\tmp\repo\a\..\b\.\").unwrap(),
+        r"C:\tmp\repo\b"
+    );
+    assert_eq!(normalize_lexical_path("C:///a//b///").unwrap(), r"C:\a\b");
+    assert_eq!(normalize_lexical_path(r"C:\..\a").unwrap(), r"C:\a");
+    assert_eq!(
+        normalize_lexical_path(r"\\server\share\").unwrap(),
+        r"\\server\share\"
+    );
+    assert_eq!(
+        normalize_lexical_path(r"\\server\share\repo\a\..\b\").unwrap(),
+        r"\\server\share\repo\b"
+    );
+
+    // Non-absolute / drive-relative / root-relative / NUL paths must fail closed.
+    for bad in [
+        "",
+        r"relative\path",
+        r"\root-relative",
+        "C:drive-relative",
+        "C:\\tmp\\bad\0path",
+    ] {
+        assert_eq!(
+            normalize_lexical_path(bad).unwrap_err().code,
+            ErrorCode::InvalidArgument,
+            "expected InvalidArgument for {bad:?}"
+        );
+    }
+
+    // 2. Component-wise case-insensitive overlap on Windows drive & UNC roots.
+    assert_eq!(
+        detect_root_overlap(r"C:\Work\App", r"c:\work\app\"),
+        Some(WorktreeOverlapKind::SameWorktree)
+    );
+    assert_eq!(
+        detect_root_overlap(r"C:\Work\App", r"c:\work\app\sub\dir"),
+        Some(WorktreeOverlapKind::NestedDirectory)
+    );
+    assert_eq!(detect_root_overlap(r"C:\Work\App", r"C:\Work\App2"), None);
+    assert_eq!(detect_root_overlap(r"C:\Work\App", r"D:\Work\App"), None);
+    assert_eq!(
+        detect_root_overlap(r"\\server\share\repo", r"\\SERVER\SHARE\repo\crates"),
+        Some(WorktreeOverlapKind::NestedDirectory)
+    );
+    assert_eq!(
+        detect_root_overlap(r"\\server\shareA\repo", r"\\server\shareB\repo"),
+        None
+    );
+
+    // 3. Linked worktree identity resolution on Windows drive paths and UNC paths.
+    let mut id_canon = |p: &Path| p.to_path_buf();
+    let mut win_probe = |p: &Path| {
+        let s = p.to_string_lossy();
+        if s.eq_ignore_ascii_case(r"C:\repos\main\.git") {
+            GitPathProbe::Dir
+        } else if s.eq_ignore_ascii_case(r"C:\repos\wt-2\.git") {
+            GitPathProbe::File("gitdir: C:\\repos\\main\\.git\\worktrees\\wt-2\n".into())
+        } else if s.eq_ignore_ascii_case(r"C:\repos\main\.git\worktrees\wt-2\commondir") {
+            GitPathProbe::File("..\\..\n".into())
+        } else if s.eq_ignore_ascii_case(r"\\filesrv\team\proj\.git") {
+            GitPathProbe::Dir
+        } else {
+            GitPathProbe::NotFound
+        }
+    };
+
+    let main_id =
+        resolve_worktree_identity(r"C:\repos\main\crates\core", &mut id_canon, &mut win_probe)
+            .unwrap();
+    assert!(main_id.is_git_worktree);
+    assert_eq!(main_id.project_root, r"C:\repos\main");
+    assert_eq!(main_id.worktree_root, r"C:\repos\main");
+
+    let linked_id =
+        resolve_worktree_identity(r"C:\repos\wt-2\src", &mut id_canon, &mut win_probe).unwrap();
+    assert!(linked_id.is_git_worktree);
+    assert_eq!(linked_id.project_root, r"C:\repos\main");
+    assert_eq!(linked_id.worktree_root, r"C:\repos\wt-2");
+
+    let unc_id =
+        resolve_worktree_identity(r"\\filesrv\team\proj\sub", &mut id_canon, &mut win_probe)
+            .unwrap();
+    assert!(unc_id.is_git_worktree);
+    assert_eq!(unc_id.project_root, r"\\filesrv\team\proj");
+    assert_eq!(unc_id.worktree_root, r"\\filesrv\team\proj");
+
+    let peers = vec![ActiveWritePeer {
+        reservation_id: "res-1".into(),
+        state: "running".into(),
+        kind: "codex".into(),
+        pane_id: Some("w1:p2".into()),
+        child_instance_id: Some("inst-2".into()),
+        parent_instance_id: "inst-1".into(),
+        worktree_root: r"c:\repos\main".into(),
+    }];
+    assert_eq!(
+        detect_worktree_conflicts(&main_id.worktree_root, TaskWriteMode::Write, &peers).len(),
+        1
+    );
+    assert!(
+        detect_worktree_conflicts(&linked_id.worktree_root, TaskWriteMode::Write, &peers)
+            .is_empty(),
+        "distinct linked Windows worktree must not conflict with main worktree"
+    );
+    assert!(
+        detect_worktree_conflicts(&main_id.worktree_root, TaskWriteMode::ReadOnly, &peers)
+            .is_empty(),
+        "read-only task must never conflict"
+    );
+}
+
+// =============================================================================
+// 6c. Native Windows Named Pipe Overlapped I/O & Loopback TCP Disconnect (FIX-16)
+// =============================================================================
+
+#[cfg(windows)]
+#[test]
+fn windows_native_named_pipe_overlapped_write_broken_pipe_vs_read_eof() {
+    use std::io::{self, Read, Write};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use patmat::sys_windows::{apply_owner_only_dacl, create_private_dir_new_windows};
+    use patmat::transport_windows::{
+        WindowsIpcListener, WindowsIpcStream, is_raw_pipe_handle_disconnected,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let rt_dir = tmp.path().join("run");
+    create_private_dir_new_windows(&rt_dir).unwrap();
+    apply_owner_only_dacl(&rt_dir).unwrap();
+    let marker = rt_dir.join("pipe-fix16.sock");
+
+    let listener = Arc::new(WindowsIpcListener::bind(&marker).expect("bind Windows Named Pipe"));
+
+    // Helper: accept one server stream concurrently with client connect.
+    let accept_pair = |l: &Arc<WindowsIpcListener>| -> (WindowsIpcStream, WindowsIpcStream) {
+        let l_clone = Arc::clone(l);
+        let t = thread::spawn(move || l_clone.accept().expect("accept client").0);
+        let client = WindowsIpcStream::connect(&marker).expect("connect client");
+        let server = t.join().expect("server accept thread");
+        (server, client)
+    };
+
+    // 1. Round-trip I/O, kernel peer verification, empty write Ok(0), and CancelIoEx read timeout.
+    let (mut server1, mut client1) = accept_pair(&listener);
+    let peer_srv = server1.verify_peer().expect("server verify_peer");
+    let peer_cli = client1.verify_peer().expect("client verify_peer");
+    assert_eq!(peer_srv.pid, std::process::id());
+    assert_eq!(peer_cli.pid, std::process::id());
+    assert!(!server1.is_disconnected());
+    assert!(!is_raw_pipe_handle_disconnected(server1.raw_handle_token()));
+
+    assert_eq!(
+        client1.write(&[]).expect("empty write must return Ok(0)"),
+        0
+    );
+    client1.write_all(b"ping").unwrap();
+    let mut got = [0u8; 4];
+    server1.read_exact(&mut got).unwrap();
+    assert_eq!(&got, b"ping");
+
+    // Overlapped read timeout exercises CancelIoEx + synchronous GetOverlappedResult completion.
+    server1
+        .set_read_timeout(Some(Duration::from_millis(60)))
+        .unwrap();
+    let mut timeout_buf = [0u8; 16];
+    let to_err = server1
+        .read(&mut timeout_buf)
+        .expect_err("idle pipe read must time out");
+    assert_eq!(to_err.kind(), io::ErrorKind::TimedOut);
+
+    server1
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    client1.write_all(b"post-to").unwrap();
+    let mut post_buf = [0u8; 7];
+    server1.read_exact(&mut post_buf).unwrap();
+    assert_eq!(&post_buf, b"post-to");
+
+    // Closing client1 -> immediate non-empty write on server1 returns BrokenPipe (NEVER Ok(0)),
+    // while empty write continues to return Ok(0).
+    drop(client1);
+    let disc_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < disc_deadline && !server1.is_disconnected() {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(server1.is_disconnected());
+    assert!(is_raw_pipe_handle_disconnected(server1.raw_handle_token()));
+    assert_eq!(server1.write(&[]).unwrap(), 0);
+    let imm_write_err = server1
+        .write(b"must-fail-broken-pipe")
+        .expect_err("write to closed pipe must fail with BrokenPipe, never Ok(0)");
+    assert_eq!(imm_write_err.kind(), io::ErrorKind::BrokenPipe);
+    drop(server1);
+
+    // 2. Pending overlapped Read when peer closes maps cleanly to EOF (`Ok(0)`).
+    let (mut server2, client2) = accept_pair(&listener);
+    server2
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let closer2 = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(70));
+        drop(client2);
+    });
+    let mut eof_buf = [0u8; 32];
+    let n_eof = server2
+        .read(&mut eof_buf)
+        .expect("pending overlapped read after peer close must return Ok(0) EOF");
+    assert_eq!(n_eof, 0);
+    closer2.join().unwrap();
+    assert!(server2.is_disconnected());
+    assert_eq!(server2.read(&mut eof_buf).unwrap(), 0);
+    drop(server2);
+
+    // 3. True overlapped Write (`ERROR_IO_PENDING` -> `wait_overlapped`) when peer closes without
+    //    draining the 64 KiB pipe buffer MUST return `ErrorKind::BrokenPipe` (NEVER `Ok(0)`).
+    let (mut server3, client3) = accept_pair(&listener);
+    server3
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let closer3 = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(90));
+        drop(client3);
+    });
+    let big_chunk = vec![b'W'; 256 * 1024];
+    let mut overlapped_write_err: Option<io::Error> = None;
+    for _ in 0..32 {
+        match server3.write(&big_chunk) {
+            Ok(n) => {
+                assert!(
+                    n > 0,
+                    "non-empty Windows Named Pipe write must NEVER return Ok(0)"
+                );
+            }
+            Err(e) => {
+                overlapped_write_err = Some(e);
+                break;
+            }
+        }
+    }
+    closer3.join().unwrap();
+    let write_err = overlapped_write_err
+        .expect("overlapped write against closing non-reading peer must return BrokenPipe");
+    assert_eq!(
+        write_err.kind(),
+        io::ErrorKind::BrokenPipe,
+        "expected BrokenPipe from overlapped write after peer close, got: {write_err}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_native_tcp_peer_disconnect_probe_idle_readable_fin_and_rst() {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::os::windows::io::AsRawSocket;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use patmat::transport_windows::{
+        TcpPeerState, is_windows_tcp_disconnected, probe_windows_tcp_peer_state,
+    };
+
+    #[repr(C)]
+    struct WinLinger {
+        l_onoff: u16,
+        l_linger: u16,
+    }
+
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
+    }
+
+    const SOL_SOCKET: i32 = 0xFFFF;
+    const SO_LINGER: i32 = 0x0080;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback TCP");
+    let addr = listener.local_addr().unwrap();
+
+    // 1. Idle open loopback TCP connection -> NoData (not disconnected).
+    let mut client = TcpStream::connect(addr).unwrap();
+    let (mut server, _) = listener.accept().unwrap();
+    assert_eq!(probe_windows_tcp_peer_state(&server), TcpPeerState::NoData);
+    assert!(!is_windows_tcp_disconnected(&server));
+
+    // 2. Readable bytes buffered -> ReadableBytes (not disconnected), peek is non-destructive.
+    client.write_all(b"hello").unwrap();
+    client.flush().unwrap();
+    let read_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < read_deadline
+        && probe_windows_tcp_peer_state(&server) != TcpPeerState::ReadableBytes
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        probe_windows_tcp_peer_state(&server),
+        TcpPeerState::ReadableBytes
+    );
+    assert!(!is_windows_tcp_disconnected(&server));
+
+    let mut got = [0u8; 5];
+    server.read_exact(&mut got).unwrap();
+    assert_eq!(&got, b"hello");
+    assert_eq!(probe_windows_tcp_peer_state(&server), TcpPeerState::NoData);
+
+    // 3. Clean TCP FIN -> CleanEof (disconnected).
+    client.shutdown(Shutdown::Write).unwrap();
+    let fin_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < fin_deadline
+        && probe_windows_tcp_peer_state(&server) != TcpPeerState::CleanEof
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        probe_windows_tcp_peer_state(&server),
+        TcpPeerState::CleanEof
+    );
+    assert!(is_windows_tcp_disconnected(&server));
+    drop(client);
+    drop(server);
+
+    // 4. Abrupt TCP RST via Winsock SO_LINGER(1, 0) -> ConnectionReset (disconnected).
+    let client_rst = TcpStream::connect(addr).unwrap();
+    let (mut server_rst, _) = listener.accept().unwrap();
+    assert_eq!(
+        probe_windows_tcp_peer_state(&server_rst),
+        TcpPeerState::NoData
+    );
+    // Queue 1 unread byte on client_rst AND set SO_LINGER { l_onoff: 1, l_linger: 0 } so dropping
+    // client_rst deterministically transmits an immediate TCP RST on loopback.
+    server_rst.write_all(b"x").unwrap();
+    server_rst.flush().unwrap();
+    let linger = WinLinger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    let rc = unsafe {
+        setsockopt(
+            client_rst.as_raw_socket() as usize,
+            SOL_SOCKET,
+            SO_LINGER,
+            (&raw const linger).cast::<u8>(),
+            std::mem::size_of::<WinLinger>() as i32,
+        )
+    };
+    assert_eq!(rc, 0, "Winsock setsockopt(SO_LINGER) must succeed");
+    drop(client_rst);
+
+    let rst_deadline = Instant::now() + Duration::from_secs(2);
+    let mut observed_rst = probe_windows_tcp_peer_state(&server_rst);
+    while Instant::now() < rst_deadline && observed_rst != TcpPeerState::ConnectionReset {
+        thread::sleep(Duration::from_millis(10));
+        observed_rst = probe_windows_tcp_peer_state(&server_rst);
+    }
+    assert_eq!(
+        observed_rst,
+        TcpPeerState::ConnectionReset,
+        "abrupt TCP RST must be classified as ConnectionReset"
+    );
+    assert!(is_windows_tcp_disconnected(&server_rst));
+}
+
+// =============================================================================
+// 6d. Native Windows PATH, Process Liveness, Child Env & Launcher (FIX-04, FIX-17)
+// =============================================================================
+
+#[cfg(windows)]
+#[test]
+fn windows_native_path_discovery_multi_drive_spaces_non_ascii_and_case() {
+    use patmat_host::process::{HostExecEnv, build_search_dirs};
+
+    let tmp = TempDir::new().unwrap();
+    let dir_spaced = tmp.path().join("Dir With Spaces");
+    let dir_non_ascii = tmp.path().join("工具-αβγ");
+    let dir_later = tmp.path().join("Later Bin");
+    let home = tmp.path().join("User Home");
+    let home_local_bin = home.join(".local").join("bin");
+    fs::create_dir_all(&dir_spaced).unwrap();
+    fs::create_dir_all(&dir_non_ascii).unwrap();
+    fs::create_dir_all(&dir_later).unwrap();
+    fs::create_dir_all(&home_local_bin).unwrap();
+
+    let herdr_first = dir_spaced.join("herdr.cmd");
+    let herdr_second = dir_later.join("herdr.exe");
+    let hc_non_ascii = dir_non_ascii.join("hc.cmd");
+    let kimi_non_ascii = dir_non_ascii.join("kimi.cmd");
+    fs::write(&herdr_first, "@echo off\r\n").unwrap();
+    fs::write(&herdr_second, "MZ").unwrap();
+    fs::write(&hc_non_ascii, "@echo off\r\n").unwrap();
+    fs::write(&kimi_non_ascii, "@echo off\r\n").unwrap();
+
+    // Multi-drive PATH with spaces, non-ASCII characters, and mixed-case home\.local\bin.
+    let synthetic_d_drive = PathBuf::from(r"D:\Tools With Spaces\Bin");
+    let upper_local_bin = PathBuf::from(home_local_bin.to_string_lossy().to_ascii_uppercase());
+    let joined_path = std::env::join_paths([
+        &dir_spaced,
+        &dir_non_ascii,
+        &synthetic_d_drive,
+        &dir_later,
+        &upper_local_bin,
+    ])
+    .unwrap()
+    .to_string_lossy()
+    .into_owned();
+    let home_str = home.to_string_lossy().into_owned();
+
+    // Isolated mode (`augment_prod_dirs = false`): preserves multi-drive/spaced/non-ASCII dirs
+    // without splitting on drive-letter `:` and without appending Unix system dirs.
+    let isolated_dirs = build_search_dirs(&joined_path, Some(&home_str), false);
+    assert!(
+        isolated_dirs
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(r"D:\Tools With Spaces\Bin")),
+        "multi-drive entry must not be split on ':': {isolated_dirs:?}"
+    );
+    assert!(
+        isolated_dirs
+            .iter()
+            .all(|d| !matches!(d.as_str(), "/opt/homebrew/bin" | "/usr/local/bin" | "/usr/bin" | "/bin")),
+        "Windows PATH must never append Unix system dirs: {isolated_dirs:?}"
+    );
+
+    let exec_env = HostExecEnv::resolve(&joined_path, Some(&home_str), None, false);
+    assert_eq!(
+        exec_env.herdr_bin.as_deref(),
+        Some(herdr_first.as_path()),
+        "directory-first precedence must select herdr.cmd in earlier spaced dir"
+    );
+    assert_eq!(
+        exec_env.hc_bin.as_deref(),
+        Some(hc_non_ascii.as_path()),
+        "non-ASCII dir lookup must discover hc.cmd"
+    );
+    assert_eq!(
+        exec_env.find_cli_binary("kimi").as_deref(),
+        Some(kimi_non_ascii.as_path())
+    );
+    assert!(
+        exec_env.find_binary("HERDR").is_some(),
+        "Windows binary lookup must work case-insensitively"
+    );
+
+    // Production mode (`augment_prod_dirs = true`): deduplicates `.local\bin` case-insensitively,
+    // adds `.kimi-code\bin`, and still never appends Unix system dirs.
+    let prod_dirs = build_search_dirs(&joined_path, Some(&home_str), true);
+    let local_bin_count = prod_dirs
+        .iter()
+        .filter(|d| d.eq_ignore_ascii_case(&home_local_bin.to_string_lossy()))
+        .count();
+    assert_eq!(
+        local_bin_count, 1,
+        "Windows .local\\bin must be deduplicated case-insensitively: {prod_dirs:?}"
+    );
+    assert!(
+        prod_dirs
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(&home.join(".kimi-code").join("bin").to_string_lossy())),
+        "production Windows PATH should append .kimi-code\\bin: {prod_dirs:?}"
+    );
+    assert!(
+        prod_dirs
+            .iter()
+            .all(|d| !matches!(d.as_str(), "/opt/homebrew/bin" | "/usr/local/bin" | "/usr/bin" | "/bin")),
+        "production Windows PATH must never append Unix system dirs: {prod_dirs:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_native_process_liveness_wait_pre_post_and_exited_handle() {
+    use std::process::Stdio;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use patmat_host::process::{is_process_descendant, process_start_time_and_ppid};
+
+    // 1. Invalid PIDs fail closed.
+    assert_eq!(process_start_time_and_ppid(0), None);
+    assert_eq!(process_start_time_and_ppid(-1), None);
+
+    // 2. Current live process reports stable non-zero creation time & parent PID.
+    let me = std::process::id() as i32;
+    let (my_start_1, my_ppid_1) =
+        process_start_time_and_ppid(me).expect("current live process must be observable");
+    let (my_start_2, my_ppid_2) =
+        process_start_time_and_ppid(me).expect("second probe of current live process");
+    assert!(my_start_1 > 0);
+    assert!(my_ppid_1 > 0);
+    assert_eq!(my_start_1, my_start_2);
+    assert_eq!(my_ppid_1, my_ppid_2);
+
+    // 3. Live spawned child process reports non-zero creation time and parent PID == current PID.
+    let mut live_child = Command::new("cmd.exe")
+        .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn live child");
+    let live_pid = live_child.id() as i32;
+    let live_info = process_start_time_and_ppid(live_pid);
+    let live_descendant = is_process_descendant(live_pid, me);
+    let _ = live_child.kill();
+    let _ = live_child.wait();
+
+    let (child_start, child_ppid) =
+        live_info.expect("live child process must report start time and ppid");
+    assert!(child_start > 0);
+    assert_eq!(child_ppid, me);
+    assert!(live_descendant);
+
+    // 4. Exited child process MUST return None via `WaitForSingleObject(handle, 0) == WAIT_OBJECT_0`
+    //    EVEN WHILE `Child` still holds the OS process handle open (keeping PID alive in kernel!).
+    let mut exited_child = Command::new("cmd.exe")
+        .args(["/C", "exit", "0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn short-lived child");
+    let exited_pid = exited_child.id() as i32;
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    let mut has_exited = false;
+    while Instant::now() < wait_deadline {
+        if exited_child.try_wait().unwrap().is_some() {
+            has_exited = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(has_exited, "short-lived child must exit promptly");
+    assert_eq!(
+        process_start_time_and_ppid(exited_pid),
+        None,
+        "exited process must return None even while parent still holds Child handle"
+    );
+    drop(exited_child);
+    assert_eq!(process_start_time_and_ppid(exited_pid), None);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_native_isolated_host_and_dsh_child_environments() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::Stdio;
+    use std::thread;
+    use std::time::Duration;
+
+    use patmat::sys_windows::{
+        apply_owner_only_dacl, create_private_dir_new_windows, normalize_windows_key_path,
+    };
+    use patmat::transport_windows::WindowsIpcListener;
+    use patmat_host::process::{HostExecEnv, SubprocessLimiter, run_host_command};
+
+    let tmp = TempDir::new().unwrap();
+    let parse_kv = |raw: &str| -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        for line in raw.lines() {
+            if let Some((k, v)) = line.trim_end_matches('\r').split_once('=') {
+                map.insert(k.to_string(), v.to_string());
+            }
+        }
+        map
+    };
+
+    // 1. Host child (`run_host_command`) preserves minimal Windows runtime vars while scrubbing
+    //    parent Cargo/non-allowlisted variables via `env_clear()`.
+    let host_bin_dir = tmp.path().join("host-bin");
+    let host_home = tmp.path().join("host-home");
+    fs::create_dir_all(&host_bin_dir).unwrap();
+    fs::create_dir_all(&host_home).unwrap();
+    let host_probe = host_bin_dir.join("host_env_probe.cmd");
+    fs::write(
+        &host_probe,
+        "@echo off\r\n\
+         echo SYSTEMROOT=%SYSTEMROOT%\r\n\
+         echo WINDIR=%WINDIR%\r\n\
+         echo COMSPEC=%COMSPEC%\r\n\
+         echo PATHEXT=%PATHEXT%\r\n\
+         echo HOME=%HOME%\r\n\
+         echo USERPROFILE=%USERPROFILE%\r\n\
+         echo EXTRA_PROBE_KEY=%EXTRA_PROBE_KEY%\r\n\
+         echo CARGO_MANIFEST_DIR=%CARGO_MANIFEST_DIR%\r\n\
+         exit /b 0\r\n",
+    )
+    .unwrap();
+    let exec_env = HostExecEnv::resolve(
+        &host_bin_dir.to_string_lossy(),
+        Some(&host_home.to_string_lossy()),
+        None,
+        false,
+    );
+    let limiter = SubprocessLimiter::new(4);
+    let host_out = run_host_command(
+        &host_probe,
+        &[],
+        &exec_env,
+        &[("EXTRA_PROBE_KEY", "ok")],
+        None,
+        Duration::from_secs(5),
+        &limiter,
+    )
+    .expect("run_host_command env probe");
+    assert_eq!(host_out.status, Some(0));
+    let host_kv = parse_kv(&host_out.stdout);
+    for key in ["SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "USERPROFILE"] {
+        assert!(
+            host_kv.get(key).is_some_and(|v| !v.is_empty()),
+            "host child missing allowlisted Windows var {key}: {host_kv:?}"
+        );
+    }
+    assert_eq!(
+        normalize_windows_key_path(Path::new(host_kv.get("HOME").unwrap())),
+        normalize_windows_key_path(&host_home)
+    );
+    assert_eq!(host_kv.get("EXTRA_PROBE_KEY").map(String::as_str), Some("ok"));
+    assert_eq!(
+        host_kv.get("CARGO_MANIFEST_DIR").map(String::as_str),
+        Some(""),
+        "env_clear() must scrub non-allowlisted parent env vars from host child: {host_kv:?}"
+    );
+
+    // 2. Real `patmat-rs dsh-bridge` child environment isolation on Windows:
+    //    preserves SYSTEMROOT/WINDIR/COMSPEC/PATHEXT while isolating HOME/USERPROFILE/
+    //    APPDATA/LOCALAPPDATA/TEMP/TMP/TMPDIR/DSH_HOME and never leaking parent user dirs/secrets.
+    let rt_dir = tmp.path().join("bridge-run");
+    create_private_dir_new_windows(&rt_dir).unwrap();
+    apply_owner_only_dacl(&rt_dir).unwrap();
+    let attach_marker = rt_dir.join("dsh-attach.sock");
+    let token_file = rt_dir.join("dsh.token");
+    let attach_token = "win-dsh-env-test-token-0123456789abcdef";
+    fs::write(&token_file, format!("{attach_token}\n")).unwrap();
+    apply_owner_only_dacl(&token_file).unwrap();
+
+    let dsh_cwd = tmp.path().join("dsh-cwd");
+    let dsh_home = tmp.path().join("dsh-home");
+    let dsh_iso_home = tmp.path().join("dsh-iso-home");
+    let fake_real_profile = tmp.path().join("real-user-profile");
+    fs::create_dir_all(&dsh_cwd).unwrap();
+    fs::create_dir_all(&dsh_home).unwrap();
+    fs::create_dir_all(&dsh_iso_home).unwrap();
+    fs::create_dir_all(fake_real_profile.join("AppData").join("Roaming")).unwrap();
+    fs::create_dir_all(fake_real_profile.join("AppData").join("Local")).unwrap();
+
+    let fake_dsh = tmp.path().join("fake_dsh.cmd");
+    fs::write(
+        &fake_dsh,
+        "@echo off\r\n\
+         echo SYSTEMROOT=%SYSTEMROOT%\r\n\
+         echo WINDIR=%WINDIR%\r\n\
+         echo COMSPEC=%COMSPEC%\r\n\
+         echo PATHEXT=%PATHEXT%\r\n\
+         echo HOME=%HOME%\r\n\
+         echo USERPROFILE=%USERPROFILE%\r\n\
+         echo APPDATA=%APPDATA%\r\n\
+         echo LOCALAPPDATA=%LOCALAPPDATA%\r\n\
+         echo TEMP=%TEMP%\r\n\
+         echo TMP=%TMP%\r\n\
+         echo TMPDIR=%TMPDIR%\r\n\
+         echo DSH_HOME=%DSH_HOME%\r\n\
+         echo DSH_TELEMETRY_DISABLED=%DSH_TELEMETRY_DISABLED%\r\n\
+         echo CANARY_SECRET=%CANARY_SECRET%\r\n\
+         echo CARGO_MANIFEST_DIR=%CARGO_MANIFEST_DIR%\r\n\
+         exit /b 0\r\n",
+    )
+    .unwrap();
+
+    let listener = WindowsIpcListener::bind(&attach_marker).expect("bind dsh-bridge listener");
+    let ack_json = serde_json::json!({
+        "ok": true,
+        "dsh_bin": fake_dsh.to_string_lossy(),
+        "dsh_home": dsh_home.to_string_lossy(),
+        "isolated_home": dsh_iso_home.to_string_lossy(),
+        "path": std::env::var("PATH").unwrap_or_default(),
+    })
+    .to_string();
+
+    let server_thread = thread::spawn(move || -> String {
+        let (mut writer, ()) = listener.accept().expect("accept dsh-bridge");
+        let read_s = writer.try_clone().expect("clone server pipe");
+        read_s
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        let mut reader = BufReader::new(read_s);
+
+        let mut hello_line = String::new();
+        reader.read_line(&mut hello_line).unwrap();
+        let hello: Value = serde_json::from_str(hello_line.trim()).unwrap();
+        assert_eq!(hello["token"], attach_token);
+
+        writeln!(writer, "{ack_json}").unwrap();
+        writer.flush().unwrap();
+
+        let mut info_line = String::new();
+        reader.read_line(&mut info_line).unwrap();
+        let info: Value = serde_json::from_str(info_line.trim()).unwrap();
+        assert_eq!(info["profile"], "acp");
+
+        writeln!(writer, "{{\"bound\":true}}").unwrap();
+        writer.flush().unwrap();
+
+        let mut relayed = String::new();
+        reader.read_to_string(&mut relayed).unwrap();
+        relayed
+    });
+
+    let bridge_status = Command::new(patmat_bin())
+        .args([
+            "dsh-bridge",
+            "--attach-socket",
+            attach_marker.to_str().unwrap(),
+            "--token-file",
+            token_file.to_str().unwrap(),
+            "--cwd",
+            dsh_cwd.to_str().unwrap(),
+        ])
+        .env("USERPROFILE", &fake_real_profile)
+        .env("APPDATA", fake_real_profile.join("AppData").join("Roaming"))
+        .env(
+            "LOCALAPPDATA",
+            fake_real_profile.join("AppData").join("Local"),
+        )
+        .env("CANARY_SECRET", "top-secret-must-not-leak")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run patmat-rs dsh-bridge");
+
+    let relayed = server_thread.join().expect("dsh-bridge server thread");
+    assert!(
+        bridge_status.status.success(),
+        "dsh-bridge exited {:?}: stderr={}",
+        bridge_status.status.code(),
+        String::from_utf8_lossy(&bridge_status.stderr)
+    );
+
+    let dsh_kv = parse_kv(&relayed);
+    for key in ["SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"] {
+        assert!(
+            dsh_kv.get(key).is_some_and(|v| !v.is_empty()),
+            "dsh child missing minimal Windows system var {key}: {dsh_kv:?}"
+        );
+    }
+    assert_eq!(
+        normalize_windows_key_path(Path::new(dsh_kv.get("HOME").unwrap())),
+        normalize_windows_key_path(&dsh_iso_home)
+    );
+    assert_eq!(
+        normalize_windows_key_path(Path::new(dsh_kv.get("USERPROFILE").unwrap())),
+        normalize_windows_key_path(&dsh_iso_home)
+    );
+    assert_eq!(
+        normalize_windows_key_path(Path::new(dsh_kv.get("APPDATA").unwrap())),
+        normalize_windows_key_path(&dsh_iso_home.join("AppData").join("Roaming"))
+    );
+    assert_eq!(
+        normalize_windows_key_path(Path::new(dsh_kv.get("LOCALAPPDATA").unwrap())),
+        normalize_windows_key_path(&dsh_iso_home.join("AppData").join("Local"))
+    );
+    let expected_tmp = dsh_home.join("tmp");
+    for tmp_key in ["TEMP", "TMP", "TMPDIR"] {
+        assert_eq!(
+            normalize_windows_key_path(Path::new(dsh_kv.get(tmp_key).unwrap())),
+            normalize_windows_key_path(&expected_tmp),
+            "dsh {tmp_key} must point to isolated tmp dir"
+        );
+    }
+    assert_eq!(
+        normalize_windows_key_path(Path::new(dsh_kv.get("DSH_HOME").unwrap())),
+        normalize_windows_key_path(&dsh_home)
+    );
+    assert_eq!(
+        dsh_kv.get("DSH_TELEMETRY_DISABLED").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(dsh_kv.get("CANARY_SECRET").map(String::as_str), Some(""));
+    assert_eq!(
+        dsh_kv.get("CARGO_MANIFEST_DIR").map(String::as_str),
+        Some("")
+    );
+    assert!(
+        !relayed
+            .to_ascii_lowercase()
+            .contains("real-user-profile"),
+        "real user profile/APPDATA must NEVER leak into dsh child: {relayed}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_native_patmat_cmd_launcher_missing_patmat_bin_exits_4() {
+    let tmp = TempDir::new().unwrap();
+    let bin_dir = tmp.path().join("bundle").join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let launcher = bin_dir.join("patmat.cmd");
+    let exe_copy = bin_dir.join("patmat-rs.exe");
+    fs::copy(repo_root().join("scripts/patmat.cmd"), &launcher).unwrap();
+    fs::copy(patmat_bin(), &exe_copy).unwrap();
+
+    // 1. Unset PATMAT_BIN resolves sibling bin\patmat-rs.exe and exits 0.
+    let ok_out = Command::new(&launcher)
+        .arg("version")
+        .env_remove("PATMAT_BIN")
+        .output()
+        .expect("run patmat.cmd version");
+    assert!(
+        ok_out.status.success(),
+        "patmat.cmd version failed (exit={:?}): stderr={}",
+        ok_out.status.code(),
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&ok_out.stdout).trim(),
+        format!("patmat {VERSION}")
+    );
+
+    // 2. Explicit missing PATMAT_BIN MUST exit 4 immediately (never fall back to sibling exe).
+    let missing_bin = tmp.path().join("nonexistent").join("patmat-rs.exe");
+    let miss_out = Command::new(&launcher)
+        .arg("version")
+        .env("PATMAT_BIN", &missing_bin)
+        .output()
+        .expect("run patmat.cmd with missing PATMAT_BIN");
+    assert_eq!(
+        miss_out.status.code(),
+        Some(4),
+        "patmat.cmd with missing PATMAT_BIN must exit 4: stdout={} stderr={}",
+        String::from_utf8_lossy(&miss_out.stdout),
+        String::from_utf8_lossy(&miss_out.stderr)
+    );
+    let miss_err = String::from_utf8_lossy(&miss_out.stderr);
+    assert!(
+        miss_err.contains("binary_missing") && miss_err.contains("PATMAT_BIN"),
+        "expected binary_missing + PATMAT_BIN on stderr, got: {miss_err}"
+    );
+
+    // 3. Explicit directory PATMAT_BIN MUST also exit 4 immediately.
+    let dir_out = Command::new(&launcher)
+        .arg("version")
+        .env("PATMAT_BIN", &bin_dir)
+        .output()
+        .expect("run patmat.cmd with directory PATMAT_BIN");
+    assert_eq!(
+        dir_out.status.code(),
+        Some(4),
+        "patmat.cmd with directory PATMAT_BIN must exit 4"
+    );
 }
 
 // =============================================================================
@@ -1737,6 +2737,14 @@ mod sandbox_e2e {
                     fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
                 }
             }
+            #[cfg(windows)]
+            {
+                fs::create_dir_all(home.join("AppData").join("Roaming")).unwrap();
+                fs::create_dir_all(home.join("AppData").join("Local")).unwrap();
+                for d in [&config_dir, &state_dir, &runtime_dir] {
+                    patmat::sys_windows::apply_owner_only_dacl(d).unwrap();
+                }
+            }
             Self {
                 _tmp: tmp,
                 home,
@@ -1766,9 +2774,61 @@ mod sandbox_e2e {
             c.env("PATMAT_SOCKET", &self.socket_path);
             c.env("PATMAT_SERVICE_DIR", &self.service_dir);
             c.env_remove("HERDR_ENV");
+            c.env_remove("HERDR_PANE_ID");
+            c.env_remove("HERDR_SOCKET_PATH");
+            c.env_remove("HERDR_CONFIG_PATH");
+            c.env_remove("HERDR_APP_HOME");
             c.env_remove("HC_TERMINAL_ID");
             c.env_remove("PATMAT_LOGIN_SESSION_ID");
+            c.env_remove("PATMAT_SHIM_PATH");
+            c.env_remove("PATMAT_BIN");
+            c.env_remove("PATMAT_REF");
+            c.env_remove("PATMAT_TEST_RESTRICT_DIRECT_IPC");
+            c.env_remove("PATMAT_DESKTOP_PROBE_ROOT");
+            c.env_remove("PATMAT_DESKTOP_APPS_DIR");
+            c.env_remove("MOCK_STATE");
             c
+        }
+
+        fn run_json_with_stdin(
+            &self,
+            args: &[&str],
+            extra_env: &[(&str, &str)],
+            stdin_body: Option<&str>,
+        ) -> (bool, Value) {
+            use std::io::Write;
+            use std::process::Stdio;
+
+            let mut c = self.cmd(args);
+            for (k, v) in extra_env {
+                c.env(k, v);
+            }
+            let out = if let Some(body) = stdin_body {
+                c.stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                let mut child = c.spawn().expect("spawn patmat-rs");
+                child
+                    .stdin
+                    .as_mut()
+                    .unwrap()
+                    .write_all(body.as_bytes())
+                    .unwrap();
+                drop(child.stdin.take());
+                child.wait_with_output().expect("wait patmat-rs")
+            } else {
+                c.output().expect("run patmat-rs")
+            };
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            let val: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+                panic!(
+                    "expected JSON for {:?} (exit={:?}): {e}\nstdout={stdout}\nstderr={}",
+                    args,
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stderr)
+                )
+            });
+            (out.status.success(), val)
         }
 
         fn run_json(&self, args: &[&str], extra_env: &[(&str, &str)]) -> (bool, Value) {
@@ -2299,5 +3359,1058 @@ mod sandbox_e2e {
                 );
             }
         }
+    }
+
+    /// Install a zero-dependency cross-platform mock `herdr` (`herdr.cmd` on Windows, POSIX `herdr`
+    /// on Unix) plus static JSON fixtures inside `sb._tmp`, returning `(mock_path_env, mock_state)`.
+    fn install_cross_platform_mock_herdr(sb: &IsolatedDaemonSandbox) -> (String, String) {
+        let mock_bin = sb._tmp.path().join("mock-herdr-bin");
+        let mock_state = sb._tmp.path().join("mock-herdr-state");
+        let web_cwd = sb._tmp.path().join("cwd-web");
+        let db_cwd = sb._tmp.path().join("cwd-db");
+        fs::create_dir_all(&mock_bin).unwrap();
+        fs::create_dir_all(&mock_state).unwrap();
+        fs::create_dir_all(&web_cwd).unwrap();
+        fs::create_dir_all(&db_cwd).unwrap();
+
+        let mock_sock = sb._tmp.path().join("mock-herdr.sock");
+        let sessions = json!({
+            "sessions": [{
+                "name": "win-test",
+                "socket_path": mock_sock.to_string_lossy(),
+                "running": true,
+                "private_relay": "permitted"
+            }]
+        });
+        let p1 = json!({
+            "pane_id": "w1:p1",
+            "name": "web",
+            "agent": "claude",
+            "agent_status": "idle",
+            "cwd": web_cwd.to_string_lossy(),
+            "tab_id": "t1",
+            "terminal_id": "term_p1",
+            "state_change_seq": 1,
+            "agent_session": {
+                "agent": "claude",
+                "source": "herdr:claude",
+                "kind": "id",
+                "value": "sess-web"
+            },
+            "tokens": { "name": "web", "short": "web" }
+        });
+        let p2 = json!({
+            "pane_id": "w1:p2",
+            "name": "db",
+            "agent": "claude",
+            "agent_status": "idle",
+            "cwd": db_cwd.to_string_lossy(),
+            "tab_id": "t2",
+            "terminal_id": "term_p2",
+            "state_change_seq": 1,
+            "agent_session": {
+                "agent": "claude",
+                "source": "herdr:claude",
+                "kind": "id",
+                "value": "sess-db"
+            },
+            "tokens": { "name": "db", "short": "db" }
+        });
+        fs::write(
+            mock_state.join("sessions.json"),
+            serde_json::to_string(&sessions).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            mock_state.join("agents.json"),
+            serde_json::to_string(&json!({ "result": { "agents": [p1, p2] } })).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            mock_state.join("agent_p1.json"),
+            serde_json::to_string(&json!({ "result": { "agent": p1 } })).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            mock_state.join("agent_p2.json"),
+            serde_json::to_string(&json!({ "result": { "agent": p2 } })).unwrap(),
+        )
+        .unwrap();
+        fs::write(mock_state.join("screen.txt"), "claude> \n").unwrap();
+        fs::write(
+            mock_state.join("prompt_ok.json"),
+            r#"{"result":{"ok":true,"agent_status":"working"}}"#,
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        let path_env = {
+            use std::os::unix::fs::PermissionsExt;
+            let script = mock_bin.join("herdr");
+            fs::write(
+                &script,
+                "#!/bin/sh\n\
+                 state=\"${MOCK_STATE:?}\"\n\
+                 case \"$1\" in\n\
+                   --version) printf 'herdr 0.9.5-mock\\n' ;;\n\
+                   session) cat \"$state/sessions.json\" ;;\n\
+                   agent)\n\
+                     case \"$2\" in\n\
+                       list) cat \"$state/agents.json\" ;;\n\
+                       get)\n\
+                         case \"$3\" in\n\
+                           w1:p1|web) cat \"$state/agent_p1.json\" ;;\n\
+                           w1:p2|db) cat \"$state/agent_p2.json\" ;;\n\
+                           *) exit 1 ;;\n\
+                         esac ;;\n\
+                       read) cat \"$state/screen.txt\" ;;\n\
+                       prompt) cat \"$state/prompt_ok.json\" ;;\n\
+                       *) exit 1 ;;\n\
+                     esac ;;\n\
+                   *) exit 1 ;;\n\
+                 esac\n",
+            )
+            .unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            format!("{}:/usr/bin:/bin", mock_bin.display())
+        };
+        #[cfg(windows)]
+        let path_env = {
+            let script = mock_bin.join("herdr.cmd");
+            fs::write(
+                &script,
+                "@echo off\r\n\
+                 if \"%~1\"==\"--version\" (\r\n\
+                   echo herdr 0.9.5-mock\r\n\
+                   exit /b 0\r\n\
+                 )\r\n\
+                 if \"%~1\"==\"session\" (\r\n\
+                   type \"%MOCK_STATE%\\sessions.json\"\r\n\
+                   exit /b 0\r\n\
+                 )\r\n\
+                 if \"%~1\"==\"agent\" (\r\n\
+                   if \"%~2\"==\"list\" (\r\n\
+                     type \"%MOCK_STATE%\\agents.json\"\r\n\
+                     exit /b 0\r\n\
+                   )\r\n\
+                   if \"%~2\"==\"get\" (\r\n\
+                     if \"%~3\"==\"w1:p1\" (\r\n\
+                       type \"%MOCK_STATE%\\agent_p1.json\"\r\n\
+                       exit /b 0\r\n\
+                     )\r\n\
+                     if \"%~3\"==\"web\" (\r\n\
+                       type \"%MOCK_STATE%\\agent_p1.json\"\r\n\
+                       exit /b 0\r\n\
+                     )\r\n\
+                     if \"%~3\"==\"w1:p2\" (\r\n\
+                       type \"%MOCK_STATE%\\agent_p2.json\"\r\n\
+                       exit /b 0\r\n\
+                     )\r\n\
+                     if \"%~3\"==\"db\" (\r\n\
+                       type \"%MOCK_STATE%\\agent_p2.json\"\r\n\
+                       exit /b 0\r\n\
+                     )\r\n\
+                     exit /b 1\r\n\
+                   )\r\n\
+                   if \"%~2\"==\"read\" (\r\n\
+                     type \"%MOCK_STATE%\\screen.txt\"\r\n\
+                     exit /b 0\r\n\
+                   )\r\n\
+                   if \"%~2\"==\"prompt\" (\r\n\
+                     type \"%MOCK_STATE%\\prompt_ok.json\"\r\n\
+                     exit /b 0\r\n\
+                   )\r\n\
+                 )\r\n\
+                 exit /b 1\r\n",
+            )
+            .unwrap();
+            mock_bin.to_string_lossy().into_owned()
+        };
+
+        (path_env, mock_state.to_string_lossy().into_owned())
+    }
+
+    #[cfg(windows)]
+    fn build_isolated_windows_fake_repo(root: &Path) -> PathBuf {
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::create_dir_all(root.join("mods").join("patmat")).unwrap();
+        fs::write(
+            root.join("SKILL.md"),
+            "---\nname: pat-mat\ndescription: windows e2e test\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("README_NOT_COPIED.md"),
+            "repo-only file that must never be copied into skill directories\n",
+        )
+        .unwrap();
+        let launcher = root.join("bin").join("patmat.cmd");
+        fs::copy(repo_root().join("scripts/patmat.cmd"), &launcher).unwrap();
+        fs::write(root.join("mods").join("patmat").join("main.js"), "// mod\n").unwrap();
+        fs::write(
+            root.join("mods").join("patmat").join("mod.json"),
+            r#"{"id":"patmat","version":"0.1.0"}"#,
+        )
+        .unwrap();
+        launcher
+    }
+
+    /// FIX-04 end-to-end Windows install-layer test via compiled `patmat-rs.exe`:
+    /// - Hostless base install succeeds with `host_missing` warning, creates NO fake host config,
+    ///   and `doctor --no-start --json` reports `host_unavailable` without waking daemon.
+    /// - Symlink-free skill copy installs `SKILL.md` only (`EntryKind::CopiedFile`), preserves
+    ///   pre-existing user skill and instruction files, and cleans up unmodified copies on uninstall.
+    /// - Windows login startup item records `service:windows_login_item` in manifest, preserves
+    ///   user-edited `.cmd` in `left_in_place` across upgrade & uninstall, and `--no-login-autostart`
+    ///   removes an unmodified managed `.cmd`.
+    #[cfg(windows)]
+    #[test]
+    fn windows_install_hostless_skill_copy_and_login_item_lifecycle() {
+        let sb = IsolatedDaemonSandbox::new();
+        let fake_repo = sb._tmp.path().join("fake-pat-mat");
+        let launcher = build_isolated_windows_fake_repo(&fake_repo);
+
+        // Isolated PATH with CLI stubs ONLY (NO `herdr`, NO `hc`).
+        let cli_bin = sb._tmp.path().join("cli-stubs");
+        fs::create_dir_all(&cli_bin).unwrap();
+        for cli in ["claude", "codex", "agy", "grok"] {
+            fs::write(
+                cli_bin.join(format!("{cli}.cmd")),
+                format!("@echo off\r\nif \"%~1\"==\"--version\" echo {cli} 1.0.0\r\nexit /b 0\r\n"),
+            )
+            .unwrap();
+        }
+
+        // Pre-seed user files that MUST NEVER be overwritten.
+        let existing_grok_skill = sb
+            .home
+            .join(".grok")
+            .join("skills")
+            .join("pat-mat")
+            .join("SKILL.md");
+        fs::create_dir_all(existing_grok_skill.parent().unwrap()).unwrap();
+        fs::write(&existing_grok_skill, "# user custom grok skill\n").unwrap();
+
+        let existing_claude_md = sb.home.join(".claude").join("CLAUDE.md");
+        fs::create_dir_all(existing_claude_md.parent().unwrap()).unwrap();
+        fs::write(&existing_claude_md, "# user custom instructions\n").unwrap();
+
+        let bin_path = patmat_bin();
+        let bin_str = bin_path.to_string_lossy().into_owned();
+        let shim_str = launcher.to_string_lossy().into_owned();
+        let path_str = cli_bin.to_string_lossy().into_owned();
+        let install_env = [
+            ("PATMAT_SHIM_PATH", shim_str.as_str()),
+            ("PATMAT_BIN", bin_str.as_str()),
+            ("PATH", path_str.as_str()),
+        ];
+
+        // 1. Hostless base install succeeds on Windows with `host_missing` warning.
+        let (ok_inst, inst_doc) = sb.run_json(&["install", "--json"], &install_env);
+        assert!(ok_inst, "hostless Windows install failed: {inst_doc}");
+        assert_eq!(inst_doc["ok"], true);
+        let conflicts = inst_doc["data"]["plan"]["conflicts"].as_array().unwrap();
+        assert!(
+            conflicts
+                .iter()
+                .any(|c| c["kind"] == "host_missing" && c["severity"] == "warn"),
+            "expected host_missing warn conflict on hostless Windows install: {inst_doc}"
+        );
+        assert!(
+            inst_doc["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().unwrap_or("").contains("host_missing")),
+            "expected host_missing in warnings: {inst_doc}"
+        );
+        assert!(
+            !sb.home.join(".config").join("herdr").join("config.toml").exists(),
+            "hostless install must not create fake herdr config"
+        );
+        assert!(
+            !sb.home.join(".config").join("herdr-app").exists(),
+            "hostless install must not create fake herdr-app config"
+        );
+
+        // 2. Passive `doctor --no-start --json` explicitly reports missing host and never wakes daemon.
+        let (ok_doc, doc_report) = sb.run_json(&["doctor", "--no-start", "--json"], &install_env);
+        assert!(
+            !ok_doc,
+            "hostless doctor --no-start must fail on missing host: {doc_report}"
+        );
+        let hosts_chk = doc_report["data"]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["layer"] == "install" && c["component"] == "hosts")
+            .expect("doctor must include install/hosts check");
+        assert_eq!(hosts_chk["status"], "fail");
+        assert_eq!(hosts_chk["code"], "host_unavailable");
+        assert!(
+            !sb.socket_path.exists(),
+            "doctor --no-start must remain zero-wake"
+        );
+
+        // 3. Symlink-free skill copy (`EntryKind::CopiedFile`), existing user files untouched.
+        let claude_skill_dir = sb.home.join(".claude").join("skills").join("pat-mat");
+        let shared_skill_dir = sb.home.join(".agents").join("skills").join("pat-mat");
+        assert!(claude_skill_dir.join("SKILL.md").is_file());
+        assert!(
+            !fs::symlink_metadata(&claude_skill_dir)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "Windows skill install must copy SKILL.md without requiring symlinks"
+        );
+        assert!(!claude_skill_dir.join("README_NOT_COPIED.md").exists());
+        assert!(shared_skill_dir.join("SKILL.md").is_file());
+        assert_eq!(
+            fs::read_to_string(&existing_grok_skill).unwrap(),
+            "# user custom grok skill\n",
+            "pre-existing user SKILL.md must remain untouched"
+        );
+        assert!(
+            fs::read_to_string(&existing_claude_md)
+                .unwrap()
+                .contains("# user custom instructions")
+        );
+
+        let manifest_path = sb.state_dir.join("install-manifest.json");
+        let manifest_v1: Value =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        let entries_v1 = manifest_v1["entries"].as_array().unwrap();
+        for skill_id in ["skill:claude", "skill:codex", "skill:agy"] {
+            let e = entries_v1
+                .iter()
+                .find(|e| e["id"] == skill_id)
+                .unwrap_or_else(|| panic!("manifest missing {skill_id}: {manifest_v1}"));
+            assert_eq!(e["kind"], "copied_file");
+            assert!(e["content_sha256"].as_str().is_some_and(|s| !s.is_empty()));
+        }
+        let login_entry = entries_v1
+            .iter()
+            .find(|e| e["id"] == "service:windows_login_item")
+            .expect("manifest must record service:windows_login_item");
+        assert_eq!(login_entry["kind"], "service_unit");
+        assert_eq!(login_entry["ownership"], "created");
+        let orig_login_sha = login_entry["content_sha256"]
+            .as_str()
+            .expect("service:windows_login_item must record content_sha256")
+            .to_string();
+
+        // 4. Windows login item exists and passive daemon status observes Enabled without waking.
+        let unit_path = sb.service_dir.join("patmat-daemon.cmd");
+        assert!(unit_path.is_file());
+        let (_, st_enabled) = sb.run_json(&["daemon", "status", "--json"], &[]);
+        assert_eq!(st_enabled["data"]["running"], false);
+        assert_eq!(st_enabled["data"]["login_item"]["state"], "enabled");
+        assert_eq!(st_enabled["data"]["login_item"]["enabled"], true);
+
+        // 5. User-edited `patmat-daemon.cmd` MUST be preserved in `left_in_place` across BOTH
+        //    upgrade AND uninstall, keeping the original manifest digest!
+        let edited_body = format!(
+            "{}\r\nREM user custom tweak\r\n",
+            fs::read_to_string(&unit_path).unwrap()
+        );
+        fs::write(&unit_path, &edited_body).unwrap();
+
+        let (ok_upg, upg_doc) = sb.run_json(&["install", "--json"], &install_env);
+        assert!(ok_upg, "upgrade with edited login item failed: {upg_doc}");
+        assert_eq!(fs::read_to_string(&unit_path).unwrap(), edited_body);
+        assert!(
+            upg_doc["data"]["left_in_place"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["category"] == "service_login_item"),
+            "upgrade must report user-edited login item in left_in_place: {upg_doc}"
+        );
+        let manifest_after_upg: Value =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        let login_after_upg = manifest_after_upg["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == "service:windows_login_item")
+            .unwrap();
+        assert_eq!(
+            login_after_upg["content_sha256"].as_str(),
+            Some(orig_login_sha.as_str()),
+            "upgrade preserving user edits must keep original manifest digest"
+        );
+
+        let (ok_un_edit, un_edit_doc) = sb.run_json(&["uninstall", "--json"], &install_env);
+        assert!(
+            ok_un_edit,
+            "uninstall with edited login item failed: {un_edit_doc}"
+        );
+        assert_eq!(fs::read_to_string(&unit_path).unwrap(), edited_body);
+        assert!(
+            un_edit_doc["data"]["left_in_place"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["category"] == "service_login_item"),
+            "uninstall must report user-edited login item in left_in_place: {un_edit_doc}"
+        );
+        assert_eq!(
+            fs::read_to_string(&existing_grok_skill).unwrap(),
+            "# user custom grok skill\n"
+        );
+        assert!(
+            !claude_skill_dir.exists() && !shared_skill_dir.exists(),
+            "unmodified managed skill copies must be removed on uninstall"
+        );
+
+        // 6. Clean reinstall -> `--no-login-autostart` actively removes unmodified managed `.cmd`
+        //    and removes `service:windows_login_item` from manifest.
+        fs::remove_file(&unit_path).unwrap();
+        let (ok_reinst, reinst_doc) = sb.run_json(&["install", "--json"], &install_env);
+        assert!(ok_reinst, "clean reinstall failed: {reinst_doc}");
+        assert!(unit_path.is_file());
+
+        let (ok_dis, dis_doc) = sb.run_json(
+            &["install", "--no-login-autostart", "--json"],
+            &install_env,
+        );
+        assert!(ok_dis, "install --no-login-autostart failed: {dis_doc}");
+        assert!(
+            !unit_path.exists(),
+            "--no-login-autostart must actively remove unmodified managed patmat-daemon.cmd"
+        );
+        let manifest_after_dis: Value =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        assert!(
+            !manifest_after_dis["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["id"] == "service:windows_login_item"),
+            "manifest must clear service:windows_login_item after --no-login-autostart"
+        );
+        let (_, st_dis) = sb.run_json(&["daemon", "status", "--json"], &[]);
+        assert_eq!(st_dis["data"]["login_item"]["enabled"], false);
+    }
+
+    /// FIX-14 end-to-end Windows install-layer test via real `patmat-rs.exe install --desktop`:
+    /// preview (`--dry-run`) and real `install` MUST agree on `blocked_needs_isolation_proof`,
+    /// skip OS pairing BEFORE touching daemon/credentials/DB, refuse `Proven` test overrides,
+    /// and leave shared CLI config bytes 100% untouched.
+    #[cfg(windows)]
+    #[test]
+    fn windows_install_desktop_shared_configs_block_before_pairing_and_agree_with_preview() {
+        let sb = IsolatedDaemonSandbox::new();
+        let fake_repo = sb._tmp.path().join("fake-pat-mat");
+        let launcher = build_isolated_windows_fake_repo(&fake_repo);
+
+        // Seed shared CLI configs for Antigravity and Codex.
+        let agy_cfg = sb
+            .home
+            .join(".gemini")
+            .join("antigravity")
+            .join("mcp_config.json");
+        fs::create_dir_all(agy_cfg.parent().unwrap()).unwrap();
+        let orig_agy =
+            "{\n  \"mcpServers\": {\n    \"github\": { \"command\": \"npx\", \"args\": [\"@mcp/github\"] }\n  }\n}\n";
+        fs::write(&agy_cfg, orig_agy).unwrap();
+
+        let codex_cfg = sb.home.join(".codex").join("config.toml");
+        fs::create_dir_all(codex_cfg.parent().unwrap()).unwrap();
+        let orig_codex =
+            "# keep untouched\nmodel = \"o3\"\n\n[mcp_servers.docs]\ncommand = \"docs-mcp\"\n";
+        fs::write(&codex_cfg, orig_codex).unwrap();
+
+        // Seed fake desktop executables inside TempDir.
+        let fake_apps = sb._tmp.path().join("fake-apps");
+        fs::create_dir_all(&fake_apps).unwrap();
+        let fake_agy_app = fake_apps.join("Antigravity.exe");
+        let fake_codex_app = fake_apps.join("Codex.exe");
+        fs::write(&fake_agy_app, b"MZ").unwrap();
+        fs::write(&fake_codex_app, b"MZ").unwrap();
+
+        // Attempt to bypass fail-closed blocking with `test_isolation_overrides.json` = Proven AND
+        // `test_auth_policy.json` = approve; unsupported Windows MUST ignore the override and
+        // skip OS pairing completely (daemon stays unwoken, zero credentials/DB created).
+        fs::write(
+            sb.state_dir.join("test_isolation_overrides.json"),
+            serde_json::to_vec(&json!({
+                "antigravity-desktop": { "state": "proven", "detail": "attempted override" },
+                "codex-desktop": { "state": "proven", "detail": "attempted override" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            sb.state_dir.join("test_auth_policy.json"),
+            serde_json::to_vec(&json!({ "mode": "approve" })).unwrap(),
+        )
+        .unwrap();
+
+        let empty_path_dir = sb._tmp.path().join("empty-path");
+        fs::create_dir_all(&empty_path_dir).unwrap();
+        let bin_path = patmat_bin();
+        let bin_str = bin_path.to_string_lossy().into_owned();
+        let shim_str = launcher.to_string_lossy().into_owned();
+        let path_str = empty_path_dir.to_string_lossy().into_owned();
+        let install_env = [
+            ("PATMAT_SHIM_PATH", shim_str.as_str()),
+            ("PATMAT_BIN", bin_str.as_str()),
+            ("PATH", path_str.as_str()),
+        ];
+        let agy_override = format!("antigravity-desktop={}", fake_agy_app.display());
+        let codex_override = format!("codex-desktop={}", fake_codex_app.display());
+
+        // 1. Dry-run preview (`patmat-rs install --dry-run --desktop ... --json`).
+        let (ok_dry, dry_doc) = sb.run_json(
+            &[
+                "install",
+                "--dry-run",
+                "--desktop",
+                "antigravity-desktop",
+                "--desktop",
+                "codex-desktop",
+                "--desktop-app",
+                &agy_override,
+                "--desktop-app",
+                &codex_override,
+                "--desktop-scope",
+                "full",
+                "--json",
+            ],
+            &install_env,
+        );
+        assert!(ok_dry, "desktop install --dry-run failed: {dry_doc}");
+        for cid in ["antigravity-desktop", "codex-desktop"] {
+            let c = dry_doc["data"]["desktop_clients"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|d| d["client_id"] == cid)
+                .unwrap_or_else(|| panic!("dry-run missing {cid}: {dry_doc}"));
+            assert_eq!(c["selected"], true);
+            assert_eq!(c["detected"], true);
+            assert_eq!(c["status"], "blocked_needs_isolation_proof");
+            assert_eq!(c["shared_cli_isolation_proven"], false);
+            assert_eq!(c["credentials_written_to_config"], false);
+            assert_eq!(c["pairing_state"], "not_paired");
+        }
+        assert!(!sb.state_dir.join("install-manifest.json").exists());
+        assert!(!sb.socket_path.exists());
+
+        // 2. Real install (`patmat-rs install --desktop ... --desktop-scope full --json`).
+        let (ok_real, real_doc) = sb.run_json(
+            &[
+                "install",
+                "--desktop",
+                "antigravity-desktop",
+                "--desktop",
+                "codex-desktop",
+                "--desktop-app",
+                &agy_override,
+                "--desktop-app",
+                &codex_override,
+                "--desktop-scope",
+                "full",
+                "--json",
+            ],
+            &install_env,
+        );
+        assert!(ok_real, "real Windows desktop install failed: {real_doc}");
+        for cid in ["antigravity-desktop", "codex-desktop"] {
+            let c = real_doc["data"]["plan"]["desktop_clients"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|d| d["client_id"] == cid)
+                .unwrap_or_else(|| panic!("real install missing {cid}: {real_doc}"));
+            assert_eq!(
+                c["status"], "blocked_needs_isolation_proof",
+                "preview and real install must agree on BlockedNeedsIsolationProof for {cid}: {real_doc}"
+            );
+            assert_eq!(c["shared_cli_isolation_proven"], false);
+            assert_eq!(c["credentials_written_to_config"], false);
+            assert_eq!(
+                c["pairing_state"], "not_paired",
+                "OS pairing must be skipped before auth on unsupported Windows for {cid}"
+            );
+            assert!(
+                real_doc["warnings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|w| {
+                        let s = w.as_str().unwrap_or("");
+                        s.contains(cid) && s.contains("pairing skipped")
+                    }),
+                "expected pre-pairing skip warning for {cid}: {real_doc}"
+            );
+        }
+
+        // Verify zero shared-config mutation, zero daemon wake, zero credentials, zero desktop manifest entries.
+        assert_eq!(fs::read_to_string(&agy_cfg).unwrap(), orig_agy);
+        assert_eq!(fs::read_to_string(&codex_cfg).unwrap(), orig_codex);
+        assert!(
+            !sb.socket_path.exists(),
+            "pre-pairing skip must NOT wake daemon"
+        );
+        assert!(
+            !sb.state_dir.join("credentials").exists(),
+            "pre-pairing skip must create zero management credentials"
+        );
+        assert!(
+            !sb.state_dir.join("state.sqlite3").exists(),
+            "pre-pairing skip must create zero management DB pairings"
+        );
+        let manifest: Value = serde_json::from_str(
+            &fs::read_to_string(sb.state_dir.join("install-manifest.json")).unwrap(),
+        )
+        .unwrap();
+        let entries = manifest["entries"].as_array().unwrap();
+        assert!(
+            !entries
+                .iter()
+                .any(|e| e["id"] == "desktop:antigravity-desktop" || e["id"] == "desktop:codex-desktop"),
+            "blocked shared desktop clients must not record desktop manifest entries: {manifest}"
+        );
+    }
+
+    /// FIX-17.4 & FIX-17.5 native Windows relay classification test:
+    /// - Genuine direct-IPC restriction (`PATMAT_TEST_RESTRICT_DIRECT_IPC=1`) allows host-permitted
+    ///   private file-relay for ordinary clients (`presets`, `who`) while refusing management (`manage who`).
+    /// - Integrity attacks (NTFS junction runtime dir named `"Permission denied"`, unprotected/broad-DACL
+    ///   runtime dir) NEVER fall back to relay.
+    /// - Corrupt/tampered `relay/relay.json` (malformed JSON, wrong `mac_key_hex`, or broad DACL)
+    ///   all fail closed with `auth_denied`.
+    #[cfg(windows)]
+    #[test]
+    fn windows_relay_fallback_restriction_vs_integrity_and_corrupt_credentials() {
+        use patmat::sys_windows::{apply_owner_only_dacl, verify_owner_only_path};
+
+        let sb = IsolatedDaemonSandbox::new();
+        let (mock_path, mock_state) = install_cross_platform_mock_herdr(&sb);
+
+        fs::write(
+            sb.config_dir.join("config.toml"),
+            "[relay]\nenabled = true\nallowed_hosts = [\"herdr\"]\n",
+        )
+        .unwrap();
+
+        let daemon_env = [
+            ("PATH", mock_path.as_str()),
+            ("MOCK_STATE", mock_state.as_str()),
+        ];
+        let (ok_start, start_doc) = sb.run_json(&["daemon", "start", "--json"], &daemon_env);
+        assert!(ok_start, "daemon start with relay enabled failed: {start_doc}");
+
+        let relay_desc = sb.state_dir.join("relay").join("relay.json");
+        assert!(relay_desc.is_file(), "expected relay/relay.json to exist");
+        verify_owner_only_path(&relay_desc, "relay")
+            .expect("relay/relay.json must have verified owner-only DACL");
+
+        // 1. Direct-IPC restriction: ordinary `presets` & `who` succeed over private file-relay;
+        //    management `manage who` fails closed with `auth_denied`.
+        let restricted_herdr_env = [
+            ("PATH", mock_path.as_str()),
+            ("MOCK_STATE", mock_state.as_str()),
+            ("HERDR_ENV", "1"),
+            ("HERDR_PANE_ID", "w1:p1"),
+            ("PATMAT_TEST_RESTRICT_DIRECT_IPC", "1"),
+        ];
+        let (ok_presets, presets_doc) =
+            sb.run_json(&["presets", "--json"], &restricted_herdr_env);
+        assert!(
+            ok_presets,
+            "ordinary presets under direct-IPC restriction must succeed via relay: {presets_doc}"
+        );
+        let (ok_who, who_doc) = sb.run_json(&["who", "--json"], &restricted_herdr_env);
+        assert!(
+            ok_who,
+            "ordinary who under direct-IPC restriction must succeed via relay: {who_doc}"
+        );
+
+        let (ok_mgmt, mgmt_doc) = sb.run_json(
+            &["manage", "who", "--json"],
+            &[("PATMAT_TEST_RESTRICT_DIRECT_IPC", "1")],
+        );
+        assert!(
+            !ok_mgmt,
+            "management command must refuse private file-relay: {mgmt_doc}"
+        );
+        assert_eq!(mgmt_doc["error"]["code"], "auth_denied");
+
+        // 2. Integrity attack: NTFS junction runtime dir inside folder named "Permission denied"
+        //    MUST fail closed and NEVER fall back to relay!
+        let decoy_parent = sb._tmp.path().join("Permission denied");
+        fs::create_dir_all(&decoy_parent).unwrap();
+        let junction_rt = decoy_parent.join("run");
+        let mklink = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                junction_rt.to_str().unwrap(),
+                sb.runtime_dir.to_str().unwrap(),
+            ])
+            .output()
+            .expect("spawn cmd mklink /J");
+        assert!(mklink.status.success(), "mklink /J failed");
+        let junction_sock = junction_rt.join("patmatd.sock");
+        let junction_sock_str = junction_sock.to_string_lossy().into_owned();
+        let (ok_junc, junc_doc) = sb.run_json(
+            &["presets", "--json"],
+            &[
+                ("PATH", mock_path.as_str()),
+                ("MOCK_STATE", mock_state.as_str()),
+                ("HERDR_ENV", "1"),
+                ("HERDR_PANE_ID", "w1:p1"),
+                ("PATMAT_SOCKET", junction_sock_str.as_str()),
+            ],
+        );
+        let _ = fs::remove_dir(&junction_rt);
+        assert!(
+            !ok_junc,
+            "junction runtime_dir must NEVER fall back to relay: {junc_doc}"
+        );
+        let junc_code = junc_doc["error"]["code"].as_str().unwrap_or("");
+        assert!(
+            junc_code == "auth_denied" || junc_code == "daemon_unavailable",
+            "expected integrity rejection for junction runtime_dir, got: {junc_doc}"
+        );
+
+        // 3. Integrity attack: unprotected / Everyone-readable runtime dir MUST fail closed
+        //    (`auth_denied`) and NEVER fall back to relay!
+        let open_rt = sb._tmp.path().join("open-dacl-rt");
+        fs::create_dir_all(&open_rt).unwrap();
+        let _ = Command::new("icacls")
+            .args([open_rt.to_str().unwrap(), "/grant", "*S-1-1-0:R"])
+            .output();
+        let open_sock = open_rt.join("patmatd.sock");
+        let open_sock_str = open_sock.to_string_lossy().into_owned();
+        let (ok_open, open_doc) = sb.run_json(
+            &["presets", "--json"],
+            &[
+                ("PATH", mock_path.as_str()),
+                ("MOCK_STATE", mock_state.as_str()),
+                ("HERDR_ENV", "1"),
+                ("HERDR_PANE_ID", "w1:p1"),
+                ("PATMAT_SOCKET", open_sock_str.as_str()),
+            ],
+        );
+        assert!(
+            !ok_open,
+            "unsafe DACL runtime_dir must NEVER fall back to relay: {open_doc}"
+        );
+        assert_eq!(open_doc["error"]["code"], "auth_denied");
+
+        // 4. Corrupt / tampered relay credentials fail closed (`auth_denied`):
+        let orig_relay_bytes = fs::read(&relay_desc).unwrap();
+
+        // 4a. Malformed JSON relay descriptor.
+        fs::write(&relay_desc, b"{not-valid-json").unwrap();
+        apply_owner_only_dacl(&relay_desc).unwrap();
+        let (ok_bad_json, bad_json_doc) =
+            sb.run_json(&["presets", "--json"], &restricted_herdr_env);
+        assert!(!ok_bad_json);
+        assert_eq!(bad_json_doc["error"]["code"], "auth_denied");
+
+        // 4b. Tampered `mac_key_hex` (valid 64-hex but wrong key -> constant-time HMAC mismatch).
+        let mut tampered_desc: Value = serde_json::from_slice(&orig_relay_bytes).unwrap();
+        let orig_key = tampered_desc["mac_key_hex"].as_str().unwrap().to_string();
+        let flipped_last = if orig_key.ends_with('0') { '1' } else { '0' };
+        let mut bad_key = orig_key[..orig_key.len() - 1].to_string();
+        bad_key.push(flipped_last);
+        tampered_desc["mac_key_hex"] = Value::String(bad_key);
+        fs::write(&relay_desc, serde_json::to_vec(&tampered_desc).unwrap()).unwrap();
+        apply_owner_only_dacl(&relay_desc).unwrap();
+        let (ok_bad_mac, bad_mac_doc) =
+            sb.run_json(&["presets", "--json"], &restricted_herdr_env);
+        assert!(
+            !ok_bad_mac,
+            "tampered relay mac_key_hex must fail closed: {bad_mac_doc}"
+        );
+        assert_eq!(bad_mac_doc["error"]["code"], "auth_denied");
+
+        // 4c. Broadened DACL on valid `relay/relay.json` fails closed (`auth_denied`).
+        fs::write(&relay_desc, &orig_relay_bytes).unwrap();
+        apply_owner_only_dacl(&relay_desc).unwrap();
+        let icacls_relay = Command::new("icacls")
+            .args([relay_desc.to_str().unwrap(), "/grant", "*S-1-1-0:R"])
+            .output();
+        if icacls_relay.is_ok_and(|out| out.status.success()) {
+            let (ok_wide, wide_doc) =
+                sb.run_json(&["presets", "--json"], &restricted_herdr_env);
+            assert!(
+                !ok_wide,
+                "Everyone-readable relay.json must fail closed: {wide_doc}"
+            );
+            assert_eq!(wide_doc["error"]["code"], "auth_denied");
+        }
+
+        // 4d. Restoring strict owner-only DACL on valid `relay.json` restores relay operation.
+        apply_owner_only_dacl(&relay_desc).unwrap();
+        let (ok_restored, restored_doc) =
+            sb.run_json(&["presets", "--json"], &restricted_herdr_env);
+        assert!(
+            ok_restored,
+            "restored owner-only relay.json must work again: {restored_doc}"
+        );
+    }
+
+    fn parse_http_response(raw: &[u8]) -> (u16, String, Value) {
+        let text = String::from_utf8_lossy(raw).into_owned();
+        let (head, body) = text
+            .split_once("\r\n\r\n")
+            .map_or((text.as_str(), ""), |(h, b)| (h, b));
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let parsed = serde_json::from_str(body).unwrap_or(Value::Null);
+        (status, text, parsed)
+    }
+
+    fn build_http_rpc_req(addr: &str, token: &str, body: &str) -> String {
+        format!(
+            "POST /rpc HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn http_rpc_post(addr: &str, token: &str, body: &str) -> (u16, String, Value) {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        let req = build_http_rpc_req(addr, token, body);
+        let mut stream = TcpStream::connect(addr).expect("connect loopback HTTP");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream.write_all(req.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut raw = Vec::new();
+        let _ = stream.read_to_end(&mut raw);
+        parse_http_response(&raw)
+    }
+
+    /// FIX-16 cross-platform (macOS + native Windows) loopback HTTP integration test:
+    /// 1. Slowloris header trickle is rejected with HTTP 408 near `HTTP_REQUEST_READ_DEADLINE` (5s).
+    /// 2. Saturating all 16 loopback HTTP slots causes the 17th HTTP request to return 503 `busy`,
+    ///    while direct local IPC (`daemon status`, `presets`) still succeeds cleanly, and dropping
+    ///    the 16 held sockets releases permits so HTTP recovers to 200 OK.
+    /// 3. Disconnecting a loopback HTTP `get_result(wait_seconds=30)` client releases `active_waiters`
+    ///    promptly via `PeerDisconnectProbe::TcpStream`.
+    #[test]
+    fn loopback_http_16_cap_slowloris_deadline_and_tcp_disconnect_release() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let sb = IsolatedDaemonSandbox::new();
+        let (mock_path, mock_state) = install_cross_platform_mock_herdr(&sb);
+        fs::write(
+            sb.config_dir.join("config.toml"),
+            "[network]\nenabled = true\nlisten = \"127.0.0.1:0\"\n",
+        )
+        .unwrap();
+
+        let daemon_env = [
+            ("PATH", mock_path.as_str()),
+            ("MOCK_STATE", mock_state.as_str()),
+        ];
+        let (ok_start, start_doc) = sb.run_json(&["daemon", "start", "--json"], &daemon_env);
+        assert!(ok_start, "daemon start with loopback HTTP failed: {start_doc}");
+
+        let addr = fs::read_to_string(sb.runtime_dir.join("loopback.addr"))
+            .unwrap()
+            .trim()
+            .to_string();
+        let token = fs::read_to_string(sb.runtime_dir.join("loopback.token"))
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let presets_body = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "presets",
+            "params": {
+                "caller": null,
+                "scope": "all",
+                "validate": false
+            }
+        }))
+        .unwrap();
+
+        // 1. Baseline HTTP 200 works cleanly.
+        let (st_ok, raw_ok, _) = http_rpc_post(&addr, &token, &presets_body);
+        assert_eq!(st_ok, 200, "baseline loopback HTTP presets failed: {raw_ok}");
+
+        // 2. Slowloris header trickle hits absolute read deadline (HTTP 408) in < 9s.
+        let addr_slow = addr.clone();
+        let slow_handle = thread::spawn(move || {
+            let mut writer = TcpStream::connect(&addr_slow).unwrap();
+            let mut reader = writer.try_clone().unwrap();
+            reader
+                .set_read_timeout(Some(Duration::from_secs(12)))
+                .unwrap();
+            let done = Arc::new(AtomicBool::new(false));
+            let done_r = Arc::clone(&done);
+            let t0 = Instant::now();
+            let r_t = thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = reader.read_to_end(&mut buf);
+                done_r.store(true, Ordering::SeqCst);
+                (buf, t0.elapsed())
+            });
+            let trickle = format!(
+                "POST /rpc HTTP/1.1\r\nHost: {addr_slow}\r\nX-Slow: {}",
+                "a".repeat(64)
+            );
+            for &b in trickle.as_bytes() {
+                if done.load(Ordering::SeqCst) || writer.write_all(&[b]).is_err() {
+                    break;
+                }
+                let _ = writer.flush();
+                thread::sleep(Duration::from_millis(350));
+            }
+            let (raw, elapsed) = r_t.join().unwrap();
+            (parse_http_response(&raw), elapsed)
+        });
+        let ((st_slow, raw_slow, _), slow_elapsed) = slow_handle.join().unwrap();
+        assert_eq!(
+            st_slow, 408,
+            "slowloris headers must be rejected with HTTP 408, got: {raw_slow}"
+        );
+        assert!(
+            slow_elapsed < Duration::from_secs(9),
+            "slowloris headers must terminate near 5s deadline, took {slow_elapsed:?}"
+        );
+
+        // 3. Saturate all 16 loopback HTTP slots -> 17th returns 503 busy while direct IPC succeeds.
+        let partial_head = format!("POST /rpc HTTP/1.1\r\nHost: {addr}\r\n");
+        let mut held_streams = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let mut s = TcpStream::connect(&addr).unwrap();
+            s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.write_all(partial_head.as_bytes()).unwrap();
+            s.flush().unwrap();
+            held_streams.push(s);
+        }
+        // Poll briefly until the accept loop has admitted all 16 partial-header connections and
+        // rejects a 17th with HTTP 503 `busy`.
+        let cap_deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_503 = false;
+        let mut last_17 = (0u16, String::new(), Value::Null);
+        while Instant::now() < cap_deadline {
+            last_17 = http_rpc_post(&addr, &token, &presets_body);
+            if last_17.0 == 503 {
+                saw_503 = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            saw_503,
+            "17th HTTP connection beyond cap 16 must return 503 busy, got: {} {}",
+            last_17.0, last_17.1
+        );
+        assert_eq!(last_17.2["error"]["data"]["code"], "busy");
+
+        // While all 16 HTTP slots are saturated, direct local IPC MUST still succeed cleanly.
+        let (ok_ipc_st, ipc_st_doc) = sb.run_json(&["daemon", "status", "--json"], &[]);
+        assert!(ok_ipc_st, "direct IPC status must succeed while HTTP is saturated: {ipc_st_doc}");
+        let (ok_ipc_pr, ipc_pr_doc) = sb.run_json(&["presets", "--json"], &[]);
+        assert!(ok_ipc_pr, "direct IPC presets must succeed while HTTP is saturated: {ipc_pr_doc}");
+
+        // Drop all 16 held streams -> HTTP permits release and 200 OK recovers cleanly.
+        drop(held_streams);
+        let mut recovered = false;
+        let rec_deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < rec_deadline {
+            let (st, _, _) = http_rpc_post(&addr, &token, &presets_body);
+            if st == 200 {
+                recovered = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            recovered,
+            "HTTP must recover to 200 OK after saturated connections close"
+        );
+
+        // 4. Real `PeerDisconnectProbe::TcpStream` waiter release on client TCP close.
+        let p1_env = [
+            ("PATH", mock_path.as_str()),
+            ("MOCK_STATE", mock_state.as_str()),
+            ("HERDR_ENV", "1"),
+            ("HERDR_PANE_ID", "w1:p1"),
+        ];
+        let (ok_ask, ask_doc) = sb.run_json_with_stdin(
+            &["ask", "db", "-s", "Fix16TcpWait", "--json"],
+            &p1_env,
+            Some("Hold waiter until HTTP TCP disconnect"),
+        );
+        assert!(ok_ask, "ask db failed: {ask_doc}");
+        let ask_id = ask_doc["data"]["id"].as_str().unwrap().to_string();
+
+        let wait_body = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "get_result",
+            "params": {
+                "operation_id": null,
+                "caller": {
+                    "host": "herdr",
+                    "pane_id": "w1:p1",
+                    "socket_path": null,
+                    "hc_terminal_socket": null,
+                    "hc_scope": null,
+                    "thread_id": null,
+                    "cwd": null,
+                    "pid": null
+                },
+                "args": {
+                    "id": ask_id,
+                    "wait_seconds": 30
+                }
+            }
+        }))
+        .unwrap();
+        let wait_req = build_http_rpc_req(&addr, &token, &wait_body);
+        let mut wait_stream = TcpStream::connect(&addr).unwrap();
+        wait_stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        wait_stream.write_all(wait_req.as_bytes()).unwrap();
+        wait_stream.flush().unwrap();
+
+        let wait_for_waiters = |expected: u64, timeout: Duration| -> bool {
+            let deadline = Instant::now() + timeout;
+            while Instant::now() < deadline {
+                let (ok, st) = sb.run_json(&["daemon", "status", "--json"], &[]);
+                if ok && st["data"]["active_waiters"].as_u64() == Some(expected) {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(30));
+            }
+            false
+        };
+        assert!(
+            wait_for_waiters(1, Duration::from_secs(5)),
+            "loopback HTTP get_result(wait_seconds=30) must register active_waiters == 1"
+        );
+
+        drop(wait_stream);
+        assert!(
+            wait_for_waiters(0, Duration::from_secs(5)),
+            "closing loopback HTTP client socket must release active_waiters via PeerDisconnectProbe::TcpStream"
+        );
     }
 }
