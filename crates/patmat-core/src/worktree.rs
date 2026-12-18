@@ -90,9 +90,10 @@ pub struct WorktreeConflict {
     pub peer: ActiveWritePeer,
 }
 
-/// Lexically normalize an absolute POSIX path without touching the filesystem:
-/// rejects empty strings, NUL bytes, and relative paths; resolves `.`, `..`, repeated slashes,
-/// and strips trailing slashes except for `/`.
+/// Lexically normalize an absolute path without touching the filesystem:
+/// rejects empty strings, NUL bytes, and relative paths; resolves `.`, `..`, repeated separators,
+/// and strips trailing separators except for filesystem roots (`/` on Unix, drive roots like
+/// `C:\` or UNC share roots like `\\server\share\` on Windows).
 pub fn normalize_lexical_path(raw: &str) -> Result<String, PatmatError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
@@ -137,12 +138,25 @@ fn lexical_normalize_buf(path: &Path) -> PathBuf {
 
 fn path_buf_to_clean_string(path: &Path) -> String {
     let s = path.to_string_lossy();
-    if s.len() > 1 {
-        s.trim_end_matches('/').to_string()
-    } else if s.is_empty() {
-        "/".to_string()
-    } else {
-        s.into_owned()
+    #[cfg(windows)]
+    {
+        let is_root_only = path
+            .components()
+            .all(|c| matches!(c, Component::Prefix(_) | Component::RootDir));
+        if is_root_only {
+            return s.into_owned();
+        }
+        s.trim_end_matches(['/', '\\']).to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        if s.len() > 1 {
+            s.trim_end_matches('/').to_string()
+        } else if s.is_empty() {
+            "/".to_string()
+        } else {
+            s.into_owned()
+        }
     }
 }
 
@@ -453,22 +467,54 @@ fn classify_flag_value_pair(
 
 /// Detect whether two normalized absolute root paths overlap (exact match or parent/child
 /// ancestor relationship). Uses strict path-component comparison so `/tmp/app` NEVER matches
-/// `/tmp/app2`.
+/// `/tmp/app2` and `C:\app` NEVER matches `C:\app2`.
 pub fn detect_root_overlap(root_a: &str, root_b: &str) -> Option<WorktreeOverlapKind> {
     let norm_a = normalize_lexical_path(root_a).ok()?;
     let norm_b = normalize_lexical_path(root_b).ok()?;
-    if norm_a == norm_b {
+    let segs_a = normalized_overlap_components(&norm_a);
+    let segs_b = normalized_overlap_components(&norm_b);
+    if segs_a == segs_b {
         return Some(WorktreeOverlapKind::SameWorktree);
     }
-    let segs_a: Vec<&str> = norm_a.split('/').filter(|s| !s.is_empty()).collect();
-    let segs_b: Vec<&str> = norm_b.split('/').filter(|s| !s.is_empty()).collect();
     if is_strict_segment_prefix(&segs_a, &segs_b) || is_strict_segment_prefix(&segs_b, &segs_a) {
         return Some(WorktreeOverlapKind::NestedDirectory);
     }
     None
 }
 
-fn is_strict_segment_prefix(shorter: &[&str], longer: &[&str]) -> bool {
+fn normalized_overlap_components(norm: &str) -> Vec<String> {
+    Path::new(norm)
+        .components()
+        .map(|comp| {
+            let raw = match comp {
+                Component::Prefix(p) => p.as_os_str().to_string_lossy().into_owned(),
+                Component::RootDir => {
+                    #[cfg(windows)]
+                    {
+                        "\\".to_string()
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        "/".to_string()
+                    }
+                }
+                Component::CurDir => ".".to_string(),
+                Component::ParentDir => "..".to_string(),
+                Component::Normal(seg) => seg.to_string_lossy().into_owned(),
+            };
+            #[cfg(windows)]
+            {
+                raw.to_ascii_lowercase()
+            }
+            #[cfg(not(windows))]
+            {
+                raw
+            }
+        })
+        .collect()
+}
+
+fn is_strict_segment_prefix(shorter: &[String], longer: &[String]) -> bool {
     shorter.len() < longer.len() && longer[..shorter.len()] == *shorter
 }
 
@@ -576,12 +622,51 @@ mod tests {
 
     #[test]
     fn normalizes_lexical_paths_and_rejects_invalid_inputs() {
-        assert_eq!(
-            normalize_lexical_path("/tmp/repo/a/../b/./").unwrap(),
-            "/tmp/repo/b"
-        );
-        assert_eq!(normalize_lexical_path("/").unwrap(), "/");
-        assert_eq!(normalize_lexical_path("///a//b///").unwrap(), "/a/b");
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                normalize_lexical_path("/tmp/repo/a/../b/./").unwrap(),
+                "/tmp/repo/b"
+            );
+            assert_eq!(normalize_lexical_path("/").unwrap(), "/");
+            assert_eq!(normalize_lexical_path("///a//b///").unwrap(), "/a/b");
+            assert_eq!(
+                normalize_lexical_path("/tmp/bad\0path").unwrap_err().code,
+                ErrorCode::InvalidArgument
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                normalize_lexical_path(r"C:\tmp\repo\a\..\b\.\").unwrap(),
+                r"C:\tmp\repo\b"
+            );
+            assert_eq!(normalize_lexical_path(r"C:\").unwrap(), r"C:\");
+            assert_eq!(normalize_lexical_path("C:///a//b///").unwrap(), r"C:\a\b");
+            assert_eq!(normalize_lexical_path(r"C:\..\a").unwrap(), r"C:\a");
+            assert_eq!(
+                normalize_lexical_path(r"\\server\share\repo\a\..\b\").unwrap(),
+                r"\\server\share\repo\b"
+            );
+            assert_eq!(
+                normalize_lexical_path(r"\\server\share\").unwrap(),
+                r"\\server\share\"
+            );
+            assert_eq!(
+                normalize_lexical_path(r"\root-relative").unwrap_err().code,
+                ErrorCode::InvalidArgument
+            );
+            assert_eq!(
+                normalize_lexical_path("C:drive-relative").unwrap_err().code,
+                ErrorCode::InvalidArgument
+            );
+            assert_eq!(
+                normalize_lexical_path("C:\\tmp\\bad\0path")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::InvalidArgument
+            );
+        }
         assert_eq!(
             normalize_lexical_path("").unwrap_err().code,
             ErrorCode::InvalidArgument
@@ -590,30 +675,57 @@ mod tests {
             normalize_lexical_path("relative/path").unwrap_err().code,
             ErrorCode::InvalidArgument
         );
-        assert_eq!(
-            normalize_lexical_path("/tmp/bad\0path").unwrap_err().code,
-            ErrorCode::InvalidArgument
-        );
     }
 
     #[test]
     fn resolves_main_worktree_subdirs_linked_worktree_and_non_git() {
+        #[cfg(not(windows))]
+        let (tmp_prefix, real_prefix, repo_root, wt2_root, wt2_gitdir_line, sub_a_in, sub_b_in, wt2_in, plain_in, plain_out) = (
+            "/tmp",
+            "/private/tmp",
+            "/private/tmp/repo",
+            "/private/tmp/repo-wt2",
+            "gitdir: /private/tmp/repo/.git/worktrees/repo-wt2\n",
+            "/tmp/repo/crates/a",
+            "/private/tmp/repo/crates/b",
+            "/tmp/repo-wt2/src",
+            "/tmp/plain/sub",
+            "/private/tmp/plain/sub",
+        );
+        #[cfg(windows)]
+        let (tmp_prefix, real_prefix, repo_root, wt2_root, wt2_gitdir_line, sub_a_in, sub_b_in, wt2_in, plain_in, plain_out) = (
+            r"C:\tmp",
+            r"C:\real\tmp",
+            r"C:\real\tmp\repo",
+            r"C:\real\tmp\repo-wt2",
+            "gitdir: C:\\real\\tmp\\repo\\.git\\worktrees\\repo-wt2\n",
+            r"C:\tmp\repo\crates\a",
+            r"C:\real\tmp\repo\crates\b",
+            r"C:\tmp\repo-wt2\src",
+            r"C:\tmp\plain\sub",
+            r"C:\real\tmp\plain\sub",
+        );
+
         let mut fs_map: HashMap<PathBuf, GitPathProbe> = HashMap::new();
-        // Main repo at `/private/tmp/repo`
-        fs_map.insert(PathBuf::from("/private/tmp/repo/.git"), GitPathProbe::Dir);
-        // Linked worktree at `/private/tmp/repo-wt2` pointing into main repo's worktrees dir
+        // Main repo at `repo_root`
+        fs_map.insert(Path::new(repo_root).join(".git"), GitPathProbe::Dir);
+        // Linked worktree at `wt2_root` pointing into main repo's worktrees dir
         fs_map.insert(
-            PathBuf::from("/private/tmp/repo-wt2/.git"),
-            GitPathProbe::File("gitdir: /private/tmp/repo/.git/worktrees/repo-wt2\n".into()),
+            Path::new(wt2_root).join(".git"),
+            GitPathProbe::File(wt2_gitdir_line.into()),
         );
         fs_map.insert(
-            PathBuf::from("/private/tmp/repo/.git/worktrees/repo-wt2/commondir"),
+            Path::new(repo_root)
+                .join(".git")
+                .join("worktrees")
+                .join("repo-wt2")
+                .join("commondir"),
             GitPathProbe::File("../..\n".into()),
         );
 
         let mut canon = |p: &Path| -> PathBuf {
-            if let Ok(rest) = p.strip_prefix("/tmp") {
-                Path::new("/private/tmp").join(rest)
+            if let Ok(rest) = p.strip_prefix(tmp_prefix) {
+                Path::new(real_prefix).join(rest)
             } else {
                 p.to_path_buf()
             }
@@ -621,56 +733,89 @@ mod tests {
         let mut probe =
             |p: &Path| -> GitPathProbe { fs_map.get(p).cloned().unwrap_or(GitPathProbe::NotFound) };
 
-        // Two different subdirs (one via `/tmp` symlink) resolve to the EXACT same worktree root!
-        let sub_a =
-            resolve_worktree_identity("/tmp/repo/crates/a", &mut canon, &mut probe).unwrap();
-        let sub_b = resolve_worktree_identity("/private/tmp/repo/crates/b", &mut canon, &mut probe)
-            .unwrap();
+        // Two different subdirs (one via alias/symlink prefix) resolve to the EXACT same worktree root!
+        let sub_a = resolve_worktree_identity(sub_a_in, &mut canon, &mut probe).unwrap();
+        let sub_b = resolve_worktree_identity(sub_b_in, &mut canon, &mut probe).unwrap();
         assert!(sub_a.is_git_worktree);
-        assert_eq!(sub_a.worktree_root, "/private/tmp/repo");
-        assert_eq!(sub_a.project_root, "/private/tmp/repo");
+        assert_eq!(sub_a.worktree_root, repo_root);
+        assert_eq!(sub_a.project_root, repo_root);
         assert_eq!(sub_a.worktree_root, sub_b.worktree_root);
         assert_ne!(sub_a.normalized_cwd, sub_b.normalized_cwd);
 
         // Linked worktree has same `project_root`, DISTINCT `worktree_root`!
-        let wt2 = resolve_worktree_identity("/tmp/repo-wt2/src", &mut canon, &mut probe).unwrap();
+        let wt2 = resolve_worktree_identity(wt2_in, &mut canon, &mut probe).unwrap();
         assert!(wt2.is_git_worktree);
-        assert_eq!(wt2.project_root, "/private/tmp/repo");
-        assert_eq!(wt2.worktree_root, "/private/tmp/repo-wt2");
+        assert_eq!(wt2.project_root, repo_root);
+        assert_eq!(wt2.worktree_root, wt2_root);
         assert_eq!(
             detect_root_overlap(&sub_a.worktree_root, &wt2.worktree_root),
             None
         );
 
         // Non-git directory keeps its own normalized path.
-        let plain = resolve_worktree_identity("/tmp/plain/sub", &mut canon, &mut probe).unwrap();
+        let plain = resolve_worktree_identity(plain_in, &mut canon, &mut probe).unwrap();
         assert!(!plain.is_git_worktree);
-        assert_eq!(plain.worktree_root, "/private/tmp/plain/sub");
+        assert_eq!(plain.worktree_root, plain_out);
     }
 
     #[test]
     fn overlap_detection_handles_same_nested_and_prefix_traps() {
-        assert_eq!(
-            detect_root_overlap("/private/tmp/repo", "/private/tmp/repo/"),
-            Some(WorktreeOverlapKind::SameWorktree)
-        );
-        assert_eq!(
-            detect_root_overlap("/private/tmp/ws", "/private/tmp/ws/sub/a"),
-            Some(WorktreeOverlapKind::NestedDirectory)
-        );
-        assert_eq!(
-            detect_root_overlap("/private/tmp/ws/sub/a", "/private/tmp/ws"),
-            Some(WorktreeOverlapKind::NestedDirectory)
-        );
-        // Shared string prefix MUST NOT false-positive!
-        assert_eq!(
-            detect_root_overlap("/private/tmp/app", "/private/tmp/app2"),
-            None
-        );
-        assert_eq!(
-            detect_root_overlap("/private/tmp/repo", "/private/tmp/repo-wt2"),
-            None
-        );
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                detect_root_overlap("/private/tmp/repo", "/private/tmp/repo/"),
+                Some(WorktreeOverlapKind::SameWorktree)
+            );
+            assert_eq!(
+                detect_root_overlap("/private/tmp/ws", "/private/tmp/ws/sub/a"),
+                Some(WorktreeOverlapKind::NestedDirectory)
+            );
+            assert_eq!(
+                detect_root_overlap("/private/tmp/ws/sub/a", "/private/tmp/ws"),
+                Some(WorktreeOverlapKind::NestedDirectory)
+            );
+            // Shared string prefix MUST NOT false-positive!
+            assert_eq!(
+                detect_root_overlap("/private/tmp/app", "/private/tmp/app2"),
+                None
+            );
+            assert_eq!(
+                detect_root_overlap("/private/tmp/repo", "/private/tmp/repo-wt2"),
+                None
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                detect_root_overlap(r"C:\real\tmp\repo", r"c:\real\tmp\repo\"),
+                Some(WorktreeOverlapKind::SameWorktree)
+            );
+            assert_eq!(
+                detect_root_overlap(r"C:\real\tmp\ws", r"C:\real\tmp\ws\sub\a"),
+                Some(WorktreeOverlapKind::NestedDirectory)
+            );
+            assert_eq!(
+                detect_root_overlap(r"C:\real\tmp\ws\sub\a", r"C:\real\tmp\ws"),
+                Some(WorktreeOverlapKind::NestedDirectory)
+            );
+            assert_eq!(
+                detect_root_overlap(r"\\server\share\ws", r"\\server\share\ws\sub"),
+                Some(WorktreeOverlapKind::NestedDirectory)
+            );
+            // Shared string prefix, different drives, or different UNC shares MUST NOT false-positive!
+            assert_eq!(
+                detect_root_overlap(r"C:\real\tmp\app", r"C:\real\tmp\app2"),
+                None
+            );
+            assert_eq!(
+                detect_root_overlap(r"C:\real\tmp\repo", r"D:\real\tmp\repo"),
+                None
+            );
+            assert_eq!(
+                detect_root_overlap(r"\\server\share\ws", r"\\server\other\ws"),
+                None
+            );
+        }
     }
 
     #[test]
@@ -709,6 +854,11 @@ mod tests {
             TaskWriteMode::Write
         );
 
+        #[cfg(not(windows))]
+        let (myrepo, myrepo_sub) = ("/private/tmp/myrepo", "/private/tmp/myrepo/crates/sub");
+        #[cfg(windows)]
+        let (myrepo, myrepo_sub) = (r"C:\real\tmp\myrepo", r"C:\real\tmp\myrepo\crates\sub");
+
         let peers = vec![ActiveWritePeer {
             reservation_id: "res_11111111111111111111111111111111".into(),
             state: "active".into(),
@@ -716,31 +866,27 @@ mod tests {
             pane_id: Some("w1:p2".into()),
             child_instance_id: Some("i_child1".into()),
             parent_instance_id: "i_parent1".into(),
-            worktree_root: "/private/tmp/myrepo".into(),
+            worktree_root: myrepo.into(),
         }];
 
         // Read-only review task in same worktree produces ZERO conflicts.
-        assert!(
-            detect_worktree_conflicts("/private/tmp/myrepo", TaskWriteMode::ReadOnly, &peers)
-                .is_empty()
-        );
+        assert!(detect_worktree_conflicts(myrepo, TaskWriteMode::ReadOnly, &peers).is_empty());
 
         // Write task in same worktree produces conflict & actionable `--cwd <worktree>` warning.
-        let conflicts =
-            detect_worktree_conflicts("/private/tmp/myrepo", TaskWriteMode::Write, &peers);
+        let conflicts = detect_worktree_conflicts(myrepo, TaskWriteMode::Write, &peers);
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0].overlap_kind, WorktreeOverlapKind::SameWorktree);
 
         let target = WorktreeIdentity {
-            normalized_cwd: "/private/tmp/myrepo/crates/sub".into(),
-            project_root: "/private/tmp/myrepo".into(),
-            worktree_root: "/private/tmp/myrepo".into(),
+            normalized_cwd: myrepo_sub.into(),
+            project_root: myrepo.into(),
+            worktree_root: myrepo.into(),
             is_git_worktree: true,
         };
         let warn =
             format_worktree_conflict_warning(&target, &conflicts, "codex", Some("implement"))
                 .unwrap();
-        assert!(warn.contains("/private/tmp/myrepo"));
+        assert!(warn.contains(myrepo));
         assert!(warn.contains("--cwd <worktree>"));
         assert!(warn.contains("--cwd ../myrepo-wt"));
         assert!(warn.contains("does not automatically create or delete git worktrees"));

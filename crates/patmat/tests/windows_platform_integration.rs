@@ -1431,6 +1431,270 @@ fn windows_installer_and_ci_artifacts_static_contract_checks() {
 }
 
 // =============================================================================
+// 6b. Windows File Identity, Reparse-Point Rejection, DACL & Constant-Time Auth
+// =============================================================================
+
+#[test]
+fn windows_file_identity_contract_and_constant_time_credential_compare() {
+    use patmat_core::transport::constant_time_eq_bytes;
+    use patmat_core::windows_file_identity::{
+        WIN32_FILE_ATTRIBUTE_DIRECTORY, WIN32_FILE_ATTRIBUTE_REPARSE_POINT, WIN32_FILE_TYPE_DISK,
+        WIN32_FULL_SHARE_MODE, WIN32_INSPECT_OPEN_FLAGS, WindowsFileIdKind, WindowsFileIdentity,
+        WindowsIdentityError, WindowsObjectKind, is_file_id_info_fallback_error,
+        validate_windows_handle_attributes, verify_identity_matches,
+    };
+
+    // 1. Open/share flags cover full rename-safe sharing and backup+no-reparse inspection.
+    assert_eq!(WIN32_FULL_SHARE_MODE, 0x0000_0007);
+    assert_eq!(WIN32_INSPECT_OPEN_FLAGS, 0x0220_0000);
+
+    // 2. Identity constructors reject all-zero IDs and distinguish 128-bit vs 64-bit sources.
+    assert_eq!(WindowsFileIdentity::from_file_id_128(0, [0u8; 16]), None);
+    assert_eq!(WindowsFileIdentity::from_file_index_64(0, 0, 0), None);
+    let id128 = WindowsFileIdentity::from_file_id_128(
+        0x1122_3344_5566_7788,
+        [9, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
+    )
+    .unwrap();
+    let id64 = WindowsFileIdentity::from_file_index_64(0x5566_7788, 0, 9).unwrap();
+    assert_eq!(id128.kind, WindowsFileIdKind::FileId128);
+    assert_eq!(id64.kind, WindowsFileIdKind::FileIndex64);
+    assert!(verify_identity_matches(id128, id128).is_ok());
+    assert!(matches!(
+        verify_identity_matches(id128, id64),
+        Err(WindowsIdentityError::IdentityMismatch { .. })
+    ));
+
+    // 3. Attribute & handle type validator rejects reparse points, kind mismatches, and devices.
+    assert!(
+        validate_windows_handle_attributes(
+            WindowsObjectKind::Directory,
+            WIN32_FILE_ATTRIBUTE_DIRECTORY,
+            WIN32_FILE_TYPE_DISK,
+        )
+        .is_ok()
+    );
+    assert!(matches!(
+        validate_windows_handle_attributes(
+            WindowsObjectKind::Directory,
+            WIN32_FILE_ATTRIBUTE_DIRECTORY | WIN32_FILE_ATTRIBUTE_REPARSE_POINT,
+            WIN32_FILE_TYPE_DISK,
+        ),
+        Err(WindowsIdentityError::ReparsePoint)
+    ));
+    assert!(matches!(
+        validate_windows_handle_attributes(
+            WindowsObjectKind::RegularFile,
+            WIN32_FILE_ATTRIBUTE_REPARSE_POINT,
+            WIN32_FILE_TYPE_DISK,
+        ),
+        Err(WindowsIdentityError::ReparsePoint)
+    ));
+    assert!(matches!(
+        validate_windows_handle_attributes(
+            WindowsObjectKind::RegularFile,
+            WIN32_FILE_ATTRIBUTE_DIRECTORY,
+            WIN32_FILE_TYPE_DISK,
+        ),
+        Err(WindowsIdentityError::WrongObjectKind { .. })
+    ));
+    assert!(matches!(
+        validate_windows_handle_attributes(WindowsObjectKind::RegularFile, 0x80, 0x0003),
+        Err(WindowsIdentityError::WrongObjectKind { .. })
+    ));
+
+    // 4. FileIdInfo fallback only permits unsupported-API error codes, never AccessDenied.
+    assert!(is_file_id_info_fallback_error(1));
+    assert!(is_file_id_info_fallback_error(50));
+    assert!(is_file_id_info_fallback_error(87));
+    assert!(!is_file_id_info_fallback_error(5));
+    assert!(!is_file_id_info_fallback_error(32));
+
+    // 5. Constant-time credential equality check behaves accurately across byte differences.
+    let cred_a = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let cred_a2 = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let cred_b = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab";
+    assert!(constant_time_eq_bytes(cred_a, cred_a2));
+    assert!(!constant_time_eq_bytes(cred_a, cred_b));
+    assert!(!constant_time_eq_bytes(cred_a, &cred_a[..63]));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_native_identity_junction_store_reconcile_and_dacl_fail_closed() {
+    use patmat::sys_windows::{
+        apply_owner_only_dacl, create_private_dir_new_windows, create_private_file_new_windows,
+        verify_owner_only_path,
+    };
+    use patmat_core::windows_file_identity::{
+        WindowsIdentityError, inspect_dir_identity, inspect_file_handle_identity,
+        inspect_regular_file_identity, open_regular_file_no_reparse,
+        remove_empty_dir_if_identity_matches, remove_regular_file_if_identity_matches,
+        verify_dir_identity, verify_regular_file_identity,
+    };
+
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Directory & file identity stay stable across child rename (even when dir mtime changes),
+    //    and fail closed on replacement or NTFS junction.
+    let creds_dir = tmp.path().join("creds");
+    fs::create_dir(&creds_dir).unwrap();
+    let dir_info = inspect_dir_identity(&creds_dir).unwrap();
+
+    let tok = creds_dir.join("claude-desktop.token");
+    let prev = creds_dir.join(".claude-desktop.prev");
+    fs::write(&tok, "1111111111111111111111111111111111111111111111111111111111111111\n")
+        .unwrap();
+    let tok_info = inspect_regular_file_identity(&tok).unwrap();
+
+    fs::rename(&tok, &prev).unwrap();
+    verify_dir_identity(&creds_dir, dir_info.identity)
+        .expect("normal child rename must preserve directory identity");
+    verify_regular_file_identity(&prev, tok_info.identity)
+        .expect("same-directory rename must preserve regular file identity");
+
+    // Replacing backup file changes identity and blocks handle-pinned unlink.
+    let kept_old = tmp.path().join("kept-old-backup");
+    fs::rename(&prev, &kept_old).unwrap();
+    fs::write(&prev, "DECOY_BACKUP").unwrap();
+    assert!(matches!(
+        verify_regular_file_identity(&prev, tok_info.identity),
+        Err(WindowsIdentityError::IdentityMismatch { .. })
+    ));
+    assert!(matches!(
+        remove_regular_file_if_identity_matches(&prev, Some(tok_info.identity)),
+        Err(WindowsIdentityError::IdentityMismatch { .. })
+    ));
+    assert_eq!(fs::read_to_string(&prev).unwrap(), "DECOY_BACKUP");
+
+    // NTFS directory junction (unprivileged `mklink /J`) must be rejected as ReparsePoint.
+    let victim_dir = tmp.path().join("victim-dir");
+    fs::create_dir(&victim_dir).unwrap();
+    let victim_tok = victim_dir.join("claude-desktop.token");
+    fs::write(&victim_tok, "VICTIM_TOKEN_KEEP\n").unwrap();
+    let junction = tmp.path().join("junction-creds");
+    let mklink = Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            junction.to_str().unwrap(),
+            victim_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn cmd mklink /J");
+    assert!(
+        mklink.status.success(),
+        "mklink /J failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&mklink.stdout),
+        String::from_utf8_lossy(&mklink.stderr)
+    );
+    assert!(matches!(
+        inspect_dir_identity(&junction),
+        Err(WindowsIdentityError::ReparsePoint)
+    ));
+    assert!(matches!(
+        inspect_regular_file_identity(&junction),
+        Err(WindowsIdentityError::ReparsePoint)
+    ));
+    assert!(matches!(
+        open_regular_file_no_reparse(&junction),
+        Err(WindowsIdentityError::ReparsePoint)
+    ));
+    assert!(matches!(
+        remove_empty_dir_if_identity_matches(&junction, dir_info.identity),
+        Err(WindowsIdentityError::ReparsePoint)
+    ));
+    assert!(
+        verify_owner_only_path(&junction, "auth").is_err(),
+        "verify_owner_only_path must reject NTFS junction"
+    );
+
+    // 2. Store credential reconciliation works natively on Windows and refuses junctions.
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let tok_active = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let tok_stale = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let hash_active = patmat_store::sha256_bytes(tok_active.as_bytes());
+    {
+        let mut store = patmat_store::Store::open(&state_dir, 1_000).unwrap();
+        store
+            .upsert_management_client(
+                "claude-desktop",
+                "desktop",
+                "Claude Desktop",
+                r#"{"version":2}"#,
+                &hash_active,
+                1_000,
+            )
+            .unwrap();
+        let junction_err = store
+            .reconcile_management_credentials(&junction)
+            .expect_err("store reconcile must refuse junction credentials_dir");
+        assert_eq!(junction_err.code, ErrorCode::StoreFailure);
+        assert_eq!(
+            fs::read_to_string(&victim_tok).unwrap(),
+            "VICTIM_TOKEN_KEEP\n"
+        );
+    }
+    let state_creds = state_dir.join("credentials");
+    fs::create_dir_all(&state_creds).unwrap();
+    fs::write(
+        state_creds.join("claude-desktop.token"),
+        format!("{tok_stale}\n"),
+    )
+    .unwrap();
+    fs::write(
+        state_creds.join(".claude-desktop.prev"),
+        format!("{tok_active}\n"),
+    )
+    .unwrap();
+    fs::write(
+        state_creds.join(".claude-desktop.stray.tmp"),
+        format!("{tok_stale}\n"),
+    )
+    .unwrap();
+    {
+        let _store = patmat_store::Store::open(&state_dir, 2_000).unwrap();
+    }
+    assert_eq!(
+        fs::read_to_string(state_creds.join("claude-desktop.token"))
+            .unwrap()
+            .trim(),
+        tok_active
+    );
+    assert!(!state_creds.join(".claude-desktop.prev").exists());
+    assert!(!state_creds.join(".claude-desktop.stray.tmp").exists());
+
+    // 3. Private dir & file creation enforces verified owner-only DACL, and broadened ACL fails closed.
+    let priv_dir = tmp.path().join("private-dir");
+    create_private_dir_new_windows(&priv_dir).unwrap();
+    apply_owner_only_dacl(&priv_dir).unwrap();
+    verify_owner_only_path(&priv_dir, "install").unwrap();
+
+    let priv_file = priv_dir.join("secret.tmp");
+    let file = create_private_file_new_windows(&priv_file).unwrap();
+    let handle_info = inspect_file_handle_identity(&file).unwrap();
+    apply_owner_only_dacl(&priv_file).unwrap();
+    verify_owner_only_path(&priv_file, "install").unwrap();
+    verify_regular_file_identity(&priv_file, handle_info.identity).unwrap();
+    drop(file);
+
+    let icacls = Command::new("icacls")
+        .args([priv_file.to_str().unwrap(), "/grant", "*S-1-1-0:R"])
+        .output();
+    if let Ok(out) = icacls {
+        if out.status.success() {
+            let audit_err = verify_owner_only_path(&priv_file, "install")
+                .expect_err("Everyone-readable private file must fail DACL verification");
+            assert_eq!(audit_err.code, ErrorCode::AuthDenied);
+        }
+    }
+
+    let _ = fs::remove_dir(&junction);
+}
+
+// =============================================================================
 // 7. Sandboxed Compiled `patmat-rs` End-to-End Lifecycle & Management Tests
 // =============================================================================
 
