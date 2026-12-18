@@ -31,7 +31,8 @@
 //!    peer disconnect probe (`NoData` / `ReadableBytes` / `CleanEof` / `ConnectionReset`) (FIX-16).
 //! 9. Native Windows multi-drive/spaced/non-ASCII/case-insensitive `PATH` discovery, live vs exited
 //!    process `WaitForSingleObject(handle, 0)` checks, isolated host & `dsh-bridge` child env,
-//!    and `patmat.cmd` missing `PATMAT_BIN` exit-4 launcher verification (FIX-04, FIX-17).
+//!    `patmat.cmd` missing `PATMAT_BIN` exit-4 launcher verification, and FIX-21/24/25/28 native
+//!    Windows security regression suites (FIX-04, FIX-17, FIX-30).
 //! 10. Sandboxed compiled `patmat-rs` lifecycle, install-layer (hostless, skill copy, login item,
 //!     shared-config desktop pre-pairing block), loopback HTTP 16-cap/deadline/disconnect, and
 //!     Windows relay restriction vs integrity/corrupt-credential tests (`feature = "test-support"`).
@@ -1431,12 +1432,30 @@ fn windows_installer_and_ci_artifacts_static_contract_checks() {
         );
     }
 
-    // 4. Dedicated Windows x64 CI workflow contract (FIX-04.6 & §1.4 F).
+    // 4. Dedicated Windows x64 CI workflow contract (FIX-04.6, §1.4 F, & FIX-30).
     let ci_yml = fs::read_to_string(root.join(".github/workflows/windows-x64.yml")).unwrap();
     for required_token in [
         "windows-latest",
         "x86_64-pc-windows-msvc",
+        "rustup toolchain install 1.85.0",
+        "rustc +1.85.0 --version",
+        "cargo +1.85.0 --version",
         "cargo clippy --workspace --lib --bins --locked -- -D warnings",
+        "cargo clippy --workspace --lib --bins --all-features --locked -- -D warnings",
+        "cargo clippy --package patmat --test windows_platform_integration --locked -- -D warnings",
+        "cargo clippy --package patmat --test windows_platform_integration --features test-support --locked -- -D warnings",
+        "cargo +1.85.0 check --workspace --lib --bins --locked",
+        "cargo +1.85.0 check --workspace --lib --bins --all-features --locked",
+        "cargo +1.85.0 check --package patmat --test windows_platform_integration --locked",
+        "cargo +1.85.0 check --package patmat --test windows_platform_integration --features test-support --locked",
+        "patmat-unit-clippy-",
+        "robocopy",
+        "/XD",
+        "autotests = false",
+        "cargo clippy --workspace --tests --locked -- -D warnings",
+        "cargo clippy --workspace --tests --all-features --locked -- -D warnings",
+        "Remove-Item -LiteralPath $clippyRoot -Recurse -Force",
+        "git diff --exit-code -- Cargo.toml Cargo.lock crates/patmat/Cargo.toml",
         "cargo test --workspace --lib --bins --locked",
         "windows_platform_integration",
         "package-windows-bundle.ps1",
@@ -1467,6 +1486,96 @@ fn windows_installer_and_ci_artifacts_static_contract_checks() {
     assert!(
         !ci_yml.contains("--all-targets --all-features"),
         ".github/workflows/windows-x64.yml must preserve §1.4 F target split on Windows"
+    );
+    assert!(
+        !ci_yml.contains("--all-targets"),
+        ".github/workflows/windows-x64.yml must never run Unix `--all-targets` on Windows"
+    );
+
+    // 4b. Verify the temp-copy unit-test Clippy step modifies ONLY the temp copy and cleans up in `finally`.
+    let temp_clippy_idx = ci_yml
+        .find("- name: Windows unit-test clippy")
+        .expect("temp-copy unit-test clippy step must exist");
+    let temp_clippy_end = ci_yml[temp_clippy_idx..]
+        .find("- name: Run Windows Rust unit tests")
+        .map(|rel| temp_clippy_idx + rel)
+        .expect("Run Windows Rust unit tests step must follow temp-copy unit-test clippy");
+    let temp_clippy_block = &ci_yml[temp_clippy_idx..temp_clippy_end];
+    for required_in_temp_clippy in [
+        "$env:RUNNER_TEMP",
+        "patmat-unit-clippy-",
+        "\"target\"",
+        "\".git\"",
+        "$tmpManifest",
+        "autotests = false",
+        "try {",
+        "} finally {",
+        "Remove-Item -LiteralPath $clippyRoot -Recurse -Force",
+        "Get-FileHash",
+        "Cargo.toml",
+        "Cargo.lock",
+        "crates/patmat/Cargo.toml",
+    ] {
+        assert!(
+            temp_clippy_block.contains(required_in_temp_clippy),
+            "temp-copy unit-test clippy block missing `{required_in_temp_clippy}`"
+        );
+    }
+
+    // 4c. Every external PowerShell command in windows-x64.yml must immediately check $LASTEXITCODE.
+    let ci_lines: Vec<&str> = ci_yml.lines().collect();
+    let mut i = 0usize;
+    let mut checked_external_cmds = 0usize;
+    while i < ci_lines.len() {
+        let trimmed = ci_lines[i].trim();
+        let is_external_cmd = [
+            "rustup ",
+            "rustc ",
+            "cargo ",
+            "robocopy ",
+            "git ",
+            "pwsh ",
+            "& pwsh ",
+            "& $launcher ",
+            "& $stubLauncher ",
+        ]
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+            || trimmed.contains("(& cargo ")
+            || trimmed.contains("(& pwsh ")
+            || trimmed.contains("(& $launcher ")
+            || trimmed.contains("(& $stubLauncher ")
+            || trimmed.contains("(& \"target/");
+        if is_external_cmd && !trimmed.starts_with('#') {
+            checked_external_cmds += 1;
+            let mut end = i;
+            while ci_lines[end].trim_end().ends_with('`') && end + 1 < ci_lines.len() {
+                end += 1;
+            }
+            let mut next = end + 1;
+            while next < ci_lines.len() {
+                let nt = ci_lines[next].trim();
+                if nt.is_empty() || nt.starts_with('#') {
+                    next += 1;
+                    continue;
+                }
+                break;
+            }
+            assert!(
+                next < ci_lines.len() && ci_lines[next].contains("$LASTEXITCODE"),
+                ".github/workflows/windows-x64.yml line {} runs external command `{trimmed}` without an immediate $LASTEXITCODE check (next statement line {}: `{}`)",
+                i + 1,
+                next + 1,
+                ci_lines.get(next).copied().unwrap_or("<EOF>")
+            );
+            i = end + 1;
+            continue;
+        }
+        i += 1;
+    }
+    assert!(
+        checked_external_cmds >= 20,
+        "expected >=20 checked external commands in windows-x64.yml, found {checked_external_cmds}"
     );
 }
 
@@ -2504,7 +2613,8 @@ fn windows_native_isolated_host_and_dsh_child_environments() {
     use std::time::Duration;
 
     use patmat::sys_windows::{
-        apply_owner_only_dacl, create_private_dir_new_windows, normalize_windows_key_path,
+        apply_owner_only_dacl, create_private_dir_new_windows, ensure_private_dir_tree_windows,
+        normalize_windows_key_path,
     };
     use patmat::transport_windows::WindowsIpcListener;
     use patmat_host::process::{HostExecEnv, SubprocessLimiter, run_host_command};
@@ -2597,8 +2707,8 @@ fn windows_native_isolated_host_and_dsh_child_environments() {
     let dsh_iso_home = tmp.path().join("dsh-iso-home");
     let fake_real_profile = tmp.path().join("real-user-profile");
     fs::create_dir_all(&dsh_cwd).unwrap();
-    fs::create_dir_all(&dsh_home).unwrap();
-    fs::create_dir_all(&dsh_iso_home).unwrap();
+    ensure_private_dir_tree_windows(&dsh_home, "dsh").unwrap();
+    ensure_private_dir_tree_windows(&dsh_iso_home, "dsh").unwrap();
     fs::create_dir_all(fake_real_profile.join("AppData").join("Roaming")).unwrap();
     fs::create_dir_all(fake_real_profile.join("AppData").join("Local")).unwrap();
 
@@ -2804,6 +2914,749 @@ fn windows_native_patmat_cmd_launcher_missing_patmat_bin_exits_4() {
         Some(4),
         "patmat.cmd with directory PATMAT_BIN must exit 4"
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_native_fix21_private_object_helpers_handle_bound_read_and_gate_cutoffs() {
+    use std::io::Write;
+
+    use patmat::sys_windows::{
+        WindowsPrivateDirError, create_private_file_exclusive_windows,
+        ensure_private_dir_classified_windows, ensure_private_dir_tree_windows,
+        open_existing_private_file_windows, read_existing_private_file_bounded_windows,
+        verify_owner_only_file_handle_windows, verify_owner_only_path,
+        write_private_file_exclusive_windows,
+    };
+    use patmat_core::service::{QueuePauseReason, QueueResumeGateRecord, UninstallWorkSummary};
+
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Multi-level private dir creation builds every missing parent and leaf top-down with
+    //    protected owner-only DACLs (never plain create_dir_all).
+    let deep_parent = tmp.path().join("fix21-root").join("nested-parent");
+    let deep_leaf = deep_parent.join("state");
+    let leaf_info = ensure_private_dir_tree_windows(&deep_leaf, "daemon")
+        .expect("ensure_private_dir_tree_windows must create nested private dirs");
+    assert_eq!(
+        leaf_info.kind,
+        patmat_core::windows_file_identity::WindowsObjectKind::Directory
+    );
+    verify_owner_only_path(&tmp.path().join("fix21-root"), "daemon").unwrap();
+    verify_owner_only_path(&deep_parent, "daemon").unwrap();
+    verify_owner_only_path(&deep_leaf, "daemon").unwrap();
+
+    // 2. Classified dir errors separate Integrity rejections (traversal, NTFS junction, broad DACL)
+    //    from OsIo rejections (non-directory parent).
+    let traversal = deep_leaf.join("..").join("escape");
+    let trav_err = ensure_private_dir_classified_windows(&traversal, "daemon")
+        .expect_err(".. traversal must fail closed");
+    assert!(matches!(trav_err, WindowsPrivateDirError::Integrity(_)));
+
+    let file_as_parent = tmp.path().join("not-a-dir");
+    fs::write(&file_as_parent, b"regular-file").unwrap();
+    let os_io_err = ensure_private_dir_classified_windows(&file_as_parent.join("child"), "daemon")
+        .expect_err("regular file parent must classify as OsIo");
+    assert!(matches!(os_io_err, WindowsPrivateDirError::OsIo { .. }));
+
+    let victim_dir = tmp.path().join("fix21-victim");
+    fs::create_dir(&victim_dir).unwrap();
+    let victim_sentinel = victim_dir.join("KEEP.txt");
+    fs::write(&victim_sentinel, b"DO_NOT_TOUCH").unwrap();
+    let dir_junction = tmp.path().join("fix21-junction");
+    let mklink = Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            dir_junction.to_str().unwrap(),
+            victim_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn cmd mklink /J");
+    assert!(mklink.status.success(), "mklink /J failed");
+
+    let junc_err = ensure_private_dir_classified_windows(&dir_junction.join("sub"), "daemon")
+        .expect_err("NTFS junction ancestor must fail closed");
+    assert!(matches!(
+        junc_err,
+        WindowsPrivateDirError::Integrity(ref err) if err.code == ErrorCode::AuthDenied
+    ));
+    assert_eq!(fs::read(&victim_sentinel).unwrap(), b"DO_NOT_TOUCH");
+
+    // 3. Exclusive private file creation guarantees 0 bytes on disk before verified protection,
+    //    refuses overwriting existing files, and supports handle-bound bounded reads.
+    let missing_file = deep_leaf
+        .join("absent-subdir")
+        .join("queue-resume-gate.json");
+    assert!(
+        open_existing_private_file_windows(&missing_file, "service")
+            .expect("missing file under clean ancestors must return Ok(None)")
+            .is_none()
+    );
+    assert!(
+        read_existing_private_file_bounded_windows(&missing_file, 64 * 1024, "service")
+            .expect("missing bounded read must return Ok(None)")
+            .is_none()
+    );
+
+    let excl_file = deep_leaf.join("exclusive.tmp");
+    let mut verified = create_private_file_exclusive_windows(&excl_file, "service")
+        .expect("create_private_file_exclusive_windows");
+    assert_eq!(
+        verified.file.metadata().unwrap().len(),
+        0,
+        "newly created private file must be empty before caller writes sensitive bytes"
+    );
+    verify_owner_only_file_handle_windows(&verified.file, &excl_file, "service").unwrap();
+    verified.file.write_all(b"verified-payload").unwrap();
+    verified.file.flush().unwrap();
+    drop(verified);
+
+    let gate_file = deep_leaf.join("queue-resume-gate.json");
+    let gate_bytes = br#"{"schema_version":1,"paused":true}"#;
+    let written_info =
+        write_private_file_exclusive_windows(&gate_file, gate_bytes, true, "service")
+            .expect("write_private_file_exclusive_windows");
+    let overwrite_err =
+        write_private_file_exclusive_windows(&gate_file, b"OVERWRITE", true, "service")
+            .expect_err("exclusive write must refuse existing file");
+    assert_eq!(overwrite_err.code, ErrorCode::AuthDenied);
+    assert_eq!(fs::read(&gate_file).unwrap(), gate_bytes);
+
+    let (read_back, read_info) =
+        read_existing_private_file_bounded_windows(&gate_file, 1024, "service")
+            .expect("bounded read of owner-only file")
+            .expect("file must exist");
+    assert_eq!(read_back, gate_bytes);
+    assert_eq!(read_info.identity, written_info.identity);
+
+    let too_large = read_existing_private_file_bounded_windows(&gate_file, 8, "service")
+        .expect_err("exceeding max_bytes must fail with MessageTooLarge");
+    assert_eq!(too_large.code, ErrorCode::MessageTooLarge);
+
+    // Junction ancestor must fail closed on read (never Ok(None) or following the junction).
+    let junc_read =
+        read_existing_private_file_bounded_windows(&dir_junction.join("KEEP.txt"), 1024, "service")
+            .expect_err("junction ancestor must fail bounded private read");
+    assert_eq!(junc_read.code, ErrorCode::AuthDenied);
+
+    // Broadening DACL on the private file must be rejected directly on the handle.
+    let icacls = Command::new("icacls")
+        .args([gate_file.to_str().unwrap(), "/grant", "*S-1-1-0:R"])
+        .output();
+    if icacls.is_ok_and(|out| out.status.success()) {
+        let broad_err = read_existing_private_file_bounded_windows(&gate_file, 1024, "service")
+            .expect_err("Everyone-readable file must fail handle-bound DACL audit");
+        assert_eq!(broad_err.code, ErrorCode::AuthDenied);
+
+        let raw_handle = fs::File::open(&gate_file).unwrap();
+        let handle_err = verify_owner_only_file_handle_windows(&raw_handle, &gate_file, "service")
+            .expect_err("verify_owner_only_file_handle_windows must reject broadened DACL");
+        assert_eq!(handle_err.code, ErrorCode::AuthDenied);
+    }
+
+    // 4. QueueResumeGateRecord negative cutoff guard (deserialization, validate(), defense-in-depth).
+    let neg_queue_json = r#"{
+        "schema_version": 1,
+        "paused": true,
+        "reason": "uninstall_preserved_data",
+        "paused_at_ms": 1700000000000,
+        "requires_user_confirmation": true,
+        "unknown_deliveries_remain_isolated": true,
+        "pending_snapshot": {
+            "running_count": 0,
+            "queued_count": 1,
+            "delivery_unknown_count": 0,
+            "source": "fix21-test"
+        },
+        "max_paused_queue_seq": -1
+    }"#;
+    assert!(
+        serde_json::from_str::<QueueResumeGateRecord>(neg_queue_json).is_err(),
+        "negative max_paused_queue_seq must fail closed during deserialization"
+    );
+    let neg_notif_json = neg_queue_json.replace(
+        "\"max_paused_queue_seq\": -1",
+        "\"max_paused_notification_seq\": -5",
+    );
+    assert!(
+        serde_json::from_str::<QueueResumeGateRecord>(&neg_notif_json).is_err(),
+        "negative max_paused_notification_seq must fail closed during deserialization"
+    );
+
+    let bad_gate = QueueResumeGateRecord::armed_with_cutoffs(
+        QueuePauseReason::UninstallPreservedData,
+        1_700_000_000_000,
+        Some(VERSION.to_string()),
+        UninstallWorkSummary::default(),
+        Some(-3),
+        Some(-2),
+        None,
+    );
+    assert!(bad_gate.validate().is_err());
+    assert_eq!(bad_gate.paused_queue_cutoff(), Some(None));
+    assert_eq!(bad_gate.paused_notification_cutoff(), Some(None));
+    assert!(bad_gate.is_queue_seq_gated(1));
+    assert!(bad_gate.is_notification_seq_gated(1));
+
+    let good_gate = QueueResumeGateRecord::armed_with_cutoffs(
+        QueuePauseReason::UninstallPreservedData,
+        1_700_000_000_000,
+        Some(VERSION.to_string()),
+        UninstallWorkSummary::default(),
+        Some(5),
+        Some(0),
+        Some(0),
+    );
+    good_gate.validate().unwrap();
+    assert!(good_gate.is_queue_seq_gated(5));
+    assert!(!good_gate.is_queue_seq_gated(6));
+    assert!(!good_gate.is_notification_seq_gated(1));
+
+    let _ = fs::remove_dir(&dir_junction);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_native_fix24_process_liveness_and_full_executable_identity() {
+    use std::process::Stdio;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use patmat::sys_windows::query_process_executable_path;
+    use patmat_core::windows_file_identity::{
+        WindowsIdentityError, inspect_regular_file_identity, verify_identity_matches,
+    };
+    use patmat_host::process::process_start_time_and_ppid;
+
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Live child reports consistent start time + PPID via shared WaitForSingleObject-guarded
+    //    probe, and its executable path resolves to a stable kernel WindowsFileIdentity.
+    let me = std::process::id() as i32;
+    let mut live_child = Command::new("cmd.exe")
+        .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn live child");
+    let live_pid = live_child.id();
+    let live_probe = process_start_time_and_ppid(live_pid as i32);
+    let live_exe = query_process_executable_path(live_pid);
+    let _ = live_child.kill();
+    let _ = live_child.wait();
+
+    let (live_start, live_ppid) =
+        live_probe.expect("live child process must pass shared liveness probe");
+    assert!(live_start > 0);
+    assert_eq!(live_ppid, me);
+
+    let exe_path = live_exe.expect("query_process_executable_path must resolve live child exe");
+    let exe_id_1 = inspect_regular_file_identity(&exe_path)
+        .expect("inspect live child executable full WindowsFileIdentity");
+    let exe_id_2 = inspect_regular_file_identity(&exe_path).unwrap();
+    verify_identity_matches(exe_id_1.identity, exe_id_2.identity)
+        .expect("repeated executable identity inspection must match");
+
+    // 2. Exited child still pinned by open Child handle MUST fail closed (WaitForSingleObject).
+    let mut exited_child = Command::new("cmd.exe")
+        .args(["/C", "exit", "0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn short-lived child");
+    let exited_pid = exited_child.id() as i32;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if exited_child.try_wait().unwrap().is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        process_start_time_and_ppid(exited_pid),
+        None,
+        "exited child handle must fail closed instead of reading undefined exit time"
+    );
+    drop(exited_child);
+
+    // 3. Same-size, same-mtime executable replacement MUST be detected by kernel WindowsFileIdentity
+    //    (eliminating the old (len, mtime) spoofability fixed by FIX-24).
+    let fake_exe = tmp.path().join("agent-peer.exe");
+    let moved_aside = tmp.path().join("agent-peer.old.exe");
+    let payload_v1 = b"MZ_FIX24_SAME_LEN_BINARY_V1_0001";
+    let payload_v2 = b"MZ_FIX24_SAME_LEN_BINARY_V2_0002";
+    assert_eq!(payload_v1.len(), payload_v2.len());
+
+    fs::write(&fake_exe, payload_v1).unwrap();
+    let orig_mtime = fs::metadata(&fake_exe).unwrap().modified().unwrap();
+    let orig_len = fs::metadata(&fake_exe).unwrap().len();
+    let id_v1 = inspect_regular_file_identity(&fake_exe).unwrap().identity;
+
+    fs::rename(&fake_exe, &moved_aside).unwrap();
+    {
+        let mut replacement = fs::File::create(&fake_exe).unwrap();
+        std::io::Write::write_all(&mut replacement, payload_v2).unwrap();
+        replacement.sync_all().unwrap();
+        replacement.set_modified(orig_mtime).unwrap();
+    }
+    let meta_v2 = fs::metadata(&fake_exe).unwrap();
+    assert_eq!(meta_v2.len(), orig_len);
+    assert_eq!(meta_v2.modified().unwrap(), orig_mtime);
+
+    let id_v2 = inspect_regular_file_identity(&fake_exe).unwrap().identity;
+    assert_ne!(
+        id_v1, id_v2,
+        "replaced executable with identical size+mtime must yield a distinct kernel file identity"
+    );
+    assert!(matches!(
+        verify_identity_matches(id_v1, id_v2),
+        Err(WindowsIdentityError::IdentityMismatch { .. })
+    ));
+
+    // 4. Reparse point (junction or file symlink) at executable path fails closed.
+    let junc_exe = tmp.path().join("junction-peer.exe");
+    let junc_target = tmp.path().join("junc-target-dir");
+    fs::create_dir(&junc_target).unwrap();
+    let mklink = Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            junc_exe.to_str().unwrap(),
+            junc_target.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn cmd mklink /J");
+    assert!(mklink.status.success(), "mklink /J failed");
+    assert!(matches!(
+        inspect_regular_file_identity(&junc_exe),
+        Err(WindowsIdentityError::ReparsePoint)
+    ));
+    let _ = fs::remove_dir(&junc_exe);
+
+    let sym_exe = tmp.path().join("symlink-peer.exe");
+    if std::os::windows::fs::symlink_file(&fake_exe, &sym_exe).is_ok() {
+        assert!(matches!(
+            inspect_regular_file_identity(&sym_exe),
+            Err(WindowsIdentityError::ReparsePoint)
+        ));
+        let _ = fs::remove_file(&sym_exe);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_native_fix25_bundle_and_uninstall_no_reparse_fail_closed() {
+    let tmp = TempDir::new().unwrap();
+    let pe_x64 = make_pe_header(0x8664);
+
+    // 1. Valid Windows x64 staged bundle passes 6-point verification via compiled CLI.
+    let real_bundle = tmp.path().join("real-bundle");
+    build_windows_staged_bundle(&real_bundle, VERSION, &pe_x64, None);
+    let (ok, doc) = run_verify_bundle_cli(&real_bundle, VERSION, None);
+    assert!(ok, "valid windows-x64 bundle must pass: {doc}");
+
+    // 2. NTFS junction as bundle root fails Permissions fail-closed.
+    let junction_root = tmp.path().join("junction-bundle-root");
+    let mk_root = Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            junction_root.to_str().unwrap(),
+            real_bundle.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn cmd mklink /J");
+    assert!(mk_root.status.success(), "mklink /J for bundle root failed");
+    let (ok_jroot, doc_jroot) = run_verify_bundle_cli(&junction_root, VERSION, None);
+    assert!(!ok_jroot, "junction bundle root must fail: {doc_jroot}");
+    assert!(
+        doc_jroot["data"]["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["check"] == BundleCheckKind::Permissions.as_str()),
+        "expected Permissions error for junction bundle root: {doc_jroot}"
+    );
+    let _ = fs::remove_dir(&junction_root);
+
+    // 3. NTFS junction inside staged bundle fails Permissions without touching external victim.
+    let external_victim = tmp.path().join("bundle-victim");
+    fs::create_dir(&external_victim).unwrap();
+    let victim_file = external_victim.join("KEEP.txt");
+    fs::write(&victim_file, b"BUNDLE_VICTIM_INTACT").unwrap();
+
+    let staged_nested_junc = tmp.path().join("staged-nested-junc");
+    build_windows_staged_bundle(&staged_nested_junc, VERSION, &pe_x64, None);
+    let inner_junc = staged_nested_junc.join("mods").join("escaped-junction");
+    let mk_inner = Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            inner_junc.to_str().unwrap(),
+            external_victim.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn cmd mklink /J");
+    assert!(mk_inner.status.success(), "mklink /J inside bundle failed");
+    let (ok_inner, doc_inner) = run_verify_bundle_cli(&staged_nested_junc, VERSION, None);
+    assert!(
+        !ok_inner,
+        "nested junction inside bundle must fail: {doc_inner}"
+    );
+    assert!(
+        doc_inner["data"]["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["check"] == BundleCheckKind::Permissions.as_str()),
+        "expected Permissions error for nested junction: {doc_inner}"
+    );
+    assert_eq!(fs::read(&victim_file).unwrap(), b"BUNDLE_VICTIM_INTACT");
+    let _ = fs::remove_dir(&inner_junc);
+
+    // 4. `patmat-rs uninstall --purge-data --json` refuses NTFS junction as state dir AND as
+    //    `daemon.lock` fail-closed, never touching external victim directories or sentinels.
+    let run_isolated_purge = |home: &Path,
+                              appdata: &Path,
+                              localappdata: &Path,
+                              patmat_home: &Path| {
+        let out = Command::new(patmat_bin())
+            .args(["uninstall", "--purge-data", "--json"])
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("APPDATA", appdata)
+            .env("LOCALAPPDATA", localappdata)
+            .env("PATMAT_HOME", patmat_home)
+            .env_remove("PATMAT_TEST_MODE")
+            .env_remove("PATMAT_STATE_DIR")
+            .env_remove("PATMAT_CONFIG_DIR")
+            .env_remove("PATMAT_INSTALL_STATE_DIR")
+            .output()
+            .expect("spawn patmat-rs uninstall --purge-data --json");
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let parsed: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+            panic!(
+                "expected JSON from uninstall --purge-data (exit={:?}): {e}\nstdout={stdout}\nstderr={}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        (out.status.success(), parsed)
+    };
+
+    // 4a. State dir itself is an NTFS junction.
+    let iso1 = tmp.path().join("iso-purge-state-junc");
+    let iso1_home = iso1.join("user");
+    let iso1_appdata = iso1_home.join("AppData").join("Roaming");
+    let iso1_local = iso1_home.join("AppData").join("Local");
+    let iso1_patmat_home = iso1_home.join("pat-mat");
+    fs::create_dir_all(&iso1_appdata).unwrap();
+    fs::create_dir_all(iso1_local.join("patmat")).unwrap();
+    fs::create_dir_all(&iso1_patmat_home).unwrap();
+    let purge_victim_1 = tmp.path().join("purge-victim-1");
+    fs::create_dir(&purge_victim_1).unwrap();
+    let purge_sentinel_1 = purge_victim_1.join("SENTINEL.txt");
+    fs::write(&purge_sentinel_1, b"PURGE_VICTIM_1_KEEP").unwrap();
+    let state_junc = iso1_local.join("patmat").join("state");
+    let mk_state = Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            state_junc.to_str().unwrap(),
+            purge_victim_1.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn cmd mklink /J for state dir");
+    assert!(mk_state.status.success(), "mklink /J for state dir failed");
+
+    let (ok_p1, doc_p1) =
+        run_isolated_purge(&iso1_home, &iso1_appdata, &iso1_local, &iso1_patmat_home);
+    assert!(
+        !ok_p1 && doc_p1["ok"] == false,
+        "uninstall --purge-data must refuse junction state dir fail-closed: {doc_p1}"
+    );
+    assert_eq!(fs::read(&purge_sentinel_1).unwrap(), b"PURGE_VICTIM_1_KEEP");
+    let _ = fs::remove_dir(&state_junc);
+
+    // 4b. State dir is a normal dir, but `daemon.lock` inside it is an NTFS junction.
+    let iso2 = tmp.path().join("iso-purge-lock-junc");
+    let iso2_home = iso2.join("user");
+    let iso2_appdata = iso2_home.join("AppData").join("Roaming");
+    let iso2_local = iso2_home.join("AppData").join("Local");
+    let iso2_patmat_home = iso2_home.join("pat-mat");
+    let iso2_state = iso2_local.join("patmat").join("state");
+    fs::create_dir_all(&iso2_appdata).unwrap();
+    fs::create_dir_all(&iso2_state).unwrap();
+    fs::create_dir_all(&iso2_patmat_home).unwrap();
+    let purge_victim_2 = tmp.path().join("purge-victim-2");
+    fs::create_dir(&purge_victim_2).unwrap();
+    let purge_sentinel_2 = purge_victim_2.join("SENTINEL.txt");
+    fs::write(&purge_sentinel_2, b"PURGE_VICTIM_2_KEEP").unwrap();
+    let lock_junc = iso2_state.join("daemon.lock");
+    let mk_lock = Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            lock_junc.to_str().unwrap(),
+            purge_victim_2.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn cmd mklink /J for daemon.lock");
+    assert!(mk_lock.status.success(), "mklink /J for daemon.lock failed");
+
+    let (ok_p2, doc_p2) =
+        run_isolated_purge(&iso2_home, &iso2_appdata, &iso2_local, &iso2_patmat_home);
+    assert!(
+        !ok_p2 && doc_p2["ok"] == false,
+        "uninstall --purge-data must refuse junction daemon.lock fail-closed: {doc_p2}"
+    );
+    assert_eq!(fs::read(&purge_sentinel_2).unwrap(), b"PURGE_VICTIM_2_KEEP");
+    let _ = fs::remove_dir(&lock_junc);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_native_fix28_dsh_bridge_private_dir_fail_closed_and_rollback() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    use std::thread;
+    use std::time::Duration;
+
+    use patmat::sys_windows::{
+        apply_owner_only_dacl, create_private_dir_new_windows, verify_owner_only_path,
+    };
+    use patmat::transport_windows::WindowsIpcListener;
+
+    let tmp = TempDir::new().unwrap();
+
+    // Case A: `dsh_home` does not exist yet (created by dsh-bridge as Layer 1), while
+    // `isolated_home` is a pre-existing NTFS junction (Layer 2). FIX-28 must fail closed,
+    // roll back the newly created `dsh_home`, preserve the pre-existing junction + victim,
+    // redact secrets from the returned JSON error, exit 1, and NEVER spawn `fake_dsh.cmd`.
+    let rt_fail = tmp.path().join("bridge-fail-rt");
+    create_private_dir_new_windows(&rt_fail).unwrap();
+    apply_owner_only_dacl(&rt_fail).unwrap();
+    let attach_fail = rt_fail.join("dsh-attach.sock");
+    let token_file_fail = rt_fail.join("dsh.token");
+    let secret_attach_token = "win-fix28-attach-secret-998877665544";
+    let secret_api_key = "sk-fix28-canary-secret-112233445566";
+    fs::write(&token_file_fail, format!("{secret_attach_token}\n")).unwrap();
+    apply_owner_only_dacl(&token_file_fail).unwrap();
+
+    let dsh_cwd = tmp.path().join("dsh-cwd");
+    fs::create_dir_all(&dsh_cwd).unwrap();
+    let new_dsh_home = tmp.path().join("fix28-new-dsh-home");
+    let victim_dir = tmp.path().join("fix28-victim-dir");
+    fs::create_dir(&victim_dir).unwrap();
+    let victim_sentinel = victim_dir.join("KEEP.txt");
+    fs::write(&victim_sentinel, b"DSH_VICTIM_INTACT").unwrap();
+    let junc_iso_home = tmp.path().join("fix28-junc-iso-home");
+    let mklink = Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            junc_iso_home.to_str().unwrap(),
+            victim_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn cmd mklink /J");
+    assert!(mklink.status.success(), "mklink /J failed");
+
+    let spawn_marker = tmp.path().join("dsh-must-not-spawn.marker");
+    let fake_dsh_fail = tmp.path().join("fake_dsh_fail.cmd");
+    fs::write(
+        &fake_dsh_fail,
+        format!(
+            "@echo off\r\necho spawned > \"{}\"\r\nexit /b 0\r\n",
+            spawn_marker.display()
+        ),
+    )
+    .unwrap();
+
+    let listener_fail = WindowsIpcListener::bind(&attach_fail).expect("bind fail listener");
+    let ack_fail = serde_json::json!({
+        "ok": true,
+        "dsh_bin": fake_dsh_fail.to_string_lossy(),
+        "dsh_home": new_dsh_home.to_string_lossy(),
+        "isolated_home": junc_iso_home.to_string_lossy(),
+        "deepseek_api_key": secret_api_key,
+        "path": std::env::var("PATH").unwrap_or_default(),
+    })
+    .to_string();
+
+    let srv_fail = thread::spawn(move || -> String {
+        let (mut writer, ()) = listener_fail.accept().expect("accept fail bridge");
+        let read_s = writer.try_clone().expect("clone server pipe");
+        read_s
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        let mut reader = BufReader::new(read_s);
+
+        let mut hello_line = String::new();
+        reader.read_line(&mut hello_line).unwrap();
+        let hello: Value = serde_json::from_str(hello_line.trim()).unwrap();
+        assert_eq!(hello["token"], secret_attach_token);
+
+        writeln!(writer, "{ack_fail}").unwrap();
+        writer.flush().unwrap();
+
+        let mut err_line = String::new();
+        reader.read_line(&mut err_line).unwrap();
+        err_line
+    });
+
+    let fail_out = Command::new(patmat_bin())
+        .args([
+            "dsh-bridge",
+            "--attach-socket",
+            attach_fail.to_str().unwrap(),
+            "--token-file",
+            token_file_fail.to_str().unwrap(),
+            "--cwd",
+            dsh_cwd.to_str().unwrap(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run patmat-rs dsh-bridge fail-closed");
+
+    let err_line = srv_fail.join().expect("fail server thread");
+    assert_eq!(
+        fail_out.status.code(),
+        Some(1),
+        "dsh-bridge must exit 1 on junction isolated_home; stderr={}",
+        String::from_utf8_lossy(&fail_out.stderr)
+    );
+    let err_doc: Value = serde_json::from_str(err_line.trim()).unwrap_or_else(|e| {
+        panic!("expected JSON error line from dsh-bridge: {e}; raw={err_line}")
+    });
+    let err_msg = err_doc["error"]
+        .as_str()
+        .expect("dsh-bridge must return {\"error\": ...} on layer failure");
+    assert!(!err_msg.is_empty());
+    let stderr_text = String::from_utf8_lossy(&fail_out.stderr);
+    for secret in [secret_attach_token, secret_api_key] {
+        assert!(
+            !err_msg.contains(secret),
+            "secret leaked in JSON error: {err_msg}"
+        );
+        assert!(
+            !stderr_text.contains(secret),
+            "secret leaked in stderr: {stderr_text}"
+        );
+    }
+    assert!(
+        !spawn_marker.exists(),
+        "dsh-bridge must NEVER spawn child executable after private dir failure"
+    );
+    assert!(
+        !new_dsh_home.exists(),
+        "dsh-bridge must roll back newly created dsh_home after Layer 2 failure"
+    );
+    assert!(
+        junc_iso_home.exists(),
+        "pre-existing junction must remain untouched"
+    );
+    assert_eq!(fs::read(&victim_sentinel).unwrap(), b"DSH_VICTIM_INTACT");
+    let _ = fs::remove_dir(&junc_iso_home);
+
+    // Case B: Fresh happy path creates all 6 Windows private layers (`dsh_home`, `isolated_home`,
+    // `tmp`, `AppData`, `AppData\Roaming`, `AppData\Local`) with verified owner-only DACLs.
+    let rt_ok = tmp.path().join("bridge-ok-rt");
+    create_private_dir_new_windows(&rt_ok).unwrap();
+    apply_owner_only_dacl(&rt_ok).unwrap();
+    let attach_ok = rt_ok.join("dsh-attach.sock");
+    let token_file_ok = rt_ok.join("dsh.token");
+    let ok_token = "win-fix28-ok-token-0123456789abcdef";
+    fs::write(&token_file_ok, format!("{ok_token}\n")).unwrap();
+    apply_owner_only_dacl(&token_file_ok).unwrap();
+
+    let ok_dsh_home = tmp.path().join("fix28-ok-dsh-home");
+    let ok_iso_home = tmp.path().join("fix28-ok-iso-home");
+    let fake_dsh_ok = tmp.path().join("fake_dsh_ok.cmd");
+    fs::write(&fake_dsh_ok, "@echo off\r\necho FIX28_OK\r\nexit /b 0\r\n").unwrap();
+
+    let listener_ok = WindowsIpcListener::bind(&attach_ok).expect("bind ok listener");
+    let ack_ok = serde_json::json!({
+        "ok": true,
+        "dsh_bin": fake_dsh_ok.to_string_lossy(),
+        "dsh_home": ok_dsh_home.to_string_lossy(),
+        "isolated_home": ok_iso_home.to_string_lossy(),
+        "path": std::env::var("PATH").unwrap_or_default(),
+    })
+    .to_string();
+
+    let srv_ok = thread::spawn(move || {
+        let (mut writer, ()) = listener_ok.accept().expect("accept ok bridge");
+        let read_s = writer.try_clone().expect("clone ok pipe");
+        read_s
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        let mut reader = BufReader::new(read_s);
+
+        let mut hello_line = String::new();
+        reader.read_line(&mut hello_line).unwrap();
+        writeln!(writer, "{ack_ok}").unwrap();
+        writer.flush().unwrap();
+
+        let mut info_line = String::new();
+        reader.read_line(&mut info_line).unwrap();
+        let info: Value = serde_json::from_str(info_line.trim()).unwrap();
+        assert_eq!(info["profile"], "acp");
+
+        writeln!(writer, "{{\"bound\":true}}").unwrap();
+        writer.flush().unwrap();
+    });
+
+    let ok_out = Command::new(patmat_bin())
+        .args([
+            "dsh-bridge",
+            "--attach-socket",
+            attach_ok.to_str().unwrap(),
+            "--token-file",
+            token_file_ok.to_str().unwrap(),
+            "--cwd",
+            dsh_cwd.to_str().unwrap(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run patmat-rs dsh-bridge happy path");
+    srv_ok.join().expect("ok server thread");
+    assert!(
+        ok_out.status.success(),
+        "dsh-bridge happy path failed (exit={:?}): stderr={}",
+        ok_out.status.code(),
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+
+    for layer in [
+        ok_dsh_home.clone(),
+        ok_iso_home.clone(),
+        ok_dsh_home.join("tmp"),
+        ok_iso_home.join("AppData"),
+        ok_iso_home.join("AppData").join("Roaming"),
+        ok_iso_home.join("AppData").join("Local"),
+    ] {
+        verify_owner_only_path(&layer, "dsh").unwrap_or_else(|e| {
+            panic!(
+                "dsh-bridge layer {} failed owner-only DACL check: {e}",
+                layer.display()
+            )
+        });
+    }
 }
 
 // =============================================================================

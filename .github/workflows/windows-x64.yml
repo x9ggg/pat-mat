@@ -77,6 +77,16 @@ jobs:
           cargo --version
           if ($LASTEXITCODE -ne 0) { throw "cargo --version failed with exit $LASTEXITCODE" }
 
+      - name: Install MSRV Rust 1.85.0 toolchain (x86_64-pc-windows-msvc)
+        run: |
+          $ErrorActionPreference = "Stop"
+          rustup toolchain install 1.85.0 --profile minimal --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "rustup toolchain install 1.85.0 failed with exit $LASTEXITCODE" }
+          rustc +1.85.0 --version
+          if ($LASTEXITCODE -ne 0) { throw "rustc +1.85.0 --version failed with exit $LASTEXITCODE" }
+          cargo +1.85.0 --version
+          if ($LASTEXITCODE -ne 0) { throw "cargo +1.85.0 --version failed with exit $LASTEXITCODE" }
+
       - name: Lint PowerShell scripts and JSON
         run: |
           $ErrorActionPreference = "Stop"
@@ -99,10 +109,97 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "cargo fmt --all -- --check failed with exit $LASTEXITCODE" }
           cargo clippy --workspace --lib --bins --locked -- -D warnings
           if ($LASTEXITCODE -ne 0) { throw "cargo clippy --workspace --lib --bins failed with exit $LASTEXITCODE" }
+          cargo clippy --workspace --lib --bins --all-features --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw "cargo clippy --workspace --lib --bins --all-features failed with exit $LASTEXITCODE" }
           cargo clippy --package patmat --test windows_platform_integration --locked -- -D warnings
           if ($LASTEXITCODE -ne 0) { throw "cargo clippy windows_platform_integration (default features) failed with exit $LASTEXITCODE" }
           cargo clippy --package patmat --test windows_platform_integration --features test-support --locked -- -D warnings
           if ($LASTEXITCODE -ne 0) { throw "cargo clippy windows_platform_integration (test-support) failed with exit $LASTEXITCODE" }
+
+      - name: MSRV 1.85.0 Windows check (lib/bins + windows_platform_integration)
+        run: |
+          $ErrorActionPreference = "Stop"
+          # NOTE (§1.4 F): MSRV keeps the same Windows target split as stable clippy; Unix-only
+          # integration test targets are never compiled on Windows.
+          cargo +1.85.0 check --workspace --lib --bins --locked
+          if ($LASTEXITCODE -ne 0) { throw "cargo +1.85.0 check --workspace --lib --bins failed with exit $LASTEXITCODE" }
+          cargo +1.85.0 check --workspace --lib --bins --all-features --locked
+          if ($LASTEXITCODE -ne 0) { throw "cargo +1.85.0 check --workspace --lib --bins --all-features failed with exit $LASTEXITCODE" }
+          cargo +1.85.0 check --package patmat --test windows_platform_integration --locked
+          if ($LASTEXITCODE -ne 0) { throw "cargo +1.85.0 check windows_platform_integration (default features) failed with exit $LASTEXITCODE" }
+          cargo +1.85.0 check --package patmat --test windows_platform_integration --features test-support --locked
+          if ($LASTEXITCODE -ne 0) { throw "cargo +1.85.0 check windows_platform_integration (test-support) failed with exit $LASTEXITCODE" }
+
+      - name: Windows unit-test clippy in a temporary workspace copy (Unix-only integration tests disabled)
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $false
+          # The repository Cargo.toml files are never modified: the workspace is copied into
+          # RUNNER_TEMP (without target/.git), and only the copy sets `autotests = false` for the
+          # patmat crate so `--tests` covers lib/bin unit tests without Unix-only integration tests.
+          $repoRoot = (Resolve-Path .).Path
+          $guardedFiles = @("Cargo.toml", "Cargo.lock", "crates/patmat/Cargo.toml")
+          $hashesBefore = @{}
+          foreach ($rel in $guardedFiles) {
+            $hashesBefore[$rel] = (Get-FileHash -LiteralPath (Join-Path $repoRoot $rel) -Algorithm SHA256).Hash
+          }
+
+          $clippyRoot = Join-Path $env:RUNNER_TEMP ("patmat-unit-clippy-" + [Guid]::NewGuid().ToString("N"))
+          $origCargoTargetDir = $env:CARGO_TARGET_DIR
+          $pushed = $false
+          try {
+            New-Item -ItemType Directory -Path $clippyRoot -Force | Out-Null
+            robocopy $repoRoot $clippyRoot /E /XD (Join-Path $repoRoot "target") (Join-Path $repoRoot ".git") /NFL /NDL /NJH /NJS /NP | Out-Host
+            $robocopyExit = $LASTEXITCODE
+            # robocopy exit codes 0-7 mean success; 8 or higher means at least one copy failure.
+            if ($robocopyExit -lt 0 -or $robocopyExit -ge 8) { throw "robocopy workspace copy failed with exit $robocopyExit" }
+            foreach ($excluded in @("target", ".git")) {
+              if (Test-Path -LiteralPath (Join-Path $clippyRoot $excluded)) {
+                throw "temporary clippy workspace unexpectedly contains $excluded"
+              }
+            }
+
+            $tmpManifest = Join-Path $clippyRoot "crates/patmat/Cargo.toml"
+            $manifestText = [System.IO.File]::ReadAllText($tmpManifest)
+            if ($manifestText -match '(?m)^\s*autotests\s*=') {
+              throw "crates/patmat/Cargo.toml unexpectedly already sets autotests"
+            }
+            $packageHeader = [regex]'(?m)^\[package\][ \t]*(?=\r?$)'
+            $patchedManifest = $packageHeader.Replace($manifestText, "[package]`nautotests = false", 1)
+            if ($patchedManifest -eq $manifestText -or $patchedManifest -notmatch '(?m)^autotests = false') {
+              throw "failed to disable autotests in the temporary crates/patmat/Cargo.toml copy"
+            }
+            [System.IO.File]::WriteAllText($tmpManifest, $patchedManifest)
+
+            # Reuse the repository target dir for dependency artifacts; sources stay in the copy.
+            $env:CARGO_TARGET_DIR = Join-Path $repoRoot "target"
+            Push-Location -LiteralPath $clippyRoot
+            $pushed = $true
+            cargo clippy --workspace --tests --locked -- -D warnings
+            if ($LASTEXITCODE -ne 0) { throw "temp-copy cargo clippy --workspace --tests failed with exit $LASTEXITCODE" }
+            cargo clippy --workspace --tests --all-features --locked -- -D warnings
+            if ($LASTEXITCODE -ne 0) { throw "temp-copy cargo clippy --workspace --tests --all-features failed with exit $LASTEXITCODE" }
+
+            $tmpLockHash = (Get-FileHash -LiteralPath (Join-Path $clippyRoot "Cargo.lock") -Algorithm SHA256).Hash
+            if ($tmpLockHash -ne $hashesBefore["Cargo.lock"]) {
+              throw "temporary workspace Cargo.lock changed; autotests = false must keep --locked valid"
+            }
+          } finally {
+            if ($pushed) { Pop-Location }
+            $env:CARGO_TARGET_DIR = $origCargoTargetDir
+            if (Test-Path -LiteralPath $clippyRoot) {
+              Remove-Item -LiteralPath $clippyRoot -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+          foreach ($rel in $guardedFiles) {
+            $hashAfter = (Get-FileHash -LiteralPath (Join-Path $repoRoot $rel) -Algorithm SHA256).Hash
+            if ($hashAfter -ne $hashesBefore[$rel]) {
+              throw "repository $rel was modified by the temp-copy clippy step"
+            }
+          }
+          git diff --exit-code -- Cargo.toml Cargo.lock crates/patmat/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw "repository Cargo manifests or lockfile differ from checkout (git diff exit $LASTEXITCODE)" }
 
       - name: Run Windows Rust unit tests
         run: |
