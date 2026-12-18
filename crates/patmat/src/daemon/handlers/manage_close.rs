@@ -44,6 +44,7 @@ use patmat_core::error::{ErrorCode, ErrorRecovery, PatmatError};
 use patmat_core::evidence::DeliveryState;
 use patmat_core::identity::{HostKind, Incarnation};
 use patmat_core::ids::{IdKind, is_id};
+use patmat_core::reattach::ExecutionOwnerKind;
 use patmat_core::screen::{InputState, ScreenAssessment, ScreenPromptKind};
 use patmat_core::transport::TransportChannel;
 use patmat_host::herdr::{HERDR_SPAWN_TERMINAL_KIND, herdr_codex_spawn_terminal_incarnation};
@@ -772,6 +773,14 @@ fn inspect_close_impact_under_locks(
                 ErrorCode::TargetGone,
                 "child instance already marked ended",
             ))
+        } else if child_is_dsh {
+            match dsh::inspect_if_dsh(state, &child_addr) {
+                Some(res) => res,
+                None => Err(PatmatError::new(
+                    ErrorCode::TargetGone,
+                    "dsh ACP sub-agent binding is no longer live",
+                )),
+            }
         } else {
             adapter.inspect(&child_addr, now_utc_ms())
         };
@@ -1552,12 +1561,18 @@ pub fn handle_close_agent(
         .clone()
         .or_else(|| target.inst.current_name.clone());
 
-    if target.is_dsh(state) {
+    let target_is_dsh = target.is_dsh(state);
+    let target_has_formal_dsh_binding = target_is_dsh
+        && (target.inst.incarnation_kind == "dsh_acp"
+            || state
+                .dsh
+                .has_binding_for(&target.disc.session, &target.disc.host_agent.pane_id));
+    if target_is_dsh && !target_has_formal_dsh_binding {
         return Err(RpcError::application(
             &PatmatError::new(
                 ErrorCode::ClientUnsupported,
                 format!(
-                    "close_agent is not supported for ACP dsh target {target_address}; pane close is forbidden for dsh."
+                    "close_agent is not supported for unmanaged dsh target {target_address}; pane close is forbidden for unmanaged dsh."
                 ),
             )
             .with_stage("close")
@@ -1603,9 +1618,21 @@ pub fn handle_close_agent(
         ));
     };
 
-    let live_target = adapter
-        .inspect(&target.host_addr(), now_utc_ms())
-        .map_err(|e| {
+    let live_target = if target_is_dsh {
+        match dsh::inspect_if_dsh(state, &target.host_addr()) {
+            Some(res) => res,
+            None => Err(PatmatError::new(
+                ErrorCode::TargetGone,
+                format!("{target_address} dsh ACP binding is already gone."),
+            )
+            .with_stage("close")
+            .with_host(host_kind.as_str())
+            .with_target(&target_address)),
+        }
+    } else {
+        adapter.inspect(&target.host_addr(), now_utc_ms())
+    }
+    .map_err(|e| {
             if matches!(e.code, ErrorCode::TargetNotFound | ErrorCode::TargetGone) {
                 RpcError::application(
                     &PatmatError::new(
@@ -1840,11 +1867,16 @@ pub fn handle_close_agent(
             &child.inst,
             None,
         );
-        let close_attempt: ChildCloseAttempt = if child_is_dsh {
+        let child_formal_dsh = child_is_dsh
+            && (child.inst.incarnation_kind == "dsh_acp"
+                || state
+                    .dsh
+                    .has_binding_for(&target.disc.session, &child.inst.pane_id));
+        let close_attempt: ChildCloseAttempt = if child_is_dsh && !child_formal_dsh {
                 Err((
                     CloseItemOutcomeKind::Skipped,
                     ErrorCode::ClientUnsupported.as_str().into(),
-                    "ACP dsh sub-agent cannot be closed via pane dismiss".into(),
+                    "unmanaged dsh sub-agent cannot be closed via pane dismiss".into(),
                 ))
             } else {
                 match child.live_state {
@@ -1884,8 +1916,11 @@ pub fn handle_close_agent(
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty())
                             .map(str::to_string);
-                        match adapter.dismiss(
+                        match dsh::close_formal_or_host(
+                            state,
+                            adapter,
                             &verified,
+                            ExecutionOwnerKind::ManagedSubAgent,
                             &DismissSpec {
                                 force: true,
                                 created_tab_id: child.relation.created_tab_id.clone(),
@@ -2047,8 +2082,16 @@ pub fn handle_close_agent(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let target_close_res = adapter.dismiss(
+    let target_owner_kind = if is_main_agent {
+        ExecutionOwnerKind::IndependentMainAgent
+    } else {
+        ExecutionOwnerKind::ManagedSubAgent
+    };
+    let target_close_res = dsh::close_formal_or_host(
+        state,
+        adapter,
         &target_verified,
+        target_owner_kind,
         &DismissSpec {
             force: true,
             created_tab_id: target_created_tab_id.clone(),
