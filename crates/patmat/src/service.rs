@@ -386,7 +386,7 @@ impl QueueResumeGateStore {
     }
 
     /// Arm the pre-reinstall queue pause gate inside `state_dir` without following symlinks.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn arm(
         state_dir: &Path,
         expected_uid: u32,
@@ -410,7 +410,7 @@ impl QueueResumeGateStore {
 
     /// Arm the pre-reinstall queue pause gate with a `delivery_queue.seq` cutoff only
     /// (leaves `max_paused_notification_seq = None`, failing closed for notifications).
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn arm_with_cutoff(
         state_dir: &Path,
         expected_uid: u32,

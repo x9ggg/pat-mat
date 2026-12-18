@@ -2428,7 +2428,7 @@ mod native {
 
         fn read_file_bounded(&mut self, file: &mut File, max_bytes: u64) -> io::Result<Vec<u8>> {
             let mut buf = Vec::new();
-            file.by_ref()
+            std::io::Read::by_ref(file)
                 .take(max_bytes.saturating_add(1))
                 .read_to_end(&mut buf)?;
             Ok(buf)

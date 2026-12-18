@@ -205,6 +205,7 @@ impl ZeroizingSecret {
         ZeroizingSecret(s.into_bytes())
     }
 
+    #[cfg(unix)]
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
@@ -960,14 +961,14 @@ impl DshManager {
             .observed_audit_for(run_id)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn record_bound_instance_for_test(&self, run_id: &str, binding: &DshHostBinding) {
         let reservation = KnownDshInstanceReservation::acquire(&self.runs, binding.host)
             .expect("test known_dsh_instances capacity exhausted");
         reservation.commit_bound_instance(Some(run_id), binding, None);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn set_known_dsh_instances_cap_for_test(&self, cap: usize) {
         self.runs
             .lock()
@@ -975,7 +976,7 @@ impl DshManager {
             .set_known_dsh_instances_cap_for_test(cap);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn known_dsh_instance_count(&self) -> usize {
         self.runs
             .lock()
@@ -983,7 +984,7 @@ impl DshManager {
             .known_dsh_instance_count()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn pending_dsh_reservations(&self) -> usize {
         self.runs
             .lock()
@@ -991,7 +992,7 @@ impl DshManager {
             .pending_dsh_reservations()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn known_dsh_instances_cap(&self) -> usize {
         self.runs
             .lock()
@@ -999,7 +1000,7 @@ impl DshManager {
             .known_dsh_instances_cap()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn tracked_run_count_for_test(&self) -> usize {
         self.runs
             .lock()
@@ -1007,7 +1008,7 @@ impl DshManager {
             .tracked_run_count()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn prune_inactive_runs_at_for_test(&self, state: &DaemonState, now_ms: i64) -> usize {
         let grants = self
             .runs
@@ -8490,7 +8491,7 @@ fn run_dsh_bridge_cli_with_ops<O: PrivateFsOps>(args: &[String], fs_ops: &mut O)
         }
     };
 
-    let stream = match LocalIpcStream::connect(&sock_path) {
+    let stream = match LocalIpcStream::connect(Path::new(&sock_path)) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("patmat dsh-bridge: failed to connect to daemon attach socket: {e}");

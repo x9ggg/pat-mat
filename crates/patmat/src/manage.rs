@@ -1499,20 +1499,6 @@ pub fn process_executable_path(pid: i32) -> Option<String> {
     crate::sys_linux::process_executable_path(pid)
 }
 
-#[cfg(windows)]
-pub fn process_executable_path(pid: i32) -> Option<String> {
-    if pid <= 0 {
-        return None;
-    }
-    patmat::sys_windows::query_process_executable_path(pid as u32)
-        .map(|p| p.to_string_lossy().into_owned())
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-pub fn process_executable_path(_pid: i32) -> Option<String> {
-    None
-}
-
 /// Kernel-verified identity of the invoking CLI instance (direct parent process of `patmat-rs`)
 /// used to bind a continuous CLI management session (Issue #35 AC3; ADR 0005 / Q22 / Q28).
 ///
@@ -1787,7 +1773,11 @@ fn record_test_auth_event(
         return;
     }
     let log_path = paths.state_dir.join("test_auth_events.jsonl");
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+    {
         let _ = writeln!(
             f,
             "{}",

@@ -1188,12 +1188,12 @@ impl SelftestRunRegistry {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn with_known_dsh_instances_cap(cap: usize) -> Self {
         Self::with_capacity_inner(cap)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn set_known_dsh_instances_cap_for_test(&mut self, cap: usize) {
         assert!(
             self.known_dsh_instances
@@ -2241,22 +2241,22 @@ impl SelftestRunRegistry {
         to_close
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn tracked_run_count(&self) -> usize {
         self.runs.len()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn known_dsh_instance_count(&self) -> usize {
         self.known_dsh_instances.len()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn pending_dsh_reservations(&self) -> usize {
         self.pending_reservations
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn known_dsh_instances_cap(&self) -> usize {
         self.known_dsh_instances_cap
     }

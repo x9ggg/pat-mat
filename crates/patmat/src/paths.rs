@@ -19,6 +19,7 @@ use patmat_core::error::{ErrorCode, ErrorRecovery, PatmatError};
 pub const MAX_CONFIG_FILE_BYTES: u64 = 1_048_576;
 
 /// Maximum Darwin `sun_path` encoded byte length before the terminating NUL (rulings Q6).
+#[cfg(unix)]
 pub const MAX_SUN_PATH_BYTES: usize = 103;
 
 /// Structured internal classification for private directory, socket, and lock-file verification
@@ -975,7 +976,7 @@ pub fn normalize_tmp_path(path: &Path) -> PathBuf {
 
 /// Validate an explicit `PATMAT_CONFIG_DIR` override in `PATMAT_TEST_MODE=1`, refusing
 /// relative paths or any path pointing at the real user `~/.config/patmat` or `~/.local/state/patmat`.
-#[cfg(any(feature = "test-support", test))]
+#[cfg(any(feature = "test-support", all(test, unix)))]
 fn validate_test_config_dir(
     raw: &Path,
     prod_config: &Path,
@@ -1113,10 +1114,10 @@ fn production_config_dir(uid: u32) -> Result<PathBuf, PatmatError> {
         ) {
             return Ok(dirs.config_dir);
         }
-        return Err(PatmatError::new(
+        Err(PatmatError::new(
             ErrorCode::DaemonUnavailable,
             "cannot resolve Windows user config directory (%USERPROFILE%/%APPDATA%)",
-        ));
+        ))
     }
     #[cfg(unix)]
     {
@@ -1145,10 +1146,10 @@ fn production_state_dir(uid: u32) -> Result<PathBuf, PatmatError> {
         ) {
             return Ok(dirs.state_dir);
         }
-        return Err(PatmatError::new(
+        Err(PatmatError::new(
             ErrorCode::DaemonUnavailable,
             "cannot resolve Windows user state directory (%USERPROFILE%/%LOCALAPPDATA%)",
-        ));
+        ))
     }
     #[cfg(unix)]
     {

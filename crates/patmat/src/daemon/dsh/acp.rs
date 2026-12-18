@@ -1387,7 +1387,7 @@ impl AcpClient {
 
     /// Wait until any in-flight prompt finishes (returns to `Idle`), enters `BlockedApproval`, or
     /// the transport closes.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn wait_until_not_working(&self, timeout: Duration) -> AcpSessionState {
         let deadline = Instant::now() + timeout;
         let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());

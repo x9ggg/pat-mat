@@ -6390,9 +6390,14 @@ fn create_exclusive_private_dir(
     expected_parent: &Path,
     uid: u32,
 ) -> Result<(), PatmatError> {
-    let mut db = DirBuilder::new();
     #[cfg(unix)]
-    db.mode(0o700);
+    let db = {
+        let mut db = DirBuilder::new();
+        db.mode(0o700);
+        db
+    };
+    #[cfg(not(unix))]
+    let db = DirBuilder::new();
     db.create(dir).map_err(|e| {
         PatmatError::new(
             ErrorCode::InternalError,

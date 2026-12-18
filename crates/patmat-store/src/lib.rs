@@ -6131,6 +6131,7 @@ impl Store {
                                     actions += 1;
                                 }
                             }
+                            #[cfg(unix)]
                             CredentialObservation::UnsafePermissions(mode) => {
                                 verify_credentials_dir_fd(&dir_file, expected_uid, dir_identity)?;
                                 let prev_obs = read_safe_credential_hash_at(
@@ -6248,6 +6249,7 @@ impl Store {
                                             ),
                                         ));
                                     }
+                                    #[cfg(unix)]
                                     CredentialObservation::UnsafePermissions(prev_mode) => {
                                         if !matches!(token_obs, CredentialObservation::Missing)
                                             && remove_safe_regular_file_at(
@@ -8027,6 +8029,7 @@ const MAX_CREDENTIAL_FILE_BYTES: u64 = 128;
 enum CredentialObservation {
     Missing,
     Valid([u8; 32]),
+    #[cfg(unix)]
     UnsafePermissions(u32),
     UnsafeFile,
     Malformed,
@@ -8852,6 +8855,7 @@ fn renameat_in_dir(
     Ok(())
 }
 
+#[cfg(unix)]
 fn emit_credential_recovery_anomaly(
     anomalies: &mut Vec<CredentialRecoveryAnomaly>,
     client_id: &str,

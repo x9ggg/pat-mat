@@ -134,7 +134,7 @@ impl DeliveryQueueScheduler {
     }
 
     /// Test-only: whether the per-target background worker for `target_instance_id` is running.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn is_worker_active_for_test(&self, target_instance_id: &str) -> bool {
         self.workers
             .lock()
