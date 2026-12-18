@@ -193,11 +193,13 @@ impl DeliveryQueueScheduler {
                 store.list_resumable_queued_targets().unwrap_or_default()
             };
             for target_id in targets {
-                if let Some(Some(max_seq)) = gate_cutoff {
+                if gate_cutoff.is_some() {
                     let head_allowed = {
                         let store = state.store();
                         match store.peek_head_queued_item(&target_id) {
-                            Ok(Some(head)) => head.seq > max_seq,
+                            Ok(Some(head)) => {
+                                !is_queue_item_gated_by_resume_gate(&head, gate_cutoff)
+                            }
                             Ok(None) | Err(_) => false,
                         }
                     };
@@ -268,12 +270,64 @@ impl DeliveryQueueScheduler {
     }
 }
 
-fn is_queue_item_gated_by_resume_gate(state: &DaemonState, item: &DeliveryQueueItem) -> bool {
-    match state.queue_resume_gate_cutoff() {
+/// Pure helper evaluating whether `item` is gated by a previously snapshotted
+/// [`DaemonState::queue_resume_gate_cutoff`] value:
+/// - `None`: no pause gate active (`false`).
+/// - `Some(None)`: fail-closed legacy/corrupt gate (`true`).
+/// - `Some(Some(max_seq))`: gated iff `item.seq <= max_seq`.
+///
+/// Callers MUST snapshot `gate_cutoff = state.queue_resume_gate_cutoff()` BEFORE locking
+/// `state.store()` so lock acquisition strictly follows
+/// `instance_locks -> queue_gate_lock -> queue_resume_gate -> store` (FIX-20).
+pub(crate) const fn is_queue_item_gated_by_resume_gate(
+    item: &DeliveryQueueItem,
+    gate_cutoff: Option<Option<i64>>,
+) -> bool {
+    match gate_cutoff {
         None => false,
         Some(None) => true,
         Some(Some(max_seq)) => item.seq <= max_seq,
     }
+}
+
+/// Snapshot `queue_resume_gate_cutoff` BEFORE locking `store` and check whether
+/// `target_instance_id` has an unpaused, ungated queued head item requiring a worker re-nudge
+/// (canonical lock order: `queue_resume_gate -> store`, FIX-20).
+pub(crate) fn has_actionable_queued_work_for_target(
+    state: &DaemonState,
+    target_instance_id: &str,
+) -> bool {
+    let gate_cutoff = state.queue_resume_gate_cutoff();
+    if matches!(gate_cutoff, Some(None)) {
+        return false;
+    }
+    let store = state.store();
+    match store.get_target_queue_state(target_instance_id) {
+        Ok(Some(s)) if s.paused_reason.is_some() => false,
+        Ok(_) => match store.peek_head_queued_item(target_instance_id) {
+            Ok(Some(head)) => !is_queue_item_gated_by_resume_gate(&head, gate_cutoff),
+            Ok(None) => false,
+            // Transient SQLite busy/error: assume work may exist so queued items never strand.
+            Err(_) => true,
+        },
+        Err(_) => true,
+    }
+}
+
+/// Snapshot `queue_resume_gate_cutoff` BEFORE locking `store` and check whether another ungated
+/// queued item is waiting behind a just-delivered direct item so the background worker should be
+/// woken immediately (canonical lock order: `queue_resume_gate -> store`, FIX-20).
+pub(crate) fn has_ungated_next_queued_item(state: &DaemonState, target_instance_id: &str) -> bool {
+    let gate_cutoff = state.queue_resume_gate_cutoff();
+    if matches!(gate_cutoff, Some(None)) {
+        return false;
+    }
+    let store = state.store();
+    store
+        .peek_head_queued_item(target_instance_id)
+        .ok()
+        .flatten()
+        .is_some_and(|next| !is_queue_item_gated_by_resume_gate(&next, gate_cutoff))
 }
 
 enum WorkerPollOutcome {
@@ -322,21 +376,7 @@ fn worker_loop(
     // If a concurrent nudge arrived right as we cleared `active`, re-nudge so no queued item
     // or pending notification job strands.
     if !state.is_stopping() {
-        let has_queue_work = if matches!(state.queue_resume_gate_cutoff(), Some(None)) {
-            false
-        } else {
-            let store = state.store();
-            match store.get_target_queue_state(&target_instance_id) {
-                Ok(Some(s)) if s.paused_reason.is_some() => false,
-                Ok(_) => match store.peek_head_queued_item(&target_instance_id) {
-                    Ok(Some(head)) => !is_queue_item_gated_by_resume_gate(&state, &head),
-                    Ok(None) => false,
-                    // Transient SQLite busy/error: assume work may exist so queued items never strand.
-                    Err(_) => true,
-                },
-                Err(_) => true,
-            }
-        };
+        let has_queue_work = has_actionable_queued_work_for_target(&state, &target_instance_id);
         let has_notif_work = crate::daemon::notifications::has_actionable_pending_notifications(
             &state,
             &target_instance_id,
@@ -388,6 +428,7 @@ fn poll_target_once(state: &Arc<DaemonState>, target_instance_id: &str) -> Worke
 
     let target_lock = state.instance_locks.lock_for(target_instance_id);
     let target_guard = Some(target_lock.lock().unwrap_or_else(|e| e.into_inner()));
+    let gate_cutoff = state.queue_resume_gate_cutoff();
 
     let head = {
         let store = state.store();
@@ -405,7 +446,7 @@ fn poll_target_once(state: &Arc<DaemonState>, target_instance_id: &str) -> Worke
         }
     };
 
-    if is_queue_item_gated_by_resume_gate(state, &head) {
+    if is_queue_item_gated_by_resume_gate(&head, gate_cutoff) {
         if head.defer_reason != Some(DeliveryDeferReason::QueueResumeGatePaused) {
             let mut store = state.store();
             let _ = store.defer_queue_item(
@@ -588,7 +629,8 @@ pub fn try_dispatch_item_now(
     );
 
     // 1. Check per-target pause state, pre-reinstall queue pause gate & FIFO head order before
-    //    attempting inline dispatch.
+    //    attempting inline dispatch (snapshot `gate_cutoff` BEFORE locking `store`, FIX-20).
+    let gate_cutoff = state.queue_resume_gate_cutoff();
     let (item, head_item, paused_reason, is_head) = {
         let store = state.store();
         let paused = store
@@ -621,7 +663,7 @@ pub fn try_dispatch_item_now(
         );
     };
 
-    if is_queue_item_gated_by_resume_gate(state, &item) {
+    if is_queue_item_gated_by_resume_gate(&item, gate_cutoff) {
         let mut store = state.store();
         let _ = store.defer_queue_item(
             message_id,
@@ -666,7 +708,7 @@ pub fn try_dispatch_item_now(
     if !is_head {
         let head_gated = head_item
             .as_ref()
-            .is_some_and(|h| is_queue_item_gated_by_resume_gate(state, h));
+            .is_some_and(|h| is_queue_item_gated_by_resume_gate(h, gate_cutoff));
         let mut store = state.store();
         let _ = store.defer_queue_item(
             message_id,
@@ -705,19 +747,11 @@ pub fn try_dispatch_item_now(
         } => {
             state.queue.nudge_target(target_instance_id);
         }
-        DispatchOutcome::Delivered { .. } => {
-            // If more non-gated items arrived behind this one while we dispatched, wake worker immediately.
-            let has_more = {
-                let store = state.store();
-                store
-                    .peek_head_queued_item(target_instance_id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|next| !is_queue_item_gated_by_resume_gate(state, &next))
-            };
-            if has_more {
-                state.queue.nudge_target(target_instance_id);
-            }
+        // If more non-gated items arrived behind this one while we dispatched, wake worker immediately.
+        DispatchOutcome::Delivered { .. }
+            if has_ungated_next_queued_item(state, target_instance_id) =>
+        {
+            state.queue.nudge_target(target_instance_id);
         }
         _ => {}
     }
@@ -1169,9 +1203,10 @@ fn dispatch_batch_under_lock(
 
     // 4. Transaction B: atomically claim exact active compatible batch in SQLite BEFORE host call!
     //    Acquire `queue_gate_lock` strictly for the RAM gate read + SQLite claim so `prepare_uninstall`
-    //    and `claim` serialize cleanly (lock order: `instance_lock -> queue_gate_lock -> store`),
+    //    and `claim` serialize cleanly (lock order:
+    //    `instance_locks -> queue_gate_lock -> queue_resume_gate -> store`),
     //    and release `queue_gate_lock` IMMEDIATELY after SQLite claim returns (never held across
-    //    host `inspect`/`read_screen`/prompt/ACP/receipt waits; FIX-05.3).
+    //    host `inspect`/`read_screen`/prompt/ACP/receipt waits; FIX-05.3 / FIX-20).
     let claim_now = daemon_now_ms(&state.paths);
     let claim_res = {
         let _gate_guard = state
@@ -2450,5 +2485,1153 @@ fn build_delivered_outcome_json(
             serde_json::to_string(&res).ok()
         }
         QueueMessageKind::ReplyNotification => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use patmat_core::queue::{QueueOriginClass, SendClaimState};
+
+    fn sample_queue_item(seq: i64) -> DeliveryQueueItem {
+        DeliveryQueueItem {
+            seq,
+            message_id: format!("tel_seq_{seq}"),
+            operation_id: format!("op_seq_{seq}"),
+            message_kind: QueueMessageKind::Tell,
+            origin_class: QueueOriginClass::Peer,
+            from_type: "agent".into(),
+            from_id: "inst_caller".into(),
+            auth_scope: "agent_instance:inst_caller".into(),
+            auth_connection_id: None,
+            auth_conversation_id: None,
+            target_host: HostKind::Herdr,
+            target_session_id: "sess_1".into(),
+            target_instance_id: "inst_target".into(),
+            target_pane_id: "w1:p10".into(),
+            target_address: "alice@w1:p10".into(),
+            target_display: "alice".into(),
+            input_marker: format!("pm_m_{seq}"),
+            rendered_envelope: format!("[patmat tell] seq={seq}"),
+            subject: None,
+            state: QueueItemState::Queued,
+            claim_state: SendClaimState::Unclaimed,
+            attempt_count: 0,
+            defer_reason: None,
+            last_error_code: None,
+            last_error_message: None,
+            last_attempt_at: None,
+            claimed_at: None,
+            created_at: 1_700_000_000_000,
+            updated_at: 1_700_000_000_000,
+            finished_at: None,
+            batch_id: None,
+            batch_marker: None,
+            batch_size: None,
+            batch_index: None,
+            pre_send_seq: None,
+            pre_send_turn: None,
+            pre_send_codex_session_id: None,
+            pre_send_transcript_path: None,
+            pre_send_transcript_offset: None,
+            priority_seq: None,
+            retry_of_message_id: None,
+        }
+    }
+
+    #[test]
+    fn is_queue_item_gated_by_resume_gate_pure_three_state_semantics() {
+        let item_1 = sample_queue_item(1);
+        let item_5 = sample_queue_item(5);
+        let item_6 = sample_queue_item(6);
+
+        // `None`: no active pause gate -> never gated.
+        assert!(!is_queue_item_gated_by_resume_gate(&item_1, None));
+        assert!(!is_queue_item_gated_by_resume_gate(&item_5, None));
+
+        // `Some(None)`: fail-closed legacy/corrupt gate -> always gated.
+        assert!(is_queue_item_gated_by_resume_gate(&item_1, Some(None)));
+        assert!(is_queue_item_gated_by_resume_gate(&item_6, Some(None)));
+
+        // `Some(Some(0))`: confirmed-empty queue cutoff -> all real rows (`seq >= 1`) allowed.
+        assert!(!is_queue_item_gated_by_resume_gate(&item_1, Some(Some(0))));
+
+        // `Some(Some(5))`: `seq <= 5` gated, `seq > 5` ungated.
+        assert!(is_queue_item_gated_by_resume_gate(&item_1, Some(Some(5))));
+        assert!(is_queue_item_gated_by_resume_gate(&item_5, Some(Some(5))));
+        assert!(!is_queue_item_gated_by_resume_gate(&item_6, Some(Some(5))));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod concurrency_tests {
+    use super::*;
+
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::{Barrier, mpsc};
+    use std::time::Instant;
+
+    use patmat_core::queue::QueueOriginClass;
+    use patmat_host::process::{HostExecEnv, endpoint_generation};
+    use patmat_store::{PendingSlotPolicy, QueueEnqueueMeta, QueuedNoticeAdmission, Store};
+    use serde_json::json;
+
+    use crate::daemon::handlers::control::{handle_prepare_uninstall, handle_resume_queue};
+    use crate::paths::{RuntimePaths, effective_uid};
+
+    struct QueueMockHerdrHarness {
+        tmp: tempfile::TempDir,
+        state_dir: PathBuf,
+        runtime_dir: PathBuf,
+        config_dir: PathBuf,
+        mock_state: PathBuf,
+        herdr_bin: PathBuf,
+        sock_path: PathBuf,
+        sock_gen: String,
+        next_seed: AtomicU64,
+    }
+
+    impl QueueMockHerdrHarness {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let state_dir = tmp.path().join("state");
+            let runtime_dir = tmp.path().join("run");
+            let config_dir = tmp.path().join("config");
+            let bin_dir = tmp.path().join("bin");
+            let mock_state = tmp.path().join("mock_state");
+            for d in [&state_dir, &runtime_dir, &config_dir, &bin_dir, &mock_state] {
+                fs::create_dir_all(d).unwrap();
+                fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+
+            let sock_file = tmp.path().join("herdr.sock");
+            fs::write(&sock_file, b"").unwrap();
+            let sock_path = fs::canonicalize(&sock_file).unwrap();
+            let sock_gen = endpoint_generation(&sock_path.to_string_lossy());
+
+            let agents_json = json!({
+                "result": {
+                    "agents": [
+                        {
+                            "pane_id": "w1:p10",
+                            "name": "alice",
+                            "agent": "claude",
+                            "agent_status": "idle",
+                            "terminal_id": "term_10",
+                            "agent_session": {
+                                "agent": "claude",
+                                "source": "herdr:claude",
+                                "kind": "id",
+                                "value": "sess-alice-fix20"
+                            },
+                            "tokens": { "name": "alice" }
+                        },
+                        {
+                            "pane_id": "w1:p11",
+                            "name": "bob",
+                            "agent": "claude",
+                            "agent_status": "idle",
+                            "terminal_id": "term_11",
+                            "agent_session": {
+                                "agent": "claude",
+                                "source": "herdr:claude",
+                                "kind": "id",
+                                "value": "sess-bob-fix20"
+                            },
+                            "tokens": { "name": "bob" }
+                        },
+                        {
+                            "pane_id": "w1:p12",
+                            "name": "caller",
+                            "agent": "claude",
+                            "agent_status": "idle",
+                            "terminal_id": "term_12",
+                            "agent_session": {
+                                "agent": "claude",
+                                "source": "herdr:claude",
+                                "kind": "id",
+                                "value": "sess-caller-fix20"
+                            },
+                            "tokens": { "name": "caller" }
+                        }
+                    ]
+                }
+            });
+            fs::write(mock_state.join("agents.json"), agents_json.to_string()).unwrap();
+
+            let herdr_bin = bin_dir.join("herdr");
+            let script = format!(
+                r#"#!/usr/bin/env python3
+import json
+import sys
+import time
+from pathlib import Path
+
+STATE = Path({mock_state:?})
+SOCK = {sock_str:?}
+
+def safe_pane(p):
+    return p.replace(":", "_").replace("/", "_")
+
+def main():
+    args = sys.argv[1:]
+    if not args:
+        sys.exit(1)
+    if args[0] == "session" and len(args) >= 2 and args[1] == "list":
+        print(json.dumps({{"sessions": [{{"name": "dev", "socket_path": SOCK, "running": True, "pid": 4242}}]}}))
+        return
+    if args[0] == "agent" and len(args) >= 2 and args[1] == "list":
+        print((STATE / "agents.json").read_text())
+        return
+    if args[0] == "agent" and len(args) >= 3 and args[1] == "get":
+        pane_id = args[2]
+        agents = json.loads((STATE / "agents.json").read_text()).get("result", {{}}).get("agents", [])
+        for a in agents:
+            if a.get("pane_id") == pane_id:
+                print(json.dumps({{"result": {{"agent": a}}}}))
+                return
+        print(json.dumps({{"result": {{}}}}))
+        return
+    if args[0] == "agent" and len(args) >= 3 and args[1] == "read":
+        pane_id = args[2]
+        pause_file = STATE / "pause_read_pane.txt"
+        if pause_file.exists() and pause_file.read_text().strip() == pane_id:
+            marker = STATE / f"read_paused_{{safe_pane(pane_id)}}.marker"
+            marker.write_text(pane_id)
+            deadline = time.time() + 10.0
+            while pause_file.exists() and time.time() < deadline:
+                time.sleep(0.01)
+        print("\x1b[1m›\x1b[0m \x1b[2mAsk to do anything\x1b[0m\n  ? for shortcuts")
+        return
+    if args[0] == "agent" and len(args) >= 4 and args[1] == "prompt":
+        pane_id = args[2]
+        text = args[3]
+        pause_file = STATE / "pause_prompt_match.txt"
+        if pause_file.exists():
+            needle = pause_file.read_text().strip()
+            if needle and needle in text:
+                (STATE / "prompt_paused.marker").write_text(needle)
+                deadline = time.time() + 10.0
+                while pause_file.exists() and time.time() < deadline:
+                    time.sleep(0.01)
+        with (STATE / "prompts.log").open("a") as f:
+            f.write(json.dumps({{"pane_id": pane_id, "text": text}}) + "\n")
+        print(json.dumps({{"result": {{"agent_status": "working"}}}}))
+        return
+    print(json.dumps({{"result": {{"ok": True}}}}))
+
+if __name__ == "__main__":
+    main()
+"#,
+                mock_state = mock_state.to_string_lossy(),
+                sock_str = sock_path.to_string_lossy(),
+            );
+            fs::write(&herdr_bin, script).unwrap();
+            fs::set_permissions(&herdr_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+            QueueMockHerdrHarness {
+                tmp,
+                state_dir,
+                runtime_dir,
+                config_dir,
+                mock_state,
+                herdr_bin,
+                sock_path,
+                sock_gen,
+                next_seed: AtomicU64::new(1),
+            }
+        }
+
+        fn build_state_and_instances(
+            &self,
+            daemon_id: &str,
+        ) -> (
+            Arc<DaemonState>,
+            String,
+            String,
+            String,
+            String,
+            HostAgent,
+            HostAgent,
+        ) {
+            let now = now_utc_ms();
+            let store = Store::open(&self.state_dir, now).unwrap();
+            let paths = RuntimePaths {
+                daemon_lock: self.state_dir.join("daemon.lock"),
+                spawn_lock: self.state_dir.join("spawn.lock"),
+                log_dir: self.state_dir.join("logs"),
+                backups_dir: self.state_dir.join("backups"),
+                credentials_dir: self.state_dir.join("credentials"),
+                config_dir: self.config_dir.clone(),
+                socket_path: self.runtime_dir.join("d.sock"),
+                state_dir: self.state_dir.clone(),
+                runtime_dir: self.runtime_dir.clone(),
+                test_mode: true,
+                uid: effective_uid(),
+            };
+            let exec_env = HostExecEnv {
+                path: "/usr/bin:/bin".into(),
+                home: Some(self.tmp.path().join("home").to_string_lossy().into_owned()),
+                mock_state: Some(self.mock_state.to_string_lossy().into_owned()),
+                herdr_bin: Some(self.herdr_bin.clone()),
+                hc_bin: None,
+            };
+            let state = Arc::new(DaemonState::new(
+                daemon_id.into(),
+                now,
+                paths,
+                store,
+                exec_env,
+            ));
+            state.queue.attach(Arc::downgrade(&state));
+
+            let ws = WorkspaceSession {
+                host: HostKind::Herdr,
+                session_name: "dev".into(),
+                endpoint: self.sock_path.to_string_lossy().into_owned(),
+                host_generation: self.sock_gen.clone(),
+            };
+            let inspect_pane = |pane_id: &str| {
+                state
+                    .herdr
+                    .inspect(
+                        &HostAddress {
+                            session: ws.clone(),
+                            pane_id: pane_id.into(),
+                        },
+                        now,
+                    )
+                    .expect("inspect mock herdr pane")
+            };
+            let caller_agent = inspect_pane("w1:p12");
+            let t1_agent = inspect_pane("w1:p10");
+            let t2_agent = inspect_pane("w1:p11");
+
+            let (session_id, caller_id, t1_id, t2_id) = {
+                let mut store = state.store();
+                let sess = store
+                    .upsert_workspace_session(
+                        HostKind::Herdr,
+                        "dev",
+                        &self.sock_path.to_string_lossy(),
+                        &self.sock_gen,
+                        now,
+                        || [0x70; 16],
+                    )
+                    .unwrap();
+                let caller = store
+                    .reconcile_instance(
+                        &sess.session_id,
+                        &caller_agent.pane_id,
+                        &caller_agent.kind,
+                        caller_agent.incarnation.as_ref().unwrap(),
+                        caller_agent.name.as_deref(),
+                        now,
+                        || [0x71; 16],
+                    )
+                    .unwrap()
+                    .instance_id;
+                let t1 = store
+                    .reconcile_instance(
+                        &sess.session_id,
+                        &t1_agent.pane_id,
+                        &t1_agent.kind,
+                        t1_agent.incarnation.as_ref().unwrap(),
+                        t1_agent.name.as_deref(),
+                        now,
+                        || [0x72; 16],
+                    )
+                    .unwrap()
+                    .instance_id;
+                let t2 = store
+                    .reconcile_instance(
+                        &sess.session_id,
+                        &t2_agent.pane_id,
+                        &t2_agent.kind,
+                        t2_agent.incarnation.as_ref().unwrap(),
+                        t2_agent.name.as_deref(),
+                        now,
+                        || [0x73; 16],
+                    )
+                    .unwrap()
+                    .instance_id;
+                (sess.session_id, caller, t1, t2)
+            };
+
+            (
+                state, session_id, caller_id, t1_id, t2_id, t1_agent, t2_agent,
+            )
+        }
+
+        fn next_random_bytes(&self) -> [u8; 16] {
+            let n = self.next_seed.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 16];
+            buf[..8].copy_from_slice(&n.to_le_bytes());
+            buf[8..].copy_from_slice(&(n ^ 0x5a5a_5a5a_5a5a_5a5a).to_le_bytes());
+            buf
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn enqueue_notice(
+            &self,
+            state: &DaemonState,
+            session_id: &str,
+            caller_id: &str,
+            target_id: &str,
+            target_pane: &str,
+            target_name: &str,
+            tag: &str,
+        ) -> (String, i64) {
+            let op_id = format!("op_{tag}");
+            let auth_scope = format!("agent_instance:{caller_id}");
+            let target_addr = format!("{target_name}@{target_pane}");
+            let queue_meta = QueueEnqueueMeta {
+                message_kind: QueueMessageKind::Tell,
+                origin_class: QueueOriginClass::Peer,
+                from_type: "agent",
+                from_id: caller_id,
+                auth_scope: &auth_scope,
+                auth_connection_id: None,
+                auth_conversation_id: None,
+                target_host: HostKind::Herdr,
+                target_session_id: session_id,
+                target_instance_id: target_id,
+                target_pane_id: target_pane,
+                target_address: &target_addr,
+                target_display: target_name,
+                subject: None,
+            };
+            let slot_policy = PendingSlotPolicy {
+                enforce_ordinary_slot: false,
+                replace: false,
+                replace_id: None,
+            };
+            let now = now_utc_ms();
+            let mut store = state.store();
+            let admission = store
+                .admit_notice_with_slot(
+                    &op_id,
+                    caller_id,
+                    tag.as_bytes(),
+                    caller_id,
+                    target_id,
+                    "tel",
+                    now,
+                    &queue_meta,
+                    slot_policy,
+                    || Ok(self.next_random_bytes()),
+                    |msg_id| {
+                        Ok((
+                            format!("pm_{msg_id}"),
+                            format!("[patmat tell id={msg_id}] {tag}"),
+                        ))
+                    },
+                )
+                .expect("admit_notice_with_slot");
+            let message_id = match admission {
+                QueuedNoticeAdmission::Admitted { message_id, .. } => message_id,
+                other => panic!("unexpected admission outcome for {tag}: {other:?}"),
+            };
+            let item = store
+                .get_queue_item(&message_id)
+                .unwrap()
+                .expect("persisted queue item");
+            (message_id, item.seq)
+        }
+
+        fn count_host_prompts_containing(&self, needle: &str) -> usize {
+            fs::read_to_string(self.mock_state.join("prompts.log"))
+                .map(|s| s.lines().filter(|line| line.contains(needle)).count())
+                .unwrap_or(0)
+        }
+
+        fn arm_prompt_pause(&self, needle: &str) {
+            let _ = fs::remove_file(self.mock_state.join("prompt_paused.marker"));
+            fs::write(self.mock_state.join("pause_prompt_match.txt"), needle).unwrap();
+        }
+
+        fn wait_prompt_paused(&self, expected: &str) {
+            let marker = self.mock_state.join("prompt_paused.marker");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if fs::read_to_string(&marker).ok().as_deref() == Some(expected) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            panic!("timed out waiting for mock prompt pause marker {expected}");
+        }
+
+        fn release_prompt_pause(&self) {
+            let _ = fs::remove_file(self.mock_state.join("pause_prompt_match.txt"));
+        }
+
+        fn arm_read_pause(&self, pane_id: &str) {
+            let safe = pane_id.replace([':', '/'], "_");
+            let _ = fs::remove_file(self.mock_state.join(format!("read_paused_{safe}.marker")));
+            fs::write(self.mock_state.join("pause_read_pane.txt"), pane_id).unwrap();
+        }
+
+        fn wait_read_paused(&self, pane_id: &str) {
+            let safe = pane_id.replace([':', '/'], "_");
+            let marker = self.mock_state.join(format!("read_paused_{safe}.marker"));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if marker.exists() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            panic!("timed out waiting for mock read pause marker on {pane_id}");
+        }
+
+        fn release_read_pause(&self) {
+            let _ = fs::remove_file(self.mock_state.join("pause_read_pane.txt"));
+        }
+
+        fn wait_item_state(state: &DaemonState, message_id: &str, expected: QueueItemState) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let cur = {
+                    let store = state.store();
+                    store.get_queue_item(message_id).unwrap().map(|i| i.state)
+                };
+                if cur == Some(expected) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {message_id} to reach {expected:?} (cur={cur:?})"
+                );
+                thread::sleep(Duration::from_millis(15));
+            }
+        }
+
+        fn wait_active_workers_zero(state: &DaemonState) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while state.queue.active_workers.load(Ordering::SeqCst) != 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for active_workers to drain to 0 (cur={})",
+                    state.queue.active_workers.load(Ordering::SeqCst)
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    #[test]
+    fn fix20_worker_exit_recheck_vs_confirm_both_orderings() {
+        let harness = QueueMockHerdrHarness::new();
+        let (state, session_id, caller_id, t1_id, t2_id, _, _) =
+            harness.build_state_and_instances("d_fix20_worker_exit");
+
+        // =====================================================================
+        // Ordering A: worker exit re-check runs BEFORE `confirm` clears the gate
+        // =====================================================================
+        let (msg_old_a, seq_old_a) = harness.enqueue_notice(
+            &state,
+            &session_id,
+            &caller_id,
+            &t1_id,
+            "w1:p10",
+            "alice",
+            "BODY_2A_OLD",
+        );
+        let prep_a = handle_prepare_uninstall(
+            &state,
+            json!({ "continue_with_active_work": true, "purge_data": false }),
+        )
+        .expect("prepare_uninstall ordering 2A");
+        assert_eq!(prep_a["allowed"], true);
+        assert_eq!(prep_a["max_queue_seq"], seq_old_a);
+
+        // Nudge `t1`: worker runs `poll_target_once` -> defers as gated -> executes exit re-check
+        // (`has_actionable_queued_work_for_target` == false) -> exits cleanly.
+        state.queue.nudge_target(&t1_id);
+        QueueMockHerdrHarness::wait_active_workers_zero(&state);
+        assert_eq!(harness.count_host_prompts_containing("BODY_2A_OLD"), 0);
+        {
+            let store = state.store();
+            let it = store.get_queue_item(&msg_old_a).unwrap().unwrap();
+            assert_eq!(it.state, QueueItemState::Queued);
+            assert_eq!(
+                it.defer_reason,
+                Some(DeliveryDeferReason::QueueResumeGatePaused)
+            );
+        }
+
+        // New post-uninstall item (`seq > cutoff`) on `t2` MUST deliver ONCE while gate stays armed.
+        let (msg_new_a, seq_new_a) = harness.enqueue_notice(
+            &state,
+            &session_id,
+            &caller_id,
+            &t2_id,
+            "w1:p11",
+            "bob",
+            "BODY_2A_NEW",
+        );
+        assert!(seq_new_a > seq_old_a);
+        state.queue.nudge_target(&t2_id);
+        QueueMockHerdrHarness::wait_item_state(&state, &msg_new_a, QueueItemState::Delivered);
+        QueueMockHerdrHarness::wait_active_workers_zero(&state);
+        assert_eq!(harness.count_host_prompts_containing("BODY_2A_NEW"), 1);
+        assert_eq!(harness.count_host_prompts_containing("BODY_2A_OLD"), 0);
+
+        // Confirm resume MUST wake `t1` and deliver `msg_old_a` ONCE (no missed wakeup).
+        let conf_a = handle_resume_queue(&state, json!({ "confirm": true }))
+            .expect("confirm resume ordering 2A");
+        assert_eq!(conf_a["confirmed"], true);
+        QueueMockHerdrHarness::wait_item_state(&state, &msg_old_a, QueueItemState::Delivered);
+        QueueMockHerdrHarness::wait_active_workers_zero(&state);
+        assert_eq!(harness.count_host_prompts_containing("BODY_2A_OLD"), 1);
+        assert_eq!(harness.count_host_prompts_containing("BODY_2A_NEW"), 1);
+
+        // =====================================================================
+        // Ordering B1: `confirm` runs AFTER worker breaks out of loop and BEFORE
+        //              worker executes `active.store(false)` + exit re-check
+        // =====================================================================
+        let (msg_old_b1, seq_old_b1) = harness.enqueue_notice(
+            &state,
+            &session_id,
+            &caller_id,
+            &t1_id,
+            "w1:p10",
+            "alice",
+            "BODY_2B1_OLD",
+        );
+        let prep_b1 = handle_prepare_uninstall(
+            &state,
+            json!({ "continue_with_active_work": true, "purge_data": false }),
+        )
+        .expect("prepare_uninstall ordering 2B1");
+        assert_eq!(prep_b1["max_queue_seq"], seq_old_b1);
+
+        // Hold `signal.active == true` to reproduce the exact SeqCst window where `confirm`'s
+        // `nudge_target` observes the exiting worker still active and cannot spawn a replacement.
+        let signal_t1 = {
+            let mut map = state.queue.workers.lock().unwrap();
+            map.entry(t1_id.clone())
+                .or_insert_with(|| Arc::new(TargetWorkerSignal::new()))
+                .clone()
+        };
+        signal_t1.active.store(true, Ordering::SeqCst);
+
+        let conf_b1 = handle_resume_queue(&state, json!({ "confirm": true }))
+            .expect("confirm resume ordering 2B1");
+        assert_eq!(conf_b1["confirmed"], true);
+        // Because `signal.active` was still true, `confirm` could not spawn a worker yet.
+        assert_eq!(harness.count_host_prompts_containing("BODY_2B1_OLD"), 0);
+
+        // Now run the exact worker exit sequence (clear `active`, snapshot gate before `store`,
+        // re-nudge on actionable work).
+        signal_t1.active.store(false, Ordering::SeqCst);
+        let has_work = has_actionable_queued_work_for_target(&state, &t1_id);
+        assert!(
+            has_work,
+            "worker exit re-check MUST observe cleared resume gate and detect queued work"
+        );
+        state.queue.nudge_target(&t1_id);
+        QueueMockHerdrHarness::wait_item_state(&state, &msg_old_b1, QueueItemState::Delivered);
+        QueueMockHerdrHarness::wait_active_workers_zero(&state);
+        assert_eq!(harness.count_host_prompts_containing("BODY_2B1_OLD"), 1);
+
+        // =====================================================================
+        // Ordering B2: multi-round concurrent Barrier race between worker exit
+        //              re-check / nudge and `handle_resume_queue(confirm=true)`
+        // =====================================================================
+        for round in 0..6usize {
+            let old_tag = format!("BODY_2B2_OLD_{round}");
+            let new_tag = format!("BODY_2B2_NEW_{round}");
+            let (msg_old, seq_old) = harness.enqueue_notice(
+                &state,
+                &session_id,
+                &caller_id,
+                &t1_id,
+                "w1:p10",
+                "alice",
+                &old_tag,
+            );
+            let prep = handle_prepare_uninstall(
+                &state,
+                json!({ "continue_with_active_work": true, "purge_data": false }),
+            )
+            .expect("prepare_uninstall race round");
+            assert_eq!(prep["max_queue_seq"], seq_old);
+
+            // New item on `t2` delivers ONCE while old item on `t1` stays isolated (0 prompts).
+            let (msg_new, seq_new) = harness.enqueue_notice(
+                &state,
+                &session_id,
+                &caller_id,
+                &t2_id,
+                "w1:p11",
+                "bob",
+                &new_tag,
+            );
+            assert!(seq_new > seq_old);
+            state.queue.nudge_target(&t2_id);
+            QueueMockHerdrHarness::wait_item_state(&state, &msg_new, QueueItemState::Delivered);
+            assert_eq!(harness.count_host_prompts_containing(&new_tag), 1);
+            assert_eq!(harness.count_host_prompts_containing(&old_tag), 0);
+
+            let barrier = Arc::new(Barrier::new(3));
+            let (tx_done, rx_done) = mpsc::channel();
+            {
+                let st = Arc::clone(&state);
+                let b = Arc::clone(&barrier);
+                let tid = t1_id.clone();
+                let tx = tx_done.clone();
+                thread::spawn(move || {
+                    b.wait();
+                    st.queue.nudge_target(&tid);
+                    let _ = tx.send("nudge");
+                });
+            }
+            {
+                let st = Arc::clone(&state);
+                let b = Arc::clone(&barrier);
+                let tid = t1_id.clone();
+                let tx = tx_done.clone();
+                thread::spawn(move || {
+                    b.wait();
+                    for _ in 0..16 {
+                        let _ = has_actionable_queued_work_for_target(&st, &tid);
+                    }
+                    let _ = tx.send("recheck");
+                });
+            }
+            {
+                let st = Arc::clone(&state);
+                let b = Arc::clone(&barrier);
+                let tx = tx_done;
+                thread::spawn(move || {
+                    b.wait();
+                    let res = handle_resume_queue(&st, json!({ "confirm": true }))
+                        .expect("confirm resume in race round");
+                    assert_eq!(res["confirmed"], true);
+                    let _ = tx.send("confirm");
+                });
+            }
+
+            for _ in 0..3 {
+                rx_done
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("worker exit re-check vs confirm must not deadlock/hang");
+            }
+            QueueMockHerdrHarness::wait_item_state(&state, &msg_old, QueueItemState::Delivered);
+            QueueMockHerdrHarness::wait_active_workers_zero(&state);
+            assert_eq!(harness.count_host_prompts_containing(&old_tag), 1);
+            assert_eq!(harness.count_host_prompts_containing(&new_tag), 1);
+        }
+
+        state.request_stop();
+        state.queue.notify_shutdown();
+        QueueMockHerdrHarness::wait_active_workers_zero(&state);
+    }
+
+    #[test]
+    fn fix20_direct_delivery_next_item_check_vs_uninstall_both_orderings() {
+        let harness = QueueMockHerdrHarness::new();
+        let (state, session_id, caller_id, t1_id, t2_id, t1_agent, t2_agent) =
+            harness.build_state_and_instances("d_fix20_direct_next");
+
+        // =====================================================================
+        // Ordering A1: uninstall arms gate BEFORE direct-delivery next-item check
+        //              (old next item MUST stay gated with 0 deliveries)
+        // =====================================================================
+        let (msg_a1_first, _) = harness.enqueue_notice(
+            &state,
+            &session_id,
+            &caller_id,
+            &t1_id,
+            "w1:p10",
+            "alice",
+            "BODY_3A1_FIRST",
+        );
+        harness.arm_prompt_pause("BODY_3A1_FIRST");
+        let (tx_a1, rx_a1) = mpsc::channel();
+        {
+            let st = Arc::clone(&state);
+            let tid = t1_id.clone();
+            let mid = msg_a1_first.clone();
+            let agent = t1_agent.clone();
+            thread::spawn(move || {
+                let lock = st.instance_locks.lock_for(&tid);
+                let guard = Some(lock.lock().unwrap());
+                let out = try_dispatch_item_now(&st, &tid, &mid, agent, guard, Vec::new());
+                let _ = tx_a1.send(out);
+            });
+        }
+        harness.wait_prompt_paused("BODY_3A1_FIRST");
+
+        // While `msg_a1_first` is in-flight at host (all locks released!), enqueue `msg_a1_old_next`
+        // behind it and arm uninstall gate BEFORE `msg_a1_first` returns into next-item check.
+        let (msg_a1_old_next, seq_a1_old_next) = harness.enqueue_notice(
+            &state,
+            &session_id,
+            &caller_id,
+            &t1_id,
+            "w1:p10",
+            "alice",
+            "BODY_3A1_OLD_NEXT",
+        );
+        let prep_a1 = handle_prepare_uninstall(
+            &state,
+            json!({ "continue_with_active_work": true, "purge_data": false }),
+        )
+        .expect("prepare_uninstall ordering 3A1");
+        assert_eq!(prep_a1["allowed"], true);
+        assert_eq!(prep_a1["max_queue_seq"], seq_a1_old_next);
+
+        harness.release_prompt_pause();
+        let out_a1 = rx_a1
+            .recv_timeout(Duration::from_secs(5))
+            .expect("try_dispatch_item_now must not deadlock/hang in ordering 3A1");
+        assert!(matches!(out_a1, DispatchOutcome::Delivered { .. }));
+        QueueMockHerdrHarness::wait_active_workers_zero(&state);
+        assert_eq!(harness.count_host_prompts_containing("BODY_3A1_FIRST"), 1);
+        assert_eq!(
+            harness.count_host_prompts_containing("BODY_3A1_OLD_NEXT"),
+            0,
+            "old item behind direct delivery MUST NOT bypass uninstall gate"
+        );
+        assert_eq!(
+            state
+                .store()
+                .get_queue_item(&msg_a1_old_next)
+                .unwrap()
+                .unwrap()
+                .state,
+            QueueItemState::Queued
+        );
+
+        // =====================================================================
+        // Ordering A2: uninstall armed BEFORE direct-delivery next-item check,
+        //              and a NEW post-uninstall item (`seq > cutoff`) arrives behind
+        //              an in-flight delivery -> MUST wake worker and deliver ONCE
+        // =====================================================================
+        let (msg_a2_first, seq_a2_first) = harness.enqueue_notice(
+            &state,
+            &session_id,
+            &caller_id,
+            &t2_id,
+            "w1:p11",
+            "bob",
+            "BODY_3A2_FIRST",
+        );
+        assert!(seq_a2_first > seq_a1_old_next);
+        harness.arm_prompt_pause("BODY_3A2_FIRST");
+        let (tx_a2, rx_a2) = mpsc::channel();
+        {
+            let st = Arc::clone(&state);
+            let tid = t2_id.clone();
+            let mid = msg_a2_first.clone();
+            let agent = t2_agent.clone();
+            thread::spawn(move || {
+                let lock = st.instance_locks.lock_for(&tid);
+                let guard = Some(lock.lock().unwrap());
+                let out = try_dispatch_item_now(&st, &tid, &mid, agent, guard, Vec::new());
+                let _ = tx_a2.send(out);
+            });
+        }
+        harness.wait_prompt_paused("BODY_3A2_FIRST");
+
+        // Re-arm uninstall gate while `msg_a2_first` is in-flight (`max_queue_seq == seq_a2_first`).
+        let prep_a2 = handle_prepare_uninstall(
+            &state,
+            json!({ "continue_with_active_work": true, "purge_data": false }),
+        )
+        .expect("prepare_uninstall ordering 3A2");
+        assert_eq!(prep_a2["max_queue_seq"], seq_a2_first);
+
+        // Enqueue NEW item strictly AFTER uninstall (`seq > cutoff`) behind `msg_a2_first`.
+        let (msg_a2_new_next, seq_a2_new_next) = harness.enqueue_notice(
+            &state,
+            &session_id,
+            &caller_id,
+            &t2_id,
+            "w1:p11",
+            "bob",
+            "BODY_3A2_NEW_NEXT",
+        );
+        assert!(seq_a2_new_next > seq_a2_first);
+
+        harness.release_prompt_pause();
+        let out_a2 = rx_a2
+            .recv_timeout(Duration::from_secs(5))
+            .expect("try_dispatch_item_now must not deadlock/hang in ordering 3A2");
+        assert!(matches!(out_a2, DispatchOutcome::Delivered { .. }));
+        // Direct-delivery next-item check MUST wake `t2` worker for ungated `msg_a2_new_next`.
+        QueueMockHerdrHarness::wait_item_state(&state, &msg_a2_new_next, QueueItemState::Delivered);
+        QueueMockHerdrHarness::wait_active_workers_zero(&state);
+        assert_eq!(harness.count_host_prompts_containing("BODY_3A2_FIRST"), 1);
+        assert_eq!(
+            harness.count_host_prompts_containing("BODY_3A2_NEW_NEXT"),
+            1
+        );
+        // Meanwhile `msg_a1_old_next` on `t1` MUST STILL have 0 deliveries until confirm!
+        assert_eq!(
+            harness.count_host_prompts_containing("BODY_3A1_OLD_NEXT"),
+            0
+        );
+
+        handle_resume_queue(&state, json!({ "confirm": true }))
+            .expect("confirm resume after ordering 3A");
+        QueueMockHerdrHarness::wait_item_state(&state, &msg_a1_old_next, QueueItemState::Delivered);
+        QueueMockHerdrHarness::wait_active_workers_zero(&state);
+        assert_eq!(
+            harness.count_host_prompts_containing("BODY_3A1_OLD_NEXT"),
+            1
+        );
+        assert_eq!(
+            harness.count_host_prompts_containing("BODY_3A2_NEW_NEXT"),
+            1
+        );
+
+        // =====================================================================
+        // Ordering B1: direct-delivery next-item check runs BEFORE uninstall
+        //              (nudges worker), then uninstall arms gate BEFORE worker claims
+        // =====================================================================
+        let (msg_b1_first, _) = harness.enqueue_notice(
+            &state,
+            &session_id,
+            &caller_id,
+            &t1_id,
+            "w1:p10",
+            "alice",
+            "BODY_3B1_FIRST",
+        );
+        harness.arm_prompt_pause("BODY_3B1_FIRST");
+        let (tx_b1, rx_b1) = mpsc::channel();
+        {
+            let st = Arc::clone(&state);
+            let tid = t1_id.clone();
+            let mid = msg_b1_first.clone();
+            let agent = t1_agent.clone();
+            thread::spawn(move || {
+                let lock = st.instance_locks.lock_for(&tid);
+                let guard = Some(lock.lock().unwrap());
+                let out = try_dispatch_item_now(&st, &tid, &mid, agent, guard, Vec::new());
+                let _ = tx_b1.send(out);
+            });
+        }
+        harness.wait_prompt_paused("BODY_3B1_FIRST");
+
+        let (msg_b1_old_next, seq_b1_old_next) = harness.enqueue_notice(
+            &state,
+            &session_id,
+            &caller_id,
+            &t1_id,
+            "w1:p10",
+            "alice",
+            "BODY_3B1_OLD_NEXT",
+        );
+        // Pause the worker that `try_dispatch_item_now`'s next-item check wakes during pre-send
+        // `herdr agent read` (strictly BEFORE Transaction B `queue_gate_lock -> claim`).
+        harness.arm_read_pause("w1:p10");
+        harness.release_prompt_pause();
+        let out_b1 = rx_b1
+            .recv_timeout(Duration::from_secs(5))
+            .expect("try_dispatch_item_now must finish cleanly in ordering 3B1");
+        assert!(matches!(out_b1, DispatchOutcome::Delivered { .. }));
+        harness.wait_read_paused("w1:p10");
+
+        // Now arm uninstall gate BEFORE worker enters Transaction B claim!
+        let prep_b1 = handle_prepare_uninstall(
+            &state,
+            json!({ "continue_with_active_work": true, "purge_data": false }),
+        )
+        .expect("prepare_uninstall ordering 3B1");
+        assert_eq!(prep_b1["max_queue_seq"], seq_b1_old_next);
+
+        harness.release_read_pause();
+        QueueMockHerdrHarness::wait_active_workers_zero(&state);
+        assert_eq!(harness.count_host_prompts_containing("BODY_3B1_FIRST"), 1);
+        assert_eq!(
+            harness.count_host_prompts_containing("BODY_3B1_OLD_NEXT"),
+            0,
+            "worker woken before uninstall MUST be blocked at Transaction B claim with zero bypass"
+        );
+        {
+            let store = state.store();
+            let it = store.get_queue_item(&msg_b1_old_next).unwrap().unwrap();
+            assert_eq!(it.state, QueueItemState::Queued);
+            assert_eq!(
+                it.defer_reason,
+                Some(DeliveryDeferReason::QueueResumeGatePaused)
+            );
+        }
+
+        // New post-uninstall item delivers ONCE while old item stays gated.
+        let (msg_b1_new, seq_b1_new) = harness.enqueue_notice(
+            &state,
+            &session_id,
+            &caller_id,
+            &t2_id,
+            "w1:p11",
+            "bob",
+            "BODY_3B1_NEW",
+        );
+        assert!(seq_b1_new > seq_b1_old_next);
+        state.queue.nudge_target(&t2_id);
+        QueueMockHerdrHarness::wait_item_state(&state, &msg_b1_new, QueueItemState::Delivered);
+        assert_eq!(harness.count_host_prompts_containing("BODY_3B1_NEW"), 1);
+        assert_eq!(
+            harness.count_host_prompts_containing("BODY_3B1_OLD_NEXT"),
+            0
+        );
+
+        handle_resume_queue(&state, json!({ "confirm": true }))
+            .expect("confirm resume after ordering 3B1");
+        QueueMockHerdrHarness::wait_item_state(&state, &msg_b1_old_next, QueueItemState::Delivered);
+        QueueMockHerdrHarness::wait_active_workers_zero(&state);
+        assert_eq!(
+            harness.count_host_prompts_containing("BODY_3B1_OLD_NEXT"),
+            1
+        );
+        assert_eq!(harness.count_host_prompts_containing("BODY_3B1_NEW"), 1);
+
+        // =====================================================================
+        // Ordering B2: multi-round live concurrent Barrier race between
+        //              direct-delivery next-item check and `handle_prepare_uninstall`
+        // =====================================================================
+        for round in 0..6usize {
+            let first_tag = format!("BODY_3B2_FIRST_{round}");
+            let next_tag = format!("BODY_3B2_NEXT_{round}");
+            let new_tag = format!("BODY_3B2_NEW_{round}");
+
+            let (msg_first, _) = harness.enqueue_notice(
+                &state,
+                &session_id,
+                &caller_id,
+                &t1_id,
+                "w1:p10",
+                "alice",
+                &first_tag,
+            );
+            harness.arm_prompt_pause(&first_tag);
+            let (tx_disp, rx_disp) = mpsc::channel();
+            {
+                let st = Arc::clone(&state);
+                let tid = t1_id.clone();
+                let mid = msg_first.clone();
+                let agent = t1_agent.clone();
+                thread::spawn(move || {
+                    let lock = st.instance_locks.lock_for(&tid);
+                    let guard = Some(lock.lock().unwrap());
+                    let out = try_dispatch_item_now(&st, &tid, &mid, agent, guard, Vec::new());
+                    let _ = tx_disp.send(out);
+                });
+            }
+            harness.wait_prompt_paused(&first_tag);
+
+            let (msg_next, _) = harness.enqueue_notice(
+                &state,
+                &session_id,
+                &caller_id,
+                &t1_id,
+                "w1:p10",
+                "alice",
+                &next_tag,
+            );
+
+            let barrier = Arc::new(Barrier::new(3));
+            let (tx_u, rx_u) = mpsc::channel();
+            let (tx_c, rx_c) = mpsc::channel();
+            {
+                let st = Arc::clone(&state);
+                let b = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    b.wait();
+                    let res = handle_prepare_uninstall(
+                        &st,
+                        json!({ "continue_with_active_work": true, "purge_data": false }),
+                    );
+                    let _ = tx_u.send(res);
+                });
+            }
+            {
+                let st = Arc::clone(&state);
+                let b = Arc::clone(&barrier);
+                let tid = t1_id.clone();
+                thread::spawn(move || {
+                    b.wait();
+                    for _ in 0..16 {
+                        let _ = has_ungated_next_queued_item(&st, &tid);
+                    }
+                    let _ = tx_c.send(());
+                });
+            }
+            barrier.wait();
+            harness.release_prompt_pause();
+
+            let disp_out = rx_disp
+                .recv_timeout(Duration::from_secs(10))
+                .expect("direct delivery deadlocked/hung in concurrent race");
+            assert!(matches!(disp_out, DispatchOutcome::Delivered { .. }));
+            let prep_out = rx_u
+                .recv_timeout(Duration::from_secs(10))
+                .expect("prepare_uninstall deadlocked/hung in concurrent race")
+                .expect("prepare_uninstall succeeded");
+            assert_eq!(prep_out["allowed"], true);
+            rx_c.recv_timeout(Duration::from_secs(10))
+                .expect("has_ungated_next_queued_item deadlocked/hung in concurrent race");
+
+            QueueMockHerdrHarness::wait_active_workers_zero(&state);
+            assert_eq!(harness.count_host_prompts_containing(&first_tag), 1);
+
+            let next_state = state
+                .store()
+                .get_queue_item(&msg_next)
+                .unwrap()
+                .unwrap()
+                .state;
+            let next_prompts_before_confirm = harness.count_host_prompts_containing(&next_tag);
+            match next_state {
+                QueueItemState::Queued => {
+                    assert_eq!(
+                        next_prompts_before_confirm, 0,
+                        "gated next item must have 0 deliveries before confirm (round {round})"
+                    );
+                }
+                QueueItemState::Delivered => {
+                    assert_eq!(
+                        next_prompts_before_confirm, 1,
+                        "next item claimed before uninstall must be delivered at most once (round {round})"
+                    );
+                }
+                other => panic!("unexpected next item state in round {round}: {other:?}"),
+            }
+
+            // Post-uninstall new item delivers ONCE.
+            let (msg_new, _) = harness.enqueue_notice(
+                &state,
+                &session_id,
+                &caller_id,
+                &t2_id,
+                "w1:p11",
+                "bob",
+                &new_tag,
+            );
+            state.queue.nudge_target(&t2_id);
+            QueueMockHerdrHarness::wait_item_state(&state, &msg_new, QueueItemState::Delivered);
+            assert_eq!(harness.count_host_prompts_containing(&new_tag), 1);
+
+            // Confirm resume delivers `msg_next` if it was gated, never duplicating if already sent.
+            handle_resume_queue(&state, json!({ "confirm": true }))
+                .expect("confirm resume after race round");
+            QueueMockHerdrHarness::wait_item_state(&state, &msg_next, QueueItemState::Delivered);
+            QueueMockHerdrHarness::wait_active_workers_zero(&state);
+            assert_eq!(harness.count_host_prompts_containing(&next_tag), 1);
+            assert_eq!(harness.count_host_prompts_containing(&new_tag), 1);
+        }
+
+        state.request_stop();
+        state.queue.notify_shutdown();
+        QueueMockHerdrHarness::wait_active_workers_zero(&state);
     }
 }

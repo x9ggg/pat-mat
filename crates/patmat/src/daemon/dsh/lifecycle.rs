@@ -4260,7 +4260,7 @@ impl DshManager {
     /// - Holds ZERO SQLite transactions, store guards, or cross-instance delivery locks during
     ///   idle waits or ACP I/O.
     /// - Enforces `target_queue_states` (`delivery_unknown`) pauses and the FIX-05 × FIX-10
-    ///   pre-reinstall `paused_notification_cutoff` under `queue_gate_lock -> store`.
+    ///   pre-reinstall `paused_notification_cutoff` under `queue_gate_lock -> queue_resume_gate -> store`.
     /// - Keyed by exact `NotificationJobCasKey` (`(task_id, notification_kind, revision_seq)`) so
     ///   a stale generation A can NEVER claim or overwrite generation B (`correction`).
     /// - Preserves SQLite `pending` rows across daemon stop for surviving formal `dsh` sessions so
@@ -4349,26 +4349,14 @@ impl DshManager {
         // Enforce target pause (`delivery_unknown`) and FIX-05 × FIX-10 pre-reinstall notification
         // cutoff BEFORE reserving ACP or enqueuing into the bounded RAM FIFO (keeping job `pending`
         // in SQLite with 0 ACP prompts and no spurious TTL expiration while paused/gated!).
+        // Snapshots `queue_resume_gate` BEFORE locking `store` (FIX-20 canonical lock order).
+        if let Some(defer_reason) =
+            precheck_dsh_notification_pause_or_gate(state, &orig_inst.instance_id, job.seq)
         {
-            let store = state.store();
-            if let Ok(Some(tqs)) = store.get_target_queue_state(&orig_inst.instance_id) {
-                if tqs.paused_reason.is_some() {
-                    return DshReplyNotifyResult::Deferred {
-                        brief,
-                        defer_reason: DeliveryDeferReason::TargetPaused,
-                    };
-                }
-            }
-            let notif_cutoff =
-                crate::daemon::handlers::control::notification_cutoff_from_gate_state(
-                    &state.queue_resume_gate_state(),
-                );
-            if is_notification_seq_gated(job.seq, notif_cutoff) {
-                return DshReplyNotifyResult::Deferred {
-                    brief,
-                    defer_reason: DeliveryDeferReason::QueueResumeGatePaused,
-                };
-            }
+            return DshReplyNotifyResult::Deferred {
+                brief,
+                defer_reason,
+            };
         }
 
         // Fast path: when FIFO queue is completely empty and idle, atomically reserve the ACP slot.
@@ -5067,6 +5055,38 @@ impl DshManager {
     }
 }
 
+/// Snapshot the pre-reinstall notification cutoff BEFORE acquiring `store` so lock acquisition
+/// strictly obeys the canonical lock order
+/// `instance_locks -> queue_gate_lock -> queue_resume_gate -> store` (FIX-20).
+///
+/// Returns `Some(DeliveryDeferReason::TargetPaused)` when `target_instance_id` is paused (e.g.
+/// `delivery_unknown`), `Some(DeliveryDeferReason::QueueResumeGatePaused)` when `job_seq` is
+/// gated by the snapshotted notification cutoff, or `None` when eligible to proceed to claim.
+pub(crate) fn precheck_dsh_notification_pause_or_gate(
+    state: &DaemonState,
+    target_instance_id: &str,
+    job_seq: i64,
+) -> Option<DeliveryDeferReason> {
+    let notif_cutoff = crate::daemon::handlers::control::notification_cutoff_from_gate_state(
+        &state.queue_resume_gate_state(),
+    );
+    let target_paused = {
+        let store = state.store();
+        store
+            .get_target_queue_state(target_instance_id)
+            .ok()
+            .flatten()
+            .is_some_and(|tqs| tqs.paused_reason.is_some())
+    };
+    if target_paused {
+        Some(DeliveryDeferReason::TargetPaused)
+    } else if is_notification_seq_gated(job_seq, notif_cutoff) {
+        Some(DeliveryDeferReason::QueueResumeGatePaused)
+    } else {
+        None
+    }
+}
+
 fn classify_acp_notification_outcome(
     outcome: AcpPromptDelivery,
 ) -> (NotificationState, Option<String>, Option<String>) {
@@ -5299,19 +5319,10 @@ fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSe
         // 4b. Respect `target_queue_states` pause (`delivery_unknown`) and FIX-05 × FIX-10
         //     pre-reinstall notification cutoff: pop from RAM cache while keeping `pending` in
         //     SQLite so unpause / `resume-queue --confirm` wakes `queue.rs` cleanly!
-        let paused_or_gated = {
-            let notif_cutoff =
-                crate::daemon::handlers::control::notification_cutoff_from_gate_state(
-                    &state.queue_resume_gate_state(),
-                );
-            let store = state.store();
-            let target_paused = store
-                .get_target_queue_state(&binding.instance_id)
-                .ok()
-                .flatten()
-                .is_some_and(|tqs| tqs.paused_reason.is_some());
-            target_paused || is_notification_seq_gated(front.job_seq, notif_cutoff)
-        };
+        //     Uses `precheck_dsh_notification_pause_or_gate` (`queue_resume_gate -> store`, FIX-20).
+        let paused_or_gated =
+            precheck_dsh_notification_pause_or_gate(&state, &binding.instance_id, front.job_seq)
+                .is_some();
         if paused_or_gated {
             let mut q = sess
                 .reply_queue
@@ -5398,8 +5409,8 @@ fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSe
             continue;
         };
 
-        // 6. Atomically CAS-claim the EXACT generation in SQLite under `queue_gate_lock -> store`
-        //    (released immediately BEFORE ACP write!).
+        // 6. Atomically CAS-claim the EXACT generation in SQLite under
+        //    `queue_gate_lock -> queue_resume_gate -> store` (released immediately BEFORE ACP write!).
         let claim_res = {
             let _gate_guard = state
                 .queue_gate_lock
@@ -10254,6 +10265,8 @@ def run_bridge(pane_id, attach_sock, token_file, mode):
                 wf.write(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": "acp-mock-" + pane_id}}}}) + "\n")
                 wf.flush()
             elif method == "session/prompt":
+                with (STATE / "acp_prompts.log").open("a") as f:
+                    f.write(json.dumps({{"pane_id": pane_id, "params": msg.get("params")}}) + "\n")
                 wf.write(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}}) + "\n")
                 wf.flush()
             elif method == "session/close":
@@ -10386,6 +10399,17 @@ if __name__ == "__main__":
             fs::read_to_string(self.mock_state.join("hc_invocations.log"))
                 .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
                 .unwrap_or(0)
+        }
+
+        pub(crate) fn acp_prompt_lines(&self) -> Vec<String> {
+            fs::read_to_string(self.mock_state.join("acp_prompts.log"))
+                .map(|s| {
+                    s.lines()
+                        .filter(|l| !l.trim().is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
         }
 
         pub(crate) fn build_daemon_state(&self, daemon_id: &str) -> DaemonState {
@@ -10807,6 +10831,373 @@ if __name__ == "__main__":
         assert_eq!(state.dsh.pending_dsh_reservations(), 0);
         assert!(state.dsh.is_known_dsh_instance(&summary.instance_id));
 
+        state.dsh.shutdown_all(&state);
+    }
+
+    #[test]
+    fn fix20_fast_notification_vs_uninstall_both_orderings() {
+        use std::sync::{Barrier, mpsc};
+
+        use patmat_core::service::{QueuePauseReason, UninstallWorkSummary};
+        use patmat_store::{
+            EnqueueNotificationJobParams, NotificationJobEnqueueOutcome, NotificationJobState,
+            NotificationKind, NotificationTaskKind,
+        };
+
+        use crate::daemon::handlers::control::{handle_prepare_uninstall, handle_resume_queue};
+        use crate::service::QueueResumeGateStore;
+
+        let harness = MockHerdrDshHarness::new();
+        let state = Arc::new(harness.build_daemon_state("d_fix20_fast_notif"));
+        state.queue.attach(Arc::downgrade(&state));
+
+        let summary = state
+            .dsh
+            .launch_and_bind(
+                &state,
+                harness.herdr_launch_request(None, None, "w1:p1", "dsh-fix20"),
+            )
+            .expect("launch and bind mock dsh");
+        let (orig_inst, orig_session) = {
+            let store = state.store();
+            let inst = store
+                .get_instance(&summary.instance_id)
+                .unwrap()
+                .expect("dsh instance row");
+            let sess = store
+                .get_session(&inst.session_id)
+                .unwrap()
+                .expect("dsh session row");
+            (inst, sess)
+        };
+        let dsh_sess = state
+            .dsh
+            .get_by_instance_id(&orig_inst.instance_id)
+            .expect("live managed dsh session");
+
+        let enqueue_job = |task_id: &str| {
+            let payload = json!({
+                "target_address": "worker@w1:p99",
+                "target_kind": "claude",
+                "target_pane_id": "w1:p99",
+                "subject": format!("subject-{task_id}"),
+                "actual_outcome": "ask_exited",
+                "close_reason": "target_gone",
+            })
+            .to_string();
+            let mut store = state.store();
+            match store
+                .enqueue_notification_job(&EnqueueNotificationJobParams {
+                    task_id,
+                    task_kind: NotificationTaskKind::Ask,
+                    notification_kind: NotificationKind::TargetClosed,
+                    revision_seq: 1,
+                    target_instance_id: &orig_inst.instance_id,
+                    close_reason: Some("target_gone"),
+                    payload_json: Some(&payload),
+                    now_ms: now_utc_ms(),
+                })
+                .unwrap()
+            {
+                NotificationJobEnqueueOutcome::Enqueued(rec)
+                | NotificationJobEnqueueOutcome::AlreadyExists(rec) => rec,
+            }
+        };
+        let make_envelope = |task_id: &str| Envelope {
+            marker: format!("pm_fix20_{task_id}"),
+            text: format!("[patmat notification] task={task_id} body=fix20"),
+            seq_before: None,
+            target_label: orig_inst.pane_id.clone(),
+        };
+        let count_acp_prompts_for = |task_id: &str| -> usize {
+            harness
+                .acp_prompt_lines()
+                .iter()
+                .filter(|line| line.contains(task_id))
+                .count()
+        };
+        let wait_job_state = |cas_key: &patmat_store::NotificationJobCasKey,
+                              expected: NotificationJobState| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let cur = {
+                    let store = state.store();
+                    store
+                        .get_notification_job(cas_key)
+                        .unwrap()
+                        .map(|j| j.state)
+                };
+                if cur == Some(expected) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for job {:?} to reach {:?} (cur={:?})",
+                    cas_key,
+                    expected,
+                    cur
+                );
+                thread::sleep(Duration::from_millis(15));
+            }
+        };
+
+        // =====================================================================
+        // Ordering A: uninstall arms gate BEFORE fast notification runs
+        // =====================================================================
+        let job_old_a = enqueue_job("ask_fix20_old_a");
+        let prep_a = handle_prepare_uninstall(
+            &state,
+            json!({ "continue_with_active_work": true, "purge_data": false }),
+        )
+        .expect("prepare_uninstall ordering A");
+        assert_eq!(prep_a["allowed"], true);
+        assert_eq!(prep_a["max_notification_seq"], job_old_a.seq);
+
+        // Old job MUST defer cleanly with zero ACP prompts (zero old-item gate bypass).
+        let res_old_a = state.dsh.notify_or_enqueue_reply(
+            &state,
+            &job_old_a,
+            &orig_session,
+            &orig_inst,
+            &orig_inst.pane_id,
+            make_envelope("ask_fix20_old_a"),
+        );
+        assert!(
+            matches!(
+                res_old_a,
+                DshReplyNotifyResult::Deferred {
+                    defer_reason: DeliveryDeferReason::QueueResumeGatePaused,
+                    ..
+                }
+            ),
+            "expected QueueResumeGatePaused for old job"
+        );
+        assert_eq!(count_acp_prompts_for("ask_fix20_old_a"), 0);
+        assert_eq!(
+            state
+                .store()
+                .get_notification_job(&job_old_a.cas_key())
+                .unwrap()
+                .unwrap()
+                .state,
+            NotificationJobState::Pending
+        );
+
+        // New post-uninstall job (`seq > cutoff`) MUST deliver ONCE (at most once).
+        let job_new_a = enqueue_job("ask_fix20_new_a");
+        assert!(job_new_a.seq > job_old_a.seq);
+        let res_new_a = state.dsh.notify_or_enqueue_reply(
+            &state,
+            &job_new_a,
+            &orig_session,
+            &orig_inst,
+            &orig_inst.pane_id,
+            make_envelope("ask_fix20_new_a"),
+        );
+        assert!(
+            matches!(res_new_a, DshReplyNotifyResult::Delivered { .. }),
+            "expected Delivered for post-uninstall new job"
+        );
+        assert_eq!(count_acp_prompts_for("ask_fix20_new_a"), 1);
+        assert_eq!(count_acp_prompts_for("ask_fix20_old_a"), 0);
+        // Re-attempting the already-delivered new job MUST NOT duplicate delivery.
+        let res_new_a_dup = state.dsh.notify_or_enqueue_reply(
+            &state,
+            &job_new_a,
+            &orig_session,
+            &orig_inst,
+            &orig_inst.pane_id,
+            make_envelope("ask_fix20_new_a"),
+        );
+        assert!(matches!(
+            res_new_a_dup,
+            DshReplyNotifyResult::AlreadyClaimed
+        ));
+        assert_eq!(count_acp_prompts_for("ask_fix20_new_a"), 1);
+
+        // Confirm resume MUST wake worker and deliver `job_old_a` ONCE (no missed wakeup).
+        let conf_a = handle_resume_queue(&state, json!({ "confirm": true }))
+            .expect("confirm resume ordering A");
+        assert_eq!(conf_a["confirmed"], true);
+        wait_job_state(&job_old_a.cas_key(), NotificationJobState::Delivered);
+        assert_eq!(count_acp_prompts_for("ask_fix20_old_a"), 1);
+        assert_eq!(count_acp_prompts_for("ask_fix20_new_a"), 1);
+
+        // =====================================================================
+        // Ordering B1: fast notification passes precheck BEFORE uninstall arms gate,
+        //              then uninstall wins `queue_gate_lock` before claim
+        // =====================================================================
+        let job_old_b1 = enqueue_job("ask_fix20_old_b1");
+        let gate_guard = state.queue_gate_lock.lock().unwrap();
+        let (tx_b1, rx_b1) = mpsc::channel();
+        {
+            let st = Arc::clone(&state);
+            let job = job_old_b1.clone();
+            let sess_rec = orig_session.clone();
+            let inst_rec = orig_inst.clone();
+            let env = make_envelope("ask_fix20_old_b1");
+            thread::spawn(move || {
+                let res = st.dsh.notify_or_enqueue_reply(
+                    &st,
+                    &job,
+                    &sess_rec,
+                    &inst_rec,
+                    &inst_rec.pane_id,
+                    env,
+                );
+                let _ = tx_b1.send(res);
+            });
+        }
+        // Wait until the fast-path thread passes `precheck_dsh_notification_pause_or_gate`
+        // (proving it does NOT block on `queue_gate_lock` or invert locks), reserves the ACP
+        // prompt slot, and parks on `queue_gate_lock` right before claim.
+        let slot_deadline = Instant::now() + Duration::from_secs(5);
+        while dsh_sess.acp.status().roster_status() != "working" {
+            assert!(
+                Instant::now() < slot_deadline,
+                "timed out waiting for fast notification to pass precheck and reserve ACP slot"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        let armed_b1 = QueueResumeGateStore::arm_with_cutoffs(
+            &state.paths.state_dir,
+            state.paths.uid,
+            QueuePauseReason::UninstallPreservedData,
+            now_utc_ms(),
+            Some("test".into()),
+            UninstallWorkSummary::default(),
+            Some(0),
+            Some(job_old_b1.seq),
+            Some(1),
+        )
+        .expect("arm gate while holding queue_gate_lock");
+        state.set_queue_resume_gate(Some(armed_b1));
+        drop(gate_guard);
+
+        let res_old_b1 = rx_b1
+            .recv_timeout(Duration::from_secs(5))
+            .expect("fast notification must not deadlock/hang after uninstall releases gate lock");
+        assert!(
+            matches!(
+                res_old_b1,
+                DshReplyNotifyResult::Deferred {
+                    defer_reason: DeliveryDeferReason::QueueResumeGatePaused,
+                    ..
+                }
+            ),
+            "expected claim-time GatePaused after uninstall won queue_gate_lock"
+        );
+        assert_eq!(count_acp_prompts_for("ask_fix20_old_b1"), 0);
+        // ACP prompt slot MUST have been released cleanly so a new post-uninstall job delivers ONCE.
+        assert_eq!(dsh_sess.acp.status().roster_status(), "idle");
+        let job_new_b1 = enqueue_job("ask_fix20_new_b1");
+        let res_new_b1 = state.dsh.notify_or_enqueue_reply(
+            &state,
+            &job_new_b1,
+            &orig_session,
+            &orig_inst,
+            &orig_inst.pane_id,
+            make_envelope("ask_fix20_new_b1"),
+        );
+        assert!(matches!(res_new_b1, DshReplyNotifyResult::Delivered { .. }));
+        assert_eq!(count_acp_prompts_for("ask_fix20_new_b1"), 1);
+        assert_eq!(count_acp_prompts_for("ask_fix20_old_b1"), 0);
+
+        handle_resume_queue(&state, json!({ "confirm": true }))
+            .expect("confirm resume ordering B1");
+        wait_job_state(&job_old_b1.cas_key(), NotificationJobState::Delivered);
+        assert_eq!(count_acp_prompts_for("ask_fix20_old_b1"), 1);
+
+        // =====================================================================
+        // Ordering B2: true concurrent Barrier race between fast notification
+        //              and `handle_prepare_uninstall` across multiple rounds
+        // =====================================================================
+        for round in 0..8usize {
+            let old_id = format!("ask_fix20_race_old_{round}");
+            let new_id = format!("ask_fix20_race_new_{round}");
+            let job_old = enqueue_job(&old_id);
+            let barrier = Arc::new(Barrier::new(2));
+            let (tx_n, rx_n) = mpsc::channel();
+            let (tx_u, rx_u) = mpsc::channel();
+
+            {
+                let st = Arc::clone(&state);
+                let b = Arc::clone(&barrier);
+                let job = job_old.clone();
+                let sess_rec = orig_session.clone();
+                let inst_rec = orig_inst.clone();
+                let env = make_envelope(&old_id);
+                thread::spawn(move || {
+                    b.wait();
+                    let res = st.dsh.notify_or_enqueue_reply(
+                        &st,
+                        &job,
+                        &sess_rec,
+                        &inst_rec,
+                        &inst_rec.pane_id,
+                        env,
+                    );
+                    let _ = tx_n.send(res);
+                });
+            }
+            {
+                let st = Arc::clone(&state);
+                let b = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    b.wait();
+                    let res = handle_prepare_uninstall(
+                        &st,
+                        json!({ "continue_with_active_work": true, "purge_data": false }),
+                    );
+                    let _ = tx_u.send(res);
+                });
+            }
+
+            let notify_res = rx_n
+                .recv_timeout(Duration::from_secs(10))
+                .expect("fast notification deadlocked/hung in concurrent race");
+            let prep_res = rx_u
+                .recv_timeout(Duration::from_secs(10))
+                .expect("prepare_uninstall deadlocked/hung in concurrent race")
+                .expect("prepare_uninstall succeeded");
+            assert_eq!(prep_res["allowed"], true);
+
+            match notify_res {
+                DshReplyNotifyResult::Delivered { .. } => {
+                    assert_eq!(count_acp_prompts_for(&old_id), 1);
+                }
+                DshReplyNotifyResult::Deferred {
+                    defer_reason: DeliveryDeferReason::QueueResumeGatePaused,
+                    ..
+                } => {
+                    // Uninstall won before claim -> ZERO old-item gate bypass!
+                    assert_eq!(count_acp_prompts_for(&old_id), 0);
+                }
+                _ => panic!("unexpected race outcome in round {round}"),
+            }
+
+            // New job created strictly AFTER uninstall MUST deliver AT MOST ONCE.
+            let job_new = enqueue_job(&new_id);
+            let res_new = state.dsh.notify_or_enqueue_reply(
+                &state,
+                &job_new,
+                &orig_session,
+                &orig_inst,
+                &orig_inst.pane_id,
+                make_envelope(&new_id),
+            );
+            assert!(matches!(res_new, DshReplyNotifyResult::Delivered { .. }));
+            assert_eq!(count_acp_prompts_for(&new_id), 1);
+
+            // Confirm resume MUST deliver any deferred `job_old` ONCE without missed wakeup.
+            handle_resume_queue(&state, json!({ "confirm": true }))
+                .expect("confirm resume after race round");
+            wait_job_state(&job_old.cas_key(), NotificationJobState::Delivered);
+            assert_eq!(count_acp_prompts_for(&old_id), 1);
+            assert_eq!(count_acp_prompts_for(&new_id), 1);
+        }
+
+        state.request_stop();
         state.dsh.shutdown_all(&state);
     }
 }
