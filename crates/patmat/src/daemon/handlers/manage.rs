@@ -56,8 +56,8 @@ use patmat_proto::{
 use patmat_store::{
     AskAdmission, CancelAuthority, CancelSelector, DesktopAdmissionCheck, HumanResolveOutcome,
     InstanceRecord, ManagementClientRecord, NewAskParams, NewTaskMetaParams, PersistedAskRecord,
-    QueueEnqueueMeta, ResolveDeliveryParams, SessionRecord, TaskHistoryFilter, constant_time_eq,
-    sha256_bytes, sha256_hex,
+    QueueEnqueueMeta, RedispatchAuthority, ResolveDeliveryParams, SessionRecord, TaskHistoryFilter,
+    constant_time_eq, sha256_bytes, sha256_hex,
 };
 use serde_json::Value;
 
@@ -197,7 +197,7 @@ pub struct ManagementRuntime {
 }
 
 impl ManagementRuntime {
-    fn client_lock_for(&self, client_id: &str) -> Arc<Mutex<()>> {
+    pub(crate) fn client_lock_for(&self, client_id: &str) -> Arc<Mutex<()>> {
         let mut map = self
             .client_mutation_locks
             .lock()
@@ -648,6 +648,18 @@ impl VerifiedManagementCaller {
             expected_paired_at: d.paired_at,
             connection_id: &self.connection_id,
         })
+    }
+
+    pub(crate) fn desktop_client_id(&self) -> Option<&str> {
+        self.desktop_client.as_ref().map(|d| d.client_id.as_str())
+    }
+
+    /// Derive the authoritative generation-bound `auth_scope` for this verified management caller.
+    pub(crate) fn management_auth_scope(&self) -> String {
+        match self.desktop_client.as_ref() {
+            Some(d) => format_management_client_auth_scope(&d.client_id, d.paired_at),
+            None => format!("management_cli:{}", self.principal_id),
+        }
     }
 }
 
@@ -2527,6 +2539,32 @@ pub fn handle_manage_revoke(
     // credential removal so failures roll back cleanly and waiters wake ONLY AFTER commit.
     let client_lock = state.management.client_lock_for(&parsed.args.client_id);
     let _client_guard = client_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    #[cfg(feature = "test-support")]
+    if state.paths.test_mode {
+        let pause_flag = state
+            .paths
+            .state_dir
+            .join("test_pause_revoke_in_client_lock.flag");
+        if pause_flag.exists() {
+            let _ = std::fs::remove_file(&pause_flag);
+            let _ = std::fs::write(
+                state
+                    .paths
+                    .state_dir
+                    .join("test_paused_revoke_in_client_lock.marker"),
+                &parsed.args.client_id,
+            );
+            let release_flag = state
+                .paths
+                .state_dir
+                .join("test_pause_revoke_in_client_lock.release");
+            let wait_deadline = Instant::now() + Duration::from_secs(5);
+            while !release_flag.exists() && Instant::now() < wait_deadline && !state.is_stopping() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
 
     let removal = PreparedCredentialRemoval::prepare(&state.paths, &parsed.args.client_id)
         .map_err(|e| RpcError::application(&e))?;
@@ -5068,6 +5106,7 @@ pub fn handle_resolve_delivery(
     // Run live automatic verification first (ZERO SQLite lock held across host I/O!).
     let auto_report = match pre_item.as_ref() {
         Some(it) if it.state == QueueItemState::DeliveryUnknown => {
+            maybe_upgrade_herdr_codex_spawn_instance_for_unknown_item(state, it);
             crate::daemon::queue::verify_unknown_item_live(state, it)
         }
         _ => AutoVerificationReport {
@@ -5118,6 +5157,13 @@ pub fn handle_resolve_delivery(
     }
 
     let resolve_now = now_utc_ms();
+    let redispatch_auth_scope = caller.management_auth_scope();
+    let redispatch_authority = RedispatchAuthority {
+        auth_scope: &redispatch_auth_scope,
+        connection_id: (!caller.connection_id.is_empty()).then_some(caller.connection_id.as_str()),
+        conversation_id: (!caller.conversation_id.is_empty())
+            .then_some(caller.conversation_id.as_str()),
+    };
     let resolve_params = ResolveDeliveryParams {
         operation_id: &parsed.operation_id,
         principal_id: &caller.principal_id,
@@ -5129,6 +5175,7 @@ pub fn handle_resolve_delivery(
         note: clean_note.as_deref(),
         auto_report: &auto_report,
         desktop_check: desktop_check.as_ref(),
+        redispatch_authority,
         now_ms: resolve_now,
     };
 
@@ -5841,6 +5888,134 @@ pub fn handle_manage_get_result(
     }
 }
 
+fn is_reliable_management_binding(id: Option<&str>, kind: IdKind) -> Option<&str> {
+    id.map(str::trim).filter(|s| is_id(kind, s))
+}
+
+/// FIX-12.4: Determine whether `caller` is the original management initiator of `ask` for
+/// `initiator_pulled_at` attribution (NEVER tightens read permissions of `get_result`).
+///
+/// Rules:
+/// 1. `ask.from_type == "management"` AND `ask.from_id == caller.principal_id`.
+/// 2. If `ask.from_conversation_id` is reliably bound (`v_<32hex>`), require `caller.conversation_id`
+///    to match (intentionally NOT requiring permanent `connection_id` match so reconnects in the
+///    same conversation still work).
+/// 3. Else if `ask.from_connection_id` is reliably bound (`c_<32hex>`), require `caller.connection_id`
+///    to match.
+/// 4. If neither is reliably bound, return `false` so bystander queries never record initiator pull.
+fn is_matching_management_initiator(
+    ask: &PersistedAskRecord,
+    caller: &VerifiedManagementCaller,
+) -> bool {
+    if ask.from_type != "management" || ask.from_id != caller.principal_id {
+        return false;
+    }
+    if let Some(ask_conv) =
+        is_reliable_management_binding(ask.from_conversation_id.as_deref(), IdKind::Conversation)
+    {
+        return is_reliable_management_binding(
+            Some(caller.conversation_id.as_str()),
+            IdKind::Conversation,
+        )
+        .is_some_and(|caller_conv| caller_conv == ask_conv);
+    }
+    if let Some(ask_conn) =
+        is_reliable_management_binding(ask.from_connection_id.as_deref(), IdKind::Connection)
+    {
+        return is_reliable_management_binding(
+            Some(caller.connection_id.as_str()),
+            IdKind::Connection,
+        )
+        .is_some_and(|caller_conn| caller_conn == ask_conn);
+    }
+    false
+}
+
+/// FIX-09: If a `delivery_unknown` item targets a Branch B `herdr` `codex` instance still recorded
+/// with its pre-turn-1 `host_terminal` incarnation, check whether the live pane has now upgraded
+/// to the matching `host_session` (`v1:<terminal>:<codex_sid>`). If so, reconcile IN PLACE under
+/// `session_reconcile_lock` (strictly preserving the single `instance_id`) and bind
+/// `task_results_meta.codex_session_id` BEFORE `verify_unknown_item_live` probes the transcript.
+///
+/// Caller holds Level 1 `instance_lock` (`target_guard`) and NO SQLite lock.
+fn maybe_upgrade_herdr_codex_spawn_instance_for_unknown_item(
+    state: &DaemonState,
+    item: &patmat_store::DeliveryQueueItem,
+) {
+    if item.target_host != HostKind::Herdr {
+        return;
+    }
+    let (inst, sess) = {
+        let store = state.store();
+        let inst = store.get_instance(&item.target_instance_id).ok().flatten();
+        let sess = store.get_session(&item.target_session_id).ok().flatten();
+        (inst, sess)
+    };
+    let (Some(inst), Some(sess)) = (inst, sess) else {
+        return;
+    };
+    if inst.ended_at.is_some()
+        || inst.kind != "codex"
+        || inst.incarnation_kind != "host_terminal"
+        || inst.incarnation_value.is_empty()
+    {
+        return;
+    }
+    let ws = WorkspaceSession {
+        host: sess.host,
+        session_name: sess.session_name,
+        endpoint: sess.endpoint,
+        host_generation: sess.host_generation,
+    };
+    let addr = HostAddress {
+        session: ws.clone(),
+        pane_id: item.target_pane_id.clone(),
+    };
+    let Ok(fresh) = state.adapter(sess.host).inspect(&addr, now_utc_ms()) else {
+        return;
+    };
+    if !fresh.listed || fresh.kind != "codex" || !fresh.identity_verified {
+        return;
+    }
+    let Some(ref new_inc) = fresh.incarnation else {
+        return;
+    };
+    let expected_prefix = format!("v1:{}:", inst.incarnation_value);
+    if new_inc.kind != "host_session"
+        || new_inc.source != "herdr:codex"
+        || !new_inc.value.starts_with(&expected_prefix)
+    {
+        return;
+    }
+    let sess_lock = state.session_reconcile_lock(&ws);
+    let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let now = now_utc_ms();
+    let mut store = state.store();
+    let _ = store.reconcile_instance(
+        &sess.session_id,
+        &item.target_pane_id,
+        "codex",
+        new_inc,
+        fresh.name.as_deref().or(inst.current_name.as_deref()),
+        now,
+        random_16,
+    );
+    if let Some(codex_sid) = auto_result::extract_transcript_session_id_from_target(
+        "codex",
+        Some(new_inc),
+        Some(&fresh.raw),
+    ) {
+        let _ = store.update_task_transcript_binding(
+            &item.message_id,
+            Some(&codex_sid),
+            None,
+            None,
+            None,
+            now,
+        );
+    }
+}
+
 fn maybe_record_manage_initiator_pull(
     state: &DaemonState,
     ask: &PersistedAskRecord,
@@ -5849,8 +6024,7 @@ fn maybe_record_manage_initiator_pull(
 ) {
     // Only record initiator pull when the ORIGINAL management initiator receives a positive
     // success result; bystander management queries NEVER affect notification or initiator metadata.
-    if ask.from_type != "management" || ask.from_id != caller.principal_id || ready.error.is_some()
-    {
+    if ready.error.is_some() || !is_matching_management_initiator(ask, caller) {
         return;
     }
     let is_success = if let Some(ref reply) = ask.reply {
@@ -5903,6 +6077,8 @@ fn evaluate_manage_terminal(
                     Some("codex") => "Codex",
                     Some("agy") => "AGY",
                     Some("claude") => "Claude",
+                    Some("grok") => "Grok",
+                    Some("dsh") => "dsh",
                     _ => "Task",
                 };
                 Some(GetResultResult {
@@ -6512,5 +6688,174 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(replay_err.code, ErrorCode::AuthDenied);
+    }
+
+    #[test]
+    fn fix12_4_management_initiator_attribution_and_no_output_cli_labels() {
+        use patmat_core::envelope::SubjectSource;
+        use patmat_store::TaskResultMetaRecord;
+
+        let conv_a = format_id(IdKind::Conversation, [0x11; 16]);
+        let conv_b = format_id(IdKind::Conversation, [0x22; 16]);
+        let conn_1 = format_id(IdKind::Connection, [0x33; 16]);
+        let conn_2 = format_id(IdKind::Connection, [0x44; 16]);
+
+        let make_ask =
+            |from_type: &str, from_id: &str, conn: Option<&str>, conv: Option<&str>, kind: Option<&str>| {
+                PersistedAskRecord {
+                    id: "mgr-00000000000000000000000000000001".into(),
+                    operation_id: "op_00000000000000000000000000000001".into(),
+                    from_type: from_type.into(),
+                    from_id: from_id.into(),
+                    from_connection_id: conn.map(str::to_string),
+                    from_conversation_id: conv.map(str::to_string),
+                    from_address: format!("{from_id}#{conn_1}"),
+                    from_session_id: None,
+                    from_pane_id: None,
+                    to_instance_id: "i_00000000000000000000000000000001".into(),
+                    to_host: HostKind::Herdr,
+                    to_session_id: "ws_00000000000000000000000000000001".into(),
+                    to_pane_id: "w1:p1".into(),
+                    to_address: "herdr/main/alpha@w1:p1".into(),
+                    subject: "test".into(),
+                    subject_source: SubjectSource::Explicit,
+                    body: "hello".into(),
+                    created_at: 1000,
+                    expires_at: 2000,
+                    delivery: "delivered".into(),
+                    delivery_host_code: None,
+                    execution: "turn_ended".into(),
+                    acceptance: "unverified".into(),
+                    reply: None,
+                    notification_state: None,
+                    notification_error: None,
+                    turn: None,
+                    turn_state: None,
+                    terminal_outcome: None,
+                    queue_state: Some("delivered".into()),
+                    defer_reason: None,
+                    last_attempt_at: None,
+                    target_paused_reason: None,
+                    task_meta: Some(TaskResultMetaRecord {
+                        ask_id: "mgr-00000000000000000000000000000001".into(),
+                        task_kind: TaskKind::ManagementSend,
+                        result_mode: ResultMode::AutoResult,
+                        result_source: ResultSource::AutoTranscript,
+                        result_availability: ResultAvailability::NoOutput,
+                        target_kind: kind.map(str::to_string),
+                        target_name: Some("alpha".into()),
+                        target_cwd: None,
+                        parent_instance_id: None,
+                        codex_session_id: None,
+                        input_marker: None,
+                        transcript_path: None,
+                        transcript_baseline_offset: None,
+                        auto_result_kind: Some(AutoResultKind::NoOutput),
+                        auto_result_body: None,
+                        auto_result_evidence_json: None,
+                        auto_result_saved_at: Some(1500),
+                        discrepancy_detected: false,
+                        discrepancy_notified_at: None,
+                        initiator_pulled_at: None,
+                        notification_suppressed_at: None,
+                        completed_at: None,
+                        updated_at: 1500,
+                    }),
+                    result_revisions: Vec::new(),
+                    last_reply_reconcile: None,
+                    cancel_reason: None,
+                    replaced_by: None,
+                    delivery_resolution: None,
+                    batch: None,
+                    retry_of_id: None,
+                }
+            };
+        let make_caller = |principal: &str, conn: &str, conv: &str| VerifiedManagementCaller {
+            principal_id: principal.into(),
+            connection_id: conn.into(),
+            conversation_id: conv.into(),
+            address: format!("{principal}#{conn}"),
+            cli_grant_id: None,
+            cli_session_id: None,
+            desktop_client: None,
+            management_scope: ManagementScope::Full,
+            provenance_ambiguous: false,
+            ambiguity_reason: None,
+        };
+
+        // 1. Same principal + same conversation across reconnect (NEW connection_id) -> MATCHES!
+        let ask_conv = make_ask("management", "mgr:claude-desktop", Some(&conn_1), Some(&conv_a), Some("codex"));
+        assert!(is_matching_management_initiator(
+            &ask_conv,
+            &make_caller("mgr:claude-desktop", &conn_1, &conv_a)
+        ));
+        assert!(is_matching_management_initiator(
+            &ask_conv,
+            &make_caller("mgr:claude-desktop", &conn_2, &conv_a)
+        ));
+
+        // 2. Same principal + DIFFERENT conversation -> bystander, MUST NOT match!
+        assert!(!is_matching_management_initiator(
+            &ask_conv,
+            &make_caller("mgr:claude-desktop", &conn_1, &conv_b)
+        ));
+        assert!(!is_matching_management_initiator(
+            &ask_conv,
+            &make_caller("mgr:claude-desktop", &conn_2, &conv_b)
+        ));
+
+        // 3. Different principal or non-management ask -> MUST NOT match!
+        assert!(!is_matching_management_initiator(
+            &ask_conv,
+            &make_caller("mgr:deepseek-desktop", &conn_1, &conv_a)
+        ));
+        let agent_ask = make_ask("agent", "mgr:claude-desktop", Some(&conn_1), Some(&conv_a), Some("codex"));
+        assert!(!is_matching_management_initiator(
+            &agent_ask,
+            &make_caller("mgr:claude-desktop", &conn_1, &conv_a)
+        ));
+
+        // 4. Ask with NO reliable conversation_id falls back to reliable connection_id.
+        let ask_conn_only = make_ask("management", "mgr:claude-desktop", Some(&conn_1), None, Some("codex"));
+        assert!(is_matching_management_initiator(
+            &ask_conn_only,
+            &make_caller("mgr:claude-desktop", &conn_1, &conv_b)
+        ));
+        assert!(!is_matching_management_initiator(
+            &ask_conn_only,
+            &make_caller("mgr:claude-desktop", &conn_2, &conv_a)
+        ));
+
+        // 5. Neither conversation_id nor connection_id reliably bound -> NEVER attributes!
+        let ask_unbound = make_ask("management", "mgr:claude-desktop", None, None, Some("codex"));
+        assert!(!is_matching_management_initiator(
+            &ask_unbound,
+            &make_caller("mgr:claude-desktop", &conn_1, &conv_a)
+        ));
+        let ask_malformed = make_ask("management", "mgr:claude-desktop", Some("bad_conn"), Some("bad_conv"), Some("codex"));
+        assert!(!is_matching_management_initiator(
+            &ask_malformed,
+            &make_caller("mgr:claude-desktop", &conn_1, &conv_a)
+        ));
+
+        // 6. Wave 1 follow-up 1: `evaluate_manage_terminal` NoOutput labels for all 5 CLIs + fallback.
+        for (kind, expected_prefix) in [
+            (Some("codex"), "Codex turn"),
+            (Some("agy"), "AGY turn"),
+            (Some("claude"), "Claude turn"),
+            (Some("grok"), "Grok turn"),
+            (Some("dsh"), "dsh turn"),
+            (None, "Task turn"),
+        ] {
+            let ask = make_ask("management", "mgr:cli:501", Some(&conn_1), Some(&conv_a), kind);
+            let res = evaluate_manage_terminal(&ask, false).expect("NoOutput is terminal");
+            let err = res.error.expect("NoOutput produces NoReply error");
+            assert_eq!(err.code, ErrorCode::NoReply);
+            assert!(
+                err.message.starts_with(expected_prefix),
+                "kind={kind:?} expected prefix {expected_prefix:?}, got {:?}",
+                err.message
+            );
+        }
     }
 }

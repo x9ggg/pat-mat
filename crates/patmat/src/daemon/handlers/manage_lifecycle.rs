@@ -4,6 +4,8 @@
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(feature = "test-support")]
+use std::time::Instant;
 
 use patmat_core::address::{
     ManagementTargetQuery, TargetQuery, display_cols, format_management_address,
@@ -20,9 +22,7 @@ use patmat_core::evidence::{AcceptanceState, AnswerState, DeliveryState, Executi
 use patmat_core::identity::{HostKind, Incarnation};
 use patmat_core::ids::{IdKind, derive_message_prefix, format_id, is_id};
 use patmat_core::presets::resolve_main_agent_with_preset;
-use patmat_core::queue::{
-    QueueItemState, QueueMessageKind, QueueOriginClass, format_management_client_auth_scope,
-};
+use patmat_core::queue::{QueueItemState, QueueMessageKind, QueueOriginClass};
 use patmat_core::readiness::{
     StartupIdentityStage, StartupObservation, compose_first_prompt_body,
     evaluate_startup_readiness, validate_after_start_payload,
@@ -44,7 +44,7 @@ use patmat_proto::{
 };
 use patmat_store::{
     AfterStartState, AskAdmission, NewAfterStartSeed, NewAskParams, NewTaskMetaParams,
-    OperationReservation, QueueEnqueueMeta,
+    OperationReservation, PreTurn1FirstPromptClaim, QueueEnqueueMeta,
 };
 use serde_json::Value;
 
@@ -1569,10 +1569,7 @@ fn dispatch_start_agent_first_prompt(
         let admit_now = daemon_now_ms(&state.paths);
         let ask_op_id = format_id(IdKind::Operation, random_16());
         let id_prefix = derive_message_prefix(Some(&caller.principal_id), None, true);
-        let auth_scope = match caller.desktop_admission_check() {
-            Some(d) => format_management_client_auth_scope(d.client_id, d.expected_paired_at),
-            None => format!("management_cli:{}", caller.principal_id),
-        };
+        let auth_scope = caller.management_auth_scope();
         let target_codex_sid = auto_result::extract_transcript_session_id_from_target(
             canonical_kind,
             fresh_agent.incarnation.as_ref().or(Some(active_incarnation)),
@@ -2000,19 +1997,71 @@ fn dispatch_start_agent_first_prompt(
         return;
     }
 
-    let pending_prefix = {
-        let store = state.store();
-        store
-            .get_pending_first_prompt_prefix(instance_id)
-            .ok()
-            .flatten()
-    };
-    let prefixed_body = pending_prefix
-        .as_ref()
-        .map(|rec| compose_first_prompt_body(&rec.payload, normalized_prompt));
+    // Deterministic test-only pause hook right BEFORE Branch B atomic admit+claim so
+    // revoked-auth tests can deterministically revoke the desktop pairing mid-launch.
+    #[cfg(feature = "test-support")]
+    if state.paths.test_mode {
+        let pause_flag = state
+            .paths
+            .state_dir
+            .join("test_pause_branch_b_before_claim.flag");
+        if pause_flag.exists() {
+            let _ = std::fs::remove_file(&pause_flag);
+            let _ = std::fs::write(
+                state
+                    .paths
+                    .state_dir
+                    .join("test_paused_branch_b_before_claim.marker"),
+                instance_id,
+            );
+            let release_flag = state
+                .paths
+                .state_dir
+                .join("test_pause_branch_b_before_claim.release");
+            let wait_deadline = Instant::now() + Duration::from_secs(5);
+            while !release_flag.exists() && Instant::now() < wait_deadline && !state.is_stopping() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    // FIX-09: Reuse Branch A's `NewAskParams`, `QueueEnqueueMeta`, `NewTaskMetaParams`,
+    // `render_management_send_envelope`, and management `auth_scope`, and atomically admit +
+    // claim (`state = 'sending'`, `claim_state = 'claimed'`) + allocate `first_prompt_prefix`
+    // in ONE `BEGIN IMMEDIATE` transaction so normal queue workers cannot steal turn-1 bootstrap
+    // while crash recovery & `resolve_delivery` have full durable queue visibility!
     let admit_now = daemon_now_ms(&state.paths);
     let ask_op_id = format_id(IdKind::Operation, random_16());
     let id_prefix = derive_message_prefix(Some(&caller.principal_id), None, true);
+    let auth_scope = caller.management_auth_scope();
+    let queue_meta = QueueEnqueueMeta {
+        message_kind: QueueMessageKind::SendMessage,
+        origin_class: QueueOriginClass::Management,
+        from_type: "management",
+        from_id: &caller.principal_id,
+        auth_scope: &auth_scope,
+        auth_connection_id: Some(&caller.connection_id),
+        auth_conversation_id: Some(&caller.conversation_id),
+        target_host: host_kind,
+        target_session_id: session_id,
+        target_instance_id: instance_id,
+        target_pane_id: &target_pane,
+        target_address: &target_address,
+        target_display: &target_name,
+        subject: Some(stored_subject),
+    };
+    let task_meta = NewTaskMetaParams {
+        task_kind: TaskKind::ManagementSend,
+        result_mode: ResultMode::AutoResult,
+        parent_instance_id: None,
+        target_cwd: Some(&result.cwd),
+        target_kind: Some(canonical_kind),
+        target_name: Some(&target_name),
+        codex_session_id: None,
+        input_marker: None,
+        transcript_path: None,
+        transcript_baseline_offset: None,
+    };
     let canonical_ask_args = serde_json::json!({
         "start_operation_id": start_op_id,
         "instance_id": instance_id,
@@ -2041,156 +2090,116 @@ fn dispatch_start_agent_first_prompt(
         id_prefix: &id_prefix,
         now_ms: admit_now,
     };
+    let render_fn = |allocated_id: &str, prefix_opt: Option<&str>| {
+        let composed = prefix_opt.map(|p| compose_first_prompt_body(p, normalized_prompt));
+        let effective_body = composed.as_deref().unwrap_or(normalized_prompt);
+        let r = render_management_send_envelope(
+            allocated_id,
+            &caller.address,
+            stored_subject,
+            subject_source,
+            effective_body,
+        )?;
+        Ok((r.marker, r.text))
+    };
 
-    let ask_id = {
+    let claim_res = {
         let mut store = state.store();
-        match store.admit_ask(&new_ask, || Ok(random_16())) {
-            Ok(AskAdmission::Admitted { ask_id }) => {
-                let _ = store.link_spawn_operation_request_id(start_op_id, &ask_id, admit_now);
-                let _ = store.upsert_task_results_meta(
-                    &ask_id,
-                    &NewTaskMetaParams {
-                        task_kind: TaskKind::ManagementSend,
-                        result_mode: ResultMode::AutoResult,
-                        parent_instance_id: None,
-                        target_cwd: Some(&result.cwd),
-                        target_kind: Some(canonical_kind),
-                        target_name: Some(&target_name),
-                        codex_session_id: None,
-                        input_marker: None,
-                        transcript_path: None,
-                        transcript_baseline_offset: None,
-                    },
-                    admit_now,
-                );
-                ask_id
-            }
-            Ok(AskAdmission::Replay { request_id, .. }) => request_id.unwrap_or_default(),
-            Err(err) => {
-                drop(target_guard);
-                let err = err
-                    .with_stage("first_prompt")
-                    .with_host(host_kind.as_str())
-                    .with_target(&target_address)
-                    .with_operation_id(start_op_id)
-                    .with_delivery(DeliveryCertainty::Failed)
-                    .normalized();
-                result.stage = StartAgentStage::FirstPromptFailed;
-                result.failure_stage = Some("first_prompt".to_string());
-                result.initial_delivery = Some(DeliveryCertainty::Failed.as_str().to_string());
-                result.initial_prompt_error = Some(err);
-                result.message = format_start_agent_message(
-                    result,
-                    Some("Failed to admit pre-turn-1 first prompt; instance is preserved."),
-                );
-                persist_start_agent_outcome(state, start_op_id, "completed", None, result);
-                return;
-            }
+        store.admit_and_claim_pre_turn1_management_first_prompt(
+            &new_ask,
+            "send_message",
+            Some(start_op_id),
+            canonical_kind,
+            &active_incarnation.kind,
+            &active_incarnation.value,
+            &queue_meta,
+            Some(&task_meta),
+            || Ok(random_16()),
+            render_fn,
+        )
+    };
+    let (claimed_item, claimed_prefix) = match claim_res {
+        Ok(PreTurn1FirstPromptClaim::Claimed {
+            item,
+            claimed_first_prompt_prefix,
+        }) => (*item, claimed_first_prompt_prefix.is_some()),
+        Ok(PreTurn1FirstPromptClaim::Replay { request_id, .. }) => {
+            drop(target_guard);
+            let replay_ask_id = request_id.unwrap_or_default();
+            let err = PatmatError::new(
+                ErrorCode::OperationUnknown,
+                format!("first prompt {replay_ask_id} was already claimed; not dispatching again."),
+            )
+            .with_stage("first_prompt")
+            .with_host(host_kind.as_str())
+            .with_target(&target_address)
+            .with_request_id(&replay_ask_id)
+            .with_operation_id(start_op_id)
+            .with_delivery(DeliveryCertainty::Unknown)
+            .with_retry_safe(false)
+            .normalized();
+            let linked_ask = (!replay_ask_id.is_empty()).then_some(replay_ask_id.as_str());
+            result.stage = StartAgentStage::FirstPromptUnknown;
+            result.failure_stage = Some("first_prompt".to_string());
+            result.initial_ask_id = linked_ask.map(str::to_string);
+            result.initial_delivery = Some(DeliveryCertainty::Unknown.as_str().to_string());
+            result.initial_prompt_error = Some(err);
+            persist_start_agent_outcome(state, start_op_id, "unknown", linked_ask, result);
+            return;
+        }
+        Err(err) => {
+            drop(target_guard);
+            let stage = if err.code == ErrorCode::CredentialRevoked {
+                "auth"
+            } else {
+                "first_prompt"
+            };
+            let err = err
+                .with_stage(stage)
+                .with_host(host_kind.as_str())
+                .with_target(&target_address)
+                .with_operation_id(start_op_id)
+                .with_delivery(DeliveryCertainty::Failed)
+                .normalized();
+            result.stage = StartAgentStage::FirstPromptFailed;
+            result.failure_stage = Some("first_prompt".to_string());
+            result.initial_delivery = Some(DeliveryCertainty::Failed.as_str().to_string());
+            result.initial_prompt_error = Some(err);
+            result.message = format_start_agent_message(
+                result,
+                Some("Failed to admit/claim pre-turn-1 first prompt; instance is preserved."),
+            );
+            persist_start_agent_outcome(state, start_op_id, "completed", None, result);
+            return;
         }
     };
+    let ask_id = claimed_item.message_id.clone();
+
     if let Some(ref gid) = caller.cli_grant_id {
         state.management.bind_ask_wait_to_grant(gid, &ask_id);
     }
     state.waiters.notify_ask(start_op_id);
 
-    let (claimed, claimed_prefix) = {
-        let mut store = state.store();
-        let d = store.claim_delivery_sending(&ask_id, now_utc_ms()).unwrap_or(false);
-        let p = if d && pending_prefix.is_some() {
-            store
-                .claim_after_start_sending(
-                    instance_id,
-                    AfterStartMode::FirstPromptPrefix,
-                    now_utc_ms(),
-                )
-                .unwrap_or(false)
-        } else {
-            false
-        };
-        (d, p)
-    };
-    if !claimed {
-        drop(target_guard);
-        let err = PatmatError::new(
-            ErrorCode::OperationUnknown,
-            format!("first prompt {ask_id} was already claimed; not dispatching again."),
-        )
-        .with_stage("first_prompt")
-        .with_host(host_kind.as_str())
-        .with_target(&target_address)
-        .with_request_id(&ask_id)
-        .with_operation_id(start_op_id)
-        .with_delivery(DeliveryCertainty::Unknown)
-        .with_retry_safe(false)
-        .normalized();
-        result.stage = StartAgentStage::FirstPromptUnknown;
-        result.failure_stage = Some("first_prompt".to_string());
-        result.initial_ask_id = Some(ask_id.clone());
-        result.initial_delivery = Some(DeliveryCertainty::Unknown.as_str().to_string());
-        result.initial_prompt_error = Some(err);
-        persist_start_agent_outcome(state, start_op_id, "unknown", Some(&ask_id), result);
-        return;
-    }
-
-    let final_body = if claimed_prefix {
-        prefixed_body.as_deref().unwrap_or(normalized_prompt)
-    } else {
-        normalized_prompt
-    };
-    let rendered = match render_management_send_envelope(
-        &ask_id,
-        &caller.address,
-        stored_subject,
-        subject_source,
-        final_body,
-    ) {
-        Ok(r) => r,
-        Err(e) => {
-            drop(target_guard);
-            let err = e
-                .with_stage("first_prompt")
-                .with_host(host_kind.as_str())
-                .with_target(&target_address)
-                .with_request_id(&ask_id)
-                .with_operation_id(start_op_id)
-                .with_delivery(DeliveryCertainty::Failed)
-                .normalized();
-            {
-                let mut store = state.store();
-                if claimed_prefix {
-                    let _ = store.reset_first_prompt_prefix_to_pending(
-                        instance_id,
-                        Some(err.code.as_str()),
-                        now_utc_ms(),
-                    );
-                }
-                let _ = store.record_ask_delivery_outcome(
-                    &ask_id,
-                    &ask_op_id,
-                    DeliveryState::Failed,
-                    ExecutionState::Unknown,
-                    Some(err.code.as_str()),
-                    r#"{"receipt":false}"#,
-                    "failed",
-                    Some(&err.to_persisted_json().to_string()),
-                    now_utc_ms(),
-                );
-            }
-            result.stage = StartAgentStage::FirstPromptFailed;
-            result.failure_stage = Some("first_prompt".to_string());
-            result.initial_ask_id = Some(ask_id.clone());
-            result.initial_delivery = Some(DeliveryCertainty::Failed.as_str().to_string());
-            result.initial_prompt_error = Some(err);
-            persist_start_agent_outcome(state, start_op_id, "completed", Some(&ask_id), result);
-            return;
+    // Deterministic test-only crash hook right AFTER SQLite atomic claim and BEFORE host send so
+    // crash-recovery tests can prove Branch B `sending` -> `delivery_unknown` + target paused.
+    #[cfg(feature = "test-support")]
+    if state.paths.test_mode {
+        let crash_flag = state.paths.state_dir.join("test_crash_after_claim.flag");
+        if crash_flag.exists() {
+            let _ = std::fs::remove_file(&crash_flag);
+            let _ = std::fs::write(
+                state.paths.state_dir.join("test_crashed_after_claim.marker"),
+                &ask_id,
+            );
+            std::process::exit(99);
         }
-    };
+    }
 
     let seq_before = fresh_agent
         .raw
         .get("state_change_seq")
-        .or_else(|| fresh_agent.raw.get("turn"))
         .and_then(Value::as_i64);
+    let turn_before = fresh_agent.raw.get("turn").and_then(Value::as_i64);
     let verified = VerifiedInstance {
         instance_id: instance_id.to_string(),
         session: target_session.clone(),
@@ -2202,9 +2211,9 @@ fn dispatch_start_agent_first_prompt(
             .unwrap_or_else(|| active_incarnation.clone()),
     };
     let envelope = Envelope {
-        marker: rendered.marker,
-        text: rendered.text,
-        seq_before,
+        marker: claimed_item.input_marker.clone(),
+        text: claimed_item.rendered_envelope.clone(),
+        seq_before: seq_before.or(turn_before),
         target_label: target_name.clone(),
     };
 
@@ -2216,14 +2225,24 @@ fn dispatch_start_agent_first_prompt(
             Some(&verified.incarnation),
             Some(&fresh_agent.raw),
         );
+        let bind_now = now_utc_ms();
         let mut store = state.store();
+        let _ = store.record_pre_send_baseline(
+            &[ask_id.as_str()],
+            seq_before,
+            turn_before,
+            sid.as_deref(),
+            path.as_deref(),
+            offset,
+            bind_now,
+        );
         let _ = store.update_task_transcript_binding(
             &ask_id,
             sid.as_deref(),
             Some(&envelope.marker),
             path.as_deref(),
             offset,
-            now_utc_ms(),
+            bind_now,
         );
     }
 
@@ -2233,7 +2252,7 @@ fn dispatch_start_agent_first_prompt(
     if dsh::is_dsh_target(state, &verified) {
         drop(target_guard_opt.take());
     }
-    let (deliv_state, exec_state, host_code, evidence_json, stage_err) =
+    let (deliv_state, exec_state, host_code, evidence_json, mut stage_err) =
         match dsh::deliver_or_host(state, adapter, &verified, &envelope) {
             Ok(ev) => {
                 let class = ev.classification;
@@ -2295,10 +2314,41 @@ fn dispatch_start_agent_first_prompt(
             }
         };
 
-    let ask_op_state = match deliv_state {
-        DeliveryState::Delivered => "completed",
-        DeliveryState::Failed => "failed",
-        _ => "unknown",
+    let finish_now = now_utc_ms();
+    let failed_term_state = if deliv_state == DeliveryState::Failed {
+        let is_gone = stage_err.as_ref().is_some_and(|e| {
+            matches!(
+                e.code,
+                ErrorCode::TargetGone | ErrorCode::TargetNotFound | ErrorCode::StaleInstance
+            )
+        });
+        if is_gone {
+            QueueItemState::EndedTargetGone
+        } else {
+            QueueItemState::Failed
+        }
+    } else {
+        QueueItemState::Failed
+    };
+    let (queue_state_str, paused_reason_opt) = match deliv_state {
+        DeliveryState::Delivered => (QueueItemState::Delivered.as_str(), None),
+        DeliveryState::Failed => (failed_term_state.as_str(), None),
+        _ => {
+            if let Some(err) = stage_err.take() {
+                stage_err = Some(
+                    err.with_delivery(DeliveryCertainty::Unknown)
+                        .with_retry_safe(false)
+                        .with_next_step(format!(
+                            "Do NOT resend automatically. Main Agent {target_address} (id={instance_id}) is preserved and its queue is paused; query `get_result` for {ask_id} or resolve with `resolve_delivery`."
+                        ))
+                        .normalized(),
+                );
+            }
+            (
+                QueueItemState::DeliveryUnknown.as_str(),
+                Some("delivery_unknown".to_string()),
+            )
+        }
     };
     let ask_record = RequestRecord {
         id: ask_id.clone(),
@@ -2333,10 +2383,10 @@ fn dispatch_start_agent_first_prompt(
         turn_state: None,
         terminal_outcome: None,
         result_status: None,
-        queue_state: None,
+        queue_state: Some(queue_state_str.to_string()),
         defer_reason: None,
-        last_attempt_at: None,
-        target_paused_reason: None,
+        last_attempt_at: Some(admit_now),
+        target_paused_reason: paused_reason_opt,
         task_kind: Some(TaskKind::ManagementSend.as_str().to_string()),
         result_mode: Some(ResultMode::AutoResult.as_str().to_string()),
         result_source: Some(ResultSource::None.as_str().to_string()),
@@ -2344,7 +2394,7 @@ fn dispatch_start_agent_first_prompt(
         auto_result: None,
         discrepancy: None,
         parent_instance_id: None,
-        elapsed_ms: Some(now_utc_ms().saturating_sub(admit_now).max(0)),
+        elapsed_ms: Some(finish_now.saturating_sub(admit_now).max(0)),
         completed_at: None,
         notification_suppressed: None,
         cancel_reason: None,
@@ -2357,65 +2407,76 @@ fn dispatch_start_agent_first_prompt(
         Some(err) => Some(err.to_persisted_json().to_string()),
         None => serde_json::to_string(&ask_record).ok(),
     };
-    {
+    let err_msg = stage_err
+        .as_ref()
+        .map(|e| e.message.as_str())
+        .unwrap_or("pre-turn-1 first prompt delivery failed");
+
+    // Transaction C: commit `delivery_queue`, `deliveries`, `asks`, `operations`,
+    // `first_prompt_prefix`, `delivery_resolutions`, and `target_queue_states` pause atomically!
+    let tx_c_res = {
         let mut store = state.store();
-        if claimed_prefix {
-            match deliv_state {
-                DeliveryState::Delivered => {
-                    let _ = store.finish_after_start_state(
-                        instance_id,
-                        AfterStartMode::FirstPromptPrefix,
-                        AfterStartState::Confirmed,
-                        None,
-                        now_utc_ms(),
-                    );
-                    if has_preset_first_prompt {
-                        result.after_start = Some(AfterStartSummary {
-                            mode: AfterStartMode::FirstPromptPrefix,
-                            state: AfterStartState::Confirmed.as_str().to_string(),
-                            error_code: None,
-                        });
-                    }
+        match deliv_state {
+            DeliveryState::Delivered => {
+                let res = store.finish_queue_item_delivered(
+                    &claimed_item,
+                    exec_state,
+                    host_code.as_deref(),
+                    &evidence_json,
+                    ask_outcome_json.as_deref(),
+                    claimed_prefix,
+                    finish_now,
+                );
+                if res.is_ok() && claimed_prefix && has_preset_first_prompt {
+                    result.after_start = Some(AfterStartSummary {
+                        mode: AfterStartMode::FirstPromptPrefix,
+                        state: AfterStartState::Confirmed.as_str().to_string(),
+                        error_code: None,
+                    });
                 }
-                DeliveryState::Failed => {
-                    let reason = host_code.as_deref().or(Some("delivery_failed"));
-                    let _ = store.reset_first_prompt_prefix_to_pending(
-                        instance_id,
-                        reason,
-                        now_utc_ms(),
-                    );
-                }
-                _ => {
+                res
+            }
+            DeliveryState::Failed => store.finish_queue_item_failed(
+                &claimed_item,
+                failed_term_state,
+                exec_state,
+                host_code.as_deref(),
+                err_msg,
+                &evidence_json,
+                ask_outcome_json.as_deref(),
+                claimed_prefix,
+                finish_now,
+            ),
+            _ => {
+                let res = store.finish_queue_item_unknown_and_pause_target(
+                    &claimed_item,
+                    exec_state,
+                    host_code.as_deref(),
+                    err_msg,
+                    &evidence_json,
+                    ask_outcome_json.as_deref(),
+                    claimed_prefix,
+                    finish_now,
+                );
+                if res.is_ok() && claimed_prefix && has_preset_first_prompt {
                     let reason = host_code.as_deref().or(Some("delivery_unknown"));
-                    let _ = store.finish_after_start_state(
-                        instance_id,
-                        AfterStartMode::FirstPromptPrefix,
-                        AfterStartState::Unknown,
-                        reason,
-                        now_utc_ms(),
-                    );
-                    if has_preset_first_prompt {
-                        result.after_start = Some(AfterStartSummary {
-                            mode: AfterStartMode::FirstPromptPrefix,
-                            state: AfterStartState::Unknown.as_str().to_string(),
-                            error_code: reason.map(str::to_string),
-                        });
-                    }
+                    result.after_start = Some(AfterStartSummary {
+                        mode: AfterStartMode::FirstPromptPrefix,
+                        state: AfterStartState::Unknown.as_str().to_string(),
+                        error_code: reason.map(str::to_string),
+                    });
                 }
+                res
             }
         }
-        let _ = store.record_ask_delivery_outcome(
-            &ask_id,
-            &ask_op_id,
-            deliv_state,
-            exec_state,
-            host_code.as_deref(),
-            &evidence_json,
-            ask_op_state,
-            ask_outcome_json.as_deref(),
-            now_utc_ms(),
-        );
+    };
+    if let Err(se) = tx_c_res {
+        result.warnings.push(format!(
+            "Failed to persist pre-turn-1 delivery outcome for {ask_id}: {}.",
+            se.message
+        ));
     }
+    state.waiters.notify_ask(&ask_id);
 
     drop(target_guard_opt.take());
     if deliv_state != DeliveryState::Failed {
@@ -2457,6 +2518,7 @@ fn dispatch_start_agent_first_prompt(
 
     result.initial_ask_id = Some(ask_id.clone());
     result.initial_delivery = Some(deliv_state.as_str().to_string());
+    result.initial_queue_state = Some(queue_state_str.to_string());
     result.initial_ask = Some(ask_record);
     let final_op_state = match deliv_state {
         DeliveryState::Delivered => {
@@ -2487,7 +2549,7 @@ fn dispatch_start_agent_first_prompt(
             result.message = format_start_agent_message(
                 result,
                 Some(&format!(
-                    "First prompt delivery is unknown (id={ask_id}); NOT resending automatically, original Main Agent {target_address} is preserved."
+                    "First prompt delivery is unknown (id={ask_id}); queue paused with zero auto-retry, original Main Agent {target_address} is preserved."
                 )),
             );
             "unknown"
@@ -2852,14 +2914,54 @@ pub fn handle_rename_agent(
         RpcError::application(&err)
     };
 
-    // 6. Strict deadlock-free lock hierarchy matching `card.rs`:
+    // 6. Strict deadlock-free lock hierarchy (FIX-07.2 / SPEC-4):
+    //    Level 0: `client_mutation_lock(client_id)` (desktop callers only; serializes with pair/upgrade/revoke)
     //    Level 1: `instance_locks.lock_for(instance_id)`
     //    Level 2: `session_reconcile_lock(session)`
-    //    Level 3: `state.store()` (NEVER held across host subprocess calls!)
+    //    Level 3: `state.store()` (brief checks/commits ONLY; NEVER held across host calls!)
+    let client_lock = caller
+        .desktop_client_id()
+        .map(|cid| state.management.client_lock_for(cid));
+    let _client_guard = client_lock
+        .as_ref()
+        .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
     let inst_lock = state.instance_locks.lock_for(&target_inst.instance_id);
     let _inst_guard = inst_lock.lock().unwrap_or_else(|e| e.into_inner());
     let sess_lock = state.session_reconcile_lock(&target_disc.session);
     let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Linearized desktop authorization re-check under client + instance + session locks
+    // strictly BEFORE any host I/O (`inspect`, `roster`, `update_card`) so revocation racing
+    // ahead of rename causes ZERO host mutations.
+    caller
+        .verify_desktop_still_active(state, "rename_agent")
+        .map_err(fail_op)?;
+
+    #[cfg(feature = "test-support")]
+    if state.paths.test_mode {
+        let pause_flag = state
+            .paths
+            .state_dir
+            .join("test_pause_rename_in_client_lock.flag");
+        if pause_flag.exists() {
+            let _ = std::fs::remove_file(&pause_flag);
+            let _ = std::fs::write(
+                state
+                    .paths
+                    .state_dir
+                    .join("test_paused_rename_in_client_lock.marker"),
+                &target_inst.instance_id,
+            );
+            let release_flag = state
+                .paths
+                .state_dir
+                .join("test_pause_rename_in_client_lock.release");
+            let wait_deadline = Instant::now() + Duration::from_secs(5);
+            while !release_flag.exists() && Instant::now() < wait_deadline && !state.is_stopping() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
 
     let target_host_addr = HostAddress {
         session: target_disc.session.clone(),
@@ -3003,6 +3105,12 @@ pub fn handle_rename_agent(
         now_ms: live_now,
     };
 
+    // Final linearized desktop authorization check right before mutating host card (handles
+    // mid-flight IPC disconnect during `inspect`/`roster` without holding SQLite lock across I/O).
+    caller
+        .verify_desktop_still_active(state, "rename_agent")
+        .map_err(fail_op)?;
+
     let updated_live = match dsh::update_card_if_dsh(state, &verified_target, &patch) {
         Some(res) => res,
         None => adapter.update_card(&verified_target, &patch),
@@ -3075,10 +3183,32 @@ pub fn handle_rename_agent(
     // 7. Level 3 commit: atomically update `instances.current_name`, refresh pending queue display
     //    metadata, preserve ALL IDs/sub-agents/queue items/asks, NEVER mutate `long_term_cards`,
     //    and complete `operations`.
-    let counts = {
+    #[cfg(feature = "test-support")]
+    let inject_commit_fault = if state.paths.test_mode {
+        let fault_flag = state.paths.state_dir.join("test_rename_commit_fault.flag");
+        if fault_flag.exists() {
+            let _ = std::fs::remove_file(&fault_flag);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    let commit_res = {
         let mut store = state.store();
-        store
-            .complete_manage_rename_agent(
+        let build_outcome = |c: patmat_store::RenamePreservedCounts| {
+            let mut out = result_base.clone();
+            out.preserved_child_count = c.preserved_child_count;
+            out.preserved_pending_queue_count = c.preserved_pending_queue_count;
+            out.preserved_open_ask_count = c.preserved_open_ask_count;
+            out.message = format_rename_agent_message(&out);
+            serde_json::to_string(&out).unwrap_or_else(|_| "{}".into())
+        };
+        #[cfg(feature = "test-support")]
+        let res = if inject_commit_fault {
+            store.complete_manage_rename_agent_commit_fault(
                 &op_id,
                 &target_inst.instance_id,
                 &target_disc.session_id,
@@ -3090,16 +3220,77 @@ pub fn handle_rename_agent(
                 &new_address,
                 desktop_check.as_ref(),
                 commit_now,
-                |c| {
-                    let mut out = result_base.clone();
-                    out.preserved_child_count = c.preserved_child_count;
-                    out.preserved_pending_queue_count = c.preserved_pending_queue_count;
-                    out.preserved_open_ask_count = c.preserved_open_ask_count;
-                    out.message = format_rename_agent_message(&out);
-                    serde_json::to_string(&out).unwrap_or_else(|_| "{}".into())
-                },
+                build_outcome,
             )
-            .map_err(fail_op)?
+        } else {
+            store.complete_manage_rename_agent(
+                &op_id,
+                &target_inst.instance_id,
+                &target_disc.session_id,
+                &fresh_live.pane_id,
+                &fresh_live.kind,
+                &target_inst.incarnation_kind,
+                &target_inst.incarnation_value,
+                &new_full_name,
+                &new_address,
+                desktop_check.as_ref(),
+                commit_now,
+                build_outcome,
+            )
+        };
+        #[cfg(not(feature = "test-support"))]
+        let res = store.complete_manage_rename_agent(
+            &op_id,
+            &target_inst.instance_id,
+            &target_disc.session_id,
+            &fresh_live.pane_id,
+            &fresh_live.kind,
+            &target_inst.incarnation_kind,
+            &target_inst.incarnation_value,
+            &new_full_name,
+            &new_address,
+            desktop_check.as_ref(),
+            commit_now,
+            build_outcome,
+        );
+        res
+    };
+
+    // FIX-07.2: Host card was ALREADY updated to `new_full_name`; if SQLite commit failed, NEVER
+    // falsely report success and NEVER blindly rollback the host card to a possibly changed
+    // instance — return an explicit partial-failure / reconcile error and mark op `'unknown'`.
+    let counts = match commit_res {
+        Ok(c) => c,
+        Err(commit_err) => {
+            let partial_err = PatmatError::new(
+                commit_err.code,
+                format!(
+                    "Host card for {previous_address} ({}) was already updated to '{new_full_name}', but committing the rename in daemon state failed ({}); partial failure requires reconciliation (no automatic host rollback performed).",
+                    target_inst.instance_id, commit_err.message
+                ),
+            )
+            .with_stage("reconcile")
+            .with_host(host_kind.as_str())
+            .with_target(&new_address)
+            .with_operation_id(&op_id)
+            .with_retry_safe(false)
+            .with_next_step(format!(
+                "Run `list_agents` to reconcile host and daemon state for {new_address} (id={}) before taking any further action; do NOT assume the rename was rolled back.",
+                target_inst.instance_id
+            ))
+            .normalized();
+            {
+                let mut store = state.store();
+                let _ = store.finish_operation(
+                    &op_id,
+                    "unknown",
+                    None,
+                    Some(&partial_err.to_persisted_json().to_string()),
+                    now_utc_ms(),
+                );
+            }
+            return Err(RpcError::application(&partial_err));
+        }
     };
 
     let mut final_res = result_base;
@@ -3162,6 +3353,22 @@ fn replay_rename_agent_operation(
                 )
                 .with_stage("admission")
                 .with_operation_id(op_id),
+            ))
+        }
+        "unknown" => {
+            if let Some(raw) = outcome_json {
+                if let Ok(err) = serde_json::from_str::<PatmatError>(raw) {
+                    return Err(RpcError::application(&err));
+                }
+            }
+            Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::OperationUnknown,
+                    format!("rename_agent operation {op_id} ended in an unknown partial-failure state; run `list_agents` to reconcile."),
+                )
+                .with_stage("reconcile")
+                .with_operation_id(op_id)
+                .with_retry_safe(false),
             ))
         }
         _ => Err(RpcError::application(

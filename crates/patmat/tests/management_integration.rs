@@ -6379,9 +6379,8 @@ fn phase3_issue35_ac4_four_desktop_clients_plan_isolation_and_zero_credentials()
     let codex_orig = "[mcp_servers.other_cli]\ncommand = \"/usr/bin/true\"\n";
     fs::write(&codex_cfg, codex_orig).unwrap();
 
-    let claude_cfg = sb
-        .home_dir()
-        .join("Library/Application Support/Claude/claude_desktop_config.json");
+    let claude_cfg =
+        patmat::desktop::registration::claude_desktop_config_path_for_current_os(sb.home_dir());
     fs::create_dir_all(claude_cfg.parent().unwrap()).unwrap();
     let claude_orig = serde_json::to_string_pretty(&json!({
         "mcpServers": {
@@ -8380,5 +8379,197 @@ fn issue40_ac3_ac4_cancel_task_auth_revocation_vs_disconnect_dual_entry_and_both
         "dual-entry cancelled item MUST produce zero deliveries"
     );
 
+    sb.stop_daemon();
+}
+
+#[test]
+fn fix12_4_management_initiator_attribution_matches_conversation_across_reconnect_without_tightening_reads()
+{
+    use patmat::desktop::codex as cdx;
+    use patmat_store::Store;
+
+    let sb = desktop_common::DesktopSandbox::new();
+    let hosts = sb.seed_two_host_roster();
+    sb.approve_cli_auth();
+    let sock_a = hosts.herdr_alpha_socket.clone();
+
+    let codex_ident = patmat::desktop::profile_for_client("codex-desktop")
+        .unwrap()
+        .expected_identity();
+    let codex_app = sb.create_mock_app(
+        "ChatGPT",
+        codex_ident.bundle_id,
+        codex_ident.team_id,
+        codex_ident.signing_policy,
+    );
+    let can_codex = fs::canonicalize(&codex_app).unwrap_or_else(|_| codex_app.clone());
+    let codex_cli = desktop_common::mock_process_node_with_role(
+        2002,
+        2001,
+        2_500_000,
+        can_codex.join(cdx::CODEX_CLI_APP_REL_PATH),
+        true,
+        desktop_common::mock_signed_sig_with_bundle(
+            cdx::CODEX_CLI_APP_BUNDLE_ID,
+            cdx::CODEX_CLI_APP_SIGNING_ID,
+            cdx::CODEX_TEAM_ID,
+            patmat::desktop::SigningPolicy::AppleGenericDeveloperId,
+            false,
+        ),
+        Some(patmat::desktop::ProcessArgvRole::CodexCliAppServer),
+    );
+    let aperitif = desktop_common::mock_process_node_with_role(
+        2001,
+        1000,
+        2_000_000,
+        can_codex.join(cdx::CODEX_APERITIF_HELPER_REL_PATH),
+        true,
+        desktop_common::mock_signed_sig_with_bundle(
+            cdx::CODEX_APERITIF_HELPER_BUNDLE_ID,
+            cdx::CODEX_APERITIF_HELPER_SIGNING_ID,
+            cdx::CODEX_TEAM_ID,
+            patmat::desktop::SigningPolicy::AppleGenericDeveloperId,
+            false,
+        ),
+        Some(patmat::desktop::ProcessArgvRole::CodexAperitifNodeService),
+    );
+    let codex_chain = desktop_common::mock_helper_launch_chain(
+        &can_codex,
+        cdx::CODEX_BUNDLE_ID,
+        cdx::CODEX_TEAM_ID,
+        vec![codex_cli, aperitif],
+        &sb.patmat_bin(),
+    );
+    sb.set_mock_chains(&[("codex-desktop", codex_chain)]);
+    assert!(sb.pair_desktop("codex-desktop", &codex_app).status.success());
+    assert!(
+        sb.run_cmd(&["manage", "upgrade", "codex-desktop", "--json"], &[], None)
+            .status
+            .success()
+    );
+
+    // 1. Connection 1 initiates `ask_agent` in conversation `thread-alpha`.
+    let mut mcp1 = sb.spawn_manage_mcp("codex-desktop", &[]);
+    let _ = mcp1.initialize();
+    let ask_resp = mcp1.call_tool(
+        10,
+        "ask_agent",
+        json!({
+            "to": "herdr/alpha/db@w1:p2",
+            "subject": "Fix12-4",
+            "body": "Check initiator attribution"
+        }),
+        Some(json!({ "x-codex-turn-metadata": { "thread_id": "thread-alpha" } })),
+    );
+    assert_eq!(ask_resp["result"]["isError"], false, "ask failed: {ask_resp}");
+    let ask_data = &ask_resp["result"]["structuredContent"]["data"];
+    let ask_id = ask_data["id"].as_str().unwrap().to_string();
+    let orig_conn_id = ask_data["from"]["connection_id"].as_str().unwrap().to_string();
+    let orig_conv_id = ask_data["from"]["conversation_id"].as_str().unwrap().to_string();
+
+    // Target `db` commits a positive explicit answer.
+    let db_env = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p2"),
+        ("HERDR_SOCKET_PATH", sock_a.as_str()),
+    ];
+    let rep = sb.run_cmd(
+        &["reply", &ask_id, "--json"],
+        &db_env,
+        Some("FIX12_4_POSITIVE_ANSWER"),
+    );
+    assert!(
+        rep.status.success(),
+        "reply failed: {}",
+        String::from_utf8_lossy(&rep.stderr)
+    );
+
+    // 2. Bystander 1: SAME `codex-desktop` principal & connection, DIFFERENT conversation
+    //    `thread-beta` -> read succeeds (permissions NOT tightened), `initiator_pulled_at` stays None!
+    let other_conv_res = mcp1.call_tool(
+        11,
+        "get_result",
+        json!({ "id": ask_id, "wait_seconds": 0 }),
+        Some(json!({ "x-codex-turn-metadata": { "thread_id": "thread-beta" } })),
+    );
+    assert_eq!(other_conv_res["result"]["isError"], false, "got {other_conv_res}");
+    assert_eq!(
+        other_conv_res["result"]["structuredContent"]["data"]["reply"]["body"],
+        "FIX12_4_POSITIVE_ANSWER"
+    );
+    {
+        let store = Store::open_readonly(sb.state_dir()).unwrap();
+        let meta = store.get_ask_record(&ask_id).unwrap().unwrap().task_meta.unwrap();
+        assert_eq!(
+            meta.initiator_pulled_at, None,
+            "bystander conversation in same desktop app MUST NOT record initiator_pulled_at"
+        );
+    }
+
+    // 3. Bystander 2: Explicit CLI `manage result` -> read succeeds, `initiator_pulled_at` stays None!
+    let cli_res = sb.run_cmd(&["manage", "result", &ask_id, "--json"], &[], None);
+    assert!(cli_res.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&cli_res.stdout).unwrap()["data"]["reply"]["body"],
+        "FIX12_4_POSITIVE_ANSWER"
+    );
+    {
+        let store = Store::open_readonly(sb.state_dir()).unwrap();
+        let meta = store.get_ask_record(&ask_id).unwrap().unwrap().task_meta.unwrap();
+        assert_eq!(
+            meta.initiator_pulled_at, None,
+            "bystander CLI query MUST NOT record initiator_pulled_at"
+        );
+    }
+
+    // 4. Close Connection 1 & open brand-new Connection 2 (NEW `connection_id`!) in the SAME
+    //    conversation `thread-alpha` -> MUST recognize original initiator across reconnect and
+    //    record `initiator_pulled_at`!
+    mcp1.close_and_wait();
+    let mut mcp2 = sb.spawn_manage_mcp("codex-desktop", &[]);
+    let _ = mcp2.initialize();
+    let reconnect_probe = mcp2.call_tool(
+        19,
+        "ask_agent",
+        json!({
+            "to": "herdr/alpha/db@w1:p2",
+            "subject": "ConnCheck",
+            "body": "verify new connection id"
+        }),
+        Some(json!({ "x-codex-turn-metadata": { "thread_id": "thread-alpha" } })),
+    );
+    assert_eq!(reconnect_probe["result"]["isError"], false);
+    let new_conn_id = reconnect_probe["result"]["structuredContent"]["data"]["from"]["connection_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let new_conv_id = reconnect_probe["result"]["structuredContent"]["data"]["from"]["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(new_conn_id, orig_conn_id, "reconnect must have a new connection_id");
+    assert_eq!(new_conv_id, orig_conv_id, "same thread_id must preserve conversation_id across reconnect");
+
+    let reconnect_pull = mcp2.call_tool(
+        20,
+        "get_result",
+        json!({ "id": ask_id, "wait_seconds": 0 }),
+        Some(json!({ "x-codex-turn-metadata": { "thread_id": "thread-alpha" } })),
+    );
+    assert_eq!(reconnect_pull["result"]["isError"], false, "got {reconnect_pull}");
+    assert_eq!(
+        reconnect_pull["result"]["structuredContent"]["data"]["reply"]["body"],
+        "FIX12_4_POSITIVE_ANSWER"
+    );
+    {
+        let store = Store::open_readonly(sb.state_dir()).unwrap();
+        let meta = store.get_ask_record(&ask_id).unwrap().unwrap().task_meta.unwrap();
+        assert!(
+            meta.initiator_pulled_at.is_some(),
+            "reconnected original initiator in SAME conversation MUST record initiator_pulled_at"
+        );
+    }
+
+    mcp2.close_and_wait();
     sb.stop_daemon();
 }
