@@ -376,7 +376,7 @@ test_daemon_unreachable_zero_fallback_for_spawn_and_dismiss() {
   : >"$MOCK_STATE/log"
 
   local bad_sock_dir bad_sock out rc=0
-  bad_sock_dir=$(mktemp -d /private/tmp/pmbad10-XXXXXX)
+  bad_sock_dir=$(mktemp -d "$(short_tmp_base)/pmbad10-XXXXXX")
   chmod 755 "$bad_sock_dir"
   bad_sock="$bad_sock_dir/d.sock"
 

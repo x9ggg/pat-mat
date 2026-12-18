@@ -335,9 +335,13 @@ make_release_bundle_dir() {
   cp "$REPO_ROOT/mods/patmat/mod.json" "$stage/mods/patmat/mod.json"
   chmod 644 "$stage/mods/patmat/main.js" "$stage/mods/patmat/mod.json"
 
+  local sha_cmd="sha256sum"
+  if command -v shasum >/dev/null 2>&1; then
+    sha_cmd="shasum -a 256"
+  fi
   local f sha sz mode exec_bool files_json="[]"
   for f in scripts/patmat bin/patmat-rs SKILL.md mods/patmat/main.js mods/patmat/mod.json; do
-    sha=$(shasum -a 256 "$stage/$f" | awk '{print tolower($1)}')
+    sha=$($sha_cmd "$stage/$f" | awk '{print tolower($1)}')
     sz=$(wc -c <"$stage/$f" | awk '{print $1}')
     if [ "$f" = "scripts/patmat" ] || [ "$f" = "bin/patmat-rs" ]; then
       mode="0755"
@@ -369,7 +373,7 @@ make_release_bundle_dir() {
   local archive_name="patmat-${ver}-${target}.tar.gz"
   tar -czf "$release_dir/$archive_name" -C "$stage" .
   local arch_sha
-  arch_sha=$(shasum -a 256 "$release_dir/$archive_name" | awk '{print tolower($1)}')
+  arch_sha=$($sha_cmd "$release_dir/$archive_name" | awk '{print tolower($1)}')
   printf '%s  %s\n' "$arch_sha" "$archive_name" >"$release_dir/SHA256SUMS"
 }
 
@@ -467,12 +471,96 @@ EOF
   assert_contains "$(cat "$dest/SKILL.md")" "bundle-v1" "6-point verification failure must leave existing install untouched"
 }
 
+write_minimal_elf64() {
+  local dest_path=$1 arch=$2
+  local machine_lo="3e"
+  if [ "$arch" = "arm64" ]; then
+    machine_lo="b7"
+  fi
+  # Minimal 64-byte ELF64 little-endian executable header (e_machine=0x003e x86-64 or 0x00b7 AArch64)
+  printf "\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x${machine_lo}\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x40\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x40\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" >"$dest_path"
+  chmod 755 "$dest_path"
+}
+
+test_linux_x64_and_arm64_packaging_and_install_sh_guards() {
+  local dest="$TEST_SANDBOX/pat-mat-linux-dry"
+  local target dry_json
+  for target in linux-x64 linux-arm64; do
+    dry_json=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+      PATMAT_HOME="$dest" PATMAT_TARGET="$target" \
+      "$REPO_ROOT/install.sh" --dry-run --json)
+    assert_eq "true" "$(jq -r '.ok' <<<"$dry_json")" "$target dry-run must succeed"
+    assert_eq "$target" "$(jq -r '.data.target' <<<"$dry_json")" "target must stay strictly separate for $target"
+    assert_contains "$(jq -r '.data.release_url' <<<"$dry_json")" "patmat-0.1.0-${target}.tar.gz" "$target dry-run release_url must target $target"
+    assert_eq "systemd_user" "$(jq -r '.data.service_plan.service_manager' <<<"$dry_json")" "$target must select systemd_user"
+    assert_eq "$MOCK_HOME/.config/systemd/user/patmatd.service" "$(jq -r '.data.service_plan.unit_path' <<<"$dry_json")"
+    [ ! -e "$dest" ] || fail "$target --dry-run must NOT create PATMAT_HOME"
+  done
+
+  # Package linux-x64 and linux-arm64 separately via scripts/package-linux-release.sh
+  local fake_x64="$TEST_SANDBOX/patmat-rs-linux-x64"
+  local fake_arm64="$TEST_SANDBOX/patmat-rs-linux-arm64"
+  write_minimal_elf64 "$fake_x64" "x64"
+  write_minimal_elf64 "$fake_arm64" "arm64"
+
+  local dist_dir="$TEST_SANDBOX/linux-dist"
+  "$REPO_ROOT/scripts/package-linux-release.sh" \
+    --target linux-x64 --version 0.1.0 --binary "$fake_x64" --out-dir "$dist_dir" \
+    --verifier-bin "$PATMAT_BIN" >/dev/null
+  "$REPO_ROOT/scripts/package-linux-release.sh" \
+    --target linux-arm64 --version 0.1.0 --binary "$fake_arm64" --out-dir "$dist_dir" \
+    --append-checksums --verifier-bin "$PATMAT_BIN" >/dev/null
+
+  [ -f "$dist_dir/patmat-0.1.0-linux-x64.tar.gz" ] || fail "missing linux-x64 tarball"
+  [ -f "$dist_dir/patmat-0.1.0-linux-arm64.tar.gz" ] || fail "missing linux-arm64 tarball"
+  assert_contains "$(cat "$dist_dir/SHA256SUMS")" "patmat-0.1.0-linux-x64.tar.gz" "SHA256SUMS must record linux-x64"
+  assert_contains "$(cat "$dist_dir/SHA256SUMS")" "patmat-0.1.0-linux-arm64.tar.gz" "SHA256SUMS must record linux-arm64"
+
+  # Cross-arch substitution MUST fail closed during packaging!
+  local rc=0 err_out=""
+  err_out=$("$REPO_ROOT/scripts/package-linux-release.sh" \
+    --target linux-arm64 --version 0.1.0 --binary "$fake_x64" --out-dir "$TEST_SANDBOX/bad-arm64" 2>&1) || rc=$?
+  [ "$rc" -ne 0 ] || fail "packaging x64 ELF as linux-arm64 must fail"
+  assert_contains "$err_out" "expected b7 00"
+
+  rc=0
+  err_out=$("$REPO_ROOT/scripts/package-linux-release.sh" \
+    --target linux-x64 --version 0.1.0 --binary "$fake_arm64" --out-dir "$TEST_SANDBOX/bad-x64" 2>&1) || rc=$?
+  [ "$rc" -ne 0 ] || fail "packaging arm64 ELF as linux-x64 must fail"
+  assert_contains "$err_out" "expected 3e 00"
+
+  # install.sh pre-exec ELF arch check rejects mismatched binary BEFORE touching an existing install.
+  local existing_dest="$TEST_SANDBOX/existing-linux-install"
+  mkdir -p "$existing_dest"
+  printf '# untouched existing install\n' >"$existing_dest/SKILL.md"
+  local swapped_rel="$TEST_SANDBOX/swapped-rel"
+  mkdir -p "$swapped_rel"
+  cp "$dist_dir/patmat-0.1.0-linux-x64.tar.gz" "$swapped_rel/patmat-0.1.0-linux-arm64.tar.gz"
+  local sha_cmd="sha256sum"
+  if command -v shasum >/dev/null 2>&1; then
+    sha_cmd="shasum -a 256"
+  fi
+  local swapped_sha
+  swapped_sha=$($sha_cmd "$swapped_rel/patmat-0.1.0-linux-arm64.tar.gz" | awk '{print tolower($1)}')
+  printf '%s  %s\n' "$swapped_sha" "patmat-0.1.0-linux-arm64.tar.gz" >"$swapped_rel/SHA256SUMS"
+
+  rc=0
+  err_out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_HOME="$existing_dest" PATMAT_TARGET="linux-arm64" \
+    PATMAT_RELEASE_BASE_URL="file://$swapped_rel" PATMAT_RELEASE_VERSION="0.1.0" \
+    "$REPO_ROOT/install.sh" 2>&1) || rc=$?
+  assert_eq 1 "$rc" "mismatched ELF architecture must fail install.sh before exec"
+  assert_contains "$err_out" "expected b7 00"
+  assert_contains "$(cat "$existing_dest/SKILL.md")" "untouched existing install" "ELF arch mismatch must leave existing install untouched"
+}
+
 echo "Running install.sh tests..."
 run_test "install_sh_clone_pin_upgrade_and_errors" test_install_sh_clone_pin_upgrade_and_errors
 run_test "install_build_failure_leaves_configs_untouched" test_install_build_failure_leaves_configs_untouched
 run_test "install_sh_upgrade_preflight_preserves_existing_install" test_install_sh_upgrade_preflight_preserves_existing_install
 run_test "install_real_checkout_source_build_path" test_install_real_checkout_source_build_path
 run_test "install_sh_release_bundle_dry_run_verify_and_failure_protection" test_install_sh_release_bundle_dry_run_verify_and_failure_protection
+run_test "linux_x64_and_arm64_packaging_and_install_sh_guards" test_linux_x64_and_arm64_packaging_and_install_sh_guards
 
 printf 'install.sh tests: %d run, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
 [ "$TESTS_FAILED" -eq 0 ]

@@ -22,23 +22,35 @@ pub struct PeerCreds {
     pub pid: Option<u32>,
 }
 
-/// Obtain peer UID/GID (and PID on macOS) from the kernel and require `peer_uid == expected_uid`.
+/// Obtain peer UID/GID (and PID on macOS/Linux) from the kernel and require `peer_uid == expected_uid`.
 pub fn verify_peer_credentials(
     stream: &UnixStream,
     expected_uid: u32,
 ) -> Result<PeerCreds, PatmatError> {
     let creds = get_peer_creds(stream)?;
-    if creds.uid != expected_uid {
-        return Err(PatmatError::new(
-            ErrorCode::AuthDenied,
-            format!(
-                "IPC peer uid {} does not match expected uid {expected_uid}",
-                creds.uid
-            ),
-        )
-        .with_stage("ipc"));
+    #[cfg(target_os = "linux")]
+    {
+        return crate::sys_linux::validate_linux_peer_cred(
+            creds.uid,
+            creds.gid,
+            creds.pid.map_or(0, |p| p as i32),
+            expected_uid,
+        );
     }
-    Ok(creds)
+    #[cfg(not(target_os = "linux"))]
+    {
+        if creds.uid != expected_uid {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!(
+                    "IPC peer uid {} does not match expected uid {expected_uid}",
+                    creds.uid
+                ),
+            )
+            .with_stage("ipc"));
+        }
+        Ok(creds)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -82,12 +94,13 @@ pub fn get_peer_creds(stream: &UnixStream) -> Result<PeerCreds, PatmatError> {
 #[cfg(not(target_os = "macos"))]
 pub fn get_peer_creds(stream: &UnixStream) -> Result<PeerCreds, PatmatError> {
     let fd = stream.as_raw_fd();
+    let expected_len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     let mut cred = libc::ucred {
         pid: 0,
-        uid: 0,
-        gid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
     };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let mut len = expected_len;
     let rc = unsafe {
         libc::getsockopt(
             fd,
@@ -103,6 +116,13 @@ pub fn get_peer_creds(stream: &UnixStream) -> Result<PeerCreds, PatmatError> {
             PatmatError::new(ErrorCode::AuthDenied, format!("SO_PEERCRED failed: {err}"))
                 .with_stage("ipc"),
         );
+    }
+    if len != expected_len || cred.uid == u32::MAX {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            "SO_PEERCRED returned incomplete or unmapped peer credentials",
+        )
+        .with_stage("ipc"));
     }
     Ok(PeerCreds {
         uid: cred.uid,
