@@ -871,9 +871,26 @@ fn run_install_or_uninstall(mode: &str, args: &[String]) -> i32 {
                         .with_stage("install"),
                     ),
                     Ok(_) => {
-                        let (fresh_summary, fresh_cutoff) = match inspect_queue_inventory(&env) {
-                            QueueInventory::Complete { work, cutoff } => (work, Some(cutoff)),
-                            QueueInventory::Absent { work } => (work, Some(0)),
+                        let (
+                            fresh_summary,
+                            fresh_cutoff,
+                            fresh_notif_cutoff,
+                            fresh_pending_notifications,
+                        ) = match inspect_queue_inventory(&env) {
+                            QueueInventory::Complete {
+                                work,
+                                cutoff,
+                                max_notification_seq,
+                                pending_notification_count,
+                            } => (
+                                work,
+                                Some(cutoff),
+                                max_notification_seq,
+                                Some(pending_notification_count),
+                            ),
+                            QueueInventory::Absent { work } => {
+                                (work, Some(0), Some(0), Some(0))
+                            }
                             QueueInventory::Incomplete { work, reason } => {
                                 res.warnings
                                     .push(format!("incomplete/active_work_inventory: {reason}"));
@@ -881,8 +898,9 @@ fn run_install_or_uninstall(mode: &str, args: &[String]) -> i32 {
                                     check: "active_work_inventory".to_string(),
                                     reason,
                                 });
-                                // Incomplete snapshot -> conservative full-pause gate (cutoff=None).
-                                (work, None)
+                                // Incomplete snapshot -> conservative full-pause gate
+                                // (`max_paused_queue_seq=None`, `max_paused_notification_seq=None`).
+                                (work, None, None, None)
                             }
                         };
                         let existing_summary = if fresh_summary.total_active() > 0 {
@@ -897,7 +915,7 @@ fn run_install_or_uninstall(mode: &str, args: &[String]) -> i32 {
                                     ..UninstallWorkSummary::default()
                                 })
                         };
-                        match QueueResumeGateStore::arm_with_cutoff(
+                        match QueueResumeGateStore::arm_with_cutoffs(
                             &env.patmat_state_dir,
                             effective_uid(),
                             QueuePauseReason::PreReinstallHook,
@@ -905,6 +923,8 @@ fn run_install_or_uninstall(mode: &str, args: &[String]) -> i32 {
                             Some(VERSION.to_string()),
                             existing_summary,
                             fresh_cutoff,
+                            fresh_notif_cutoff,
+                            fresh_pending_notifications,
                         ) {
                             Ok(gate) => {
                                 res.plan.queue_resume_gate = Some(gate);
@@ -3704,8 +3724,23 @@ pub fn apply_execution_plan(
                 }
             }
             if !armed_via_daemon {
-                let (fresh_summary, fresh_cutoff) = match inspect_queue_inventory(env) {
-                    QueueInventory::Complete { work, cutoff } => (work, Some(cutoff)),
+                let (
+                    fresh_summary,
+                    fresh_cutoff,
+                    fresh_notif_cutoff,
+                    fresh_pending_notifications,
+                ) = match inspect_queue_inventory(env) {
+                    QueueInventory::Complete {
+                        work,
+                        cutoff,
+                        max_notification_seq,
+                        pending_notification_count,
+                    } => (
+                        work,
+                        Some(cutoff),
+                        max_notification_seq,
+                        Some(pending_notification_count),
+                    ),
                     QueueInventory::Incomplete { work, reason } => {
                         if !exec_plan
                             .plan
@@ -3718,11 +3753,12 @@ pub fn apply_execution_plan(
                                 reason,
                             });
                         }
-                        // Incomplete snapshot: ONLY conservative full-pause gate (`cutoff=None`)
+                        // Incomplete snapshot: ONLY conservative full-pause gate
+                        // (`max_paused_queue_seq=None`, `max_paused_notification_seq=None`)
                         // is safe — NEVER write an inferred/stale cutoff!
-                        (work, None)
+                        (work, None, None, None)
                     }
-                    QueueInventory::Absent { work } => (work, None),
+                    QueueInventory::Absent { work } => (work, None, None, None),
                 };
                 let work_snapshot = if fresh_summary.total_active() > 0 {
                     fresh_summary
@@ -3737,7 +3773,7 @@ pub fn apply_execution_plan(
                             ..UninstallWorkSummary::default()
                         })
                 };
-                let gate = QueueResumeGateStore::arm_with_cutoff(
+                let gate = QueueResumeGateStore::arm_with_cutoffs(
                     &env.patmat_state_dir,
                     effective_uid(),
                     QueuePauseReason::UninstallPreservedData,
@@ -3745,6 +3781,8 @@ pub fn apply_execution_plan(
                     Some(VERSION.to_string()),
                     work_snapshot,
                     fresh_cutoff,
+                    fresh_notif_cutoff,
+                    fresh_pending_notifications,
                 )
                 .map_err(|err| {
                     let gate_path = QueueResumeGateStore::path_in(&env.patmat_state_dir);
@@ -5064,6 +5102,161 @@ mod tests {
         assert!(
             !shared_skill_dir.exists(),
             "unmodified managed SKILL.md and empty skill dir must be cleanly removed"
+        );
+    }
+
+    #[test]
+    fn offline_uninstall_arms_independent_notification_cutoff_and_fails_closed_on_incomplete() {
+        use crate::install::plan::OperationPlan;
+        use patmat_core::identity::{HostKind, Incarnation};
+        use patmat_store::{
+            EnqueueNotificationJobParams, NotificationKind, NotificationTaskKind, Store,
+        };
+
+        let dir = TempDir::new().unwrap();
+        let (env, _home) = make_test_env(dir.path());
+        fs::create_dir_all(&env.patmat_state_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&env.patmat_state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let make_uninstall_plan = || ExecutionPlan {
+            plan: OperationPlan {
+                mode: "uninstall".to_string(),
+                dry_run: false,
+                purge_data: false,
+                preview_level: "full".to_string(),
+                patmat_version: VERSION.to_string(),
+                repo_root: env.repo_root.to_string_lossy().into_owned(),
+                shim_path: env.shim_path.to_string_lossy().into_owned(),
+                git_commit: None,
+                git_ref: None,
+                pinned_ref: None,
+                manifest_path: InstallManifest::manifest_path(&env.install_state_dir)
+                    .to_string_lossy()
+                    .into_owned(),
+                backup_root: env
+                    .install_state_dir
+                    .join("backups/install")
+                    .to_string_lossy()
+                    .into_owned(),
+                items: Vec::new(),
+                restarts: Vec::new(),
+                conflicts: Vec::new(),
+                parse_errors: Vec::new(),
+                incomplete_checks: Vec::new(),
+                left_in_place: Vec::new(),
+                service_plan: None,
+                desktop_clients: Vec::new(),
+                uninstall_impact: None,
+                queue_resume_gate: None,
+            },
+            existing_manifest: None,
+            ops: Vec::new(),
+            found_any_cli: false,
+            sidebar_changed: false,
+        };
+
+        let now = 1_700_000_000_000i64;
+        // 1. Clean empty v6 DB -> arms `(Some(0), Some(0), Some(0))` requiring zero confirmation.
+        {
+            let store = Store::open(&env.patmat_state_dir, now).unwrap();
+            store
+                .connection()
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        let res_empty = apply_execution_plan(&env, make_uninstall_plan(), None).unwrap();
+        let gate_empty = res_empty
+            .plan
+            .queue_resume_gate
+            .expect("empty DB uninstall must persist gate");
+        assert!(gate_empty.paused);
+        assert_eq!(gate_empty.max_paused_queue_seq, Some(0));
+        assert_eq!(gate_empty.max_paused_notification_seq, Some(0));
+        assert_eq!(gate_empty.pending_notification_count, Some(0));
+        assert!(gate_empty.is_confirmed_empty_all());
+        assert!(!gate_empty.has_pending_old_work_to_confirm());
+
+        // 2. Populated `notification_jobs` with empty `delivery_queue` -> arms
+        //    `max_paused_queue_seq=Some(0)` and `max_paused_notification_seq=Some(1)`.
+        {
+            let mut store = Store::open(&env.patmat_state_dir, now).unwrap();
+            let sess = store
+                .upsert_workspace_session(
+                    HostKind::Herdr,
+                    "mod-ws",
+                    "/tmp/mod.sock",
+                    "g-mod",
+                    now,
+                    || [0x41; 16],
+                )
+                .unwrap();
+            let inst = store
+                .reconcile_instance(
+                    &sess.session_id,
+                    "w1:p1",
+                    "claude",
+                    &Incarnation {
+                        kind: "host_session".into(),
+                        value: "sess-install-mod".into(),
+                        source: "herdr".into(),
+                    },
+                    Some("worker"),
+                    now,
+                    || [0x42; 16],
+                )
+                .unwrap();
+            store
+                .enqueue_notification_job(&EnqueueNotificationJobParams {
+                    task_id: "ask_mod_1",
+                    task_kind: NotificationTaskKind::Ask,
+                    notification_kind: NotificationKind::Success,
+                    revision_seq: 1,
+                    target_instance_id: &inst.instance_id,
+                    close_reason: None,
+                    payload_json: None,
+                    now_ms: now + 1,
+                })
+                .unwrap();
+            store
+                .connection()
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        let res_notif = apply_execution_plan(&env, make_uninstall_plan(), None).unwrap();
+        let gate_notif = res_notif
+            .plan
+            .queue_resume_gate
+            .expect("notification DB uninstall must persist gate");
+        assert_eq!(gate_notif.max_paused_queue_seq, Some(0));
+        assert_eq!(gate_notif.max_paused_notification_seq, Some(1));
+        assert_eq!(gate_notif.pending_notification_count, Some(1));
+        assert!(gate_notif.is_confirmed_empty_queue());
+        assert!(!gate_notif.is_confirmed_empty_notifications());
+        assert!(gate_notif.has_pending_old_work_to_confirm());
+
+        // 3. Truncated WAL (incomplete snapshot) -> arms fail-closed `(None, None, None)`!
+        fs::write(env.patmat_state_dir.join("state.sqlite3-wal"), b"badwal").unwrap();
+        let res_inc = apply_execution_plan(&env, make_uninstall_plan(), None).unwrap();
+        let gate_inc = res_inc
+            .plan
+            .queue_resume_gate
+            .expect("incomplete DB forced uninstall must persist fail-closed gate");
+        assert_eq!(gate_inc.max_paused_queue_seq, None);
+        assert_eq!(gate_inc.max_paused_notification_seq, None);
+        assert_eq!(gate_inc.pending_notification_count, None);
+        assert_eq!(gate_inc.paused_queue_cutoff(), Some(None));
+        assert_eq!(gate_inc.paused_notification_cutoff(), Some(None));
+        assert!(gate_inc.has_pending_old_work_to_confirm());
+        assert!(
+            res_inc
+                .plan
+                .incomplete_checks
+                .iter()
+                .any(|ic| ic.check == "active_work_inventory")
         );
     }
 }

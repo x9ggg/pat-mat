@@ -251,7 +251,8 @@ fn truncate_utf8_chars(s: &mut String, max_chars: usize) {
 
 /// Ensure a persisted [`QueueResumeGateRecord`] NEVER exceeds `max_bytes` (staying strictly within
 /// [`read_private_json_readonly`]'s 256 KiB reader cap) while preserving 100% accurate
-/// `running_count`, `queued_count`, `delivery_unknown_count`, and `max_paused_queue_seq`.
+/// `running_count`, `queued_count`, `delivery_unknown_count`, `max_paused_queue_seq`,
+/// `max_paused_notification_seq`, and `pending_notification_count`.
 fn bound_queue_resume_gate_for_storage(rec: &mut QueueResumeGateRecord, max_bytes: u64) {
     if serialized_json_line_len(rec).is_some_and(|len| len <= max_bytes) {
         return;
@@ -330,7 +331,7 @@ impl QueueResumeGateStore {
         source_version: Option<String>,
         pending_snapshot: UninstallWorkSummary,
     ) -> Result<QueueResumeGateRecord, PatmatError> {
-        Self::arm_with_cutoff(
+        Self::arm_with_cutoffs(
             state_dir,
             expected_uid,
             reason,
@@ -338,13 +339,14 @@ impl QueueResumeGateStore {
             source_version,
             pending_snapshot,
             None,
+            None,
+            None,
         )
     }
 
-    /// Arm the pre-reinstall queue pause gate with an explicit monotonic `delivery_queue.seq`
-    /// cutoff so all pre-uninstall/reinstall queued items stay paused until explicit confirmation.
-    /// Automatically bounds `pending_snapshot.items` while preserving accurate counts so the
-    /// serialized gate NEVER exceeds `MAX_STATE_JSON_BYTES` (256 KiB).
+    /// Arm the pre-reinstall queue pause gate with a `delivery_queue.seq` cutoff only
+    /// (leaves `max_paused_notification_seq = None`, failing closed for notifications).
+    #[cfg(test)]
     pub fn arm_with_cutoff(
         state_dir: &Path,
         expected_uid: u32,
@@ -354,12 +356,45 @@ impl QueueResumeGateStore {
         pending_snapshot: UninstallWorkSummary,
         max_paused_queue_seq: Option<i64>,
     ) -> Result<QueueResumeGateRecord, PatmatError> {
-        let mut rec = QueueResumeGateRecord::armed_with_cutoff(
+        Self::arm_with_cutoffs(
+            state_dir,
+            expected_uid,
             reason,
             now_ms,
             source_version,
             pending_snapshot,
             max_paused_queue_seq,
+            None,
+            None,
+        )
+    }
+
+    /// Arm the pre-reinstall queue pause gate with independent monotonic `delivery_queue.seq`
+    /// and `notification_jobs.seq` cutoffs plus captured `pending_notification_count` so all
+    /// pre-uninstall/reinstall queued items and pending notifications stay paused until explicit
+    /// confirmation (FIX-05 × FIX-10). Automatically bounds `pending_snapshot.items` while
+    /// preserving accurate counts and both cutoffs so the serialized gate NEVER exceeds
+    /// `MAX_STATE_JSON_BYTES` (256 KiB).
+    #[allow(clippy::too_many_arguments)]
+    pub fn arm_with_cutoffs(
+        state_dir: &Path,
+        expected_uid: u32,
+        reason: QueuePauseReason,
+        now_ms: i64,
+        source_version: Option<String>,
+        pending_snapshot: UninstallWorkSummary,
+        max_paused_queue_seq: Option<i64>,
+        max_paused_notification_seq: Option<i64>,
+        pending_notification_count: Option<usize>,
+    ) -> Result<QueueResumeGateRecord, PatmatError> {
+        let mut rec = QueueResumeGateRecord::armed_with_cutoffs(
+            reason,
+            now_ms,
+            source_version,
+            pending_snapshot,
+            max_paused_queue_seq,
+            max_paused_notification_seq,
+            pending_notification_count,
         );
         bound_queue_resume_gate_for_storage(&mut rec, QUEUE_GATE_MAX_ARM_BYTES);
         write_private_json_atomic(&Self::path_in(state_dir), expected_uid, &rec)?;
@@ -1148,6 +1183,117 @@ mod tests {
                 assert!(perm_res.is_err(), "unreadable gate file must return Err");
             }
         }
+    }
+
+    #[test]
+    fn queue_gate_arm_with_cutoffs_preserves_notification_cutoff_across_truncation_and_legacy_read()
+    {
+        use patmat_core::service::{UninstallWorkCategory, UninstallWorkItem};
+
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+
+        // 1. Huge snapshot (>500 KiB) armed with independent queue & notification cutoffs keeps
+        //    both cutoffs and `pending_notification_count` intact after truncation and confirm.
+        let mut items = Vec::new();
+        for i in 0..3_000usize {
+            items.push(UninstallWorkItem {
+                task_id: format!("notif_trunc_{i:06}"),
+                category: UninstallWorkCategory::Queued,
+                target: Some(format!("herdr/main/worker-{i}@w1:p2")),
+                summary: format!("[queued] padding {}", "y".repeat(80)),
+            });
+        }
+        let huge_summary = UninstallWorkSummary {
+            running_count: 1,
+            queued_count: 3_000,
+            delivery_unknown_count: 0,
+            items,
+            source: "live_daemon_store".to_string(),
+        };
+        let armed = QueueResumeGateStore::arm_with_cutoffs(
+            &paths.state_dir,
+            paths.uid,
+            QueuePauseReason::UninstallPreservedData,
+            1_700_000_000_000,
+            Some("0.1.0".to_string()),
+            huge_summary,
+            Some(3_009),
+            Some(77),
+            Some(4),
+        )
+        .unwrap();
+
+        let gate_path = QueueResumeGateStore::path_in(&paths.state_dir);
+        assert!(fs::metadata(&gate_path).unwrap().len() <= MAX_STATE_JSON_BYTES);
+        assert_eq!(armed.max_paused_queue_seq, Some(3_009));
+        assert_eq!(armed.max_paused_notification_seq, Some(77));
+        assert_eq!(armed.pending_notification_count, Some(4));
+        assert_eq!(armed.paused_notification_cutoff(), Some(Some(77)));
+
+        let loaded = QueueResumeGateStore::load_readonly(&paths.state_dir, paths.uid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded, armed);
+
+        let confirmed = QueueResumeGateStore::confirm_resume(
+            &paths.state_dir,
+            paths.uid,
+            1_700_000_050_000,
+            "cli:explicit_user_confirm",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!confirmed.paused);
+        assert_eq!(confirmed.max_paused_notification_seq, Some(77));
+        assert_eq!(confirmed.pending_notification_count, Some(4));
+        assert_eq!(confirmed.paused_notification_cutoff(), None);
+        assert!(fs::metadata(&gate_path).unwrap().len() <= MAX_STATE_JSON_BYTES);
+
+        // 2. Confirmed-empty `(Some(0), Some(0), Some(0))` round-trips cleanly.
+        let empty = QueueResumeGateStore::arm_with_cutoffs(
+            &paths.state_dir,
+            paths.uid,
+            QueuePauseReason::UninstallPreservedData,
+            1_700_000_060_000,
+            Some("0.1.0".to_string()),
+            UninstallWorkSummary::default(),
+            Some(0),
+            Some(0),
+            Some(0),
+        )
+        .unwrap();
+        let loaded_empty = QueueResumeGateStore::load_readonly(&paths.state_dir, paths.uid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded_empty, empty);
+        assert!(loaded_empty.is_confirmed_empty_all());
+        assert!(!loaded_empty.has_pending_old_work_to_confirm());
+
+        // 3. Legacy gate JSON on disk without `max_paused_notification_seq` loads fail-closed.
+        let legacy_json = r#"{
+            "schema_version": 1,
+            "paused": true,
+            "reason": "uninstall_preserved_data",
+            "paused_at_ms": 1700000070000,
+            "requires_user_confirmation": true,
+            "unknown_deliveries_remain_isolated": true,
+            "pending_snapshot": {
+                "running_count": 0,
+                "queued_count": 0,
+                "delivery_unknown_count": 0,
+                "source": "legacy"
+            },
+            "max_paused_queue_seq": 0
+        }"#;
+        fs::write(&gate_path, legacy_json).unwrap();
+        let legacy_loaded = QueueResumeGateStore::load_readonly(&paths.state_dir, paths.uid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(legacy_loaded.max_paused_queue_seq, Some(0));
+        assert_eq!(legacy_loaded.max_paused_notification_seq, None);
+        assert_eq!(legacy_loaded.paused_notification_cutoff(), Some(None));
+        assert!(legacy_loaded.has_pending_old_work_to_confirm());
     }
 
     #[test]

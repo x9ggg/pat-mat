@@ -1092,6 +1092,23 @@ pub struct QueueResumeGateRecord {
     ///   items stay paused until explicit user confirmation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_paused_queue_seq: Option<i64>,
+    /// Monotonic `notification_jobs.seq` upper bound captured independently of
+    /// `delivery_queue.seq` when this gate was armed (FIX-05 × FIX-10):
+    /// - `Some(0)`: confirmed empty `notification_jobs` (or pre-v6 schema without the table) at
+    ///   uninstall time; all new notification jobs (`seq > 0`) deliver immediately without
+    ///   requiring confirmation.
+    /// - `Some(n)` (`n > 0`): old pre-uninstall/reinstall notification jobs (`seq <= n`) stay
+    ///   paused until explicit user confirmation while brand-new notification jobs (`seq > n`)
+    ///   on unpaused targets continue delivering normally.
+    /// - `None`: legacy gate file (omitting this field) or conservative fail-closed gate without
+    ///   a verified notification cutoff; ALL `pending` notification jobs stay paused until
+    ///   explicit user confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_paused_notification_seq: Option<i64>,
+    /// Count of `pending` v6 `notification_jobs` captured when this gate was armed (`None` on
+    /// legacy gate files or incomplete/unreadable snapshots).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_notification_count: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmed_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1105,7 +1122,15 @@ impl QueueResumeGateRecord {
         source_version: Option<String>,
         pending_snapshot: UninstallWorkSummary,
     ) -> Self {
-        Self::armed_with_cutoff(reason, now_ms, source_version, pending_snapshot, None)
+        Self::armed_with_cutoffs(
+            reason,
+            now_ms,
+            source_version,
+            pending_snapshot,
+            None,
+            None,
+            None,
+        )
     }
 
     pub fn armed_with_cutoff(
@@ -1114,6 +1139,26 @@ impl QueueResumeGateRecord {
         source_version: Option<String>,
         pending_snapshot: UninstallWorkSummary,
         max_paused_queue_seq: Option<i64>,
+    ) -> Self {
+        Self::armed_with_cutoffs(
+            reason,
+            now_ms,
+            source_version,
+            pending_snapshot,
+            max_paused_queue_seq,
+            None,
+            None,
+        )
+    }
+
+    pub fn armed_with_cutoffs(
+        reason: QueuePauseReason,
+        now_ms: i64,
+        source_version: Option<String>,
+        pending_snapshot: UninstallWorkSummary,
+        max_paused_queue_seq: Option<i64>,
+        max_paused_notification_seq: Option<i64>,
+        pending_notification_count: Option<usize>,
     ) -> Self {
         Self {
             schema_version: QUEUE_RESUME_GATE_SCHEMA_VERSION,
@@ -1125,26 +1170,73 @@ impl QueueResumeGateRecord {
             unknown_deliveries_remain_isolated: true,
             pending_snapshot,
             max_paused_queue_seq,
+            max_paused_notification_seq,
+            pending_notification_count,
             confirmed_at_ms: None,
             confirmed_by: None,
         }
     }
 
+    /// Effective `delivery_queue.seq` pause cutoff for store/daemon checks:
+    /// - `None`: gate is not paused (allow all).
+    /// - `Some(Some(0))`: confirmed empty `delivery_queue` (allow all `seq > 0`).
+    /// - `Some(Some(n))` (`n > 0`): pause `seq <= n`, allow `seq > n`.
+    /// - `Some(None)`: legacy/incomplete fail-closed gate (pause all queued rows).
+    pub fn paused_queue_cutoff(&self) -> Option<Option<i64>> {
+        self.paused.then_some(self.max_paused_queue_seq)
+    }
+
+    /// Effective independent `notification_jobs.seq` pause cutoff for FIX-05 × FIX-10 checks
+    /// (matching `patmat_store::is_notification_seq_gated` and
+    /// `Store::{preview,prepare}_notification_resume_eligibility`):
+    /// - `None`: gate is not paused (allow all).
+    /// - `Some(Some(0))`: confirmed empty `notification_jobs` (or pre-v6 schema without the table)
+    ///   at uninstall time; allow all `seq > 0`.
+    /// - `Some(Some(n))` (`n > 0`): pause `seq <= n`, allow `seq > n`.
+    /// - `Some(None)`: legacy gate file omitting `max_paused_notification_seq` or incomplete
+    ///   fail-closed gate; pause ALL `pending` notification jobs.
+    pub fn paused_notification_cutoff(&self) -> Option<Option<i64>> {
+        self.paused.then_some(self.max_paused_notification_seq)
+    }
+
     /// True if a `delivery_queue` row with `seq` is held back by this pause gate.
     pub fn is_queue_seq_gated(&self, seq: i64) -> bool {
-        if !self.paused {
-            return false;
-        }
-        match self.max_paused_queue_seq {
-            Some(max_seq) => seq <= max_seq,
+        match self.paused_queue_cutoff() {
+            None => false,
+            Some(Some(max_seq)) => seq <= max_seq,
             // Legacy/manual gate without explicit seq cutoff -> fail closed on all queued items.
-            None => true,
+            Some(None) => true,
+        }
+    }
+
+    /// True if a `notification_jobs` row with `seq` is held back by this pause gate.
+    pub fn is_notification_seq_gated(&self, seq: i64) -> bool {
+        match self.paused_notification_cutoff() {
+            None => false,
+            Some(Some(max_seq)) => seq <= max_seq,
+            // Legacy/incomplete gate without explicit notification seq cutoff -> fail closed.
+            Some(None) => true,
         }
     }
 
     /// True when this gate was armed on a confirmed-empty `delivery_queue` (`cutoff == Some(0)`).
     pub fn is_confirmed_empty_queue(&self) -> bool {
         self.paused && self.max_paused_queue_seq == Some(0)
+    }
+
+    /// True when this gate was armed on a confirmed-empty `notification_jobs` set
+    /// (`max_paused_notification_seq == Some(0)` and zero captured pending notifications).
+    pub fn is_confirmed_empty_notifications(&self) -> bool {
+        self.paused
+            && self.max_paused_notification_seq == Some(0)
+            && self.pending_notification_count.unwrap_or(0) == 0
+    }
+
+    /// True when BOTH `delivery_queue` AND `notification_jobs` were confirmed empty at gate arm
+    /// time (`max_paused_queue_seq == Some(0)` AND `max_paused_notification_seq == Some(0)` with
+    /// zero pending notifications).
+    pub fn is_confirmed_empty_all(&self) -> bool {
+        self.is_confirmed_empty_queue() && self.is_confirmed_empty_notifications()
     }
 
     /// True when this gate is armed and can actually hold back old `delivery_queue` rows
@@ -1160,12 +1252,32 @@ impl QueueResumeGateRecord {
         }
     }
 
-    /// True when this gate has actual pending old queue items or captured active work awaiting
-    /// confirmation (treats a clean empty-queue gate `paused && cutoff == Some(0)` with zero
-    /// captured active work as having no pending old items to confirm, while preserving
-    /// fail-closed behavior for `cutoff == None`).
+    /// True when this gate is armed and can hold back old `notification_jobs` rows
+    /// (`max_paused_notification_seq == None` fail-closed, `Some(n)` with `n > 0`, or non-zero
+    /// captured `pending_notification_count`).
+    /// SQLite `AUTOINCREMENT` assigns `seq >= 1`, so `Some(0)` with 0 pending confirms zero old
+    /// notification jobs.
+    pub fn has_gated_old_notifications(&self) -> bool {
+        if !self.paused {
+            return false;
+        }
+        match self.max_paused_notification_seq {
+            Some(max_seq) => max_seq > 0 || self.pending_notification_count.unwrap_or(0) > 0,
+            None => true,
+        }
+    }
+
+    /// True when this gate has actual pending old queue items, gated/unknown old notifications,
+    /// or captured active work awaiting confirmation (treats a clean empty uninstall with
+    /// `max_paused_queue_seq == Some(0)` AND `max_paused_notification_seq == Some(0)` and zero
+    /// captured active/pending work as requiring no manual resume confirmation, while preserving
+    /// fail-closed behavior for any legacy `None` cutoff or non-empty pending notification).
     pub fn has_pending_old_work_to_confirm(&self) -> bool {
-        self.paused && (self.has_gated_old_queue() || self.pending_snapshot.has_blocking_work())
+        self.paused
+            && (self.has_gated_old_queue()
+                || self.has_gated_old_notifications()
+                || self.pending_snapshot.has_blocking_work()
+                || self.pending_notification_count.unwrap_or(0) > 0)
     }
 
     /// Explicitly confirm resuming eligible confirmed-unsent queued items (never skips
@@ -1566,24 +1678,34 @@ mod tests {
 
     #[test]
     fn queue_resume_gate_three_state_cutoff_semantics_and_legacy_json_compat() {
-        // 1. Confirmed-empty queue (`Some(0)`) allows all valid new `seq > 0` without confirmation.
-        let empty_gate = QueueResumeGateRecord::armed_with_cutoff(
+        // 1. Confirmed-empty queue AND notifications (`Some(0)`, `Some(0)`) allow all valid new
+        //    `seq > 0` without manual confirmation.
+        let empty_gate = QueueResumeGateRecord::armed_with_cutoffs(
             QueuePauseReason::UninstallPreservedData,
             1_700_000_020_000,
             Some("0.1.0".to_string()),
             UninstallWorkSummary::default(),
             Some(0),
+            Some(0),
+            Some(0),
         );
         assert!(empty_gate.paused);
         assert!(empty_gate.is_confirmed_empty_queue());
+        assert!(empty_gate.is_confirmed_empty_notifications());
+        assert!(empty_gate.is_confirmed_empty_all());
+        assert_eq!(empty_gate.paused_queue_cutoff(), Some(Some(0)));
+        assert_eq!(empty_gate.paused_notification_cutoff(), Some(Some(0)));
         assert!(!empty_gate.has_gated_old_queue());
+        assert!(!empty_gate.has_gated_old_notifications());
         assert!(!empty_gate.has_pending_old_work_to_confirm());
         assert!(!empty_gate.is_queue_seq_gated(1));
         assert!(!empty_gate.is_queue_seq_gated(5_001));
+        assert!(!empty_gate.is_notification_seq_gated(1));
+        assert!(!empty_gate.is_notification_seq_gated(5_001));
 
-        // Confirmed-empty delivery_queue paired with active non-queue work (e.g. exec handle)
-        // still allows new queue seq > 0 while reporting pending active work until confirmed.
-        let empty_q_with_running = QueueResumeGateRecord::armed_with_cutoff(
+        // Confirmed-empty queues paired with active non-queue work (e.g. exec handle)
+        // still allow new queue/notification seq > 0 while reporting pending active work until confirmed.
+        let empty_q_with_running = QueueResumeGateRecord::armed_with_cutoffs(
             QueuePauseReason::UninstallPreservedData,
             1_700_000_020_000,
             Some("0.1.0".to_string()),
@@ -1592,26 +1714,38 @@ mod tests {
                 ..UninstallWorkSummary::default()
             },
             Some(0),
+            Some(0),
+            Some(0),
         );
         assert!(!empty_q_with_running.is_queue_seq_gated(1));
+        assert!(!empty_q_with_running.is_notification_seq_gated(1));
         assert!(!empty_q_with_running.has_gated_old_queue());
+        assert!(!empty_q_with_running.has_gated_old_notifications());
         assert!(empty_q_with_running.has_pending_old_work_to_confirm());
 
-        // 2. Bounded cutoff `Some(10)` gates `seq <= 10` and allows `seq > 10`.
-        let bounded = QueueResumeGateRecord::armed_with_cutoff(
+        // 2. Bounded queue cutoff `Some(10)` with confirmed-empty notifications `Some(0)`:
+        //    gates queue `seq <= 10`, allows queue `seq > 10` AND all new notifications `seq >= 1`.
+        let bounded = QueueResumeGateRecord::armed_with_cutoffs(
             QueuePauseReason::UninstallPreservedData,
             1_700_000_020_000,
             Some("0.1.0".to_string()),
             UninstallWorkSummary::default(),
             Some(10),
+            Some(0),
+            Some(0),
         );
         assert!(!bounded.is_confirmed_empty_queue());
+        assert!(bounded.is_confirmed_empty_notifications());
+        assert!(!bounded.is_confirmed_empty_all());
         assert!(bounded.has_gated_old_queue());
+        assert!(!bounded.has_gated_old_notifications());
         assert!(bounded.has_pending_old_work_to_confirm());
         assert!(bounded.is_queue_seq_gated(10));
         assert!(!bounded.is_queue_seq_gated(11));
+        assert!(!bounded.is_notification_seq_gated(1));
 
-        // 3. Legacy JSON lacking `max_paused_queue_seq` deserializes as `None` and stays fail-closed.
+        // 3. Legacy JSON lacking BOTH `max_paused_queue_seq` and `max_paused_notification_seq`
+        //    deserializes both as `None` and stays fail-closed on queues AND notifications.
         let legacy_json = r#"{
             "schema_version": 1,
             "paused": true,
@@ -1628,10 +1762,157 @@ mod tests {
         }"#;
         let parsed_legacy: QueueResumeGateRecord = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(parsed_legacy.max_paused_queue_seq, None);
+        assert_eq!(parsed_legacy.max_paused_notification_seq, None);
+        assert_eq!(parsed_legacy.pending_notification_count, None);
+        assert_eq!(parsed_legacy.paused_queue_cutoff(), Some(None));
+        assert_eq!(parsed_legacy.paused_notification_cutoff(), Some(None));
         assert!(parsed_legacy.is_queue_seq_gated(1));
         assert!(parsed_legacy.is_queue_seq_gated(100_000));
+        assert!(parsed_legacy.is_notification_seq_gated(1));
+        assert!(parsed_legacy.is_notification_seq_gated(100_000));
         assert!(parsed_legacy.has_gated_old_queue());
+        assert!(parsed_legacy.has_gated_old_notifications());
         assert!(parsed_legacy.has_pending_old_work_to_confirm());
+        assert!(!parsed_legacy.is_confirmed_empty_queue());
+        assert!(!parsed_legacy.is_confirmed_empty_notifications());
+    }
+
+    #[test]
+    fn queue_resume_gate_independent_notification_cutoff_mixed_and_legacy_compat() {
+        // 1. Legacy pre-FIX-10 gate with `max_paused_queue_seq: 0` but omitting
+        //    `max_paused_notification_seq`: queue is confirmed empty, notifications FAIL CLOSED!
+        let legacy_queue_only_json = r#"{
+            "schema_version": 1,
+            "paused": true,
+            "reason": "uninstall_preserved_data",
+            "paused_at_ms": 1700000030000,
+            "requires_user_confirmation": true,
+            "unknown_deliveries_remain_isolated": true,
+            "pending_snapshot": {
+                "running_count": 0,
+                "queued_count": 0,
+                "delivery_unknown_count": 0,
+                "source": "legacy_v5"
+            },
+            "max_paused_queue_seq": 0
+        }"#;
+        let legacy_q0: QueueResumeGateRecord =
+            serde_json::from_str(legacy_queue_only_json).unwrap();
+        assert_eq!(legacy_q0.max_paused_queue_seq, Some(0));
+        assert_eq!(legacy_q0.max_paused_notification_seq, None);
+        assert_eq!(legacy_q0.pending_notification_count, None);
+        assert_eq!(legacy_q0.paused_queue_cutoff(), Some(Some(0)));
+        assert_eq!(legacy_q0.paused_notification_cutoff(), Some(None));
+        assert!(legacy_q0.is_confirmed_empty_queue());
+        assert!(!legacy_q0.is_confirmed_empty_notifications());
+        assert!(!legacy_q0.is_confirmed_empty_all());
+        assert!(!legacy_q0.is_queue_seq_gated(1));
+        assert!(legacy_q0.is_notification_seq_gated(1));
+        assert!(legacy_q0.is_notification_seq_gated(999_999));
+        assert!(!legacy_q0.has_gated_old_queue());
+        assert!(legacy_q0.has_gated_old_notifications());
+        assert!(legacy_q0.has_pending_old_work_to_confirm());
+
+        // Single-cutoff legacy constructor `armed_with_cutoff(..., Some(0))` preserves the exact
+        // same fail-closed notification semantics.
+        let ctor_q0 = QueueResumeGateRecord::armed_with_cutoff(
+            QueuePauseReason::UninstallPreservedData,
+            1_700_000_030_000,
+            Some("0.1.0".to_string()),
+            UninstallWorkSummary::default(),
+            Some(0),
+        );
+        assert_eq!(ctor_q0.paused_queue_cutoff(), Some(Some(0)));
+        assert_eq!(ctor_q0.paused_notification_cutoff(), Some(None));
+        assert!(ctor_q0.has_pending_old_work_to_confirm());
+
+        // 2. Mixed `(queue=Some(0), notif=Some(5))`: queue confirmed empty, notifications `<= 5` gated.
+        let mut mixed_notif = QueueResumeGateRecord::armed_with_cutoffs(
+            QueuePauseReason::UninstallPreservedData,
+            1_700_000_030_000,
+            Some("0.1.0".to_string()),
+            UninstallWorkSummary::default(),
+            Some(0),
+            Some(5),
+            Some(2),
+        );
+        assert!(mixed_notif.is_confirmed_empty_queue());
+        assert!(!mixed_notif.is_confirmed_empty_notifications());
+        assert!(!mixed_notif.is_confirmed_empty_all());
+        assert!(!mixed_notif.has_gated_old_queue());
+        assert!(mixed_notif.has_gated_old_notifications());
+        assert!(mixed_notif.has_pending_old_work_to_confirm());
+        assert_eq!(mixed_notif.paused_notification_cutoff(), Some(Some(5)));
+        assert!(!mixed_notif.is_queue_seq_gated(1));
+        assert!(mixed_notif.is_notification_seq_gated(1));
+        assert!(mixed_notif.is_notification_seq_gated(5));
+        assert!(!mixed_notif.is_notification_seq_gated(6));
+
+        // JSON round-trip preserves both cutoffs and pending_notification_count.
+        let encoded = serde_json::to_string(&mixed_notif).unwrap();
+        assert!(encoded.contains("\"max_paused_notification_seq\":5"));
+        assert!(encoded.contains("\"pending_notification_count\":2"));
+        let decoded: QueueResumeGateRecord = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, mixed_notif);
+
+        // Confirming clears BOTH cutoffs to `None` while preserving delivery_unknown isolation.
+        mixed_notif.confirm_resume(1_700_000_035_000, "cli:explicit_user_confirm");
+        assert!(!mixed_notif.paused);
+        assert_eq!(mixed_notif.paused_queue_cutoff(), None);
+        assert_eq!(mixed_notif.paused_notification_cutoff(), None);
+        assert!(!mixed_notif.is_queue_seq_gated(1));
+        assert!(!mixed_notif.is_notification_seq_gated(1));
+        assert!(!mixed_notif.has_gated_old_queue());
+        assert!(!mixed_notif.has_gated_old_notifications());
+        assert!(!mixed_notif.has_pending_old_work_to_confirm());
+        assert!(mixed_notif.unknown_deliveries_remain_isolated);
+
+        // 3. Mixed `(queue=Some(5), notif=Some(0))`: queue `<= 5` gated, notifications confirmed empty.
+        let mixed_queue = QueueResumeGateRecord::armed_with_cutoffs(
+            QueuePauseReason::UninstallPreservedData,
+            1_700_000_030_000,
+            Some("0.1.0".to_string()),
+            UninstallWorkSummary::default(),
+            Some(5),
+            Some(0),
+            Some(0),
+        );
+        assert!(!mixed_queue.is_confirmed_empty_queue());
+        assert!(mixed_queue.is_confirmed_empty_notifications());
+        assert!(!mixed_queue.is_confirmed_empty_all());
+        assert!(mixed_queue.has_gated_old_queue());
+        assert!(!mixed_queue.has_gated_old_notifications());
+        assert!(mixed_queue.has_pending_old_work_to_confirm());
+        assert!(mixed_queue.is_queue_seq_gated(5));
+        assert!(!mixed_queue.is_queue_seq_gated(6));
+        assert!(!mixed_queue.is_notification_seq_gated(1));
+
+        // 4. Contradictory `(queue=Some(0), notif=Some(0), pending_notification_count=Some(1))`
+        //    must still fail closed and require confirmation.
+        let contradictory = QueueResumeGateRecord::armed_with_cutoffs(
+            QueuePauseReason::UninstallPreservedData,
+            1_700_000_030_000,
+            Some("0.1.0".to_string()),
+            UninstallWorkSummary::default(),
+            Some(0),
+            Some(0),
+            Some(1),
+        );
+        assert!(!contradictory.is_confirmed_empty_notifications());
+        assert!(contradictory.has_gated_old_notifications());
+        assert!(contradictory.has_pending_old_work_to_confirm());
+
+        // 5. `None` notification fields are omitted during serialization for clean JSON.
+        let fail_closed = QueueResumeGateRecord::armed(
+            QueuePauseReason::UninstallPreservedData,
+            1_700_000_030_000,
+            None,
+            UninstallWorkSummary::default(),
+        );
+        let fc_json = serde_json::to_string(&fail_closed).unwrap();
+        assert!(!fc_json.contains("max_paused_queue_seq"));
+        assert!(!fc_json.contains("max_paused_notification_seq"));
+        assert!(!fc_json.contains("pending_notification_count"));
     }
 
     #[test]
