@@ -1659,12 +1659,17 @@ pub struct DaemonStopParams {
     pub reason: Option<DaemonStopReason>,
 }
 
-/// Strictly read-only live active-work inventory returned by `daemon_work_inventory` (#46 AC3/AC4).
+/// Strictly read-only live active-work inventory returned by `daemon_work_inventory` (#46 AC3/AC4;
+/// FIX-05 × FIX-10; FIX-23).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonWorkInventoryResult {
     pub work: UninstallWorkSummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_queue_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_notification_seq: Option<i64>,
+    #[serde(default)]
+    pub pending_notification_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_resume_gate: Option<QueueResumeGateRecord>,
 }
@@ -1687,6 +1692,10 @@ pub struct DaemonPrepareUninstallResult {
     pub work: UninstallWorkSummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_queue_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_notification_seq: Option<i64>,
+    #[serde(default)]
+    pub pending_notification_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_resume_gate: Option<QueueResumeGateRecord>,
 }
@@ -1722,6 +1731,20 @@ pub struct DaemonResumeQueueResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub isolated_delivery_unknown_ids: Vec<String>,
     pub unknown_deliveries_remain_isolated: bool,
+    #[serde(default)]
+    pub resumed_notification_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resumed_notification_seqs: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resumed_notification_targets: Vec<String>,
+    #[serde(default)]
+    pub excluded_ended_notification_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_ended_notification_seqs: Vec<i64>,
+    #[serde(default)]
+    pub paused_target_notification_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paused_target_notification_seqs: Vec<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_resume_gate: Option<QueueResumeGateRecord>,
 }
@@ -4973,5 +4996,258 @@ mod tests {
         let text = res.render_text();
         assert!(text.contains("unsent_draft=true"));
         assert!(text.contains("cls_0123456789abcdef0123456789abcdef"));
+    }
+
+    #[test]
+    fn daemon_work_inventory_and_prepare_uninstall_result_legacy_and_typed_round_trip() {
+        use patmat_core::service::QueuePauseReason;
+
+        // 1. Legacy responses omitting `max_notification_seq` and `pending_notification_count`
+        //    must deserialize cleanly with fail-closed `None` and count `0`.
+        let legacy_inv_json = r#"{
+            "work": {
+                "running_count": 0,
+                "queued_count": 1,
+                "delivery_unknown_count": 0,
+                "source": "sqlite"
+            },
+            "max_queue_seq": 7
+        }"#;
+        let legacy_inv: DaemonWorkInventoryResult = serde_json::from_str(legacy_inv_json).unwrap();
+        assert_eq!(legacy_inv.work.queued_count, 1);
+        assert_eq!(legacy_inv.max_queue_seq, Some(7));
+        assert_eq!(legacy_inv.max_notification_seq, None);
+        assert_eq!(legacy_inv.pending_notification_count, 0);
+        assert_eq!(legacy_inv.queue_resume_gate, None);
+
+        let legacy_prep_json = r#"{
+            "allowed": false,
+            "work": {
+                "running_count": 1,
+                "queued_count": 0,
+                "delivery_unknown_count": 0,
+                "source": "sqlite"
+            },
+            "max_queue_seq": 3
+        }"#;
+        let legacy_prep: DaemonPrepareUninstallResult =
+            serde_json::from_str(legacy_prep_json).unwrap();
+        assert!(!legacy_prep.allowed);
+        assert_eq!(legacy_prep.work.running_count, 1);
+        assert_eq!(legacy_prep.max_queue_seq, Some(3));
+        assert_eq!(legacy_prep.max_notification_seq, None);
+        assert_eq!(legacy_prep.pending_notification_count, 0);
+        assert_eq!(legacy_prep.queue_resume_gate, None);
+
+        // 2. Zero values serialize explicitly (`max_notification_seq: 0`,
+        //    `pending_notification_count: 0`) and round-trip cleanly.
+        let zero_inv = DaemonWorkInventoryResult {
+            work: UninstallWorkSummary::default(),
+            max_queue_seq: Some(0),
+            max_notification_seq: Some(0),
+            pending_notification_count: 0,
+            queue_resume_gate: None,
+        };
+        let zero_inv_val = serde_json::to_value(&zero_inv).unwrap();
+        assert_eq!(zero_inv_val["max_queue_seq"], 0);
+        assert_eq!(zero_inv_val["max_notification_seq"], 0);
+        assert_eq!(zero_inv_val["pending_notification_count"], 0);
+        assert_eq!(
+            serde_json::from_value::<DaemonWorkInventoryResult>(zero_inv_val).unwrap(),
+            zero_inv
+        );
+
+        // 3. `None` `max_notification_seq` is omitted on wire while `pending_notification_count`
+        //    stays explicit.
+        let none_seq_inv = DaemonWorkInventoryResult {
+            work: UninstallWorkSummary::default(),
+            max_queue_seq: None,
+            max_notification_seq: None,
+            pending_notification_count: 0,
+            queue_resume_gate: None,
+        };
+        let none_seq_val = serde_json::to_value(&none_seq_inv).unwrap();
+        assert!(none_seq_val.get("max_queue_seq").is_none());
+        assert!(none_seq_val.get("max_notification_seq").is_none());
+        assert_eq!(none_seq_val["pending_notification_count"], 0);
+        assert_eq!(
+            serde_json::from_value::<DaemonWorkInventoryResult>(none_seq_val).unwrap(),
+            none_seq_inv
+        );
+
+        // 4. Non-zero populated values with armed gate round-trip identically for both structs.
+        let gate = QueueResumeGateRecord::armed_with_cutoffs(
+            QueuePauseReason::UninstallPreservedData,
+            1_700_000_000_000,
+            Some("0.2.0".to_string()),
+            UninstallWorkSummary::default(),
+            Some(9),
+            Some(14),
+            Some(3),
+        );
+        let full_inv = DaemonWorkInventoryResult {
+            work: UninstallWorkSummary::default(),
+            max_queue_seq: Some(9),
+            max_notification_seq: Some(14),
+            pending_notification_count: 3,
+            queue_resume_gate: Some(gate.clone()),
+        };
+        let full_inv_val = serde_json::to_value(&full_inv).unwrap();
+        assert_eq!(full_inv_val["max_notification_seq"], 14);
+        assert_eq!(full_inv_val["pending_notification_count"], 3);
+        assert_eq!(
+            serde_json::from_value::<DaemonWorkInventoryResult>(full_inv_val).unwrap(),
+            full_inv
+        );
+
+        let full_prep = DaemonPrepareUninstallResult {
+            allowed: true,
+            work: UninstallWorkSummary::default(),
+            max_queue_seq: Some(9),
+            max_notification_seq: Some(14),
+            pending_notification_count: 3,
+            queue_resume_gate: Some(gate),
+        };
+        let full_prep_val = serde_json::to_value(&full_prep).unwrap();
+        assert_eq!(full_prep_val["allowed"], true);
+        assert_eq!(full_prep_val["max_notification_seq"], 14);
+        assert_eq!(full_prep_val["pending_notification_count"], 3);
+        assert_eq!(
+            serde_json::from_value::<DaemonPrepareUninstallResult>(full_prep_val).unwrap(),
+            full_prep
+        );
+    }
+
+    #[test]
+    fn daemon_resume_queue_result_legacy_zero_and_populated_round_trip() {
+        use patmat_core::service::QueuePauseReason;
+
+        // 1. Legacy peer response omitting all 7 notification diagnostic fields deserializes
+        //    cleanly with 0 counts and empty vectors.
+        let legacy_json = r#"{
+            "confirmed": false,
+            "already_resumed": false,
+            "resumed_targets": ["i_target_1"],
+            "resumed_queued_count": 1,
+            "resumed_queued_ids": ["q_1"],
+            "excluded_revoked_count": 0,
+            "excluded_ended_count": 1,
+            "isolated_delivery_unknown_count": 1,
+            "isolated_delivery_unknown_ids": ["q_unk_1"],
+            "unknown_deliveries_remain_isolated": true
+        }"#;
+        let legacy: DaemonResumeQueueResult = serde_json::from_str(legacy_json).unwrap();
+        assert!(!legacy.confirmed);
+        assert!(!legacy.already_resumed);
+        assert_eq!(legacy.resumed_targets, vec!["i_target_1"]);
+        assert_eq!(legacy.resumed_queued_count, 1);
+        assert_eq!(legacy.resumed_queued_ids, vec!["q_1"]);
+        assert_eq!(legacy.excluded_ended_count, 1);
+        assert_eq!(legacy.isolated_delivery_unknown_count, 1);
+        assert_eq!(legacy.isolated_delivery_unknown_ids, vec!["q_unk_1"]);
+        assert!(legacy.unknown_deliveries_remain_isolated);
+        assert_eq!(legacy.resumed_notification_count, 0);
+        assert!(legacy.resumed_notification_seqs.is_empty());
+        assert!(legacy.resumed_notification_targets.is_empty());
+        assert_eq!(legacy.excluded_ended_notification_count, 0);
+        assert!(legacy.excluded_ended_notification_seqs.is_empty());
+        assert_eq!(legacy.paused_target_notification_count, 0);
+        assert!(legacy.paused_target_notification_seqs.is_empty());
+
+        // 2. Zero-value / duplicate-confirm response keeps count fields explicit (`0`) while
+        //    omitting empty Vec fields on the wire, and round-trips cleanly.
+        let zero_res = DaemonResumeQueueResult {
+            confirmed: true,
+            already_resumed: true,
+            confirmed_at_ms: Some(1_700_000_000_123),
+            confirmed_by: Some("cli:explicit_user_confirm".to_string()),
+            resumed_targets: Vec::new(),
+            resumed_queued_count: 0,
+            resumed_queued_ids: Vec::new(),
+            excluded_revoked_count: 0,
+            excluded_ended_count: 0,
+            isolated_delivery_unknown_count: 0,
+            isolated_delivery_unknown_ids: Vec::new(),
+            unknown_deliveries_remain_isolated: true,
+            resumed_notification_count: 0,
+            resumed_notification_seqs: Vec::new(),
+            resumed_notification_targets: Vec::new(),
+            excluded_ended_notification_count: 0,
+            excluded_ended_notification_seqs: Vec::new(),
+            paused_target_notification_count: 0,
+            paused_target_notification_seqs: Vec::new(),
+            queue_resume_gate: None,
+        };
+        let zero_val = serde_json::to_value(&zero_res).unwrap();
+        assert_eq!(zero_val["resumed_notification_count"], 0);
+        assert_eq!(zero_val["excluded_ended_notification_count"], 0);
+        assert_eq!(zero_val["paused_target_notification_count"], 0);
+        assert!(zero_val.get("resumed_notification_seqs").is_none());
+        assert!(zero_val.get("resumed_notification_targets").is_none());
+        assert!(zero_val.get("excluded_ended_notification_seqs").is_none());
+        assert!(zero_val.get("paused_target_notification_seqs").is_none());
+        assert_eq!(
+            serde_json::from_value::<DaemonResumeQueueResult>(zero_val).unwrap(),
+            zero_res
+        );
+
+        // 3. Populated non-empty lists for preview and confirm preserve exact wire names and
+        //    round-trip identically.
+        let mut gate = QueueResumeGateRecord::armed_with_cutoffs(
+            QueuePauseReason::UninstallPreservedData,
+            1_700_000_000_000,
+            Some("0.2.0".to_string()),
+            UninstallWorkSummary::default(),
+            Some(5),
+            Some(12),
+            Some(4),
+        );
+        gate.confirm_resume(1_700_000_001_000, "test:confirm".to_string());
+        let populated = DaemonResumeQueueResult {
+            confirmed: true,
+            already_resumed: false,
+            confirmed_at_ms: gate.confirmed_at_ms,
+            confirmed_by: gate.confirmed_by.clone(),
+            resumed_targets: vec!["i_a".to_string(), "i_b".to_string()],
+            resumed_queued_count: 1,
+            resumed_queued_ids: vec!["q_1".to_string()],
+            excluded_revoked_count: 1,
+            excluded_ended_count: 1,
+            isolated_delivery_unknown_count: 1,
+            isolated_delivery_unknown_ids: vec!["q_unk".to_string()],
+            unknown_deliveries_remain_isolated: true,
+            resumed_notification_count: 2,
+            resumed_notification_seqs: vec![10, 11],
+            resumed_notification_targets: vec!["i_b".to_string()],
+            excluded_ended_notification_count: 1,
+            excluded_ended_notification_seqs: vec![9],
+            paused_target_notification_count: 1,
+            paused_target_notification_seqs: vec![12],
+            queue_resume_gate: Some(gate),
+        };
+        let populated_val = serde_json::to_value(&populated).unwrap();
+        assert_eq!(populated_val["resumed_notification_count"], 2);
+        assert_eq!(
+            populated_val["resumed_notification_seqs"],
+            serde_json::json!([10, 11])
+        );
+        assert_eq!(
+            populated_val["resumed_notification_targets"],
+            serde_json::json!(["i_b"])
+        );
+        assert_eq!(populated_val["excluded_ended_notification_count"], 1);
+        assert_eq!(
+            populated_val["excluded_ended_notification_seqs"],
+            serde_json::json!([9])
+        );
+        assert_eq!(populated_val["paused_target_notification_count"], 1);
+        assert_eq!(
+            populated_val["paused_target_notification_seqs"],
+            serde_json::json!([12])
+        );
+        assert_eq!(
+            serde_json::from_value::<DaemonResumeQueueResult>(populated_val).unwrap(),
+            populated
+        );
     }
 }

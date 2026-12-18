@@ -4848,6 +4848,13 @@ fn run_daemon_resume_queue(args: &[String]) -> i32 {
                     isolated_delivery_unknown_count: unknown_ids.len(),
                     isolated_delivery_unknown_ids: unknown_ids,
                     unknown_deliveries_remain_isolated: true,
+                    resumed_notification_count: 0,
+                    resumed_notification_seqs: Vec::new(),
+                    resumed_notification_targets: Vec::new(),
+                    excluded_ended_notification_count: 0,
+                    excluded_ended_notification_seqs: Vec::new(),
+                    paused_target_notification_count: 0,
+                    paused_target_notification_seqs: Vec::new(),
                     queue_resume_gate: gate,
                 }
             }
