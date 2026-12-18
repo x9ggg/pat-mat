@@ -214,10 +214,7 @@ impl RuntimePaths {
         let uid = effective_uid();
         let prod_state = production_state_dir(uid)?;
         let prod_config = production_config_dir(uid)?;
-        #[cfg(unix)]
-        let prod_runtime = PathBuf::from(format!("/private/tmp/patmat-{uid}"));
-        #[cfg(windows)]
-        let prod_runtime = production_runtime_dir()?;
+        let prod_runtime = production_runtime_dir(uid)?;
 
         #[cfg(feature = "test-support")]
         if std::env::var("PATMAT_TEST_MODE").as_deref() == Ok("1") {
@@ -376,6 +373,24 @@ impl RuntimePaths {
             return self.state_dir.join("service");
         }
 
+        #[cfg(target_os = "linux")]
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                let xdg_path = PathBuf::from(trimmed);
+                if xdg_path.is_absolute()
+                    && !xdg_path.components().any(|c| {
+                        matches!(
+                            c,
+                            std::path::Component::ParentDir | std::path::Component::CurDir
+                        )
+                    })
+                {
+                    return xdg_path.join("systemd/user");
+                }
+            }
+        }
+
         let home = effective_user_home(self.uid)
             .or_else(|| std::env::var("HOME").ok().map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from("/"));
@@ -392,7 +407,7 @@ impl RuntimePaths {
     pub fn service_unit_path(&self, platform: patmat_core::service::TargetPlatform) -> PathBuf {
         let fname = Path::new(platform.default_service_unit_rel_path())
             .file_name()
-            .unwrap_or_else(|| OsStr::new("patmat.service"));
+            .unwrap_or_else(|| OsStr::new("patmatd.service"));
         self.service_unit_dir().join(fname)
     }
 
@@ -866,19 +881,66 @@ pub(crate) fn is_real_user_patmat_path(raw: &Path) -> bool {
         || canon_dir.starts_with(&canon_prod_state)
 }
 
-#[cfg(windows)]
-fn production_runtime_dir() -> Result<PathBuf, PatmatError> {
-    if let Some(dirs) = patmat::sys_windows::windows_user_dirs_from_env(
-        std::env::var("USERPROFILE").ok().as_deref(),
-        std::env::var("APPDATA").ok().as_deref(),
-        std::env::var("LOCALAPPDATA").ok().as_deref(),
-    ) {
-        return Ok(dirs.runtime_dir);
+/// Resolve the per-user runtime directory for the local IPC endpoint:
+/// - On macOS: `/private/tmp/patmat-<uid>` (guaranteed short `sun_path`, rulings Q6).
+/// - On Linux: `$XDG_RUNTIME_DIR/patmat` when `XDG_RUNTIME_DIR` is a safe same-UID `0700`
+///   non-symlink directory whose `patmatd.sock` fits `MAX_SUN_PATH_BYTES`; otherwise `/tmp/patmat-<uid>`.
+/// - On Windows: `%LOCALAPPDATA%\patmat\run` (owner-only DACL).
+fn production_runtime_dir(uid: u32) -> Result<PathBuf, PatmatError> {
+    #[cfg(target_os = "macos")]
+    {
+        Ok(PathBuf::from(format!("/private/tmp/patmat-{uid}")))
     }
-    Err(PatmatError::new(
-        ErrorCode::DaemonUnavailable,
-        "cannot resolve Windows per-user runtime directory (%USERPROFILE%/%LOCALAPPDATA%)",
-    ))
+    #[cfg(target_os = "linux")]
+    {
+        let xdg = std::env::var("XDG_RUNTIME_DIR").ok();
+        Ok(resolve_linux_production_runtime_dir(uid, xdg.as_deref()))
+    }
+    #[cfg(windows)]
+    {
+        let _ = uid;
+        if let Some(dirs) = patmat::sys_windows::windows_user_dirs_from_env(
+            std::env::var("USERPROFILE").ok().as_deref(),
+            std::env::var("APPDATA").ok().as_deref(),
+            std::env::var("LOCALAPPDATA").ok().as_deref(),
+        ) {
+            return Ok(dirs.runtime_dir);
+        }
+        Err(PatmatError::new(
+            ErrorCode::DaemonUnavailable,
+            "cannot resolve Windows per-user runtime directory (%USERPROFILE%/%LOCALAPPDATA%)",
+        ))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        Ok(PathBuf::from(format!("/tmp/patmat-{uid}")))
+    }
+}
+
+/// Pure/testable Linux runtime directory selector preferring a verified private `XDG_RUNTIME_DIR`
+/// (with `sun_path` length check) and falling back cleanly to `/tmp/patmat-<uid>`.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+pub(crate) fn resolve_linux_production_runtime_dir(
+    uid: u32,
+    xdg_runtime_dir: Option<&str>,
+) -> PathBuf {
+    if let Some(raw) = xdg_runtime_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let base = PathBuf::from(raw);
+        let clean = base.is_absolute()
+            && !base.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir | std::path::Component::CurDir
+                )
+            });
+        if clean && verify_existing_private_dir(&base, uid).ok() == Some(true) {
+            let candidate = base.join("patmat");
+            if validate_sun_path(&candidate.join("patmatd.sock")).is_ok() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from(format!("/tmp/patmat-{uid}"))
 }
 
 /// Resolve production config directory (`~/.config/patmat` on Unix, `%APPDATA%\patmat` on Windows).
@@ -1215,5 +1277,48 @@ mod tests {
         assert_eq!(err.recovery, ErrorRecovery::NeedsUser);
         assert!(!err.retry_safe);
         assert_eq!(fs::read(&bad_utf8).unwrap(), vec![0xff, 0xfe, 0x00]);
+    }
+
+    #[test]
+    fn linux_production_runtime_dir_prefers_private_xdg_and_falls_back_cleanly() {
+        let dir = TempDir::new().unwrap();
+        let uid = effective_uid();
+
+        // 1. Valid 0700 XDG_RUNTIME_DIR -> `<xdg>/patmat` (when short enough for sun_path).
+        let short_base = tempfile::Builder::new()
+            .prefix("pmxdg-")
+            .tempdir_in(if Path::new("/private/tmp").is_dir() {
+                "/private/tmp"
+            } else {
+                "/tmp"
+            })
+            .unwrap();
+        fs::set_permissions(short_base.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let resolved =
+            resolve_linux_production_runtime_dir(uid, Some(short_base.path().to_str().unwrap()));
+        assert_eq!(resolved, short_base.path().join("patmat"));
+
+        // 2. World/group-readable XDG_RUNTIME_DIR (0755) -> rejected, falls back to /tmp/patmat-<uid>.
+        let open_dir = dir.path().join("open-xdg");
+        fs::create_dir(&open_dir).unwrap();
+        fs::set_permissions(&open_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            resolve_linux_production_runtime_dir(uid, Some(open_dir.to_str().unwrap())),
+            PathBuf::from(format!("/tmp/patmat-{uid}"))
+        );
+
+        // 3. Symlinked XDG_RUNTIME_DIR -> rejected, falls back to /tmp/patmat-<uid>.
+        let link_dir = dir.path().join("link-xdg");
+        symlink(short_base.path(), &link_dir).unwrap();
+        assert_eq!(
+            resolve_linux_production_runtime_dir(uid, Some(link_dir.to_str().unwrap())),
+            PathBuf::from(format!("/tmp/patmat-{uid}"))
+        );
+
+        // 4. Absent XDG_RUNTIME_DIR -> /tmp/patmat-<uid>.
+        assert_eq!(
+            resolve_linux_production_runtime_dir(uid, None),
+            PathBuf::from(format!("/tmp/patmat-{uid}"))
+        );
     }
 }

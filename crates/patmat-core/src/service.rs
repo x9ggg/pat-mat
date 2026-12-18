@@ -115,7 +115,7 @@ impl TargetPlatform {
         match self {
             TargetPlatform::MacosArm64 => "Library/LaunchAgents/com.patmat.daemon.plist",
             TargetPlatform::LinuxX64 | TargetPlatform::LinuxArm64 => {
-                ".config/systemd/user/patmat.service"
+                ".config/systemd/user/patmatd.service"
             }
             TargetPlatform::WindowsX64 => {
                 "AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/patmat-daemon.cmd"
@@ -318,7 +318,7 @@ impl ServiceUnitPolicy {
                     ""
                 };
                 format!(
-                    "[Unit]\nDescription=patmat per-user resident collaboration daemon\n\n[Service]\nType=simple\nExecStart=\"{executable_path}\" daemon run --login-autostart\nRestart=on-failure\nRestartSec=2\nSuccessExitStatus=0{wanted}"
+                    "[Unit]\nDescription=patmat per-user resident collaboration daemon\nAfter=default.target\n\n[Service]\nType=simple\nExecStart=\"{executable_path}\" daemon run --login-autostart\nRestart=on-failure\nRestartSec=2\nSuccessExitStatus=0\nUMask=0077\nKillMode=process\nTimeoutStopSec=65{wanted}"
                 )
             }
             ServiceManagerKind::WindowsLoginItem => {
@@ -875,17 +875,20 @@ mod tests {
         assert_eq!(policy.manual_stop_exit_code, 0);
         assert!(policy.restart_on_failure_only);
 
-        let plist = policy.render_unit_preview(TargetPlatform::MacosArm64, "/opt/patmat/bin/patmat-rs");
+        let plist =
+            policy.render_unit_preview(TargetPlatform::MacosArm64, "/opt/patmat/bin/patmat-rs");
         assert!(plist.contains("<key>SuccessfulExit</key><false/>"));
         assert!(plist.contains("<key>RunAtLoad</key><true/>"));
         assert!(plist.contains("--login-autostart"));
 
-        let systemd = policy.render_unit_preview(TargetPlatform::LinuxX64, "/opt/patmat/bin/patmat-rs");
+        let systemd =
+            policy.render_unit_preview(TargetPlatform::LinuxX64, "/opt/patmat/bin/patmat-rs");
         assert!(systemd.contains("Restart=on-failure"));
         assert!(systemd.contains("WantedBy=default.target"));
         assert!(!systemd.contains("Restart=always"));
 
-        let win = policy.render_unit_preview(TargetPlatform::WindowsX64, "C:\\patmat\\bin\\patmat-rs.exe");
+        let win = policy
+            .render_unit_preview(TargetPlatform::WindowsX64, "C:\\patmat\\bin\\patmat-rs.exe");
         assert!(win.contains("--login-autostart"));
     }
 

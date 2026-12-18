@@ -218,8 +218,7 @@ impl Default for DaemonRunOptions {
 /// at daemon entry so `patmat daemon run` (foreground debug or service-manager launch) isolates
 /// starter terminal identity identically to `spawn_detached_daemon` (Issue #35 item 85, Issue #47 AC1, rulings Q4).
 fn scrub_starter_identity_env(#[allow(unused_variables)] test_mode: bool) {
-    const EXTRA_XDG_ALLOWLIST: &[&str] =
-        &["XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR"];
+    const EXTRA_XDG_ALLOWLIST: &[&str] = &["XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR"];
     #[cfg(feature = "test-support")]
     const TEST_MODE_ALLOWLIST: &[&str] = &[
         "PATMAT_TEST_MODE",
@@ -231,12 +230,18 @@ fn scrub_starter_identity_env(#[allow(unused_variables)] test_mode: bool) {
         "MOCK_STATE",
     ];
 
+    #[cfg(target_os = "linux")]
+    let keep_linux = |k: &str| crate::client::LINUX_DAEMON_SESSION_ENV_ALLOWLIST.contains(&k);
+    #[cfg(not(target_os = "linux"))]
+    let keep_linux = |_k: &str| false;
+
     let keys: Vec<String> = std::env::vars_os()
         .filter_map(|(k, _)| k.into_string().ok())
         .collect();
     for key in keys {
         let keep_base = DAEMON_ENV_ALLOWLIST.contains(&key.as_str())
-            || EXTRA_XDG_ALLOWLIST.contains(&key.as_str());
+            || EXTRA_XDG_ALLOWLIST.contains(&key.as_str())
+            || keep_linux(key.as_str());
         #[cfg(feature = "test-support")]
         let keep_test = test_mode && TEST_MODE_ALLOWLIST.contains(&key.as_str());
         #[cfg(not(feature = "test-support"))]
@@ -350,7 +355,10 @@ pub fn run_foreground_with_options(opts: DaemonRunOptions) -> Result<(), PatmatE
             Some("daemon".to_string()),
             Some("startup_recovery".to_string()),
             "previous daemon process exited uncleanly; recovered single-dispatcher lock",
-            Some("Run `patmat doctor --no-start` or inspect daemon logs if crashes recur.".to_string()),
+            Some(
+                "Run `patmat doctor --no-start` or inspect daemon logs if crashes recur."
+                    .to_string(),
+            ),
         ));
     }
 

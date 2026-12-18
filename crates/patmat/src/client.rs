@@ -84,6 +84,22 @@ pub(crate) const DAEMON_ENV_ALLOWLIST: &[&str] = &[
     "GROK_HOME",
 ];
 
+/// Linux-only non-identity desktop/XDG session variables needed by the detached daemon to locate
+/// `XDG_RUNTIME_DIR` sockets, `systemd --user` bus, and graphical Polkit agents (Issue #50).
+/// Terminal/agent identity variables (`HERDR_*`, `HC_*`, `TMUX`, `SSH_TTY`, `CODEX_THREAD_ID`,
+/// `PATMAT_MANAGE*`, etc.) remain strictly scrubbed.
+#[cfg(target_os = "linux")]
+pub(crate) const LINUX_DAEMON_SESSION_ENV_ALLOWLIST: &[&str] = &[
+    "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_STATE_HOME",
+    "XDG_SESSION_TYPE",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+];
+
 /// Cancellation token allowing a caller (e.g. MCP `notifications/cancelled` or client disconnect)
 /// to abort a blocked IPC wait cleanly and shut down the socket so the daemon releases its waiter.
 #[derive(Clone, Default)]
@@ -205,8 +221,7 @@ fn is_os_direct_ipc_restricted(err: &std::io::Error) -> bool {
 fn test_simulated_direct_ipc_restricted(#[allow(unused_variables)] paths: &RuntimePaths) -> bool {
     #[cfg(feature = "test-support")]
     {
-        paths.test_mode
-            && std::env::var("PATMAT_TEST_RESTRICT_DIRECT_IPC").as_deref() == Ok("1")
+        paths.test_mode && std::env::var("PATMAT_TEST_RESTRICT_DIRECT_IPC").as_deref() == Ok("1")
     }
     #[cfg(not(feature = "test-support"))]
     {
@@ -241,7 +256,10 @@ impl RelayClient {
         client_kind: ClientKind,
         host: HostKind,
     ) -> Result<(Self, HelloResult), PatmatError> {
-        if !matches!(client_kind, ClientKind::Cli | ClientKind::Mcp | ClientKind::Doctor) {
+        if !matches!(
+            client_kind,
+            ClientKind::Cli | ClientKind::Mcp | ClientKind::Doctor
+        ) {
             return Err(management_direct_ipc_required_err());
         }
 
@@ -561,7 +579,10 @@ impl RelayClient {
         // Test-only post-publish unknown-outcome fault hook (never switches channel or resends!).
         #[cfg(feature = "test-support")]
         if self.paths.test_mode {
-            let fault = self.paths.state_dir.join("test_relay_drop_after_publish.flag");
+            let fault = self
+                .paths
+                .state_dir
+                .join("test_relay_drop_after_publish.flag");
             if fault.exists() {
                 let _ = fs::remove_file(&fault);
                 return CancellableCall::Err(
@@ -602,14 +623,11 @@ impl RelayClient {
         {
             return CancellableCall::Err(err);
         }
-        let resp_bytes = match read_private_file_bounded(
-            &resp_path,
-            self.paths.uid,
-            MAX_FRAME_BYTES,
-        ) {
-            Ok(b) => b,
-            Err(err) => return CancellableCall::Err(err),
-        };
+        let resp_bytes =
+            match read_private_file_bounded(&resp_path, self.paths.uid, MAX_FRAME_BYTES) {
+                Ok(b) => b,
+                Err(err) => return CancellableCall::Err(err),
+            };
         let _ = fs::remove_file(&resp_path);
 
         let resp_env: RelayResponseEnvelope = match serde_json::from_slice(&resp_bytes) {
@@ -967,10 +985,7 @@ impl DaemonClient {
         Ok((client, stopped_id))
     }
 
-    fn poll_ready_after_spawn(
-        paths: &RuntimePaths,
-        kind: ClientKind,
-    ) -> Result<Self, PatmatError> {
+    fn poll_ready_after_spawn(paths: &RuntimePaths, kind: ClientKind) -> Result<Self, PatmatError> {
         let deadline = Instant::now() + STARTUP_DEADLINE;
         loop {
             if paths.socket_path.exists() {
@@ -1424,6 +1439,13 @@ fn spawn_detached_daemon(
     cmd.env_clear();
 
     for &key in DAEMON_ENV_ALLOWLIST {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    for &key in LINUX_DAEMON_SESSION_ENV_ALLOWLIST {
         if let Ok(val) = std::env::var(key) {
             cmd.env(key, val);
         }
