@@ -45,7 +45,8 @@ use sha2::{Digest, Sha256};
 use crate::daemon::handlers::is_allowed_on_private_relay;
 use crate::daemon::relay::{decode_hex_32, read_private_file_bounded, write_private_file_atomic};
 use crate::paths::{
-    RuntimePaths, open_private_lock_file, verify_existing_private_dir, verify_private_regular_file,
+    PrivatePathCheckError, RuntimePaths, open_private_lock_file, open_private_lock_file_classified,
+    verify_existing_private_dir, verify_private_regular_file,
 };
 use crate::sys::{
     FlockGuard, LocalIpcStream, daemon_now_ms, hmac_sha256_hex, random_16, verify_peer_credentials,
@@ -75,6 +76,7 @@ pub(crate) const DAEMON_ENV_ALLOWLIST: &[&str] = &[
     "SYSTEMROOT",
     "WINDIR",
     "COMSPEC",
+    "PATHEXT",
     "TEMP",
     "TMP",
     "CODEX_HOME",
@@ -215,6 +217,81 @@ fn is_os_direct_ipc_restricted(err: &std::io::Error) -> bool {
     #[cfg(not(unix))]
     {
         err.raw_os_error().is_some_and(|code| matches!(code, 5 | 19))
+    }
+}
+
+/// Structured internal classification for pre-write direct-IPC connection failures (FIX-17.4).
+///
+/// Replaces English error-message substring checks so private file-relay fallback is eligible
+/// ONLY on genuine OS-level direct-IPC access restrictions observed BEFORE any request write
+/// begins. Directory/socket replacement, unsafe permissions/DACL, `auth_denied`, handshake or
+/// post-write errors, and management operations NEVER fall back to relay.
+#[derive(Debug)]
+enum DirectConnectFailure {
+    Restricted {
+        #[allow(dead_code)]
+        io: std::io::Error,
+        error: PatmatError,
+    },
+    Integrity(PatmatError),
+    Other(PatmatError),
+}
+
+impl DirectConnectFailure {
+    fn into_patmat_error(self) -> PatmatError {
+        match self {
+            DirectConnectFailure::Restricted { error, .. }
+            | DirectConnectFailure::Integrity(error)
+            | DirectConnectFailure::Other(error) => error,
+        }
+    }
+
+    fn allows_ordinary_relay_fallback(&self) -> bool {
+        matches!(self, DirectConnectFailure::Restricted { .. })
+    }
+}
+
+fn classify_path_check_failure(
+    kind: ClientKind,
+    err: PrivatePathCheckError,
+) -> DirectConnectFailure {
+    match err {
+        PrivatePathCheckError::Integrity(e) => DirectConnectFailure::Integrity(e),
+        PrivatePathCheckError::OsIo { io, error } => {
+            if is_os_direct_ipc_restricted(&io) {
+                if matches!(kind, ClientKind::ManageCli | ClientKind::ManageMcp) {
+                    DirectConnectFailure::Other(management_direct_ipc_required_err())
+                } else {
+                    DirectConnectFailure::Restricted { io, error }
+                }
+            } else {
+                DirectConnectFailure::Other(error)
+            }
+        }
+    }
+}
+
+fn classify_direct_connect_io_error(
+    paths: &RuntimePaths,
+    kind: ClientKind,
+    err: std::io::Error,
+) -> DirectConnectFailure {
+    if is_os_direct_ipc_restricted(&err) {
+        if matches!(kind, ClientKind::ManageCli | ClientKind::ManageMcp) {
+            DirectConnectFailure::Other(management_direct_ipc_required_err())
+        } else {
+            let error = PatmatError::new(
+                ErrorCode::DaemonUnavailable,
+                format!(
+                    "cannot reach the patmat daemon at {}: {err}",
+                    paths.socket_path.display()
+                ),
+            )
+            .with_stage("daemon");
+            DirectConnectFailure::Restricted { io: err, error }
+        }
+    } else {
+        DirectConnectFailure::Other(daemon_unavailable(paths))
     }
 }
 
@@ -809,43 +886,12 @@ impl DaemonClient {
             return Self::open_restricted_relay(paths, kind, caller_host);
         }
 
-        // Fast direct check: if the existing runtime/socket dir itself fails integrity checks
-        // (0755 unsafe perms or symlink), fail closed immediately — NEVER treat an integrity
-        // attack as a restricted sandbox!
-        match paths.verify_existing_socket_path_safe() {
-            Ok(true) => match LocalIpcStream::connect(&paths.socket_path) {
-                Ok(stream) => return Self::handshake(stream, paths, kind),
-                Err(e) if is_os_direct_ipc_restricted(&e) => {
-                    return Self::open_restricted_relay(paths, kind, caller_host);
-                }
-                Err(_) => {}
-            },
-            Ok(false) => {}
-            Err(err) => {
-                // Only treat OS-level PermissionDenied on inspecting runtime_dir/socket_path
-                // (not `AuthDenied` from unsafe 0755 perms or symlink rejection) as restricted.
-                let is_os_perm_err = err.code == ErrorCode::DaemonUnavailable
-                    && (err.message.contains("Permission denied")
-                        || err.message.contains("Operation not permitted"));
-                if is_os_perm_err {
-                    return Self::open_restricted_relay(paths, kind, caller_host);
-                }
-                return Err(err);
-            }
-        }
-
-        match Self::connect_or_start_with_mode(paths, kind, DaemonStartMode::OnDemand) {
+        match Self::connect_or_start_with_mode_classified(paths, kind, DaemonStartMode::OnDemand) {
             Ok((client, _)) => Ok(client),
-            Err(err) => {
-                let is_os_perm_err = err.code == ErrorCode::DaemonUnavailable
-                    && (err.message.contains("Permission denied")
-                        || err.message.contains("Operation not permitted"));
-                if is_os_perm_err {
-                    Self::open_restricted_relay(paths, kind, caller_host)
-                } else {
-                    Err(err)
-                }
+            Err(failure) if failure.allows_ordinary_relay_fallback() => {
+                Self::open_restricted_relay(paths, kind, caller_host)
             }
+            Err(failure) => Err(failure.into_patmat_error()),
         }
     }
 
@@ -885,70 +931,71 @@ impl DaemonClient {
         kind: ClientKind,
         start_mode: DaemonStartMode,
     ) -> Result<(Self, bool), PatmatError> {
-        // 1. Fast path: try connecting and completing hello.
-        if paths.socket_path.exists() {
-            paths.verify_socket_path_safe()?;
+        Self::connect_or_start_with_mode_classified(paths, kind, start_mode)
+            .map_err(DirectConnectFailure::into_patmat_error)
+    }
+
+    fn connect_or_start_with_mode_classified(
+        paths: &RuntimePaths,
+        kind: ClientKind,
+        start_mode: DaemonStartMode,
+    ) -> Result<(Self, bool), DirectConnectFailure> {
+        // 1. Fast path: verify existing runtime/socket path strictly read-only, connect, and complete hello.
+        if paths
+            .verify_existing_socket_path_safe_classified()
+            .map_err(|e| classify_path_check_failure(kind, e))?
+        {
             match LocalIpcStream::connect(&paths.socket_path) {
-                Ok(stream) => return Ok((Self::handshake(stream, paths, kind)?, true)),
+                Ok(stream) => {
+                    return Ok((
+                        Self::handshake(stream, paths, kind).map_err(DirectConnectFailure::Other)?,
+                        true,
+                    ));
+                }
                 Err(e)
                     if matches!(
                         e.kind(),
                         std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
                     ) => {}
-                Err(e) if is_os_direct_ipc_restricted(&e) => {
-                    if matches!(kind, ClientKind::ManageCli | ClientKind::ManageMcp) {
-                        return Err(management_direct_ipc_required_err());
-                    }
-                    return Err(PatmatError::new(
-                        ErrorCode::DaemonUnavailable,
-                        format!(
-                            "cannot reach the patmat daemon at {}: {e}",
-                            paths.socket_path.display()
-                        ),
-                    )
-                    .with_stage("daemon"));
-                }
-                Err(_) => return Err(daemon_unavailable(paths)),
+                Err(e) => return Err(classify_direct_connect_io_error(paths, kind, e)),
             }
         }
 
         // 2. Ensure private directories and acquire `spawn.lock` exclusively (rulings Q7).
-        paths.ensure_private_dirs()?;
-        let spawn_lock_file = open_private_lock_file(&paths.spawn_lock, paths.uid)?;
-        let _spawn_guard = FlockGuard::lock_exclusive_blocking(spawn_lock_file)?;
+        paths
+            .ensure_private_dirs_classified()
+            .map_err(|e| classify_path_check_failure(kind, e))?;
+        let spawn_lock_file = open_private_lock_file_classified(&paths.spawn_lock, paths.uid)
+            .map_err(|e| classify_path_check_failure(kind, e))?;
+        let _spawn_guard = FlockGuard::lock_exclusive_blocking(spawn_lock_file)
+            .map_err(DirectConnectFailure::Other)?;
 
         // 3. Reconnect and repeat hello under `spawn.lock` in case a peer just started it.
-        if paths.socket_path.exists() {
-            paths.verify_socket_path_safe()?;
+        if paths
+            .verify_existing_socket_path_safe_classified()
+            .map_err(|e| classify_path_check_failure(kind, e))?
+        {
             match LocalIpcStream::connect(&paths.socket_path) {
-                Ok(stream) => return Ok((Self::handshake(stream, paths, kind)?, true)),
+                Ok(stream) => {
+                    return Ok((
+                        Self::handshake(stream, paths, kind).map_err(DirectConnectFailure::Other)?,
+                        true,
+                    ));
+                }
                 Err(e)
                     if matches!(
                         e.kind(),
                         std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
                     ) => {}
-                Err(e) if is_os_direct_ipc_restricted(&e) => {
-                    if matches!(kind, ClientKind::ManageCli | ClientKind::ManageMcp) {
-                        return Err(management_direct_ipc_required_err());
-                    }
-                    return Err(PatmatError::new(
-                        ErrorCode::DaemonUnavailable,
-                        format!(
-                            "cannot reach the patmat daemon at {}: {e}",
-                            paths.socket_path.display()
-                        ),
-                    )
-                    .with_stage("daemon"));
-                }
-                Err(_) => return Err(daemon_unavailable(paths)),
+                Err(e) => return Err(classify_direct_connect_io_error(paths, kind, e)),
             }
         }
 
         // 4. Start exactly one detached daemon with scrubbed environment (rulings Q4).
-        spawn_detached_daemon(paths, start_mode)?;
+        spawn_detached_daemon(paths, start_mode).map_err(DirectConnectFailure::Other)?;
 
         // 5. Poll readiness every 50 ms until the 5-second deadline (rulings Q7).
-        let client = Self::poll_ready_after_spawn(paths, kind)?;
+        let client = Self::poll_ready_after_spawn_classified(paths, kind)?;
         Ok((client, false))
     }
 
@@ -986,22 +1033,35 @@ impl DaemonClient {
     }
 
     fn poll_ready_after_spawn(paths: &RuntimePaths, kind: ClientKind) -> Result<Self, PatmatError> {
+        Self::poll_ready_after_spawn_classified(paths, kind)
+            .map_err(DirectConnectFailure::into_patmat_error)
+    }
+
+    fn poll_ready_after_spawn_classified(
+        paths: &RuntimePaths,
+        kind: ClientKind,
+    ) -> Result<Self, DirectConnectFailure> {
         let deadline = Instant::now() + STARTUP_DEADLINE;
         loop {
-            if paths.socket_path.exists() {
-                paths.verify_socket_path_safe()?;
+            if paths
+                .verify_existing_socket_path_safe_classified()
+                .map_err(|e| classify_path_check_failure(kind, e))?
+            {
                 match LocalIpcStream::connect(&paths.socket_path) {
-                    Ok(stream) => return Self::handshake(stream, paths, kind),
+                    Ok(stream) => {
+                        return Self::handshake(stream, paths, kind)
+                            .map_err(DirectConnectFailure::Other);
+                    }
                     Err(e)
                         if matches!(
                             e.kind(),
                             std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
                         ) => {}
-                    Err(_) => return Err(daemon_unavailable(paths)),
+                    Err(e) => return Err(classify_direct_connect_io_error(paths, kind, e)),
                 }
             }
             if Instant::now() >= deadline {
-                return Err(daemon_unavailable(paths));
+                return Err(DirectConnectFailure::Other(daemon_unavailable(paths)));
             }
             thread::sleep(POLL_INTERVAL);
         }
@@ -1528,5 +1588,238 @@ pub fn wait_for_daemon_lock_release(
             .with_stage("daemon"));
         }
         thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::effective_uid;
+    use tempfile::TempDir;
+
+    fn test_paths(state_dir: PathBuf, runtime_dir: PathBuf) -> RuntimePaths {
+        RuntimePaths {
+            daemon_lock: state_dir.join("daemon.lock"),
+            spawn_lock: state_dir.join("spawn.lock"),
+            log_dir: state_dir.join("logs"),
+            backups_dir: state_dir.join("backups"),
+            credentials_dir: state_dir.join("credentials"),
+            config_dir: state_dir.join("config"),
+            socket_path: runtime_dir.join("d.sock"),
+            state_dir,
+            runtime_dir,
+            test_mode: true,
+            uid: effective_uid(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn seed_valid_relay_descriptor(paths: &RuntimePaths, allowed_hosts: Vec<HostKind>) {
+        use std::os::unix::fs::PermissionsExt;
+        for dir in [
+            paths.state_dir.clone(),
+            paths.relay_dir(),
+            paths.relay_requests_dir(),
+            paths.relay_responses_dir(),
+            paths.relay_leases_dir(),
+        ] {
+            fs::create_dir_all(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let desc = RelayDescriptor {
+            version: RELAY_PROTOCOL_VERSION,
+            daemon_id: "d_0123456789abcdef0123456789abcdef".into(),
+            daemon_version: VERSION.to_string(),
+            schema_version: 5,
+            daemon_pid: std::process::id(),
+            generation: 1,
+            allowed_hosts,
+            max_frame_bytes: MAX_FRAME_BYTES,
+            max_request_bytes: MAX_FRAME_BYTES,
+            default_ttl_ms: 30_000,
+            max_ttl_ms: 60_000,
+            capabilities: Vec::new(),
+            mac_key_hex: "ab".repeat(32),
+        };
+        let path = paths.relay_descriptor_path();
+        fs::write(&path, serde_json::to_vec(&desc).unwrap()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn fix17_4_direct_connect_failure_classifies_without_string_matching() {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(tmp.path().join("state"), tmp.path().join("run"));
+
+        // 1. Genuine OS PermissionDenied (even with Windows/non-English message text) -> Restricted
+        //    for ordinary clients, Other(AuthDenied) for management clients.
+        let win_denied = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Access is denied. (os error 5)",
+        );
+        let ordinary_fail = classify_direct_connect_io_error(&paths, ClientKind::Cli, win_denied);
+        assert!(ordinary_fail.allows_ordinary_relay_fallback());
+
+        let win_denied_mgmt = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Access is denied. (os error 5)",
+        );
+        let mgmt_fail =
+            classify_direct_connect_io_error(&paths, ClientKind::ManageCli, win_denied_mgmt);
+        assert!(!mgmt_fail.allows_ordinary_relay_fallback());
+        assert_eq!(mgmt_fail.into_patmat_error().code, ErrorCode::AuthDenied);
+
+        // 2. Integrity rejection is NEVER eligible for relay fallback — even if its message
+        //    literally contains "Permission denied" or "Operation not permitted"!
+        let integrity = classify_path_check_failure(
+            ClientKind::Cli,
+            PrivatePathCheckError::Integrity(PatmatError::new(
+                ErrorCode::DaemonUnavailable,
+                "refusing symlinked socket path /tmp/Permission denied/Operation not permitted/d.sock",
+            )),
+        );
+        assert!(!integrity.allows_ordinary_relay_fallback());
+        assert_eq!(
+            integrity.into_patmat_error().code,
+            ErrorCode::DaemonUnavailable
+        );
+
+        let dacl_integrity = classify_path_check_failure(
+            ClientKind::Cli,
+            PrivatePathCheckError::Integrity(PatmatError::new(
+                ErrorCode::AuthDenied,
+                "unsafe Windows ACL (Permission denied)",
+            )),
+        );
+        assert!(!dacl_integrity.allows_ordinary_relay_fallback());
+        assert_eq!(dacl_integrity.into_patmat_error().code, ErrorCode::AuthDenied);
+
+        // 3. Non-restricted OS I/O error -> Other (no fallback).
+        let conn_refused = std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "Permission denied decoy text",
+        );
+        let other = classify_direct_connect_io_error(&paths, ClientKind::Cli, conn_refused);
+        assert!(!other.allows_ordinary_relay_fallback());
+
+        // 4. OsIo PermissionDenied from path inspection -> Restricted for ordinary, AuthDenied for mgmt.
+        let path_perm = classify_path_check_failure(
+            ClientKind::Mcp,
+            PrivatePathCheckError::OsIo {
+                io: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "localized denial"),
+                error: PatmatError::new(ErrorCode::DaemonUnavailable, "cannot inspect"),
+            },
+        );
+        assert!(path_perm.allows_ordinary_relay_fallback());
+
+        let path_perm_mgmt = classify_path_check_failure(
+            ClientKind::ManageMcp,
+            PrivatePathCheckError::OsIo {
+                io: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "localized denial"),
+                error: PatmatError::new(ErrorCode::DaemonUnavailable, "cannot inspect"),
+            },
+        );
+        assert!(!path_perm_mgmt.allows_ordinary_relay_fallback());
+        assert_eq!(
+            path_perm_mgmt.into_patmat_error().code,
+            ErrorCode::AuthDenied
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fix17_4_ordinary_connect_forbids_fallback_on_integrity_and_allows_real_os_restriction() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        // 1. Symlinked socket inside a directory literally named "Permission denied" MUST NOT
+        //    trigger relay fallback (old substring check would have fallen back!).
+        {
+            let tmp = TempDir::new().unwrap();
+            let state_dir = tmp.path().join("state");
+            let rt_dir = tmp.path().join("Permission denied");
+            fs::create_dir_all(&rt_dir).unwrap();
+            fs::set_permissions(&rt_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let paths = test_paths(state_dir, rt_dir.clone());
+            seed_valid_relay_descriptor(&paths, vec![HostKind::Herdr]);
+            symlink(tmp.path().join("elsewhere.sock"), &paths.socket_path).unwrap();
+
+            let err = match DaemonClient::connect_or_start_ordinary(
+                &paths,
+                ClientKind::Cli,
+                Some(HostKind::Herdr),
+            ) {
+                Ok(_) => panic!("symlinked socket must NEVER fall back to relay"),
+                Err(e) => e,
+            };
+            assert_eq!(err.code, ErrorCode::DaemonUnavailable);
+            assert!(err.message.contains("symlink"));
+        }
+
+        // 2. Unsafe 0755 runtime_dir MUST NOT fall back to relay.
+        {
+            let tmp = TempDir::new().unwrap();
+            let state_dir = tmp.path().join("state");
+            let rt_dir = tmp.path().join("open-rt");
+            fs::create_dir_all(&rt_dir).unwrap();
+            fs::set_permissions(&rt_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            let paths = test_paths(state_dir, rt_dir);
+            seed_valid_relay_descriptor(&paths, vec![HostKind::Herdr]);
+
+            let err = match DaemonClient::connect_or_start_ordinary(
+                &paths,
+                ClientKind::Cli,
+                Some(HostKind::Herdr),
+            ) {
+                Ok(_) => panic!("0755 runtime_dir must NEVER fall back to relay"),
+                Err(e) => e,
+            };
+            assert_eq!(err.code, ErrorCode::AuthDenied);
+        }
+
+        // 3. Real OS EACCES inspecting runtime_dir (`chmod 0000` on parent):
+        //    - Ordinary `Cli` falls back cleanly to PrivateRelay.
+        //    - Management `ManageCli` / `ManageMcp` fail closed with `AuthDenied` and NEVER use relay.
+        {
+            let tmp = TempDir::new().unwrap();
+            let state_dir = tmp.path().join("state");
+            let locked_parent = tmp.path().join("locked-parent");
+            let rt_dir = locked_parent.join("rt");
+            fs::create_dir_all(&rt_dir).unwrap();
+            fs::set_permissions(&rt_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let paths = test_paths(state_dir, rt_dir);
+            seed_valid_relay_descriptor(&paths, vec![HostKind::Herdr]);
+
+            fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o000)).unwrap();
+
+            let ordinary_res = DaemonClient::connect_or_start_ordinary(
+                &paths,
+                ClientKind::Cli,
+                Some(HostKind::Herdr),
+            );
+            let mgmt_cli_res = DaemonClient::connect_or_start_ordinary(
+                &paths,
+                ClientKind::ManageCli,
+                Some(HostKind::Herdr),
+            );
+            let mgmt_mcp_res = DaemonClient::connect_or_start_ordinary(
+                &paths,
+                ClientKind::ManageMcp,
+                Some(HostKind::Herdr),
+            );
+
+            // Always restore permissions before assertions/drop so TempDir cleanup succeeds.
+            let _ = fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o700));
+
+            let ordinary = ordinary_res.expect("genuine OS EACCES should fall back to relay");
+            assert!(matches!(ordinary.transport, ClientTransport::PrivateRelay(_)));
+            assert_eq!(
+                mgmt_cli_res.err().expect("ManageCli must fail").code,
+                ErrorCode::AuthDenied
+            );
+            assert_eq!(
+                mgmt_mcp_res.err().expect("ManageMcp must fail").code,
+                ErrorCode::AuthDenied
+            );
+        }
     }
 }

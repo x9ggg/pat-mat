@@ -880,4 +880,77 @@ mod tests {
             ErrorCode::AuthDenied
         );
     }
+
+    #[test]
+    fn relay_permission_preserves_tri_state_policy_matrix_for_both_hosts() {
+        for host in [HostKind::Herdr, HostKind::Hc] {
+            let other = match host {
+                HostKind::Herdr => HostKind::Hc,
+                HostKind::Hc => HostKind::Herdr,
+            };
+
+            let cfg_relaxed = RelayConfig {
+                enabled: true,
+                allowed_hosts: vec![host],
+                require_host_signal: false,
+                ..RelayConfig::default()
+            };
+            // Unspecified and ExplicitlyPermitted are allowed when host is allowlisted and
+            // require_host_signal = false.
+            assert!(
+                evaluate_relay_permission(&cfg_relaxed, host, HostRelayPolicy::Unspecified).is_ok()
+            );
+            assert!(
+                evaluate_relay_permission(&cfg_relaxed, host, HostRelayPolicy::ExplicitlyPermitted)
+                    .is_ok()
+            );
+            // ExplicitlyForbidden ALWAYS vetoes with `not_authorized`, stage `relay`, retry_safe=false.
+            let veto_err =
+                evaluate_relay_permission(&cfg_relaxed, host, HostRelayPolicy::ExplicitlyForbidden)
+                    .unwrap_err();
+            assert_eq!(veto_err.code, ErrorCode::NotAuthorized);
+            assert_eq!(veto_err.stage.as_deref(), Some("relay"));
+            assert_eq!(veto_err.host.as_deref(), Some(host.as_str()));
+            assert!(!veto_err.retry_safe);
+
+            // Non-allowlisted host is denied even if ExplicitlyPermitted.
+            for policy in [
+                HostRelayPolicy::Unspecified,
+                HostRelayPolicy::ExplicitlyPermitted,
+                HostRelayPolicy::ExplicitlyForbidden,
+            ] {
+                assert_eq!(
+                    evaluate_relay_permission(&cfg_relaxed, other, policy)
+                        .unwrap_err()
+                        .code,
+                    ErrorCode::NotAuthorized
+                );
+            }
+
+            // Strict config (`require_host_signal = true`): only ExplicitlyPermitted passes;
+            // Unspecified and ExplicitlyForbidden both return NotAuthorized.
+            let cfg_strict = RelayConfig {
+                enabled: true,
+                allowed_hosts: vec![host],
+                require_host_signal: true,
+                ..RelayConfig::default()
+            };
+            assert!(
+                evaluate_relay_permission(&cfg_strict, host, HostRelayPolicy::ExplicitlyPermitted)
+                    .is_ok()
+            );
+            assert_eq!(
+                evaluate_relay_permission(&cfg_strict, host, HostRelayPolicy::Unspecified)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::NotAuthorized
+            );
+            assert_eq!(
+                evaluate_relay_permission(&cfg_strict, host, HostRelayPolicy::ExplicitlyForbidden)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::NotAuthorized
+            );
+        }
+    }
 }
