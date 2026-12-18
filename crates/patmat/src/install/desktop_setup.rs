@@ -39,6 +39,11 @@ use patmat::desktop::codex::{
     merge_codex_toml_management_entry, remove_codex_toml_management_entry,
 };
 use patmat::desktop::deepseek::CLIENT_ID as DEEPSEEK_CLIENT_ID;
+use patmat::desktop::registration::{
+    claude_desktop_config_path_for_current_os, claude_desktop_default_config_display_path_for_os,
+    evaluate_shared_cli_static_isolation, platform_supports_shared_cli_isolation,
+    unsupported_shared_cli_isolation_reason,
+};
 use patmat::desktop::{
     ConfigIsolation, InspectedBundle, IsolationProofResult, MANAGEMENT_SERVER_NAME,
     OriginRequirementRecord, SigningPolicy, TrustedPatmatIdentity, VerifiedChain,
@@ -183,28 +188,6 @@ pub fn probe_desktop_app_readonly(
     None
 }
 
-/// Resolve the Claude Desktop configuration path for a given target OS (`"windows"`, `"linux"`,
-/// or `"macos"`), testable cross-platform.
-fn claude_desktop_config_path_for_os(
-    target_os: &str,
-    home: &Path,
-    appdata: Option<&Path>,
-) -> PathBuf {
-    match target_os {
-        "windows" => appdata
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| p.join("Claude").join("claude_desktop_config.json"))
-            .unwrap_or_else(|| {
-                home.join("AppData")
-                    .join("Roaming")
-                    .join("Claude")
-                    .join("claude_desktop_config.json")
-            }),
-        "linux" => home.join(".config/Claude/claude_desktop_config.json"),
-        _ => home.join("Library/Application Support/Claude/claude_desktop_config.json"),
-    }
-}
-
 /// Resolve the logical config file path managed for a desktop client (or `None` for
 /// `InAppSettingsOnly` clients such as DeepSeek Harness Desktop).
 pub fn desktop_config_logical_path(
@@ -212,27 +195,7 @@ pub fn desktop_config_logical_path(
     home: &Path,
 ) -> Result<Option<PathBuf>, String> {
     match client_id {
-        CLAUDE_CLIENT_ID => {
-            #[cfg(target_os = "windows")]
-            {
-                let appdata = std::env::var_os("APPDATA")
-                    .filter(|s| !s.to_string_lossy().trim().is_empty())
-                    .map(PathBuf::from);
-                Ok(Some(claude_desktop_config_path_for_os(
-                    "windows",
-                    home,
-                    appdata.as_deref(),
-                )))
-            }
-            #[cfg(target_os = "linux")]
-            {
-                Ok(Some(claude_desktop_config_path_for_os("linux", home, None)))
-            }
-            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-            {
-                Ok(Some(claude_desktop_config_path_for_os("macos", home, None)))
-            }
-        }
+        CLAUDE_CLIENT_ID => Ok(Some(claude_desktop_config_path_for_current_os(home))),
         AGY_CLIENT_ID => {
             let resolved = resolve_antigravity_config_target(home)?;
             // If the desktop entry is a symlink, keep `entry_path` as logical_path so
@@ -334,6 +297,20 @@ pub fn prove_shared_cli_structural_isolation(
     client_id: &str,
     executable: &Path,
 ) -> Result<String, String> {
+    prove_shared_cli_structural_isolation_for_platform(
+        client_id,
+        executable,
+        std::env::consts::OS,
+        platform_supports_shared_cli_isolation(),
+    )
+}
+
+fn prove_shared_cli_structural_isolation_for_platform(
+    client_id: &str,
+    executable: &Path,
+    target_os: &str,
+    platform_supported: bool,
+) -> Result<String, String> {
     let Some(profile) = profile_for_client(client_id) else {
         return Err(format!("unknown desktop client '{client_id}'"));
     };
@@ -341,6 +318,23 @@ pub fn prove_shared_cli_structural_isolation(
     validate_registration_plan(&plan)?;
     if snippet_contains_credentials(&plan.snippet) {
         return Err("registration snippet contains forbidden credential marker".to_string());
+    }
+    let shared_cli_name = match &plan.isolation {
+        ConfigIsolation::SharedWithCli {
+            shared_cli_name, ..
+        } => shared_cli_name.as_str(),
+        _ => {
+            return Err(format!(
+                "{client_id} does not use a shared-CLI isolation prover"
+            ));
+        }
+    };
+    if !platform_supported {
+        return Err(unsupported_shared_cli_isolation_reason(
+            client_id,
+            shared_cli_name,
+            target_os,
+        ));
     }
 
     let expected = profile.expected_identity();
@@ -698,6 +692,68 @@ pub fn prove_shared_cli_isolation(
     env: &InstallEnv,
     run_live_probe: bool,
 ) -> SharedCliIsolationProof {
+    prove_shared_cli_isolation_for_platform(
+        client_id,
+        executable,
+        env,
+        run_live_probe,
+        std::env::consts::OS,
+        platform_supports_shared_cli_isolation(),
+    )
+}
+
+fn prove_shared_cli_isolation_for_platform(
+    client_id: &str,
+    executable: &Path,
+    env: &InstallEnv,
+    run_live_probe: bool,
+    target_os: &str,
+    platform_supported: bool,
+) -> SharedCliIsolationProof {
+    let Some(profile) = profile_for_client(client_id) else {
+        return SharedCliIsolationProof {
+            client_id: client_id.to_string(),
+            proven: false,
+            structural_proven: false,
+            live_cli_proven: None,
+            detail: format!("unknown desktop client '{client_id}'"),
+        };
+    };
+    let (shared_cli_name, safe_to_suggest_shared_write) =
+        match profile.registration(executable).isolation {
+            ConfigIsolation::SharedWithCli {
+                shared_cli_name,
+                safe_to_suggest_shared_write,
+                ..
+            } => (shared_cli_name, safe_to_suggest_shared_write),
+            _ => {
+                return SharedCliIsolationProof {
+                    client_id: client_id.to_string(),
+                    proven: false,
+                    structural_proven: false,
+                    live_cli_proven: None,
+                    detail: format!("{client_id} does not use a shared-CLI isolation prover"),
+                };
+            }
+        };
+
+    // Unified platform policy (FIX-14): on platforms without native desktop launch-chain
+    // provenance (Linux/Windows), fail closed BEFORE running overrides, hardcoded macOS structural
+    // checks, or live probes (never treat a single `auth_denied` response as isolation proof).
+    if !platform_supported {
+        return SharedCliIsolationProof {
+            client_id: client_id.to_string(),
+            proven: false,
+            structural_proven: false,
+            live_cli_proven: None,
+            detail: unsupported_shared_cli_isolation_reason(
+                client_id,
+                &shared_cli_name,
+                target_os,
+            ),
+        };
+    }
+
     let overrides = load_test_isolation_overrides(&env.patmat_state_dir);
     if let Some(ov) = overrides.get(client_id) {
         match ov {
@@ -714,7 +770,19 @@ pub fn prove_shared_cli_isolation(
         }
     }
 
-    let structural_msg = match prove_shared_cli_structural_isolation(client_id, executable) {
+    let structural_res = if target_os == std::env::consts::OS
+        && platform_supported == platform_supports_shared_cli_isolation()
+    {
+        prove_shared_cli_structural_isolation(client_id, executable)
+    } else {
+        prove_shared_cli_structural_isolation_for_platform(
+            client_id,
+            executable,
+            target_os,
+            platform_supported,
+        )
+    };
+    let structural_msg = match structural_res {
         Ok(msg) => msg,
         Err(reason) => {
             return SharedCliIsolationProof {
@@ -730,18 +798,13 @@ pub fn prove_shared_cli_isolation(
     if !run_live_probe {
         // In strictly zero-write `--dry-run`, NEVER spawn or wake daemon; reflect static policy
         // (and explicit `Proven` test override if provided).
-        let static_allowed = overrides
-            .get(client_id)
-            .is_some_and(IsolationProofResult::is_proven)
-            || profile_for_client(client_id).is_some_and(|p| {
-                matches!(
-                    p.registration(executable).isolation,
-                    ConfigIsolation::SharedWithCli {
-                        safe_to_suggest_shared_write: true,
-                        ..
-                    }
-                )
-            });
+        let static_allowed = evaluate_shared_cli_static_isolation(
+            platform_supported,
+            safe_to_suggest_shared_write,
+            overrides
+                .get(client_id)
+                .map(IsolationProofResult::is_proven),
+        );
         return SharedCliIsolationProof {
             client_id: client_id.to_string(),
             proven: static_allowed,
@@ -790,6 +853,22 @@ pub fn build_desktop_client_plans(
     selected_clients: &[String],
     desktop_app_overrides: &HashMap<String, PathBuf>,
 ) -> Vec<DesktopClientInstallPlan> {
+    build_desktop_client_plans_for_platform(
+        env,
+        selected_clients,
+        desktop_app_overrides,
+        std::env::consts::OS,
+        platform_supports_shared_cli_isolation(),
+    )
+}
+
+fn build_desktop_client_plans_for_platform(
+    env: &InstallEnv,
+    selected_clients: &[String],
+    desktop_app_overrides: &HashMap<String, PathBuf>,
+    target_os: &str,
+    platform_supports_shared_isolation: bool,
+) -> Vec<DesktopClientInstallPlan> {
     let exe_path = env
         .binary_path
         .as_deref()
@@ -829,16 +908,28 @@ pub fn build_desktop_client_plans(
                 default_config_path,
             } => {
                 #[cfg(windows)]
-                let effective_path = patmat::windows_auth::windows_desktop_config_path(
-                    client_id,
-                    &env.home,
-                    &win_appdata,
-                )
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|| default_config_path.clone());
+                let effective_path = if target_os == "windows" {
+                    patmat::windows_auth::windows_desktop_config_path(
+                        client_id,
+                        &env.home,
+                        &win_appdata,
+                    )
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| {
+                        if client_id == CLAUDE_CLIENT_ID {
+                            claude_desktop_default_config_display_path_for_os(target_os).to_string()
+                        } else {
+                            default_config_path.clone()
+                        }
+                    })
+                } else if client_id == CLAUDE_CLIENT_ID {
+                    claude_desktop_default_config_display_path_for_os(target_os).to_string()
+                } else {
+                    default_config_path.clone()
+                };
                 #[cfg(not(windows))]
-                let effective_path = if cfg!(target_os = "linux") && client_id == CLAUDE_CLIENT_ID {
-                    "~/.config/Claude/claude_desktop_config.json".to_string()
+                let effective_path = if client_id == CLAUDE_CLIENT_ID {
+                    claude_desktop_default_config_display_path_for_os(target_os).to_string()
                 } else {
                     default_config_path.clone()
                 };
@@ -864,25 +955,29 @@ pub fn build_desktop_client_plans(
                 safe_to_suggest_shared_write,
             } => {
                 #[cfg(windows)]
-                let effective_shared_path = patmat::windows_auth::windows_desktop_config_path(
-                    client_id,
-                    &env.home,
-                    &win_appdata,
-                )
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|| shared_config_path.clone());
+                let effective_shared_path = if target_os == "windows" {
+                    patmat::windows_auth::windows_desktop_config_path(
+                        client_id,
+                        &env.home,
+                        &win_appdata,
+                    )
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| shared_config_path.clone())
+                } else {
+                    shared_config_path.clone()
+                };
                 #[cfg(not(windows))]
                 let effective_shared_path = shared_config_path.clone();
-                // On Linux (#50 AC3) and Windows (#51 AC3), native desktop launch-chain provenance
-                // is not yet proven; keep shared-CLI auto-merge blocked fail-closed until proven.
-                let proven = if cfg!(any(target_os = "linux", windows)) {
-                    false
-                } else {
-                    match iso_overrides.get(client_id) {
-                        Some(ov) => ov.is_proven(),
-                        None => *safe_to_suggest_shared_write,
-                    }
-                };
+                // Unified platform policy (FIX-14): on Linux (#50 AC3) and Windows (#51 AC3),
+                // native desktop launch-chain provenance is not yet proven; keep shared-CLI
+                // auto-merge blocked fail-closed in agreement with `desktop-plan` and real install.
+                let proven = evaluate_shared_cli_static_isolation(
+                    platform_supports_shared_isolation,
+                    *safe_to_suggest_shared_write,
+                    iso_overrides
+                        .get(client_id)
+                        .map(IsolationProofResult::is_proven),
+                );
                 (
                     DesktopConfigStrategy::RequireCliIsolationProofBeforeMerge,
                     Some(effective_shared_path.clone()),
@@ -894,9 +989,17 @@ pub fn build_desktop_client_plans(
                         } else {
                             "blocked_needs_isolation_proof".to_string()
                         },
-                        summary: format!(
-                            "Config {effective_shared_path} is shared with `{shared_cli_name}` CLI; proves ordinary CLI cannot escalate before backing up and merging `patmat-manage` (zero credentials)"
-                        ),
+                        summary: if !platform_supports_shared_isolation {
+                            unsupported_shared_cli_isolation_reason(
+                                client_id,
+                                shared_cli_name,
+                                target_os,
+                            )
+                        } else {
+                            format!(
+                                "Config {effective_shared_path} is shared with `{shared_cli_name}` CLI; proves ordinary CLI cannot escalate before backing up and merging `patmat-manage` (zero credentials)"
+                            )
+                        },
                         command_hint: Some(format!(
                             "patmat install --desktop {client_id} (pairs, runs live ordinary-CLI isolation proof, then backs up & merges)"
                         )),
@@ -1075,12 +1178,72 @@ pub fn apply_selected_desktop_setup(
     manifest: &mut InstallManifest,
     now_rfc: &str,
 ) -> Result<DesktopApplyOutcome, String> {
+    apply_selected_desktop_setup_for_platform(
+        env,
+        client_id,
+        display_name,
+        detected_app_path,
+        requested_scope,
+        executable_path,
+        strategy,
+        backups,
+        manifest,
+        now_rfc,
+        std::env::consts::OS,
+        platform_supports_shared_cli_isolation(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_selected_desktop_setup_for_platform(
+    env: &InstallEnv,
+    client_id: &str,
+    display_name: &str,
+    detected_app_path: Option<&Path>,
+    requested_scope: Option<ManagementScope>,
+    executable_path: &Path,
+    strategy: DesktopConfigStrategy,
+    backups: &mut BackupSession,
+    manifest: &mut InstallManifest,
+    now_rfc: &str,
+    target_os: &str,
+    platform_supports_shared_isolation: bool,
+) -> Result<DesktopApplyOutcome, String> {
     let mut output_lines = Vec::new();
     let db_statuses = load_desktop_db_statuses_readonly(&env.patmat_state_dir);
     let existing = db_statuses.get(client_id);
     let mut pairing_state = existing
         .and_then(|s| s.pairing_state)
         .unwrap_or(DesktopPairingState::NotPaired);
+
+    // Pre-pairing platform gate (FIX-14): detect unsupported shared-merge platforms BEFORE
+    // running OS-native pairing/upgrade so an operation that will never write produces zero
+    // unnecessary auth side effects and leaves shared config bytes untouched.
+    if strategy == DesktopConfigStrategy::RequireCliIsolationProofBeforeMerge
+        && !platform_supports_shared_isolation
+    {
+        let proof = prove_shared_cli_isolation_for_platform(
+            client_id,
+            executable_path,
+            env,
+            false,
+            target_os,
+            platform_supports_shared_isolation,
+        );
+        let msg = format!(
+            "shared CLI config merge blocked for {client_id}: {} (pairing skipped; original config untouched)",
+            proof.detail
+        );
+        output_lines.push(format!("  blocked    {msg}"));
+        return Ok(DesktopApplyOutcome {
+            output_lines,
+            applied_step: None,
+            updated_status: DesktopSetupStatus::BlockedNeedsIsolationProof,
+            updated_pairing: pairing_state,
+            isolation_proven: Some(false),
+            warning: Some(msg),
+        });
+    }
 
     // Step 1: Per-client OS-native authentication & pairing / explicit scope upgrade.
     match pairing_state {
@@ -1203,7 +1366,20 @@ pub fn apply_selected_desktop_setup(
             })
         }
         DesktopConfigStrategy::RequireCliIsolationProofBeforeMerge => {
-            let proof = prove_shared_cli_isolation(client_id, executable_path, env, true);
+            let proof = if target_os == std::env::consts::OS
+                && platform_supports_shared_isolation == platform_supports_shared_cli_isolation()
+            {
+                prove_shared_cli_isolation(client_id, executable_path, env, true)
+            } else {
+                prove_shared_cli_isolation_for_platform(
+                    client_id,
+                    executable_path,
+                    env,
+                    true,
+                    target_os,
+                    platform_supports_shared_isolation,
+                )
+            };
             if !proof.proven {
                 let msg = format!(
                     "shared CLI config merge blocked for {client_id}: {} (original config untouched)",
@@ -1612,23 +1788,111 @@ fn extract_codex_manage_section(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use patmat::desktop::plan::{
+        DesktopPlanContext, DesktopVerificationStatus, build_desktop_plan_for_platform,
+    };
+    use patmat::desktop::registration::{
+        claude_desktop_config_path_for_os, target_os_supports_shared_cli_isolation,
+    };
+    use tempfile::TempDir;
+
+    fn sample_abs_exe() -> PathBuf {
+        #[cfg(windows)]
+        {
+            PathBuf::from(r"C:\Users\example\pat-mat\bin\patmat-rs.exe")
+        }
+        #[cfg(not(windows))]
+        {
+            PathBuf::from("/Users/example/pat-mat/bin/patmat-rs")
+        }
+    }
+
+    fn test_install_env(root: &Path, exe: &Path) -> InstallEnv {
+        let home = root.join("home");
+        let repo_root = root.join("repo");
+        let install_state_dir = root.join("state");
+        let patmat_config_dir = root.join("config");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&repo_root).unwrap();
+        fs::create_dir_all(&install_state_dir).unwrap();
+        fs::create_dir_all(&patmat_config_dir).unwrap();
+        InstallEnv {
+            home: home.clone(),
+            path_env: String::new(),
+            shim_path: repo_root.join("scripts").join("patmat"),
+            repo_root,
+            binary_path: Some(exe.to_path_buf()),
+            binary_override: None,
+            herdr_config_path: home.join(".config").join("herdr").join("config.toml"),
+            herdr_app_home: home.join(".herdr"),
+            install_state_dir: install_state_dir.clone(),
+            patmat_config_dir,
+            patmat_state_dir: install_state_dir,
+            ignored_install_state_dir_env: None,
+            pinned_ref: None,
+            has_herdr: true,
+            has_hc: false,
+            herdr_app_cli: false,
+        }
+    }
 
     #[test]
     fn structural_isolation_proof_rejects_ordinary_agy_and_codex_clis() {
-        let exe = Path::new("/Users/example/pat-mat/bin/patmat-rs");
-        let agy_res = prove_shared_cli_structural_isolation(AGY_CLIENT_ID, exe);
+        let exe = sample_abs_exe();
+        // macOS structural provenance proof MUST succeed for Antigravity and Codex on all hosts.
+        let agy_mac =
+            prove_shared_cli_structural_isolation_for_platform(AGY_CLIENT_ID, &exe, "macos", true);
         assert!(
-            agy_res.is_ok(),
-            "antigravity structural proof failed: {agy_res:?}"
+            agy_mac.is_ok(),
+            "antigravity macOS structural proof failed: {agy_mac:?}"
+        );
+        let codex_mac = prove_shared_cli_structural_isolation_for_platform(
+            CODEX_CLIENT_ID,
+            &exe,
+            "macos",
+            true,
+        );
+        assert!(
+            codex_mac.is_ok(),
+            "codex macOS structural proof failed: {codex_mac:?}"
         );
 
-        let codex_res = prove_shared_cli_structural_isolation(CODEX_CLIENT_ID, exe);
-        assert!(
-            codex_res.is_ok(),
-            "codex structural proof failed: {codex_res:?}"
-        );
+        // Linux & Windows MUST fail closed structurally (never accept hardcoded macOS .app proofs).
+        for target_os in ["linux", "windows"] {
+            assert!(
+                prove_shared_cli_structural_isolation_for_platform(
+                    AGY_CLIENT_ID,
+                    &exe,
+                    target_os,
+                    false
+                )
+                .is_err(),
+                "antigravity structural proof must fail closed on {target_os}"
+            );
+            assert!(
+                prove_shared_cli_structural_isolation_for_platform(
+                    CODEX_CLIENT_ID,
+                    &exe,
+                    target_os,
+                    false
+                )
+                .is_err(),
+                "codex structural proof must fail closed on {target_os}"
+            );
+        }
 
-        assert!(prove_shared_cli_structural_isolation("unknown", exe).is_err());
+        // Current-host wrapper follows unified platform policy.
+        assert_eq!(
+            prove_shared_cli_structural_isolation(AGY_CLIENT_ID, &exe).is_ok(),
+            platform_supports_shared_cli_isolation()
+        );
+        assert_eq!(
+            prove_shared_cli_structural_isolation(CODEX_CLIENT_ID, &exe).is_ok(),
+            platform_supports_shared_cli_isolation()
+        );
+        assert!(prove_shared_cli_structural_isolation("unknown", &exe).is_err());
+        assert!(prove_shared_cli_structural_isolation(CLAUDE_CLIENT_ID, &exe).is_err());
+        assert!(prove_shared_cli_structural_isolation(DEEPSEEK_CLIENT_ID, &exe).is_err());
     }
 
     #[test]
@@ -1680,5 +1944,319 @@ mod tests {
                 .join("Claude")
                 .join("claude_desktop_config.json")
         );
+    }
+
+    #[test]
+    fn unsupported_platform_blocks_real_apply_before_pairing_and_agrees_with_preview() {
+        let tmp = TempDir::new().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        // Provide a mock `patmat-rs` executable that WOULD return `tools/list -> []` and
+        // `list_agents -> auth_denied` if invoked. FIX-14 requires that Linux/Windows NEVER treat
+        // a single `auth_denied` probe response as sufficient isolation proof and NEVER spawn it.
+        let probe_marker = tmp.path().join("probe_was_invoked.marker");
+        #[cfg(unix)]
+        let mock_exe = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = bin_dir.join("patmat-rs");
+            let script = format!(
+                "#!/bin/sh\ntouch \"{}\"\nprintf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"protocolVersion\":\"2025-03-26\"}}}}'\nprintf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"tools\":[]}}}}'\nprintf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{\"isError\":true,\"structuredContent\":{{\"error\":{{\"code\":\"auth_denied\"}}}}}}}}'\n",
+                probe_marker.display()
+            );
+            fs::write(&p, script).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        #[cfg(not(unix))]
+        let mock_exe = {
+            let p = bin_dir.join("patmat-rs.exe");
+            fs::write(&p, b"mock").unwrap();
+            p
+        };
+
+        let env = test_install_env(tmp.path(), &mock_exe);
+
+        // Seed real shared CLI configs (including symlinked Antigravity config on Unix).
+        let agy_shared_dir = env.home.join(".gemini").join("config");
+        let agy_desk_dir = env.home.join(".gemini").join("antigravity");
+        fs::create_dir_all(&agy_shared_dir).unwrap();
+        fs::create_dir_all(&agy_desk_dir).unwrap();
+        let agy_shared_file = agy_shared_dir.join("mcp_config.json");
+        let agy_entry_path = agy_desk_dir.join("mcp_config.json");
+        let orig_agy =
+            "{\n  \"mcpServers\": {\n    \"existing\": { \"command\": \"/bin/echo\", \"args\": [] }\n  }\n}\n";
+        fs::write(&agy_shared_file, orig_agy).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&agy_shared_file, &agy_entry_path).unwrap();
+        #[cfg(not(unix))]
+        fs::write(&agy_entry_path, orig_agy).unwrap();
+
+        let codex_dir = env.home.join(".codex");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let codex_file = codex_dir.join("config.toml");
+        let orig_codex = "# keep untouched\n[mcp_servers.patmat]\ncommand = \"/usr/local/bin/patmat\"\nargs = [\"mcp\"]\n";
+        fs::write(&codex_file, orig_codex).unwrap();
+
+        let fake_app = tmp.path().join("Apps").join("FakeDesktop.app");
+        fs::create_dir_all(&fake_app).unwrap();
+
+        // Also seed an attempted `Proven` override file on disk — unsupported platforms MUST NOT
+        // let an override bypass fail-closed blocking.
+        fs::write(
+            env.patmat_state_dir.join("test_isolation_overrides.json"),
+            serde_json::to_string(&json!({
+                "antigravity-desktop": { "state": "proven", "detail": "attempted override" },
+                "codex-desktop": { "state": "proven", "detail": "attempted override" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        for target_os in ["linux", "windows"] {
+            let supported = target_os_supports_shared_cli_isolation(target_os);
+            assert!(!supported);
+
+            let plan_ctx = DesktopPlanContext {
+                home_dir: env.home.clone(),
+                applications_dirs: vec![tmp.path().join("Apps")],
+                trusted_executable: mock_exe.clone(),
+                pairings: HashMap::new(),
+                isolation_overrides: HashMap::new(),
+            };
+            let desktop_plan =
+                build_desktop_plan_for_platform(&plan_ctx, target_os, supported, None);
+
+            for (client_id, display_name) in [
+                (AGY_CLIENT_ID, "Antigravity Desktop"),
+                (CODEX_CLIENT_ID, "Codex Desktop"),
+            ] {
+                // 1. Dry-run installer preview (`build_desktop_client_plans_for_platform`).
+                let selected = vec![client_id.to_string()];
+                let mut app_overrides = HashMap::new();
+                app_overrides.insert(client_id.to_string(), fake_app.clone());
+                let preview_plans = build_desktop_client_plans_for_platform(
+                    &env,
+                    &selected,
+                    &app_overrides,
+                    target_os,
+                    supported,
+                );
+                let preview = preview_plans
+                    .iter()
+                    .find(|p| p.client_id == client_id)
+                    .unwrap();
+                assert_eq!(preview.shared_cli_isolation_proven, Some(false));
+                assert_eq!(preview.status, DesktopSetupStatus::BlockedNeedsIsolationProof);
+
+                // 2. `desktop-plan` report agrees (`proven = false`, `auto_write_allowed = false`).
+                let dp_client = desktop_plan
+                    .clients
+                    .iter()
+                    .find(|c| c.client_id == client_id)
+                    .unwrap();
+                assert!(!dp_client.config.isolation_proof.is_proven());
+                assert!(!dp_client.config.auto_write_allowed);
+                assert_eq!(
+                    dp_client.verification_status,
+                    DesktopVerificationStatus::BlockedIsolationFailure
+                );
+
+                // 3. Direct isolation prover with `run_live_probe = true` fails closed WITHOUT
+                //    running the live probe or accepting `auth_denied` as proof.
+                let proof = prove_shared_cli_isolation_for_platform(
+                    client_id, &mock_exe, &env, true, target_os, supported,
+                );
+                assert!(!proof.proven);
+                assert!(!proof.structural_proven);
+                assert_eq!(proof.live_cli_proven, None);
+                assert!(
+                    !probe_marker.exists(),
+                    "live probe must not run on unsupported platform {target_os}"
+                );
+
+                // 4. Real `apply_selected_desktop_setup_for_platform` agrees with preview,
+                //    blocks BEFORE OS pairing, creates zero credentials/backups/manifest entries,
+                //    and leaves original shared config bytes untouched.
+                let mut backups = BackupSession::new(env.install_state_dir.clone());
+                let mut manifest = InstallManifest::new(
+                    "0.1.0",
+                    env.repo_root.to_string_lossy(),
+                    env.shim_path.to_string_lossy(),
+                    Some(mock_exe.to_string_lossy().into_owned()),
+                    None,
+                    None,
+                );
+                let outcome = apply_selected_desktop_setup_for_platform(
+                    &env,
+                    client_id,
+                    display_name,
+                    Some(&fake_app),
+                    Some(ManagementScope::Full),
+                    &mock_exe,
+                    DesktopConfigStrategy::RequireCliIsolationProofBeforeMerge,
+                    &mut backups,
+                    &mut manifest,
+                    "2026-12-18T00:00:00Z",
+                    target_os,
+                    supported,
+                )
+                .unwrap();
+
+                assert_eq!(
+                    outcome.updated_status,
+                    DesktopSetupStatus::BlockedNeedsIsolationProof,
+                    "real apply and preview must agree on {target_os} for {client_id}"
+                );
+                assert_eq!(outcome.isolation_proven, Some(false));
+                assert_eq!(
+                    outcome.updated_pairing,
+                    DesktopPairingState::NotPaired,
+                    "OS pairing must NOT run when shared-merge platform is unsupported"
+                );
+                assert!(outcome.applied_step.is_none());
+                assert!(outcome.warning.is_some());
+                assert!(manifest.entries.is_empty());
+                assert!(
+                    !env.patmat_state_dir.join("credentials").exists(),
+                    "zero credential files may be created when pairing is skipped"
+                );
+                assert!(
+                    !probe_marker.exists(),
+                    "live auth_denied probe must not run during real apply on {target_os}"
+                );
+            }
+
+            // Shared config bytes & symlink topology MUST remain byte-for-byte untouched.
+            assert_eq!(fs::read_to_string(&agy_shared_file).unwrap(), orig_agy);
+            #[cfg(unix)]
+            assert!(
+                fs::symlink_metadata(&agy_entry_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(fs::read_to_string(&codex_file).unwrap(), orig_codex);
+        }
+
+        // Also verify that if a shared-CLI client was previously legacy-paired in SQLite,
+        // requesting `--desktop-scope full` on an unsupported platform STILL blocks BEFORE
+        // scope-upgrade auth and leaves shared config bytes untouched.
+        {
+            let mut store = patmat_store::Store::open(&env.patmat_state_dir, 1_700_000_000_000)
+                .expect("open isolated store");
+            let origin_json = serde_json::to_string(&json!({
+                "version": 2,
+                "client_id": AGY_CLIENT_ID,
+                "app_path": fake_app.to_string_lossy(),
+                "bundle_id": AGY_BUNDLE_ID,
+                "signing_id": AGY_BUNDLE_ID,
+                "team_id": AGY_TEAM_ID,
+                "signing_policy": "apple_generic_developer_id",
+                "designated_requirement": "identifier \"com.google.antigravity\"",
+                "management_scope": "legacy_basic",
+                "allowed_launch_chain": {
+                    "policy_version": 1,
+                    "allow_direct_launch": false,
+                    "allowed_helpers": []
+                }
+            }))
+            .unwrap();
+            store
+                .upsert_management_client(
+                    AGY_CLIENT_ID,
+                    "desktop_mcp",
+                    "Antigravity Desktop",
+                    &origin_json,
+                    &[0u8; 32],
+                    1_700_000_000_000,
+                )
+                .expect("seed legacy pairing");
+        }
+        for target_os in ["linux", "windows"] {
+            let mut backups = BackupSession::new(env.install_state_dir.clone());
+            let mut manifest = InstallManifest::new(
+                "0.1.0",
+                env.repo_root.to_string_lossy(),
+                env.shim_path.to_string_lossy(),
+                Some(mock_exe.to_string_lossy().into_owned()),
+                None,
+                None,
+            );
+            let outcome = apply_selected_desktop_setup_for_platform(
+                &env,
+                AGY_CLIENT_ID,
+                "Antigravity Desktop",
+                Some(&fake_app),
+                Some(ManagementScope::Full),
+                &mock_exe,
+                DesktopConfigStrategy::RequireCliIsolationProofBeforeMerge,
+                &mut backups,
+                &mut manifest,
+                "2026-12-18T00:00:00Z",
+                target_os,
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                outcome.updated_status,
+                DesktopSetupStatus::BlockedNeedsIsolationProof
+            );
+            assert_eq!(outcome.isolation_proven, Some(false));
+            assert_eq!(
+                outcome.updated_pairing,
+                DesktopPairingState::LegacyPairedRequiresUpgrade,
+                "scope-upgrade auth must be skipped on unsupported platform {target_os}"
+            );
+            assert!(outcome.applied_step.is_none());
+            assert_eq!(fs::read_to_string(&agy_shared_file).unwrap(), orig_agy);
+        }
+
+        // Verify macOS static dry-run agreement between preview, desktop-plan, and prover
+        // (after removing the test override file so default static policy is exercised).
+        let _ = fs::remove_file(env.patmat_state_dir.join("test_isolation_overrides.json"));
+        let mac_supported = target_os_supports_shared_cli_isolation("macos");
+        assert!(mac_supported);
+        let mac_plans = build_desktop_client_plans_for_platform(
+            &env,
+            &[AGY_CLIENT_ID.to_string(), CODEX_CLIENT_ID.to_string()],
+            &HashMap::new(),
+            "macos",
+            mac_supported,
+        );
+        let mac_agy_plan = mac_plans
+            .iter()
+            .find(|p| p.client_id == AGY_CLIENT_ID)
+            .unwrap();
+        let mac_codex_plan = mac_plans
+            .iter()
+            .find(|p| p.client_id == CODEX_CLIENT_ID)
+            .unwrap();
+        let mac_agy_proof = prove_shared_cli_isolation_for_platform(
+            AGY_CLIENT_ID,
+            &mock_exe,
+            &env,
+            false,
+            "macos",
+            mac_supported,
+        );
+        let mac_codex_proof = prove_shared_cli_isolation_for_platform(
+            CODEX_CLIENT_ID,
+            &mock_exe,
+            &env,
+            false,
+            "macos",
+            mac_supported,
+        );
+        assert_eq!(
+            mac_agy_plan.shared_cli_isolation_proven,
+            Some(mac_agy_proof.proven)
+        );
+        assert!(mac_agy_proof.proven);
+        assert_eq!(
+            mac_codex_plan.shared_cli_isolation_proven,
+            Some(mac_codex_proof.proven)
+        );
+        assert!(!mac_codex_proof.proven);
     }
 }

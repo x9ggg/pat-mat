@@ -23,7 +23,9 @@ use serde_json::Value;
 use crate::desktop::antigravity::resolve_antigravity_config_target;
 use crate::desktop::profile::DesktopProfile;
 use crate::desktop::registration::{
-    ConfigIsolation, MANAGEMENT_SERVER_NAME, RegistrationPlan, validate_registration_plan,
+    ConfigIsolation, MANAGEMENT_SERVER_NAME, RegistrationPlan, claude_desktop_config_path_for_os,
+    evaluate_shared_cli_static_isolation, platform_supports_shared_cli_isolation,
+    unsupported_shared_cli_isolation_reason, validate_registration_plan,
 };
 use crate::desktop::{all_profiles, claude, codex};
 
@@ -425,30 +427,42 @@ fn resolve_plain_or_symlink(entry_path: &Path) -> (PathBuf, bool) {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PlatformPlanPolicy<'a> {
+    target_os: &'a str,
+    supports_shared_cli_isolation: bool,
+    windows_appdata: Option<&'a Path>,
+}
+
+fn current_windows_appdata() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA")
+            .filter(|s| !s.to_string_lossy().trim().is_empty())
+            .map(PathBuf::from)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
 fn inspect_client_config(
     profile: &dyn DesktopProfile,
     plan: &RegistrationPlan,
     ctx: &DesktopPlanContext,
     plan_contains_credentials: bool,
+    policy: PlatformPlanPolicy<'_>,
 ) -> DesktopConfigInspection {
     let client_id = profile.client_id();
     match &plan.isolation {
         ConfigIsolation::DesktopDedicated { .. } => {
             let entry_path = if client_id == claude::CLIENT_ID {
-                #[cfg(windows)]
-                {
-                    let appdata = std::env::var("APPDATA")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| ctx.home_dir.join("AppData").join("Roaming"));
-                    appdata.join("Claude").join("claude_desktop_config.json")
-                }
-                #[cfg(not(windows))]
-                {
-                    ctx.home_dir
-                        .join("Library/Application Support/Claude/claude_desktop_config.json")
-                }
+                claude_desktop_config_path_for_os(
+                    policy.target_os,
+                    &ctx.home_dir,
+                    policy.windows_appdata,
+                )
             } else {
                 ctx.home_dir.join(format!("{client_id}.json"))
             };
@@ -522,31 +536,51 @@ fn inspect_client_config(
                     (entry, res, is_sym, false, false, Vec::new(), false, None)
                 };
 
-            let isolation_proof = ctx
-                .isolation_overrides
-                .get(client_id)
-                .cloned()
-                .unwrap_or_else(|| {
-                    #[cfg(windows)]
-                    let default_safe = false;
-                    #[cfg(not(windows))]
-                    let default_safe = *safe_to_suggest_shared_write;
-                    if default_safe {
-                        IsolationProofResult::Proven {
-                            detail: format!(
-                                "launch-chain provenance isolates {client_id} from shared `{shared_cli_name}` CLI (shared CLI fails closed)"
-                            ),
+            let static_proven = evaluate_shared_cli_static_isolation(
+                policy.supports_shared_cli_isolation,
+                *safe_to_suggest_shared_write,
+                ctx.isolation_overrides
+                    .get(client_id)
+                    .map(IsolationProofResult::is_proven),
+            );
+            let isolation_proof = if !policy.supports_shared_cli_isolation {
+                match ctx.isolation_overrides.get(client_id) {
+                    Some(
+                        ov @ (IsolationProofResult::Failed { .. }
+                        | IsolationProofResult::Unproven { .. }),
+                    ) => ov.clone(),
+                    _ => IsolationProofResult::Unproven {
+                        reason: unsupported_shared_cli_isolation_reason(
+                            client_id,
+                            shared_cli_name,
+                            policy.target_os,
+                        ),
+                    },
+                }
+            } else {
+                ctx.isolation_overrides
+                    .get(client_id)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        if static_proven {
+                            IsolationProofResult::Proven {
+                                detail: format!(
+                                    "launch-chain provenance isolates {client_id} from shared `{shared_cli_name}` CLI (shared CLI fails closed)"
+                                ),
+                            }
+                        } else {
+                            IsolationProofResult::Unproven {
+                                reason: format!(
+                                    "config is shared with `{shared_cli_name}` CLI and live CLI isolation proof has not been confirmed yet; auto-write is blocked"
+                                ),
+                            }
                         }
-                    } else {
-                        IsolationProofResult::Unproven {
-                            reason: format!(
-                                "config is shared with `{shared_cli_name}` CLI and live CLI isolation proof has not been confirmed yet; auto-write is blocked"
-                            ),
-                        }
-                    }
-                });
+                    })
+            };
+            debug_assert_eq!(isolation_proof.is_proven(), static_proven);
 
-            let auto_write_allowed = isolation_proof.is_proven()
+            let auto_write_allowed = static_proven
+                && isolation_proof.is_proven()
                 && parse_error.is_none()
                 && !plan_contains_credentials;
 
@@ -601,6 +635,28 @@ fn inspect_client_config(
 /// Build the complete four-desktop-client discovery, isolation, registration, and verification
 /// report (strictly read-only, zero credential writes; Issue #35 AC4).
 pub fn build_desktop_plan(ctx: &DesktopPlanContext) -> DesktopPlanReport {
+    let win_appdata = current_windows_appdata();
+    build_desktop_plan_for_platform(
+        ctx,
+        std::env::consts::OS,
+        platform_supports_shared_cli_isolation(),
+        win_appdata.as_deref(),
+    )
+}
+
+/// Build the four-desktop-client report with explicit target-OS and shared-CLI isolation policy
+/// parameters (FIX-14), enabling deterministic cross-platform verification on any host OS.
+pub fn build_desktop_plan_for_platform(
+    ctx: &DesktopPlanContext,
+    target_os: &str,
+    platform_supports_shared_isolation: bool,
+    windows_appdata: Option<&Path>,
+) -> DesktopPlanReport {
+    let policy = PlatformPlanPolicy {
+        target_os,
+        supports_shared_cli_isolation: platform_supports_shared_isolation,
+        windows_appdata,
+    };
     let mut clients = Vec::with_capacity(4);
     let mut zero_credentials_in_plan = true;
     let mut zero_credentials_in_configs = true;
@@ -642,8 +698,13 @@ pub fn build_desktop_plan(ctx: &DesktopPlanContext) -> DesktopPlanReport {
             expected_team_id: expected.team_id.to_string(),
         };
 
-        let config =
-            inspect_client_config(profile, &registration_plan, ctx, plan_contains_credentials);
+        let config = inspect_client_config(
+            profile,
+            &registration_plan,
+            ctx,
+            plan_contains_credentials,
+            policy,
+        );
         if config.config_contains_credentials {
             zero_credentials_in_configs = false;
         }
@@ -998,12 +1059,22 @@ mod tests {
         assert!(ag.config.entry_is_symlink);
         assert!(ag.config.registered_in_config);
         assert_eq!(ag.config.preserved_unrelated_entries, vec!["other-server"]);
-        assert!(ag.config.auto_write_allowed);
-        // Not connected yet -> MUST NOT report complete!
-        assert_eq!(
-            ag.verification_status,
-            DesktopVerificationStatus::PendingConnectivityVerification
-        );
+        if platform_supports_shared_cli_isolation() {
+            assert!(ag.config.isolation_proof.is_proven());
+            assert!(ag.config.auto_write_allowed);
+            // Not connected yet -> MUST NOT report complete!
+            assert_eq!(
+                ag.verification_status,
+                DesktopVerificationStatus::PendingConnectivityVerification
+            );
+        } else {
+            assert!(!ag.config.isolation_proof.is_proven());
+            assert!(!ag.config.auto_write_allowed);
+            assert_eq!(
+                ag.verification_status,
+                DesktopVerificationStatus::BlockedIsolationFailure
+            );
+        }
         assert!(!ag.complete);
 
         let codex = report
@@ -1046,6 +1117,14 @@ mod tests {
             cl.config.isolation_kind,
             DesktopIsolationKind::DesktopDedicated
         );
+        assert_eq!(
+            cl.config.entry_path.as_deref(),
+            Some(
+                crate::desktop::registration::claude_desktop_config_path_for_current_os(&home)
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
         assert!(cl.config.auto_write_allowed);
         assert_eq!(cl.verification_status, DesktopVerificationStatus::Verified);
         assert!(cl.complete);
@@ -1080,5 +1159,185 @@ mod tests {
             DesktopVerificationStatus::BlockedIsolationFailure
         );
         assert!(!ag.complete);
+    }
+}
+
+#[cfg(test)]
+mod cross_platform_tests {
+    use super::*;
+    use crate::desktop::registration::target_os_supports_shared_cli_isolation;
+    use tempfile::TempDir;
+
+    fn platform_sample_exe() -> PathBuf {
+        #[cfg(windows)]
+        {
+            PathBuf::from(r"C:\Users\example\.local\bin\patmat-rs.exe")
+        }
+        #[cfg(not(windows))]
+        {
+            PathBuf::from("/Users/example/.local/bin/patmat-rs")
+        }
+    }
+
+    #[test]
+    fn simulated_platform_policy_blocks_shared_cli_on_linux_and_windows_and_resolves_claude_paths()
+    {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+
+        // Even if overrides try to assert Proven, unsupported platforms MUST remain fail-closed.
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            "antigravity-desktop".to_string(),
+            IsolationProofResult::Proven {
+                detail: "attempted bypass on unsupported platform".to_string(),
+            },
+        );
+        overrides.insert(
+            "codex-desktop".to_string(),
+            IsolationProofResult::Proven {
+                detail: "attempted bypass on unsupported platform".to_string(),
+            },
+        );
+
+        let ctx_with_overrides = DesktopPlanContext {
+            home_dir: home.clone(),
+            applications_dirs: vec![tmp.path().join("Apps")],
+            trusted_executable: platform_sample_exe(),
+            pairings: HashMap::new(),
+            isolation_overrides: overrides,
+        };
+
+        // Linux: shared-CLI auto-write blocked for both Antigravity & Codex; Claude uses ~/.config.
+        let linux_report = build_desktop_plan_for_platform(
+            &ctx_with_overrides,
+            "linux",
+            target_os_supports_shared_cli_isolation("linux"),
+            None,
+        );
+        for cid in ["antigravity-desktop", "codex-desktop"] {
+            let client = linux_report
+                .clients
+                .iter()
+                .find(|c| c.client_id == cid)
+                .unwrap();
+            assert!(
+                !client.config.isolation_proof.is_proven(),
+                "{cid} must be unproven on linux"
+            );
+            assert!(
+                !client.config.auto_write_allowed,
+                "{cid} must block auto-write on linux"
+            );
+            assert_eq!(
+                client.verification_status,
+                DesktopVerificationStatus::BlockedIsolationFailure
+            );
+            assert!(!client.complete);
+        }
+        let linux_claude = linux_report
+            .clients
+            .iter()
+            .find(|c| c.client_id == "claude-desktop")
+            .unwrap();
+        assert_eq!(
+            linux_claude.config.entry_path.as_deref(),
+            Some(
+                home.join(".config")
+                    .join("Claude")
+                    .join("claude_desktop_config.json")
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+        assert!(linux_claude.config.auto_write_allowed);
+
+        // Windows: shared-CLI auto-write blocked for both Antigravity & Codex; Claude uses APPDATA.
+        let fake_appdata = tmp.path().join("AppDataRoaming");
+        let windows_report = build_desktop_plan_for_platform(
+            &ctx_with_overrides,
+            "windows",
+            target_os_supports_shared_cli_isolation("windows"),
+            Some(&fake_appdata),
+        );
+        for cid in ["antigravity-desktop", "codex-desktop"] {
+            let client = windows_report
+                .clients
+                .iter()
+                .find(|c| c.client_id == cid)
+                .unwrap();
+            assert!(!client.config.isolation_proof.is_proven());
+            assert!(!client.config.auto_write_allowed);
+            assert_eq!(
+                client.verification_status,
+                DesktopVerificationStatus::BlockedIsolationFailure
+            );
+            assert!(!client.complete);
+        }
+        let win_claude = windows_report
+            .clients
+            .iter()
+            .find(|c| c.client_id == "claude-desktop")
+            .unwrap();
+        assert_eq!(
+            win_claude.config.entry_path.as_deref(),
+            Some(
+                fake_appdata
+                    .join("Claude")
+                    .join("claude_desktop_config.json")
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+        assert!(win_claude.config.auto_write_allowed);
+
+        // macOS (no overrides): Antigravity allowed by static policy, Codex still unproven.
+        let ctx_no_overrides = DesktopPlanContext {
+            isolation_overrides: HashMap::new(),
+            ..ctx_with_overrides
+        };
+        let macos_report = build_desktop_plan_for_platform(
+            &ctx_no_overrides,
+            "macos",
+            target_os_supports_shared_cli_isolation("macos"),
+            None,
+        );
+        let mac_agy = macos_report
+            .clients
+            .iter()
+            .find(|c| c.client_id == "antigravity-desktop")
+            .unwrap();
+        assert!(mac_agy.config.isolation_proof.is_proven());
+        assert!(mac_agy.config.auto_write_allowed);
+
+        let mac_codex = macos_report
+            .clients
+            .iter()
+            .find(|c| c.client_id == "codex-desktop")
+            .unwrap();
+        assert!(!mac_codex.config.isolation_proof.is_proven());
+        assert!(!mac_codex.config.auto_write_allowed);
+        assert_eq!(
+            mac_codex.verification_status,
+            DesktopVerificationStatus::BlockedIsolationFailure
+        );
+
+        let mac_claude = macos_report
+            .clients
+            .iter()
+            .find(|c| c.client_id == "claude-desktop")
+            .unwrap();
+        assert_eq!(
+            mac_claude.config.entry_path.as_deref(),
+            Some(
+                home.join("Library")
+                    .join("Application Support")
+                    .join("Claude")
+                    .join("claude_desktop_config.json")
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
     }
 }
