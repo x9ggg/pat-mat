@@ -445,6 +445,52 @@ fn validate_close_reason(raw: &str) -> Result<(), PatmatError> {
     Ok(())
 }
 
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Sanitize a caller-supplied close reason into a bounded 1..=128 byte control-free scalar
+/// (`"target_closed"` fallback if empty after sanitization).
+pub(crate) fn sanitize_notification_close_reason(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return "target_closed".to_string();
+    }
+    truncate_utf8_bytes(trimmed, MAX_CLOSE_REASON_BYTES)
+        .trim_end()
+        .to_string()
+}
+
+/// Sanitize a non-sensitive structured scalar metadata string (e.g. `subject`, `target_address`)
+/// into a control-free UTF-8 string bounded to `MAX_NOTIFICATION_PAYLOAD_STR_BYTES`.
+pub(crate) fn sanitize_notification_payload_scalar(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bounded = truncate_utf8_bytes(trimmed, MAX_NOTIFICATION_PAYLOAD_STR_BYTES).trim_end();
+    if bounded.is_empty() {
+        None
+    } else {
+        Some(bounded.to_string())
+    }
+}
+
 /// Validate that a JSON string bound for `notification_jobs.payload_json` is a bounded flat object
 /// containing ONLY [`NOTIFICATION_JOB_PAYLOAD_ALLOWED_KEYS`] scalar values with zero screen text,
 /// drafts, dialog inputs, message bodies, credentials, or control characters.
@@ -1372,6 +1418,10 @@ pub(crate) fn prune_expired_notification_jobs_in_tx(
                        FROM instances
                        WHERE ended_at IS NOT NULL AND ended_at <= ?2
                    )
+                   OR (
+                       task_kind = 'ask'
+                       AND task_id NOT IN (SELECT id FROM asks)
+                   )
                )",
             params![open_ask_cutoff, ended_inst_cutoff],
         )
@@ -1383,6 +1433,241 @@ pub(crate) fn prune_expired_notification_jobs_in_tx(
         })?;
 
     Ok(del_ask + del_tell + del_stale_pending)
+}
+
+/// Return true iff `notification_jobs` already holds at least one `task_kind = 'ask'` row for
+/// `ask_id` (used to route legacy `ask_id`-only callers through v6 exact-generation storage while
+/// preserving backward compatibility with pre-v6 upgraded rows that only exist in `notifications`).
+pub(crate) fn has_ask_notification_jobs_in_tx(
+    tx: &Transaction<'_>,
+    schema_version: i64,
+    ask_id: &str,
+) -> Result<bool, PatmatError> {
+    if schema_version < NOTIFICATION_JOBS_SCHEMA_VERSION {
+        return Ok(false);
+    }
+    let exists: i64 = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM notification_jobs WHERE task_id = ?1 AND task_kind = 'ask')",
+            params![ask_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("check notification_jobs existence for ask {ask_id}: {e}"),
+            )
+        })?;
+    Ok(exists != 0)
+}
+
+fn load_latest_ask_notification_job_in_tx(
+    tx: &Transaction<'_>,
+    ask_id: &str,
+) -> Result<Option<NotificationJobRecord>, PatmatError> {
+    let sql = format!(
+        "SELECT {NOTIFICATION_JOB_SELECT_COLS}
+         FROM notification_jobs
+         WHERE task_id = ?1 AND task_kind = 'ask'
+         ORDER BY seq DESC
+         LIMIT 1"
+    );
+    tx.query_row(&sql, params![ask_id], decode_notification_job_row)
+        .optional()
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("load latest ask notification_job {ask_id}: {e}"),
+            )
+        })
+}
+
+/// Atomically supersede any still-`pending` older generations (`revision_seq < new_revision_seq`)
+/// for an `ask` when a newer `Correction` generation is committed (e.g. `CorrectedAuto`).
+///
+/// - NEVER alters `claimed` or terminal rows (a stale receipt from an already-claimed older
+///   generation will finish only its own row and will not overwrite the newer `Correction` row).
+/// - Ensures stale workers holding the older generation key can neither send the obsolete
+///   auto-result nor accidentally claim the newer `Correction` generation.
+pub(crate) fn supersede_older_pending_ask_notification_jobs_in_tx(
+    tx: &Transaction<'_>,
+    schema_version: i64,
+    ask_id: &str,
+    new_revision_seq: i64,
+    error_code: &str,
+    now_ms: i64,
+) -> Result<usize, PatmatError> {
+    if schema_version < NOTIFICATION_JOBS_SCHEMA_VERSION {
+        return Ok(0);
+    }
+    let changed = tx
+        .execute(
+            "UPDATE notification_jobs
+             SET state = 'skipped',
+                 finished_at = ?1,
+                 error_code = ?2
+             WHERE task_id = ?3
+               AND task_kind = 'ask'
+               AND revision_seq < ?4
+               AND state = 'pending'",
+            params![now_ms, error_code, ask_id, new_revision_seq],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("supersede older pending notification_jobs {ask_id}: {e}"),
+            )
+        })?;
+    Ok(changed)
+}
+
+/// Compatibility shim for legacy `Store::claim_notification(ask_id, now_ms)` callers before W3-D
+/// migrates daemon delivery onto exact-generation `NotificationJobCasKey`.
+///
+/// Returns `Ok(None)` when pre-v6 or when no v6 `notification_jobs` row exists for `ask_id`
+/// (signaling the caller to run the legacy `notifications` SQL). When v6 rows exist, claims ONLY
+/// the latest generation if it is `pending` and syncs the legacy `notifications` projection.
+pub(crate) fn claim_latest_ask_notification_job_legacy_in_tx(
+    tx: &Transaction<'_>,
+    schema_version: i64,
+    ask_id: &str,
+    now_ms: i64,
+) -> Result<Option<bool>, PatmatError> {
+    if schema_version < NOTIFICATION_JOBS_SCHEMA_VERSION {
+        return Ok(None);
+    }
+    let Some(latest) = load_latest_ask_notification_job_in_tx(tx, ask_id)? else {
+        return Ok(None);
+    };
+    if latest.state != NotificationJobState::Pending {
+        return Ok(Some(false));
+    }
+    let changed = tx
+        .execute(
+            "UPDATE notification_jobs
+             SET state = 'claimed',
+                 claimed_at = ?1
+             WHERE task_id = ?2
+               AND notification_kind = ?3
+               AND revision_seq = ?4
+               AND state = 'pending'",
+            params![
+                now_ms,
+                latest.task_id,
+                latest.notification_kind.as_str(),
+                latest.revision_seq,
+            ],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("legacy claim notification_job {ask_id}: {e}"),
+            )
+        })?;
+    if changed == 1 {
+        sync_legacy_ask_notification_projection_in_tx(tx, schema_version, ask_id)?;
+        Ok(Some(true))
+    } else {
+        Ok(Some(false))
+    }
+}
+
+/// Compatibility shim for legacy `Store::skip_notification(ask_id, error_code, now_ms)`.
+pub(crate) fn skip_latest_ask_notification_job_legacy_in_tx(
+    tx: &Transaction<'_>,
+    schema_version: i64,
+    ask_id: &str,
+    error_code: &str,
+    now_ms: i64,
+) -> Result<Option<bool>, PatmatError> {
+    if schema_version < NOTIFICATION_JOBS_SCHEMA_VERSION {
+        return Ok(None);
+    }
+    let Some(latest) = load_latest_ask_notification_job_in_tx(tx, ask_id)? else {
+        return Ok(None);
+    };
+    let updated = skip_pending_notification_job_in_tx(
+        tx,
+        schema_version,
+        &latest.cas_key(),
+        error_code,
+        now_ms,
+    )?;
+    Ok(Some(updated))
+}
+
+/// Compatibility shim for legacy `Store::fail_pending_notification(ask_id, error_code, now_ms)`.
+pub(crate) fn fail_latest_pending_ask_notification_job_legacy_in_tx(
+    tx: &Transaction<'_>,
+    schema_version: i64,
+    ask_id: &str,
+    error_code: &str,
+    now_ms: i64,
+) -> Result<Option<bool>, PatmatError> {
+    if schema_version < NOTIFICATION_JOBS_SCHEMA_VERSION {
+        return Ok(None);
+    }
+    let Some(latest) = load_latest_ask_notification_job_in_tx(tx, ask_id)? else {
+        return Ok(None);
+    };
+    let updated = fail_pending_notification_job_in_tx(
+        tx,
+        schema_version,
+        &latest.cas_key(),
+        error_code,
+        now_ms,
+    )?;
+    Ok(Some(updated))
+}
+
+/// Compatibility shim for legacy `Store::finish_notification(ask_id, state, error_code, now_ms)`.
+///
+/// Returns `Ok(false)` when pre-v6 or when no v6 `notification_jobs` row exists for `ask_id`
+/// (caller falls back to legacy `notifications` SQL). When v6 rows exist, transitions ONLY an
+/// active `claimed` v6 row (never clobbering a newer `pending` generation) and refreshes the
+/// legacy `notifications` projection from the authoritative latest generation.
+pub(crate) fn finish_claimed_ask_notification_job_legacy_in_tx(
+    tx: &Transaction<'_>,
+    schema_version: i64,
+    ask_id: &str,
+    state: NotificationState,
+    error_code: Option<&str>,
+    now_ms: i64,
+) -> Result<bool, PatmatError> {
+    if !has_ask_notification_jobs_in_tx(tx, schema_version, ask_id)? {
+        return Ok(false);
+    }
+    let final_state = NotificationJobState::from(state);
+    if !final_state.is_terminal() {
+        return Ok(true);
+    }
+    let sql = format!(
+        "SELECT {NOTIFICATION_JOB_SELECT_COLS}
+         FROM notification_jobs
+         WHERE task_id = ?1 AND task_kind = 'ask' AND state = 'claimed'
+         ORDER BY seq DESC
+         LIMIT 1"
+    );
+    let claimed: Option<NotificationJobRecord> = tx
+        .query_row(&sql, params![ask_id], decode_notification_job_row)
+        .optional()
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("load claimed notification_job for legacy finish {ask_id}: {e}"),
+            )
+        })?;
+    if let Some(job) = claimed {
+        let _ = finish_notification_job_in_tx(
+            tx,
+            schema_version,
+            &job.cas_key(),
+            final_state,
+            error_code,
+            now_ms,
+        )?;
+    }
+    Ok(true)
 }
 
 /// Read-only `COALESCE(MAX(seq), 0)` query over `notification_jobs` for FIX-05 × FIX-10 cutoff
@@ -3139,5 +3424,551 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn wired_commit_auto_result_and_commit_reply_generation_cas_and_suppression() {
+        use crate::{
+            AutoResultCommitOutcome, CommitReplyParams, NewTaskMetaParams, ReplyCommitOutcome,
+            ReplyReconcileMode,
+        };
+        use patmat_core::evidence::ReplyKind;
+        use patmat_core::results::{AutoResultKind, ResultMode, TaskKind};
+
+        let mut fx = open_v6_fixture();
+        let attach_auto_meta = |store: &mut Store, ask_id: &str, worker_id: &str, ts: i64| {
+            let _ = worker_id;
+            store
+                .upsert_task_results_meta(
+                    ask_id,
+                    &NewTaskMetaParams {
+                        task_kind: TaskKind::PeerAsk,
+                        result_mode: ResultMode::AutoResult,
+                        parent_instance_id: None,
+                        target_cwd: None,
+                        target_kind: Some("codex"),
+                        target_name: Some("worker"),
+                        codex_session_id: Some("sess-1"),
+                        input_marker: Some("m-1"),
+                        transcript_path: None,
+                        transcript_baseline_offset: Some(0),
+                    },
+                    ts,
+                )
+                .unwrap();
+        };
+
+        // --- Scenario A: A pending -> B correction arrives -> A is superseded & CANNOT claim B! ---
+        let ask_a = admit_sample_ask(&mut fx, "op-wired-a", 0x91);
+        attach_auto_meta(&mut fx.store, &ask_a, &fx.worker.instance_id, fx.t0 + 11);
+        let auto_a = fx
+            .store
+            .commit_auto_result(
+                &ask_a,
+                AutoResultKind::FinalAnswer,
+                Some("auto draft answer"),
+                r#"{"source":"codex"}"#,
+                fx.t0 + 20,
+            )
+            .unwrap();
+        assert!(matches!(
+            auto_a,
+            AutoResultCommitOutcome::CommittedNew {
+                notify_agent: true,
+                ..
+            }
+        ));
+        let key_a1 = NotificationJobCasKey::new(&ask_a, NotificationKind::Success, 1);
+        let job_a1 = fx.store.get_notification_job(&key_a1).unwrap().unwrap();
+        assert_eq!(job_a1.state, NotificationJobState::Pending);
+
+        // Explicit reply with different body arrives -> `CorrectedAuto` -> supersedes pending rev 1
+        // and enqueues `Correction` rev 2!
+        let corr_a = fx
+            .store
+            .commit_reply(&CommitReplyParams {
+                operation_id: "op-wired-a-reply",
+                ask_id: &ask_a,
+                canonical_args: b"op-wired-a-reply",
+                caller_inst: &fx.worker,
+                caller_by_address: "worker@w1:p2",
+                explicit_target: None,
+                live_roster: &[],
+                kind: ReplyKind::Answer,
+                body: "corrected explicit answer",
+                now_ms: fx.t0 + 30,
+            })
+            .unwrap();
+        match corr_a {
+            ReplyCommitOutcome::Committed(rec) => {
+                assert_eq!(rec.last_reply_reconcile, Some(ReplyReconcileMode::CorrectedAuto));
+                assert_eq!(rec.notification_state.as_deref(), Some("pending"));
+            }
+            other => panic!("expected Committed, got {other:?}"),
+        }
+        // Stale worker holding A's key CANNOT claim A (superseded) and CANNOT claim B!
+        assert_eq!(
+            fx.store
+                .claim_notification_job(&key_a1, fx.t0 + 35, None)
+                .unwrap(),
+            NotificationJobClaimResult::NotPending {
+                current_state: NotificationJobState::Skipped,
+                error_code: Some("superseded_by_correction".to_string()),
+            }
+        );
+        // Initiator pull MUST NEVER suppress Correction rev 2!
+        assert!(
+            !fx.store
+                .suppress_pending_success_notification(&ask_a, true, fx.t0 + 36)
+                .unwrap()
+        );
+        let key_a2 = NotificationJobCasKey::new(&ask_a, NotificationKind::Correction, 2);
+        let job_a2 = fx.store.get_notification_job(&key_a2).unwrap().unwrap();
+        assert_eq!(job_a2.state, NotificationJobState::Pending);
+        assert!(matches!(
+            fx.store
+                .claim_notification_job(&key_a2, fx.t0 + 40, None)
+                .unwrap(),
+            NotificationJobClaimResult::Claimed(_)
+        ));
+        assert!(
+            fx.store
+                .finish_notification_job(&key_a2, NotificationJobState::Delivered, None, fx.t0 + 45)
+                .unwrap()
+        );
+        assert_eq!(
+            legacy_notif_row(&fx.store, &ask_a),
+            Some(("delivered".to_string(), None))
+        );
+
+        // --- Scenario B: A claimed -> B correction arrives -> stale A finish CANNOT overwrite B! ---
+        let ask_b = admit_sample_ask(&mut fx, "op-wired-b", 0x92);
+        attach_auto_meta(&mut fx.store, &ask_b, &fx.worker.instance_id, fx.t0 + 11);
+        fx.store
+            .commit_auto_result(
+                &ask_b,
+                AutoResultKind::FinalAnswer,
+                Some("auto answer b"),
+                r#"{"source":"codex"}"#,
+                fx.t0 + 50,
+            )
+            .unwrap();
+        let key_b1 = NotificationJobCasKey::new(&ask_b, NotificationKind::Success, 1);
+        assert!(matches!(
+            fx.store
+                .claim_notification_job(&key_b1, fx.t0 + 55, None)
+                .unwrap(),
+            NotificationJobClaimResult::Claimed(_)
+        ));
+        // Correction B arrives while A is in-flight (`claimed`).
+        fx.store
+            .commit_reply(&CommitReplyParams {
+                operation_id: "op-wired-b-reply",
+                ask_id: &ask_b,
+                canonical_args: b"op-wired-b-reply",
+                caller_inst: &fx.worker,
+                caller_by_address: "worker@w1:p2",
+                explicit_target: None,
+                live_roster: &[],
+                kind: ReplyKind::Answer,
+                body: "corrected answer b",
+                now_ms: fx.t0 + 60,
+            })
+            .unwrap();
+        let key_b2 = NotificationJobCasKey::new(&ask_b, NotificationKind::Correction, 2);
+        assert_eq!(
+            fx.store
+                .get_notification_job(&key_b1)
+                .unwrap()
+                .unwrap()
+                .state,
+            NotificationJobState::Claimed
+        );
+        assert_eq!(
+            fx.store
+                .get_notification_job(&key_b2)
+                .unwrap()
+                .unwrap()
+                .state,
+            NotificationJobState::Pending
+        );
+        assert_eq!(
+            legacy_notif_row(&fx.store, &ask_b),
+            Some(("pending".to_string(), None))
+        );
+        // Stale A finishes (even via legacy `finish_notification`!) -> finishes ONLY A, NEVER B!
+        fx.store
+            .finish_notification(&ask_b, NotificationState::Delivered, None, fx.t0 + 65)
+            .unwrap();
+        assert_eq!(
+            fx.store
+                .get_notification_job(&key_b1)
+                .unwrap()
+                .unwrap()
+                .state,
+            NotificationJobState::Delivered
+        );
+        assert_eq!(
+            fx.store
+                .get_notification_job(&key_b2)
+                .unwrap()
+                .unwrap()
+                .state,
+            NotificationJobState::Pending
+        );
+        assert_eq!(
+            legacy_notif_row(&fx.store, &ask_b),
+            Some(("pending".to_string(), None))
+        );
+
+        // --- Scenario C: DeduplicatedAgainstAuto does not enqueue a duplicate job ---
+        let ask_c = admit_sample_ask(&mut fx, "op-wired-c", 0x93);
+        attach_auto_meta(&mut fx.store, &ask_c, &fx.worker.instance_id, fx.t0 + 11);
+        fx.store
+            .commit_auto_result(
+                &ask_c,
+                AutoResultKind::FinalAnswer,
+                Some("exact same text"),
+                r#"{"source":"codex"}"#,
+                fx.t0 + 70,
+            )
+            .unwrap();
+        let dedup_res = fx
+            .store
+            .commit_reply(&CommitReplyParams {
+                operation_id: "op-wired-c-reply",
+                ask_id: &ask_c,
+                canonical_args: b"op-wired-c-reply",
+                caller_inst: &fx.worker,
+                caller_by_address: "worker@w1:p2",
+                explicit_target: None,
+                live_roster: &[],
+                kind: ReplyKind::Answer,
+                body: "exact same text",
+                now_ms: fx.t0 + 75,
+            })
+            .unwrap();
+        match dedup_res {
+            ReplyCommitOutcome::Committed(rec) => {
+                assert_eq!(
+                    rec.last_reply_reconcile,
+                    Some(ReplyReconcileMode::DeduplicatedAgainstAuto)
+                );
+            }
+            other => panic!("expected Committed, got {other:?}"),
+        }
+        assert_eq!(
+            fx.store.list_notification_jobs_for_task(&ask_c).unwrap().len(),
+            1
+        );
+
+        // --- Scenario D: Revision-bounded pull suppression vs non-suppressible kinds ---
+        // Older max_revision_seq = 0 MUST NOT suppress rev 1 Success!
+        assert!(
+            !fx.store
+                .suppress_pending_success_notification_for_revision(&ask_c, true, 0, fx.t0 + 80)
+                .unwrap()
+        );
+        // Management pull (`is_agent_initiator = false`) MUST NOT suppress agent Success!
+        assert!(
+            !fx.store
+                .suppress_pending_success_notification_for_revision(&ask_c, false, 1, fx.t0 + 81)
+                .unwrap()
+        );
+        // Original agent pull at matching rev 1 suppresses Success cleanly!
+        assert!(
+            fx.store
+                .suppress_pending_success_notification_for_revision(&ask_c, true, 1, fx.t0 + 82)
+                .unwrap()
+        );
+        assert_eq!(
+            legacy_notif_row(&fx.store, &ask_c),
+            Some((
+                "skipped".to_string(),
+                Some(SUPPRESSED_BY_INITIATOR_PULL.to_string())
+            ))
+        );
+
+        // Refusal, Clarification, Failed, Interrupted MUST NEVER be suppressed by initiator pull!
+        let ask_ref = admit_sample_ask(&mut fx, "op-wired-ref", 0x94);
+        fx.store
+            .commit_reply(&CommitReplyParams {
+                operation_id: "op-wired-ref-reply",
+                ask_id: &ask_ref,
+                canonical_args: b"op-wired-ref-reply",
+                caller_inst: &fx.worker,
+                caller_by_address: "worker@w1:p2",
+                explicit_target: None,
+                live_roster: &[],
+                kind: ReplyKind::Refusal,
+                body: "cannot do this",
+                now_ms: fx.t0 + 90,
+            })
+            .unwrap();
+        assert_eq!(
+            fx.store
+                .latest_notification_job_for_task(&ask_ref)
+                .unwrap()
+                .unwrap()
+                .notification_kind,
+            NotificationKind::Refusal
+        );
+        assert!(
+            !fx.store
+                .suppress_pending_success_notification(&ask_ref, true, fx.t0 + 91)
+                .unwrap()
+        );
+
+        for (idx, (op_id, seed, auto_kind)) in [
+            ("op-wired-clar", 0x95u8, AutoResultKind::Clarification),
+            ("op-wired-fail", 0x96u8, AutoResultKind::Failed),
+            ("op-wired-intr", 0x97u8, AutoResultKind::Interrupted),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ask_id = admit_sample_ask(&mut fx, op_id, seed);
+            attach_auto_meta(&mut fx.store, &ask_id, &fx.worker.instance_id, fx.t0 + 11);
+            fx.store
+                .commit_auto_result(
+                    &ask_id,
+                    auto_kind,
+                    Some("non-success outcome"),
+                    r#"{"source":"codex"}"#,
+                    fx.t0 + 100 + idx as i64,
+                )
+                .unwrap();
+            let job = fx
+                .store
+                .latest_notification_job_for_task(&ask_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(job.notification_kind, NotificationKind::Failure);
+            assert!(
+                !fx.store
+                    .suppress_pending_success_notification(&ask_id, true, fx.t0 + 110 + idx as i64)
+                    .unwrap(),
+                "{auto_kind:?} notification must never be suppressed by initiator pull"
+            );
+            assert_eq!(
+                fx.store
+                    .get_notification_job(&job.cas_key())
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                NotificationJobState::Pending
+            );
+        }
+    }
+
+    #[test]
+    fn v5_to_v6_production_open_fk_check_and_run_cleanup_with_policy_protect_and_prune_instances() {
+        let dir = TempDir::new().unwrap();
+        let t0 = 1_700_000_000_000i64;
+        let day_ms = 86_400_000i64;
+
+        // 1. Create populated v5 DB with legacy pending + claimed notification rows.
+        let (asker_id, worker_id, ask_v5_pending, ask_v5_claimed) = {
+            let mut v5 = Store::open_with_migrations(dir.path(), t0, 5, V5_MIGRATIONS).unwrap();
+            let sess = v5
+                .upsert_workspace_session(HostKind::Herdr, "s1", "/tmp/s1.sock", "g1", t0, || {
+                    [0xa1; 16]
+                })
+                .unwrap();
+            let asker = v5
+                .reconcile_instance(
+                    &sess.session_id,
+                    "w1:p1",
+                    "claude",
+                    &Incarnation {
+                        kind: "host_session".into(),
+                        value: "inc-v5-a".into(),
+                        source: "test".into(),
+                    },
+                    Some("lead"),
+                    t0,
+                    || [0xa2; 16],
+                )
+                .unwrap();
+            let worker = v5
+                .reconcile_instance(
+                    &sess.session_id,
+                    "w1:p2",
+                    "codex",
+                    &Incarnation {
+                        kind: "host_session".into(),
+                        value: "inc-v5-w".into(),
+                        source: "test".into(),
+                    },
+                    Some("worker"),
+                    t0,
+                    || [0xa3; 16],
+                )
+                .unwrap();
+            let mk_ask = |store: &mut Store, op: &str, seed: u8| match store
+                .admit_ask(
+                    &NewAskParams {
+                        operation_id: op,
+                        principal_id: &asker.instance_id,
+                        canonical_args: op.as_bytes(),
+                        from_type: "agent",
+                        from_id: &asker.instance_id,
+                        from_connection_id: None,
+                        from_conversation_id: None,
+                        from_address: "lead",
+                        from_session_id: Some(&sess.session_id),
+                        from_pane_id: Some("w1:p1"),
+                        to_instance_id: &worker.instance_id,
+                        to_session_id: &sess.session_id,
+                        to_pane_id: "w1:p2",
+                        to_address: "worker",
+                        subject: "v5 ask",
+                        subject_source: SubjectSource::Explicit,
+                        body: "hello",
+                        id_prefix: "a",
+                        now_ms: t0 + 10,
+                    },
+                    || Ok([seed; 16]),
+                )
+                .unwrap()
+            {
+                AskAdmission::Admitted { ask_id } => ask_id,
+                _ => panic!("expected admitted"),
+            };
+            let a1 = mk_ask(&mut v5, "op-v5-p", 0xa4);
+            let a2 = mk_ask(&mut v5, "op-v5-c", 0xa5);
+            v5.connection()
+                .execute(
+                    "INSERT INTO notifications (ask_id, target_instance_id, state) VALUES (?1, ?2, 'pending')",
+                    params![a1, asker.instance_id],
+                )
+                .unwrap();
+            v5.connection()
+                .execute(
+                    "INSERT INTO notifications (ask_id, target_instance_id, state, claimed_at) VALUES (?1, ?2, 'claimed', ?3)",
+                    params![a2, asker.instance_id, t0 + 15],
+                )
+                .unwrap();
+            (asker.instance_id, worker.instance_id, a1, a2)
+        };
+
+        // 2. Upgrade via production `Store::open` -> SCHEMA_VERSION == 6, clean FK & integrity check.
+        let mut store = Store::open(dir.path(), t0 + 100).unwrap();
+        assert_eq!(store.schema_version(), crate::SCHEMA_VERSION);
+        assert_eq!(crate::SCHEMA_VERSION, 6);
+        assert_eq!(store.max_notification_job_seq().unwrap(), 0);
+        let snap_empty = store.inspect_active_work().unwrap();
+        assert_eq!(snap_empty.max_notification_seq, Some(0));
+        assert_eq!(snap_empty.pending_notification_count, 0);
+        assert_eq!(
+            legacy_notif_row(&store, &ask_v5_pending),
+            Some((
+                "failed".to_string(),
+                Some("interrupted_before_notify".to_string())
+            ))
+        );
+        assert_eq!(
+            legacy_notif_row(&store, &ask_v5_claimed),
+            Some((
+                "unknown".to_string(),
+                Some("interrupted_during_notify".to_string())
+            ))
+        );
+
+        let fk_count = |st: &Store| -> usize {
+            st.connection()
+                .prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .query_map([], |_| Ok(()))
+                .unwrap()
+                .count()
+        };
+        assert_eq!(fk_count(&store), 0);
+
+        // 3. Create an ended standalone instance referenced ONLY by an in-window terminal
+        //    `notification_jobs` row (`tell` target_closed) -> `run_cleanup_with_policy` MUST
+        //    protect the instance while the job is within retention, then prune BOTH cleanly once
+        //    expired, maintaining `PRAGMA foreign_key_check == 0` throughout!
+        let sess_id = store.get_instance(&asker_id).unwrap().unwrap().session_id;
+        let ephemeral = store
+            .reconcile_instance(
+                &sess_id,
+                "w1:p9",
+                "claude",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "inc-ephem".into(),
+                    source: "test".into(),
+                },
+                Some("ephem"),
+                t0 + 200,
+                || [0xa9; 16],
+            )
+            .unwrap();
+        let ephem_job = store
+            .enqueue_notification_job(&EnqueueNotificationJobParams {
+                task_id: "t-ephem-closed",
+                task_kind: NotificationTaskKind::Tell,
+                notification_kind: NotificationKind::TargetClosed,
+                revision_seq: 0,
+                target_instance_id: &ephemeral.instance_id,
+                close_reason: Some("close_agent"),
+                payload_json: None,
+                now_ms: t0 + 210,
+            })
+            .unwrap()
+            .into_record();
+        assert!(matches!(
+            store
+                .claim_notification_job(&ephem_job.cas_key(), t0 + 220, None)
+                .unwrap(),
+            NotificationJobClaimResult::Claimed(_)
+        ));
+        assert!(
+            store
+                .finish_notification_job(
+                    &ephem_job.cas_key(),
+                    NotificationJobState::Delivered,
+                    None,
+                    t0 + 230
+                )
+                .unwrap()
+        );
+        // End `ephemeral` at t0 + 240, and run cleanup with a short `ended_instance_days = 2`
+        // while `notice_days = 7` -> at +3d, `ephemeral` is past ended_instance_days (2d) YET
+        // STILL referenced by `ephem_job` (<7d), so `instances` cleanup MUST protect it!
+        store.end_instance(&ephemeral.instance_id, t0 + 240).unwrap();
+        let policy = RetentionConfig {
+            notice_days: 7,
+            tombstone_days: 7,
+            ended_instance_days: 2,
+            answered_ask_days: 30,
+            open_ask_days: 90,
+            max_migration_backups: 2,
+            extra: Default::default(),
+        };
+        let r_3d = store
+            .run_cleanup_with_policy(t0 + 3 * day_ms, &policy)
+            .unwrap();
+        assert_eq!(r_3d.expired_notification_jobs, 0);
+        assert!(store.get_instance(&ephemeral.instance_id).unwrap().is_some());
+        assert_eq!(fk_count(&store), 0);
+
+        // At +8d (> 7d notice_days): `prune_expired_notification_jobs_in_tx` deletes `ephem_job`
+        // BEFORE `instances` cleanup, so `ephemeral` is deleted in the SAME cleanup pass!
+        let r_8d = store
+            .run_cleanup_with_policy(t0 + 8 * day_ms, &policy)
+            .unwrap();
+        assert_eq!(r_8d.expired_notification_jobs, 1);
+        assert_eq!(r_8d.expired_instances, 1);
+        assert!(store.get_instance(&ephemeral.instance_id).unwrap().is_none());
+        assert!(
+            store
+                .get_notification_job(&ephem_job.cas_key())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(fk_count(&store), 0);
+        let _ = worker_id;
     }
 }
