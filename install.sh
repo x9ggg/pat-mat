@@ -498,7 +498,27 @@ if [ "$effective_method" = "release" ]; then
     exit 1
   fi
 
-  # All 6 verification checks passed -> atomic swap into `$dir` with rollback on failure.
+  # All 6 verification checks passed -> gracefully retire any running daemon BEFORE unlinking the
+  # previous binary during atomic swap (prevents stale unlinked daemon executables breaking macOS
+  # `proc_pidpath` / Linux `/proc/self/exe` verification, while preserving detached execution
+  # handles and leaving stopped/fresh installs untouched with zero wake).
+  upgrade_daemon_was_running=0
+  if [ "$target" != "windows-x64" ] && [ -e "$dir" ]; then
+    existing_daemon_bin=""
+    if [ -f "$dir/bin/patmat-rs" ] && [ -x "$dir/bin/patmat-rs" ]; then
+      existing_daemon_bin="$dir/bin/patmat-rs"
+    elif [ -f "$dir/target/release/patmat-rs" ] && [ -x "$dir/target/release/patmat-rs" ]; then
+      existing_daemon_bin="$dir/target/release/patmat-rs"
+    fi
+    if [ -n "$existing_daemon_bin" ] && "$existing_daemon_bin" daemon status >/dev/null 2>&1; then
+      upgrade_daemon_was_running=1
+      if ! "$existing_daemon_bin" daemon stop --reason restart-handoff >/dev/null 2>&1; then
+        "$existing_daemon_bin" daemon stop >/dev/null 2>&1 || true
+      fi
+    fi
+  fi
+
+  # Atomic swap into `$dir` with rollback on failure.
   mkdir -p "$(dirname "$dir")"
   backup_dir=""
   if [ -e "$dir" ]; then
@@ -522,10 +542,18 @@ if [ "$effective_method" = "release" ]; then
   rm -rf "$stage_root"
   trap - EXIT
 
+  install_rc=0
   if [ "$want_json" = "1" ]; then
-    PATMAT_REF="$ref" exec "$dir/scripts/patmat" install --json ${forward_args[@]+"${forward_args[@]}"}
+    PATMAT_REF="$ref" "$dir/scripts/patmat" install --json ${forward_args[@]+"${forward_args[@]}"} || install_rc=$?
+  else
+    PATMAT_REF="$ref" "$dir/scripts/patmat" install ${forward_args[@]+"${forward_args[@]}"} || install_rc=$?
   fi
-  PATMAT_REF="$ref" exec "$dir/scripts/patmat" install ${forward_args[@]+"${forward_args[@]}"}
+  if [ "$install_rc" -eq 0 ] && [ "$upgrade_daemon_was_running" = "1" ] && [ "$pause_old_queue" = "0" ] && [ "$target" != "windows-x64" ] && [ -x "$dir/bin/patmat-rs" ]; then
+    if ! "$dir/bin/patmat-rs" daemon status >/dev/null 2>&1; then
+      "$dir/bin/patmat-rs" daemon start >/dev/null 2>&1 || true
+    fi
+  fi
+  exit "$install_rc"
 fi
 
 # =============================================================================
