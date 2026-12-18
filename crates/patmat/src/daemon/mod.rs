@@ -116,6 +116,24 @@ fn effective_idle_conn_timeout(#[allow(unused_variables)] paths: &RuntimePaths) 
     IDLE_CONN_TIMEOUT
 }
 
+fn effective_shutdown_drain_timeout(#[allow(unused_variables)] paths: &RuntimePaths) -> Duration {
+    #[cfg(feature = "test-support")]
+    if paths.test_mode {
+        let cfg_path = paths.state_dir.join("test_ipc_config.json");
+        if let Ok(raw) = fs::read_to_string(&cfg_path) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(ms) = v
+                    .get("shutdown_drain_timeout_ms")
+                    .and_then(|x| x.as_u64())
+                {
+                    return Duration::from_millis(ms.clamp(50, 60_000));
+                }
+            }
+        }
+    }
+    SHUTDOWN_DRAIN_TIMEOUT
+}
+
 enum DesktopControlPoll {
     Readable,
     Disconnected,
@@ -677,6 +695,13 @@ pub fn run_foreground_with_options(opts: DaemonRunOptions) -> Result<(), PatmatE
         Ok(l) => l,
         Err(err) => {
             state.request_stop_with_reason(DaemonStopReason::CrashOrUnclean);
+            let _ = state.wait_for_active_mutations_drain(effective_shutdown_drain_timeout(&paths));
+            state.dsh.shutdown_all(&state);
+            let _ = ExecutionReattachRegistry::detach_surviving_on_stop(
+                &paths,
+                state.generation,
+                now_utc_ms(),
+            );
             if let Some(h) = relay_handle {
                 h.shutdown();
             }
@@ -792,38 +817,81 @@ pub fn run_foreground_with_options(opts: DaemonRunOptions) -> Result<(), PatmatE
                     state.dsh.prune_inactive_runs(&state);
                     last_selftest_prune = Instant::now();
                 }
-                thread::sleep(Duration::from_millis(15));
+                let _ = state.wait_stop_timeout(Duration::from_millis(15));
             }
             Err(_) => {
-                thread::sleep(Duration::from_millis(25));
+                let _ = state.wait_stop_timeout(Duration::from_millis(25));
             }
         }
     }
 
-    // 7. Graceful shutdown: mark stopping (wakes all waiters immediately), detach surviving
-    //    independent execution handles without killing them, shut down ephemeral selftests,
-    //    drain active mutations within 60s and let woken waiters emit `daemon_stopping` (up to 2s),
-    //    remove only our socket, and persist final lifecycle state BEFORE releasing `daemon.lock`.
+    // 7. Graceful shutdown (FIX-15 / STD-12):
+    //    1. Mark stopping (`request_stop_with_reason`), rejecting new mutations and claims.
+    //    2. Wake waiters, queue workers, and background loops immediately.
     let stop_reason = state.stop_reason().unwrap_or(DaemonStopReason::Signal);
     state.request_stop_with_reason(stop_reason);
-    let stopped_at_ms = now_utc_ms();
-    // Detach surviving formal `dsh` ACP execution handles FIRST (persisting latest event_seq,
-    // active_turn, and active_request_id without closing `dsh`), while shutting down ephemeral
-    // selftest probes; THEN mark all surviving descriptors detached on disk (ADR 0009, #45, #47).
+
+    //    3. Wait for already-admitted short-lived `active_mutations` to drain (preserving the 60s
+    //       `SHUTDOWN_DRAIN_TIMEOUT` cap) BEFORE detaching live `dsh` ACP sessions so in-flight
+    //       mutations finish reading live bindings/events and committing write-backs cleanly.
+    //       On timeout, log ONLY the redacted undrained count (zero content/paths/secrets) and
+    //       never forge completed or safe-unsent (claimed items recover to `unknown` on startup).
+    let drain_started = Instant::now();
+    let undrained_mutations =
+        state.wait_for_active_mutations_drain(effective_shutdown_drain_timeout(&paths));
+    if undrained_mutations > 0 {
+        let drain_stage = format!("daemon:undrained={undrained_mutations}");
+        state.record_last_error(LastDaemonError::redacted(
+            now_utc_ms(),
+            "shutdown_drain_timeout",
+            Some("daemon".to_string()),
+            Some("shutdown_drain".to_string()),
+            &format!(
+                "daemon shutdown drain timed out with {undrained_mutations} active mutation(s) still in flight; claimed deliveries will recover to unknown on restart"
+            ),
+            Some(
+                "Restart the daemon to reconcile any claimed deliveries as delivery_unknown."
+                    .to_string(),
+            ),
+        ));
+        append_redacted_log(
+            &daemon_log,
+            true,
+            &RedactedLogEntry {
+                direction: "internal",
+                method: "shutdown_drain_timeout",
+                request_id: None,
+                operation_id: None,
+                host: None,
+                stage: Some(drain_stage.as_str()),
+                error_code: Some("shutdown_drain_timeout"),
+                duration_ms: Some(drain_started.elapsed().as_millis() as u64),
+                byte_count: None,
+            },
+        );
+    }
+
+    //       Let woken waiters emit `daemon_stopping` cleanly (up to 2s).
+    let waiter_deadline = Instant::now() + Duration::from_secs(2);
+    while state.active_waiters.load(Ordering::SeqCst) > 0 && Instant::now() < waiter_deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    //    4. Safely detach surviving formal `dsh` ACP execution handles (persisting latest
+    //       event_seq, active_turn, and active_request_id without closing `dsh`), and shut down
+    //       ephemeral selftest probes (ADR 0009, #45, #47).
     state.dsh.shutdown_all(&state);
+
+    //    5. Persist surviving execution handles as detached on disk.
+    let stopped_at_ms = now_utc_ms();
     let preserved_exec_handles = ExecutionReattachRegistry::detach_surviving_on_stop(
         &paths,
         state.generation,
         stopped_at_ms,
     );
-    let drain_deadline = Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
-    while state.active_mutations.load(Ordering::SeqCst) > 0 && Instant::now() < drain_deadline {
-        thread::sleep(Duration::from_millis(20));
-    }
-    let waiter_deadline = Instant::now() + Duration::from_secs(2);
-    while state.active_waiters.load(Ordering::SeqCst) > 0 && Instant::now() < waiter_deadline {
-        thread::sleep(Duration::from_millis(10));
-    }
+
+    //    6. Stop listeners, remove only our socket, persist final lifecycle state, and ONLY THEN
+    //       release `daemon.lock` when `_daemon_lock` drops on function return.
     drop(listener);
     if let Some(h) = relay_handle {
         h.shutdown();

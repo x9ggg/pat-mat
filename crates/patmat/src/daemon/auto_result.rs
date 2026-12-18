@@ -323,6 +323,10 @@ pub fn capture_transcript_baseline(
 }
 
 /// Spawn the background automatic-result observer thread tied to `state.is_stopping()`.
+///
+/// Acquires `state.try_enter_mutation()` strictly per candidate observation + commit inside
+/// [`observe_open_auto_results_sweep_inner`] and NEVER holds a mutation guard across loop sleeps
+/// (`state.wait_stop_timeout`, FIX-15).
 pub fn start_auto_result_observer(state: Arc<DaemonState>) {
     let _ = thread::Builder::new()
         .name("auto-result-obs".into())
@@ -333,17 +337,26 @@ pub fn start_auto_result_observer(state: Arc<DaemonState>) {
                 OBSERVER_SLEEP_PROD_MS
             });
             while !state.is_stopping() {
-                observe_open_auto_results_sweep(&state);
-                if state.is_stopping() {
+                observe_open_auto_results_sweep_inner(&state, true);
+                if state.wait_stop_timeout(sleep_dur) {
                     break;
                 }
-                thread::sleep(sleep_dur);
             }
         });
 }
 
-/// Sweep all open (and recently explicit-replied) `codex`/`agy`/`claude` `auto_result` tasks.
+/// Sweep all open (and recently explicit-replied) `auto_result` tasks across all supported CLIs.
 pub fn observe_open_auto_results_sweep(state: &Arc<DaemonState>) {
+    observe_open_auto_results_sweep_inner(state, false);
+}
+
+fn observe_open_auto_results_sweep_inner(
+    state: &Arc<DaemonState>,
+    #[allow(unused_variables)] is_background_observer: bool,
+) {
+    if state.is_stopping() {
+        return;
+    }
     let now = now_utc_ms();
     let cutoff = now.saturating_sub(EXPLICIT_DISCREPANCY_LOOKBACK_MS);
     let candidates = {
@@ -354,10 +367,14 @@ pub fn observe_open_auto_results_sweep(state: &Arc<DaemonState>) {
         }
     };
     for cand in candidates {
-        if state.is_stopping() {
+        let Ok(_mutation) = state.try_enter_mutation() else {
             break;
+        };
+        #[cfg(feature = "test-support")]
+        if is_background_observer {
+            crate::daemon::state::test_wait_background_barrier(state, "auto_result", &cand.ask_id);
         }
-        let _ = observe_auto_result_for_ask_with_hint(state, &cand.ask_id, false);
+        let _ = observe_auto_result_for_ask_opts_guarded(state, &cand.ask_id, false, false);
     }
 }
 
@@ -382,6 +399,7 @@ pub fn observe_auto_result_for_ask_for_caller(
 
 /// Observe CLI transcripts for `ask_id`, optionally marking `unmatched` if the host already
 /// indicated the turn ended (`turn_ended_hint == true`) without a matchable transcript entry.
+#[allow(dead_code)]
 pub fn observe_auto_result_for_ask_with_hint(
     state: &Arc<DaemonState>,
     ask_id: &str,
@@ -416,8 +434,25 @@ enum UnifiedOutcome {
     },
 }
 
-/// Observe CLI transcripts (`codex`, `agy`, `claude`) for `ask_id` with full caller & turn-ended hints.
+/// Observe CLI transcripts for `ask_id` with full caller & turn-ended hints, guarded by
+/// `state.try_enter_mutation()` so stopping rejects new auto-result mutations and drains admitted
+/// ones cleanly (FIX-15).
 pub fn observe_auto_result_for_ask_opts(
+    state: &Arc<DaemonState>,
+    ask_id: &str,
+    turn_ended_hint: bool,
+    caller_is_original_initiator: bool,
+) -> Result<Option<PersistedAskRecord>, PatmatError> {
+    let _mutation = state.try_enter_mutation()?;
+    observe_auto_result_for_ask_opts_guarded(
+        state,
+        ask_id,
+        turn_ended_hint,
+        caller_is_original_initiator,
+    )
+}
+
+fn observe_auto_result_for_ask_opts_guarded(
     state: &Arc<DaemonState>,
     ask_id: &str,
     turn_ended_hint: bool,

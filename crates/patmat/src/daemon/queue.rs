@@ -1326,6 +1326,11 @@ fn dispatch_batch_under_lock(
                 }
             }
         }
+        crate::daemon::state::test_wait_background_barrier(
+            state,
+            "queue_after_claim",
+            &head_claimed.message_id,
+        );
     }
 
     // Apply claimed `first_prompt_prefix` cleanly if present (single-item sub-agent ask only).
@@ -2104,7 +2109,14 @@ fn run_auto_verification_for_unknown_batch(
 
 /// Spawn a non-blocking one-shot startup verification pass for any `delivery_unknown` rows that are
 /// still `pending` after daemon restart (e.g. recovered from mid-send crash, #42 AC2).
+///
+/// Guards each individual item's verification + DB update with `state.try_enter_mutation()` so
+/// graceful shutdown waits for an already-admitted item to finish and never starts new host probes
+/// or DB writes once stopping is set (FIX-15).
 fn verify_pending_unknowns_on_startup(state: Arc<DaemonState>) {
+    if state.is_stopping() {
+        return;
+    }
     let pending = {
         let store = state.store();
         store.list_pending_unknown_resolutions().unwrap_or_default()
@@ -2116,9 +2128,15 @@ fn verify_pending_unknowns_on_startup(state: Arc<DaemonState>) {
         .name("verify-unknowns".into())
         .spawn(move || {
             for item in pending {
-                if state.is_stopping() {
+                let Ok(_mutation) = state.try_enter_mutation() else {
                     break;
-                }
+                };
+                #[cfg(feature = "test-support")]
+                crate::daemon::state::test_wait_background_barrier(
+                    &state,
+                    "verify_unknowns",
+                    &item.message_id,
+                );
                 let target_lock = state.instance_locks.lock_for(&item.target_instance_id);
                 let _guard = target_lock.lock().unwrap_or_else(|e| e.into_inner());
                 let report = verify_unknown_item_live(&state, &item);
