@@ -10,20 +10,23 @@
 //!   (`bootout` + `disable`), uninstall (`bootout` + ownership-checked plist removal), status
 //!   (`print`), start (`kickstart`), stop (`SIGTERM` clean exit), and single-instance restart.
 
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+
 use std::fs;
-#[cfg(all(unix, any(target_os = "macos", feature = "test-support")))]
+#[cfg(all(unix, any(test, target_os = "macos", feature = "test-support")))]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "macos", feature = "test-support"))]
 use std::process::Command;
 
 use patmat_core::service::{
-    LoginAutostartStatus, ServiceInstallPlan, ServiceUnitPolicy, TargetPlatform,
+    LaunchdKeepAlivePolicy, LoginAutostartStatus, ServiceInstallPlan, ServiceUnitPolicy,
+    TargetPlatform, escape_xml_text, parse_launchd_plist_policy,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::paths::RuntimePaths;
-use crate::service::{ServiceManagerBackend, probe_login_autostart_readonly};
+use crate::service::{ServiceManagerBackend, probe_login_autostart_for_platform};
 
 /// Canonical `launchd` user LaunchAgent label for pat&mat.
 pub const LAUNCHD_LABEL: &str = "com.patmat.daemon";
@@ -42,18 +45,7 @@ pub fn launchd_service_target(uid: u32) -> String {
 
 /// Escape text safely for XML element content inside Apple property lists.
 pub fn xml_escape(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            c => out.push(c),
-        }
-    }
-    out
+    escape_xml_text(raw)
 }
 
 /// Render a valid Apple XML 1.0 LaunchAgent plist for `com.patmat.daemon`.
@@ -106,31 +98,38 @@ pub fn render_launchd_plist(executable_path: &str, policy: &ServiceUnitPolicy) -
 pub fn validate_launchd_plist(bytes: &[u8]) -> Result<(), String> {
     let raw =
         std::str::from_utf8(bytes).map_err(|e| format!("launchd plist is not valid UTF-8: {e}"))?;
-    if !raw.contains("<plist version=\"1.0\">") || !raw.contains("</plist>") {
+    let parsed = parse_launchd_plist_policy(raw)?;
+    if !parsed.has_version_1_0 {
         return Err("launchd plist is missing <plist version=\"1.0\"> envelope".to_string());
     }
-    if !raw.contains(&format!("<string>{LAUNCHD_LABEL}</string>")) {
+    if parsed.label.as_deref() != Some(LAUNCHD_LABEL) {
         return Err(format!("launchd plist is missing Label {LAUNCHD_LABEL}"));
     }
-    if !raw.contains("<key>ProgramArguments</key>")
-        || !raw.contains("<string>--login-autostart</string>")
-    {
+    let Some(args) = parsed.program_arguments.as_deref() else {
+        return Err("launchd plist is missing ProgramArguments array".to_string());
+    };
+    let has_valid_prog_args = args.len() >= 4
+        && !args[0].is_empty()
+        && !args[0].chars().any(|c| c.is_control())
+        && args[1..] == ["daemon", "run", "--login-autostart"];
+    if !has_valid_prog_args {
         return Err(
             "launchd plist is missing daemon run --login-autostart ProgramArguments".to_string(),
         );
     }
-    if raw.contains("<key>KeepAlive</key><true/>")
-        || raw.contains("<key>KeepAlive</key>\n  <true/>")
-    {
-        return Err(
+    if parsed.run_at_load_malformed || parsed.run_at_load.is_none() {
+        return Err("launchd plist is missing a valid boolean RunAtLoad key".to_string());
+    }
+    match parsed.keep_alive {
+        LaunchdKeepAlivePolicy::RestartOnFailureOnly => Ok(()),
+        LaunchdKeepAlivePolicy::AlwaysTrue => Err(
             "launchd plist must NEVER set KeepAlive=true (would relaunch after manual daemon stop)"
                 .to_string(),
-        );
+        ),
+        LaunchdKeepAlivePolicy::UnsupportedOrInvalid(reason) => Err(format!(
+            "launchd plist has invalid KeepAlive.SuccessfulExit=false policy: {reason}"
+        )),
     }
-    if !raw.contains("<key>SuccessfulExit</key>") {
-        return Err("launchd plist is missing KeepAlive.SuccessfulExit=false policy".to_string());
-    }
-    Ok(())
 }
 
 /// Captured output from invoking `launchctl` (real or sandbox/mock).
@@ -791,7 +790,7 @@ impl<R: LaunchctlRunner> ServiceManagerBackend for MacosLaunchdServiceManager<R>
     }
 
     fn inspect_login_item(&self, paths: &RuntimePaths) -> LoginAutostartStatus {
-        probe_login_autostart_readonly(paths)
+        probe_login_autostart_for_platform(paths, TargetPlatform::MacosArm64)
     }
 
     fn plan_install(
@@ -933,7 +932,8 @@ mod tests {
             );
         }
 
-        let status_enabled = probe_login_autostart_readonly(&paths);
+        let status_enabled =
+            probe_login_autostart_for_platform(&paths, TargetPlatform::MacosArm64);
         assert_eq!(status_enabled.state, LoginItemState::Enabled);
         assert!(status_enabled.enabled);
         assert!(status_enabled.restart_on_failure_only);
@@ -963,10 +963,35 @@ mod tests {
             );
         }
 
-        let status_disabled = probe_login_autostart_readonly(&paths);
+        let status_disabled =
+            probe_login_autostart_for_platform(&paths, TargetPlatform::MacosArm64);
         assert_eq!(status_disabled.state, LoginItemState::Disabled);
         assert!(!status_disabled.enabled);
         assert!(status_disabled.restart_on_failure_only);
+
+        // Disabled RunAtLoad paired with an unrelated <true/> key must still report Disabled!
+        let disabled_with_other_true = disabled_plist.replace(
+            "<key>ProcessType</key>\n  <string>Background</string>",
+            "<key>ProcessType</key>\n  <string>Background</string>\n  <key>AbandonProcessGroup</key>\n  <true/>",
+        );
+        validate_launchd_plist(disabled_with_other_true.as_bytes()).unwrap();
+        fs::write(&unit_path, &disabled_with_other_true).unwrap();
+        let status_disabled_other =
+            probe_login_autostart_for_platform(&paths, TargetPlatform::MacosArm64);
+        assert_eq!(status_disabled_other.state, LoginItemState::Disabled);
+        assert!(!status_disabled_other.enabled);
+
+        // Non-boolean RunAtLoad or unrecognizable XML must report Degraded and fail validation.
+        let malformed_run_at_load = disabled_plist.replace(
+            "<key>RunAtLoad</key>\n  <false/>",
+            "<key>RunAtLoad</key>\n  <string>true</string>",
+        );
+        assert!(validate_launchd_plist(malformed_run_at_load.as_bytes()).is_err());
+        fs::write(&unit_path, &malformed_run_at_load).unwrap();
+        let status_degraded =
+            probe_login_autostart_for_platform(&paths, TargetPlatform::MacosArm64);
+        assert_eq!(status_degraded.state, LoginItemState::Degraded);
+        assert!(!status_degraded.enabled);
 
         // Reject unsafe KeepAlive=true plist
         let bad = enabled_plist.replace(
@@ -974,6 +999,13 @@ mod tests {
             "<true/>",
         );
         assert!(validate_launchd_plist(bad.as_bytes()).is_err());
+
+        // Reject KeepAlive.SuccessfulExit=true plist
+        let bad_succ = enabled_plist.replace(
+            "<key>SuccessfulExit</key>\n    <false/>",
+            "<key>SuccessfulExit</key>\n    <true/>",
+        );
+        assert!(validate_launchd_plist(bad_succ.as_bytes()).is_err());
     }
 
     #[test]

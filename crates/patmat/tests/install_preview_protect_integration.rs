@@ -2631,3 +2631,77 @@ fn issue47_uninstall_impact_preview_pause_guard_and_pre_reinstall_queue_gate() {
     assert_eq!(st_doc["data"]["queue_paused_pending_confirm"], true);
     let _ = sb.cmd(&["daemon", "stop"]).output();
 }
+
+#[test]
+fn modified_login_item_is_preserved_across_upgrade_and_uninstall() {
+    let sb = InstallSandbox::new();
+    sb.install_mock_tools();
+    let service_dir = sb.state_dir.join("service");
+
+    // 1. Fresh install creates the platform login service unit and records its digest in manifest.
+    let inst1 = sb
+        .cmd(&["install", "--json"])
+        .env("PATMAT_SERVICE_DIR", &service_dir)
+        .output()
+        .unwrap();
+    assert_eq!(
+        inst1.status.code(),
+        Some(0),
+        "initial install failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&inst1.stdout),
+        String::from_utf8_lossy(&inst1.stderr)
+    );
+
+    let platform = patmat_core::service::TargetPlatform::current()
+        .unwrap_or(patmat_core::service::TargetPlatform::MacosArm64);
+    let unit_fname = Path::new(platform.default_service_unit_rel_path())
+        .file_name()
+        .unwrap();
+    let unit_path = service_dir.join(unit_fname);
+    assert!(
+        unit_path.is_file(),
+        "expected installed login service unit at {}",
+        unit_path.display()
+    );
+
+    // 2. Simulate user customization of the login service unit.
+    let orig = fs::read_to_string(&unit_path).unwrap();
+    let customized = match platform.service_manager_kind() {
+        patmat_core::service::ServiceManagerKind::Launchd => {
+            format!("{orig}\n<!-- user custom comment -->\n")
+        }
+        patmat_core::service::ServiceManagerKind::SystemdUser => {
+            format!("{orig}\n# user custom comment\n")
+        }
+        patmat_core::service::ServiceManagerKind::WindowsLoginItem => {
+            format!("{orig}REM user custom comment\r\n")
+        }
+    };
+    fs::write(&unit_path, &customized).unwrap();
+
+    // 3. Re-running `install` (upgrade) MUST preserve user edits verbatim!
+    let inst2 = sb
+        .cmd(&["install", "--json"])
+        .env("PATMAT_SERVICE_DIR", &service_dir)
+        .output()
+        .unwrap();
+    assert_eq!(inst2.status.code(), Some(0));
+    assert_eq!(
+        fs::read_to_string(&unit_path).unwrap(),
+        customized,
+        "upgrade must preserve user-modified login service unit"
+    );
+
+    // 4. Running `uninstall` MUST ALSO preserve the user-modified login service unit!
+    let un = sb
+        .cmd(&["uninstall", "--json"])
+        .env("PATMAT_SERVICE_DIR", &service_dir)
+        .output()
+        .unwrap();
+    assert_eq!(un.status.code(), Some(0));
+    assert_eq!(
+        fs::read_to_string(&unit_path).unwrap(),
+        customized,
+        "uninstall must preserve user-modified login service unit"
+    );
+}

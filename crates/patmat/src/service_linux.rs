@@ -44,25 +44,7 @@ pub const LEGACY_SYSTEMD_UNIT_NAME: &str = "patmat.service";
 /// Escape an executable path for a double-quoted systemd `ExecStart=` argument.
 /// Rejects empty strings, NUL bytes, newlines, and control characters fail-closed.
 pub fn escape_systemd_exec_arg(raw: &str) -> Result<String, String> {
-    if raw.is_empty() {
-        return Err("systemd ExecStart executable path must not be empty".to_string());
-    }
-    if raw.chars().any(|c| c.is_control()) {
-        return Err(
-            "systemd ExecStart executable path must not contain newlines or control characters"
-                .to_string(),
-        );
-    }
-    let mut out = String::with_capacity(raw.len() + 8);
-    for ch in raw.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '%' => out.push_str("%%"),
-            other => out.push(other),
-        }
-    }
-    Ok(out)
+    patmat_core::service::escape_systemd_exec_arg(raw)
 }
 
 /// Render the canonical, credential-free Linux `systemd --user` unit file (`patmatd.service`).
@@ -208,49 +190,6 @@ pub fn inspect_systemd_unit_readonly(
         };
     }
 
-    // Check companion `default.target.wants/<unit>` symlink passively when present.
-    if let (Some(parent), Some(fname)) = (unit_path.parent(), unit_path.file_name()) {
-        let wants_link = parent.join("default.target.wants").join(fname);
-        if let Ok(wmeta) = fs::symlink_metadata(&wants_link) {
-            if !wmeta.file_type().is_symlink() {
-                return LoginAutostartStatus {
-                    platform,
-                    manager,
-                    state: LoginItemState::Degraded,
-                    enabled: false,
-                    unit_path: Some(unit_str),
-                    restart_on_failure_only: restart_on_failure,
-                    summary: format!(
-                        "systemd wants entry {} is not a symlink",
-                        wants_link.display()
-                    ),
-                    next_step: Some(
-                        "Re-enable via `systemctl --user enable patmatd.service`.".into(),
-                    ),
-                };
-            }
-            let resolved_wants = fs::canonicalize(&wants_link).ok();
-            let resolved_unit = fs::canonicalize(unit_path).ok();
-            if resolved_wants.is_none() || resolved_wants != resolved_unit {
-                return LoginAutostartStatus {
-                    platform,
-                    manager,
-                    state: LoginItemState::Degraded,
-                    enabled: false,
-                    unit_path: Some(unit_str),
-                    restart_on_failure_only: restart_on_failure,
-                    summary: format!(
-                        "systemd wants symlink {} is dangling or points to a different unit",
-                        wants_link.display()
-                    ),
-                    next_step: Some(
-                        "Re-enable via `systemctl --user reenable patmatd.service`.".into(),
-                    ),
-                };
-            }
-        }
-    }
-
     if !restart_on_failure || !has_exec_start {
         return LoginAutostartStatus {
             platform,
@@ -267,8 +206,78 @@ pub fn inspect_systemd_unit_readonly(
         };
     }
 
-    if wanted_login {
-        LoginAutostartStatus {
+    // Check companion `default.target.wants/<unit>` symlink passively: `WantedBy=default.target`
+    // alone is only configuration intent, not evidence that `systemctl --user enable` is active.
+    let expected_wants_link = unit_path
+        .parent()
+        .zip(unit_path.file_name())
+        .map(|(parent, fname)| parent.join("default.target.wants").join(fname));
+    let mut wants_valid = false;
+    if let Some(ref wants_link) = expected_wants_link {
+        match fs::symlink_metadata(wants_link) {
+            Ok(wmeta) => {
+                if !wmeta.file_type().is_symlink() {
+                    return LoginAutostartStatus {
+                        platform,
+                        manager,
+                        state: LoginItemState::Degraded,
+                        enabled: false,
+                        unit_path: Some(unit_str),
+                        restart_on_failure_only: true,
+                        summary: format!(
+                            "systemd wants entry {} is not a symlink",
+                            wants_link.display()
+                        ),
+                        next_step: Some(
+                            "Re-enable via `systemctl --user enable patmatd.service`.".into(),
+                        ),
+                    };
+                }
+                let resolved_wants = fs::canonicalize(wants_link).ok();
+                let resolved_unit = fs::canonicalize(unit_path).ok();
+                if resolved_wants.is_none() || resolved_wants != resolved_unit {
+                    return LoginAutostartStatus {
+                        platform,
+                        manager,
+                        state: LoginItemState::Degraded,
+                        enabled: false,
+                        unit_path: Some(unit_str),
+                        restart_on_failure_only: true,
+                        summary: format!(
+                            "systemd wants symlink {} is dangling or points to a different unit",
+                            wants_link.display()
+                        ),
+                        next_step: Some(
+                            "Re-enable via `systemctl --user reenable patmatd.service`.".into(),
+                        ),
+                    };
+                }
+                wants_valid = true;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return LoginAutostartStatus {
+                    platform,
+                    manager,
+                    state: LoginItemState::Degraded,
+                    enabled: false,
+                    unit_path: Some(unit_str),
+                    restart_on_failure_only: true,
+                    summary: format!(
+                        "cannot inspect systemd wants entry {}: {e}",
+                        wants_link.display()
+                    ),
+                    next_step: Some(format!(
+                        "Check permissions on {} and rerun `patmat doctor --no-start`.",
+                        wants_link.display()
+                    )),
+                };
+            }
+        }
+    }
+
+    match (wanted_login, wants_valid) {
+        (true, true) => LoginAutostartStatus {
             platform,
             manager,
             state: LoginItemState::Enabled,
@@ -276,13 +285,52 @@ pub fn inspect_systemd_unit_readonly(
             unit_path: Some(unit_str),
             restart_on_failure_only: true,
             summary: format!(
-                "systemd user login auto-start enabled ({}; Restart=on-failure, KillMode=process)",
+                "systemd user login auto-start enabled ({}; default.target.wants symlink verified, Restart=on-failure, KillMode=process)",
                 unit_path.display()
             ),
             next_step: None,
-        }
-    } else {
-        LoginAutostartStatus {
+        },
+        (false, true) => LoginAutostartStatus {
+            platform,
+            manager,
+            state: LoginItemState::Degraded,
+            enabled: false,
+            unit_path: Some(unit_str),
+            restart_on_failure_only: true,
+            summary: format!(
+                "systemd user unit {} lacks WantedBy=default.target while enable symlink {} still exists",
+                unit_path.display(),
+                expected_wants_link
+                    .as_deref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "default.target.wants/patmatd.service".to_string())
+            ),
+            next_step: Some(
+                "Run `systemctl --user disable patmatd.service` or rerun `patmat install` to reconcile."
+                    .to_string(),
+            ),
+        },
+        (true, false) => LoginAutostartStatus {
+            platform,
+            manager,
+            state: LoginItemState::Disabled,
+            enabled: false,
+            unit_path: Some(unit_str),
+            restart_on_failure_only: true,
+            summary: format!(
+                "systemd user unit {} declares WantedBy=default.target, but login auto-start is not confirmed enabled (no enable symlink at {})",
+                unit_path.display(),
+                expected_wants_link
+                    .as_deref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "default.target.wants/patmatd.service".to_string())
+            ),
+            next_step: Some(
+                "Run `systemctl --user enable patmatd.service` (or rerun `patmat install`) to enable login auto-start."
+                    .to_string(),
+            ),
+        },
+        (false, false) => LoginAutostartStatus {
             platform,
             manager,
             state: LoginItemState::Disabled,
@@ -297,7 +345,7 @@ pub fn inspect_systemd_unit_readonly(
                 "Run `patmat install` without `--no-login-autostart` to enable login auto-start."
                     .to_string(),
             ),
-        }
+        },
     }
 }
 
@@ -994,19 +1042,57 @@ mod tests {
         assert_eq!(st.state, LoginItemState::Degraded);
         assert!(!st.restart_on_failure_only);
 
-        // Valid unit + dangling `default.target.wants/patmatd.service` -> Degraded.
+        // Valid unit + missing wants symlink -> Disabled (not confirmed enabled).
         let valid = render_systemd_unit("/opt/patmat/bin/patmat-rs", &ServiceUnitPolicy::default())
             .unwrap();
-        fs::write(&unit_path, valid).unwrap();
+        fs::write(&unit_path, &valid).unwrap();
+        let st_no_wants = inspect_systemd_unit_readonly(&unit_path, TargetPlatform::LinuxX64);
+        assert_eq!(st_no_wants.state, LoginItemState::Disabled);
+        assert!(!st_no_wants.enabled);
+        assert!(st_no_wants.summary.contains("not confirmed enabled"));
+
+        // Valid unit + valid wants symlink -> Enabled.
         let wants_dir = dir.path().join("default.target.wants");
         fs::create_dir_all(&wants_dir).unwrap();
-        symlink(
-            "/nonexistent/other.service",
-            wants_dir.join(SYSTEMD_USER_UNIT_NAME),
-        )
-        .unwrap();
+        let wants_link = wants_dir.join(SYSTEMD_USER_UNIT_NAME);
+        symlink("../patmatd.service", &wants_link).unwrap();
+        let st_enabled = inspect_systemd_unit_readonly(&unit_path, TargetPlatform::LinuxX64);
+        assert_eq!(st_enabled.state, LoginItemState::Enabled);
+        assert!(st_enabled.enabled);
+
+        // Removing wants symlink (simulating `systemctl --user disable`) -> back to Disabled!
+        fs::remove_file(&wants_link).unwrap();
+        let st_after_disable = inspect_systemd_unit_readonly(&unit_path, TargetPlatform::LinuxX64);
+        assert_eq!(st_after_disable.state, LoginItemState::Disabled);
+        assert!(!st_after_disable.enabled);
+
+        // Non-symlink regular file in default.target.wants -> Degraded.
+        fs::write(&wants_link, "not a symlink").unwrap();
+        let st_non_symlink = inspect_systemd_unit_readonly(&unit_path, TargetPlatform::LinuxX64);
+        assert_eq!(st_non_symlink.state, LoginItemState::Degraded);
+        assert!(!st_non_symlink.enabled);
+        fs::remove_file(&wants_link).unwrap();
+
+        // Valid unit + dangling `default.target.wants/patmatd.service` -> Degraded.
+        symlink("/nonexistent/other.service", &wants_link).unwrap();
         let st_dangling = inspect_systemd_unit_readonly(&unit_path, TargetPlatform::LinuxArm64);
         assert_eq!(st_dangling.state, LoginItemState::Degraded);
+
+        // On-demand unit (no WantedBy) with lingering wants symlink -> Degraded.
+        fs::remove_file(&wants_link).unwrap();
+        let on_demand = render_systemd_unit(
+            "/opt/patmat/bin/patmat-rs",
+            &ServiceUnitPolicy {
+                run_at_login: false,
+                ..ServiceUnitPolicy::default()
+            },
+        )
+        .unwrap();
+        fs::write(&unit_path, on_demand).unwrap();
+        symlink("../patmatd.service", &wants_link).unwrap();
+        let st_stale_wants = inspect_systemd_unit_readonly(&unit_path, TargetPlatform::LinuxX64);
+        assert_eq!(st_stale_wants.state, LoginItemState::Degraded);
+        assert!(!st_stale_wants.enabled);
     }
 
     #[test]

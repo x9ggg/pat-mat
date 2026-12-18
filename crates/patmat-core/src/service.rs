@@ -283,21 +283,445 @@ impl Default for ServiceUnitPolicy {
     }
 }
 
+/// Escape text safely for XML element content (e.g. Apple LaunchAgent property lists).
+pub fn escape_xml_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Escape an executable path for a double-quoted systemd `ExecStart=` argument.
+/// Rejects empty strings, NUL bytes, newlines, and control characters fail-closed.
+pub fn escape_systemd_exec_arg(raw: &str) -> Result<String, String> {
+    if raw.is_empty() {
+        return Err("systemd ExecStart executable path must not be empty".to_string());
+    }
+    if raw.chars().any(|c| c.is_control()) {
+        return Err(
+            "systemd ExecStart executable path must not contain newlines or control characters"
+                .to_string(),
+        );
+    }
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '%' => out.push_str("%%"),
+            other => out.push(other),
+        }
+    }
+    Ok(out)
+}
+
+/// Reject batch-file control/injection metacharacters in paths embedded into `patmat-daemon.cmd`.
+pub fn validate_windows_cmd_path(path: &str) -> Result<(), String> {
+    if path.trim().is_empty() {
+        return Err("Windows executable or install path must not be empty".to_string());
+    }
+    if let Some(ch) = path.chars().find(|c| {
+        c.is_control() || matches!(c, '"' | '&' | '|' | '<' | '>' | '^' | '%' | '!')
+    }) {
+        return Err(format!(
+            "refusing unsafe character {:?} in Windows startup launcher path '{path}'",
+            ch
+        ));
+    }
+    Ok(())
+}
+
+/// Parsed `KeepAlive` policy extracted from an Apple XML LaunchAgent plist.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LaunchdKeepAlivePolicy {
+    /// `<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>` (safe manual stop).
+    RestartOnFailureOnly,
+    /// `<key>KeepAlive</key><true/>` (unsafe: would relaunch immediately after manual stop).
+    AlwaysTrue,
+    /// Missing, non-dict, or invalid `SuccessfulExit` boolean.
+    UnsupportedOrInvalid(String),
+}
+
+/// Structured fields extracted by strict bounded parsing of a macOS LaunchAgent XML plist.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedLaunchdPlist {
+    pub has_version_1_0: bool,
+    pub label: Option<String>,
+    pub program_arguments: Option<Vec<String>>,
+    pub run_at_load: Option<bool>,
+    pub run_at_load_malformed: bool,
+    pub keep_alive: LaunchdKeepAlivePolicy,
+}
+
+const MAX_PLIST_BYTES: usize = 256 * 1024;
+const MAX_PLIST_DEPTH: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PlistValue {
+    Bool(bool),
+    String(String),
+    Scalar,
+    Array(Vec<PlistValue>),
+    Dict(Vec<(String, PlistValue)>),
+}
+
+struct PlistParser<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> PlistParser<'a> {
+    fn new(raw: &'a str) -> Self {
+        let stripped = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+        Self {
+            src: stripped,
+            pos: 0,
+        }
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.src[self.pos..]
+    }
+
+    fn skip_ws_and_comments(&mut self) -> Result<(), String> {
+        loop {
+            let r = self.rest();
+            let trimmed_len = r.len() - r.trim_start().len();
+            self.pos += trimmed_len;
+            if self.rest().starts_with("<!--") {
+                let after_open = &self.rest()[4..];
+                let Some(end_idx) = after_open.find("-->") else {
+                    return Err("unterminated XML comment in plist".to_string());
+                };
+                self.pos += 4 + end_idx + 3;
+                continue;
+            }
+            break;
+        }
+        Ok(())
+    }
+
+    fn skip_prolog(&mut self) -> Result<(), String> {
+        loop {
+            self.skip_ws_and_comments()?;
+            if self.rest().starts_with("<?") {
+                let after = &self.rest()[2..];
+                let Some(end_idx) = after.find("?>") else {
+                    return Err("unterminated XML processing instruction in plist".to_string());
+                };
+                self.pos += 2 + end_idx + 2;
+                continue;
+            }
+            if self.rest().starts_with("<!DOCTYPE") {
+                let after = &self.rest()[9..];
+                let Some(end_idx) = after.find('>') else {
+                    return Err("unterminated XML DOCTYPE declaration in plist".to_string());
+                };
+                self.pos += 9 + end_idx + 1;
+                continue;
+            }
+            break;
+        }
+        Ok(())
+    }
+
+    fn read_tag(&mut self) -> Result<&'a str, String> {
+        self.skip_ws_and_comments()?;
+        if !self.rest().starts_with('<') {
+            return Err("expected XML tag '<' in plist".to_string());
+        }
+        let after = &self.rest()[1..];
+        let Some(end_idx) = after.find('>') else {
+            return Err("unterminated XML tag in plist".to_string());
+        };
+        let inside = &after[..end_idx];
+        if inside.contains('<') {
+            return Err("malformed nested '<' inside XML tag in plist".to_string());
+        }
+        self.pos += 1 + end_idx + 1;
+        Ok(inside.trim())
+    }
+
+    fn read_text_until_close(&mut self, expected_close: &str) -> Result<String, String> {
+        let close_tag = format!("</{expected_close}>");
+        let Some(end_idx) = self.rest().find(&close_tag) else {
+            return Err(format!("missing closing tag {close_tag} in plist"));
+        };
+        let raw_text = &self.rest()[..end_idx];
+        if raw_text.contains('<') || raw_text.contains('>') {
+            return Err(format!(
+                "unexpected markup inside <{expected_close}> element in plist"
+            ));
+        }
+        self.pos += end_idx + close_tag.len();
+        unescape_xml_text(raw_text)
+    }
+
+    fn parse_dict(&mut self, depth: usize) -> Result<Vec<(String, PlistValue)>, String> {
+        if depth > MAX_PLIST_DEPTH {
+            return Err("plist nesting exceeds maximum depth".to_string());
+        }
+        let mut entries: Vec<(String, PlistValue)> = Vec::new();
+        loop {
+            let tag = self.read_tag()?;
+            if tag == "/dict" {
+                return Ok(entries);
+            }
+            if tag != "key" {
+                return Err(format!(
+                    "expected <key> or </dict> inside plist <dict>, found <{tag}>"
+                ));
+            }
+            let key = self.read_text_until_close("key")?;
+            if entries.iter().any(|(k, _)| k == &key) {
+                return Err(format!("duplicate key '{key}' in plist <dict>"));
+            }
+            let val = self.parse_value(depth + 1)?;
+            entries.push((key, val));
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<Vec<PlistValue>, String> {
+        if depth > MAX_PLIST_DEPTH {
+            return Err("plist nesting exceeds maximum depth".to_string());
+        }
+        let mut items = Vec::new();
+        loop {
+            self.skip_ws_and_comments()?;
+            if self.rest().starts_with("</array>") {
+                self.pos += "</array>".len();
+                return Ok(items);
+            }
+            items.push(self.parse_value(depth + 1)?);
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<PlistValue, String> {
+        if depth > MAX_PLIST_DEPTH {
+            return Err("plist nesting exceeds maximum depth".to_string());
+        }
+        let tag = self.read_tag()?;
+        match tag {
+            "true/" | "true /" => Ok(PlistValue::Bool(true)),
+            "false/" | "false /" => Ok(PlistValue::Bool(false)),
+            "string/" | "string /" => Ok(PlistValue::String(String::new())),
+            "string" => Ok(PlistValue::String(self.read_text_until_close("string")?)),
+            "integer" | "real" | "date" | "data" => {
+                let _ = self.read_text_until_close(tag)?;
+                Ok(PlistValue::Scalar)
+            }
+            "integer/" | "integer /" | "real/" | "real /" | "date/" | "date /" | "data/"
+            | "data /" => Ok(PlistValue::Scalar),
+            "array/" | "array /" => Ok(PlistValue::Array(Vec::new())),
+            "array" => Ok(PlistValue::Array(self.parse_array(depth + 1)?)),
+            "dict/" | "dict /" => Ok(PlistValue::Dict(Vec::new())),
+            "dict" => Ok(PlistValue::Dict(self.parse_dict(depth + 1)?)),
+            other => Err(format!("unsupported or malformed plist value tag <{other}>")),
+        }
+    }
+}
+
+fn unescape_xml_text(raw: &str) -> Result<String, String> {
+    if !raw.contains('&') {
+        return Ok(raw.to_string());
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let Some(semi) = after.find(';') else {
+            return Err("unterminated XML entity in plist text".to_string());
+        };
+        let entity = &after[..semi];
+        match entity {
+            "amp" => out.push('&'),
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "quot" => out.push('"'),
+            "apos" => out.push('\''),
+            _ => {
+                if let Some(num) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X")) {
+                    let cp = u32::from_str_radix(num, 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                        .ok_or_else(|| format!("invalid XML hex entity '&{entity};'"))?;
+                    out.push(cp);
+                } else if let Some(num) = entity.strip_prefix('#') {
+                    let cp = num
+                        .parse::<u32>()
+                        .ok()
+                        .and_then(char::from_u32)
+                        .ok_or_else(|| format!("invalid XML numeric entity '&{entity};'"))?;
+                    out.push(cp);
+                } else {
+                    return Err(format!("unsupported XML entity '&{entity};' in plist"));
+                }
+            }
+        }
+        rest = &after[semi + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// Strictly parse the top-level `<dict>` of an Apple XML LaunchAgent plist without pulling in an
+/// external XML dependency. Rejects unrecognizable structure, non-boolean `RunAtLoad`, and
+/// malformed/truncated XML so passive diagnostics report `Degraded` rather than guessing.
+pub fn parse_launchd_plist_policy(raw: &str) -> Result<ParsedLaunchdPlist, String> {
+    if raw.len() > MAX_PLIST_BYTES {
+        return Err(format!(
+            "launchd plist exceeds maximum size ({MAX_PLIST_BYTES} bytes)"
+        ));
+    }
+    let mut parser = PlistParser::new(raw);
+    parser.skip_prolog()?;
+    let root_tag = parser.read_tag()?;
+    let has_version_1_0 = match root_tag {
+        "plist" => false,
+        other => {
+            if !other.starts_with("plist")
+                || !other
+                    .as_bytes()
+                    .get(5)
+                    .is_some_and(|b| b.is_ascii_whitespace())
+            {
+                return Err(format!(
+                    "launchd plist root tag must be <plist>, found <{other}>"
+                ));
+            }
+            let attrs = other[5..].trim();
+            attrs == "version=\"1.0\"" || attrs == "version='1.0'"
+        }
+    };
+
+    let dict_tag = parser.read_tag()?;
+    let entries = match dict_tag {
+        "dict" => parser.parse_dict(0)?,
+        "dict/" | "dict /" => Vec::new(),
+        other => {
+            return Err(format!(
+                "launchd plist root must contain a top-level <dict>, found <{other}>"
+            ));
+        }
+    };
+
+    let close_plist = parser.read_tag()?;
+    if close_plist != "/plist" {
+        return Err(format!(
+            "expected closing </plist> tag, found <{close_plist}>"
+        ));
+    }
+    parser.skip_ws_and_comments()?;
+    if !parser.rest().is_empty() {
+        return Err("unexpected trailing content after </plist>".to_string());
+    }
+
+    let find_key = |name: &str| -> Option<&PlistValue> {
+        entries.iter().find(|(k, _)| k == name).map(|(_, v)| v)
+    };
+
+    let label = match find_key("Label") {
+        Some(PlistValue::String(s)) => Some(s.clone()),
+        _ => None,
+    };
+
+    let program_arguments = match find_key("ProgramArguments") {
+        Some(PlistValue::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            let mut all_strings = true;
+            for item in items {
+                if let PlistValue::String(s) = item {
+                    out.push(s.clone());
+                } else {
+                    all_strings = false;
+                    break;
+                }
+            }
+            all_strings.then_some(out)
+        }
+        _ => None,
+    };
+
+    let (run_at_load, run_at_load_malformed) = match find_key("RunAtLoad") {
+        Some(PlistValue::Bool(b)) => (Some(*b), false),
+        Some(_) => (None, true),
+        None => (None, false),
+    };
+
+    let keep_alive = match find_key("KeepAlive") {
+        Some(PlistValue::Bool(true)) => LaunchdKeepAlivePolicy::AlwaysTrue,
+        Some(PlistValue::Bool(false)) => LaunchdKeepAlivePolicy::UnsupportedOrInvalid(
+            "KeepAlive is false instead of SuccessfulExit=false".to_string(),
+        ),
+        Some(PlistValue::Dict(ka_entries)) => {
+            match ka_entries
+                .iter()
+                .find(|(k, _)| k == "SuccessfulExit")
+                .map(|(_, v)| v)
+            {
+                Some(PlistValue::Bool(false)) => LaunchdKeepAlivePolicy::RestartOnFailureOnly,
+                Some(PlistValue::Bool(true)) => LaunchdKeepAlivePolicy::UnsupportedOrInvalid(
+                    "KeepAlive.SuccessfulExit must be <false/>, found <true/>".to_string(),
+                ),
+                Some(_) => LaunchdKeepAlivePolicy::UnsupportedOrInvalid(
+                    "KeepAlive.SuccessfulExit is not a boolean".to_string(),
+                ),
+                None => LaunchdKeepAlivePolicy::UnsupportedOrInvalid(
+                    "KeepAlive dict is missing SuccessfulExit=false".to_string(),
+                ),
+            }
+        }
+        Some(_) => LaunchdKeepAlivePolicy::UnsupportedOrInvalid(
+            "KeepAlive has unsupported value type".to_string(),
+        ),
+        None => LaunchdKeepAlivePolicy::UnsupportedOrInvalid("KeepAlive key is missing".to_string()),
+    };
+
+    Ok(ParsedLaunchdPlist {
+        has_version_1_0,
+        label,
+        program_arguments,
+        run_at_load,
+        run_at_load_malformed,
+        keep_alive,
+    })
+}
+
 impl ServiceUnitPolicy {
-    /// Render a deterministic, credential-free preview of the target platform's service unit
-    /// configuration for `install --dry-run` and platform registration tickets (#49/#50/#51).
-    pub fn render_unit_preview(&self, platform: TargetPlatform, executable_path: &str) -> String {
+    /// Fallible, escaping-enforced renderer shared with platform renderers so invalid paths can
+    /// never inject XML, systemd directives, or Windows batch metacharacters into unit previews.
+    pub fn try_render_unit_preview(
+        &self,
+        platform: TargetPlatform,
+        executable_path: &str,
+    ) -> Result<String, String> {
         match platform.service_manager_kind() {
             ServiceManagerKind::Launchd => {
+                if executable_path.is_empty() || executable_path.chars().any(|c| c.is_control()) {
+                    return Err(
+                        "launchd ProgramArguments executable path must be non-empty and contain no control characters"
+                            .to_string(),
+                    );
+                }
+                let exe_escaped = escape_xml_text(executable_path);
                 let run_at_load = if self.run_at_login { "true" } else { "false" };
-                format!(
+                Ok(format!(
                     r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0">
 <dict>
   <key>Label</key><string>com.patmat.daemon</string>
   <key>ProgramArguments</key>
   <array>
-    <string>{executable_path}</string>
+    <string>{exe_escaped}</string>
     <string>daemon</string>
     <string>run</string>
     <string>--login-autostart</string>
@@ -309,22 +733,64 @@ impl ServiceUnitPolicy {
   </dict>
 </dict>
 </plist>"#
-                )
+                ))
             }
             ServiceManagerKind::SystemdUser => {
+                let exe_escaped = escape_systemd_exec_arg(executable_path)?;
                 let wanted = if self.run_at_login {
                     "\n[Install]\nWantedBy=default.target"
                 } else {
                     ""
                 };
-                format!(
-                    "[Unit]\nDescription=patmat per-user resident collaboration daemon\nAfter=default.target\n\n[Service]\nType=simple\nExecStart=\"{executable_path}\" daemon run --login-autostart\nRestart=on-failure\nRestartSec=2\nSuccessExitStatus=0\nUMask=0077\nKillMode=process\nTimeoutStopSec=65{wanted}"
-                )
+                Ok(format!(
+                    "[Unit]\nDescription=patmat per-user resident collaboration daemon\nAfter=default.target\n\n[Service]\nType=simple\nExecStart=\"{exe_escaped}\" daemon run --login-autostart\nRestart=on-failure\nRestartSec=2\nSuccessExitStatus=0\nUMask=0077\nKillMode=process\nTimeoutStopSec=65{wanted}"
+                ))
             }
             ServiceManagerKind::WindowsLoginItem => {
-                format!(
-                    "@echo off\r\nREM patmat per-user daemon login item (exits 0 on manual stop; no crash-loop override)\r\nstart \"\" /B \"{executable_path}\" daemon run --login-autostart\r\n"
-                )
+                validate_windows_cmd_path(executable_path)?;
+                if self.run_at_login {
+                    Ok(format!(
+                        "@echo off\r\nREM patmat per-user daemon login item (exits 0 on manual stop; no crash-loop override)\r\nstart \"\" /B \"{executable_path}\" daemon run --login-autostart\r\n"
+                    ))
+                } else {
+                    Ok(
+                        "@echo off\r\nREM patmat-login-autostart: disabled\r\nREM Login auto-start disabled (--no-login-autostart); daemon starts on demand.\r\n"
+                            .to_string(),
+                    )
+                }
+            }
+        }
+    }
+
+    /// Render a deterministic, credential-free preview of the target platform's service unit
+    /// configuration for `install --dry-run` and platform registration tickets (#49/#50/#51).
+    ///
+    /// Invalid executable paths (control characters, Windows cmd metacharacters) are never
+    /// embedded unescaped into preview output.
+    pub fn render_unit_preview(&self, platform: TargetPlatform, executable_path: &str) -> String {
+        match self.try_render_unit_preview(platform, executable_path) {
+            Ok(rendered) => rendered,
+            Err(reason) => {
+                let safe_reason: String = reason
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(200)
+                    .collect();
+                match platform.service_manager_kind() {
+                    ServiceManagerKind::Launchd => {
+                        format!(
+                            "<!-- invalid launchd executable path rejected: {} -->",
+                            escape_xml_text(&safe_reason)
+                        )
+                    }
+                    ServiceManagerKind::SystemdUser => {
+                        format!("# invalid systemd ExecStart path rejected: {safe_reason}")
+                    }
+                    ServiceManagerKind::WindowsLoginItem => {
+                        "@echo off\r\nREM invalid Windows startup launcher path rejected\r\n"
+                            .to_string()
+                    }
+                }
             }
         }
     }
@@ -890,6 +1356,128 @@ mod tests {
         let win = policy
             .render_unit_preview(TargetPlatform::WindowsX64, "C:\\patmat\\bin\\patmat-rs.exe");
         assert!(win.contains("--login-autostart"));
+    }
+
+    #[test]
+    fn service_unit_preview_escapes_xml_systemd_and_validates_windows_cmd_paths() {
+        let policy = ServiceUnitPolicy::default();
+
+        // Launchd XML escaping (& < > " ')
+        let plist = policy.render_unit_preview(
+            TargetPlatform::MacosArm64,
+            "/opt/a&b/<c>\"d\"/'e'/patmat-rs",
+        );
+        assert!(plist.contains("/opt/a&amp;b/&lt;c&gt;&quot;d&quot;/&apos;e&apos;/patmat-rs"));
+        let parsed = parse_launchd_plist_policy(&plist).unwrap();
+        assert_eq!(parsed.label.as_deref(), Some("com.patmat.daemon"));
+        assert_eq!(parsed.run_at_load, Some(true));
+        assert_eq!(parsed.keep_alive, LaunchdKeepAlivePolicy::RestartOnFailureOnly);
+        assert_eq!(
+            parsed.program_arguments.as_deref(),
+            Some(
+                &[
+                    "/opt/a&b/<c>\"d\"/'e'/patmat-rs".to_string(),
+                    "daemon".to_string(),
+                    "run".to_string(),
+                    "--login-autostart".to_string(),
+                ][..]
+            )
+        );
+        assert!(
+            policy
+                .try_render_unit_preview(TargetPlatform::MacosArm64, "/opt/bin\n<true/>")
+                .is_err()
+        );
+
+        // Systemd ExecStart quoting, backslash, and specifier (%) escaping + newline rejection
+        let sd = policy.render_unit_preview(
+            TargetPlatform::LinuxX64,
+            r#"/opt/100%/"quoted"\bin/patmat-rs"#,
+        );
+        assert!(sd.contains(r#"ExecStart="/opt/100%%/\"quoted\"\\bin/patmat-rs" daemon run --login-autostart"#));
+        assert!(
+            policy
+                .try_render_unit_preview(TargetPlatform::LinuxX64, "/opt/bin/patmat-rs\nRestart=always")
+                .is_err()
+        );
+        let rejected_sd = policy
+            .render_unit_preview(TargetPlatform::LinuxX64, "/opt/bin/patmat-rs\nRestart=always");
+        assert!(!rejected_sd.contains("ExecStart="));
+        assert!(!rejected_sd.contains("\nRestart=always"));
+
+        // Windows cmd path metacharacter rejection + disabled preview
+        for unsafe_path in [
+            r"C:\patmat&calc\patmat-rs.exe",
+            r"C:\patmat|evil\patmat-rs.exe",
+            r"C:\patmat%TEMP%\patmat-rs.exe",
+            "C:\\patmat\r\ncalc.exe",
+        ] {
+            assert!(
+                policy
+                    .try_render_unit_preview(TargetPlatform::WindowsX64, unsafe_path)
+                    .is_err(),
+                "expected rejection for {unsafe_path:?}"
+            );
+            let rejected = policy.render_unit_preview(TargetPlatform::WindowsX64, unsafe_path);
+            assert!(!rejected.contains("start \"\" /B"));
+        }
+        let disabled_win = ServiceUnitPolicy {
+            run_at_login: false,
+            ..ServiceUnitPolicy::default()
+        }
+        .render_unit_preview(TargetPlatform::WindowsX64, r"C:\patmat\bin\patmat-rs.exe");
+        assert!(disabled_win.contains("patmat-login-autostart: disabled"));
+        assert!(!disabled_win.contains("start \"\" /B"));
+    }
+
+    #[test]
+    fn launchd_plist_parser_binds_run_at_load_and_rejects_ambiguous_or_malformed_xml() {
+        // RunAtLoad=false paired with an unrelated <true/> MUST parse as run_at_load=Some(false).
+        let disabled_with_other_true = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.patmat.daemon</string>
+  <key>AbandonProcessGroup</key>
+  <true/>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+</dict>
+</plist>"#;
+        let parsed = parse_launchd_plist_policy(disabled_with_other_true).unwrap();
+        assert_eq!(parsed.run_at_load, Some(false));
+        assert!(!parsed.run_at_load_malformed);
+        assert_eq!(parsed.keep_alive, LaunchdKeepAlivePolicy::RestartOnFailureOnly);
+
+        // Non-boolean RunAtLoad -> malformed.
+        let bad_run_at_load = r#"<plist version="1.0"><dict>
+          <key>Label</key><string>com.patmat.daemon</string>
+          <key>RunAtLoad</key><string>true</string>
+          <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+        </dict></plist>"#;
+        let parsed_bad = parse_launchd_plist_policy(bad_run_at_load).unwrap();
+        assert_eq!(parsed_bad.run_at_load, None);
+        assert!(parsed_bad.run_at_load_malformed);
+
+        // KeepAlive.SuccessfulExit=true -> NOT RestartOnFailureOnly.
+        let bad_keepalive = r#"<plist version="1.0"><dict>
+          <key>Label</key><string>com.patmat.daemon</string>
+          <key>RunAtLoad</key><true/>
+          <key>KeepAlive</key><dict><key>SuccessfulExit</key><true/></dict>
+        </dict></plist>"#;
+        let parsed_ka = parse_launchd_plist_policy(bad_keepalive).unwrap();
+        assert!(matches!(
+            parsed_ka.keep_alive,
+            LaunchdKeepAlivePolicy::UnsupportedOrInvalid(_)
+        ));
+
+        // Truncated / malformed XML -> Err.
+        assert!(parse_launchd_plist_policy("<plist><dict><key>RunAtLoad</key><true/>").is_err());
+        assert!(parse_launchd_plist_policy("not xml at all").is_err());
     }
 
     #[test]

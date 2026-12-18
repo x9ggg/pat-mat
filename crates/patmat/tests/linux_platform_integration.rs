@@ -918,6 +918,22 @@ fn linux_systemd_service_policy_lifecycle_passive_status_restart_and_queue_gate(
         }
         .render_unit_preview(platform, "/home/dev/.local/bin/patmat-rs");
         assert!(!no_autostart.contains("WantedBy=default.target"));
+
+        // Escaping parity: systemd preview escapes `\`, `"`, `%` and rejects control chars.
+        let escaped = ServiceUnitPolicy::default()
+            .render_unit_preview(platform, r#"/home/100%/"quoted"\bin/patmat-rs"#);
+        assert!(escaped.contains(
+            r#"ExecStart="/home/100%%/\"quoted\"\\bin/patmat-rs" daemon run --login-autostart"#
+        ));
+        assert!(
+            ServiceUnitPolicy::default()
+                .try_render_unit_preview(platform, "/home/dev/bin/patmat-rs\nRestart=always")
+                .is_err()
+        );
+        let rejected = ServiceUnitPolicy::default()
+            .render_unit_preview(platform, "/home/dev/bin/patmat-rs\nRestart=always");
+        assert!(!rejected.contains("ExecStart="));
+        assert!(!rejected.contains("\nRestart=always"));
     }
 
     // 2. Passive zero-wake checks on absent runtime/state dirs MUST create ZERO files/dirs.

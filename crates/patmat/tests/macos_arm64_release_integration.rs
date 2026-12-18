@@ -1217,6 +1217,25 @@ fn ac1_macos_arm64_bundle_launchd_login_autostart_manual_stop_single_instance_an
     assert_eq!(st_disabled_doc["data"]["login_item"]["manager"], "launchd");
     assert_eq!(st_disabled_doc["data"]["login_item"]["state"], "disabled");
 
+    // Disabled RunAtLoad paired with an unrelated `<true/>` key must STILL report `disabled`,
+    // and unrecognizable plist XML must report `degraded`.
+    let disabled_with_extra_true = disabled_xml.replace(
+        "<key>ProcessType</key>\n  <string>Background</string>",
+        "<key>ProcessType</key>\n  <string>Background</string>\n  <key>AbandonProcessGroup</key>\n  <true/>",
+    );
+    fs::write(&plist_path, &disabled_with_extra_true).unwrap();
+    let st_disabled_extra = parse_json_stdout(&sb.run_installed(&["daemon", "status", "--json"], &[], None));
+    assert_eq!(st_disabled_extra["data"]["login_item"]["state"], "disabled");
+    assert_eq!(st_disabled_extra["data"]["login_item"]["enabled"], false);
+
+    fs::write(&plist_path, "<plist version=\"1.0\"><dict><key>Label</key><string>broken").unwrap();
+    let st_corrupt = parse_json_stdout(&sb.run_installed(&["daemon", "status", "--json"], &[], None));
+    assert_eq!(st_corrupt["data"]["login_item"]["state"], "degraded");
+    assert_eq!(st_corrupt["data"]["login_item"]["enabled"], false);
+
+    // Restore original unmodified disabled plist before re-enabling via `install`.
+    fs::write(&plist_path, &disabled_xml).unwrap();
+
     // Re-enable login autostart
     sb.clear_launchctl_log();
     let reenable_out = sb.run_installed(&["install"], &[], None);
