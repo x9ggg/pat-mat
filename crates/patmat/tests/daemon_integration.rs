@@ -3068,3 +3068,972 @@ fn fix16_http_16_cap_isolates_capacity_while_direct_ipc_succeeds() {
         "HTTP requests must recover to 200 OK after saturated connections disconnect and drop RAII permits"
     );
 }
+
+fn fix15_now_utc_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+fn fix15_wait_for_file(path: &Path, timeout: std::time::Duration) -> Option<String> {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if let Ok(raw) = fs::read_to_string(path) {
+            return Some(raw.trim().to_string());
+        }
+        thread::sleep(std::time::Duration::from_millis(15));
+    }
+    None
+}
+
+fn fix15_is_daemon_lock_held(state_dir: &Path) -> bool {
+    use std::os::unix::io::AsRawFd;
+    let lock_path = state_dir.join("daemon.lock");
+    let Ok(file) = fs::OpenOptions::new().read(true).write(true).open(&lock_path) else {
+        return false;
+    };
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        false
+    } else {
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK)
+    }
+}
+
+fn fix15_spawn_daemon_stop_thread(
+    sb: &Sandbox,
+) -> (
+    Arc<std::sync::atomic::AtomicBool>,
+    thread::JoinHandle<std::process::Output>,
+) {
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_t = Arc::clone(&done);
+    let bin = sb.patmat_bin();
+    let path_env = sb.path_env();
+    let home = sb.home_dir.clone();
+    let mock_state = sb.mock_state.clone();
+    let state_dir = sb.state_dir.clone();
+    let sock = sb.socket_path.clone();
+    let handle = thread::spawn(move || {
+        let mut c = Command::new(bin);
+        c.args(["daemon", "stop", "--json"]);
+        c.env_clear();
+        c.env("PATH", path_env);
+        c.env("HOME", home);
+        c.env("MOCK_STATE", mock_state);
+        c.env("PATMAT_TEST_MODE", "1");
+        c.env("PATMAT_STATE_DIR", state_dir);
+        c.env("PATMAT_SOCKET", sock);
+        let out = c.output().unwrap();
+        done_t.store(true, std::sync::atomic::Ordering::SeqCst);
+        out
+    });
+    (done, handle)
+}
+
+fn fix15_write_codex_rollout(
+    home_dir: &Path,
+    filename: &str,
+    sid: &str,
+    cwd: &str,
+    turn_id: &str,
+    marker: &str,
+    final_answer: &str,
+) -> PathBuf {
+    let dir = home_dir.join(".codex/sessions/2026/12/18");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(filename);
+    let lines = [
+        json!({
+            "timestamp": "2026-12-18T00:00:00.000Z",
+            "type": "session_meta",
+            "payload": {
+                "id": sid,
+                "timestamp": "2026-12-18T00:00:00.000Z",
+                "cwd": cwd,
+                "originator": "codex_cli_rs",
+                "cli_version": "0.100.0"
+            }
+        }),
+        json!({
+            "timestamp": "2026-12-18T00:01:00.000Z",
+            "type": "event_msg",
+            "payload": { "type": "task_started", "turn_id": turn_id }
+        }),
+        json!({
+            "timestamp": "2026-12-18T00:01:01.000Z",
+            "type": "event_msg",
+            "payload": { "type": "user_message", "message": format!("{marker} please complete") }
+        }),
+        json!({
+            "timestamp": "2026-12-18T00:01:05.000Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "assistant",
+                "phase": "final_answer",
+                "content": [{ "type": "output_text", "text": final_answer }]
+            }
+        }),
+        json!({
+            "timestamp": "2026-12-18T00:01:06.000Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "task_complete",
+                "turn_id": turn_id,
+                "last_agent_message": final_answer
+            }
+        }),
+    ];
+    let mut content = String::new();
+    for line in &lines {
+        content.push_str(&line.to_string());
+        content.push('\n');
+    }
+    fs::write(&path, content).unwrap();
+    path
+}
+
+fn fix15_install_stallable_mock_herdr(sb: &Sandbox) {
+    let script = r#"#!/usr/bin/env bash
+set -euo pipefail
+state=${MOCK_STATE:?}
+printf '%s\n' "$*" >>"$state/herdr.log"
+
+case "${1:-}" in
+  --version)
+    printf 'herdr 0.9.5-mock\n'
+    ;;
+  session)
+    if [ "${2:-}" = list ] && [ -f "$state/sessions.json" ]; then
+      cat "$state/sessions.json"
+    fi
+    ;;
+  agent)
+    sub=${2:-}; shift 2
+    case "$sub" in
+      list)
+        cat "$state/agents.json"
+        ;;
+      get)
+        target=$1
+        out=$(jq -c --arg t "$target" '[.result.agents[] | select(.pane_id == $t or .name == $t)][0] // empty | {result:{agent:.}}' "$state/agents.json")
+        if [ -z "$out" ]; then
+          printf '{"error":{"code":"not_found","message":"no agent %s"}}\n' "$target" >&2
+          exit 1
+        fi
+        printf '%s\n' "$out"
+        ;;
+      prompt)
+        target=$1 text=$2
+        if [ -f "$state/prompt_stall.flag" ]; then
+          printf '{"error":{"code":"agent_prompt_stalled","message":"simulated stalled ack"}}\n' >&2
+          exit 1
+        fi
+        pane=$(jq -r --arg t "$target" '[.result.agents[] | select(.pane_id == $t or .name == $t)][0].pane_id // $t' "$state/agents.json")
+        jq -cn --arg pane "$pane" --arg text "$text" '{pane: $pane, text: $text}' >>"$state/deliveries"
+        tmp=$(mktemp)
+        jq --arg p "$pane" '.result.agents |= map(if .pane_id == $p then .state_change_seq = ((.state_change_seq // 0) + 1) | .agent_status = "working" else . end)' "$state/agents.json" >"$tmp"
+        mv "$tmp" "$state/agents.json"
+        printf '{"result":{"ok":true,"agent_status":"working"}}\n'
+        ;;
+      read)
+        target=$1; shift
+        if [ -f "$state/screen_${target}" ]; then
+          cat "$state/screen_${target}"
+        else
+          printf '› \n'
+        fi
+        ;;
+    esac
+    ;;
+  pane)
+    sub=${2:-}; shift 2
+    case "$sub" in
+      get)
+        printf '{"result":{"pane":{"pane_id":"%s","workspace_id":"ws1"}}}\n' "$1"
+        ;;
+      close)
+        pane=$1
+        tmp=$(mktemp)
+        jq --arg p "$pane" '.result.agents |= map(select(.pane_id != $p))' "$state/agents.json" >"$tmp"
+        mv "$tmp" "$state/agents.json"
+        printf '{"result":{"ok":true}}\n'
+        ;;
+    esac
+    ;;
+  tab)
+    sub=${2:-}; shift 2
+    case "$sub" in
+      get)
+        printf '{"result":{"tab":{"tab_id":"%s","pane_count":1}}}\n' "$1"
+        ;;
+      close)
+        tab=$1
+        tmp=$(mktemp)
+        jq --arg t "$tab" '.result.agents |= map(select(.tab_id != $t))' "$state/agents.json" >"$tmp"
+        mv "$tmp" "$state/agents.json"
+        printf '{"result":{"ok":true}}\n'
+        ;;
+    esac
+    ;;
+esac
+"#;
+    write_exec(&sb.bin_dir.join("herdr"), script);
+}
+
+#[test]
+fn fix15_daemon_stop_drains_admitted_auto_result_and_blocks_new_mutations() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let sb = Sandbox::new();
+    install_issue48_rich_mock_herdr(&sb);
+    let sid_a = "11111111-2222-3333-4444-555555555551";
+    let sid_b = "11111111-2222-3333-4444-555555555552";
+    fs::write(
+        sb.mock_state.join("agents.json"),
+        json!({
+            "result": {
+                "agents": [
+                    {
+                        "pane_id": "w1:p1",
+                        "name": "web",
+                        "agent": "claude",
+                        "agent_status": "idle",
+                        "cwd": "/tmp/web",
+                        "tab_id": "t1",
+                        "terminal_id": "term_p1",
+                        "state_change_seq": 1,
+                        "agent_session": {"agent": "claude", "source": "herdr:claude", "kind": "id", "value": "sess-web"},
+                        "tokens": {"name": "web"}
+                    },
+                    {
+                        "pane_id": "w1:p2",
+                        "name": "c1",
+                        "agent": "codex",
+                        "agent_status": "idle",
+                        "cwd": "/tmp/c1",
+                        "tab_id": "t2",
+                        "terminal_id": "term_p2",
+                        "state_change_seq": 1,
+                        "agent_session": {"agent": "codex", "source": "herdr:codex", "kind": "id", "value": sid_a},
+                        "tokens": {"name": "c1"}
+                    },
+                    {
+                        "pane_id": "w1:p3",
+                        "name": "c2",
+                        "agent": "codex",
+                        "agent_status": "idle",
+                        "cwd": "/tmp/c2",
+                        "tab_id": "t3",
+                        "terminal_id": "term_p3",
+                        "state_change_seq": 1,
+                        "agent_session": {"agent": "codex", "source": "herdr:codex", "kind": "id", "value": sid_b},
+                        "tokens": {"name": "c2"}
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Bootstrap SQLite workspace session & instances cleanly via `who`, then stop daemon.
+    let p1_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+    assert!(
+        sb.cmd(&["daemon", "start", "--json"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(run_with_optional_stdin(&sb, &["who", "--json"], &p1_env, None).status.success());
+    assert!(
+        sb.cmd(&["daemon", "stop", "--json"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    // Seed two open `auto_result` tasks (A then B by `created_at ASC`) and matching completed
+    // Codex transcripts on disk while the daemon is stopped.
+    let now_ms = fix15_now_utc_ms();
+    let ask_a = "ask-fix15-auto-a";
+    let ask_b = "ask-fix15-auto-b";
+    let marker_a = format!("[pat&mat send {ask_a}]");
+    let marker_b = format!("[pat&mat send {ask_b}]");
+    let path_a = fix15_write_codex_rollout(
+        &sb.home_dir,
+        "rollout-fix15-a.jsonl",
+        sid_a,
+        "/tmp/c1",
+        "turn_fix15_a",
+        &marker_a,
+        "VERIFIED_FIX15_ANSWER_A",
+    );
+    let path_b = fix15_write_codex_rollout(
+        &sb.home_dir,
+        "rollout-fix15-b.jsonl",
+        sid_b,
+        "/tmp/c2",
+        "turn_fix15_b",
+        &marker_b,
+        "VERIFIED_FIX15_ANSWER_B",
+    );
+
+    {
+        let store = patmat_store::Store::open(&sb.state_dir, now_ms).unwrap();
+        let conn = store.connection();
+        let (sess_id, inst_a): (String, String) = conn
+            .query_row(
+                "SELECT session_id, instance_id FROM instances WHERE pane_id = 'w1:p2' AND ended_at IS NULL",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let inst_b: String = conn
+            .query_row(
+                "SELECT instance_id FROM instances WHERE pane_id = 'w1:p3' AND ended_at IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        for (idx, (ask_id, op_id, inst_id, pane, name, cwd, sid, marker, tpath, created)) in [
+            (
+                ask_a,
+                "op_fix15_auto_a",
+                inst_a.as_str(),
+                "w1:p2",
+                "c1",
+                "/tmp/c1",
+                sid_a,
+                marker_a.as_str(),
+                path_a.to_string_lossy().into_owned(),
+                now_ms,
+            ),
+            (
+                ask_b,
+                "op_fix15_auto_b",
+                inst_b.as_str(),
+                "w1:p3",
+                "c2",
+                "/tmp/c2",
+                sid_b,
+                marker_b.as_str(),
+                path_b.to_string_lossy().into_owned(),
+                now_ms + 10,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            conn.execute(
+                "INSERT INTO operations(operation_id, principal_id, method, args_sha256, state, request_id, outcome_json, created_at, updated_at) \
+                 VALUES(?1, 'mgr:cli:test', 'send_message', ?2, 'completed', ?3, NULL, ?4, ?4)",
+                (op_id, format!("sha{idx}"), ask_id, created),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO asks(id, operation_id, from_type, from_id, from_address, to_instance_id, to_session_id, to_pane_id, to_address, subject, subject_source, body, created_at, expires_at, execution, acceptance) \
+                 VALUES(?1, ?2, 'management', 'mgr:cli:test', 'mgr:cli:test', ?3, ?4, ?5, ?6, 'Fix15Auto', 'explicit', 'compute', ?7, ?8, 'started', 'unverified')",
+                (ask_id, op_id, inst_id, &sess_id, pane, name, created, created + 3_600_000),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO deliveries(message_id, operation_id, message_kind, target_instance_id, state, started_at, finished_at) \
+                 VALUES(?1, ?2, 'ask', ?3, 'delivered', ?4, ?4)",
+                (ask_id, op_id, inst_id, created),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO task_results_meta(ask_id, task_kind, result_mode, target_cwd, target_kind, target_name, codex_session_id, input_marker, transcript_path, transcript_baseline_offset, result_source, result_availability, updated_at) \
+                 VALUES(?1, 'management_send', 'auto_result', ?2, 'codex', ?3, ?4, ?5, ?6, 0, 'none', 'pending', ?7)",
+                (ask_id, cwd, name, sid, marker, tpath, created),
+            )
+            .unwrap();
+        }
+    }
+
+    // Arm the one-shot barrier for candidate A before starting the daemon.
+    let arm_path = sb.state_dir.join("test_barrier_auto_result.arm");
+    let reached_path = sb.state_dir.join("test_barrier_auto_result.reached");
+    let release_path = sb.state_dir.join("test_barrier_auto_result.release");
+    fs::write(&arm_path, ask_a).unwrap();
+
+    assert!(
+        sb.cmd(&["daemon", "start", "--json"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let reached = fix15_wait_for_file(&reached_path, Duration::from_secs(5))
+        .expect("auto-result-obs must reach barrier for candidate A");
+    assert_eq!(reached, ask_a);
+
+    // Initiate `daemon stop` while candidate A is parked inside its admitted `MutationGuard`.
+    let (stop_done, stop_handle) = fix15_spawn_daemon_stop_thread(&sb);
+    thread::sleep(Duration::from_millis(250));
+    assert!(
+        !stop_done.load(Ordering::SeqCst),
+        "daemon stop MUST wait for already-admitted auto_result mutation instead of exiting mid-flight"
+    );
+    assert!(
+        fix15_is_daemon_lock_held(&sb.state_dir),
+        "daemon.lock MUST stay held while admitted auto_result mutation is draining"
+    );
+
+    // Release barrier: A commits cleanly, B is rejected by `try_enter_mutation()`, then daemon stops.
+    fs::write(&release_path, "go").unwrap();
+    let stop_out = stop_handle.join().unwrap();
+    assert!(
+        stop_out.status.success(),
+        "daemon stop failed: stderr={}",
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    assert!(!sb.socket_path.exists());
+    assert!(!fix15_is_daemon_lock_held(&sb.state_dir));
+
+    // Verify A committed cleanly and B never started after stopping was set.
+    let store = patmat_store::Store::open(&sb.state_dir, now_ms + 5_000).unwrap();
+    let rec_a = store.get_ask_record(ask_a).unwrap().unwrap();
+    let meta_a = rec_a.task_meta.expect("task_meta for A");
+    assert!(
+        meta_a.auto_result_saved_at.is_some(),
+        "already-admitted auto_result candidate A must finish committing before daemon stop exits"
+    );
+    assert_eq!(
+        meta_a.auto_result_body.as_deref(),
+        Some("VERIFIED_FIX15_ANSWER_A")
+    );
+
+    let rec_b = store.get_ask_record(ask_b).unwrap().unwrap();
+    let meta_b = rec_b.task_meta.expect("task_meta for B");
+    assert!(
+        meta_b.auto_result_saved_at.is_none(),
+        "candidate B MUST NOT start or commit after daemon stopping was set"
+    );
+}
+
+#[test]
+fn fix15_daemon_stop_drains_admitted_parent_exit_monitor_and_startup_recovery() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    // Exercise BOTH background paths:
+    // 1. `parent-exit-mon` (`test_parent_monitor_config.json` enabled, parent initially active)
+    // 2. Startup `parent-exit-rec` (no monitor config, parent already marked ended in SQLite)
+    for (mode, barrier_name, mark_parent_ended_before_start, enable_monitor_cfg) in [
+        ("parent-exit-mon", "parent_exit_mon", false, true),
+        ("parent-exit-rec", "parent_exit_rec", true, false),
+    ] {
+        let sb = Sandbox::new();
+        install_issue48_rich_mock_herdr(&sb);
+        fs::write(
+            sb.mock_state.join("agents.json"),
+            r#"{"result":{"agents":[
+              {"pane_id":"w1:p1","name":"parent","agent":"claude","agent_status":"idle","cwd":"/tmp/p","tab_id":"t1","terminal_id":"term_p1","state_change_seq":1,"agent_session":{"agent":"claude","source":"herdr:claude","kind":"id","value":"sess-parent"},"tokens":{"name":"parent"}},
+              {"pane_id":"w1:p2","name":"sub1","agent":"claude","agent_status":"idle","cwd":"/tmp/s1","tab_id":"tab-sub1","terminal_id":"term_p2","state_change_seq":1,"agent_session":{"agent":"claude","source":"herdr:claude","kind":"id","value":"sess-sub1"},"tokens":{"name":"sub1"}},
+              {"pane_id":"w1:p3","name":"sub2","agent":"claude","agent_status":"idle","cwd":"/tmp/s2","tab_id":"tab-sub2","terminal_id":"term_p3","state_change_seq":1,"agent_session":{"agent":"claude","source":"herdr:claude","kind":"id","value":"sess-sub2"},"tokens":{"name":"sub2"}}
+            ]}}"#,
+        )
+        .unwrap();
+
+        let p1_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+        assert!(
+            sb.cmd(&["daemon", "start", "--json"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(run_with_optional_stdin(&sb, &["who", "--json"], &p1_env, None).status.success());
+        assert!(
+            sb.cmd(&["daemon", "stop", "--json"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        let now_ms = fix15_now_utc_ms();
+        let (parent_id, sub1_id, sub2_id) = {
+            let store = patmat_store::Store::open(&sb.state_dir, now_ms).unwrap();
+            let conn = store.connection();
+            let (sess_id, parent_id): (String, String) = conn
+                .query_row(
+                    "SELECT session_id, instance_id FROM instances WHERE pane_id = 'w1:p1' AND ended_at IS NULL",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            let sub1_id: String = conn
+                .query_row(
+                    "SELECT instance_id FROM instances WHERE pane_id = 'w1:p2' AND ended_at IS NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let sub2_id: String = conn
+                .query_row(
+                    "SELECT instance_id FROM instances WHERE pane_id = 'w1:p3' AND ended_at IS NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+
+            for (child_id, op_id, tab_id, ts) in [
+                (&sub1_id, "op_fix15_spawn_sub1", "tab-sub1", now_ms),
+                (&sub2_id, "op_fix15_spawn_sub2", "tab-sub2", now_ms + 1),
+            ] {
+                conn.execute(
+                    "INSERT INTO operations(operation_id, principal_id, method, args_sha256, state, request_id, outcome_json, created_at, updated_at) \
+                     VALUES(?1, ?2, 'spawn', '00', 'completed', NULL, NULL, ?3, ?3)",
+                    (op_id, &parent_id, ts),
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO spawn_relations(child_instance_id, parent_instance_id, session_id, operation_id, created_tab_id, created_at, ended_at) \
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+                    (child_id, &parent_id, &sess_id, op_id, tab_id, ts),
+                )
+                .unwrap();
+            }
+
+            if mark_parent_ended_before_start {
+                conn.execute(
+                    "UPDATE instances SET ended_at = ?1 WHERE instance_id = ?2",
+                    (now_ms + 5, &parent_id),
+                )
+                .unwrap();
+            }
+            (parent_id, sub1_id, sub2_id)
+        };
+
+        // Remove parent from live host roster so host probe confirms `ConfirmedExited`,
+        // while BOTH owned sub-agents remain live on the host.
+        fs::write(
+            sb.mock_state.join("agents.json"),
+            r#"{"result":{"agents":[
+              {"pane_id":"w1:p2","name":"sub1","agent":"claude","agent_status":"idle","cwd":"/tmp/s1","tab_id":"tab-sub1","terminal_id":"term_p2","state_change_seq":1,"agent_session":{"agent":"claude","source":"herdr:claude","kind":"id","value":"sess-sub1"},"tokens":{"name":"sub1"}},
+              {"pane_id":"w1:p3","name":"sub2","agent":"claude","agent_status":"idle","cwd":"/tmp/s2","tab_id":"tab-sub2","terminal_id":"term_p3","state_change_seq":1,"agent_session":{"agent":"claude","source":"herdr:claude","kind":"id","value":"sess-sub2"},"tokens":{"name":"sub2"}}
+            ]}}"#,
+        )
+        .unwrap();
+
+        if enable_monitor_cfg {
+            fs::write(
+                sb.state_dir.join("test_parent_monitor_config.json"),
+                r#"{"poll_interval_ms": 40}"#,
+            )
+            .unwrap();
+        }
+        let arm_path = sb
+            .state_dir
+            .join(format!("test_barrier_{barrier_name}.arm"));
+        let reached_path = sb
+            .state_dir
+            .join(format!("test_barrier_{barrier_name}.reached"));
+        let release_path = sb
+            .state_dir
+            .join(format!("test_barrier_{barrier_name}.release"));
+        fs::write(&arm_path, "").unwrap();
+        let _ = fs::remove_file(sb.mock_state.join("herdr.log"));
+
+        assert!(
+            sb.cmd(&["daemon", "start", "--json"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let admitted_child_id = fix15_wait_for_file(&reached_path, Duration::from_secs(5))
+            .unwrap_or_else(|| panic!("{mode} must reach child cleanup barrier"));
+        assert!(
+            admitted_child_id == sub1_id || admitted_child_id == sub2_id,
+            "{mode}: unexpected barrier child id {admitted_child_id}"
+        );
+        let (admitted_pane, admitted_tab, other_child_id, other_pane, other_tab) =
+            if admitted_child_id == sub1_id {
+                ("w1:p2", "tab-sub1", sub2_id.as_str(), "w1:p3", "tab-sub2")
+            } else {
+                ("w1:p3", "tab-sub2", sub1_id.as_str(), "w1:p2", "tab-sub1")
+            };
+
+        let (stop_done, stop_handle) = fix15_spawn_daemon_stop_thread(&sb);
+        thread::sleep(Duration::from_millis(250));
+        assert!(
+            !stop_done.load(Ordering::SeqCst),
+            "{mode}: daemon stop MUST wait for already-admitted parent-exit cleanup mutation"
+        );
+        assert!(
+            fix15_is_daemon_lock_held(&sb.state_dir),
+            "{mode}: daemon.lock MUST stay held while parent-exit cleanup drains"
+        );
+
+        fs::write(&release_path, "go").unwrap();
+        let stop_out = stop_handle.join().unwrap();
+        assert!(
+            stop_out.status.success(),
+            "{mode}: daemon stop failed: stderr={}",
+            String::from_utf8_lossy(&stop_out.stderr)
+        );
+        assert!(!sb.socket_path.exists());
+        assert!(!fix15_is_daemon_lock_held(&sb.state_dir));
+
+        let herdr_log = fs::read_to_string(sb.mock_state.join("herdr.log")).unwrap_or_default();
+        assert!(
+            herdr_log.contains(&format!("close {admitted_pane}"))
+                || herdr_log.contains(&format!("close {admitted_tab}")),
+            "{mode}: already-admitted child must complete host dismiss before exit; log=\n{herdr_log}"
+        );
+        assert!(
+            !herdr_log.contains(&format!("close {other_pane}"))
+                && !herdr_log.contains(&format!("close {other_tab}")),
+            "{mode}: remaining child MUST NOT receive any host dismiss after stopping; log=\n{herdr_log}"
+        );
+
+        let store = patmat_store::Store::open(&sb.state_dir, now_ms + 5_000).unwrap();
+        let parent_rec = store.get_instance(&parent_id).unwrap().unwrap();
+        assert!(parent_rec.ended_at.is_some(), "{mode}: parent must be ended");
+        let admitted_rec = store.get_instance(&admitted_child_id).unwrap().unwrap();
+        assert!(
+            admitted_rec.ended_at.is_some(),
+            "{mode}: already-admitted child must be finalized in SQLite before exit"
+        );
+        let other_rec = store.get_instance(other_child_id).unwrap().unwrap();
+        assert!(
+            other_rec.ended_at.is_none(),
+            "{mode}: unstarted second child MUST remain un-mutated after stopping"
+        );
+    }
+}
+
+#[test]
+fn fix15_daemon_stop_drains_admitted_verify_unknowns_and_blocks_next_item() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let sb = Sandbox::new();
+    fix15_install_stallable_mock_herdr(&sb);
+    seed_issue48_herdr_roster(&sb);
+
+    // 1. Trigger two real `delivery_unknown` items (on `db`/`w1:p2` and `ops`/`w1:p3`) whose
+    //    immediate auto-verification stays `pending` (seq not advanced, no marker on screen).
+    let p1_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+    assert!(
+        sb.cmd(&["daemon", "start", "--json"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    fs::write(sb.mock_state.join("prompt_stall.flag"), "1").unwrap();
+
+    let unk1 = run_with_optional_stdin(
+        &sb,
+        &["ask", "db", "-s", "Fix15Unk1", "--json"],
+        &p1_env,
+        Some("First unknown payload"),
+    );
+    assert_eq!(
+        unk1.status.code(),
+        Some(7),
+        "expected delivery_unknown exit 7: stdout={} stderr={}",
+        String::from_utf8_lossy(&unk1.stdout),
+        String::from_utf8_lossy(&unk1.stderr)
+    );
+    let unk1_j: Value = serde_json::from_slice(&unk1.stdout).unwrap();
+    let msg1 = unk1_j["error"]["request_id"]
+        .as_str()
+        .or_else(|| unk1_j["data"]["id"].as_str())
+        .expect("msg1 request_id")
+        .to_string();
+
+    let unk2 = run_with_optional_stdin(
+        &sb,
+        &["ask", "ops", "-s", "Fix15Unk2", "--json"],
+        &p1_env,
+        Some("Second unknown payload"),
+    );
+    assert_eq!(
+        unk2.status.code(),
+        Some(7),
+        "expected delivery_unknown exit 7: stdout={} stderr={}",
+        String::from_utf8_lossy(&unk2.stdout),
+        String::from_utf8_lossy(&unk2.stderr)
+    );
+    let unk2_j: Value = serde_json::from_slice(&unk2.stdout).unwrap();
+    let msg2 = unk2_j["error"]["request_id"]
+        .as_str()
+        .or_else(|| unk2_j["data"]["id"].as_str())
+        .expect("msg2 request_id")
+        .to_string();
+
+    assert!(
+        sb.cmd(&["daemon", "stop", "--json"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    // 2. Prepare live host evidence (advanced `state_change_seq` + submitted marker above empty
+    //    composer) for BOTH `w1:p2` and `w1:p3`, arm the `verify_unknowns` barrier, and restart.
+    let _ = fs::remove_file(sb.mock_state.join("prompt_stall.flag"));
+    fs::write(
+        sb.mock_state.join("agents.json"),
+        r#"{"result":{"agents":[
+          {"pane_id":"w1:p1","name":"web","agent":"claude","agent_status":"idle","cwd":"/tmp/web","tab_id":"t1","terminal_id":"term_p1","state_change_seq":1,"agent_session":{"agent":"claude","source":"herdr:claude","kind":"id","value":"sess-web"},"tokens":{"name":"web","short":"前端"}},
+          {"pane_id":"w1:p2","name":"db","agent":"claude","agent_status":"working","cwd":"/tmp/db","tab_id":"t2","terminal_id":"term_p2","state_change_seq":5,"agent_session":{"agent":"claude","source":"herdr:claude","kind":"id","value":"sess-db"},"tokens":{"name":"db","short":"数据库"}},
+          {"pane_id":"w1:p3","name":"ops","agent":"claude","agent_status":"working","cwd":"/tmp/ops","tab_id":"t3","terminal_id":"term_p3","state_change_seq":5,"agent_session":{"agent":"claude","source":"herdr:claude","kind":"id","value":"sess-ops"},"tokens":{"name":"ops","short":"运维"}}
+        ]}}"#,
+    )
+    .unwrap();
+    fs::write(
+        sb.mock_state.join("screen_w1:p2"),
+        format!("[pat&mat ask {msg1}]\nWorking on request...\n──────────────────────────\n› \n──────────────────────────\n"),
+    )
+    .unwrap();
+    fs::write(
+        sb.mock_state.join("screen_w1:p3"),
+        format!("[pat&mat ask {msg2}]\nWorking on request...\n──────────────────────────\n› \n──────────────────────────\n"),
+    )
+    .unwrap();
+
+    let arm_path = sb.state_dir.join("test_barrier_verify_unknowns.arm");
+    let reached_path = sb.state_dir.join("test_barrier_verify_unknowns.reached");
+    let release_path = sb.state_dir.join("test_barrier_verify_unknowns.release");
+    fs::write(&arm_path, "").unwrap();
+    let _ = fs::remove_file(sb.mock_state.join("herdr.log"));
+
+    assert!(
+        sb.cmd(&["daemon", "start", "--json"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let admitted_msg = fix15_wait_for_file(&reached_path, Duration::from_secs(5))
+        .expect("startup verify-unknowns thread must reach barrier");
+    assert!(
+        admitted_msg == msg1 || admitted_msg == msg2,
+        "unexpected verify-unknowns message id {admitted_msg}"
+    );
+    let (other_msg, other_pane) = if admitted_msg == msg1 {
+        (msg2.as_str(), "w1:p3")
+    } else {
+        (msg1.as_str(), "w1:p2")
+    };
+
+    let (stop_done, stop_handle) = fix15_spawn_daemon_stop_thread(&sb);
+    thread::sleep(Duration::from_millis(250));
+    assert!(
+        !stop_done.load(Ordering::SeqCst),
+        "daemon stop MUST wait for already-admitted verify-unknowns mutation"
+    );
+    assert!(
+        fix15_is_daemon_lock_held(&sb.state_dir),
+        "daemon.lock MUST remain held while verify-unknowns drains"
+    );
+
+    fs::write(&release_path, "go").unwrap();
+    let stop_out = stop_handle.join().unwrap();
+    assert!(
+        stop_out.status.success(),
+        "daemon stop failed: stderr={}",
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    assert!(!sb.socket_path.exists());
+    assert!(!fix15_is_daemon_lock_held(&sb.state_dir));
+
+    // Verify admitted item committed `auto_confirmed_received`, while second item was never probed
+    // or updated after stopping was set.
+    let herdr_log = fs::read_to_string(sb.mock_state.join("herdr.log")).unwrap_or_default();
+    assert!(
+        !herdr_log.contains(&format!("agent get {other_pane}"))
+            && !herdr_log.contains(&format!("agent read {other_pane}")),
+        "second unknown item MUST NOT trigger any host probe after stopping; log=\n{herdr_log}"
+    );
+
+    let store = patmat_store::Store::open(&sb.state_dir, fix15_now_utc_ms()).unwrap();
+    let conn = store.connection();
+    let admitted_state: String = conn
+        .query_row(
+            "SELECT resolution_state FROM delivery_resolutions WHERE message_id = ?1",
+            [admitted_msg.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        admitted_state, "auto_confirmed_received",
+        "already-admitted verify-unknowns item must finish DB update before daemon exit"
+    );
+    let other_state: String = conn
+        .query_row(
+            "SELECT resolution_state FROM delivery_resolutions WHERE message_id = ?1",
+            [other_msg],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        other_state, "pending",
+        "unadmitted second verify-unknowns item must remain pending after daemon stop"
+    );
+}
+
+#[test]
+fn fix15_shutdown_drain_timeout_logs_redacted_count_and_recovers_claimed_to_unknown() {
+    use std::time::{Duration, Instant};
+
+    let sb = Sandbox::new();
+    install_issue48_rich_mock_herdr(&sb);
+    // Start with `db` (`w1:p2`) working so `ask` enqueues cleanly without immediate host prompt.
+    fs::write(
+        sb.mock_state.join("agents.json"),
+        r#"{"result":{"agents":[
+          {"pane_id":"w1:p1","name":"web","agent":"claude","agent_status":"idle","cwd":"/tmp/web","tab_id":"t1","terminal_id":"term_p1","state_change_seq":1,"agent_session":{"agent":"claude","source":"herdr:claude","kind":"id","value":"sess-web"},"tokens":{"name":"web","short":"前端"}},
+          {"pane_id":"w1:p2","name":"db","agent":"claude","agent_status":"working","cwd":"/tmp/db","tab_id":"t2","terminal_id":"term_p2","state_change_seq":1,"agent_session":{"agent":"claude","source":"herdr:claude","kind":"id","value":"sess-db"},"tokens":{"name":"db","short":"数据库"}}
+        ]}}"#,
+    )
+    .unwrap();
+    // Bound drain timeout to 250ms in this isolated test-mode sandbox to test timeout handling fast.
+    fs::write(
+        sb.state_dir.join("test_ipc_config.json"),
+        r#"{"shutdown_drain_timeout_ms": 250}"#,
+    )
+    .unwrap();
+
+    assert!(
+        sb.cmd(&["daemon", "start", "--json"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let secret_body = "TOP_SECRET_FIX15_BODY_DO_NOT_LEAK_9911";
+    let secret_subj = "SECRET_FIX15_SUBJ_8822";
+    let p1_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+    let ask_out = run_with_optional_stdin(
+        &sb,
+        &["ask", "db", "-s", secret_subj, "--json"],
+        &p1_env,
+        Some(secret_body),
+    );
+    assert!(
+        ask_out.status.success(),
+        "queued ask failed: stderr={}",
+        String::from_utf8_lossy(&ask_out.stderr)
+    );
+    let ask_j: Value = serde_json::from_slice(&ask_out.stdout).unwrap();
+    let ask_id = ask_j["data"]["id"].as_str().unwrap().to_string();
+    assert_eq!(ask_j["data"]["queue_state"], "queued");
+
+    // Arm the post-claim barrier, then flip `db` to `idle` so the queue worker claims `ask_id`
+    // (`state='sending'`, `claim_state='claimed'`) inside its `MutationGuard` and parks.
+    let arm_path = sb.state_dir.join("test_barrier_queue_after_claim.arm");
+    let reached_path = sb.state_dir.join("test_barrier_queue_after_claim.reached");
+    fs::write(&arm_path, &ask_id).unwrap();
+    fs::write(
+        sb.mock_state.join("agents.json"),
+        r#"{"result":{"agents":[
+          {"pane_id":"w1:p1","name":"web","agent":"claude","agent_status":"idle","cwd":"/tmp/web","tab_id":"t1","terminal_id":"term_p1","state_change_seq":1,"agent_session":{"agent":"claude","source":"herdr:claude","kind":"id","value":"sess-web"},"tokens":{"name":"web","short":"前端"}},
+          {"pane_id":"w1:p2","name":"db","agent":"claude","agent_status":"idle","cwd":"/tmp/db","tab_id":"t2","terminal_id":"term_p2","state_change_seq":1,"agent_session":{"agent":"claude","source":"herdr:claude","kind":"id","value":"sess-db"},"tokens":{"name":"db","short":"数据库"}}
+        ]}}"#,
+    )
+    .unwrap();
+
+    let reached = fix15_wait_for_file(&reached_path, Duration::from_secs(5))
+        .expect("queue worker must reach post-claim barrier");
+    assert_eq!(reached, ask_id);
+
+    // Do NOT release the barrier: `daemon stop` must hit the 250ms drain timeout, log ONLY the
+    // redacted undrained count, and exit cleanly without forging completed or safe-unsent.
+    let t0 = Instant::now();
+    let stop_out = sb.cmd(&["daemon", "stop", "--json"]).output().unwrap();
+    let stop_elapsed = t0.elapsed();
+    assert!(
+        stop_out.status.success(),
+        "daemon stop must finish after drain timeout: stderr={}",
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    assert!(
+        stop_elapsed >= Duration::from_millis(200) && stop_elapsed < Duration::from_secs(5),
+        "expected drain timeout near 250ms, took {stop_elapsed:?}"
+    );
+    assert!(!sb.socket_path.exists());
+    assert!(!fix15_is_daemon_lock_held(&sb.state_dir));
+
+    // Verify strictly redacted logging in BOTH `daemon.log` and `service-state.json`.
+    let daemon_log = fs::read_to_string(sb.state_dir.join("logs/daemon.log")).unwrap();
+    let drain_line = daemon_log
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["method"] == "shutdown_drain_timeout")
+        .unwrap_or_else(|| panic!("expected shutdown_drain_timeout entry in daemon.log:\n{daemon_log}"));
+    assert_eq!(drain_line["error_code"], "shutdown_drain_timeout");
+    assert_eq!(drain_line["stage"], "daemon:undrained=1");
+    assert!(drain_line["request_id"].is_null());
+
+    let svc_state_raw = fs::read_to_string(sb.state_dir.join("service-state.json")).unwrap();
+    let svc_state: Value = serde_json::from_str(&svc_state_raw).unwrap();
+    assert_eq!(svc_state["last_error"]["code"], "shutdown_drain_timeout");
+    assert!(
+        svc_state["last_error"]["summary"]
+            .as_str()
+            .is_some_and(|s| s.contains("1 active mutation(s)")),
+        "service-state last_error must report redacted undrained count: {svc_state}"
+    );
+
+    let state_dir_str = sb.state_dir.display().to_string();
+    for (label, text) in [
+        ("daemon.log", daemon_log.as_str()),
+        ("service-state.json", svc_state_raw.as_str()),
+    ] {
+        assert!(!text.contains(secret_body), "{label} leaked body secret");
+        assert!(!text.contains(secret_subj), "{label} leaked subject");
+        assert!(!text.contains(&ask_id), "{label} leaked ask_id");
+        assert!(
+            !text.contains(&state_dir_str),
+            "{label} leaked local state_dir path"
+        );
+    }
+
+    // Restart daemon: the undrained claimed item MUST recover conservatively to `delivery_unknown`
+    // (NEVER forged as `delivered` or `queued`/safe-unsent, and ZERO host prompt calls!).
+    assert!(
+        sb.cmd(&["daemon", "start", "--json"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let res_out = run_with_optional_stdin(
+        &sb,
+        &["result", &ask_id, "--json"],
+        &p1_env,
+        None,
+    );
+    assert_eq!(
+        res_out.status.code(),
+        Some(7),
+        "undrained claimed item must recover to delivery_unknown (exit 7): stdout={} stderr={}",
+        String::from_utf8_lossy(&res_out.stdout),
+        String::from_utf8_lossy(&res_out.stderr)
+    );
+    let res_j: Value = serde_json::from_slice(&res_out.stdout).unwrap();
+    assert_eq!(res_j["data"]["delivery"], "unknown");
+    assert_eq!(res_j["data"]["queue_state"], "delivery_unknown");
+    assert_eq!(res_j["data"]["target_paused_reason"], "delivery_unknown");
+    assert_eq!(
+        count_deliveries(&sb),
+        0,
+        "recovered undrained claimed item must never be auto-resent"
+    );
+}

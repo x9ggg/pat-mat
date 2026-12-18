@@ -2673,6 +2673,14 @@ pub fn cleanup_confirmed_exited_parents(
     state: &Arc<DaemonState>,
     authoritatively_exited_session_ids: &[String],
 ) -> bool {
+    cleanup_confirmed_exited_parents_inner(state, authoritatively_exited_session_ids, None)
+}
+
+fn cleanup_confirmed_exited_parents_inner(
+    state: &Arc<DaemonState>,
+    authoritatively_exited_session_ids: &[String],
+    barrier_name: Option<&str>,
+) -> bool {
     if state.is_stopping() {
         return false;
     }
@@ -2709,11 +2717,15 @@ pub fn cleanup_confirmed_exited_parents(
             }
         };
 
+        let Ok(_mutation) = state.try_enter_mutation() else {
+            break;
+        };
         if cleanup_one_confirmed_exited_parent(
             state,
             &parent_sess,
             &parent_inst,
             confirmed_session_exited,
+            barrier_name,
         ) {
             cleaned_any = true;
         }
@@ -2726,6 +2738,7 @@ fn cleanup_one_confirmed_exited_parent(
     parent_sess: &SessionRecord,
     parent_inst: &InstanceRecord,
     session_authoritatively_exited: bool,
+    #[allow(unused_variables)] barrier_name: Option<&str>,
 ) -> bool {
     let ws = WorkspaceSession {
         host: parent_sess.host,
@@ -2791,6 +2804,14 @@ fn cleanup_one_confirmed_exited_parent(
     for (_rel, child_inst) in owned_children {
         if state.is_stopping() {
             break;
+        }
+        #[cfg(feature = "test-support")]
+        if let Some(name) = barrier_name {
+            crate::daemon::state::test_wait_background_barrier(
+                state,
+                name,
+                &child_inst.instance_id,
+            );
         }
         let child_lock = state.instance_locks.lock_for(&child_inst.instance_id);
         let _child_guard = child_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -3076,14 +3097,15 @@ pub fn start_parent_exit_monitor(state: Arc<DaemonState>) {
         .spawn(move || {
             while !state.is_stopping() {
                 let Some(poll_ms) = effective_parent_monitor_poll_ms(&state) else {
-                    thread::sleep(Duration::from_millis(PARENT_MONITOR_TEST_IDLE_MS));
+                    if state.wait_stop_timeout(Duration::from_millis(PARENT_MONITOR_TEST_IDLE_MS)) {
+                        break;
+                    }
                     continue;
                 };
                 sweep_parent_exits_once(&state);
-                if state.is_stopping() {
+                if state.wait_stop_timeout(Duration::from_millis(poll_ms)) {
                     break;
                 }
-                thread::sleep(Duration::from_millis(poll_ms));
             }
         });
 }
@@ -3091,8 +3113,12 @@ pub fn start_parent_exit_monitor(state: Arc<DaemonState>) {
 /// Non-blocking startup reconciliation for any parent instance that was ALREADY marked ended in
 /// SQLite prior to a daemon crash/restart while its owned sub-agents remained active (#46 AC2).
 /// Strictly probes host liveness first so `HostUnreachable` NEVER triggers premature cleanup,
-/// and performs zero host subprocesses when no ended parents have active children.
+/// guards each cleanup decision with `state.try_enter_mutation()` (FIX-15), and performs zero
+/// host subprocesses when no ended parents have active children.
 pub fn reconcile_ended_parents_on_startup(state: Arc<DaemonState>) {
+    if state.is_stopping() {
+        return;
+    }
     let has_ended_parents = {
         let store = state.store();
         store
@@ -3106,13 +3132,24 @@ pub fn reconcile_ended_parents_on_startup(state: Arc<DaemonState>) {
     let _ = thread::Builder::new()
         .name("parent-exit-rec".into())
         .spawn(move || {
-            let _ = cleanup_confirmed_exited_parents(&state, &[]);
+            let _ = cleanup_confirmed_exited_parents_inner(&state, &[], Some("parent_exit_rec"));
         });
 }
 
 fn sweep_parent_exits_once(state: &Arc<DaemonState>) {
-    state.dsh.try_reattach_deferred_handles();
-    let _ = cleanup_confirmed_exited_parents(state, &[]);
+    if state.is_stopping() {
+        return;
+    }
+    {
+        let Ok(_mutation) = state.try_enter_mutation() else {
+            return;
+        };
+        state.dsh.try_reattach_deferred_handles();
+    }
+    let _ = cleanup_confirmed_exited_parents_inner(state, &[], Some("parent_exit_mon"));
+    if state.is_stopping() {
+        return;
+    }
     let Some(_guard) = ParentCleanupGuard::try_enter() else {
         return;
     };
@@ -3133,11 +3170,15 @@ fn sweep_parent_exits_once(state: &Arc<DaemonState>) {
             ParentLivenessVerdict::ConfirmedExited {
                 session_authoritatively_exited,
             } => {
+                let Ok(_mutation) = state.try_enter_mutation() else {
+                    break;
+                };
                 cleanup_one_confirmed_exited_parent(
                     state,
                     &parent_sess,
                     &parent_inst,
                     session_authoritatively_exited,
+                    Some("parent_exit_mon"),
                 );
             }
         }

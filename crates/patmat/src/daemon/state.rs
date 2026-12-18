@@ -311,7 +311,7 @@ pub struct MutationGuard<'a> {
 
 impl Drop for MutationGuard<'_> {
     fn drop(&mut self) {
-        self.state.active_mutations.fetch_sub(1, Ordering::SeqCst);
+        self.state.release_mutation_slot();
     }
 }
 
@@ -1226,6 +1226,10 @@ pub struct DaemonState {
     pub active_waiters: AtomicUsize,
     pub active_mutations: AtomicUsize,
     pub stopping: AtomicBool,
+    stop_signal_mu: Mutex<bool>,
+    stop_signal_cv: Condvar,
+    mutation_drain_mu: Mutex<()>,
+    mutation_drain_cv: Condvar,
     stop_reason: Mutex<Option<DaemonStopReason>>,
     last_error: Mutex<Option<LastDaemonError>>,
     /// Serializes uninstall-preparation, queue-claim cutoff checks, and post-reinstall
@@ -1277,6 +1281,10 @@ impl DaemonState {
             active_waiters: AtomicUsize::new(0),
             active_mutations: AtomicUsize::new(0),
             stopping: AtomicBool::new(false),
+            stop_signal_mu: Mutex::new(false),
+            stop_signal_cv: Condvar::new(),
+            mutation_drain_mu: Mutex::new(()),
+            mutation_drain_cv: Condvar::new(),
             stop_reason: Mutex::new(None),
             last_error: Mutex::new(None),
             queue_gate_lock: Mutex::new(()),
@@ -1329,8 +1337,38 @@ impl DaemonState {
 
     pub fn request_stop(&self) {
         self.stopping.store(true, Ordering::SeqCst);
+        {
+            let mut stopped = self
+                .stop_signal_mu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+            self.stop_signal_cv.notify_all();
+        }
         self.waiters.notify_all();
         self.queue.notify_shutdown();
+    }
+
+    /// Sleep up to `timeout`, waking immediately when daemon shutdown is requested (FIX-15).
+    /// Returns `true` iff daemon shutdown has been requested.
+    ///
+    /// Callers MUST NOT hold a [`MutationGuard`] across this wait.
+    pub fn wait_stop_timeout(&self, timeout: Duration) -> bool {
+        if self.is_stopping() {
+            return true;
+        }
+        let guard = self
+            .stop_signal_mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *guard || self.is_stopping() {
+            return true;
+        }
+        let (guard, _) = self
+            .stop_signal_cv
+            .wait_timeout(guard, timeout)
+            .unwrap_or_else(|e| e.into_inner());
+        *guard || self.is_stopping()
     }
 
     pub fn request_stop_with_reason(&self, reason: DaemonStopReason) {
@@ -1525,12 +1563,24 @@ impl DaemonState {
         Ok(ActiveAskWaiter { _slot: slot, sub })
     }
 
-    /// Race-free mutation admission guard (MF-16 / rulings Q7): increments `active_mutations`
-    /// with `SeqCst` BEFORE checking `is_stopping()`, decrementing immediately on shutdown.
+    fn release_mutation_slot(&self) {
+        let prev = self.active_mutations.fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 && self.is_stopping() {
+            let _g = self
+                .mutation_drain_mu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.mutation_drain_cv.notify_all();
+        }
+    }
+
+    /// Race-free mutation admission guard (MF-16 / rulings Q7 / FIX-15): increments
+    /// `active_mutations` with `SeqCst` BEFORE checking `is_stopping()`, decrementing immediately
+    /// on shutdown.
     pub fn try_enter_mutation(&self) -> Result<MutationGuard<'_>, PatmatError> {
         self.active_mutations.fetch_add(1, Ordering::SeqCst);
         if self.is_stopping() {
-            self.active_mutations.fetch_sub(1, Ordering::SeqCst);
+            self.release_mutation_slot();
             return Err(PatmatError::new(
                 ErrorCode::DaemonStopping,
                 "patmat daemon is shutting down; retry after restart",
@@ -1538,6 +1588,36 @@ impl DaemonState {
             .with_stage("daemon"));
         }
         Ok(MutationGuard { state: self })
+    }
+
+    /// Wait up to `timeout` for all already-admitted `active_mutations` to drain to zero after
+    /// `request_stop` has been called (FIX-15 / STD-12).
+    ///
+    /// Returns the remaining undrained mutation count (`0` when fully drained).
+    pub fn wait_for_active_mutations_drain(&self, timeout: Duration) -> usize {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining_count = self.active_mutations.load(Ordering::SeqCst);
+            if remaining_count == 0 {
+                return 0;
+            }
+            let remaining_time = deadline.saturating_duration_since(Instant::now());
+            if remaining_time.is_zero() {
+                return remaining_count;
+            }
+            let guard = self
+                .mutation_drain_mu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if self.active_mutations.load(Ordering::SeqCst) == 0 {
+                return 0;
+            }
+            let slice = remaining_time.min(Duration::from_millis(10));
+            let _ = self
+                .mutation_drain_cv
+                .wait_timeout(guard, slice)
+                .unwrap_or_else(|e| e.into_inner());
+        }
     }
 
     /// Per-session roster refresh & reconciliation lock shared across ordinary and management
@@ -1557,9 +1637,79 @@ impl DaemonState {
     }
 }
 
+/// Deterministic test-only one-shot file barrier (`<state_dir>/test_barrier_<name>.arm`) enabled
+/// strictly under `--features test-support` AND isolated `PATMAT_TEST_MODE=1` (FIX-15).
+///
+/// When `.arm` exists (and its trimmed content is either empty or equals `item_id`), atomically
+/// consumes `.arm`, writes `item_id` to `.reached`, and blocks until `.release` appears (capped at
+/// 15s so a crashed test can never deadlock a daemon process indefinitely).
+///
+/// Deliberately does NOT exit early on `state.is_stopping()` because its purpose is to hold an
+/// already-admitted background mutation across `daemon_stop` and verify shutdown waits for drain.
+#[cfg(feature = "test-support")]
+pub fn test_wait_background_barrier(state: &DaemonState, name: &str, item_id: &str) {
+    if !state.paths.test_mode {
+        return;
+    }
+    let arm_path = state
+        .paths
+        .state_dir
+        .join(format!("test_barrier_{name}.arm"));
+    let Ok(filter) = std::fs::read_to_string(&arm_path) else {
+        return;
+    };
+    let trimmed = filter.trim();
+    if !trimmed.is_empty() && trimmed != item_id {
+        return;
+    }
+    if std::fs::remove_file(&arm_path).is_err() {
+        return;
+    }
+    let reached_path = state
+        .paths
+        .state_dir
+        .join(format!("test_barrier_{name}.reached"));
+    let release_path = state
+        .paths
+        .state_dir
+        .join(format!("test_barrier_{name}.release"));
+    let _ = std::fs::write(&reached_path, item_id);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !release_path.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn make_mf16_test_state() -> (tempfile::TempDir, Arc<DaemonState>) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), 1_700_000_000_000).unwrap();
+        let paths = RuntimePaths {
+            state_dir: dir.path().to_path_buf(),
+            config_dir: dir.path().join("config"),
+            runtime_dir: dir.path().to_path_buf(),
+            socket_path: dir.path().join("d.sock"),
+            daemon_lock: dir.path().join("daemon.lock"),
+            spawn_lock: dir.path().join("spawn.lock"),
+            log_dir: dir.path().join("logs"),
+            backups_dir: dir.path().join("backups"),
+            credentials_dir: dir.path().join("credentials"),
+            uid: crate::paths::effective_uid(),
+            test_mode: true,
+        };
+        let exec_env = HostExecEnv::resolve("/usr/bin:/bin", None, None, false);
+        let state = Arc::new(DaemonState::new(
+            "d_test".into(),
+            1_700_000_000_000,
+            paths,
+            store,
+            exec_env,
+        ));
+        (dir, state)
+    }
 
     #[test]
     fn mf16_try_enter_mutation_tracks_active_count_and_rejects_when_stopping() {
@@ -1603,6 +1753,146 @@ mod tests {
             .expect("must reject when stopping");
         assert_eq!(err.code, ErrorCode::DaemonStopping);
         assert_eq!(state.active_mutations.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn mf16_try_enter_mutation_drain_waits_for_admitted_background_work_and_wakes_loops() {
+        use std::sync::Barrier;
+
+        let (_dir, state) = make_mf16_test_state();
+
+        // 1. Sleeping background loop wakes immediately on `request_stop_with_reason`.
+        let loop_started = Arc::new(Barrier::new(2));
+        let loop_state = Arc::clone(&state);
+        let loop_bar = Arc::clone(&loop_started);
+        let bg_sleeper = std::thread::spawn(move || {
+            loop_bar.wait();
+            let t0 = Instant::now();
+            let stopped = loop_state.wait_stop_timeout(Duration::from_secs(10));
+            (stopped, t0.elapsed())
+        });
+        loop_started.wait();
+        std::thread::sleep(Duration::from_millis(20));
+
+        // 2. An already-admitted background work unit parks inside its `MutationGuard`.
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let completed_before_drain = Arc::new(AtomicBool::new(false));
+        let post_stop_entered = Arc::new(AtomicBool::new(false));
+        let worker_state = Arc::clone(&state);
+        let entered_w = Arc::clone(&entered);
+        let release_w = Arc::clone(&release);
+        let completed_w = Arc::clone(&completed_before_drain);
+        let post_stop_w = Arc::clone(&post_stop_entered);
+        let worker = std::thread::spawn(move || {
+            let guard = worker_state
+                .try_enter_mutation()
+                .expect("work unit before stop must be admitted");
+            entered_w.wait();
+            release_w.wait();
+            completed_w.store(true, Ordering::SeqCst);
+            drop(guard);
+
+            // Any subsequent unit after stop MUST be rejected immediately.
+            if worker_state.try_enter_mutation().is_ok() {
+                post_stop_w.store(true, Ordering::SeqCst);
+            }
+        });
+
+        entered.wait();
+        assert_eq!(state.active_mutations.load(Ordering::SeqCst), 1);
+
+        // Request stop: sleeper wakes immediately, while drain MUST wait for `worker`.
+        state.request_stop_with_reason(DaemonStopReason::ManualStop);
+        let (sleeper_stopped, sleeper_elapsed) = bg_sleeper.join().unwrap();
+        assert!(sleeper_stopped, "wait_stop_timeout must observe stop");
+        assert!(
+            sleeper_elapsed < Duration::from_secs(2),
+            "background sleeper must wake immediately on request_stop, took {sleeper_elapsed:?}"
+        );
+
+        // Short drain timeout while worker still holds its guard returns exact undrained count = 1.
+        assert_eq!(
+            state.wait_for_active_mutations_drain(Duration::from_millis(40)),
+            1,
+            "drain timeout must report exact undrained mutation count without returning 0 early"
+        );
+        assert!(
+            !completed_before_drain.load(Ordering::SeqCst),
+            "worker must still be parked before release"
+        );
+
+        // Start full drain on a dedicated thread, then release the worker; drain must unblock
+        // strictly AFTER the worker completes and drops its guard.
+        let drain_state = Arc::clone(&state);
+        let drain_completed_observed = Arc::clone(&completed_before_drain);
+        let drainer = std::thread::spawn(move || {
+            let rem = drain_state.wait_for_active_mutations_drain(Duration::from_secs(5));
+            let saw_done = drain_completed_observed.load(Ordering::SeqCst);
+            (rem, saw_done)
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        release.wait();
+
+        let (remaining, saw_done) = drainer.join().unwrap();
+        worker.join().unwrap();
+        assert_eq!(remaining, 0, "drain must return 0 once admitted mutation finishes");
+        assert!(
+            saw_done,
+            "drain must not return until admitted background mutation finished"
+        );
+        assert!(
+            !post_stop_entered.load(Ordering::SeqCst),
+            "zero new mutations may enter after stopping is set"
+        );
+        assert_eq!(state.active_mutations.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn mf16_try_enter_mutation_dekker_race_never_admits_after_drain_completes() {
+        use std::sync::Barrier;
+
+        for _ in 0..25 {
+            let (_dir, state) = make_mf16_test_state();
+            let in_critical = Arc::new(AtomicUsize::new(0));
+            let violated = Arc::new(AtomicBool::new(false));
+            let start = Arc::new(Barrier::new(5));
+
+            let mut workers = Vec::new();
+            for _ in 0..4 {
+                let st = Arc::clone(&state);
+                let bar = Arc::clone(&start);
+                let crit = Arc::clone(&in_critical);
+                workers.push(std::thread::spawn(move || {
+                    bar.wait();
+                    for _ in 0..50 {
+                        let Ok(_g) = st.try_enter_mutation() else {
+                            break;
+                        };
+                        crit.fetch_add(1, Ordering::SeqCst);
+                        std::thread::yield_now();
+                        crit.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }));
+            }
+
+            start.wait();
+            std::thread::yield_now();
+            state.request_stop();
+            let rem = state.wait_for_active_mutations_drain(Duration::from_secs(5));
+            assert_eq!(rem, 0);
+            if in_critical.load(Ordering::SeqCst) != 0 {
+                violated.store(true, Ordering::SeqCst);
+            }
+            for w in workers {
+                w.join().unwrap();
+            }
+            assert!(
+                !violated.load(Ordering::SeqCst),
+                "no mutation may remain in critical section after drain returns 0"
+            );
+            assert_eq!(state.active_mutations.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[test]
