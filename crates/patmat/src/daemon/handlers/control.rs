@@ -16,6 +16,7 @@ use patmat_proto::{
     DaemonResumeQueueResult, DaemonStatusResult, DaemonStopParams, DaemonWorkInventoryResult,
     PROTO_VERSION, RpcError, rpc_code,
 };
+use patmat_store::NotificationResumeEligibility;
 use serde_json::{Value, json};
 
 use crate::daemon::reattach::ExecutionReattachRegistry;
@@ -122,37 +123,147 @@ pub fn merge_surviving_exec_handles_into_summary(
     }
 }
 
-fn collect_live_work_inventory(
-    state: &DaemonState,
-) -> Result<(UninstallWorkSummary, Option<i64>), PatmatError> {
-    let mut snap = {
+struct LiveWorkInventory {
+    work: UninstallWorkSummary,
+    max_queue_seq: Option<i64>,
+    max_notification_seq: Option<i64>,
+    pending_notification_count: usize,
+}
+
+fn collect_live_work_inventory(state: &DaemonState) -> Result<LiveWorkInventory, PatmatError> {
+    let (mut snap, max_notification_seq, pending_notification_count) = {
         let store = state.store();
-        store.inspect_active_work()?
+        let snap = store.inspect_active_work()?;
+        let max_notif_seq = store.max_notification_job_seq()?;
+        let pending_notifs = store.count_pending_notification_jobs()?;
+        (snap, Some(max_notif_seq), pending_notifs)
     };
     merge_surviving_exec_handles_into_summary(&state.paths, &mut snap.summary);
-    Ok((snap.summary, snap.max_queue_seq))
+    Ok(LiveWorkInventory {
+        work: snap.summary,
+        max_queue_seq: snap.max_queue_seq,
+        max_notification_seq,
+        pending_notification_count,
+    })
 }
 
-/// Strictly read-only live work inventory (`running`, `queued`, `delivery_unknown`) for
-/// `patmat uninstall --dry-run` / `--wait` and diagnostics (#46 AC3/AC4).
+fn attach_inventory_notification_diagnostics(
+    val: &mut Value,
+    max_notification_seq: Option<i64>,
+    pending_notification_count: usize,
+) {
+    if let Some(obj) = val.as_object_mut() {
+        if let Some(seq) = max_notification_seq {
+            obj.insert("max_notification_seq".to_string(), json!(seq));
+        }
+        obj.insert(
+            "pending_notification_count".to_string(),
+            json!(pending_notification_count),
+        );
+    }
+}
+
+/// Derive the independent `notification_jobs.seq` pause cutoff directly from
+/// [`QueueResumeGateState`] (matching `patmat_store::is_notification_seq_gated` and
+/// `Store::{preview,prepare}_notification_resume_eligibility`):
+/// - `QueueResumeGateState::None` -> `None` (no gate active -> allow all).
+/// - `QueueResumeGateState::Loaded(g)` -> `g.paused_notification_cutoff()` (`None` if confirmed,
+///   `Some(Some(0))` if confirmed empty, `Some(Some(n))` if bounded, `Some(None)` if legacy/fail-closed).
+/// - `QueueResumeGateState::LoadFailed { .. }` -> `Some(None)` (fail-closed -> pause all).
+pub(crate) fn notification_cutoff_from_gate_state(
+    gate_state: &QueueResumeGateState,
+) -> Option<Option<i64>> {
+    match gate_state {
+        QueueResumeGateState::None => None,
+        QueueResumeGateState::Loaded(g) => g.paused_notification_cutoff(),
+        QueueResumeGateState::LoadFailed { .. } => Some(None),
+    }
+}
+
+fn merge_target_ids(queue_targets: &[String], notif_targets: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(queue_targets.len().saturating_add(notif_targets.len()));
+    let mut seen: HashSet<String> = HashSet::new();
+    for target in queue_targets.iter().chain(notif_targets.iter()) {
+        if seen.insert(target.clone()) {
+            out.push(target.clone());
+        }
+    }
+    out
+}
+
+fn attach_notification_resume_diagnostics(
+    val: &mut Value,
+    notif_elig: &NotificationResumeEligibility,
+) {
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "resumed_notification_count".to_string(),
+            json!(notif_elig.eligible_job_seqs.len()),
+        );
+        if !notif_elig.eligible_job_seqs.is_empty() {
+            obj.insert(
+                "resumed_notification_seqs".to_string(),
+                json!(notif_elig.eligible_job_seqs),
+            );
+        }
+        if !notif_elig.eligible_target_ids.is_empty() {
+            obj.insert(
+                "resumed_notification_targets".to_string(),
+                json!(notif_elig.eligible_target_ids),
+            );
+        }
+        obj.insert(
+            "excluded_ended_notification_count".to_string(),
+            json!(notif_elig.excluded_ended_job_seqs.len()),
+        );
+        if !notif_elig.excluded_ended_job_seqs.is_empty() {
+            obj.insert(
+                "excluded_ended_notification_seqs".to_string(),
+                json!(notif_elig.excluded_ended_job_seqs),
+            );
+        }
+        obj.insert(
+            "paused_target_notification_count".to_string(),
+            json!(notif_elig.paused_target_job_seqs.len()),
+        );
+        if !notif_elig.paused_target_job_seqs.is_empty() {
+            obj.insert(
+                "paused_target_notification_seqs".to_string(),
+                json!(notif_elig.paused_target_job_seqs),
+            );
+        }
+    }
+}
+
+/// Strictly read-only live work inventory (`running`, `queued`, `delivery_unknown`, plus independent
+/// notification cutoff/pending count) for `patmat uninstall --dry-run` / `--wait` and diagnostics
+/// (#46 AC3/AC4; FIX-05 × FIX-10).
 pub fn handle_work_inventory(state: &DaemonState) -> Result<Value, RpcError> {
-    let (work, max_queue_seq) =
-        collect_live_work_inventory(state).map_err(|e| RpcError::application(&e))?;
+    let inv = collect_live_work_inventory(state).map_err(|e| RpcError::application(&e))?;
     let res = DaemonWorkInventoryResult {
-        work,
-        max_queue_seq,
+        work: inv.work,
+        max_queue_seq: inv.max_queue_seq,
         queue_resume_gate: state.queue_resume_gate(),
     };
-    serde_json::to_value(res).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
+    let mut val = serde_json::to_value(res)
+        .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
+    attach_inventory_notification_diagnostics(
+        &mut val,
+        inv.max_notification_seq,
+        inv.pending_notification_count,
+    );
+    Ok(val)
 }
 
-/// Atomic pre-uninstall verification & queue-gate arming under `queue_gate_lock` (#46 AC3/AC4):
+/// Atomic pre-uninstall verification & queue-gate arming under `queue_gate_lock` (#46 AC3/AC4;
+/// FIX-05 × FIX-10):
 /// - If `!continue_with_active_work` and ANY running, queued, or `delivery_unknown` task exists
 ///   (including tasks enqueued concurrently right before apply), returns `allowed: false` with the
 ///   exact up-to-date inventory so uninstall pauses cleanly without losing work.
-/// - If allowed and `!purge_data`, atomically arms `queue-resume-gate.json` with the exact
-///   `max_paused_queue_seq` and updates in-memory `state.queue_resume_gate` immediately so old
-///   queued items cannot auto-deliver during or after reinstall.
+/// - If allowed and `!purge_data`, atomically arms `queue-resume-gate.json` with BOTH exact
+///   `max_paused_queue_seq` and independent `max_paused_notification_seq` (plus
+///   `pending_notification_count`) and updates in-memory `state.queue_resume_gate` immediately so
+///   old queued items and old pending notifications cannot auto-deliver during or after reinstall.
 pub fn handle_prepare_uninstall(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
     let parsed: DaemonPrepareUninstallParams = if params.is_null() {
         DaemonPrepareUninstallParams::default()
@@ -169,29 +280,36 @@ pub fn handle_prepare_uninstall(state: &DaemonState, params: Value) -> Result<Va
         .queue_gate_lock
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let (work, max_queue_seq) =
-        collect_live_work_inventory(state).map_err(|e| RpcError::application(&e))?;
+    let inv = collect_live_work_inventory(state).map_err(|e| RpcError::application(&e))?;
 
-    if !parsed.continue_with_active_work && work.has_blocking_work() {
+    if !parsed.continue_with_active_work && inv.work.has_blocking_work() {
         let res = DaemonPrepareUninstallResult {
             allowed: false,
-            work,
-            max_queue_seq,
+            work: inv.work,
+            max_queue_seq: inv.max_queue_seq,
             queue_resume_gate: state.queue_resume_gate(),
         };
-        return serde_json::to_value(res)
-            .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()));
+        let mut val = serde_json::to_value(res)
+            .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
+        attach_inventory_notification_diagnostics(
+            &mut val,
+            inv.max_notification_seq,
+            inv.pending_notification_count,
+        );
+        return Ok(val);
     }
 
     let gate = if !parsed.purge_data {
-        let armed = QueueResumeGateStore::arm_with_cutoff(
+        let armed = QueueResumeGateStore::arm_with_cutoffs(
             &state.paths.state_dir,
             state.paths.uid,
             QueuePauseReason::UninstallPreservedData,
             now_utc_ms(),
             Some(VERSION.to_string()),
-            work.clone(),
-            max_queue_seq,
+            inv.work.clone(),
+            inv.max_queue_seq,
+            inv.max_notification_seq,
+            Some(inv.pending_notification_count),
         )
         .map_err(|e| RpcError::application(&e))?;
         state.set_queue_resume_gate(Some(armed.clone()));
@@ -202,22 +320,32 @@ pub fn handle_prepare_uninstall(state: &DaemonState, params: Value) -> Result<Va
 
     let res = DaemonPrepareUninstallResult {
         allowed: true,
-        work,
-        max_queue_seq,
+        work: inv.work,
+        max_queue_seq: inv.max_queue_seq,
         queue_resume_gate: gate,
     };
-    serde_json::to_value(res).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
+    let mut val = serde_json::to_value(res)
+        .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
+    attach_inventory_notification_diagnostics(
+        &mut val,
+        inv.max_notification_seq,
+        inv.pending_notification_count,
+    );
+    Ok(val)
 }
 
-/// Preview or explicitly confirm resuming eligible confirmed-unsent queued items after
-/// uninstall/reinstall (`patmat daemon resume-queue [--confirm]`, #46 AC3/AC4; ADR 0009, Q31).
+/// Preview or explicitly confirm resuming eligible confirmed-unsent queued items and gated
+/// pending notifications after uninstall/reinstall (`patmat daemon resume-queue [--confirm]`,
+/// #46 AC3/AC4; ADR 0009, Q31; FIX-05 × FIX-10).
 ///
 /// Guarantees:
-/// - `confirm: false` is strictly read-only and previews eligible queued vs isolated unknown items.
-/// - `confirm: true` atomically excludes revoked/ended items, confirms `queue-resume-gate.json`
-///   (`paused: false`, `unknown_deliveries_remain_isolated: true`), and nudges ONLY eligible
-///   unpaused targets — `delivery_unknown` items ALWAYS remain isolated & paused for manual
-///   `resolve_delivery`.
+/// - `confirm: false` is strictly read-only and previews eligible queued items, eligible gated
+///   pending notifications, and isolated unknown items.
+/// - `confirm: true` atomically excludes revoked/ended items and ended-target notifications,
+///   persists confirmed `queue-resume-gate.json` (`paused: false`,
+///   `unknown_deliveries_remain_isolated: true`) BEFORE updating RAM or waking targets, and nudges
+///   ONLY eligible unpaused queue/notification targets — `delivery_unknown` targets ALWAYS remain
+///   isolated & paused for manual `resolve_delivery`.
 pub fn handle_resume_queue(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
     let parsed: DaemonResumeQueueParams = if params.is_null() {
         DaemonResumeQueueParams::default()
@@ -235,7 +363,9 @@ pub fn handle_resume_queue(state: &Arc<DaemonState>, params: Value) -> Result<Va
             .queue_gate_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let (gate, is_paused, preview_cutoff) = match state.queue_resume_gate_state() {
+        let ram_state = state.queue_resume_gate_state();
+        let ram_notif_cutoff = notification_cutoff_from_gate_state(&ram_state);
+        let (gate, is_paused, preview_cutoff, preview_notif_cutoff) = match ram_state {
             QueueResumeGateState::LoadFailed { reason } => {
                 match QueueResumeGateStore::load_readonly(&state.paths.state_dir, state.paths.uid) {
                     Ok(Some(rec)) => {
@@ -245,9 +375,14 @@ pub fn handle_resume_queue(state: &Arc<DaemonState>, params: Value) -> Result<Va
                         } else {
                             Some(0)
                         };
-                        (Some(rec), paused, cutoff)
+                        let notif_cutoff = if paused {
+                            rec.paused_notification_cutoff()
+                        } else {
+                            None
+                        };
+                        (Some(rec), paused, cutoff, notif_cutoff)
                     }
-                    Ok(None) => (None, true, None),
+                    Ok(None) => (None, true, None, ram_notif_cutoff),
                     Err(disk_err) => {
                         let err = PatmatError::new(
                             ErrorCode::DaemonUnavailable,
@@ -267,7 +402,12 @@ pub fn handle_resume_queue(state: &Arc<DaemonState>, params: Value) -> Result<Va
                 } else {
                     Some(0)
                 };
-                (Some(g), paused, cutoff)
+                let notif_cutoff = if paused {
+                    g.paused_notification_cutoff()
+                } else {
+                    None
+                };
+                (Some(g), paused, cutoff, notif_cutoff)
             }
             QueueResumeGateState::None => {
                 match QueueResumeGateStore::load_readonly(&state.paths.state_dir, state.paths.uid) {
@@ -278,9 +418,14 @@ pub fn handle_resume_queue(state: &Arc<DaemonState>, params: Value) -> Result<Va
                         } else {
                             Some(0)
                         };
-                        (Some(rec), paused, cutoff)
+                        let notif_cutoff = if paused {
+                            rec.paused_notification_cutoff()
+                        } else {
+                            None
+                        };
+                        (Some(rec), paused, cutoff, notif_cutoff)
                     }
-                    Ok(None) => (None, false, Some(0)),
+                    Ok(None) => (None, false, Some(0), None),
                     Err(disk_err) => {
                         let err = PatmatError::new(
                             ErrorCode::DaemonUnavailable,
@@ -292,18 +437,24 @@ pub fn handle_resume_queue(state: &Arc<DaemonState>, params: Value) -> Result<Va
                 }
             }
         };
-        let preview = {
+        let (preview, notif_preview) = {
             let store = state.store();
-            store
+            let preview = store
                 .preview_queue_resume_eligibility_for_cutoff(preview_cutoff)
-                .map_err(|e| RpcError::application(&e))?
+                .map_err(|e| RpcError::application(&e))?;
+            let notif_preview = store
+                .preview_notification_resume_eligibility(preview_notif_cutoff)
+                .map_err(|e| RpcError::application(&e))?;
+            (preview, notif_preview)
         };
+        let resumed_targets =
+            merge_target_ids(&preview.eligible_target_ids, &notif_preview.eligible_target_ids);
         let res = DaemonResumeQueueResult {
             confirmed: false,
             already_resumed: !is_paused,
             confirmed_at_ms: gate.as_ref().and_then(|g| g.confirmed_at_ms),
             confirmed_by: gate.as_ref().and_then(|g| g.confirmed_by.clone()),
-            resumed_targets: preview.eligible_target_ids,
+            resumed_targets,
             resumed_queued_count: preview.eligible_queued_ids.len(),
             resumed_queued_ids: preview.eligible_queued_ids,
             excluded_revoked_count: preview.excluded_revoked_ids.len(),
@@ -313,8 +464,10 @@ pub fn handle_resume_queue(state: &Arc<DaemonState>, params: Value) -> Result<Va
             unknown_deliveries_remain_isolated: true,
             queue_resume_gate: gate,
         };
-        return serde_json::to_value(res)
-            .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()));
+        let mut val = serde_json::to_value(res)
+            .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
+        attach_notification_resume_diagnostics(&mut val, &notif_preview);
+        return Ok(val);
     }
 
     let _mut_guard = state
@@ -331,7 +484,7 @@ pub fn handle_resume_queue(state: &Arc<DaemonState>, params: Value) -> Result<Va
         .take(128)
         .collect::<String>();
 
-    let (elig, gate_after, already_resumed, wake_ids, targets_to_nudge) = {
+    let (elig, notif_elig, gate_after, already_resumed, wake_ids, targets_to_nudge) = {
         let _gate_guard = state
             .queue_gate_lock
             .lock()
@@ -350,34 +503,39 @@ pub fn handle_resume_queue(state: &Arc<DaemonState>, params: Value) -> Result<Va
                 },
             )?;
         let ram_state = state.queue_resume_gate_state();
-        let (effective_gate, is_paused, cutoff) = match (ram_state, disk_gate) {
+        let ram_notif_cutoff = notification_cutoff_from_gate_state(&ram_state);
+        let (effective_gate, is_paused, cutoff, notif_cutoff) = match (ram_state, disk_gate) {
             (QueueResumeGateState::LoadFailed { .. }, Some(rec)) => {
                 let paused = rec.has_pending_old_work_to_confirm();
                 let cutoff = rec.max_paused_queue_seq;
-                (Some(rec), paused, cutoff)
+                let notif_cutoff = rec.paused_notification_cutoff();
+                (Some(rec), paused, cutoff, notif_cutoff)
             }
             (QueueResumeGateState::LoadFailed { .. }, None) => {
                 // Gate file was removed after a startup load failure: keep conservative `None`
-                // cutoff for this confirmation and persist a clean confirmed record.
-                (None, true, None)
+                // cutoff for BOTH delivery queue and notifications and persist a clean confirmed record.
+                (None, true, None, ram_notif_cutoff)
             }
             (QueueResumeGateState::Loaded(ram_gate), disk_opt) => {
                 let g = disk_opt.unwrap_or(ram_gate);
                 let paused = g.has_pending_old_work_to_confirm();
                 let cutoff = g.max_paused_queue_seq;
-                (Some(g), paused, cutoff)
+                let notif_cutoff = g.paused_notification_cutoff();
+                (Some(g), paused, cutoff, notif_cutoff)
             }
             (QueueResumeGateState::None, Some(rec)) => {
                 let paused = rec.has_pending_old_work_to_confirm();
                 let cutoff = rec.max_paused_queue_seq;
-                (Some(rec), paused, cutoff)
+                let notif_cutoff = rec.paused_notification_cutoff();
+                (Some(rec), paused, cutoff, notif_cutoff)
             }
-            (QueueResumeGateState::None, None) => (None, false, Some(0)),
+            (QueueResumeGateState::None, None) => (None, false, Some(0), None),
         };
 
         if !is_paused {
-            // If an empty confirmed-zero gate (`paused: true, cutoff: Some(0)`, 0 active work)
-            // is still marked `paused` on disk, confirm it cleanly while reporting `already_resumed`.
+            // If an empty confirmed-zero gate (`paused: true`, queue & notification cutoffs `Some(0)`,
+            // 0 active work) is still marked `paused` on disk, confirm it cleanly while reporting
+            // `already_resumed`.
             let final_gate = if effective_gate.as_ref().is_some_and(|g| g.paused) {
                 let now = now_utc_ms();
                 let persisted = QueueResumeGateStore::confirm_resume(
@@ -394,7 +552,10 @@ pub fn handle_resume_queue(state: &Arc<DaemonState>, params: Value) -> Result<Va
                 state.set_queue_resume_gate(next_gate.clone());
                 next_gate
             } else {
-                if matches!(state.queue_resume_gate_state(), QueueResumeGateState::LoadFailed { .. }) {
+                if matches!(
+                    state.queue_resume_gate_state(),
+                    QueueResumeGateState::LoadFailed { .. }
+                ) {
                     state.set_queue_resume_gate(effective_gate.clone());
                 }
                 effective_gate
@@ -405,14 +566,25 @@ pub fn handle_resume_queue(state: &Arc<DaemonState>, params: Value) -> Result<Va
                     .preview_queue_resume_eligibility_for_cutoff(Some(0))
                     .map_err(|e| RpcError::application(&e))?
             };
-            (preview, final_gate, true, Vec::new(), Vec::new())
+            (
+                preview,
+                NotificationResumeEligibility::default(),
+                final_gate,
+                true,
+                Vec::new(),
+                Vec::new(),
+            )
         } else {
             let now = now_utc_ms();
-            let elig = {
+            let (elig, notif_elig) = {
                 let mut store = state.store();
-                store
+                let elig = store
                     .prepare_queue_resume_eligibility_for_cutoff(now, cutoff)
-                    .map_err(|e| RpcError::application(&e))?
+                    .map_err(|e| RpcError::application(&e))?;
+                let notif_elig = store
+                    .prepare_notification_resume_eligibility(now, notif_cutoff)
+                    .map_err(|e| RpcError::application(&e))?;
+                (elig, notif_elig)
             };
             // Persist confirmed gate strictly BEFORE updating RAM state or waking targets!
             let confirmed_gate = QueueResumeGateStore::confirm_resume(
@@ -426,12 +598,14 @@ pub fn handle_resume_queue(state: &Arc<DaemonState>, params: Value) -> Result<Va
                 Some(g) => g,
                 None => {
                     let mut fallback = effective_gate.unwrap_or_else(|| {
-                        QueueResumeGateRecord::armed_with_cutoff(
+                        QueueResumeGateRecord::armed_with_cutoffs(
                             QueuePauseReason::UninstallPreservedData,
                             now,
                             Some(VERSION.to_string()),
                             UninstallWorkSummary::default(),
                             cutoff,
+                            notif_cutoff.flatten(),
+                            None,
                         )
                     });
                     fallback.confirm_resume(now, confirmed_by.clone());
@@ -446,10 +620,12 @@ pub fn handle_resume_queue(state: &Arc<DaemonState>, params: Value) -> Result<Va
             state.set_queue_resume_gate(Some(final_gate.clone()));
             let mut wake_ids = elig.excluded_revoked_ids.clone();
             wake_ids.extend(elig.excluded_ended_ids.iter().cloned());
-            // Nudge eligible targets PLUS any live unpaused target whose newer post-cutoff items
-            // were queued behind a gated item that just got cancelled/excluded (`delivery_unknown`
-            // targets have `paused_reason IS NOT NULL` and are NEVER returned here).
-            let mut targets_to_nudge = elig.eligible_target_ids.clone();
+            // Nudge eligible queue targets, eligible notification targets, PLUS any live unpaused
+            // target whose newer post-cutoff items were queued behind a gated item that just got
+            // cancelled/excluded (`delivery_unknown` targets have `paused_reason IS NOT NULL` and
+            // are NEVER included here).
+            let mut targets_to_nudge =
+                merge_target_ids(&elig.eligible_target_ids, &notif_elig.eligible_target_ids);
             let mut seen_targets: HashSet<String> = targets_to_nudge.iter().cloned().collect();
             let extra_targets = {
                 let store = state.store();
@@ -460,7 +636,14 @@ pub fn handle_resume_queue(state: &Arc<DaemonState>, params: Value) -> Result<Va
                     targets_to_nudge.push(target_id);
                 }
             }
-            (elig, Some(final_gate), false, wake_ids, targets_to_nudge)
+            (
+                elig,
+                notif_elig,
+                Some(final_gate),
+                false,
+                wake_ids,
+                targets_to_nudge,
+            )
         }
     };
 
@@ -473,12 +656,14 @@ pub fn handle_resume_queue(state: &Arc<DaemonState>, params: Value) -> Result<Va
             .resume_eligible_targets_after_confirm(&targets_to_nudge);
     }
 
+    let resumed_targets =
+        merge_target_ids(&elig.eligible_target_ids, &notif_elig.eligible_target_ids);
     let res = DaemonResumeQueueResult {
         confirmed: true,
         already_resumed,
         confirmed_at_ms: gate_after.as_ref().and_then(|g| g.confirmed_at_ms),
         confirmed_by: gate_after.as_ref().and_then(|g| g.confirmed_by.clone()),
-        resumed_targets: elig.eligible_target_ids,
+        resumed_targets,
         resumed_queued_count: elig.eligible_queued_ids.len(),
         resumed_queued_ids: elig.eligible_queued_ids,
         excluded_revoked_count: elig.excluded_revoked_ids.len(),
@@ -488,5 +673,544 @@ pub fn handle_resume_queue(state: &Arc<DaemonState>, params: Value) -> Result<Va
         unknown_deliveries_remain_isolated: true,
         queue_resume_gate: gate_after,
     };
-    serde_json::to_value(res).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
+    let mut val = serde_json::to_value(res)
+        .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
+    attach_notification_resume_diagnostics(&mut val, &notif_elig);
+    Ok(val)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::fs;
+
+    use patmat_core::identity::{HostKind, Incarnation};
+    use patmat_host::process::HostExecEnv;
+    use patmat_store::{
+        EnqueueNotificationJobParams, NotificationJobEnqueueOutcome, NotificationJobState,
+        NotificationKind, NotificationTaskKind, Store,
+    };
+    use tempfile::TempDir;
+
+    use crate::paths::{RuntimePaths, effective_uid};
+
+    fn make_control_test_state(tmp: &TempDir) -> Arc<DaemonState> {
+        let state_dir = tmp.path().join("state");
+        let runtime_dir = tmp.path().join("run");
+        let config_dir = tmp.path().join("config");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&runtime_dir).unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let now = now_utc_ms();
+        let store = Store::open(&state_dir, now).unwrap();
+        let paths = RuntimePaths {
+            daemon_lock: state_dir.join("daemon.lock"),
+            spawn_lock: state_dir.join("spawn.lock"),
+            log_dir: state_dir.join("logs"),
+            backups_dir: state_dir.join("backups"),
+            credentials_dir: state_dir.join("credentials"),
+            config_dir,
+            socket_path: runtime_dir.join("d.sock"),
+            state_dir,
+            runtime_dir,
+            test_mode: true,
+            uid: effective_uid(),
+        };
+        let exec_env = HostExecEnv {
+            path: "/usr/bin:/bin".to_string(),
+            home: Some(tmp.path().join("home").to_string_lossy().into_owned()),
+            mock_state: None,
+            herdr_bin: None,
+            hc_bin: None,
+        };
+        Arc::new(DaemonState::new(
+            "d_control_test".to_string(),
+            now,
+            paths,
+            store,
+            exec_env,
+        ))
+    }
+
+    fn seed_instance(
+        store: &mut Store,
+        pane_id: &str,
+        incarnation_val: &str,
+        seed_byte: u8,
+        now: i64,
+    ) -> (String, String) {
+        let sess = store
+            .upsert_workspace_session(
+                HostKind::Herdr,
+                "ctrl-ws",
+                "/tmp/ctrl.sock",
+                "g-ctrl",
+                now,
+                || [0x50; 16],
+            )
+            .unwrap();
+        let inst_id = store
+            .reconcile_instance(
+                &sess.session_id,
+                pane_id,
+                "claude",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: incarnation_val.into(),
+                    source: "herdr".into(),
+                },
+                Some(incarnation_val),
+                now,
+                || [seed_byte; 16],
+            )
+            .unwrap()
+            .instance_id;
+        (sess.session_id, inst_id)
+    }
+
+    fn enqueue_notif(
+        store: &mut Store,
+        task_id: &str,
+        kind: NotificationKind,
+        rev: i64,
+        target_instance_id: &str,
+        now_ms: i64,
+    ) -> i64 {
+        match store
+            .enqueue_notification_job(&EnqueueNotificationJobParams {
+                task_id,
+                task_kind: NotificationTaskKind::Ask,
+                notification_kind: kind,
+                revision_seq: rev,
+                target_instance_id,
+                close_reason: None,
+                payload_json: None,
+                now_ms,
+            })
+            .unwrap()
+        {
+            NotificationJobEnqueueOutcome::Enqueued(rec)
+            | NotificationJobEnqueueOutcome::AlreadyExists(rec) => rec.seq,
+        }
+    }
+
+    #[test]
+    fn prepare_uninstall_captures_independent_notification_cutoff_and_pending_count() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_control_test_state(&tmp);
+
+        // 1. Empty store -> `(Some(0), Some(0), Some(0))` requiring zero confirmation.
+        let inv_empty = handle_work_inventory(&state).unwrap();
+        assert_eq!(inv_empty["max_queue_seq"], 0);
+        assert_eq!(inv_empty["max_notification_seq"], 0);
+        assert_eq!(inv_empty["pending_notification_count"], 0);
+        let parsed_inv: DaemonWorkInventoryResult =
+            serde_json::from_value(inv_empty.clone()).unwrap();
+        assert_eq!(parsed_inv.max_queue_seq, Some(0));
+
+        let prep_empty = handle_prepare_uninstall(
+            &state,
+            json!({ "continue_with_active_work": false, "purge_data": false }),
+        )
+        .unwrap();
+        assert_eq!(prep_empty["allowed"], true);
+        assert_eq!(prep_empty["max_queue_seq"], 0);
+        assert_eq!(prep_empty["max_notification_seq"], 0);
+        assert_eq!(prep_empty["pending_notification_count"], 0);
+        let parsed_prep: DaemonPrepareUninstallResult =
+            serde_json::from_value(prep_empty.clone()).unwrap();
+        let gate_empty = parsed_prep.queue_resume_gate.unwrap();
+        assert_eq!(gate_empty.max_paused_queue_seq, Some(0));
+        assert_eq!(gate_empty.max_paused_notification_seq, Some(0));
+        assert_eq!(gate_empty.pending_notification_count, Some(0));
+        assert!(gate_empty.is_confirmed_empty_all());
+        assert!(!gate_empty.has_pending_old_work_to_confirm());
+
+        // 2. Populated `notification_jobs` (2 pending) with empty `delivery_queue` ->
+        //    `max_paused_queue_seq = Some(0)`, `max_paused_notification_seq = Some(2)`,
+        //    `pending_notification_count = Some(2)`.
+        let now = now_utc_ms();
+        {
+            let mut store = state.store();
+            let (_sess_id, inst_id) = seed_instance(&mut store, "w1:p1", "sess-prep", 0x51, now);
+            let s1 = enqueue_notif(
+                &mut store,
+                "ask_prep_1",
+                NotificationKind::Success,
+                1,
+                &inst_id,
+                now + 1,
+            );
+            let s2 = enqueue_notif(
+                &mut store,
+                "ask_prep_2",
+                NotificationKind::Correction,
+                2,
+                &inst_id,
+                now + 2,
+            );
+            assert_eq!((s1, s2), (1, 2));
+        }
+
+        let prep_notif = handle_prepare_uninstall(
+            &state,
+            json!({ "continue_with_active_work": false, "purge_data": false }),
+        )
+        .unwrap();
+        assert_eq!(prep_notif["allowed"], true);
+        assert_eq!(prep_notif["max_queue_seq"], 0);
+        assert_eq!(prep_notif["max_notification_seq"], 2);
+        assert_eq!(prep_notif["pending_notification_count"], 2);
+        let parsed_prep2: DaemonPrepareUninstallResult =
+            serde_json::from_value(prep_notif).unwrap();
+        let gate_notif = parsed_prep2.queue_resume_gate.unwrap();
+        assert_eq!(gate_notif.max_paused_queue_seq, Some(0));
+        assert_eq!(gate_notif.max_paused_notification_seq, Some(2));
+        assert_eq!(gate_notif.pending_notification_count, Some(2));
+        assert!(gate_notif.has_pending_old_work_to_confirm());
+        assert_eq!(
+            notification_cutoff_from_gate_state(&state.queue_resume_gate_state()),
+            Some(Some(2))
+        );
+    }
+
+    #[test]
+    fn resume_queue_preview_and_confirm_respect_independent_notification_cutoff_and_isolate_paused_targets()
+    {
+        let tmp = TempDir::new().unwrap();
+        let state = make_control_test_state(&tmp);
+        let now = now_utc_ms();
+
+        let (inst_a_id, inst_b_id, seq_a_old, seq_b_paused, seq_c_ended, seq_a_post) = {
+            let mut store = state.store();
+            let (_sess_a, inst_a_id) = seed_instance(&mut store, "w1:p1", "sess-a", 0x61, now);
+            let (sess_b, inst_b_id) = seed_instance(&mut store, "w1:p2", "sess-b", 0x62, now);
+            let (_sess_c, inst_c_id) = seed_instance(&mut store, "w1:p3", "sess-c", 0x63, now);
+
+            // Mark Target B paused by `delivery_unknown` and Target C ended.
+            store
+                .connection()
+                .execute_batch(&format!(
+                    "INSERT INTO target_queue_states (target_instance_id, target_host, target_session_id, paused_reason, paused_at, updated_at)
+                     VALUES ('{inst_b_id}', 'herdr', '{sess_b}', 'delivery_unknown', {now}, {now});"
+                ))
+                .unwrap();
+            store.end_instance(&inst_c_id, now + 1).unwrap();
+
+            let s_a = enqueue_notif(
+                &mut store,
+                "ask_old_a",
+                NotificationKind::Success,
+                1,
+                &inst_a_id,
+                now + 2,
+            );
+            let s_b = enqueue_notif(
+                &mut store,
+                "ask_old_b",
+                NotificationKind::Success,
+                1,
+                &inst_b_id,
+                now + 3,
+            );
+            let s_c = enqueue_notif(
+                &mut store,
+                "ask_old_c",
+                NotificationKind::Failure,
+                1,
+                &inst_c_id,
+                now + 4,
+            );
+            // Post-cutoff notification arriving after uninstall gate was armed.
+            let s_a_post = enqueue_notif(
+                &mut store,
+                "ask_new_a",
+                NotificationKind::Correction,
+                2,
+                &inst_a_id,
+                now + 5,
+            );
+            (inst_a_id, inst_b_id, s_a, s_b, s_c, s_a_post)
+        };
+
+        // Arm gate with `max_paused_queue_seq = Some(0)` (empty delivery_queue) and
+        // `max_paused_notification_seq = Some(seq_c_ended)` (excludes `seq_a_post`).
+        let armed = QueueResumeGateStore::arm_with_cutoffs(
+            &state.paths.state_dir,
+            state.paths.uid,
+            QueuePauseReason::UninstallPreservedData,
+            now + 4,
+            Some(VERSION.to_string()),
+            UninstallWorkSummary::default(),
+            Some(0),
+            Some(seq_c_ended),
+            Some(3),
+        )
+        .unwrap();
+        state.set_queue_resume_gate(Some(armed));
+
+        // 1. Preview (`confirm: false`): strictly read-only, surfaces ONLY gated seqs <= seq_c_ended.
+        let prev = handle_resume_queue(&state, json!({ "confirm": false })).unwrap();
+        assert_eq!(prev["confirmed"], false);
+        assert_eq!(prev["already_resumed"], false);
+        assert_eq!(prev["resumed_queued_count"], 0);
+        assert_eq!(prev["resumed_notification_count"], 1);
+        assert_eq!(prev["resumed_notification_seqs"], json!([seq_a_old]));
+        assert_eq!(prev["resumed_notification_targets"], json!([inst_a_id]));
+        assert_eq!(prev["excluded_ended_notification_count"], 1);
+        assert_eq!(
+            prev["excluded_ended_notification_seqs"],
+            json!([seq_c_ended])
+        );
+        assert_eq!(prev["paused_target_notification_count"], 1);
+        assert_eq!(
+            prev["paused_target_notification_seqs"],
+            json!([seq_b_paused])
+        );
+        // Existing typed IPC struct MUST still deserialize cleanly!
+        let prev_typed: DaemonResumeQueueResult = serde_json::from_value(prev).unwrap();
+        assert_eq!(prev_typed.resumed_targets, vec![inst_a_id.clone()]);
+        assert!(prev_typed.unknown_deliveries_remain_isolated);
+
+        // Read-only invariant: ended job `seq_c_ended` is STILL `pending` after preview!
+        {
+            let store = state.store();
+            assert_eq!(
+                store
+                    .get_notification_job_by_seq(seq_c_ended)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                NotificationJobState::Pending
+            );
+        }
+
+        // 2. Confirm (`confirm: true`): skips ended job, isolates paused Target B, confirms disk
+        //    + RAM gate, wakes only eligible Target A.
+        let conf = handle_resume_queue(
+            &state,
+            json!({ "confirm": true, "confirmed_by": "test:confirm" }),
+        )
+        .unwrap();
+        assert_eq!(conf["confirmed"], true);
+        assert_eq!(conf["already_resumed"], false);
+        assert_eq!(conf["resumed_notification_count"], 1);
+        assert_eq!(conf["resumed_notification_seqs"], json!([seq_a_old]));
+        assert_eq!(conf["resumed_notification_targets"], json!([inst_a_id]));
+        assert_eq!(conf["excluded_ended_notification_count"], 1);
+        assert_eq!(
+            conf["excluded_ended_notification_seqs"],
+            json!([seq_c_ended])
+        );
+        assert_eq!(conf["paused_target_notification_count"], 1);
+        assert_eq!(
+            conf["paused_target_notification_seqs"],
+            json!([seq_b_paused])
+        );
+        let conf_typed: DaemonResumeQueueResult = serde_json::from_value(conf).unwrap();
+        assert_eq!(conf_typed.resumed_targets, vec![inst_a_id]);
+        assert!(!conf_typed.queue_resume_gate.unwrap().paused);
+
+        // Disk AND RAM gates are now confirmed (`paused: false`).
+        let disk_after = QueueResumeGateStore::load_readonly(
+            &state.paths.state_dir,
+            state.paths.uid,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!disk_after.paused);
+        assert_eq!(
+            notification_cutoff_from_gate_state(&state.queue_resume_gate_state()),
+            None
+        );
+
+        // Verify SQLite state: ended job skipped, paused target B STILL paused & pending,
+        // eligible old job & post-cutoff job still pending for Target A worker.
+        {
+            let store = state.store();
+            let job_c = store
+                .get_notification_job_by_seq(seq_c_ended)
+                .unwrap()
+                .unwrap();
+            assert_eq!(job_c.state, NotificationJobState::Skipped);
+            assert_eq!(job_c.error_code.as_deref(), Some("stale_instance"));
+
+            let job_b = store
+                .get_notification_job_by_seq(seq_b_paused)
+                .unwrap()
+                .unwrap();
+            assert_eq!(job_b.state, NotificationJobState::Pending);
+            let tqs_b = store.get_target_queue_state(&inst_b_id).unwrap().unwrap();
+            assert_eq!(tqs_b.paused_reason.as_deref(), Some("delivery_unknown"));
+
+            assert_eq!(
+                store
+                    .get_notification_job_by_seq(seq_a_old)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                NotificationJobState::Pending
+            );
+            assert_eq!(
+                store
+                    .get_notification_job_by_seq(seq_a_post)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                NotificationJobState::Pending
+            );
+        }
+
+        // 3. Re-confirming is idempotent (`already_resumed: true`, 0 notifications).
+        let conf2 = handle_resume_queue(&state, json!({ "confirm": true })).unwrap();
+        assert_eq!(conf2["already_resumed"], true);
+        assert_eq!(conf2["resumed_notification_count"], 0);
+    }
+
+    #[test]
+    fn resume_queue_legacy_gate_without_notification_cutoff_fails_closed_for_notifications() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_control_test_state(&tmp);
+        let now = now_utc_ms();
+
+        let seq1 = {
+            let mut store = state.store();
+            let (_sess_id, inst_id) = seed_instance(&mut store, "w1:p1", "sess-legacy", 0x71, now);
+            enqueue_notif(
+                &mut store,
+                "ask_legacy_1",
+                NotificationKind::Success,
+                1,
+                &inst_id,
+                now + 1,
+            )
+        };
+
+        // Write a legacy gate file with `max_paused_queue_seq: 0` and NO `max_paused_notification_seq`.
+        let gate_path = QueueResumeGateStore::path_in(&state.paths.state_dir);
+        let legacy_json = r#"{
+            "schema_version": 1,
+            "paused": true,
+            "reason": "uninstall_preserved_data",
+            "paused_at_ms": 1700000000000,
+            "requires_user_confirmation": true,
+            "unknown_deliveries_remain_isolated": true,
+            "pending_snapshot": {
+                "running_count": 0,
+                "queued_count": 0,
+                "delivery_unknown_count": 0,
+                "source": "legacy"
+            },
+            "max_paused_queue_seq": 0
+        }"#;
+        fs::write(&gate_path, legacy_json).unwrap();
+        let loaded = QueueResumeGateStore::load_readonly(&state.paths.state_dir, state.paths.uid)
+            .unwrap()
+            .unwrap();
+        state.set_queue_resume_gate(Some(loaded));
+
+        assert_eq!(
+            notification_cutoff_from_gate_state(&state.queue_resume_gate_state()),
+            Some(None)
+        );
+        let prev = handle_resume_queue(&state, json!({ "confirm": false })).unwrap();
+        assert_eq!(prev["already_resumed"], false);
+        assert_eq!(prev["resumed_queued_count"], 0);
+        assert_eq!(prev["resumed_notification_count"], 1);
+        assert_eq!(prev["resumed_notification_seqs"], json!([seq1]));
+
+        let conf = handle_resume_queue(&state, json!({ "confirm": true })).unwrap();
+        assert_eq!(conf["already_resumed"], false);
+        assert_eq!(conf["resumed_notification_count"], 1);
+        assert_eq!(
+            notification_cutoff_from_gate_state(&state.queue_resume_gate_state()),
+            None
+        );
+    }
+
+    #[test]
+    fn resume_queue_confirmed_empty_both_cutoffs_and_load_failed_semantics() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_control_test_state(&tmp);
+        let now = now_utc_ms();
+
+        // 1. Confirmed-empty `(Some(0), Some(0), Some(0))` -> `already_resumed: true` on preview.
+        let empty = QueueResumeGateStore::arm_with_cutoffs(
+            &state.paths.state_dir,
+            state.paths.uid,
+            QueuePauseReason::UninstallPreservedData,
+            now,
+            Some(VERSION.to_string()),
+            UninstallWorkSummary::default(),
+            Some(0),
+            Some(0),
+            Some(0),
+        )
+        .unwrap();
+        state.set_queue_resume_gate(Some(empty));
+        let prev = handle_resume_queue(&state, json!({ "confirm": false })).unwrap();
+        assert_eq!(prev["already_resumed"], true);
+        assert_eq!(prev["resumed_notification_count"], 0);
+
+        // 2. `QueueResumeGateState::LoadFailed` derives fail-closed `Some(None)`.
+        assert_eq!(
+            notification_cutoff_from_gate_state(&QueueResumeGateState::LoadFailed {
+                reason: "corrupt".to_string()
+            }),
+            Some(None)
+        );
+        assert_eq!(
+            notification_cutoff_from_gate_state(&QueueResumeGateState::None),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resume_queue_confirm_disk_persist_failure_preserves_paused_ram_state() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let state = make_control_test_state(&tmp);
+        let now = now_utc_ms();
+
+        let armed = QueueResumeGateStore::arm_with_cutoffs(
+            &state.paths.state_dir,
+            state.paths.uid,
+            QueuePauseReason::UninstallPreservedData,
+            now,
+            Some(VERSION.to_string()),
+            UninstallWorkSummary::default(),
+            Some(0),
+            Some(5),
+            Some(1),
+        )
+        .unwrap();
+        state.set_queue_resume_gate(Some(armed));
+
+        // Make `state_dir` read-only (`0500`) so `load_readonly` succeeds while atomic temp-file
+        // creation inside `confirm_resume` fails -> RAM gate MUST remain paused!
+        fs::set_permissions(&state.paths.state_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let err = handle_resume_queue(&state, json!({ "confirm": true }));
+        fs::set_permissions(&state.paths.state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(err.is_err(), "disk persist failure must fail resume confirm");
+        assert!(
+            state.is_queue_paused_pending_confirm(),
+            "RAM gate MUST remain paused when disk confirmation fails"
+        );
+        assert_eq!(
+            notification_cutoff_from_gate_state(&state.queue_resume_gate_state()),
+            Some(Some(5))
+        );
+    }
 }

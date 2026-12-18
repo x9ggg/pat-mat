@@ -803,12 +803,30 @@ impl OperationPlan {
 
         if let Some(ref gate) = self.queue_resume_gate {
             lines.push(String::new());
-            lines.push(format!(
+            let mut details = format!(
                 "Pre-reinstall queue resume gate: paused={} reason={} (unknown_deliveries_remain_isolated={})",
                 gate.paused,
                 gate.reason.as_str(),
                 gate.unknown_deliveries_remain_isolated
-            ));
+            );
+            if gate.max_paused_queue_seq.is_some()
+                || gate.max_paused_notification_seq.is_some()
+                || gate.pending_notification_count.is_some()
+            {
+                details.push_str(&format!(
+                    " [queue_cutoff={}, notification_cutoff={}, pending_notifications={}]",
+                    gate.max_paused_queue_seq
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "fail_closed".to_string()),
+                    gate.max_paused_notification_seq
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "fail_closed".to_string()),
+                    gate.pending_notification_count
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "unknown".to_string()),
+                ));
+            }
+            lines.push(details);
         }
 
         lines.join("\n")
@@ -1144,15 +1162,18 @@ impl Default for UninstallPlanOptions {
     }
 }
 
-/// Explicit active-work & queue-cutoff inventory completeness (FIX-05.4):
-/// distinguishes a verified complete DB/WAL snapshot (`Complete { work, cutoff }`), confirmed
-/// absent database (`Absent`), and an incomplete/degraded snapshot (`Incomplete { work, reason }`)
-/// that may only be used for degraded display and NEVER as a precise allow cutoff.
+/// Explicit active-work & independent queue/notification cutoff completeness (FIX-05.4 × FIX-10.8):
+/// distinguishes a verified complete DB/WAL snapshot (`Complete { work, cutoff,
+/// max_notification_seq, pending_notification_count }`), confirmed absent database (`Absent`),
+/// and an incomplete/degraded snapshot (`Incomplete { work, reason }`) that may only be used for
+/// degraded display and NEVER as a precise allow cutoff.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum QueueInventory {
     Complete {
         work: UninstallWorkSummary,
         cutoff: i64,
+        max_notification_seq: Option<i64>,
+        pending_notification_count: usize,
     },
     Absent {
         work: UninstallWorkSummary,
@@ -1161,6 +1182,19 @@ pub(crate) enum QueueInventory {
         work: UninstallWorkSummary,
         reason: String,
     },
+}
+
+/// Wire shape for `daemon_work_inventory` that reads additive FIX-10 notification cutoff fields
+/// while remaining backward-compatible with older daemons that omit them (`None` -> fail-closed).
+#[derive(Deserialize)]
+struct LiveDaemonWorkInventoryWire {
+    work: UninstallWorkSummary,
+    #[serde(default)]
+    max_queue_seq: Option<i64>,
+    #[serde(default)]
+    max_notification_seq: Option<i64>,
+    #[serde(default)]
+    pending_notification_count: usize,
 }
 
 impl QueueInventory {
@@ -1213,18 +1247,43 @@ pub(crate) fn inspect_queue_inventory(env: &InstallEnv) -> QueueInventory {
             if let Ok(mut client) =
                 DaemonClient::connect_existing(&rt_paths, patmat_proto::ClientKind::Doctor)
             {
-                if let Ok(inv) = client.daemon_work_inventory() {
-                    return match inv.max_queue_seq {
-                        Some(cutoff) => QueueInventory::Complete {
-                            work: inv.work,
-                            cutoff,
-                        },
-                        None => QueueInventory::Incomplete {
-                            work: inv.work,
-                            reason: "live daemon work inventory did not report a monotonic queue cutoff"
-                                .to_string(),
-                        },
-                    };
+                match client.call::<_, LiveDaemonWorkInventoryWire>(
+                    "daemon_work_inventory",
+                    &serde_json::json!({}),
+                ) {
+                    Ok(inv) => {
+                        return match inv.max_queue_seq {
+                            Some(cutoff) => QueueInventory::Complete {
+                                work: inv.work,
+                                cutoff,
+                                max_notification_seq: inv.max_notification_seq,
+                                pending_notification_count: inv.pending_notification_count,
+                            },
+                            None => QueueInventory::Incomplete {
+                                work: inv.work,
+                                reason: "live daemon work inventory did not report a monotonic queue cutoff"
+                                    .to_string(),
+                            },
+                        };
+                    }
+                    Err(err) if err.code == ErrorCode::IpcError => {
+                        if let Ok(inv) = client.daemon_work_inventory() {
+                            return match inv.max_queue_seq {
+                                Some(cutoff) => QueueInventory::Complete {
+                                    work: inv.work,
+                                    cutoff,
+                                    max_notification_seq: None,
+                                    pending_notification_count: 0,
+                                },
+                                None => QueueInventory::Incomplete {
+                                    work: inv.work,
+                                    reason: "live daemon work inventory did not report a monotonic queue cutoff"
+                                        .to_string(),
+                                },
+                            };
+                        }
+                    }
+                    Err(_) => {}
                 }
             }
         }
@@ -1255,11 +1314,15 @@ pub(crate) fn inspect_queue_inventory(env: &InstallEnv) -> QueueInventory {
     }
 
     if active.db_readable && active.warning.is_none() {
-        if let Some(cutoff) = active.max_queue_seq {
+        if let (Some(cutoff), Some(max_notification_seq)) =
+            (active.max_queue_seq, active.max_notification_seq)
+        {
             summary.source = format!("{}+exec_handles", summary.source);
             return QueueInventory::Complete {
                 work: summary,
                 cutoff,
+                max_notification_seq: Some(max_notification_seq),
+                pending_notification_count: active.pending_notification_count,
             };
         }
     }
@@ -7661,6 +7724,183 @@ mod tests {
         assert_eq!(
             find_launcher_for_platform(&unix_repo, false),
             Some(unix_shim)
+        );
+    }
+
+    #[test]
+    fn inspect_queue_inventory_captures_independent_notification_cutoff_and_fails_closed_on_incomplete()
+    {
+        use patmat_core::identity::{HostKind, Incarnation};
+        use patmat_store::{
+            EnqueueNotificationJobParams, NotificationJobCasKey, NotificationJobEnqueueOutcome,
+            NotificationJobState, NotificationKind, NotificationTaskKind, Store,
+        };
+
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let repo = dir.path().join("repo");
+        let state_dir = home.join(".local/state/patmat");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let env = InstallEnv {
+            home: home.clone(),
+            path_env: "/usr/bin:/bin".to_string(),
+            shim_path: repo.join("scripts/patmat"),
+            repo_root: repo.clone(),
+            binary_path: None,
+            binary_override: None,
+            herdr_config_path: home.join(".config/herdr/config.toml"),
+            herdr_app_home: home.join(".config/herdr-app"),
+            install_state_dir: state_dir.clone(),
+            patmat_config_dir: home.join(".config/patmat"),
+            patmat_state_dir: state_dir.clone(),
+            ignored_install_state_dir_env: None,
+            pinned_ref: None,
+            has_herdr: false,
+            has_hc: false,
+            herdr_app_cli: false,
+        };
+
+        // 1. Absent DB -> QueueInventory::Absent.
+        assert!(matches!(
+            inspect_queue_inventory(&env),
+            QueueInventory::Absent { .. }
+        ));
+
+        // 2. Clean empty v6 DB -> Complete { cutoff: 0, max_notification_seq: Some(0), pending: 0 }.
+        let now = 1_700_000_000_000i64;
+        {
+            let store = Store::open(&state_dir, now).unwrap();
+            store
+                .connection()
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        match inspect_queue_inventory(&env) {
+            QueueInventory::Complete {
+                cutoff,
+                max_notification_seq,
+                pending_notification_count,
+                ..
+            } => {
+                assert_eq!(cutoff, 0);
+                assert_eq!(max_notification_seq, Some(0));
+                assert_eq!(pending_notification_count, 0);
+            }
+            other => panic!("expected Complete for empty DB, got {other:?}"),
+        }
+
+        // 3. Empty delivery_queue + 2 notification_jobs (1 pending, 1 skipped) -> Complete with
+        //    independent `cutoff == 0`, `max_notification_seq == Some(2)`, `pending == 1`.
+        {
+            let mut store = Store::open(&state_dir, now).unwrap();
+            let sess = store
+                .upsert_workspace_session(
+                    HostKind::Herdr,
+                    "plan-ws",
+                    "/tmp/plan.sock",
+                    "g-plan",
+                    now,
+                    || [0x31; 16],
+                )
+                .unwrap();
+            let inst = store
+                .reconcile_instance(
+                    &sess.session_id,
+                    "w1:p1",
+                    "claude",
+                    &Incarnation {
+                        kind: "host_session".into(),
+                        value: "sess-plan-notif".into(),
+                        source: "herdr".into(),
+                    },
+                    Some("worker"),
+                    now,
+                    || [0x32; 16],
+                )
+                .unwrap();
+            let first = match store
+                .enqueue_notification_job(&EnqueueNotificationJobParams {
+                    task_id: "ask_plan_1",
+                    task_kind: NotificationTaskKind::Ask,
+                    notification_kind: NotificationKind::Success,
+                    revision_seq: 1,
+                    target_instance_id: &inst.instance_id,
+                    close_reason: None,
+                    payload_json: None,
+                    now_ms: now + 1,
+                })
+                .unwrap()
+            {
+                NotificationJobEnqueueOutcome::Enqueued(r)
+                | NotificationJobEnqueueOutcome::AlreadyExists(r) => r,
+            };
+            let second = match store
+                .enqueue_notification_job(&EnqueueNotificationJobParams {
+                    task_id: "ask_plan_2",
+                    task_kind: NotificationTaskKind::Ask,
+                    notification_kind: NotificationKind::Correction,
+                    revision_seq: 2,
+                    target_instance_id: &inst.instance_id,
+                    close_reason: None,
+                    payload_json: None,
+                    now_ms: now + 2,
+                })
+                .unwrap()
+            {
+                NotificationJobEnqueueOutcome::Enqueued(r)
+                | NotificationJobEnqueueOutcome::AlreadyExists(r) => r,
+            };
+            assert!(
+                store
+                    .skip_pending_notification_job(
+                        &NotificationJobCasKey::new(
+                            first.task_id,
+                            NotificationKind::Success,
+                            first.revision_seq
+                        ),
+                        "superseded_by_correction",
+                        now + 3,
+                    )
+                    .unwrap()
+            );
+            assert_eq!(
+                store
+                    .get_notification_job_by_seq(second.seq)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                NotificationJobState::Pending
+            );
+            store
+                .connection()
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        match inspect_queue_inventory(&env) {
+            QueueInventory::Complete {
+                cutoff,
+                max_notification_seq,
+                pending_notification_count,
+                ..
+            } => {
+                assert_eq!(cutoff, 0);
+                assert_eq!(max_notification_seq, Some(2));
+                assert_eq!(pending_notification_count, 1);
+            }
+            other => panic!("expected Complete for populated notification_jobs, got {other:?}"),
+        }
+
+        // 4. Truncated WAL sidecar -> QueueInventory::Incomplete (NEVER returns stale Complete!).
+        let wal_path = state_dir.join("state.sqlite3-wal");
+        fs::write(&wal_path, b"short-wal").unwrap();
+        assert!(
+            matches!(
+                inspect_queue_inventory(&env),
+                QueueInventory::Incomplete { .. }
+            ),
+            "truncated WAL MUST produce QueueInventory::Incomplete so both cutoffs fail closed"
         );
     }
 }
