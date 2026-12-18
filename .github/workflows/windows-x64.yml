@@ -83,8 +83,15 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or -not ($verOut -match "0\.1\.0")) {
             throw "installed patmat.cmd version failed: $verOut"
           }
-          & (Join-Path $isoInstallDir "bin\patmat.cmd") daemon status --json | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "daemon status failed with exit $LASTEXITCODE" }
+          $statusJson = (& (Join-Path $isoInstallDir "bin\patmat.cmd") daemon status --json) -join "`n"
+          $statusExit = $LASTEXITCODE
+          if ($statusExit -ne 4) {
+            throw "expected exit 4 (daemon_unavailable) for stopped daemon status, got exit ${statusExit}: $statusJson"
+          }
+          $statusParsed = $statusJson | ConvertFrom-Json
+          if ($statusParsed.data.state -ne "stopped" -or $statusParsed.data.running -ne $false) {
+            throw "expected stopped daemon status JSON (state=stopped, running=false), got: $statusJson"
+          }
           & (Join-Path $isoInstallDir "bin\patmat.cmd") doctor --no-start --json | Out-Null
 
           # Verify startup item created & upgrade preserves user config, then selective uninstall removes owned item.

@@ -182,7 +182,8 @@ mod native {
 
     use crate::sys_windows::{
         OwnedHandle, SecurityAttributes, allocate_owner_only_sd, apply_owner_only_dacl,
-        current_user_sid, query_process_user_sid, to_wide_null,
+        current_user_sid, is_reparse_point, open_private_file_windows, query_process_user_sid,
+        to_wide_null,
     };
 
     const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
@@ -541,7 +542,14 @@ mod native {
             timeout_ms.min(u32::MAX as u64 - 1) as u32
         };
         let wr = unsafe { WaitForSingleObject(ov.h_event, wait_ms) };
-        if wr == WAIT_TIMEOUT {
+        if wr != WAIT_OBJECT_0 {
+            let wait_err = if wr == WAIT_TIMEOUT {
+                None
+            } else {
+                Some(io::Error::last_os_error())
+            };
+            // Always cancel and wait synchronously (`bWait = 1`) before returning so the kernel
+            // can never write into the caller's popped stack `ov` or buffer after return.
             unsafe {
                 CancelIoEx(pipe_handle, ov as *mut Overlapped);
             }
@@ -549,17 +557,19 @@ mod native {
             let _ = unsafe {
                 GetOverlappedResult(pipe_handle, ov as *mut Overlapped, &raw mut transferred, 1)
             };
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Windows Named Pipe I/O timed out",
-            ));
-        }
-        if wr != WAIT_OBJECT_0 {
-            return Err(io::Error::last_os_error());
+            if wr == WAIT_TIMEOUT {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Windows Named Pipe I/O timed out",
+                ));
+            }
+            return Err(wait_err.unwrap_or_else(|| {
+                io::Error::other(format!("WaitForSingleObject failed (status 0x{wr:08x})"))
+            }));
         }
         let mut transferred: u32 = 0;
         if unsafe {
-            GetOverlappedResult(pipe_handle, ov as *mut Overlapped, &raw mut transferred, 0)
+            GetOverlappedResult(pipe_handle, ov as *mut Overlapped, &raw mut transferred, 1)
         } == 0
         {
             let err = io::Error::last_os_error();
@@ -696,6 +706,61 @@ mod native {
     // OVERLAPPED struct exclusively; synchronized behind WindowsIpcListener's Mutex.
     unsafe impl Send for PendingPipeInstance {}
 
+    impl PendingPipeInstance {
+        /// Cancel any in-flight overlapped `ConnectNamedPipe` and wait synchronously (`bWait = 1`)
+        /// until the kernel finishes referencing `self.overlapped` and `self.connect_event`.
+        fn cancel_and_wait(&mut self) {
+            if self.already_connected {
+                return;
+            }
+            let ov_ptr = self.overlapped.as_mut() as *mut Overlapped;
+            unsafe {
+                CancelIoEx(self.handle.0, ov_ptr);
+            }
+            let mut transferred: u32 = 0;
+            let _ = unsafe { GetOverlappedResult(self.handle.0, ov_ptr, &raw mut transferred, 1) };
+            self.already_connected = true;
+        }
+    }
+
+    fn write_private_socket_marker(socket_marker_path: &Path, pipe_name: &str) -> io::Result<()> {
+        match fs::symlink_metadata(socket_marker_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink()
+                    || is_reparse_point(socket_marker_path).unwrap_or(true)
+                    || !meta.file_type().is_file()
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "refusing symlink, reparse point, or non-regular socket marker {}",
+                            socket_marker_path.display()
+                        ),
+                    ));
+                }
+                fs::remove_file(socket_marker_path)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let mut file =
+            open_private_file_windows(socket_marker_path, false, true, true, true, false)?;
+        if let Err(err) = file
+            .write_all(format!("{pipe_name}\n").as_bytes())
+            .and_then(|_| file.flush())
+        {
+            drop(file);
+            let _ = fs::remove_file(socket_marker_path);
+            return Err(err);
+        }
+        drop(file);
+        if let Err(err) = apply_owner_only_dacl(socket_marker_path) {
+            let _ = fs::remove_file(socket_marker_path);
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, err.message));
+        }
+        Ok(())
+    }
+
     /// Owner-protected Windows Named Pipe server listener with non-blocking `accept()`.
     pub struct WindowsIpcListener {
         config: WindowsPipeSecurityConfig,
@@ -775,9 +840,11 @@ mod native {
                 .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.message))?;
             let config = WindowsPipeSecurityConfig::for_endpoint(socket_marker_path, &sid)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message))?;
-            let pending = create_pending_pipe_instance(&config, true)?;
-            fs::write(socket_marker_path, format!("{}\n", config.pipe_name))?;
-            let _ = apply_owner_only_dacl(socket_marker_path);
+            let mut pending = create_pending_pipe_instance(&config, true)?;
+            if let Err(err) = write_private_socket_marker(socket_marker_path, &config.pipe_name) {
+                pending.cancel_and_wait();
+                return Err(err);
+            }
             Ok(Self {
                 config,
                 marker_path: socket_marker_path.to_path_buf(),
@@ -796,34 +863,60 @@ mod native {
                 .pending
                 .lock()
                 .map_err(|_| io::Error::other("Windows IPC listener mutex poisoned"))?;
-            let pending = guard.as_mut().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotConnected, "Windows IPC listener closed")
-            })?;
+            if guard.is_none() {
+                *guard = Some(create_pending_pipe_instance(&self.config, false)?);
+            }
+            let already_connected = guard
+                .as_ref()
+                .expect("pending armed above")
+                .already_connected;
 
-            if !pending.already_connected {
+            if !already_connected {
                 let wait_ms = if self.nonblocking.load(Ordering::SeqCst) {
                     0
                 } else {
                     INFINITE
                 };
-                let wr = unsafe { WaitForSingleObject(pending.connect_event.0, wait_ms) };
+                let wr = {
+                    let pending = guard.as_ref().expect("pending armed above");
+                    unsafe { WaitForSingleObject(pending.connect_event.0, wait_ms) }
+                };
                 if wr == WAIT_TIMEOUT {
                     return Err(io::Error::from(io::ErrorKind::WouldBlock));
                 }
                 if wr != WAIT_OBJECT_0 {
-                    return Err(io::Error::last_os_error());
+                    let err = io::Error::last_os_error();
+                    if let Some(mut broken) = guard.take() {
+                        broken.cancel_and_wait();
+                    }
+                    if let Ok(next_pending) = create_pending_pipe_instance(&self.config, false) {
+                        *guard = Some(next_pending);
+                    }
+                    return Err(err);
                 }
-                let mut ignored: u32 = 0;
-                if unsafe {
-                    GetOverlappedResult(
-                        pending.handle.0,
-                        pending.overlapped.as_mut() as *mut Overlapped,
-                        &raw mut ignored,
-                        0,
-                    )
-                } == 0
-                {
-                    return Err(io::Error::last_os_error());
+                let ov_ok = {
+                    let pending = guard.as_mut().expect("pending armed above");
+                    let mut ignored: u32 = 0;
+                    unsafe {
+                        GetOverlappedResult(
+                            pending.handle.0,
+                            pending.overlapped.as_mut() as *mut Overlapped,
+                            &raw mut ignored,
+                            0,
+                        )
+                    }
+                };
+                if ov_ok == 0 {
+                    let err = io::Error::last_os_error();
+                    // Clear the broken pipe instance so subsequent accept() calls recover cleanly
+                    // instead of looping forever on the same signaled event.
+                    if let Some(mut broken) = guard.take() {
+                        broken.cancel_and_wait();
+                    }
+                    if let Ok(next_pending) = create_pending_pipe_instance(&self.config, false) {
+                        *guard = Some(next_pending);
+                    }
+                    return Err(err);
                 }
             }
 
@@ -857,12 +950,9 @@ mod native {
         fn drop(&mut self) {
             if let Ok(mut guard) = self.pending.lock() {
                 if let Some(mut pending) = guard.take() {
-                    unsafe {
-                        CancelIoEx(
-                            pending.handle.0,
-                            pending.overlapped.as_mut() as *mut Overlapped,
-                        );
-                    }
+                    // Cancel and synchronously wait for overlapped completion BEFORE dropping
+                    // `Box<Overlapped>` and closing `connect_event`.
+                    pending.cancel_and_wait();
                 }
             }
             let _ = fs::remove_file(&self.marker_path);

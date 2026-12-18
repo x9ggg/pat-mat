@@ -554,6 +554,125 @@ test_linux_x64_and_arm64_packaging_and_install_sh_guards() {
   assert_contains "$(cat "$existing_dest/SKILL.md")" "untouched existing install" "ELF arch mismatch must leave existing install untouched"
 }
 
+test_install_sh_archive_prescan_and_same_fs_staging() {
+  local sha_cmd="sha256sum"
+  if command -v shasum >/dev/null 2>&1; then
+    sha_cmd="shasum -a 256"
+  fi
+  local existing_dest="$TEST_SANDBOX/existing-prescan"
+  mkdir -p "$existing_dest"
+  printf '# untouched prescan install\n' >"$existing_dest/SKILL.md"
+  local escape_target="$TEST_SANDBOX/escape-target"
+  mkdir -p "$escape_target"
+
+  # 1. Tarball containing a symlink + file written through it MUST be rejected BEFORE `tar -xzf`.
+  local sym_rel="$TEST_SANDBOX/rel-tar-symlink"
+  mkdir -p "$sym_rel"
+  local sym_archive="$sym_rel/patmat-0.1.0-linux-x64.tar.gz"
+  python3 - "$sym_archive" "$escape_target" <<'PYEOF'
+import io, sys, tarfile
+with tarfile.open(sys.argv[1], "w:gz") as tf:
+    ti = tarfile.TarInfo("escape")
+    ti.type = tarfile.SYMTYPE
+    ti.linkname = sys.argv[2]
+    tf.addfile(ti)
+    data = b"pwned"
+    ti2 = tarfile.TarInfo("escape/pwned.txt")
+    ti2.size = len(data)
+    tf.addfile(ti2, io.BytesIO(data))
+PYEOF
+  local sym_sha
+  sym_sha=$($sha_cmd "$sym_archive" | awk '{print tolower($1)}')
+  printf '%s  %s\n' "$sym_sha" "patmat-0.1.0-linux-x64.tar.gz" >"$sym_rel/SHA256SUMS"
+
+  local rc=0 err_out=""
+  err_out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_HOME="$existing_dest" PATMAT_TARGET="linux-x64" \
+    PATMAT_RELEASE_BASE_URL="file://$sym_rel" PATMAT_RELEASE_VERSION="0.1.0" \
+    "$REPO_ROOT/install.sh" 2>&1) || rc=$?
+  assert_eq 1 "$rc" "tar symlink escape archive must fail closed before extraction"
+  assert_contains "$err_out" "disallowed symlink, hardlink, device, or FIFO"
+  [ ! -e "$escape_target/pwned.txt" ] || fail "tar symlink escape wrote outside staging dir!"
+  assert_contains "$(cat "$existing_dest/SKILL.md")" "untouched prescan install"
+
+  # 2. Tarball containing a hardlink MUST be rejected BEFORE `tar -xzf`.
+  local hl_rel="$TEST_SANDBOX/rel-tar-hardlink"
+  mkdir -p "$hl_rel"
+  local hl_archive="$hl_rel/patmat-0.1.0-linux-x64.tar.gz"
+  python3 - "$hl_archive" <<'PYEOF'
+import io, sys, tarfile
+with tarfile.open(sys.argv[1], "w:gz") as tf:
+    data = b"hello"
+    ti = tarfile.TarInfo("a.txt")
+    ti.size = len(data)
+    tf.addfile(ti, io.BytesIO(data))
+    ti2 = tarfile.TarInfo("b.txt")
+    ti2.type = tarfile.LNKTYPE
+    ti2.linkname = "a.txt"
+    tf.addfile(ti2)
+PYEOF
+  local hl_sha
+  hl_sha=$($sha_cmd "$hl_archive" | awk '{print tolower($1)}')
+  printf '%s  %s\n' "$hl_sha" "patmat-0.1.0-linux-x64.tar.gz" >"$hl_rel/SHA256SUMS"
+
+  rc=0
+  err_out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_HOME="$existing_dest" PATMAT_TARGET="linux-x64" \
+    PATMAT_RELEASE_BASE_URL="file://$hl_rel" PATMAT_RELEASE_VERSION="0.1.0" \
+    "$REPO_ROOT/install.sh" 2>&1) || rc=$?
+  assert_eq 1 "$rc" "tar hardlink archive must fail closed before extraction"
+  assert_contains "$err_out" "disallowed symlink, hardlink, device, or FIFO"
+
+  # 3. Zip archive containing traversal or symlink entry MUST be rejected BEFORE `unzip`.
+  local zip_rel="$TEST_SANDBOX/rel-zip-bad"
+  mkdir -p "$zip_rel"
+  local zip_archive="$zip_rel/patmat-0.1.0-windows-x64.zip"
+  python3 - "$zip_archive" <<'PYEOF'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w") as zf:
+    zf.writestr("../escape.txt", b"bad")
+PYEOF
+  local zip_sha
+  zip_sha=$($sha_cmd "$zip_archive" | awk '{print tolower($1)}')
+  printf '%s  %s\n' "$zip_sha" "patmat-0.1.0-windows-x64.zip" >"$zip_rel/SHA256SUMS"
+
+  rc=0
+  err_out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_HOME="$existing_dest" PATMAT_TARGET="windows-x64" \
+    PATMAT_RELEASE_BASE_URL="file://$zip_rel" PATMAT_RELEASE_VERSION="0.1.0" \
+    "$REPO_ROOT/install.sh" 2>&1) || rc=$?
+  assert_eq 1 "$rc" "zip path traversal must fail closed before extraction"
+  assert_contains "$err_out" "unsafe path traversal"
+
+  local zip_sym_rel="$TEST_SANDBOX/rel-zip-sym"
+  mkdir -p "$zip_sym_rel"
+  local zip_sym_archive="$zip_sym_rel/patmat-0.1.0-windows-x64.zip"
+  python3 - "$zip_sym_archive" <<'PYEOF'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w") as zf:
+    zi = zipfile.ZipInfo("link_escape")
+    zi.create_system = 3
+    zi.external_attr = (0o120777 << 16)
+    zf.writestr(zi, b"/etc/passwd")
+PYEOF
+  local zip_sym_sha
+  zip_sym_sha=$($sha_cmd "$zip_sym_archive" | awk '{print tolower($1)}')
+  printf '%s  %s\n' "$zip_sym_sha" "patmat-0.1.0-windows-x64.zip" >"$zip_sym_rel/SHA256SUMS"
+
+  rc=0
+  err_out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_HOME="$existing_dest" PATMAT_TARGET="windows-x64" \
+    PATMAT_RELEASE_BASE_URL="file://$zip_sym_rel" PATMAT_RELEASE_VERSION="0.1.0" \
+    "$REPO_ROOT/install.sh" 2>&1) || rc=$?
+  assert_eq 1 "$rc" "zip symlink entry must fail closed before extraction"
+  assert_contains "$err_out" "symlink"
+
+  # 4. Same-FS staging leaves zero leftover `.patmat-release-stage.*` directories after failure.
+  local leftovers
+  leftovers=$(find "$TEST_SANDBOX" -maxdepth 1 -name '.patmat-release-stage.*')
+  assert_eq "" "$leftovers" "staging dirs inside PATMAT_HOME parent must be cleaned up on exit"
+}
+
 echo "Running install.sh tests..."
 run_test "install_sh_clone_pin_upgrade_and_errors" test_install_sh_clone_pin_upgrade_and_errors
 run_test "install_build_failure_leaves_configs_untouched" test_install_build_failure_leaves_configs_untouched
@@ -561,6 +680,7 @@ run_test "install_sh_upgrade_preflight_preserves_existing_install" test_install_
 run_test "install_real_checkout_source_build_path" test_install_real_checkout_source_build_path
 run_test "install_sh_release_bundle_dry_run_verify_and_failure_protection" test_install_sh_release_bundle_dry_run_verify_and_failure_protection
 run_test "linux_x64_and_arm64_packaging_and_install_sh_guards" test_linux_x64_and_arm64_packaging_and_install_sh_guards
+run_test "install_sh_archive_prescan_and_same_fs_staging" test_install_sh_archive_prescan_and_same_fs_staging
 
 printf 'install.sh tests: %d run, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
 [ "$TESTS_FAILED" -eq 0 ]

@@ -61,9 +61,10 @@ use patmat::windows_auth::{
     WIN32_ERROR_ACCESS_DENIED, WIN32_ERROR_CANCELLED, WIN32_ERROR_LOGON_FAILURE,
     WIN32_ERROR_NOT_LOGGED_ON, WIN32_ERROR_TIMEOUT, WindowsAuthOutcome, WindowsProcessSnapshot,
     build_windows_desktop_plan, classify_credui_win32_error, derive_windows_cli_binding,
-    evaluate_windows_auth_outcome, format_windows_console_label, is_windows_binding_alive,
-    operation_requires_independent_auth, verify_windows_binding_matches,
-    windows_desktop_client_specs,
+    derive_windows_cli_binding_with_launcher, evaluate_windows_auth_outcome,
+    format_windows_console_label, infer_console_anchor_pid_from_ancestry,
+    is_verified_patmat_cmd_launcher, is_windows_binding_alive, operation_requires_independent_auth,
+    verify_windows_binding_matches, wait_for_auth_helper_child, windows_desktop_client_specs,
 };
 use patmat_core::VERSION;
 use patmat_core::bundle::{
@@ -961,6 +962,169 @@ fn windows_native_auth_fail_closed_and_caller_instance_binding_security_matrix()
         Some(&shell_parent),
         OTHER_USER_SID
     ));
+
+    // i) Headless/GUI Session>0 ancestry (explorer.exe only, no real console host) -> None!
+    assert_eq!(
+        infer_console_anchor_pid_from_ancestry(
+            1,
+            &[
+                (
+                    2000,
+                    1,
+                    PathBuf::from(r"C:\Users\Alice\AppData\Local\patmat\bin\patmat-rs.exe"),
+                ),
+                (900, 1, PathBuf::from(r"C:\Windows\explorer.exe")),
+            ],
+        ),
+        None
+    );
+    assert_eq!(
+        infer_console_anchor_pid_from_ancestry(
+            1,
+            &[
+                (
+                    2000,
+                    1,
+                    PathBuf::from(r"C:\Users\Alice\AppData\Local\patmat\bin\patmat-rs.exe"),
+                ),
+                (
+                    1000,
+                    1,
+                    PathBuf::from(r"C:\Program Files\PowerShell\7\pwsh.exe")
+                ),
+                (500, 1, PathBuf::from(r"C:\Windows\System32\conhost.exe")),
+            ],
+        ),
+        Some(500)
+    );
+
+    // j) Client console label mismatch rejected even when require_client_label=false.
+    assert!(
+        derive_windows_cli_binding(
+            &cli_peer,
+            &shell_parent,
+            TEST_USER_SID,
+            Some(&stolen_label),
+            false
+        )
+        .is_err()
+    );
+
+    // k) Verified transient `cmd.exe /c <patmat.cmd>` unwraps cleanly onto stable `pwsh.exe`,
+    //    preserving continuous CLI sessions across commands while rejecting subshells & sub-agents!
+    let cmd_launcher_1 = sample_win_snap(
+        1900,
+        1000,
+        108,
+        1,
+        Some(500),
+        r"C:\Windows\System32\cmd.exe",
+    );
+    let peer_via_cmd_1 = sample_win_snap(
+        2010,
+        1900,
+        110,
+        1,
+        Some(500),
+        r"C:\Users\Alice\AppData\Local\patmat\bin\patmat-rs.exe",
+    );
+    let cmdline_start = r#"C:\Windows\System32\cmd.exe /c ""C:\Users\Alice\AppData\Local\patmat\bin\patmat.cmd" manage session start""#;
+    let cmd_binding_1 = derive_windows_cli_binding_with_launcher(
+        &peer_via_cmd_1,
+        &cmd_launcher_1,
+        Some(cmdline_start),
+        Some(&shell_parent),
+        TEST_USER_SID,
+        Some(&console_label),
+        true,
+    )
+    .expect("verified patmat.cmd launcher must unwrap onto pwsh parent");
+    assert_eq!(cmd_binding_1.bound_pid, 1000);
+    assert!(verify_windows_binding_matches(&binding, &cmd_binding_1).is_ok());
+
+    let cmd_launcher_2 = sample_win_snap(
+        1950,
+        1000,
+        115,
+        1,
+        Some(500),
+        r"C:\Windows\System32\cmd.exe",
+    );
+    let peer_via_cmd_2 = sample_win_snap(
+        2020,
+        1950,
+        116,
+        1,
+        Some(500),
+        r"C:\Users\Alice\AppData\Local\patmat\bin\patmat-rs.exe",
+    );
+    let cmdline_who = r#"C:\Windows\System32\cmd.exe /c "C:\Users\Alice\AppData\Local\patmat\bin\patmat.cmd" manage who"#;
+    let cmd_binding_2 = derive_windows_cli_binding_with_launcher(
+        &peer_via_cmd_2,
+        &cmd_launcher_2,
+        Some(cmdline_who),
+        Some(&shell_parent),
+        TEST_USER_SID,
+        Some(&console_label),
+        true,
+    )
+    .unwrap();
+    assert!(verify_windows_binding_matches(&cmd_binding_1, &cmd_binding_2).is_ok());
+
+    // Interactive cmd.exe subshell (no `/c patmat.cmd`) MUST NOT unwrap onto pwsh!
+    let interactive_cmd_subshell = sample_win_snap(
+        1550,
+        1000,
+        114,
+        1,
+        Some(500),
+        r"C:\Windows\System32\cmd.exe",
+    );
+    let subshell_cmd_peer = sample_win_snap(
+        2150,
+        1550,
+        118,
+        1,
+        Some(500),
+        r"C:\Users\Alice\AppData\Local\patmat\bin\patmat-rs.exe",
+    );
+    let interactive_cmd_binding = derive_windows_cli_binding_with_launcher(
+        &subshell_cmd_peer,
+        &interactive_cmd_subshell,
+        Some(r"C:\Windows\System32\cmd.exe"),
+        Some(&shell_parent),
+        TEST_USER_SID,
+        Some(&console_label),
+        true,
+    )
+    .unwrap();
+    assert_eq!(interactive_cmd_binding.bound_pid, 1550);
+    assert!(verify_windows_binding_matches(&cmd_binding_1, &interactive_cmd_binding).is_err());
+
+    // Chained or `/k` cmd.exe commands are never unwrapped.
+    assert!(!is_verified_patmat_cmd_launcher(
+        Path::new(r"C:\Users\Alice\AppData\Local\patmat\bin\patmat-rs.exe"),
+        Path::new(r"C:\Windows\System32\cmd.exe"),
+        r#"C:\Windows\System32\cmd.exe /c "C:\Users\Alice\AppData\Local\patmat\bin\patmat.cmd" && whoami"#,
+    ));
+
+    // l) Isolated CredUI helper timeout terminates & reaps child cleanly (zero orphan dialog/thread).
+    #[cfg(unix)]
+    let slow_child = Command::new("/bin/sleep")
+        .arg("30")
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn sleep");
+    #[cfg(windows)]
+    let slow_child = Command::new("cmd.exe")
+        .args(["/c", "ping", "-n", "30", "127.0.0.1"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn ping");
+    assert_eq!(
+        wait_for_auth_helper_child(slow_child, std::time::Duration::from_millis(120)),
+        WindowsAuthOutcome::TimedOut
+    );
 }
 
 // =============================================================================
@@ -1212,12 +1376,22 @@ fn windows_installer_and_ci_artifacts_static_contract_checks() {
         "ReparsePoint",
         "path traversal",
         "patmat-rs.exe",
+        ".patmat-win-stage-",
+        "daemon status",
+        "daemon stop --reason restart-handoff",
+        "daemon start",
+        "pull --ff-only",
+        "checkout --detach",
     ] {
         assert!(
             install_ps1.contains(required_token),
             "install.ps1 missing required contract token: {required_token}"
         );
     }
+    assert!(
+        !install_ps1.contains("checkout --force"),
+        "install.ps1 must never run destructive `git checkout --force`"
+    );
 
     // 3. scripts/package-windows-bundle.ps1 contract.
     let pkg_ps1 = fs::read_to_string(root.join("scripts/package-windows-bundle.ps1")).unwrap();
@@ -1246,6 +1420,8 @@ fn windows_installer_and_ci_artifacts_static_contract_checks() {
         "package-windows-bundle.ps1",
         "install.ps1",
         "-DryRun",
+        "$statusExit -ne 4",
+        "state -ne \"stopped\"",
     ] {
         assert!(
             ci_yml.contains(required_token),

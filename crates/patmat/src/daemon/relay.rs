@@ -680,10 +680,17 @@ fn process_claimed_relay_file(
     if !is_relay_lease_held(&lease_path, inner.state.paths.uid) {
         // Check if lease exists with unsafe permissions/symlink vs simply absent/exited.
         if let Ok(meta) = fs::symlink_metadata(&lease_path) {
+            #[cfg(unix)]
             let unsafe_lease = meta.file_type().is_symlink()
                 || !meta.file_type().is_file()
                 || meta.uid() != inner.state.paths.uid
                 || (meta.permissions().mode() & 0o077) != 0;
+            #[cfg(windows)]
+            let unsafe_lease = meta.file_type().is_symlink()
+                || !meta.file_type().is_file()
+                || patmat::sys_windows::verify_owner_only_path(&lease_path, "relay").is_err();
+            #[cfg(not(any(unix, windows)))]
+            let unsafe_lease = meta.file_type().is_symlink() || !meta.file_type().is_file();
             remove_non_dir_entry_safe(&lease_path);
             if unsafe_lease {
                 let err = PatmatError::new(

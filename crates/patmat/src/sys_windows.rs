@@ -349,6 +349,10 @@ mod native {
     const ERROR_IO_PENDING: i32 = 997;
 
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+    const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32;
+    const STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005u32 as i32;
     const STILL_ACTIVE: u32 = 259;
     const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
 
@@ -382,6 +386,24 @@ mod native {
     struct TokenUser {
         sid: *mut c_void,
         attributes: u32,
+    }
+
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *mut u16,
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationProcess(
+            process_handle: *mut c_void,
+            process_information_class: u32,
+            process_information: *mut c_void,
+            process_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
     }
 
     #[repr(C)]
@@ -652,23 +674,43 @@ mod native {
                 &raw mut needed,
             );
         }
-        if needed == 0 {
-            return Err(io::Error::last_os_error());
+        let min_len = std::mem::size_of::<TokenUser>();
+        if (needed as usize) < min_len {
+            let err = io::Error::last_os_error();
+            return Err(if err.raw_os_error().unwrap_or(0) != 0 {
+                err
+            } else {
+                io::Error::other("GetTokenInformation(TokenUser) returned undersized buffer length")
+            });
         }
-        let mut buf = vec![0u8; needed as usize];
+        const _: () = assert!(std::mem::align_of::<usize>() >= std::mem::align_of::<TokenUser>());
+        let word_count = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buf: Vec<usize> = vec![0usize; word_count];
+        let buf_bytes = u32::try_from(buf.len().saturating_mul(std::mem::size_of::<usize>()))
+            .map_err(|_| io::Error::other("TokenUser buffer length overflow"))?;
+        let mut returned: u32 = 0;
         if unsafe {
             GetTokenInformation(
                 token.0,
                 TOKEN_INFORMATION_USER,
                 buf.as_mut_ptr().cast::<c_void>(),
-                needed,
-                &raw mut needed,
+                buf_bytes,
+                &raw mut returned,
             )
         } == 0
         {
             return Err(io::Error::last_os_error());
         }
+        if (returned as usize) < min_len {
+            return Err(io::Error::other(
+                "GetTokenInformation(TokenUser) wrote fewer bytes than TokenUser",
+            ));
+        }
+        // SAFETY: `buf` is `usize`-aligned (>= align_of::<TokenUser>()) and `returned >= size_of::<TokenUser>()`.
         let tu = unsafe { &*(buf.as_ptr().cast::<TokenUser>()) };
+        if tu.sid.is_null() {
+            return Err(io::Error::other("TokenUser returned null SID pointer"));
+        }
         unsafe { sid_ptr_to_string(tu.sid) }
             .ok_or_else(|| io::Error::other("ConvertSidToStringSidW failed"))
     }
@@ -898,40 +940,56 @@ mod native {
                     std::mem::size_of::<AclSizeInformation>() as u32,
                     ACL_SIZE_INFORMATION_CLASS,
                 )
-            } != 0
+            } == 0
             {
-                for idx in 0..size_info.ace_count {
-                    let mut ace_ptr: *mut c_void = ptr::null_mut();
-                    if unsafe { GetAce(dacl_ptr, idx, &raw mut ace_ptr) } == 0 || ace_ptr.is_null()
-                    {
-                        continue;
-                    }
-                    let hdr = unsafe { &*(ace_ptr.cast::<AceHeader>()) };
-                    let (ace_type, mask, sid_str) = match hdr.ace_type {
-                        ACCESS_ALLOWED_ACE_TYPE => {
-                            let ace = unsafe { &*(ace_ptr.cast::<AccessAce>()) };
-                            let sid = unsafe {
-                                sid_ptr_to_string((&raw const ace.sid_start).cast::<c_void>())
-                            }
-                            .unwrap_or_else(|| "unknown".to_string());
-                            (WindowsAceType::Allow, ace.mask, sid)
-                        }
-                        ACCESS_DENIED_ACE_TYPE => {
-                            let ace = unsafe { &*(ace_ptr.cast::<AccessAce>()) };
-                            let sid = unsafe {
-                                sid_ptr_to_string((&raw const ace.sid_start).cast::<c_void>())
-                            }
-                            .unwrap_or_else(|| "unknown".to_string());
-                            (WindowsAceType::Deny, ace.mask, sid)
-                        }
-                        _ => (WindowsAceType::Unknown, 0, "unknown-ace".to_string()),
-                    };
-                    aces.push(WindowsDaclAce {
-                        ace_type,
-                        trustee_sid: sid_str,
-                        access_mask: mask,
-                    });
+                let err = io::Error::last_os_error();
+                return Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "GetAclInformation failed on {} (fail-closed): {err}",
+                        path.display()
+                    ),
+                )
+                .with_stage(stage));
+            }
+            for idx in 0..size_info.ace_count {
+                let mut ace_ptr: *mut c_void = ptr::null_mut();
+                if unsafe { GetAce(dacl_ptr, idx, &raw mut ace_ptr) } == 0 || ace_ptr.is_null() {
+                    let err = io::Error::last_os_error();
+                    return Err(PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        format!(
+                            "GetAce failed at index {idx} on {} (fail-closed): {err}",
+                            path.display()
+                        ),
+                    )
+                    .with_stage(stage));
                 }
+                let hdr = unsafe { &*(ace_ptr.cast::<AceHeader>()) };
+                let (ace_type, mask, sid_str) = match hdr.ace_type {
+                    ACCESS_ALLOWED_ACE_TYPE => {
+                        let ace = unsafe { &*(ace_ptr.cast::<AccessAce>()) };
+                        let sid = unsafe {
+                            sid_ptr_to_string((&raw const ace.sid_start).cast::<c_void>())
+                        }
+                        .unwrap_or_else(|| "unknown".to_string());
+                        (WindowsAceType::Allow, ace.mask, sid)
+                    }
+                    ACCESS_DENIED_ACE_TYPE => {
+                        let ace = unsafe { &*(ace_ptr.cast::<AccessAce>()) };
+                        let sid = unsafe {
+                            sid_ptr_to_string((&raw const ace.sid_start).cast::<c_void>())
+                        }
+                        .unwrap_or_else(|| "unknown".to_string());
+                        (WindowsAceType::Deny, ace.mask, sid)
+                    }
+                    _ => (WindowsAceType::Unknown, 0, "unknown-ace".to_string()),
+                };
+                aces.push(WindowsDaclAce {
+                    ace_type,
+                    trustee_sid: sid_str,
+                    access_mask: mask,
+                });
             }
         }
 
@@ -1083,15 +1141,21 @@ mod native {
         create_new: bool,
         append: bool,
     ) -> io::Result<File> {
-        if let Ok(reparse) = is_reparse_point(path) {
-            if reparse {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "refusing symlink or reparse point",
-                ));
+        let existed = match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink()
+                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "refusing symlink or reparse point",
+                    ));
+                }
+                true
             }
-        }
-        let existed = path.exists();
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
         let mut opts = OpenOptions::new();
         opts.read(read)
             .write(write)
@@ -1100,7 +1164,11 @@ mod native {
             .append(append);
         let file = opts.open(path)?;
         if (!existed || create_new) && (write || append) {
-            let _ = apply_owner_only_dacl(path);
+            if let Err(err) = apply_owner_only_dacl(path) {
+                drop(file);
+                let _ = fs::remove_file(path);
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, err.message));
+            }
         }
         Ok(file)
     }
@@ -1315,6 +1383,81 @@ mod native {
         Some(sid)
     }
 
+    /// Query the kernel command line of `pid` via `NtQueryInformationProcess(ProcessCommandLineInformation)`.
+    /// Uses `PROCESS_QUERY_LIMITED_INFORMATION` with aligned, bounds-checked buffers.
+    pub fn query_process_command_line(pid: u32) -> Option<String> {
+        if pid == 0 {
+            return None;
+        }
+        let proc_h = OwnedHandle::from_raw(unsafe {
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+        })?;
+        const _: () =
+            assert!(std::mem::align_of::<usize>() >= std::mem::align_of::<UnicodeString>());
+
+        let mut needed: u32 = 0;
+        let st = unsafe {
+            NtQueryInformationProcess(
+                proc_h.0,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                ptr::null_mut(),
+                0,
+                &raw mut needed,
+            )
+        };
+        if st != STATUS_INFO_LENGTH_MISMATCH
+            && st != STATUS_BUFFER_TOO_SMALL
+            && st != STATUS_BUFFER_OVERFLOW
+        {
+            return None;
+        }
+        let min_len = std::mem::size_of::<UnicodeString>();
+        let cap_bytes = needed as usize;
+        if cap_bytes < min_len || cap_bytes > 64 * 1024 {
+            return None;
+        }
+        let word_count = cap_bytes.div_ceil(std::mem::size_of::<usize>());
+        let mut buf: Vec<usize> = vec![0usize; word_count];
+        let buf_bytes =
+            u32::try_from(buf.len().saturating_mul(std::mem::size_of::<usize>())).ok()?;
+        let mut returned: u32 = 0;
+        let st2 = unsafe {
+            NtQueryInformationProcess(
+                proc_h.0,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                buf.as_mut_ptr().cast::<c_void>(),
+                buf_bytes,
+                &raw mut returned,
+            )
+        };
+        if st2 < 0 || (returned as usize) < min_len {
+            return None;
+        }
+        // SAFETY: `buf` is `usize`-aligned (>= align_of::<UnicodeString>()) and `returned >= min_len`.
+        let us = unsafe { &*(buf.as_ptr().cast::<UnicodeString>()) };
+        if us.length == 0 {
+            return Some(String::new());
+        }
+        #[allow(clippy::manual_is_multiple_of)]
+        if us.buffer.is_null() || us.length % 2 != 0 {
+            return None;
+        }
+        let buf_start = buf.as_ptr() as usize;
+        let buf_end = buf_start.checked_add(buf_bytes as usize)?;
+        let str_start = us.buffer as usize;
+        let str_end = str_start.checked_add(us.length as usize)?;
+        #[allow(clippy::manual_is_multiple_of)]
+        if str_start < buf_start
+            || str_end > buf_end
+            || str_start % std::mem::align_of::<u16>() != 0
+        {
+            return None;
+        }
+        let code_units = (us.length as usize) / 2;
+        let slice = unsafe { std::slice::from_raw_parts(us.buffer as *const u16, code_units) };
+        String::from_utf16(slice).ok()
+    }
+
     /// Return `true` iff standard input is attached to an interactive Windows console.
     pub fn stdin_is_console_tty() -> bool {
         let h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
@@ -1351,7 +1494,7 @@ mod native {
 pub use native::{
     WindowsFileLockGuard, WindowsNamedMutexGuard, apply_owner_only_dacl, current_logon_session_id,
     current_user_sid, effective_uid, ensure_private_dir_windows, install_ctrl_c_handler,
-    is_pid_alive_windows, is_reparse_point, open_private_file_windows,
+    is_pid_alive_windows, is_reparse_point, open_private_file_windows, query_process_command_line,
     query_process_creation_and_ppid, query_process_executable_path, query_process_session_id,
     query_process_user_sid, stdin_is_console_tty, verify_existing_private_dir_windows,
     verify_owner_only_path, verify_private_regular_file_windows,

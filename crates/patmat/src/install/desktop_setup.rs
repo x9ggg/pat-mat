@@ -183,6 +183,28 @@ pub fn probe_desktop_app_readonly(
     None
 }
 
+/// Resolve the Claude Desktop configuration path for a given target OS (`"windows"`, `"linux"`,
+/// or `"macos"`), testable cross-platform.
+fn claude_desktop_config_path_for_os(
+    target_os: &str,
+    home: &Path,
+    appdata: Option<&Path>,
+) -> PathBuf {
+    match target_os {
+        "windows" => appdata
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join("Claude").join("claude_desktop_config.json"))
+            .unwrap_or_else(|| {
+                home.join("AppData")
+                    .join("Roaming")
+                    .join("Claude")
+                    .join("claude_desktop_config.json")
+            }),
+        "linux" => home.join(".config/Claude/claude_desktop_config.json"),
+        _ => home.join("Library/Application Support/Claude/claude_desktop_config.json"),
+    }
+}
+
 /// Resolve the logical config file path managed for a desktop client (or `None` for
 /// `InAppSettingsOnly` clients such as DeepSeek Harness Desktop).
 pub fn desktop_config_logical_path(
@@ -191,12 +213,24 @@ pub fn desktop_config_logical_path(
 ) -> Result<Option<PathBuf>, String> {
     match client_id {
         CLAUDE_CLIENT_ID => {
-            if cfg!(target_os = "linux") {
-                Ok(Some(home.join(".config/Claude/claude_desktop_config.json")))
-            } else {
-                Ok(Some(home.join(
-                    "Library/Application Support/Claude/claude_desktop_config.json",
+            #[cfg(target_os = "windows")]
+            {
+                let appdata = std::env::var_os("APPDATA")
+                    .filter(|s| !s.to_string_lossy().trim().is_empty())
+                    .map(PathBuf::from);
+                Ok(Some(claude_desktop_config_path_for_os(
+                    "windows",
+                    home,
+                    appdata.as_deref(),
                 )))
+            }
+            #[cfg(target_os = "linux")]
+            {
+                Ok(Some(claude_desktop_config_path_for_os("linux", home, None)))
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+            {
+                Ok(Some(claude_desktop_config_path_for_os("macos", home, None)))
             }
         }
         AGY_CLIENT_ID => {
@@ -1604,6 +1638,47 @@ mod tests {
             desktop_config_logical_path(DEEPSEEK_CLIENT_ID, home).unwrap(),
             None
         );
+        #[cfg(not(windows))]
         assert!(desktop_app_bundle_candidates(CODEX_CLIENT_ID).contains(&"ChatGPT.app"));
+        #[cfg(windows)]
+        assert!(
+            desktop_app_bundle_candidates(CODEX_CLIENT_ID).contains(&"Programs\\ChatGPT\\ChatGPT.exe")
+        );
+    }
+
+    #[test]
+    fn claude_desktop_config_path_matches_macos_linux_and_windows() {
+        let home = Path::new("/Users/alice");
+        assert_eq!(
+            claude_desktop_config_path_for_os("macos", home, None),
+            home.join("Library/Application Support/Claude/claude_desktop_config.json")
+        );
+        assert_eq!(
+            claude_desktop_config_path_for_os("linux", home, None),
+            home.join(".config/Claude/claude_desktop_config.json")
+        );
+
+        let win_home = Path::new(r"C:\Users\Alice");
+        let win_appdata = Path::new(r"D:\Profiles\Alice\AppData\Roaming");
+        assert_eq!(
+            claude_desktop_config_path_for_os("windows", win_home, Some(win_appdata)),
+            win_appdata.join("Claude").join("claude_desktop_config.json")
+        );
+        assert_eq!(
+            claude_desktop_config_path_for_os("windows", win_home, None),
+            win_home
+                .join("AppData")
+                .join("Roaming")
+                .join("Claude")
+                .join("claude_desktop_config.json")
+        );
+        assert_eq!(
+            claude_desktop_config_path_for_os("windows", win_home, Some(Path::new(""))),
+            win_home
+                .join("AppData")
+                .join("Roaming")
+                .join("Claude")
+                .join("claude_desktop_config.json")
+        );
     }
 }

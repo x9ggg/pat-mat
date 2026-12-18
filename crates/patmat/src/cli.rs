@@ -171,6 +171,10 @@ pub fn run(args: &[String]) -> i32 {
         "install" => crate::install::run_install_cli(&args[1..]),
         "uninstall" => crate::install::run_uninstall_cli(&args[1..]),
         "dsh-bridge" => crate::daemon::dsh::run_dsh_bridge_cli(&args[1..]),
+        #[cfg(windows)]
+        patmat::windows_auth::INTERNAL_WIN_CREDUI_SUBCOMMAND => {
+            patmat::windows_auth::run_native_credui_helper_cli()
+        }
         "mcp" => run_mcp(&args[1..]),
         "version" | "-v" | "-V" | "--version" => {
             if args.len() > 1 {

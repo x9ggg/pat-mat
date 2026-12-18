@@ -382,7 +382,9 @@ if [ "$effective_method" = "release" ]; then
     fi
   fi
 
-  stage_root=$(mktemp -d "${TMPDIR:-/tmp}/patmat-release-stage.XXXXXX")
+  parent_dir=$(dirname "$dir")
+  mkdir -p "$parent_dir"
+  stage_root=$(mktemp -d "${parent_dir}/.patmat-release-stage.XXXXXX")
   trap 'rm -rf "$stage_root"' EXIT
   chmod 700 "$stage_root"
 
@@ -408,6 +410,42 @@ if [ "$effective_method" = "release" ]; then
       printf 'pat&mat: install_failed: unzip is required to extract %s (existing installation untouched)\n' "$archive_name" >&2
       exit 1
     }
+    # Pre-scan .zip entries BEFORE extracting to reject absolute paths, drive letters, `..`
+    # traversal, symlinks, devices, FIFOs, and sockets.
+    zip_prescan_ok=0
+    if zip_entries=$(unzip -Z -1 "$archive_path" 2>/dev/null) && zip_modes=$(unzip -Z -s "$archive_path" 2>/dev/null); then
+      zip_prescan_ok=1
+      if grep -Eq '(^/|^[A-Za-z]:|(^|[/\\])\.\.([/\\]|$))' <<<"$zip_entries"; then
+        printf 'pat&mat: install_failed: archive %s contains unsafe path traversal (existing installation untouched)\n' "$archive_name" >&2
+        exit 1
+      fi
+      if grep -Eq '^[lbcps][rwxSTst-]{9}[[:space:]]' <<<"$zip_modes"; then
+        printf 'pat&mat: install_failed: archive %s contains disallowed symlink or special file entry (existing installation untouched)\n' "$archive_name" >&2
+        exit 1
+      fi
+    elif command -v python3 >/dev/null 2>&1; then
+      zip_prescan_ok=1
+      if ! python3 - "$archive_path" <<'PYEOF'
+import re, sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "r") as zf:
+    for info in zf.infolist():
+        name = info.filename
+        norm = name.replace("\\", "/")
+        if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm) or re.search(r"(^|/)\.\.(/|$)", norm):
+            sys.exit(2)
+        mode_type = (info.external_attr >> 16) & 0o170000
+        if mode_type in (0o120000, 0o010000, 0o020000, 0o060000, 0o140000):
+            sys.exit(3)
+PYEOF
+      then
+        printf 'pat&mat: install_failed: archive %s contains unsafe path traversal, symlink, or special entry (existing installation untouched)\n' "$archive_name" >&2
+        exit 1
+      fi
+    fi
+    if [ "$zip_prescan_ok" != "1" ]; then
+      printf 'pat&mat: install_failed: unable to pre-scan zip archive %s safely before extraction (existing installation untouched)\n' "$archive_name" >&2
+      exit 1
+    fi
     if ! unzip -q "$archive_path" -d "$unpack_dir"; then
       printf 'pat&mat: install_failed: failed to extract %s (existing installation untouched)\n' "$archive_name" >&2
       exit 1
@@ -417,7 +455,8 @@ if [ "$effective_method" = "release" ]; then
       printf 'pat&mat: install_failed: tar is required to extract %s (existing installation untouched)\n' "$archive_name" >&2
       exit 1
     }
-    # Reject tar archives containing absolute paths, `..` traversal, or symlinks before unpacking.
+    # Pre-scan tar entries BEFORE unpacking to reject absolute paths, `..` traversal, symlinks (l),
+    # hardlinks (h), devices (b/c), FIFOs (p), or any non-regular/non-directory entry.
     tar_entries=""
     if ! tar_entries=$(tar -tzf "$archive_path"); then
       printf 'pat&mat: install_failed: failed to list %s (existing installation untouched)\n' "$archive_name" >&2
@@ -425,6 +464,15 @@ if [ "$effective_method" = "release" ]; then
     fi
     if grep -Eq '(^/|(^|/)\.\.(/|$))' <<<"$tar_entries"; then
       printf 'pat&mat: install_failed: archive %s contains unsafe path traversal (existing installation untouched)\n' "$archive_name" >&2
+      exit 1
+    fi
+    tar_verbose=""
+    if ! tar_verbose=$(tar -tvzf "$archive_path"); then
+      printf 'pat&mat: install_failed: failed to inspect entry types in %s (existing installation untouched)\n' "$archive_name" >&2
+      exit 1
+    fi
+    if ! awk 'NF > 0 { t = substr($0, 1, 1); if (t != "-" && t != "d") exit 1 }' <<<"$tar_verbose"; then
+      printf 'pat&mat: install_failed: archive %s contains disallowed symlink, hardlink, device, or FIFO entry (existing installation untouched)\n' "$archive_name" >&2
       exit 1
     fi
     if ! tar -xzf "$archive_path" -C "$unpack_dir"; then
@@ -531,6 +579,9 @@ if [ "$effective_method" = "release" ]; then
   fi
   if ! mv "$stage_dir" "$dir"; then
     if [ -n "$backup_dir" ] && [ -e "$backup_dir" ]; then
+      if [ -e "$dir" ] || [ -L "$dir" ]; then
+        rm -rf "$dir"
+      fi
       mv "$backup_dir" "$dir" || true
     fi
     printf 'pat&mat: install_failed: could not move verified bundle into %s (previous installation restored)\n' "$dir" >&2
