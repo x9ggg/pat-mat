@@ -5,10 +5,7 @@
 //! Platform-specific OS registration (`launchctl`, `systemctl --user`, Windows Run/Startup) is
 //! implemented by #49, #50, and #51 against [`ServiceManagerBackend`].
 
-#[cfg(unix)]
 use std::fs::{self, OpenOptions};
-#[cfg(not(unix))]
-use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -28,6 +25,8 @@ use serde::de::DeserializeOwned;
 use crate::paths::{RuntimePaths, ensure_private_dir};
 
 const MAX_STATE_JSON_BYTES: u64 = 256 * 1024;
+const QUEUE_GATE_CONFIRM_HEADROOM_BYTES: u64 = 1024;
+const QUEUE_GATE_MAX_ARM_BYTES: u64 = MAX_STATE_JSON_BYTES - QUEUE_GATE_CONFIRM_HEADROOM_BYTES;
 const MAX_DAEMON_LOG_TAIL_BYTES: u64 = 16 * 1024;
 
 /// Strictly read-only, zero-write loader for private 0600 JSON files inside `state_dir`.
@@ -66,8 +65,39 @@ pub fn read_private_json_readonly<T: DeserializeOwned>(
             path.display()
         ));
     }
-    let raw =
-        fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW);
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| format!("cannot fstat {}: {e}", path.display()))?;
+    if !fmeta.file_type().is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    #[cfg(unix)]
+    if fmeta.uid() != expected_uid {
+        return Err(format!(
+            "{} is owned by uid {}, expected {expected_uid}",
+            path.display(),
+            fmeta.uid()
+        ));
+    }
+    let mut buf = Vec::with_capacity(fmeta.len().min(MAX_STATE_JSON_BYTES) as usize);
+    file.take(MAX_STATE_JSON_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if (buf.len() as u64) > MAX_STATE_JSON_BYTES {
+        return Err(format!(
+            "{} exceeds max size ({MAX_STATE_JSON_BYTES} bytes)",
+            path.display()
+        ));
+    }
+    let raw = String::from_utf8(buf)
+        .map_err(|e| format!("invalid UTF-8 in {}: {e}", path.display()))?;
     let parsed = serde_json::from_str(&raw)
         .map_err(|e| format!("invalid JSON in {}: {e}", path.display()))?;
     Ok(Some(parsed))
@@ -117,6 +147,17 @@ pub fn write_private_json_atomic<T: Serialize>(
         .with_stage("daemon")
     })?;
     bytes.push(b'\n');
+    if (bytes.len() as u64) > MAX_STATE_JSON_BYTES {
+        return Err(PatmatError::new(
+            ErrorCode::InternalError,
+            format!(
+                "serialized {} ({} bytes) exceeds max state JSON size ({MAX_STATE_JSON_BYTES} bytes)",
+                path.display(),
+                bytes.len()
+            ),
+        )
+        .with_stage("daemon"));
+    }
 
     let tmp_name = format!(
         ".{}.tmp.{}.{}",
@@ -196,6 +237,74 @@ impl ServiceStateStore {
     }
 }
 
+fn serialized_json_line_len<T: Serialize>(value: &T) -> Option<u64> {
+    serde_json::to_vec_pretty(value)
+        .ok()
+        .map(|b| (b.len() as u64).saturating_add(1))
+}
+
+fn truncate_utf8_chars(s: &mut String, max_chars: usize) {
+    if let Some((idx, _)) = s.char_indices().nth(max_chars) {
+        s.truncate(idx);
+    }
+}
+
+/// Ensure a persisted [`QueueResumeGateRecord`] NEVER exceeds `max_bytes` (staying strictly within
+/// [`read_private_json_readonly`]'s 256 KiB reader cap) while preserving 100% accurate
+/// `running_count`, `queued_count`, `delivery_unknown_count`, and `max_paused_queue_seq`.
+fn bound_queue_resume_gate_for_storage(rec: &mut QueueResumeGateRecord, max_bytes: u64) {
+    if serialized_json_line_len(rec).is_some_and(|len| len <= max_bytes) {
+        return;
+    }
+
+    if let Some(ref mut v) = rec.source_version {
+        truncate_utf8_chars(v, 128);
+    }
+    if let Some(ref mut by) = rec.confirmed_by {
+        truncate_utf8_chars(by, 128);
+    }
+    truncate_utf8_chars(&mut rec.pending_snapshot.source, 192);
+
+    for item in &mut rec.pending_snapshot.items {
+        truncate_utf8_chars(&mut item.task_id, 128);
+        truncate_utf8_chars(&mut item.summary, 160);
+        if let Some(ref mut t) = item.target {
+            truncate_utf8_chars(t, 128);
+        }
+    }
+
+    if serialized_json_line_len(rec).is_some_and(|len| len <= max_bytes) {
+        return;
+    }
+
+    if !rec.pending_snapshot.source.ends_with(";items_truncated") {
+        rec.pending_snapshot.source.push_str(";items_truncated");
+    }
+
+    let all_items = std::mem::take(&mut rec.pending_snapshot.items);
+    let mut lo = 0usize;
+    let mut hi = all_items.len();
+    let mut best = 0usize;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        rec.pending_snapshot.items = all_items[..mid].to_vec();
+        if serialized_json_line_len(rec).is_some_and(|len| len <= max_bytes) {
+            best = mid;
+            lo = mid.saturating_add(1);
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    rec.pending_snapshot.items = all_items.into_iter().take(best).collect();
+
+    if !serialized_json_line_len(rec).is_some_and(|len| len <= max_bytes) {
+        rec.pending_snapshot.items.clear();
+        rec.pending_snapshot.source = "truncated".to_string();
+    }
+}
+
 /// Persisted `queue-resume-gate.json` store (pre-reinstall queue pause hook; ADR 0009, Q31).
 pub struct QueueResumeGateStore;
 
@@ -234,6 +343,8 @@ impl QueueResumeGateStore {
 
     /// Arm the pre-reinstall queue pause gate with an explicit monotonic `delivery_queue.seq`
     /// cutoff so all pre-uninstall/reinstall queued items stay paused until explicit confirmation.
+    /// Automatically bounds `pending_snapshot.items` while preserving accurate counts so the
+    /// serialized gate NEVER exceeds `MAX_STATE_JSON_BYTES` (256 KiB).
     pub fn arm_with_cutoff(
         state_dir: &Path,
         expected_uid: u32,
@@ -243,13 +354,14 @@ impl QueueResumeGateStore {
         pending_snapshot: UninstallWorkSummary,
         max_paused_queue_seq: Option<i64>,
     ) -> Result<QueueResumeGateRecord, PatmatError> {
-        let rec = QueueResumeGateRecord::armed_with_cutoff(
+        let mut rec = QueueResumeGateRecord::armed_with_cutoff(
             reason,
             now_ms,
             source_version,
             pending_snapshot,
             max_paused_queue_seq,
         );
+        bound_queue_resume_gate_for_storage(&mut rec, QUEUE_GATE_MAX_ARM_BYTES);
         write_private_json_atomic(&Self::path_in(state_dir), expected_uid, &rec)?;
         Ok(rec)
     }
@@ -268,8 +380,22 @@ impl QueueResumeGateStore {
             return Ok(None);
         };
         rec.confirm_resume(now_ms, confirmed_by);
+        bound_queue_resume_gate_for_storage(&mut rec, MAX_STATE_JSON_BYTES);
         write_private_json_atomic(&Self::path_in(state_dir), expected_uid, &rec)?;
         Ok(Some(rec))
+    }
+
+    /// Persist a confirmed gate record atomically (used when an in-memory paused gate must be
+    /// persisted as confirmed even if the on-disk file was absent).
+    pub fn save_confirmed(
+        state_dir: &Path,
+        expected_uid: u32,
+        record: &QueueResumeGateRecord,
+    ) -> Result<QueueResumeGateRecord, PatmatError> {
+        let mut rec = record.clone();
+        bound_queue_resume_gate_for_storage(&mut rec, MAX_STATE_JSON_BYTES);
+        write_private_json_atomic(&Self::path_in(state_dir), expected_uid, &rec)?;
+        Ok(rec)
     }
 }
 
@@ -922,6 +1048,106 @@ mod tests {
         std::os::unix::fs::symlink(&target, paths.service_state_path()).unwrap();
         assert!(ServiceStateStore::load_readonly(&paths).is_err());
         assert!(ServiceStateStore::save_atomic(&paths, &rec).is_err());
+    }
+
+    #[test]
+    fn queue_gate_bounds_huge_snapshot_within_256kib_limit_and_rejects_oversized_writes_and_reads()
+    {
+        use patmat_core::service::{UninstallWorkCategory, UninstallWorkItem};
+
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+
+        // 1. Construct a huge snapshot (>500 KiB raw JSON) with exact counts.
+        let mut items = Vec::new();
+        for i in 0..3_000usize {
+            items.push(UninstallWorkItem {
+                task_id: format!("mgmt_{i:06}"),
+                category: UninstallWorkCategory::Queued,
+                target: Some(format!("herdr/main/worker-{i}@w1:p2")),
+                summary: format!(
+                    "[queued] management send_message item {i} with padding {}",
+                    "x".repeat(80)
+                ),
+            });
+        }
+        let huge_summary = UninstallWorkSummary {
+            running_count: 7,
+            queued_count: 3_000,
+            delivery_unknown_count: 2,
+            items,
+            source: "live_daemon_store".to_string(),
+        };
+        let armed = QueueResumeGateStore::arm_with_cutoff(
+            &paths.state_dir,
+            paths.uid,
+            QueuePauseReason::UninstallPreservedData,
+            1_700_000_000_000,
+            Some("0.1.0".to_string()),
+            huge_summary,
+            Some(3_009),
+        )
+        .unwrap();
+
+        let gate_path = QueueResumeGateStore::path_in(&paths.state_dir);
+        let written_len = fs::metadata(&gate_path).unwrap().len();
+        assert!(
+            written_len <= MAX_STATE_JSON_BYTES,
+            "written gate ({written_len}B) MUST NOT exceed MAX_STATE_JSON_BYTES ({MAX_STATE_JSON_BYTES}B)"
+        );
+        assert_eq!(armed.pending_snapshot.running_count, 7);
+        assert_eq!(armed.pending_snapshot.queued_count, 3_000);
+        assert_eq!(armed.pending_snapshot.delivery_unknown_count, 2);
+        assert_eq!(armed.max_paused_queue_seq, Some(3_009));
+        assert!(armed.pending_snapshot.items.len() < 3_000);
+        assert!(armed.pending_snapshot.source.contains("items_truncated"));
+
+        // Must round-trip cleanly through reader AND confirm_resume without exceeding 256 KiB!
+        let loaded = QueueResumeGateStore::load_readonly(&paths.state_dir, paths.uid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded, armed);
+        let confirmed = QueueResumeGateStore::confirm_resume(
+            &paths.state_dir,
+            paths.uid,
+            1_700_000_050_000,
+            "cli:explicit_user_confirm",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!confirmed.paused);
+        assert_eq!(confirmed.pending_snapshot.queued_count, 3_000);
+        assert!(fs::metadata(&gate_path).unwrap().len() <= MAX_STATE_JSON_BYTES);
+
+        // 2. Direct `write_private_json_atomic` MUST reject any payload > 256 KiB before writing!
+        let huge_path = paths.state_dir.join("oversized.json");
+        let huge_val = serde_json::json!({ "blob": "a".repeat((MAX_STATE_JSON_BYTES as usize) + 1024) });
+        let write_err = write_private_json_atomic(&huge_path, paths.uid, &huge_val).unwrap_err();
+        assert!(write_err.message.contains("exceeds max state JSON size"));
+        assert!(!huge_path.exists());
+
+        // 3. Oversized / corrupt / unreadable gate files MUST return Err (not Ok(None))!
+        fs::write(&gate_path, "x".repeat((MAX_STATE_JSON_BYTES as usize) + 16)).unwrap();
+        let oversized_err =
+            QueueResumeGateStore::load_readonly(&paths.state_dir, paths.uid).unwrap_err();
+        assert!(oversized_err.contains("exceeds max size"));
+
+        fs::write(&gate_path, "{corrupt json").unwrap();
+        let corrupt_err =
+            QueueResumeGateStore::load_readonly(&paths.state_dir, paths.uid).unwrap_err();
+        assert!(corrupt_err.contains("invalid JSON"));
+
+        #[cfg(unix)]
+        {
+            fs::write(&gate_path, "{}").unwrap();
+            fs::set_permissions(&gate_path, fs::Permissions::from_mode(0o000)).unwrap();
+            let perm_res = QueueResumeGateStore::load_readonly(&paths.state_dir, paths.uid);
+            fs::set_permissions(&gate_path, fs::Permissions::from_mode(0o600)).unwrap();
+            // Note: running as non-root denies read; root bypasses 0000 mode bits.
+            if unsafe { libc::geteuid() } != 0 {
+                assert!(perm_res.is_err(), "unreadable gate file must return Err");
+            }
+        }
     }
 
     #[test]

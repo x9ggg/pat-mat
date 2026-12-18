@@ -43,12 +43,12 @@ use crate::install::manifest::{
 #[cfg(test)]
 use crate::install::plan::plan_install;
 use crate::install::plan::{
-    ConflictItem, DefaultUninstallWorkImpactProvider, ExecutionPlan, InstallEnv,
-    InstallPlanOptions, LeftInPlaceEntry, PlannedOp, UninstallPlanOptions,
-    UninstallWorkImpactProvider, ValidationKind, WindowsLoginItemInstallOp,
-    inspect_active_work_with_cutoff, inspect_personal_data_for_uninstall,
-    plan_install_with_options, plan_uninstall_with_provider, render_left_in_place_lines,
-    resolve_matching_live_daemon_paths, windows_login_item_left_in_place,
+    ConflictItem, DefaultUninstallWorkImpactProvider, ExecutionPlan, IncompleteCheck, InstallEnv,
+    InstallPlanOptions, LeftInPlaceEntry, PlannedOp, QueueInventory, UninstallPlanOptions,
+    ValidationKind, WindowsLoginItemInstallOp, inspect_personal_data_for_uninstall,
+    inspect_queue_inventory, plan_install_with_options, plan_uninstall_with_provider,
+    render_left_in_place_lines, resolve_matching_live_daemon_paths,
+    windows_login_item_left_in_place,
 };
 use crate::paths::effective_uid;
 use crate::service::QueueResumeGateStore;
@@ -568,9 +568,13 @@ fn run_install_or_uninstall(mode: &str, args: &[String]) -> i32 {
             },
         );
         loop {
-            let work = DefaultUninstallWorkImpactProvider.inspect_active_work(&env);
-            if !work.has_blocking_work() || Instant::now() >= deadline {
-                break;
+            match inspect_queue_inventory(&env) {
+                QueueInventory::Incomplete { .. } => break,
+                QueueInventory::Complete { work, .. } | QueueInventory::Absent { work } => {
+                    if !work.has_blocking_work() || Instant::now() >= deadline {
+                        break;
+                    }
+                }
             }
             let rem = deadline.saturating_duration_since(Instant::now());
             thread::sleep(rem.min(poll_interval));
@@ -650,41 +654,70 @@ fn run_install_or_uninstall(mode: &str, args: &[String]) -> i32 {
                 if let Ok(mut client) =
                     DaemonClient::connect_existing(&rt_paths, patmat_proto::ClientKind::Cli)
                 {
-                    if let Ok(prep) = client.daemon_prepare_uninstall(
+                    match client.daemon_prepare_uninstall(
                         parsed.continue_with_active_work,
                         parsed.purge_data,
                     ) {
-                        synced_via_daemon = true;
-                        if let Some(ref mut ui) = exec_plan.plan.uninstall_impact {
-                            ui.work = prep.work.clone();
-                            ui.pause_by_default =
-                                prep.work.has_blocking_work() && !parsed.continue_with_active_work;
-                            ui.pause_enforced = ui.pause_by_default;
+                        Ok(prep) => {
+                            synced_via_daemon = true;
+                            if let Some(ref mut ui) = exec_plan.plan.uninstall_impact {
+                                ui.work = prep.work.clone();
+                                ui.pause_by_default = prep.work.has_blocking_work()
+                                    && !parsed.continue_with_active_work;
+                                ui.pause_enforced = ui.pause_by_default;
+                            }
+                            if prep.queue_resume_gate.is_some() {
+                                exec_plan.plan.queue_resume_gate = prep.queue_resume_gate;
+                            }
+                            if !prep.allowed {
+                                exec_plan.plan.conflicts.push(ConflictItem {
+                                    component: "uninstall_work_guard".to_string(),
+                                    kind: "active_work_pause_guard".to_string(),
+                                    severity: "error".to_string(),
+                                    path: Some(env.patmat_state_dir.to_string_lossy().into_owned()),
+                                    actual_source: None,
+                                    actual_version: None,
+                                    expected_source: None,
+                                    expected_version: None,
+                                    message: format!(
+                                        "uninstall paused by default: detected active/pending work concurrently before apply (running={}, queued={}, delivery_unknown={}); wait with `patmat uninstall --wait` or rerun with --continue-with-active-work.",
+                                        prep.work.running_count,
+                                        prep.work.queued_count,
+                                        prep.work.delivery_unknown_count
+                                    ),
+                                    next_step: Some(
+                                        "Wait for tasks to complete (`patmat uninstall --wait`), resolve any `delivery_unknown` items via `patmat manage resolve-delivery`, or pass `patmat uninstall --continue-with-active-work` to proceed while keeping old queued items paused for reinstall."
+                                            .to_string(),
+                                    ),
+                                });
+                            }
                         }
-                        if prep.queue_resume_gate.is_some() {
-                            exec_plan.plan.queue_resume_gate = prep.queue_resume_gate;
-                        }
-                        if !prep.allowed {
-                            exec_plan.plan.conflicts.push(ConflictItem {
-                                component: "uninstall_work_guard".to_string(),
-                                kind: "active_work_pause_guard".to_string(),
-                                severity: "error".to_string(),
-                                path: Some(env.patmat_state_dir.to_string_lossy().into_owned()),
-                                actual_source: None,
-                                actual_version: None,
-                                expected_source: None,
-                                expected_version: None,
-                                message: format!(
-                                    "uninstall paused by default: detected active/pending work concurrently before apply (running={}, queued={}, delivery_unknown={}); wait with `patmat uninstall --wait` or rerun with --continue-with-active-work.",
-                                    prep.work.running_count,
-                                    prep.work.queued_count,
-                                    prep.work.delivery_unknown_count
-                                ),
-                                next_step: Some(
-                                    "Wait for tasks to complete (`patmat uninstall --wait`), resolve any `delivery_unknown` items via `patmat manage resolve-delivery`, or pass `patmat uninstall --continue-with-active-work` to proceed while keeping old queued items paused for reinstall."
-                                        .to_string(),
-                                ),
-                            });
+                        Err(err) => {
+                            if !parsed.purge_data && rt_paths.socket_path.exists() {
+                                synced_via_daemon = true;
+                                exec_plan.plan.conflicts.push(ConflictItem {
+                                    component: "queue_resume_gate".to_string(),
+                                    kind: "prepare_uninstall_failed".to_string(),
+                                    severity: "error".to_string(),
+                                    path: Some(
+                                        QueueResumeGateStore::path_in(&env.patmat_state_dir)
+                                            .to_string_lossy()
+                                            .into_owned(),
+                                    ),
+                                    actual_source: None,
+                                    actual_version: None,
+                                    expected_source: None,
+                                    expected_version: None,
+                                    message: format!(
+                                        "failed to prepare uninstall and arm queue resume gate via live daemon: {}",
+                                        err.message
+                                    ),
+                                    next_step: Some(
+                                        "Inspect state directory permissions and queue-resume-gate.json, then retry `patmat uninstall`."
+                                            .to_string(),
+                                    ),
+                                });
+                            }
                         }
                     }
                 }
@@ -692,33 +725,92 @@ fn run_install_or_uninstall(mode: &str, args: &[String]) -> i32 {
         }
 
         if !synced_via_daemon && !parsed.continue_with_active_work {
-            let fresh_work = DefaultUninstallWorkImpactProvider.inspect_active_work(&env);
-            if fresh_work.has_blocking_work() {
-                if let Some(ref mut ui) = exec_plan.plan.uninstall_impact {
-                    ui.work = fresh_work.clone();
-                    ui.pause_by_default = true;
-                    ui.pause_enforced = true;
+            match inspect_queue_inventory(&env) {
+                QueueInventory::Incomplete { work, reason } => {
+                    if let Some(ref mut ui) = exec_plan.plan.uninstall_impact {
+                        ui.work = work.clone();
+                        ui.pause_by_default = true;
+                        ui.pause_enforced = true;
+                    }
+                    if !exec_plan
+                        .plan
+                        .incomplete_checks
+                        .iter()
+                        .any(|ic| ic.check == "active_work_inventory")
+                    {
+                        exec_plan.plan.incomplete_checks.push(IncompleteCheck {
+                            check: "active_work_inventory".to_string(),
+                            reason: reason.clone(),
+                        });
+                    }
+                    exec_plan.plan.conflicts.push(ConflictItem {
+                        component: "uninstall_work_guard".to_string(),
+                        kind: "incomplete_active_work_inventory".to_string(),
+                        severity: "error".to_string(),
+                        path: Some(env.patmat_state_dir.to_string_lossy().into_owned()),
+                        actual_source: None,
+                        actual_version: None,
+                        expected_source: None,
+                        expected_version: None,
+                        message: format!(
+                            "uninstall paused by default: active-work inventory became incomplete before apply ({reason}); cannot verify whether queued or running tasks exist in state.sqlite3/WAL."
+                        ),
+                        next_step: Some(
+                            "Start the daemon cleanly or inspect state.sqlite3/state.sqlite3-wal before uninstalling, or pass `patmat uninstall --continue-with-active-work` to proceed with a conservative full-pause gate (cutoff=null)."
+                                .to_string(),
+                        ),
+                    });
+                    if work.has_blocking_work() {
+                        exec_plan.plan.conflicts.push(ConflictItem {
+                            component: "uninstall_work_guard".to_string(),
+                            kind: "active_work_pause_guard".to_string(),
+                            severity: "error".to_string(),
+                            path: Some(env.patmat_state_dir.to_string_lossy().into_owned()),
+                            actual_source: None,
+                            actual_version: None,
+                            expected_source: None,
+                            expected_version: None,
+                            message: format!(
+                                "uninstall paused by default: detected active/pending work concurrently before apply (running={}, queued={}, delivery_unknown={}); wait with `patmat uninstall --wait` or rerun with --continue-with-active-work.",
+                                work.running_count, work.queued_count, work.delivery_unknown_count
+                            ),
+                            next_step: Some(
+                                "Wait for tasks to complete (`patmat uninstall --wait`), resolve any `delivery_unknown` items via `patmat manage resolve-delivery`, or pass `patmat uninstall --continue-with-active-work` to proceed while keeping old queued items paused for reinstall."
+                                    .to_string(),
+                            ),
+                        });
+                    }
                 }
-                exec_plan.plan.conflicts.push(ConflictItem {
-                    component: "uninstall_work_guard".to_string(),
-                    kind: "active_work_pause_guard".to_string(),
-                    severity: "error".to_string(),
-                    path: Some(env.patmat_state_dir.to_string_lossy().into_owned()),
-                    actual_source: None,
-                    actual_version: None,
-                    expected_source: None,
-                    expected_version: None,
-                    message: format!(
-                        "uninstall paused by default: detected active/pending work concurrently before apply (running={}, queued={}, delivery_unknown={}); wait with `patmat uninstall --wait` or rerun with --continue-with-active-work.",
-                        fresh_work.running_count,
-                        fresh_work.queued_count,
-                        fresh_work.delivery_unknown_count
-                    ),
-                    next_step: Some(
-                        "Wait for tasks to complete (`patmat uninstall --wait`), resolve any `delivery_unknown` items via `patmat manage resolve-delivery`, or pass `patmat uninstall --continue-with-active-work` to proceed while keeping old queued items paused for reinstall."
-                            .to_string(),
-                    ),
-                });
+                QueueInventory::Complete { work: fresh_work, .. }
+                | QueueInventory::Absent { work: fresh_work } => {
+                    if fresh_work.has_blocking_work() {
+                        if let Some(ref mut ui) = exec_plan.plan.uninstall_impact {
+                            ui.work = fresh_work.clone();
+                            ui.pause_by_default = true;
+                            ui.pause_enforced = true;
+                        }
+                        exec_plan.plan.conflicts.push(ConflictItem {
+                            component: "uninstall_work_guard".to_string(),
+                            kind: "active_work_pause_guard".to_string(),
+                            severity: "error".to_string(),
+                            path: Some(env.patmat_state_dir.to_string_lossy().into_owned()),
+                            actual_source: None,
+                            actual_version: None,
+                            expected_source: None,
+                            expected_version: None,
+                            message: format!(
+                                "uninstall paused by default: detected active/pending work concurrently before apply (running={}, queued={}, delivery_unknown={}); wait with `patmat uninstall --wait` or rerun with --continue-with-active-work.",
+                                fresh_work.running_count,
+                                fresh_work.queued_count,
+                                fresh_work.delivery_unknown_count
+                            ),
+                            next_step: Some(
+                                "Wait for tasks to complete (`patmat uninstall --wait`), resolve any `delivery_unknown` items via `patmat manage resolve-delivery`, or pass `patmat uninstall --continue-with-active-work` to proceed while keeping old queued items paused for reinstall."
+                                    .to_string(),
+                            ),
+                        });
+                    }
+                }
             }
         }
     }
@@ -756,34 +848,108 @@ fn run_install_or_uninstall(mode: &str, args: &[String]) -> i32 {
     match apply_execution_plan(&env, exec_plan, None) {
         Ok(mut res) => {
             if mode == "install" && parsed.pause_old_queue {
-                let state_dir_regular = fs::symlink_metadata(&env.patmat_state_dir)
-                    .map(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
-                    .unwrap_or(false);
-                if state_dir_regular {
-                    let (fresh_summary, fresh_cutoff) = inspect_active_work_with_cutoff(&env);
-                    let existing_summary = if fresh_summary.total_active() > 0 {
-                        fresh_summary
-                    } else {
-                        res.plan
-                            .queue_resume_gate
-                            .as_ref()
-                            .map(|g| g.pending_snapshot.clone())
-                            .unwrap_or_else(|| UninstallWorkSummary {
-                                source: "pre_reinstall_hook".to_string(),
-                                ..UninstallWorkSummary::default()
-                            })
-                    };
-                    if let Ok(gate) = QueueResumeGateStore::arm_with_cutoff(
-                        &env.patmat_state_dir,
-                        effective_uid(),
-                        QueuePauseReason::PreReinstallHook,
-                        now_utc_ms(),
-                        Some(VERSION.to_string()),
-                        existing_summary,
-                        fresh_cutoff,
-                    ) {
-                        res.plan.queue_resume_gate = Some(gate);
+                let arm_err: Option<PatmatError> = match fs::symlink_metadata(&env.patmat_state_dir) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => Some(
+                        PatmatError::new(
+                            ErrorCode::InstallFailed,
+                            format!(
+                                "failed to inspect state dir {} for --pause-old-queue: {e}",
+                                env.patmat_state_dir.display()
+                            ),
+                        )
+                        .with_stage("install"),
+                    ),
+                    Ok(m) if m.file_type().is_symlink() || !m.file_type().is_dir() => Some(
+                        PatmatError::new(
+                            ErrorCode::InstallFailed,
+                            format!(
+                                "refusing symlinked or non-directory state dir {} for --pause-old-queue",
+                                env.patmat_state_dir.display()
+                            ),
+                        )
+                        .with_stage("install"),
+                    ),
+                    Ok(_) => {
+                        let (fresh_summary, fresh_cutoff) = match inspect_queue_inventory(&env) {
+                            QueueInventory::Complete { work, cutoff } => (work, Some(cutoff)),
+                            QueueInventory::Absent { work } => (work, Some(0)),
+                            QueueInventory::Incomplete { work, reason } => {
+                                res.warnings
+                                    .push(format!("incomplete/active_work_inventory: {reason}"));
+                                res.plan.incomplete_checks.push(IncompleteCheck {
+                                    check: "active_work_inventory".to_string(),
+                                    reason,
+                                });
+                                // Incomplete snapshot -> conservative full-pause gate (cutoff=None).
+                                (work, None)
+                            }
+                        };
+                        let existing_summary = if fresh_summary.total_active() > 0 {
+                            fresh_summary
+                        } else {
+                            res.plan
+                                .queue_resume_gate
+                                .as_ref()
+                                .map(|g| g.pending_snapshot.clone())
+                                .unwrap_or_else(|| UninstallWorkSummary {
+                                    source: "pre_reinstall_hook".to_string(),
+                                    ..UninstallWorkSummary::default()
+                                })
+                        };
+                        match QueueResumeGateStore::arm_with_cutoff(
+                            &env.patmat_state_dir,
+                            effective_uid(),
+                            QueuePauseReason::PreReinstallHook,
+                            now_utc_ms(),
+                            Some(VERSION.to_string()),
+                            existing_summary,
+                            fresh_cutoff,
+                        ) {
+                            Ok(gate) => {
+                                res.plan.queue_resume_gate = Some(gate);
+                                None
+                            }
+                            Err(err) => Some(
+                                PatmatError::new(
+                                    ErrorCode::InstallFailed,
+                                    format!(
+                                        "install --pause-old-queue failed to persist queue-resume-gate.json: {}",
+                                        err.message
+                                    ),
+                                )
+                                .with_stage("install")
+                                .with_target(
+                                    QueueResumeGateStore::path_in(&env.patmat_state_dir)
+                                        .to_string_lossy()
+                                        .into_owned(),
+                                ),
+                            ),
+                        }
                     }
+                };
+                if let Some(err) = arm_err {
+                    let err = err
+                        .with_next_step(
+                            "Inspect state directory permissions and queue-resume-gate.json, then retry `patmat install --pause-old-queue`.",
+                        )
+                        .normalized();
+                    if parsed.as_json {
+                        let doc = json!({
+                            "ok": false,
+                            "error": err,
+                            "data": {
+                                "mode": mode,
+                                "dry_run": false,
+                                "plan": res.plan,
+                            },
+                            "warnings": res.warnings,
+                        });
+                        println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                    } else {
+                        eprintln!("patmat: install_failed: {}", err.message);
+                    }
+                    return ErrorCode::InstallFailed.exit_code();
                 }
             }
             if parsed.as_json {
@@ -3475,18 +3641,21 @@ pub fn apply_execution_plan(
     }
 
     if !is_install && !purge_data {
-        // Pre-reinstall queue pause hook (Issue #47 AC4; ADR 0009, Q31): when uninstall preserves
-        // a real non-symlink state directory containing state.sqlite3, arm `queue-resume-gate.json`
-        // so reinstalling + login auto-start never silently dispatches old queued work before
-        // explicit user confirmation.
+        // Pre-reinstall queue pause hook (Issue #47 AC4; ADR 0009, Q31; FIX-05.4): when uninstall
+        // preserves a real non-symlink state directory containing state.sqlite3 (even if WAL/DB
+        // snapshot is incomplete), arm `queue-resume-gate.json` so reinstalling + login auto-start
+        // never silently dispatches old queued work before explicit user confirmation.
+        // Any gate persistence failure MUST fail uninstall cleanly (never silently report success).
         let state_dir_regular = fs::symlink_metadata(&env.patmat_state_dir)
             .map(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
             .unwrap_or(false);
-        let db_regular = state_dir_regular
-            && fs::symlink_metadata(env.patmat_state_dir.join("state.sqlite3"))
-                .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
-                .unwrap_or(false);
-        if db_regular {
+        let db_present = state_dir_regular
+            && match fs::symlink_metadata(env.patmat_state_dir.join("state.sqlite3")) {
+                Ok(_) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => true,
+            };
+        if db_present {
             // Re-sync live daemon or zero-mutation read-only snapshot right at uninstall
             // completion so any task enqueued concurrently during uninstall is captured under
             // `max_paused_queue_seq` and NEVER auto-delivered after reinstall (#46 AC3/AC4).
@@ -3496,20 +3665,65 @@ pub fn apply_execution_plan(
                     if let Ok(mut client) =
                         DaemonClient::connect_existing(&rt_paths, patmat_proto::ClientKind::Cli)
                     {
-                        if let Ok(prep) = client.daemon_prepare_uninstall(true, false) {
-                            if let Some(ref mut ui) = exec_plan.plan.uninstall_impact {
-                                ui.work = prep.work;
+                        match client.daemon_prepare_uninstall(true, false) {
+                            Ok(prep) => {
+                                if let Some(ref mut ui) = exec_plan.plan.uninstall_impact {
+                                    ui.work = prep.work;
+                                }
+                                if let Some(gate) = prep.queue_resume_gate {
+                                    exec_plan.plan.queue_resume_gate = Some(gate);
+                                    armed_via_daemon = true;
+                                }
                             }
-                            if let Some(gate) = prep.queue_resume_gate {
-                                exec_plan.plan.queue_resume_gate = Some(gate);
-                                armed_via_daemon = true;
+                            Err(err)
+                                if rt_paths.socket_path.exists()
+                                    && err.code != ErrorCode::DaemonUnavailable =>
+                            {
+                                let gate_path =
+                                    QueueResumeGateStore::path_in(&env.patmat_state_dir);
+                                return Err(build_failure(
+                                    env,
+                                    &mode,
+                                    "queue_resume_gate:arm",
+                                    Some(&gate_path),
+                                    format!(
+                                        "failed to persist queue resume gate via live daemon: {}",
+                                        err.message
+                                    ),
+                                    &backups,
+                                    &applied_steps,
+                                    Vec::new(),
+                                    &mut manifest,
+                                    is_install,
+                                    output_lines,
+                                ));
                             }
+                            Err(_) => {}
                         }
                     }
                 }
             }
             if !armed_via_daemon {
-                let (fresh_summary, fresh_cutoff) = inspect_active_work_with_cutoff(env);
+                let (fresh_summary, fresh_cutoff) = match inspect_queue_inventory(env) {
+                    QueueInventory::Complete { work, cutoff } => (work, Some(cutoff)),
+                    QueueInventory::Incomplete { work, reason } => {
+                        if !exec_plan
+                            .plan
+                            .incomplete_checks
+                            .iter()
+                            .any(|ic| ic.check == "active_work_inventory")
+                        {
+                            exec_plan.plan.incomplete_checks.push(IncompleteCheck {
+                                check: "active_work_inventory".to_string(),
+                                reason,
+                            });
+                        }
+                        // Incomplete snapshot: ONLY conservative full-pause gate (`cutoff=None`)
+                        // is safe — NEVER write an inferred/stale cutoff!
+                        (work, None)
+                    }
+                    QueueInventory::Absent { work } => (work, None),
+                };
                 let work_snapshot = if fresh_summary.total_active() > 0 {
                     fresh_summary
                 } else {
@@ -3523,7 +3737,7 @@ pub fn apply_execution_plan(
                             ..UninstallWorkSummary::default()
                         })
                 };
-                if let Ok(gate) = QueueResumeGateStore::arm_with_cutoff(
+                let gate = QueueResumeGateStore::arm_with_cutoff(
                     &env.patmat_state_dir,
                     effective_uid(),
                     QueuePauseReason::UninstallPreservedData,
@@ -3531,9 +3745,24 @@ pub fn apply_execution_plan(
                     Some(VERSION.to_string()),
                     work_snapshot,
                     fresh_cutoff,
-                ) {
-                    exec_plan.plan.queue_resume_gate = Some(gate);
-                }
+                )
+                .map_err(|err| {
+                    let gate_path = QueueResumeGateStore::path_in(&env.patmat_state_dir);
+                    build_failure(
+                        env,
+                        &mode,
+                        "queue_resume_gate:arm",
+                        Some(&gate_path),
+                        format!("failed to persist queue resume gate: {}", err.message),
+                        &backups,
+                        &applied_steps,
+                        Vec::new(),
+                        &mut manifest,
+                        is_install,
+                        output_lines.clone(),
+                    )
+                })?;
+                exec_plan.plan.queue_resume_gate = Some(gate);
             }
         }
     }

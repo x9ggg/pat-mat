@@ -1144,10 +1144,48 @@ impl Default for UninstallPlanOptions {
     }
 }
 
+/// Explicit active-work & queue-cutoff inventory completeness (FIX-05.4):
+/// distinguishes a verified complete DB/WAL snapshot (`Complete { work, cutoff }`), confirmed
+/// absent database (`Absent`), and an incomplete/degraded snapshot (`Incomplete { work, reason }`)
+/// that may only be used for degraded display and NEVER as a precise allow cutoff.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum QueueInventory {
+    Complete {
+        work: UninstallWorkSummary,
+        cutoff: i64,
+    },
+    Absent {
+        work: UninstallWorkSummary,
+    },
+    Incomplete {
+        work: UninstallWorkSummary,
+        reason: String,
+    },
+}
+
+impl QueueInventory {
+    pub(crate) fn into_work(self) -> UninstallWorkSummary {
+        match self {
+            Self::Complete { work, .. }
+            | Self::Absent { work }
+            | Self::Incomplete { work, .. } => work,
+        }
+    }
+}
+
 /// Pluggable read-only work-impact provider for uninstall preview (Issue #47 AC4; #46 wires live
 /// durable-queue and in-flight task inventory).
 pub trait UninstallWorkImpactProvider {
     fn inspect_active_work(&self, env: &InstallEnv) -> UninstallWorkSummary;
+
+    /// Returns active-work summary together with an optional incompleteness reason when the
+    /// underlying SQLite/WAL snapshot could not be verified completely.
+    fn inspect_active_work_with_completeness(
+        &self,
+        env: &InstallEnv,
+    ) -> (UninstallWorkSummary, Option<String>) {
+        (self.inspect_active_work(env), None)
+    }
 }
 
 /// Resolve process `RuntimePaths` ONLY when its `state_dir` matches `env.patmat_state_dir`,
@@ -1160,15 +1198,15 @@ pub(crate) fn resolve_matching_live_daemon_paths(env: &InstallEnv) -> Option<Run
 }
 
 /// Strictly zero-write, zero-wake inspection of running, queued, and `delivery_unknown` work
-/// plus the monotonic `delivery_queue.seq` upper bound (#46 AC3/AC4):
+/// plus the monotonic `delivery_queue.seq` upper bound and snapshot completeness (#46 AC3/AC4;
+/// FIX-05.4):
 /// - If a live daemon matching `env.patmat_state_dir` is already accepting connections, queries
 ///   `daemon_work_inventory` (zero-wake, sees 100% of live committed WAL state).
 /// - Otherwise reads `state.sqlite3` via zero-mutation `inspect_active_work_readonly` (preserving
 ///   DB/-wal/-shm bytes and mtimes even when WAL is uncheckpointed) and merges surviving active
-///   `exec-handles/*.json` without double-counting.
-pub(crate) fn inspect_active_work_with_cutoff(
-    env: &InstallEnv,
-) -> (UninstallWorkSummary, Option<i64>) {
+///   `exec-handles/*.json` without double-counting, preserving snapshot completeness/warnings so
+///   degraded main-DB fallbacks are NEVER treated as a safe allow cutoff.
+pub(crate) fn inspect_queue_inventory(env: &InstallEnv) -> QueueInventory {
     let uid = effective_uid();
     if let Some(rt_paths) = resolve_matching_live_daemon_paths(env) {
         if rt_paths.socket_path.exists() {
@@ -1176,7 +1214,17 @@ pub(crate) fn inspect_active_work_with_cutoff(
                 DaemonClient::connect_existing(&rt_paths, patmat_proto::ClientKind::Doctor)
             {
                 if let Ok(inv) = client.daemon_work_inventory() {
-                    return (inv.work, inv.max_queue_seq);
+                    return match inv.max_queue_seq {
+                        Some(cutoff) => QueueInventory::Complete {
+                            work: inv.work,
+                            cutoff,
+                        },
+                        None => QueueInventory::Incomplete {
+                            work: inv.work,
+                            reason: "live daemon work inventory did not report a monotonic queue cutoff"
+                                .to_string(),
+                        },
+                    };
                 }
             }
         }
@@ -1201,8 +1249,23 @@ pub(crate) fn inspect_active_work_with_cutoff(
     let mut summary = active.summary;
     merge_surviving_exec_handles_into_summary(&probe_paths, &mut summary);
 
-    // Only fall back to `queue-resume-gate.json` snapshot when SQLite itself was absent/unreadable
-    // (avoiding double-counting tasks already read directly from `state.sqlite3`).
+    if !active.db_exists {
+        summary.source = format!("{}+exec_handles", summary.source);
+        return QueueInventory::Absent { work: summary };
+    }
+
+    if active.db_readable && active.warning.is_none() {
+        if let Some(cutoff) = active.max_queue_seq {
+            summary.source = format!("{}+exec_handles", summary.source);
+            return QueueInventory::Complete {
+                work: summary,
+                cutoff,
+            };
+        }
+    }
+
+    // Incomplete/degraded snapshot: preserve any best-effort display counts (merging persisted
+    // gate snapshot ONLY when SQLite itself was unreadable), NEVER synthesize an allow cutoff.
     if !active.db_readable {
         if let Ok(Some(gate)) = QueueResumeGateStore::load_readonly(&env.patmat_state_dir, uid) {
             if gate.paused {
@@ -1215,15 +1278,19 @@ pub(crate) fn inspect_active_work_with_cutoff(
                 summary.items.extend(gate.pending_snapshot.items);
             }
         }
+        summary.source = "passive_state_and_exec_handles".to_string();
+    } else {
+        summary.source = format!("{}+exec_handles", summary.source);
     }
 
-    summary.source = if active.db_readable {
-        format!("{}+exec_handles", summary.source)
-    } else {
-        "passive_state_and_exec_handles".to_string()
-    };
-
-    (summary, active.max_queue_seq)
+    let reason = active.warning.unwrap_or_else(|| {
+        "state.sqlite3 active-work snapshot is incomplete and cannot provide a safe queue cutoff"
+            .to_string()
+    });
+    QueueInventory::Incomplete {
+        work: summary,
+        reason,
+    }
 }
 
 /// Default strictly zero-write, zero-wake work-impact provider (#46 AC3): inspects live daemon
@@ -1233,7 +1300,17 @@ pub struct DefaultUninstallWorkImpactProvider;
 
 impl UninstallWorkImpactProvider for DefaultUninstallWorkImpactProvider {
     fn inspect_active_work(&self, env: &InstallEnv) -> UninstallWorkSummary {
-        inspect_active_work_with_cutoff(env).0
+        inspect_queue_inventory(env).into_work()
+    }
+
+    fn inspect_active_work_with_completeness(
+        &self,
+        env: &InstallEnv,
+    ) -> (UninstallWorkSummary, Option<String>) {
+        match inspect_queue_inventory(env) {
+            QueueInventory::Complete { work, .. } | QueueInventory::Absent { work } => (work, None),
+            QueueInventory::Incomplete { work, reason } => (work, Some(reason)),
+        }
     }
 }
 
@@ -1334,10 +1411,11 @@ pub fn plan_install_with_options(
         &opts.selected_desktop_clients,
         &opts.desktop_app_overrides,
     );
-    let existing_queue_gate =
-        QueueResumeGateStore::load_readonly(&env.patmat_state_dir, effective_uid())
-            .ok()
-            .flatten();
+    let (existing_queue_gate, existing_gate_warning) =
+        match QueueResumeGateStore::load_readonly(&env.patmat_state_dir, effective_uid()) {
+            Ok(gate) => (gate, None),
+            Err(reason) => (None, Some(reason)),
+        };
 
     let mut plan = OperationPlan {
         mode: "install".to_string(),
@@ -1363,6 +1441,12 @@ pub fn plan_install_with_options(
         uninstall_impact: None,
         queue_resume_gate: existing_queue_gate,
     };
+    if let Some(reason) = existing_gate_warning {
+        plan.incomplete_checks.push(IncompleteCheck {
+            check: "queue_resume_gate".to_string(),
+            reason,
+        });
+    }
     plan.items.push(PlanItem {
         id: "service:login_autostart".to_string(),
         kind: "service".to_string(),
@@ -3124,13 +3208,16 @@ pub fn plan_uninstall_with_provider(
     let git = read_git_state_readonly(&env.repo_root);
     let manifest_path = InstallManifest::manifest_path(&env.install_state_dir);
     let backup_root = env.install_state_dir.join("backups/install");
-    let existing_queue_gate =
-        QueueResumeGateStore::load_readonly(&env.patmat_state_dir, effective_uid())
-            .ok()
-            .flatten();
+    let (existing_queue_gate, existing_gate_warning) =
+        match QueueResumeGateStore::load_readonly(&env.patmat_state_dir, effective_uid()) {
+            Ok(gate) => (gate, None),
+            Err(reason) => (None, Some(reason)),
+        };
 
-    let work = work_provider.inspect_active_work(env);
-    let pause_by_default = work.has_blocking_work() && !opts.continue_with_active_work;
+    let (work, inventory_incomplete_reason) =
+        work_provider.inspect_active_work_with_completeness(env);
+    let pause_by_default = (work.has_blocking_work() || inventory_incomplete_reason.is_some())
+        && !opts.continue_with_active_work;
     let pause_enforced = opts.enforce_active_work_pause && pause_by_default;
     let state_dir_regular = fs::symlink_metadata(&env.patmat_state_dir)
         .map(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
@@ -3150,7 +3237,8 @@ pub fn plan_uninstall_with_provider(
         wait_guidance: "Wait for active tasks with `patmat uninstall --wait` (or `--wait-timeout <seconds>`) or inspect `patmat doctor --no-start`; resolve any `delivery_unknown` tasks via `patmat manage resolve-delivery`. Independent agents are not killed by stopping the daemon.".to_string(),
         continue_flag: "--continue-with-active-work".to_string(),
         personal_data_preserved: !purge_data,
-        pre_reinstall_queue_pause_planned: !purge_data && db_regular,
+        pre_reinstall_queue_pause_planned: !purge_data
+            && (db_regular || inventory_incomplete_reason.is_some()),
         service_items: vec![
             "patmat daemon stop (graceful drain; preserves independent execution side)".to_string(),
             format!(
@@ -3185,25 +3273,58 @@ pub fn plan_uninstall_with_provider(
         uninstall_impact: Some(uninstall_impact),
         queue_resume_gate: existing_queue_gate,
     };
-    if pause_enforced {
-        plan.conflicts.push(ConflictItem {
-            component: "uninstall_work_guard".to_string(),
-            kind: "active_work_pause_guard".to_string(),
-            severity: "error".to_string(),
-            path: Some(env.patmat_state_dir.to_string_lossy().into_owned()),
-            actual_source: None,
-            actual_version: None,
-            expected_source: None,
-            expected_version: None,
-            message: format!(
-                "uninstall paused by default: detected active/pending work (running={}, queued={}, delivery_unknown={}); wait with `patmat uninstall --wait` or rerun with --continue-with-active-work.",
-                work.running_count, work.queued_count, work.delivery_unknown_count
-            ),
-            next_step: Some(
-                "Wait for tasks to complete (`patmat uninstall --wait`), resolve any `delivery_unknown` items via `patmat manage resolve-delivery`, or pass `patmat uninstall --continue-with-active-work` to proceed while keeping old queued items paused for reinstall."
-                    .to_string(),
-            ),
+    if let Some(reason) = existing_gate_warning {
+        plan.incomplete_checks.push(IncompleteCheck {
+            check: "queue_resume_gate".to_string(),
+            reason,
         });
+    }
+    if let Some(ref reason) = inventory_incomplete_reason {
+        plan.incomplete_checks.push(IncompleteCheck {
+            check: "active_work_inventory".to_string(),
+            reason: reason.clone(),
+        });
+    }
+    if pause_enforced {
+        if let Some(ref reason) = inventory_incomplete_reason {
+            plan.conflicts.push(ConflictItem {
+                component: "uninstall_work_guard".to_string(),
+                kind: "incomplete_active_work_inventory".to_string(),
+                severity: "error".to_string(),
+                path: Some(env.patmat_state_dir.to_string_lossy().into_owned()),
+                actual_source: None,
+                actual_version: None,
+                expected_source: None,
+                expected_version: None,
+                message: format!(
+                    "uninstall paused by default: active-work inventory is incomplete ({reason}); cannot verify whether queued or running tasks exist in state.sqlite3/WAL."
+                ),
+                next_step: Some(
+                    "Start the daemon cleanly or inspect state.sqlite3/state.sqlite3-wal before uninstalling, or pass `patmat uninstall --continue-with-active-work` to proceed with a conservative full-pause gate (cutoff=null) requiring explicit confirmation after reinstall."
+                        .to_string(),
+                ),
+            });
+        }
+        if work.has_blocking_work() {
+            plan.conflicts.push(ConflictItem {
+                component: "uninstall_work_guard".to_string(),
+                kind: "active_work_pause_guard".to_string(),
+                severity: "error".to_string(),
+                path: Some(env.patmat_state_dir.to_string_lossy().into_owned()),
+                actual_source: None,
+                actual_version: None,
+                expected_source: None,
+                expected_version: None,
+                message: format!(
+                    "uninstall paused by default: detected active/pending work (running={}, queued={}, delivery_unknown={}); wait with `patmat uninstall --wait` or rerun with --continue-with-active-work.",
+                    work.running_count, work.queued_count, work.delivery_unknown_count
+                ),
+                next_step: Some(
+                    "Wait for tasks to complete (`patmat uninstall --wait`), resolve any `delivery_unknown` items via `patmat manage resolve-delivery`, or pass `patmat uninstall --continue-with-active-work` to proceed while keeping old queued items paused for reinstall."
+                        .to_string(),
+                ),
+            });
+        }
     }
     let mut ops = Vec::new();
 
