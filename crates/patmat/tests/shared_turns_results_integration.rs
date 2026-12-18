@@ -1402,12 +1402,28 @@ fn ac2_explicit_reply_vs_codex_auto_result_fixtures_and_truthful_outcomes() {
     let r_dup_doc: Value = serde_json::from_slice(&r_dup.stdout).unwrap();
     assert_eq!(r_dup_doc["data"]["result_availability"], "no_output");
     assert_eq!(r_dup_doc["data"]["result_status"], "no_output");
-    // Explicit reply fallback STILL works!
+    assert!(
+        r_dup_doc["data"]["completed_at"].is_null(),
+        "NoOutput must not set completed_at: {r_dup_doc}"
+    );
+    {
+        let ro = Store::open_readonly(&sb.state_dir).unwrap();
+        let rec = ro.get_ask_record(&send_dup_id).unwrap().unwrap();
+        let meta = rec.task_meta.as_ref().unwrap();
+        assert_eq!(meta.completed_at, None);
+        assert!(meta.auto_result_saved_at.is_some());
+    }
+    // Explicit reply fallback STILL works and records completed_at!
     assert!(
         sb.run_as("w1:p2", &["reply", &send_dup_id, "--json"], Some("Explicit fallback answer"))
             .status
             .success()
     );
+    {
+        let ro = Store::open_readonly(&sb.state_dir).unwrap();
+        let rec = ro.get_ask_record(&send_dup_id).unwrap().unwrap();
+        assert!(rec.task_meta.as_ref().unwrap().completed_at.is_some());
+    }
 
     // 4. Clarification, interrupted, and failed outcomes reported truthfully.
     let send_clar = sb.run_manage(&["manage", "send", "peer", "--json"], Some("Clarify"));
@@ -2134,5 +2150,141 @@ fn ac5_cross_entry_list_tasks_filters_on_demand_body_and_partial_outage() {
             .unwrap()
             .is_empty(),
         "unavailable_sessions must report unreachable host/session without hiding tasks"
+    );
+}
+
+#[test]
+fn codex_transcript_truncation_and_corrupt_middle_line_fail_closed() {
+    let sb = Phase3Sandbox::new();
+    let main_rollout = sb.init_codex_rollout(
+        "rollout-2026-12-18T00-00-00-main.jsonl",
+        CODEX_MAIN_SID,
+        &sb.project_beta,
+    );
+    // Seed a completed prior turn so `baseline_offset` is strictly positive!
+    sb.append_codex_turn_complete(
+        &main_rollout,
+        "turn_prior_0",
+        "prior prompt before test",
+        None,
+        "STALE_PRIOR_TURN_OUTPUT",
+    );
+
+    assert!(sb.run_manage(&["daemon", "start", "--json"], None).status.success());
+
+    // 1. Truncate rollout strictly below `baseline_offset` -> `unmatched`, NEVER stale tail!
+    let send_trunc = sb.run_manage(
+        &["manage", "send", "peer", "-s", "Truncated Codex", "--json"],
+        Some("Check truncation boundary"),
+    );
+    assert!(send_trunc.status.success());
+    let trunc_id = serde_json::from_slice::<Value>(&send_trunc.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Re-write rollout with only header (strictly shorter than captured baseline_offset).
+    sb.init_codex_rollout(
+        "rollout-2026-12-18T00-00-00-main.jsonl",
+        CODEX_MAIN_SID,
+        &sb.project_beta,
+    );
+    assert!(
+        poll_until(Duration::from_secs(4), || {
+            let doc: Value = serde_json::from_slice(
+                &sb.run_manage(&["manage", "result", &trunc_id, "--json"], None)
+                    .stdout,
+            )
+            .unwrap();
+            doc["data"]["result_availability"] == "unmatched"
+        }),
+        "truncated Codex rollout must fail closed to unmatched"
+    );
+    let trunc_doc: Value = serde_json::from_slice(
+        &sb.run_manage(&["manage", "result", &trunc_id, "--json"], None)
+            .stdout,
+    )
+    .unwrap();
+    assert!(trunc_doc["data"]["auto_result"].is_null());
+    assert_eq!(trunc_doc["data"]["answer"], "pending");
+    assert!(
+        sb.run_as(
+            "w1:p2",
+            &["reply", &trunc_id, "--json"],
+            Some("Explicit reply after truncation"),
+        )
+        .status
+        .success()
+    );
+
+    // 2. Corrupt complete middle line between `user_message` and `task_complete` -> `unmatched`!
+    let send_corrupt = sb.run_manage(
+        &["manage", "send", "peer", "-s", "Corrupt Codex slice", "--json"],
+        Some("Check corrupt middle line"),
+    );
+    assert!(send_corrupt.status.success());
+    let corrupt_id = serde_json::from_slice::<Value>(&send_corrupt.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    sb.append_jsonl(
+        &main_rollout,
+        &json!({"timestamp":"2026-12-18T00:05:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn_corrupt"}}),
+    );
+    sb.append_jsonl(
+        &main_rollout,
+        &json!({"timestamp":"2026-12-18T00:05:01.000Z","type":"event_msg","payload":{"type":"user_message","message":format!("[pat&mat send {corrupt_id}] check")}}),
+    );
+    {
+        let mut f = OpenOptions::new().append(true).open(&main_rollout).unwrap();
+        writeln!(f, "{{corrupt_middle_json_line").unwrap();
+        f.sync_all().unwrap();
+    }
+    sb.append_jsonl(
+        &main_rollout,
+        &json!({"timestamp":"2026-12-18T00:05:02.000Z","type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"MUST_NOT_TRUST_CORRUPT_SLICE"}]}}),
+    );
+    sb.append_jsonl(
+        &main_rollout,
+        &json!({"timestamp":"2026-12-18T00:05:03.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn_corrupt","last_agent_message":"MUST_NOT_TRUST_CORRUPT_SLICE"}}),
+    );
+
+    assert!(
+        poll_until(Duration::from_secs(4), || {
+            let doc: Value = serde_json::from_slice(
+                &sb.run_manage(&["manage", "result", &corrupt_id, "--json"], None)
+                    .stdout,
+            )
+            .unwrap();
+            doc["data"]["result_availability"] == "unmatched"
+        }),
+        "corrupt complete middle line must fail closed to unmatched even when task_complete exists"
+    );
+    let corrupt_doc: Value = serde_json::from_slice(
+        &sb.run_manage(&["manage", "result", &corrupt_id, "--json"], None)
+            .stdout,
+    )
+    .unwrap();
+    assert!(corrupt_doc["data"]["auto_result"].is_null());
+    assert_eq!(corrupt_doc["data"]["answer"], "pending");
+    assert!(
+        sb.run_as(
+            "w1:p2",
+            &["reply", &corrupt_id, "--json"],
+            Some("Explicit reply after corrupt middle line"),
+        )
+        .status
+        .success()
+    );
+    let after_reply: Value = serde_json::from_slice(
+        &sb.run_manage(&["manage", "result", &corrupt_id, "--json"], None)
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(after_reply["data"]["answer"], "answered");
+    assert_eq!(
+        after_reply["data"]["reply"]["body"],
+        "Explicit reply after corrupt middle line"
     );
 }

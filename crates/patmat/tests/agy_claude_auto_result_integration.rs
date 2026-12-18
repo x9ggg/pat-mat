@@ -779,8 +779,11 @@ fn agy_management_dispatch_and_format_specific_failures() {
     assert_eq!(r_no_out.status.code(), Some(14));
     let r_no = json_out(&r_no_out);
     assert_eq!(r_no["data"]["result_availability"], "no_output");
+    assert!(r_no["data"]["completed_at"].is_null(), "AGY NoOutput must leave completed_at null: {r_no}");
     assert!(r_no["error"]["message"].as_str().unwrap().contains("AGY turn"));
     assert!(sb.run_as("w1:p2", &["reply", &s_no_id, "--json"], Some("AGY_FALLBACK_AFTER_NO_OUTPUT")).status.success());
+    let r_no_after = json_out(&sb.run_manage(&["manage", "result", &s_no_id, "--json"], None));
+    assert!(r_no_after["data"]["completed_at"].is_i64(), "explicit reply after AGY NoOutput must set completed_at: {r_no_after}");
 
     let s_fail_id = json_out(&sb.run_manage(&["manage", "send", "agy-main", "--json"], Some("Fail")))["data"]["id"].as_str().unwrap().to_string();
     sb.append_jsonl(&main_log, &json!({"step_index":16,"type":"USER_INPUT","status":"DONE","created_at":"2026-12-18T00:03:20.000Z","content":format!("[pat&mat send {s_fail_id}] Fail")}));
@@ -1242,8 +1245,11 @@ fn claude_management_dispatch_and_format_specific_failures() {
     assert_eq!(r_no_out.status.code(), Some(14));
     let r_no = json_out(&r_no_out);
     assert_eq!(r_no["data"]["result_availability"], "no_output");
+    assert!(r_no["data"]["completed_at"].is_null(), "Claude NoOutput must leave completed_at null: {r_no}");
     assert!(r_no["error"]["message"].as_str().unwrap().contains("Claude turn"));
     assert!(sb.run_as("w1:p2", &["reply", &s_no_id, "--json"], Some("CLAUDE_FALLBACK_AFTER_NO_OUTPUT")).status.success());
+    let r_no_after = json_out(&sb.run_manage(&["manage", "result", &s_no_id, "--json"], None));
+    assert!(r_no_after["data"]["completed_at"].is_i64(), "explicit reply after Claude NoOutput must set completed_at: {r_no_after}");
 
     let s_fail_id = json_out(&sb.run_manage(&["manage", "send", "claude-main", "--json"], Some("Fail")))["data"]["id"].as_str().unwrap().to_string();
     sb.append_jsonl(&main_log, &json!({"type":"user","sessionId":CLAUDE_MAIN_SID,"uuid":"u-f","message":{"role":"user","content":format!("[pat&mat send {s_fail_id}] Fail")}}));

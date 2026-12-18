@@ -1375,6 +1375,8 @@ fn auto_no_output_error(ask: &PersistedAskRecord) -> PatmatError {
         Some("codex") => "Codex",
         Some("agy") => "AGY",
         Some("claude") => "Claude",
+        Some("grok") => "Grok",
+        Some("dsh") => "dsh",
         _ => "Task",
     };
     PatmatError::new(
@@ -1945,4 +1947,106 @@ fn parse_delivery_certainty(s: &str) -> Option<DeliveryCertainty> {
 
 fn serialize_result(res: GetResultResult) -> Result<Value, RpcError> {
     serde_json::to_value(res).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use patmat_core::envelope::SubjectSource;
+    use patmat_core::results::{ResultAvailability, ResultMode, ResultSource, TaskKind};
+    use patmat_store::TaskResultMetaRecord;
+
+    fn sample_ask_with_target_kind(target_kind: Option<&str>) -> PersistedAskRecord {
+        PersistedAskRecord {
+            id: "ask_no_out_1".into(),
+            operation_id: "op_no_out_1".into(),
+            from_type: "agent".into(),
+            from_id: "inst_parent".into(),
+            from_connection_id: None,
+            from_conversation_id: None,
+            from_address: "parent@w1:p1".into(),
+            from_session_id: Some("sess_1".into()),
+            from_pane_id: Some("w1:p1".into()),
+            to_instance_id: "inst_child".into(),
+            to_host: HostKind::Herdr,
+            to_session_id: "sess_1".into(),
+            to_pane_id: "w1:p2".into(),
+            to_address: "worker@w1:p2".into(),
+            subject: "Silent task".into(),
+            subject_source: SubjectSource::Explicit,
+            body: "Run silently".into(),
+            created_at: 1_700_000_000_000,
+            expires_at: 1_700_086_400_000,
+            delivery: "delivered".into(),
+            delivery_host_code: None,
+            execution: "turn_ended".into(),
+            acceptance: "unverified".into(),
+            reply: None,
+            notification_state: None,
+            notification_error: None,
+            turn: Some(1),
+            turn_state: Some(ManagedTurnState::AwaitingReply),
+            terminal_outcome: None,
+            queue_state: Some("delivered".into()),
+            defer_reason: None,
+            last_attempt_at: None,
+            target_paused_reason: None,
+            replaced_by: None,
+            cancel_reason: None,
+            task_meta: Some(TaskResultMetaRecord {
+                ask_id: "ask_no_out_1".into(),
+                task_kind: TaskKind::ParentChildAsk,
+                result_mode: ResultMode::AutoResult,
+                parent_instance_id: Some("inst_parent".into()),
+                target_cwd: Some("/work/repo".into()),
+                target_kind: target_kind.map(str::to_string),
+                target_name: Some("worker".into()),
+                codex_session_id: Some("sid-1".into()),
+                input_marker: Some("[pat&mat ask ask_no_out_1]".into()),
+                transcript_path: None,
+                transcript_baseline_offset: Some(0),
+                result_source: ResultSource::AutoTranscript,
+                result_availability: ResultAvailability::NoOutput,
+                auto_result_kind: Some(AutoResultKind::NoOutput),
+                auto_result_body: None,
+                auto_result_evidence_json: Some(r#"{"source":"test"}"#.into()),
+                auto_result_saved_at: Some(1_700_000_001_000),
+                discrepancy_detected: false,
+                discrepancy_notified_at: None,
+                completed_at: None,
+                initiator_pulled_at: None,
+                notification_suppressed_at: None,
+                updated_at: 1_700_000_001_000,
+            }),
+            result_revisions: Vec::new(),
+            last_reply_reconcile: None,
+            delivery_resolution: None,
+            batch: None,
+            retry_of_id: None,
+        }
+    }
+
+    #[test]
+    fn auto_no_output_error_uses_real_cli_names_for_all_five_kinds_and_preserves_no_reply() {
+        for (target_kind, expected_prefix) in [
+            (Some("codex"), "Codex turn for ask_no_out_1 (turn 1)"),
+            (Some("agy"), "AGY turn for ask_no_out_1 (turn 1)"),
+            (Some("claude"), "Claude turn for ask_no_out_1 (turn 1)"),
+            (Some("grok"), "Grok turn for ask_no_out_1 (turn 1)"),
+            (Some("dsh"), "dsh turn for ask_no_out_1 (turn 1)"),
+            (Some("other"), "Task turn for ask_no_out_1 (turn 1)"),
+            (None, "Task turn for ask_no_out_1 (turn 1)"),
+        ] {
+            let ask = sample_ask_with_target_kind(target_kind);
+            let err = auto_no_output_error(&ask);
+            assert_eq!(err.code, ErrorCode::NoReply);
+            assert!(
+                err.message.starts_with(expected_prefix),
+                "target_kind={target_kind:?} message={:?} did not start with {:?}",
+                err.message,
+                expected_prefix
+            );
+            assert!(err.message.contains("explicit `patmat reply ask_no_out_1` remains open"));
+        }
+    }
 }
