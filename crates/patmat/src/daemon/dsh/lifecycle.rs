@@ -9493,6 +9493,43 @@ where
     }
 }
 
+enum DefaultCredentialsProbe {
+    Absent,
+    Present,
+    InspectionError(String),
+}
+
+fn probe_default_dsh_credentials(home_dir: &str) -> DefaultCredentialsProbe {
+    let dsh_dir = Path::new(home_dir).join(".dsh");
+    let default_creds = dsh_dir.join(".credentials.yaml");
+    match fs::symlink_metadata(&default_creds) {
+        Ok(_) => DefaultCredentialsProbe::Present,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Confirm `.dsh` itself is truly absent or a real directory (not a file, symlink,
+            // junction, or unreadable directory — on Windows `ERROR_PATH_NOT_FOUND` also maps to
+            // `ErrorKind::NotFound`).
+            match fs::symlink_metadata(&dsh_dir) {
+                Err(dir_err) if dir_err.kind() == std::io::ErrorKind::NotFound => {
+                    DefaultCredentialsProbe::Absent
+                }
+                Ok(meta) if meta.file_type().is_dir() => DefaultCredentialsProbe::Absent,
+                Ok(_) => DefaultCredentialsProbe::InspectionError(format!(
+                    "cannot inspect read-only DeepSeek account credentials: {} is not a regular directory",
+                    dsh_dir.display()
+                )),
+                Err(dir_err) => DefaultCredentialsProbe::InspectionError(format!(
+                    "cannot inspect read-only DeepSeek account directory {}: {dir_err}",
+                    dsh_dir.display()
+                )),
+            }
+        }
+        Err(meta_err) => DefaultCredentialsProbe::InspectionError(format!(
+            "cannot inspect read-only DeepSeek account credentials at {}: {meta_err}",
+            default_creds.display()
+        )),
+    }
+}
+
 fn resolve_formal_launch_auth_with<FTransport, FExtract, FProvision>(
     ctx: FormalLaunchAuthContext<'_>,
     require_transport: FTransport,
@@ -9523,17 +9560,23 @@ where
             Ok((None, false))
         }
     } else if let Some(home_dir) = ctx.home {
-        let default_creds = Path::new(home_dir).join(".dsh").join(".credentials.yaml");
-        if default_creds.exists() {
-            let secret = prepare_readonly_existing_account_credentials_with(
-                ctx.host,
-                require_transport,
-                || extract(Some(home_dir), None),
-                provision,
-            )?;
-            Ok((Some(secret), true))
-        } else {
-            Ok((None, false))
+        match probe_default_dsh_credentials(home_dir) {
+            DefaultCredentialsProbe::Absent => Ok((None, false)),
+            DefaultCredentialsProbe::Present => {
+                let secret = prepare_readonly_existing_account_credentials_with(
+                    ctx.host,
+                    require_transport,
+                    || extract(Some(home_dir), None),
+                    provision,
+                )?;
+                Ok((Some(secret), true))
+            }
+            DefaultCredentialsProbe::InspectionError(msg) => {
+                require_transport().map_err(|e| e.with_host(ctx.host.as_str()))?;
+                Err(PatmatError::new(ErrorCode::AuthDenied, msg)
+                    .with_stage("dsh")
+                    .with_host(ctx.host.as_str()))
+            }
         }
     } else {
         Ok((None, false))
@@ -14570,6 +14613,152 @@ mod dsh_bridge_platform_env_and_auth_tests {
                     .contains("dsh_mock_unix_formal_tok")
             );
             assert!(dsh_home.join("profiles/acp/cordis.patch.yml").is_file());
+        }
+
+        // 7. Non-`NotFound` metadata errors (`.dsh` is a regular file, dangling symlink, or
+        //    unreadable `.dsh`) MUST fail closed instead of silently downgrading to zero-credential.
+        let home_file_dsh = tmp.path().join("home_file_dsh");
+        fs::create_dir_all(&home_file_dsh).unwrap();
+        fs::write(home_file_dsh.join(".dsh"), "not-a-directory").unwrap();
+        let home_file_dsh_str = home_file_dsh.to_string_lossy().into_owned();
+
+        // 7a. On Windows transport check, fails early with Windows AuthDenied before reading/provisioning.
+        let win_file_dsh_err = resolve_formal_launch_auth_with(
+            FormalLaunchAuthContext {
+                host: HostKind::Herdr,
+                has_api_key: false,
+                test_mode: false,
+                test_auth_source: None,
+                home: Some(&home_file_dsh_str),
+            },
+            || require_existing_account_transport_for_platform(false),
+            |_, _| panic!("must not extract credentials when .dsh is a regular file"),
+            || panic!("must not provision plugin when .dsh is a regular file"),
+        )
+        .unwrap_err();
+        assert_eq!(win_file_dsh_err.code, ErrorCode::AuthDenied);
+        assert_eq!(win_file_dsh_err.stage.as_deref(), Some("dsh"));
+        assert_eq!(win_file_dsh_err.host.as_deref(), Some("herdr"));
+        assert!(
+            win_file_dsh_err.message.contains("Windows"),
+            "{win_file_dsh_err:?}"
+        );
+
+        // 7b. On Unix transport check, fails closed with AuthDenied instead of zero-credential fallback.
+        let unix_file_dsh_err = resolve_formal_launch_auth_with(
+            FormalLaunchAuthContext {
+                host: HostKind::Hc,
+                has_api_key: false,
+                test_mode: false,
+                test_auth_source: None,
+                home: Some(&home_file_dsh_str),
+            },
+            || require_existing_account_transport_for_platform(true),
+            |_, _| panic!("must fail closed before extracting when .dsh is a regular file"),
+            || panic!("must fail closed before provisioning when .dsh is a regular file"),
+        )
+        .unwrap_err();
+        assert_eq!(unix_file_dsh_err.code, ErrorCode::AuthDenied);
+        assert_eq!(unix_file_dsh_err.stage.as_deref(), Some("dsh"));
+        assert_eq!(unix_file_dsh_err.host.as_deref(), Some("hc"));
+
+        // 7c. Empty existing `.dsh` regular directory without `.credentials.yaml` preserves zero-credential.
+        let home_empty_dsh_dir = tmp.path().join("home_empty_dsh_dir");
+        fs::create_dir_all(home_empty_dsh_dir.join(".dsh")).unwrap();
+        let home_empty_dsh_str = home_empty_dsh_dir.to_string_lossy().into_owned();
+        let (empty_secret, empty_enforce) = resolve_formal_launch_auth_with(
+            FormalLaunchAuthContext {
+                host: HostKind::Herdr,
+                has_api_key: false,
+                test_mode: false,
+                test_auth_source: None,
+                home: Some(&home_empty_dsh_str),
+            },
+            || panic!("absent credentials in regular .dsh dir must stay zero-credential"),
+            |_, _| panic!("absent credentials in regular .dsh dir must not extract"),
+            || panic!("absent credentials in regular .dsh dir must not provision"),
+        )
+        .unwrap();
+        assert!(empty_secret.is_none());
+        assert!(!empty_enforce);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // 7d. Dangling symlink at `~/.dsh/.credentials.yaml` MUST fail closed (never downgrade).
+            let uid = unsafe { libc::geteuid() };
+            let home_dangling = tmp.path().join("home_dangling_creds");
+            let dsh_dangling = home_dangling.join(".dsh");
+            fs::create_dir_all(&dsh_dangling).unwrap();
+            fs::set_permissions(&dsh_dangling, fs::Permissions::from_mode(0o700)).unwrap();
+            symlink(
+                tmp.path().join("does-not-exist.yaml"),
+                dsh_dangling.join(".credentials.yaml"),
+            )
+            .unwrap();
+            let home_dangling_str = home_dangling.to_string_lossy().into_owned();
+
+            let win_dangling_err = resolve_formal_launch_auth_with(
+                FormalLaunchAuthContext {
+                    host: HostKind::Herdr,
+                    has_api_key: false,
+                    test_mode: false,
+                    test_auth_source: None,
+                    home: Some(&home_dangling_str),
+                },
+                || require_existing_account_transport_for_platform(false),
+                |_, _| panic!("Windows must reject dangling symlink before reading"),
+                || panic!("Windows must reject dangling symlink before provisioning"),
+            )
+            .unwrap_err();
+            assert_eq!(win_dangling_err.code, ErrorCode::AuthDenied);
+            assert!(win_dangling_err.message.contains("Windows"));
+
+            let unix_dangling_err = resolve_formal_launch_auth_with(
+                FormalLaunchAuthContext {
+                    host: HostKind::Herdr,
+                    has_api_key: false,
+                    test_mode: false,
+                    test_auth_source: None,
+                    home: Some(&home_dangling_str),
+                },
+                require_existing_account_transport,
+                |home, src| extract_readonly_account_credentials(home, src, uid),
+                || panic!("Unix must reject dangling symlink before provisioning"),
+            )
+            .unwrap_err();
+            assert_eq!(unix_dangling_err.code, ErrorCode::AuthDenied);
+            assert_eq!(unix_dangling_err.stage.as_deref(), Some("dsh"));
+            assert_eq!(unix_dangling_err.host.as_deref(), Some("herdr"));
+
+            // 7e. Unreadable `.dsh` directory (PermissionDenied, when non-root) MUST fail closed.
+            if uid != 0 {
+                let home_unreadable = tmp.path().join("home_unreadable_dsh");
+                let dsh_unreadable = home_unreadable.join(".dsh");
+                fs::create_dir_all(&dsh_unreadable).unwrap();
+                fs::set_permissions(&dsh_unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+                let home_unreadable_str = home_unreadable.to_string_lossy().into_owned();
+
+                let perm_err = resolve_formal_launch_auth_with(
+                    FormalLaunchAuthContext {
+                        host: HostKind::Herdr,
+                        has_api_key: false,
+                        test_mode: false,
+                        test_auth_source: None,
+                        home: Some(&home_unreadable_str),
+                    },
+                    require_existing_account_transport,
+                    |_, _| panic!("PermissionDenied must fail closed before extracting"),
+                    || panic!("PermissionDenied must fail closed before provisioning"),
+                )
+                .unwrap_err();
+                // Restore permissions before assertions so TempDir cleanup succeeds.
+                let _ = fs::set_permissions(&dsh_unreadable, fs::Permissions::from_mode(0o700));
+                assert_eq!(perm_err.code, ErrorCode::AuthDenied);
+                assert_eq!(perm_err.stage.as_deref(), Some("dsh"));
+                assert_eq!(perm_err.host.as_deref(), Some("herdr"));
+            }
         }
     }
 

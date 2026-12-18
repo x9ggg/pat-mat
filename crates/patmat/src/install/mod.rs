@@ -6206,12 +6206,43 @@ mod tests {
             let _ = fs::remove_file(&lock_path);
         }
     }
+}
+
+#[cfg(test)]
+mod fix25_windows_purge_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn make_isolated_install_env(dir: &Path) -> InstallEnv {
+        let home = dir.join("home");
+        let repo = dir.join("repo");
+        let state_dir = home.join(".local/state/patmat");
+        fs::create_dir_all(repo.join("scripts")).unwrap();
+        InstallEnv {
+            home: home.clone(),
+            path_env: String::new(),
+            shim_path: repo.join("scripts/patmat"),
+            repo_root: repo,
+            binary_path: None,
+            binary_override: None,
+            herdr_config_path: home.join(".config/herdr/config.toml"),
+            herdr_app_home: home.join(".config/herdr-app"),
+            install_state_dir: state_dir.clone(),
+            patmat_config_dir: home.join(".config/patmat"),
+            patmat_state_dir: state_dir,
+            ignored_install_state_dir_env: None,
+            pinned_ref: None,
+            has_herdr: false,
+            has_hc: false,
+            herdr_app_cli: false,
+        }
+    }
 
     #[cfg(windows)]
     #[test]
     fn fix25_windows_native_purge_rejects_junction_daemon_lock_and_preserves_sentinel() {
         let dir = TempDir::new().unwrap();
-        let (env, _home) = make_test_env(dir.path());
+        let env = make_isolated_install_env(dir.path());
         fs::create_dir_all(&env.patmat_config_dir).unwrap();
         fs::create_dir_all(&env.patmat_state_dir).unwrap();
         fs::write(env.patmat_config_dir.join("config.toml"), "keep = true\n").unwrap();
@@ -6245,37 +6276,6 @@ mod tests {
             "keep = true\n"
         );
         let _ = fs::remove_dir(&lock_junction);
-    }
-}
-
-#[cfg(test)]
-mod fix25_windows_purge_tests {
-    use super::*;
-    use tempfile::TempDir;
-
-    fn make_isolated_install_env(dir: &Path) -> InstallEnv {
-        let home = dir.join("home");
-        let repo = dir.join("repo");
-        let state_dir = home.join(".local/state/patmat");
-        fs::create_dir_all(repo.join("scripts")).unwrap();
-        InstallEnv {
-            home: home.clone(),
-            path_env: String::new(),
-            shim_path: repo.join("scripts/patmat"),
-            repo_root: repo,
-            binary_path: None,
-            binary_override: None,
-            herdr_config_path: home.join(".config/herdr/config.toml"),
-            herdr_app_home: home.join(".config/herdr-app"),
-            install_state_dir: state_dir.clone(),
-            patmat_config_dir: home.join(".config/patmat"),
-            patmat_state_dir: state_dir,
-            ignored_install_state_dir_env: None,
-            pinned_ref: None,
-            has_herdr: false,
-            has_hc: false,
-            herdr_app_cli: false,
-        }
     }
 
     #[test]
