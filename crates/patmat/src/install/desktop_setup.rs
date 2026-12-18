@@ -143,9 +143,15 @@ pub fn desktop_config_logical_path(
     home: &Path,
 ) -> Result<Option<PathBuf>, String> {
     match client_id {
-        CLAUDE_CLIENT_ID => Ok(Some(
-            home.join("Library/Application Support/Claude/claude_desktop_config.json"),
-        )),
+        CLAUDE_CLIENT_ID => {
+            if cfg!(target_os = "linux") {
+                Ok(Some(home.join(".config/Claude/claude_desktop_config.json")))
+            } else {
+                Ok(Some(home.join(
+                    "Library/Application Support/Claude/claude_desktop_config.json",
+                )))
+            }
+        }
         AGY_CLIENT_ID => {
             let resolved = resolve_antigravity_config_target(home)?;
             // If the desktop entry is a symlink, keep `entry_path` as logical_path so
@@ -733,29 +739,42 @@ pub fn build_desktop_client_plans(
         {
             ConfigIsolation::DesktopDedicated {
                 default_config_path,
-            } => (
-                DesktopConfigStrategy::BackupAndMergeIndependent,
-                Some(default_config_path.clone()),
-                None,
-                DesktopSetupStep {
-                    step: "register_mcp_config".to_string(),
-                    status: "pending_registration".to_string(),
-                    summary: format!(
-                        "Backup {default_config_path} and merge credential-free `patmat-manage` (preserving symlinks and unrelated entries)"
-                    ),
-                    command_hint: Some(format!(
-                        "patmat install --desktop {client_id} (or `patmat manage pair {client_id} --app \"{app_hint}\"`)"
-                    )),
-                },
-            ),
+            } => {
+                let effective_path = if cfg!(target_os = "linux") && client_id == CLAUDE_CLIENT_ID {
+                    "~/.config/Claude/claude_desktop_config.json".to_string()
+                } else {
+                    default_config_path.clone()
+                };
+                (
+                    DesktopConfigStrategy::BackupAndMergeIndependent,
+                    Some(effective_path.clone()),
+                    None,
+                    DesktopSetupStep {
+                        step: "register_mcp_config".to_string(),
+                        status: "pending_registration".to_string(),
+                        summary: format!(
+                            "Backup {effective_path} and merge credential-free `patmat-manage` (preserving symlinks and unrelated entries)"
+                        ),
+                        command_hint: Some(format!(
+                            "patmat install --desktop {client_id} (or `patmat manage pair {client_id} --app \"{app_hint}\"`)"
+                        )),
+                    },
+                )
+            }
             ConfigIsolation::SharedWithCli {
                 shared_config_path,
                 shared_cli_name,
                 safe_to_suggest_shared_write,
             } => {
-                let proven = match iso_overrides.get(client_id) {
-                    Some(ov) => ov.is_proven(),
-                    None => *safe_to_suggest_shared_write,
+                // On Linux, native desktop launch-chain provenance is not yet proven; keep
+                // shared-CLI auto-merge blocked fail-closed until isolation is proven (#50 AC3).
+                let proven = if cfg!(target_os = "linux") {
+                    false
+                } else {
+                    match iso_overrides.get(client_id) {
+                        Some(ov) => ov.is_proven(),
+                        None => *safe_to_suggest_shared_write,
+                    }
                 };
                 (
                     DesktopConfigStrategy::RequireCliIsolationProofBeforeMerge,

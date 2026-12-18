@@ -41,7 +41,13 @@ impl Sandbox {
         let root = TempDir::new().unwrap();
         let sock_dir = tempfile::Builder::new()
             .prefix("pmint-")
-            .tempdir_in("/private/tmp")
+            .tempdir_in(if cfg!(target_os = "macos") {
+                std::path::PathBuf::from("/private/tmp")
+            } else if cfg!(unix) {
+                std::path::PathBuf::from("/tmp")
+            } else {
+                std::env::temp_dir()
+            })
             .unwrap();
         fs::set_permissions(sock_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -566,7 +572,13 @@ fn passive_daemon_status_and_stop_create_zero_dirs_and_reject_unsafe_runtime_pat
 
     let root = tempfile::Builder::new()
         .prefix("patmat-t4-")
-        .tempdir_in("/private/tmp")
+        .tempdir_in(if cfg!(target_os = "macos") {
+            std::path::PathBuf::from("/private/tmp")
+        } else if cfg!(unix) {
+            std::path::PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        })
         .unwrap();
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_patmat-rs"));
     let home = root.path().join("home");

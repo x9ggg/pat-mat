@@ -813,6 +813,18 @@ pub enum PlannedOp {
         state_dir: PathBuf,
         install_state_dir: PathBuf,
     },
+    #[cfg(target_os = "linux")]
+    InstallLinuxSystemdUnit {
+        unit_path: PathBuf,
+        executable_path: String,
+        enable_login_autostart: bool,
+        preserve_user_modified: bool,
+    },
+    #[cfg(target_os = "linux")]
+    RemoveLinuxSystemdUnit {
+        unit_path: PathBuf,
+        owned_and_unmodified: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1057,7 +1069,10 @@ fn isolated_service_dir_override(env: &InstallEnv) -> Option<PathBuf> {
     None
 }
 
-fn build_service_install_plan(env: &InstallEnv, include_login_autostart: bool) -> ServiceInstallPlan {
+fn build_service_install_plan(
+    env: &InstallEnv,
+    include_login_autostart: bool,
+) -> ServiceInstallPlan {
     let exe = env
         .binary_path
         .as_ref()
@@ -1065,22 +1080,35 @@ fn build_service_install_plan(env: &InstallEnv, include_login_autostart: bool) -
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| env.shim_path.to_string_lossy().into_owned());
     let dir_override = isolated_service_dir_override(env);
-    if TargetPlatform::current() == Some(TargetPlatform::MacosArm64) {
-        let mgr = MacosLaunchdServiceManager::planner();
-        return mgr.plan_install(
+    #[cfg(target_os = "linux")]
+    {
+        let mgr = crate::service_linux::SystemdUserServiceManager::current();
+        mgr.plan_install(
             &exe,
             &env.home,
             dir_override.as_deref(),
             include_login_autostart,
-        );
+        )
     }
-    let mgr = GenericServiceManager::current();
-    mgr.plan_install(
-        &exe,
-        &env.home,
-        dir_override.as_deref(),
-        include_login_autostart,
-    )
+    #[cfg(not(target_os = "linux"))]
+    {
+        if TargetPlatform::current() == Some(TargetPlatform::MacosArm64) {
+            let mgr = MacosLaunchdServiceManager::planner();
+            return mgr.plan_install(
+                &exe,
+                &env.home,
+                dir_override.as_deref(),
+                include_login_autostart,
+            );
+        }
+        let mgr = GenericServiceManager::current();
+        mgr.plan_install(
+            &exe,
+            &env.home,
+            dir_override.as_deref(),
+            include_login_autostart,
+        )
+    }
 }
 
 /// Build a complete, strictly zero-write plan for `patmat install [--dry-run]`.
@@ -2702,6 +2730,40 @@ pub fn plan_install_with_options(
         });
     }
 
+    // 7b. Linux `systemd --user` service unit (`patmatd.service`) install/update op (Issue #50).
+    #[cfg(target_os = "linux")]
+    {
+        let unit_path = PathBuf::from(&service_plan.unit_path);
+        let exe = env
+            .binary_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| env.shim_path.to_string_lossy().into_owned());
+        let preserve_user_modified = match fs::symlink_metadata(&unit_path) {
+            Ok(meta) if meta.file_type().is_file() => {
+                let ev = loaded_manifest.classify(
+                    &["service:systemd_user"],
+                    EntryKind::CopiedFile,
+                    &unit_path,
+                );
+                match ev {
+                    OwnershipEvidence::Managed(entry) => {
+                        let cur_sha = fs::read(&unit_path).ok().map(|b| sha256_hex(&b));
+                        cur_sha.is_some() && entry.content_sha256 != cur_sha
+                    }
+                    _ => true,
+                }
+            }
+            _ => false,
+        };
+        ops.push(PlannedOp::InstallLinuxSystemdUnit {
+            unit_path,
+            executable_path: exe,
+            enable_login_autostart: opts.include_login_autostart,
+            preserve_user_modified,
+        });
+    }
+
     // 8. Incomplete checks in --dry-run (never wake herdr or daemon!)
     if dry_run {
         if env.has_herdr {
@@ -4174,6 +4236,51 @@ pub fn plan_uninstall_with_provider(
         );
     } else {
         plan.left_in_place = inventory.entries;
+    }
+
+    // 5b. Linux `systemd --user` service unit (`patmatd.service`) selective uninstall (Issue #50).
+    #[cfg(target_os = "linux")]
+    {
+        let unit_path = PathBuf::from(&unit_path);
+        if fs::symlink_metadata(&unit_path).is_ok() {
+            let ev = loaded_manifest.classify(
+                &["service:systemd_user"],
+                EntryKind::CopiedFile,
+                &unit_path,
+            );
+            let owned_and_unmodified = match ev {
+                OwnershipEvidence::Managed(entry) => {
+                    let cur_sha = fs::read(&unit_path).ok().map(|b| sha256_hex(&b));
+                    cur_sha.is_some() && entry.content_sha256 == cur_sha
+                }
+                _ => false,
+            };
+            plan.items.push(PlanItem {
+                id: "service:systemd_user".to_string(),
+                kind: "service".to_string(),
+                component: "service".to_string(),
+                action: if owned_and_unmodified {
+                    "remove_systemd_user_unit".to_string()
+                } else {
+                    "preserve_user_modified".to_string()
+                },
+                path: unit_path.to_string_lossy().into_owned(),
+                target: None,
+                preserves_symlink: false,
+                permissions: None,
+                backup_planned: false,
+                summary: if owned_and_unmodified {
+                    "disable and remove installer-owned patmatd.service under systemd --user"
+                        .to_string()
+                } else {
+                    "systemd unit was customized by user; leave untouched".to_string()
+                },
+            });
+            ops.push(PlannedOp::RemoveLinuxSystemdUnit {
+                unit_path,
+                owned_and_unmodified,
+            });
+        }
     }
 
     // 6. Restart impacts

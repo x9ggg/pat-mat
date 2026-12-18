@@ -6,7 +6,9 @@
 use std::collections::HashMap;
 #[cfg(target_os = "macos")]
 use std::collections::HashSet;
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
+#[cfg(target_os = "macos")]
+use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -16,17 +18,22 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use patmat::desktop::{
-    DesktopPairingSnapshot, DesktopPlanContext, ExpectedIdentity, InspectedBundle,
-    IsolationProofResult, OriginRequirementRecord, PeerArgvContext, ProcessArgvRole,
-    SigningPolicy, TrustedPatmatIdentity, VerifiedChain, VerifiedCodeSignature,
-    VerifiedProcessNode, build_desktop_plan, classify_process_argv_with_context,
-    evaluate_origin_detailed, format_desktop_plan_text, is_forbidden_origin_basename,
-    is_valid_cdhash_hex, path_within_bundle, profile_for_client, validate_registration_plan,
-    verify_stored_origin_record,
-};
+#[cfg(any(target_os = "macos", feature = "test-support"))]
+use patmat::desktop::SigningPolicy;
 #[cfg(test)]
 use patmat::desktop::evaluate_origin_with_invariants;
+use patmat::desktop::{
+    DesktopPairingSnapshot, DesktopPlanContext, ExpectedIdentity, InspectedBundle,
+    IsolationProofResult, OriginRequirementRecord, TrustedPatmatIdentity, VerifiedChain,
+    build_desktop_plan, evaluate_origin_detailed, format_desktop_plan_text,
+    is_forbidden_origin_basename, profile_for_client, validate_registration_plan,
+    verify_stored_origin_record,
+};
+#[cfg(target_os = "macos")]
+use patmat::desktop::{
+    PeerArgvContext, ProcessArgvRole, VerifiedCodeSignature, VerifiedProcessNode,
+    classify_process_argv_with_context, is_valid_cdhash_hex, path_within_bundle,
+};
 use patmat_core::address::{desktop_display_name, parse_management_target};
 use patmat_core::answer::normalize_structured_choice;
 use patmat_core::config::{PatmatConfig, PresetScope, parse_config_toml};
@@ -1146,12 +1153,17 @@ pub fn peer_has_controlling_tty(pid: u32) -> bool {
     info.e_tdev != 0 && info.e_tdev != u32::MAX
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub fn peer_has_controlling_tty(pid: u32) -> bool {
+    crate::sys_linux::peer_has_controlling_tty(pid)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn peer_has_controlling_tty(_pid: u32) -> bool {
     false
 }
 
-/// Query executable path for `pid` via kernel `proc_pidpath` on macOS.
+/// Query executable path for `pid` via kernel `proc_pidpath` on macOS or `/proc/<pid>/exe` on Linux.
 #[cfg(target_os = "macos")]
 pub fn process_executable_path(pid: i32) -> Option<String> {
     if pid <= 0 {
@@ -1172,7 +1184,12 @@ pub fn process_executable_path(pid: i32) -> Option<String> {
     String::from_utf8(slice.to_vec()).ok()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub fn process_executable_path(pid: i32) -> Option<String> {
+    crate::sys_linux::process_executable_path(pid)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn process_executable_path(_pid: i32) -> Option<String> {
     None
 }
@@ -1268,7 +1285,15 @@ pub fn inspect_cli_process_binding_from_kernel(
     })
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub fn inspect_cli_process_binding_from_kernel(
+    peer_pid: Option<u32>,
+    expected_uid: u32,
+) -> Result<CliProcessBinding, String> {
+    crate::sys_linux::inspect_cli_process_binding_from_kernel(peer_pid, expected_uid)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn inspect_cli_process_binding_from_kernel(
     _peer_pid: Option<u32>,
     _expected_uid: u32,
@@ -1295,7 +1320,16 @@ pub fn inspect_cli_process_binding(
     Ok(binding)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub fn inspect_cli_process_binding(
+    peer_pid: Option<u32>,
+    expected_uid: u32,
+    client_tty_path: Option<&str>,
+) -> Result<CliProcessBinding, String> {
+    crate::sys_linux::inspect_cli_process_binding(peer_pid, expected_uid, client_tty_path)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn inspect_cli_process_binding(
     _peer_pid: Option<u32>,
     _expected_uid: u32,
@@ -1328,7 +1362,12 @@ pub fn is_bound_process_alive(binding: &CliProcessBinding, expected_uid: u32) ->
     canon_exe == binding.bound_executable
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub fn is_bound_process_alive(binding: &CliProcessBinding, expected_uid: u32) -> bool {
+    crate::sys_linux::is_bound_process_alive(binding, expected_uid)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn is_bound_process_alive(_binding: &CliProcessBinding, _expected_uid: u32) -> bool {
     false
 }
@@ -1446,7 +1485,13 @@ pub fn verify_sensitive_operation_local_auth(
             .with_stage("auth")
         })?;
         let policy: TestAuthPolicy = serde_json::from_str(&raw).map_err(|e| {
-            record_test_auth_event(paths, "sensitive_desktop", &clean_client, &clean_op, "denied");
+            record_test_auth_event(
+                paths,
+                "sensitive_desktop",
+                &clean_client,
+                &clean_op,
+                "denied",
+            );
             PatmatError::new(
                 ErrorCode::AuthDenied,
                 format!("invalid test authorization policy: {e}"),
@@ -1499,7 +1544,7 @@ pub fn verify_sensitive_operation_local_auth(
         };
     }
 
-    evaluate_native_local_auth(&reason)
+    evaluate_native_local_auth(&reason, None, None)
 }
 
 /// Perform daemon-side local user authentication for an explicit management CLI invocation (Q21).
@@ -1585,12 +1630,16 @@ pub fn verify_cli_local_auth(
         .with_next_step("Run `patmat manage ...` from an interactive terminal session."));
     }
 
-    // 2. Require fresh macOS LocalAuthentication (`LAContext` `deviceOwnerAuthentication`).
-    evaluate_native_local_auth(&reason)
+    // 2. Require fresh OS-native local user authentication (macOS LocalAuthentication / Linux Polkit or PAM TTY).
+    evaluate_native_local_auth(&reason, peer_pid, client_tty_path)
 }
 
 #[cfg(target_os = "macos")]
-fn evaluate_native_local_auth(reason: &str) -> Result<(), PatmatError> {
+fn evaluate_native_local_auth(
+    reason: &str,
+    _peer_pid: Option<u32>,
+    _client_tty_path: Option<&str>,
+) -> Result<(), PatmatError> {
     let c_reason = CString::new(reason).unwrap_or_else(|_| {
         CString::new("Authorize patmat management operation").expect("literal has no NUL")
     });
@@ -1617,8 +1666,26 @@ fn evaluate_native_local_auth(reason: &str) -> Result<(), PatmatError> {
     Err(PatmatError::new(ErrorCode::AuthDenied, msg).with_stage("auth"))
 }
 
-#[cfg(not(target_os = "macos"))]
-fn evaluate_native_local_auth(_reason: &str) -> Result<(), PatmatError> {
+#[cfg(target_os = "linux")]
+fn evaluate_native_local_auth(
+    reason: &str,
+    peer_pid: Option<u32>,
+    client_tty_path: Option<&str>,
+) -> Result<(), PatmatError> {
+    crate::linux_auth::evaluate_native_linux_auth(
+        reason,
+        peer_pid,
+        client_tty_path,
+        AUTH_TIMEOUT_SECS,
+    )
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn evaluate_native_local_auth(
+    _reason: &str,
+    _peer_pid: Option<u32>,
+    _client_tty_path: Option<&str>,
+) -> Result<(), PatmatError> {
     Err(PatmatError::new(
         ErrorCode::AuthDenied,
         "local user authentication is not supported on this platform",
@@ -2045,6 +2112,7 @@ pub fn verify_desktop_peer_origin(
 /// Return the direct enclosing `.app` bundle directory when `canonical_exe` has the canonical
 /// macOS bundle layout `<Bundle>.app/Contents/MacOS/<Executable>`. Returns `None` for standalone
 /// Mach-O helpers outside `Contents/MacOS` (e.g. `Contents/Resources/bin/language_server`).
+#[cfg(any(target_os = "macos", test))]
 fn enclosing_app_bundle_for_executable(canonical_exe: &Path) -> Option<PathBuf> {
     let macos_dir = canonical_exe.parent()?;
     if macos_dir.file_name()?.to_str()? != "MacOS" {
@@ -4403,9 +4471,10 @@ fn run_manage_interrupt(args: &[String]) -> i32 {
             return err.exit_code;
         }
     };
-    if let Err(err) =
-        client.require_capability(capability::MANAGEMENT_OBSERVE_CONTROL_V1, "manage interrupt")
-    {
+    if let Err(err) = client.require_capability(
+        capability::MANAGEMENT_OBSERVE_CONTROL_V1,
+        "manage interrupt",
+    ) {
         print_manage_err(&err, as_json);
         return err.exit_code;
     }
@@ -5446,8 +5515,7 @@ fn run_manage_rename(args: &[String]) -> i32 {
 }
 
 fn run_manage_close(args: &[String]) -> i32 {
-    const CLOSE_USAGE: &str =
-        "usage: patmat manage close <target> [--force --confirm-snapshot <cls_id>] [--json] [--help]";
+    const CLOSE_USAGE: &str = "usage: patmat manage close <target> [--force --confirm-snapshot <cls_id>] [--json] [--help]";
     let want_json_hint = want_json_flag(args);
     let mut as_json = false;
     let mut target: Option<String> = None;
@@ -6017,7 +6085,8 @@ fn run_manage_tasks(args: &[String]) -> i32 {
                 }
                 "--since" => {
                     if i + 1 >= args.len() {
-                        let err = PatmatError::new(ErrorCode::Usage, "--since needs a UTC ms timestamp");
+                        let err =
+                            PatmatError::new(ErrorCode::Usage, "--since needs a UTC ms timestamp");
                         print_manage_err(&err, want_json_hint);
                         return err.exit_code;
                     }
@@ -6037,7 +6106,8 @@ fn run_manage_tasks(args: &[String]) -> i32 {
                 }
                 "--until" => {
                     if i + 1 >= args.len() {
-                        let err = PatmatError::new(ErrorCode::Usage, "--until needs a UTC ms timestamp");
+                        let err =
+                            PatmatError::new(ErrorCode::Usage, "--until needs a UTC ms timestamp");
                         print_manage_err(&err, want_json_hint);
                         return err.exit_code;
                     }
@@ -6057,7 +6127,8 @@ fn run_manage_tasks(args: &[String]) -> i32 {
                 }
                 "--limit" => {
                     if i + 1 >= args.len() {
-                        let err = PatmatError::new(ErrorCode::Usage, "--limit needs a positive integer");
+                        let err =
+                            PatmatError::new(ErrorCode::Usage, "--limit needs a positive integer");
                         print_manage_err(&err, want_json_hint);
                         return err.exit_code;
                     }
@@ -6893,7 +6964,8 @@ fn run_manage_session(args: &[String]) -> i32 {
         ),
         _ => unreachable!(),
     };
-    match client.call_with_timeout::<_, ManageAuthorizeResult>("manage_authorize", &params, timeout) {
+    match client.call_with_timeout::<_, ManageAuthorizeResult>("manage_authorize", &params, timeout)
+    {
         Ok(res) => {
             let info = res.cli_session.unwrap_or_default();
             if as_json {
@@ -7043,7 +7115,8 @@ fn run_manage_desktop_plan(args: &[String]) -> i32 {
     let mut pairings = std::collections::HashMap::new();
     if let Ok(rows) = patmat_store::inspect_management_clients_readonly(&paths.state_dir) {
         for (rec, active_connections) in rows {
-            let parsed = serde_json::from_str::<OriginRequirementRecord>(&rec.origin_requirement).ok();
+            let parsed =
+                serde_json::from_str::<OriginRequirementRecord>(&rec.origin_requirement).ok();
             let app_path = parsed.as_ref().map(|o| o.app_path.clone());
             let management_scope = parsed
                 .as_ref()
@@ -7074,8 +7147,9 @@ fn run_manage_desktop_plan(args: &[String]) -> i32 {
     if paths.test_mode {
         let ov_path = paths.state_dir.join("test_isolation_overrides.json");
         if let Ok(raw) = fs::read_to_string(&ov_path) {
-            if let Ok(parsed) =
-                serde_json::from_str::<std::collections::HashMap<String, IsolationProofResult>>(&raw)
+            if let Ok(parsed) = serde_json::from_str::<
+                std::collections::HashMap<String, IsolationProofResult>,
+            >(&raw)
             {
                 isolation_overrides = parsed;
             }
@@ -7796,11 +7870,7 @@ pub fn format_list_agents_text(res: &ListAgentsResult) -> String {
 /// Format one-line confirmation for a management `ask_agent` delivery.
 pub fn format_manage_ask_line(res: &AskResult) -> String {
     if res.record.delivery == "queued" {
-        let reason = res
-            .record
-            .defer_reason
-            .as_deref()
-            .unwrap_or("queued");
+        let reason = res.record.defer_reason.as_deref().unwrap_or("queued");
         return format!(
             "Queued management ask {} → {} (reason={reason}). Retrieve the reply with patmat manage result {} (or MCP get_result).",
             res.record.id, res.to_brief, res.record.id
@@ -7815,11 +7885,7 @@ pub fn format_manage_ask_line(res: &AskResult) -> String {
 /// Format one-line confirmation for a management `send_message` delivery or enqueue.
 pub fn format_manage_send_line(res: &AskResult) -> String {
     if res.record.delivery == "queued" {
-        let reason = res
-            .record
-            .defer_reason
-            .as_deref()
-            .unwrap_or("queued");
+        let reason = res.record.defer_reason.as_deref().unwrap_or("queued");
         return format!(
             "Queued management task {} → {} (reason={reason}). Inspect result with patmat manage result {} (or MCP get_result).",
             res.record.id, res.to_brief, res.record.id
@@ -7869,11 +7935,7 @@ pub fn format_rename_agent_text(res: &RenameAgentResult) -> String {
     let mut lines = vec![res.message.clone()];
     lines.push(format!(
         "operation_id={}  instance_id={}  address={}  short={}  long_term_card_modified={}",
-        res.operation_id,
-        res.instance_id,
-        res.address,
-        res.short,
-        res.long_term_card_modified
+        res.operation_id, res.instance_id, res.address, res.short, res.long_term_card_modified
     ));
     for w in &res.warnings {
         lines.push(format!("Warning: {w}"));

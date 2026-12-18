@@ -450,7 +450,34 @@ pub fn process_start_time_and_ppid(pid: i32) -> Option<(u64, i32)> {
     Some((start_us, ppid))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub fn process_start_time_and_ppid(pid: i32) -> Option<(u64, i32)> {
+    if pid <= 0 {
+        return None;
+    }
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rparen = raw.rfind(')')?;
+    let rest = raw.get(rparen + 1..)?.trim_start();
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    if fields.len() < 20 {
+        return None;
+    }
+    if matches!(fields[0], "Z" | "X" | "x") {
+        return None;
+    }
+    let ppid = fields[1].parse::<i32>().ok()?;
+    let start_ticks = fields[19].parse::<u64>().ok()?;
+    if start_ticks == 0 {
+        return None;
+    }
+    let clk_tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    let hz = if clk_tck > 0 { clk_tck as u64 } else { 100 };
+    let start_us = ((u128::from(start_ticks).saturating_mul(1_000_000)) / u128::from(hz))
+        .min(u128::from(u64::MAX)) as u64;
+    Some((start_us.max(1), ppid))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn process_start_time_and_ppid(_pid: i32) -> Option<(u64, i32)> {
     None
 }
@@ -458,11 +485,14 @@ pub fn process_start_time_and_ppid(_pid: i32) -> Option<(u64, i32)> {
 /// Normalize a Unix socket path so `/tmp/...`, `/private/tmp/...`, and symlinked paths
 /// collapse to one canonical endpoint string.
 pub fn normalize_socket_path(path: &str) -> String {
-    if let Some(rest) = path.strip_prefix("/tmp/") {
-        return format!("/private/tmp/{rest}");
-    }
-    if path == "/tmp" {
-        return "/private/tmp".into();
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(rest) = path.strip_prefix("/tmp/") {
+            return format!("/private/tmp/{rest}");
+        }
+        if path == "/tmp" {
+            return "/private/tmp".into();
+        }
     }
     std::fs::canonicalize(path)
         .map(|p| p.to_string_lossy().into_owned())

@@ -54,8 +54,8 @@ Executed `./scripts/package-macos-arm64.sh --output-dir <tmp>/dist --json` (comp
 - `shellcheck -x -S warning scripts/package-macos-arm64.sh install.sh scripts/patmat tests/test_macos_arm64_release.sh`: **PASS** (0 warnings)
 - `/usr/bin/plutil -lint <generated com.patmat.daemon.plist>`: **PASS** (verified on both `RunAtLoad=true` and `RunAtLoad=false` plists)
 - `rustfmt --edition 2024 --check crates/patmat/src/service_macos.rs crates/patmat/src/install/desktop_setup.rs crates/patmat/tests/macos_arm64_release_integration.rs`: **PASS**
-- `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`: **PENDING_RECORD**
-- `cargo clippy --workspace --all-targets --locked -- -D warnings`: **PENDING_RECORD**
+- `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`: **PASS** (0 warnings, post-merge with `#50` `f13d9077815a523504341af5b0d574c419e7866d`)
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`: **PASS** (0 warnings, post-merge with `#50` `f13d9077815a523504341af5b0d574c419e7866d`)
 
 ---
 
@@ -69,7 +69,7 @@ Executed `./scripts/package-macos-arm64.sh --output-dir <tmp>/dist --json` (comp
 - **`crates/patmat/src/install/desktop_setup.rs` (`install::desktop_setup::tests`, 2/2 PASS)**:
   - Structural ordinary-CLI isolation proof through `evaluate_origin_with_invariants`: proves standalone `agy` CLI, app-spawned `agy` CLI, standalone `codex` CLI, and non-`app-server`/single-hop bundled `codex` CLI all fail closed with `ErrorCode::AuthDenied`.
   - Verifies DeepSeek Harness Desktop has zero installer-managed config path (`None`) and Codex Desktop detects `ChatGPT.app`.
-- **Full workspace regression suite (`/bin/bash tests/run.sh`)**: **PENDING_RECORD**
+- **Full workspace regression suite (`/bin/bash tests/run.sh`)**: **PASS** (`ALL TESTS PASSED.`, exit 0, post-merge with `#50` `f13d9077815a523504341af5b0d574c419e7866d` — includes all Rust unit & integration suites for both default and `--all-features`, `macos_arm64_release_integration` 4/4, `linux_platform_integration` 4/4, `test_install_sh.sh` 6/6, and `test_macos_arm64_release.sh` 2/2)
 
 ---
 

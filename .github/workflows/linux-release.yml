@@ -1,0 +1,173 @@
+name: Linux x64 and arm64 CI & Release Packaging
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  # Strictly independent Linux x86_64 build, test, packaging, and native bundle verification.
+  # Never substitutes for or borrows results from linux-arm64 (Issue #50; Q7, Q32).
+  linux-x64:
+    name: Linux x64 (x86_64-unknown-linux-gnu)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify native Linux x86_64 runner architecture
+        run: |
+          test "$(uname -s)" = "Linux"
+          test "$(uname -m)" = "x86_64"
+          uname -a
+
+      - name: Install stable Rust toolchain and lint tools
+        run: |
+          rustup toolchain install stable --component rustfmt --component clippy
+          rustup default stable
+          sudo apt-get update
+          sudo apt-get install -y jq shellcheck
+
+      - name: Lint shell scripts and JSON
+        run: |
+          /bin/bash -n scripts/patmat scripts/package-linux-release.sh install.sh tests/run.sh tests/helpers.sh tests/test_*.sh
+          jq empty mods/patmat/mod.json
+          shellcheck -x -S warning scripts/patmat scripts/package-linux-release.sh install.sh tests/run.sh tests/helpers.sh tests/test_*.sh
+
+      - name: Rust format and clippy checks (linux-x64)
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run full workspace and shell test suite (linux-x64)
+        run: /bin/bash tests/run.sh
+
+      - name: Build, package, and verify native linux-x64 release bundle
+        run: |
+          cargo build --release --locked --target x86_64-unknown-linux-gnu --package patmat --bin patmat-rs
+          ./scripts/package-linux-release.sh \
+            --target linux-x64 \
+            --binary target/x86_64-unknown-linux-gnu/release/patmat-rs \
+            --out-dir dist/linux-x64 \
+            --verifier-bin target/x86_64-unknown-linux-gnu/release/patmat-rs
+
+      - name: Native linux-x64 isolated install.sh & daemon lifecycle smoke test
+        run: |
+          set -euo pipefail
+          sandbox=$(mktemp -d /tmp/patmat-ci-x64.XXXXXX)
+          trap 'rm -rf "$sandbox"' EXIT
+          mkdir -p "$sandbox/home" "$sandbox/bin"
+          cat >"$sandbox/bin/herdr" <<'EOF'
+          #!/usr/bin/env bash
+          exit 0
+          EOF
+          chmod +x "$sandbox/bin/herdr"
+          HOME="$sandbox/home" PATH="$sandbox/bin:$PATH" \
+            PATMAT_HOME="$sandbox/pat-mat" \
+            PATMAT_RELEASE_BASE_URL="file://$PWD/dist/linux-x64" \
+            ./install.sh --no-login-autostart
+          "$sandbox/home/.local/bin/patmat" --version
+          HOME="$sandbox/home" "$sandbox/home/.local/bin/patmat" doctor --no-start --json || true
+          HOME="$sandbox/home" "$sandbox/home/.local/bin/patmat" daemon start --json
+          HOME="$sandbox/home" "$sandbox/home/.local/bin/patmat" daemon status --json
+          HOME="$sandbox/home" "$sandbox/home/.local/bin/patmat" daemon restart --json
+          HOME="$sandbox/home" "$sandbox/home/.local/bin/patmat" daemon stop --json
+          HOME="$sandbox/home" "$sandbox/home/.local/bin/patmat" uninstall --json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: patmat-linux-x64
+          path: dist/linux-x64/*
+
+  # Strictly independent Linux aarch64 build, test, packaging, and native bundle verification.
+  # Never substitutes for or borrows results from linux-x64 (Issue #50; Q7, Q32).
+  linux-arm64:
+    name: Linux arm64 (aarch64-unknown-linux-gnu)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify native Linux aarch64 runner architecture
+        run: |
+          test "$(uname -s)" = "Linux"
+          test "$(uname -m)" = "aarch64"
+          uname -a
+
+      - name: Install stable Rust toolchain and lint tools
+        run: |
+          rustup toolchain install stable --component rustfmt --component clippy
+          rustup default stable
+          sudo apt-get update
+          sudo apt-get install -y jq shellcheck
+
+      - name: Lint shell scripts and JSON
+        run: |
+          /bin/bash -n scripts/patmat scripts/package-linux-release.sh install.sh tests/run.sh tests/helpers.sh tests/test_*.sh
+          jq empty mods/patmat/mod.json
+          shellcheck -x -S warning scripts/patmat scripts/package-linux-release.sh install.sh tests/run.sh tests/helpers.sh tests/test_*.sh
+
+      - name: Rust format and clippy checks (linux-arm64)
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run full workspace and shell test suite (linux-arm64)
+        run: /bin/bash tests/run.sh
+
+      - name: Build, package, and verify native linux-arm64 release bundle
+        run: |
+          cargo build --release --locked --target aarch64-unknown-linux-gnu --package patmat --bin patmat-rs
+          ./scripts/package-linux-release.sh \
+            --target linux-arm64 \
+            --binary target/aarch64-unknown-linux-gnu/release/patmat-rs \
+            --out-dir dist/linux-arm64 \
+            --verifier-bin target/aarch64-unknown-linux-gnu/release/patmat-rs
+
+      - name: Native linux-arm64 isolated install.sh & daemon lifecycle smoke test
+        run: |
+          set -euo pipefail
+          sandbox=$(mktemp -d /tmp/patmat-ci-arm64.XXXXXX)
+          trap 'rm -rf "$sandbox"' EXIT
+          mkdir -p "$sandbox/home" "$sandbox/bin"
+          cat >"$sandbox/bin/herdr" <<'EOF'
+          #!/usr/bin/env bash
+          exit 0
+          EOF
+          chmod +x "$sandbox/bin/herdr"
+          HOME="$sandbox/home" PATH="$sandbox/bin:$PATH" \
+            PATMAT_HOME="$sandbox/pat-mat" \
+            PATMAT_RELEASE_BASE_URL="file://$PWD/dist/linux-arm64" \
+            ./install.sh --no-login-autostart
+          "$sandbox/home/.local/bin/patmat" --version
+          HOME="$sandbox/home" "$sandbox/home/.local/bin/patmat" doctor --no-start --json || true
+          HOME="$sandbox/home" "$sandbox/home/.local/bin/patmat" daemon start --json
+          HOME="$sandbox/home" "$sandbox/home/.local/bin/patmat" daemon status --json
+          HOME="$sandbox/home" "$sandbox/home/.local/bin/patmat" daemon restart --json
+          HOME="$sandbox/home" "$sandbox/home/.local/bin/patmat" daemon stop --json
+          HOME="$sandbox/home" "$sandbox/home/.local/bin/patmat" uninstall --json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: patmat-linux-arm64
+          path: dist/linux-arm64/*
+
+  linux-msrv:
+    name: Linux MSRV 1.85.0 (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x64
+            runner: ubuntu-24.04
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check MSRV (Rust 1.85.0)
+        run: |
+          rustup toolchain install 1.85.0
+          cargo +1.85.0 check --workspace --all-targets --all-features --locked

@@ -42,11 +42,23 @@ impl McpSpawnSandbox {
     fn new() -> Self {
         let root = tempfile::Builder::new()
             .prefix("patmat-t4-root-")
-            .tempdir_in("/private/tmp")
+            .tempdir_in(if cfg!(target_os = "macos") {
+                std::path::PathBuf::from("/private/tmp")
+            } else if cfg!(unix) {
+                std::path::PathBuf::from("/tmp")
+            } else {
+                std::env::temp_dir()
+            })
             .unwrap();
         let sock_dir = tempfile::Builder::new()
             .prefix("patmat-t4-sock-")
-            .tempdir_in("/private/tmp")
+            .tempdir_in(if cfg!(target_os = "macos") {
+                std::path::PathBuf::from("/private/tmp")
+            } else if cfg!(unix) {
+                std::path::PathBuf::from("/tmp")
+            } else {
+                std::env::temp_dir()
+            })
             .unwrap();
         fs::set_permissions(sock_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -874,7 +886,13 @@ fn no_prompt_spawn_daemon_unreachable_returns_structured_error_with_zero_host_fa
     let sb = McpSpawnSandbox::new();
     let bad_dir = tempfile::Builder::new()
         .prefix("patmat-t4-bad-")
-        .tempdir_in("/private/tmp")
+        .tempdir_in(if cfg!(target_os = "macos") {
+            std::path::PathBuf::from("/private/tmp")
+        } else if cfg!(unix) {
+            std::path::PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        })
         .unwrap();
     fs::set_permissions(bad_dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
     let bad_sock = bad_dir.path().join("d.sock");

@@ -13,8 +13,10 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
+#[cfg(any(target_os = "macos", feature = "test-support"))]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "macos", feature = "test-support"))]
 use std::process::Command;
 
 use patmat_core::service::{

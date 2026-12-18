@@ -55,8 +55,8 @@ pub fn read_private_json_readonly<T: DeserializeOwned>(
             path.display()
         ));
     }
-    let raw = fs::read_to_string(path)
-        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let raw =
+        fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let parsed = serde_json::from_str(&raw)
         .map_err(|e| format!("invalid JSON in {}: {e}", path.display()))?;
     Ok(Some(parsed))
@@ -106,9 +106,7 @@ pub fn write_private_json_atomic<T: Serialize>(
 
     let tmp_name = format!(
         ".{}.tmp.{}.{}",
-        path.file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("state"),
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("state"),
         std::process::id(),
         crate::sys::now_utc_ms()
     );
@@ -140,7 +138,11 @@ pub fn write_private_json_atomic<T: Serialize>(
         let _ = fs::remove_file(&tmp_path);
         return Err(PatmatError::new(
             ErrorCode::DaemonUnavailable,
-            format!("failed to rename {} -> {}: {e}", tmp_path.display(), path.display()),
+            format!(
+                "failed to rename {} -> {}: {e}",
+                tmp_path.display(),
+                path.display()
+            ),
         )
         .with_stage("daemon"));
     }
@@ -228,8 +230,9 @@ impl QueueResumeGateStore {
         now_ms: i64,
         confirmed_by: &str,
     ) -> Result<Option<QueueResumeGateRecord>, PatmatError> {
-        let Some(mut rec) = Self::load_readonly(state_dir, expected_uid)
-            .map_err(|msg| PatmatError::new(ErrorCode::DaemonUnavailable, msg).with_stage("daemon"))?
+        let Some(mut rec) = Self::load_readonly(state_dir, expected_uid).map_err(|msg| {
+            PatmatError::new(ErrorCode::DaemonUnavailable, msg).with_stage("daemon")
+        })?
         else {
             return Ok(None);
         };
@@ -281,11 +284,8 @@ pub fn current_login_session_id(#[allow(unused_variables)] test_mode: bool) -> O
 
     #[cfg(target_os = "linux")]
     {
-        if let Ok(raw) = fs::read_to_string("/proc/sys/kernel/random/boot_id") {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
+        if let Some(id) = crate::service_linux::current_linux_login_session_id() {
+            return Some(id);
         }
     }
 
@@ -460,57 +460,14 @@ pub fn probe_login_autostart_readonly(paths: &RuntimePaths) -> LoginAutostartSta
                         "launchd unit {} is missing required patmat daemon/SuccessfulExit policy keys",
                         unit_path.display()
                     ),
-                    next_step: Some("Reinstall the launchd service unit via `patmat install`.".to_string()),
+                    next_step: Some(
+                        "Reinstall the launchd service unit via `patmat install`.".to_string(),
+                    ),
                 }
             }
         }
         ServiceManagerKind::SystemdUser => {
-            let restart_always = raw.lines().any(|l| l.trim() == "Restart=always");
-            let restart_on_failure = raw.lines().any(|l| l.trim() == "Restart=on-failure");
-            let wanted_login = raw.lines().any(|l| l.trim() == "WantedBy=default.target");
-            if restart_always {
-                LoginAutostartStatus {
-                    platform,
-                    manager,
-                    state: LoginItemState::Degraded,
-                    enabled: false,
-                    unit_path: Some(unit_str),
-                    restart_on_failure_only: false,
-                    summary: format!(
-                        "systemd user unit {} sets Restart=always, which would relaunch after manual `patmat daemon stop`",
-                        unit_path.display()
-                    ),
-                    next_step: Some("Set `Restart=on-failure` and `SuccessExitStatus=0`.".to_string()),
-                }
-            } else if restart_on_failure && wanted_login {
-                LoginAutostartStatus {
-                    platform,
-                    manager,
-                    state: LoginItemState::Enabled,
-                    enabled: true,
-                    unit_path: Some(unit_str),
-                    restart_on_failure_only: true,
-                    summary: format!(
-                        "systemd user login auto-start enabled ({}; Restart=on-failure)",
-                        unit_path.display()
-                    ),
-                    next_step: None,
-                }
-            } else {
-                LoginAutostartStatus {
-                    platform,
-                    manager,
-                    state: LoginItemState::Disabled,
-                    enabled: false,
-                    unit_path: Some(unit_str),
-                    restart_on_failure_only: restart_on_failure,
-                    summary: format!(
-                        "systemd user unit {} exists but login auto-start is disabled or incomplete",
-                        unit_path.display()
-                    ),
-                    next_step: Some("Enable the systemd user unit via `patmat install`.".to_string()),
-                }
-            }
+            crate::service_linux::inspect_systemd_unit_readonly(&unit_path, platform)
         }
         ServiceManagerKind::WindowsLoginItem => {
             let enabled = raw.contains("--login-autostart");
@@ -526,14 +483,18 @@ pub fn probe_login_autostart_readonly(paths: &RuntimePaths) -> LoginAutostartSta
                 unit_path: Some(unit_str),
                 restart_on_failure_only: true,
                 summary: if enabled {
-                    format!("Windows login startup item present ({})", unit_path.display())
+                    format!(
+                        "Windows login startup item present ({})",
+                        unit_path.display()
+                    )
                 } else {
                     format!(
                         "Windows login startup item {} missing --login-autostart",
                         unit_path.display()
                     )
                 },
-                next_step: (!enabled).then(|| "Reinstall login item via `patmat install`.".to_string()),
+                next_step: (!enabled)
+                    .then(|| "Reinstall login item via `patmat install`.".to_string()),
             }
         }
     }
@@ -592,7 +553,10 @@ pub fn read_last_daemon_error_readonly(
             stage,
             method,
             &summary,
-            Some("Run `patmat doctor --no-start` or inspect daemon logs for remediation.".to_string()),
+            Some(
+                "Run `patmat doctor --no-start` or inspect daemon logs for remediation."
+                    .to_string(),
+            ),
         ));
     }
     None
@@ -676,7 +640,7 @@ impl ServiceManagerBackend for GenericServiceManager {
         if let Some(dir) = service_dir_override {
             let fname = Path::new(rel)
                 .file_name()
-                .unwrap_or_else(|| std::ffi::OsStr::new("patmat.service"));
+                .unwrap_or_else(|| std::ffi::OsStr::new("patmatd.service"));
             return dir.join(fname);
         }
         home.join(rel)
@@ -701,9 +665,7 @@ impl ServiceManagerBackend for GenericServiceManager {
         let preview = policy.render_unit_preview(self.platform, executable_path);
         let owner = match self.platform {
             TargetPlatform::MacosArm64 => "platform_registration_ticket_49_launchd",
-            TargetPlatform::LinuxX64 | TargetPlatform::LinuxArm64 => {
-                "platform_registration_ticket_50_systemd_user"
-            }
+            TargetPlatform::LinuxX64 | TargetPlatform::LinuxArm64 => "systemd_user_service_manager",
             TargetPlatform::WindowsX64 => "platform_registration_ticket_51_windows_login",
         };
         ServiceInstallPlan {
@@ -831,7 +793,8 @@ mod tests {
         let platform = TargetPlatform::current().unwrap_or(TargetPlatform::MacosArm64);
         let unit_path = paths.service_unit_path(platform);
         fs::create_dir_all(unit_path.parent().unwrap()).unwrap();
-        let valid_spec = ServiceUnitPolicy::default().render_unit_preview(platform, "/usr/local/bin/patmat-rs");
+        let valid_spec =
+            ServiceUnitPolicy::default().render_unit_preview(platform, "/usr/local/bin/patmat-rs");
         fs::write(&unit_path, valid_spec).unwrap();
         let s1 = probe_login_autostart_readonly(&paths);
         assert_eq!(s1.state, LoginItemState::Enabled);
@@ -840,7 +803,9 @@ mod tests {
 
         // Unsafe always-restart unit -> Degraded!
         let bad_spec = match platform.service_manager_kind() {
-            ServiceManagerKind::Launchd => "<plist><dict><key>Label</key><string>com.patmat.daemon</string><key>KeepAlive</key><true/></dict></plist>",
+            ServiceManagerKind::Launchd => {
+                "<plist><dict><key>Label</key><string>com.patmat.daemon</string><key>KeepAlive</key><true/></dict></plist>"
+            }
             ServiceManagerKind::SystemdUser => "[Service]\nRestart=always\n",
             ServiceManagerKind::WindowsLoginItem => "@echo off\n",
         };

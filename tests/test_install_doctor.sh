@@ -437,7 +437,7 @@ test_doctor_cli_and_mcp_diagnostic_parity() {
 
   # 5. Unsafe daemon runtime dir permissions -> daemon layer fails with auth_denied & chmod next_step
   local bad_sock_dir
-  bad_sock_dir=$(mktemp -d /private/tmp/pmdocbad-XXXXXX)
+  bad_sock_dir=$(mktemp -d "$(short_tmp_base)/pmdocbad-XXXXXX")
   chmod 755 "$bad_sock_dir"
   rc=0
   local bad_out
