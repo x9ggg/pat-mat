@@ -2656,3 +2656,258 @@ fn issue42_ac4_concurrency_late_evidence_restart_and_post_recovery_safety() {
         assert_eq!(t2_j["data"]["delivery"], "delivered");
     }
 }
+
+#[test]
+fn fix11_redispatch_binds_current_operator_authority_across_revoke_repair_and_cli() {
+    let sb = RecoverySandbox::new();
+    sb.seed_herdr_agents(json!([
+        make_herdr_agent("w1:p1", "alice", "claude", "idle", "sess-alice", &sb.project_dir),
+        make_herdr_agent("w1:p2", "target_a", "claude", "idle", "sess-a", &sb.project_dir),
+        make_herdr_agent("w1:p3", "target_b", "claude", "idle", "sess-b", &sb.project_dir),
+        make_herdr_agent("w1:p4", "target_c", "claude", "idle", "sess-c", &sb.project_dir),
+        make_herdr_agent("w1:p5", "target_d", "claude", "idle", "sess-d", &sb.project_dir)
+    ]));
+    // Pair BOTH desktop clients with `full` scope (`claude-desktop` = A, `deepseek-desktop` = B).
+    sb.pair_claude_and_deepseek("full", "full");
+    let claude_ident = patmat::desktop::profile_for_client("claude-desktop")
+        .unwrap()
+        .expected_identity();
+    let claude_app = sb.create_mock_app(
+        "Claude",
+        claude_ident.bundle_id,
+        claude_ident.team_id,
+        claude_ident.signing_policy,
+    );
+
+    // Trigger 4 management-origin `delivery_unknown` items from Client A (`claude-desktop`).
+    for pane in ["w1:p2", "w1:p3", "w1:p4", "w1:p5"] {
+        fs::write(sb.mock_state.join(format!("prompt_mode_{pane}")), "stalled_advance").unwrap();
+    }
+    let mut mcp_a1 = sb.spawn_manage_mcp("claude-desktop");
+    let _ = mcp_a1.initialize();
+    let send_unk = |mcp: &mut McpHandle, id: u64, to: &str, body: &str| -> String {
+        let resp = mcp.call_tool(id, "send_message", json!({ "to": to, "body": body }));
+        assert_eq!(resp["result"]["isError"], true, "expected delivery_unknown, got {resp}");
+        assert_eq!(resp["result"]["structuredContent"]["error"]["code"], "delivery_unknown");
+        resp["result"]["structuredContent"]["error"]["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let id_a = send_unk(&mut mcp_a1, 10, "herdr/main/target_a@w1:p2", "FIX11_BODY_A");
+    let id_b = send_unk(&mut mcp_a1, 11, "herdr/main/target_b@w1:p3", "FIX11_BODY_B");
+    let id_c = send_unk(&mut mcp_a1, 12, "herdr/main/target_c@w1:p4", "FIX11_BODY_C");
+    let id_d = send_unk(&mut mcp_a1, 13, "herdr/main/target_d@w1:p5", "FIX11_BODY_D");
+    mcp_a1.close();
+    for pane in ["w1:p2", "w1:p3", "w1:p4", "w1:p5"] {
+        fs::remove_file(sb.mock_state.join(format!("prompt_mode_{pane}"))).unwrap();
+    }
+
+    // Revoke Client A (`claude-desktop`)!
+    let rev_a1 = sb.run_manage(&["manage", "revoke", "claude-desktop", "--json"], None);
+    assert!(rev_a1.status.success(), "revoke A failed: {:?}", rev_a1);
+
+    // -------------------------------------------------------------------------
+    // Case 1: A revoked -> B (`deepseek-desktop`) redispatches `id_a` ->
+    //         bound to B's active auth_scope (NOT A's revoked scope!), delivers cleanly!
+    // -------------------------------------------------------------------------
+    let mut mcp_b = sb.spawn_manage_mcp("deepseek-desktop");
+    let _ = mcp_b.initialize();
+    let delivs_a_before = sb.herdr_deliveries_for("w1:p2").len();
+    let res_a = mcp_b.call_tool(
+        20,
+        "resolve_delivery",
+        json!({
+            "id": id_a,
+            "action": "redispatch",
+            "confirm_not_received": true,
+            "user_confirmed": true
+        }),
+    );
+    assert_ne!(res_a["result"]["isError"], true, "B redispatch of id_a failed: {res_a}");
+    let retry_a_id = res_a["result"]["structuredContent"]["data"]["resolution"]["redispatched_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        wait_until(Duration::from_secs(6), || {
+            sb.herdr_deliveries_for("w1:p2").len() == delivs_a_before + 1
+                && Store::open_readonly(&sb.state_dir)
+                    .ok()
+                    .and_then(|s| s.get_queue_item(&retry_a_id).ok().flatten())
+                    .is_some_and(|q| q.state == QueueItemState::Delivered)
+        }),
+        "B's redispatch MUST deliver (not be auto-cancelled by A's revocation)!"
+    );
+    {
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
+        let q = store.get_queue_item(&retry_a_id).unwrap().unwrap();
+        assert_eq!(q.state, QueueItemState::Delivered);
+        assert!(
+            q.auth_scope.starts_with("management_client:deepseek-desktop:"),
+            "expected B auth_scope, got {}",
+            q.auth_scope
+        );
+        assert_eq!(q.from_id, "mgr:claude-desktop");
+        assert_eq!(q.retry_of_message_id.as_deref(), Some(id_a.as_str()));
+        let ask = store.get_ask_record(&retry_a_id).unwrap().unwrap();
+        assert_eq!(ask.from_id, "mgr:claude-desktop");
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 2: B redispatches `id_b` while `target_b` has unsent draft -> B is REVOKED
+    //         before claim -> B's queued redispatch IS cancelled by B's revocation (0 sends)!
+    // -------------------------------------------------------------------------
+    fs::write(sb.mock_state.join("screen_w1:p3"), "› user draft blocking send\n").unwrap();
+    let delivs_b_before = sb.herdr_deliveries_for("w1:p3").len();
+    let res_b = mcp_b.call_tool(
+        21,
+        "resolve_delivery",
+        json!({
+            "id": id_b,
+            "action": "redispatch",
+            "confirm_not_received": true,
+            "user_confirmed": true
+        }),
+    );
+    assert_ne!(res_b["result"]["isError"], true, "B redispatch of id_b failed: {res_b}");
+    let retry_b_id = res_b["result"]["structuredContent"]["data"]["resolution"]["redispatched_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    mcp_b.close();
+
+    // Wait briefly so worker observes draft and keeps `retry_b_id` queued, then revoke B!
+    thread::sleep(Duration::from_millis(150));
+    let rev_b = sb.run_manage(&["manage", "revoke", "deepseek-desktop", "--json"], None);
+    assert!(rev_b.status.success(), "revoke B failed: {:?}", rev_b);
+    let rev_b_j: Value = serde_json::from_slice(&rev_b.stdout).unwrap();
+    assert_eq!(rev_b_j["data"]["cancelled_task_ids"], json!([retry_b_id]));
+
+    // Clear draft -> verify ZERO deliveries to `target_b`!
+    fs::remove_file(sb.mock_state.join("screen_w1:p3")).unwrap();
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        sb.herdr_deliveries_for("w1:p3").len(),
+        delivs_b_before,
+        "B's revoked redispatch MUST NOT deliver after draft clears"
+    );
+    {
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
+        assert_eq!(
+            store.get_queue_item(&retry_b_id).unwrap().unwrap().state,
+            QueueItemState::Cancelled
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 3: A re-pairs with a NEW generation -> A redispatches `id_c` ->
+    //         bound to A's NEW `paired_at` generation, delivers cleanly!
+    // -------------------------------------------------------------------------
+    let pair_a2 = sb.run_manage(
+        &[
+            "manage",
+            "pair",
+            "claude-desktop",
+            "--app",
+            claude_app.to_str().unwrap(),
+            "--scope",
+            "full",
+            "--json",
+        ],
+        None,
+    );
+    assert!(pair_a2.status.success(), "re-pair A failed: {:?}", pair_a2);
+    let new_paired_at = serde_json::from_slice::<Value>(&pair_a2.stdout).unwrap()["data"]["paired_at"]
+        .as_i64()
+        .unwrap();
+    let expected_a2_scope = format!("management_client:claude-desktop:{new_paired_at}");
+
+    let mut mcp_a2 = sb.spawn_manage_mcp("claude-desktop");
+    let _ = mcp_a2.initialize();
+    let delivs_c_before = sb.herdr_deliveries_for("w1:p4").len();
+    let res_c = mcp_a2.call_tool(
+        30,
+        "resolve_delivery",
+        json!({
+            "id": id_c,
+            "action": "redispatch",
+            "confirm_not_received": true,
+            "user_confirmed": true
+        }),
+    );
+    assert_ne!(res_c["result"]["isError"], true, "A2 new-gen redispatch failed: {res_c}");
+    let retry_c_id = res_c["result"]["structuredContent"]["data"]["resolution"]["redispatched_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    mcp_a2.close();
+    assert!(
+        wait_until(Duration::from_secs(6), || {
+            sb.herdr_deliveries_for("w1:p4").len() == delivs_c_before + 1
+                && Store::open_readonly(&sb.state_dir)
+                    .ok()
+                    .and_then(|s| s.get_queue_item(&retry_c_id).ok().flatten())
+                    .is_some_and(|q| q.state == QueueItemState::Delivered)
+        }),
+        "A's re-paired new-generation redispatch MUST deliver!"
+    );
+    {
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
+        let q = store.get_queue_item(&retry_c_id).unwrap().unwrap();
+        assert_eq!(q.state, QueueItemState::Delivered);
+        assert_eq!(q.auth_scope, expected_a2_scope);
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 4: A revoked again -> CLI redispatches `id_d` ->
+    //         bound to `management_cli:<principal>`, delivers cleanly!
+    // -------------------------------------------------------------------------
+    let rev_a2 = sb.run_manage(&["manage", "revoke", "claude-desktop", "--json"], None);
+    assert!(rev_a2.status.success(), "revoke A2 failed: {:?}", rev_a2);
+    let delivs_d_before = sb.herdr_deliveries_for("w1:p5").len();
+    let res_d = sb.run_manage(
+        &[
+            "manage",
+            "resolve-delivery",
+            &id_d,
+            "--action",
+            "redispatch",
+            "--confirm-not-received",
+            "--confirm-redispatch",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        res_d.status.success(),
+        "CLI redispatch failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&res_d.stdout),
+        String::from_utf8_lossy(&res_d.stderr)
+    );
+    let retry_d_id = serde_json::from_slice::<Value>(&res_d.stdout).unwrap()["data"]["resolution"]["redispatched_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        wait_until(Duration::from_secs(6), || {
+            sb.herdr_deliveries_for("w1:p5").len() == delivs_d_before + 1
+                && Store::open_readonly(&sb.state_dir)
+                    .ok()
+                    .and_then(|s| s.get_queue_item(&retry_d_id).ok().flatten())
+                    .is_some_and(|q| q.state == QueueItemState::Delivered)
+        }),
+        "CLI redispatch MUST deliver despite original desktop client revoked!"
+    );
+    {
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
+        let q = store.get_queue_item(&retry_d_id).unwrap().unwrap();
+        assert_eq!(q.state, QueueItemState::Delivered);
+        assert!(
+            q.auth_scope.starts_with("management_cli:"),
+            "expected management_cli auth_scope, got {}",
+            q.auth_scope
+        );
+        assert_eq!(q.from_id, "mgr:claude-desktop");
+    }
+}

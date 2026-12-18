@@ -19,8 +19,9 @@ use patmat_core::queue::{
     CancelRejectionContext, DeliveryDeferReason, QueueItemState, QueueMessageKind,
     QueueOriginClass, ResolutionSource, ResolutionState, ResolveDeliveryAction, SendClaimState,
     SubagentBusyReason, auth_scope_belongs_to_management_client, classify_non_cancellable_state,
-    is_ordinary_shared_slot_item, parse_management_client_auth_scope,
-    plan_compatible_delivery_batch, validate_human_resolve_decision,
+    format_management_client_auth_scope, is_ordinary_shared_slot_item,
+    parse_management_client_auth_scope, plan_compatible_delivery_batch,
+    validate_human_resolve_decision,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
@@ -141,6 +142,19 @@ pub struct DeliveryResolutionRecord {
     pub updated_at: i64,
 }
 
+/// Verified current management operator authority bound to a linked redispatch of a
+/// management-origin `delivery_unknown` item (FIX-11; SPEC-8).
+///
+/// Constructed strictly by the daemon from `VerifiedManagementCaller` (NEVER from client JSON).
+/// Applied ONLY when `item.origin_class == QueueOriginClass::Management`; agent/parent items
+/// preserve their original origin and authorization semantics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RedispatchAuthority<'a> {
+    pub auth_scope: &'a str,
+    pub connection_id: Option<&'a str>,
+    pub conversation_id: Option<&'a str>,
+}
+
 /// Parameters for atomic full-management `resolve_delivery` (`BEGIN IMMEDIATE`, #42).
 #[derive(Clone, Debug)]
 pub struct ResolveDeliveryParams<'a> {
@@ -154,6 +168,7 @@ pub struct ResolveDeliveryParams<'a> {
     pub note: Option<&'a str>,
     pub auto_report: &'a AutoVerificationReport,
     pub desktop_check: Option<&'a DesktopAdmissionCheck<'a>>,
+    pub redispatch_authority: RedispatchAuthority<'a>,
     pub now_ms: i64,
 }
 
@@ -980,7 +995,7 @@ fn decode_target_state_row(row: &Row<'_>) -> rusqlite::Result<TargetQueueState> 
     })
 }
 
-fn load_target_queue_state_in_conn(
+pub(crate) fn load_target_queue_state_in_conn(
     conn: &Connection,
     schema_version: i64,
     target_instance_id: &str,
@@ -1061,6 +1076,77 @@ pub(crate) fn insert_queue_item_in_tx(
         store_err(
             ErrorCode::StoreFailure,
             format!("insert delivery_queue for {message_id}: {e}"),
+        )
+    })?;
+    Ok(())
+}
+
+/// Insert a new `delivery_queue` row ALREADY claimed for immediate at-most-once host dispatch
+/// (`state = 'sending'`, `claim_state = 'claimed'`, `attempt_count = 1`) inside one
+/// `BEGIN IMMEDIATE` transaction (FIX-09 protected Branch B pre-turn-1 Codex first prompt).
+///
+/// Merging admission and claim guarantees normal queue workers can NEVER steal the pre-turn-1
+/// bootstrap item while ensuring crash recovery (`sending -> delivery_unknown` + target pause)
+/// and `resolve_delivery` work identically to ordinary queued items.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn insert_claimed_queue_item_in_tx(
+    tx: &Transaction<'_>,
+    schema_version: i64,
+    message_id: &str,
+    operation_id: &str,
+    meta: &QueueEnqueueMeta<'_>,
+    input_marker: &str,
+    rendered_envelope: &str,
+    now_ms: i64,
+) -> Result<(), PatmatError> {
+    if schema_version < 3 {
+        return Err(store_err(
+            ErrorCode::StoreFailure,
+            "pre-turn-1 claimed queue insert requires schema v3+",
+        ));
+    }
+    tx.execute(
+        "INSERT INTO delivery_queue (
+            message_id, operation_id, message_kind, origin_class, from_type, from_id,
+            auth_scope, auth_connection_id, auth_conversation_id,
+            target_host, target_session_id, target_instance_id, target_pane_id,
+            target_address, target_display, input_marker, rendered_envelope, subject,
+            state, claim_state, attempt_count, defer_reason, last_error_code,
+            last_error_message, last_attempt_at, claimed_at, created_at, updated_at, finished_at
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6,
+            ?7, ?8, ?9,
+            ?10, ?11, ?12, ?13,
+            ?14, ?15, ?16, ?17, ?18,
+            'sending', 'claimed', 1, NULL, NULL,
+            NULL, ?19, ?19, ?19, ?19, NULL
+         )",
+        params![
+            message_id,
+            operation_id,
+            meta.message_kind.as_str(),
+            meta.origin_class.as_str(),
+            meta.from_type,
+            meta.from_id,
+            meta.auth_scope,
+            meta.auth_connection_id,
+            meta.auth_conversation_id,
+            meta.target_host.as_str(),
+            meta.target_session_id,
+            meta.target_instance_id,
+            meta.target_pane_id,
+            meta.target_address,
+            meta.target_display,
+            input_marker,
+            rendered_envelope,
+            meta.subject,
+            now_ms,
+        ],
+    )
+    .map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!("insert claimed delivery_queue for {message_id}: {e}"),
         )
     })?;
     Ok(())
@@ -1465,7 +1551,7 @@ pub(crate) fn extract_evidence_str(evidence_json: Option<&str>, key: &str) -> Op
         .map(str::to_string)
 }
 
-fn load_queue_item_by_message_id_in_conn(
+pub(crate) fn load_queue_item_by_message_id_in_conn(
     conn: &Connection,
     schema_version: i64,
     message_id: &str,
@@ -6192,6 +6278,67 @@ impl Store {
                 }
             }
             ResolveDeliveryAction::Redispatch => {
+                // FIX-11: For management-origin redispatches, bind the new queue item strictly
+                // to the CURRENT verified management operator's active authority (re-verified
+                // atomically inside this `BEGIN IMMEDIATE` tx BEFORE inserting any new row),
+                // while preserving original `from_id`, `asks` initiator, address, old evidence,
+                // `retry_of_message_id`, and `priority_seq`. Agent/parent messages keep their
+                // original origin & authority semantics untouched.
+                let (new_auth_scope, new_auth_connection_id, new_auth_conversation_id) =
+                    if item.origin_class == QueueOriginClass::Management {
+                        let auth = req.redispatch_authority;
+                        if auth.auth_scope.trim().is_empty() {
+                            return Err(PatmatError::new(
+                                ErrorCode::AuthDenied,
+                                "management redispatch requires a verified current operator auth_scope.",
+                            )
+                            .with_stage("auth")
+                            .with_host(item.target_host.as_str())
+                            .with_target(&item.target_address)
+                            .with_request_id(&item.message_id)
+                            .normalized());
+                        }
+                        if let Some(chk) = req.desktop_check {
+                            let expected_scope = format_management_client_auth_scope(
+                                chk.client_id,
+                                chk.expected_paired_at,
+                            );
+                            if auth.auth_scope != expected_scope {
+                                return Err(PatmatError::new(
+                                    ErrorCode::AuthDenied,
+                                    "redispatch authority scope does not match verified desktop caller generation.",
+                                )
+                                .with_stage("auth")
+                                .with_host(item.target_host.as_str())
+                                .with_target(&item.target_address)
+                                .with_request_id(&item.message_id)
+                                .normalized());
+                            }
+                        }
+                        if let Some(revoked_client_id) =
+                            check_management_auth_active_in_tx(&tx, auth.auth_scope)?
+                        {
+                            return Err(PatmatError::new(
+                                ErrorCode::CredentialRevoked,
+                                format!(
+                                    "management authorization for {revoked_client_id} was revoked or superseded before redispatch; refusing redispatch."
+                                ),
+                            )
+                            .with_stage("auth")
+                            .with_host(item.target_host.as_str())
+                            .with_target(&item.target_address)
+                            .with_request_id(&item.message_id)
+                            .normalized());
+                        }
+                        (auth.auth_scope, auth.connection_id, auth.conversation_id)
+                    } else {
+                        (
+                            item.auth_scope.as_str(),
+                            item.auth_connection_id.as_deref(),
+                            item.auth_conversation_id.as_deref(),
+                        )
+                    };
+
                 // Verify target instance (and sub-agent spawn_relation if any) is STILL LIVE inside
                 // BEGIN IMMEDIATE so a confirmed-exited target NEVER receives a redispatch!
                 let to_ended: Option<Option<i64>> = tx
@@ -6498,9 +6645,9 @@ impl Store {
                         item.origin_class.as_str(),
                         item.from_type,
                         item.from_id,
-                        item.auth_scope,
-                        item.auth_connection_id,
-                        item.auth_conversation_id,
+                        new_auth_scope,
+                        new_auth_connection_id,
+                        new_auth_conversation_id,
                         item.target_host.as_str(),
                         item.target_session_id,
                         item.target_instance_id,
@@ -8614,6 +8761,11 @@ mod tests {
                     note: None,
                     auto_report: &inconclusive,
                     desktop_check: None,
+                    redispatch_authority: RedispatchAuthority {
+                        auth_scope: "management_cli:mgr:cli:test",
+                        connection_id: None,
+                        conversation_id: None,
+                    },
                     now_ms: t0 + 3_000,
                 },
                 || Ok([0xaa; 16]),
@@ -8643,6 +8795,11 @@ mod tests {
                     note: None,
                     auto_report: &inconclusive,
                     desktop_check: None,
+                    redispatch_authority: RedispatchAuthority {
+                        auth_scope: "management_cli:mgr:cli:test",
+                        connection_id: None,
+                        conversation_id: None,
+                    },
                     now_ms: t0 + 3_100,
                 },
                 || Ok([0xab; 16]),
@@ -8805,6 +8962,11 @@ mod tests {
                     note: Some("verified empty"),
                     auto_report: &inconclusive,
                     desktop_check: None,
+                    redispatch_authority: RedispatchAuthority {
+                        auth_scope: "management_cli:mgr:cli:test",
+                        connection_id: None,
+                        conversation_id: None,
+                    },
                     now_ms: t0 + 1_000,
                 },
                 || {
@@ -8862,6 +9024,11 @@ mod tests {
                     note: None,
                     auto_report: &inconclusive,
                     desktop_check: None,
+                    redispatch_authority: RedispatchAuthority {
+                        auth_scope: "management_client:second:1",
+                        connection_id: None,
+                        conversation_id: None,
+                    },
                     now_ms: t0 + 1_100,
                 },
                 || Ok([0x77; 16]),
@@ -9065,6 +9232,11 @@ mod tests {
                     note: None,
                     auto_report: &inconclusive,
                     desktop_check: None,
+                    redispatch_authority: RedispatchAuthority {
+                        auth_scope: "management_cli:mgr:cli:test",
+                        connection_id: None,
+                        conversation_id: None,
+                    },
                     now_ms: t0 + 200,
                 },
                 || Ok([0x61; 16]),
@@ -9101,6 +9273,1177 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0))
             .unwrap();
         assert_eq!(fk_violations, 0);
+    }
+
+    #[test]
+    fn issue42_fix11_redispatch_binds_current_operator_authority_and_preserves_agent_origin() {
+        use patmat_core::envelope::{render_ask_envelope, render_management_send_envelope};
+
+        let mut fx = setup_queue_fixture();
+        let t0 = fx.t0;
+        let sess_id = fx.sess.session_id.clone();
+        let target_a = fx.target_a.clone();
+        let sender = fx.sender.clone();
+
+        let cred_a1 = [0xA1u8; 32];
+        let cred_a2 = [0xA2u8; 32];
+        let cred_b = [0xB1u8; 32];
+        let paired_a1 = t0 + 10;
+        let paired_b = t0 + 20;
+
+        fx.store
+            .upsert_management_client("claude-desktop", "desktop", "Claude", "strong", &cred_a1, paired_a1)
+            .unwrap();
+        fx.store
+            .upsert_management_client("deepseek-desktop", "desktop", "DeepSeek", "strong", &cred_b, paired_b)
+            .unwrap();
+        let conn_a1 = "c_11111111111111111111111111111111";
+        let conv_a1 = "v_11111111111111111111111111111111";
+        let conn_b1 = "c_22222222222222222222222222222222";
+        let conv_b1 = "v_22222222222222222222222222222222";
+        fx.store
+            .open_management_connection(conn_a1, "claude-desktop", Some(conv_a1), &cred_a1, paired_a1, t0 + 15)
+            .unwrap();
+        fx.store
+            .open_management_connection(conn_b1, "deepseek-desktop", Some(conv_b1), &cred_b, paired_b, t0 + 25)
+            .unwrap();
+
+        let scope_a1 = format_management_client_auth_scope("claude-desktop", paired_a1);
+        let scope_b1 = format_management_client_auth_scope("deepseek-desktop", paired_b);
+
+        let inconclusive = AutoVerificationReport {
+            verdict: AutoVerificationVerdict::Inconclusive,
+            basis: "no_receipt_evidence".into(),
+            original_instance_verified: true,
+            input_marker_matched: false,
+            input_submitted: false,
+            marker_only_in_draft: false,
+            turn_or_seq_advanced: false,
+            codex_session_matched: false,
+            codex_turn_id: None,
+            reply_committed: false,
+            auto_result_committed: false,
+            observed_status: Some("idle".into()),
+            seq_before: None,
+            seq_after: None,
+            turn_before: None,
+            turn_after: None,
+        };
+
+        let admit_mgmt_unknown =
+            |store: &mut Store, op_id: &str, rand_b: u8, now_ms: i64| -> DeliveryQueueItem {
+                let meta = QueueEnqueueMeta {
+                    message_kind: QueueMessageKind::SendMessage,
+                    origin_class: QueueOriginClass::Management,
+                    from_type: "management",
+                    from_id: "mgr:claude-desktop",
+                    auth_scope: &scope_a1,
+                    auth_connection_id: Some(conn_a1),
+                    auth_conversation_id: Some(conv_a1),
+                    target_host: HostKind::Herdr,
+                    target_session_id: &sess_id,
+                    target_instance_id: &target_a.instance_id,
+                    target_pane_id: "w1:p2",
+                    target_address: "herdr/main/db@w1:p2",
+                    target_display: "db",
+                    subject: Some("Fix11"),
+                };
+                let ask_id = match store
+                    .admit_management_task_with_queue(
+                        &NewAskParams {
+                            operation_id: op_id,
+                            principal_id: "mgr:claude-desktop",
+                            canonical_args: op_id.as_bytes(),
+                            from_type: "management",
+                            from_id: "mgr:claude-desktop",
+                            from_connection_id: Some(conn_a1),
+                            from_conversation_id: Some(conv_a1),
+                            from_address: "mgr:claude-desktop#c_11111111111111111111111111111111",
+                            from_session_id: None,
+                            from_pane_id: None,
+                            to_instance_id: &target_a.instance_id,
+                            to_session_id: &sess_id,
+                            to_pane_id: "w1:p2",
+                            to_address: "herdr/main/db@w1:p2",
+                            subject: "Fix11",
+                            subject_source: SubjectSource::Explicit,
+                            body: "check fix11 authority",
+                            id_prefix: "mgr",
+                            now_ms,
+                        },
+                        "send_message",
+                        None,
+                        &meta,
+                        None,
+                        || Ok([rand_b; 16]),
+                        |id| {
+                            let r = render_management_send_envelope(
+                                id,
+                                "mgr:claude-desktop#c_11111111111111111111111111111111",
+                                "Fix11",
+                                SubjectSource::Explicit,
+                                "check fix11 authority",
+                            )?;
+                            Ok((r.marker, r.text))
+                        },
+                    )
+                    .unwrap()
+                {
+                    AskAdmission::Admitted { ask_id } => ask_id,
+                    other => panic!("expected admitted ask, got {other:?}"),
+                };
+                let claimed = match store.claim_queue_item_sending(&ask_id, now_ms + 5).unwrap() {
+                    QueueClaimResult::Claimed { item, .. } => *item,
+                    other => panic!("expected claimed, got {other:?}"),
+                };
+                store
+                    .finish_queue_item_unknown_and_pause_target(
+                        &claimed,
+                        ExecutionState::Unknown,
+                        Some("ack_lost"),
+                        "ack lost",
+                        r#"{"host":"herdr","receipt":false,"error_code":"ack_lost_orig"}"#,
+                        None,
+                        false,
+                        now_ms + 10,
+                    )
+                    .unwrap();
+                claimed
+            };
+
+        // 1. Client A sends task -> delivery_unknown; dependent peer item queues behind it;
+        //    then Client A is REVOKED.
+        let orig_1 = admit_mgmt_unknown(&mut fx.store, "op_11000000000000000000000000000001", 0x11, t0 + 100);
+        let dep_id = match fx
+            .store
+            .admit_ask_with_queue(
+                &NewAskParams {
+                    operation_id: "op_11000000000000000000000000000002",
+                    principal_id: &sender.instance_id,
+                    canonical_args: b"dep-item",
+                    from_type: "agent",
+                    from_id: &sender.instance_id,
+                    from_connection_id: None,
+                    from_conversation_id: None,
+                    from_address: "lead@w1:p1",
+                    from_session_id: Some(&sess_id),
+                    from_pane_id: Some("w1:p1"),
+                    to_instance_id: &target_a.instance_id,
+                    to_session_id: &sess_id,
+                    to_pane_id: "w1:p2",
+                    to_address: "db@w1:p2",
+                    subject: "Dep",
+                    subject_source: SubjectSource::Explicit,
+                    body: "dependent after orig_1",
+                    id_prefix: "lead",
+                    now_ms: t0 + 120,
+                },
+                &QueueEnqueueMeta {
+                    message_kind: QueueMessageKind::Ask,
+                    origin_class: QueueOriginClass::Peer,
+                    from_type: "agent",
+                    from_id: &sender.instance_id,
+                    auth_scope: &format!("agent:{}", sender.instance_id),
+                    auth_connection_id: None,
+                    auth_conversation_id: None,
+                    target_host: HostKind::Herdr,
+                    target_session_id: &sess_id,
+                    target_instance_id: &target_a.instance_id,
+                    target_pane_id: "w1:p2",
+                    target_address: "db@w1:p2",
+                    target_display: "db",
+                    subject: Some("Dep"),
+                },
+                || Ok([0x12; 16]),
+                |id| {
+                    let r = render_ask_envelope(
+                        id,
+                        "lead",
+                        "claude · ~/lead · w1:p1",
+                        "lead@w1:p1",
+                        "Dep",
+                        SubjectSource::Explicit,
+                        "dependent after orig_1",
+                    )?;
+                    Ok((r.marker, r.text))
+                },
+            )
+            .unwrap()
+        {
+            AskAdmission::Admitted { ask_id } => ask_id,
+            other => panic!("expected admitted dep, got {other:?}"),
+        };
+
+        fx.store
+            .revoke_management_client_with_queue_coordinated("claude-desktop", t0 + 150, || Ok(true), || {})
+            .unwrap();
+
+        // Stale/revoked A authority MUST be rejected inside `resolve_delivery_human_inner()`!
+        let revoked_err = fx
+            .store
+            .resolve_delivery_human(
+                &ResolveDeliveryParams {
+                    operation_id: "op_11000000000000000000000000000003",
+                    principal_id: "mgr:claude-desktop",
+                    canonical_args: b"revoked-a-redispatch",
+                    selector: CancelSelector::MessageId(&orig_1.message_id),
+                    action: ResolveDeliveryAction::Redispatch,
+                    confirm_not_received: true,
+                    user_confirmed: true,
+                    note: None,
+                    auto_report: &inconclusive,
+                    desktop_check: None,
+                    redispatch_authority: RedispatchAuthority {
+                        auth_scope: &scope_a1,
+                        connection_id: Some(conn_a1),
+                        conversation_id: Some(conv_a1),
+                    },
+                    now_ms: t0 + 160,
+                },
+                || Ok([0x13; 16]),
+            )
+            .unwrap_err();
+        assert_eq!(revoked_err.code, ErrorCode::CredentialRevoked);
+
+        // 2. Client B redispatches orig_1 -> bound to B's active authority while preserving
+        //    original ask initiator, address, old evidence, retry_of_message_id, and priority_seq!
+        let b_check = DesktopAdmissionCheck {
+            client_id: "deepseek-desktop",
+            expected_credential_hash: &cred_b,
+            expected_paired_at: paired_b,
+            connection_id: conn_b1,
+        };
+        let mut rbyte = 0x20u8;
+        let retry_b = match fx
+            .store
+            .resolve_delivery_human(
+                &ResolveDeliveryParams {
+                    operation_id: "op_11000000000000000000000000000004",
+                    principal_id: "mgr:deepseek-desktop",
+                    canonical_args: b"b-redispatch",
+                    selector: CancelSelector::MessageId(&orig_1.message_id),
+                    action: ResolveDeliveryAction::Redispatch,
+                    confirm_not_received: true,
+                    user_confirmed: true,
+                    note: Some("B re-authorizes"),
+                    auto_report: &inconclusive,
+                    desktop_check: Some(&b_check),
+                    redispatch_authority: RedispatchAuthority {
+                        auth_scope: &scope_b1,
+                        connection_id: Some(conn_b1),
+                        conversation_id: Some(conv_b1),
+                    },
+                    now_ms: t0 + 170,
+                },
+                || {
+                    let b = rbyte;
+                    rbyte += 1;
+                    Ok([b; 16])
+                },
+            )
+            .unwrap()
+        {
+            HumanResolveOutcome::Resolved {
+                redispatched_item: Some(it),
+                target_unpaused,
+                ..
+            } => {
+                assert!(target_unpaused);
+                *it
+            }
+            other => panic!("expected B redispatch, got {other:?}"),
+        };
+        assert_eq!(retry_b.auth_scope, scope_b1);
+        assert_eq!(retry_b.auth_connection_id.as_deref(), Some(conn_b1));
+        assert_eq!(retry_b.auth_conversation_id.as_deref(), Some(conv_b1));
+        assert_eq!(retry_b.origin_class, QueueOriginClass::Management);
+        assert_eq!(retry_b.from_type, "management");
+        assert_eq!(retry_b.from_id, "mgr:claude-desktop");
+        assert_eq!(retry_b.target_address, "herdr/main/db@w1:p2");
+        assert_eq!(retry_b.retry_of_message_id.as_deref(), Some(orig_1.message_id.as_str()));
+        assert_eq!(retry_b.priority_seq, Some(orig_1.seq));
+
+        // Original ask initiator & old evidence preserved untouched; FIFO ahead of `dep_id`!
+        let retry_ask = fx.store.get_ask_record(&retry_b.message_id).unwrap().unwrap();
+        assert_eq!(retry_ask.from_id, "mgr:claude-desktop");
+        assert_eq!(retry_ask.from_connection_id.as_deref(), Some(conn_a1));
+        assert_eq!(retry_ask.from_conversation_id.as_deref(), Some(conv_a1));
+        let (orig_d, _, orig_ev) = fx.store.get_delivery_evidence(&orig_1.message_id).unwrap().unwrap();
+        assert_eq!(orig_d, "unknown");
+        assert!(orig_ev.unwrap().contains(r#""error_code":"ack_lost_orig""#));
+        let pending_ids: Vec<String> = fx
+            .store
+            .list_pending_queue_items_for_target(&target_a.instance_id)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.message_id)
+            .collect();
+        assert_eq!(pending_ids, vec![retry_b.message_id.clone(), dep_id.clone()]);
+
+        // Claiming `retry_b` SUCCEEDS (NOT auto-cancelled by A's revocation)!
+        let claimed_b = match fx
+            .store
+            .claim_next_delivery_batch(&target_a.instance_id, Some(&retry_b.message_id), t0 + 180)
+            .unwrap()
+        {
+            QueueBatchClaimResult::Claimed { items, .. } => items[0].clone(),
+            other => panic!("B redispatch must claim cleanly despite A revoked, got {other:?}"),
+        };
+        // Push `retry_b` into `delivery_unknown` too, then have B redispatch it again and REVOKE B!
+        fx.store
+            .finish_queue_item_unknown_and_pause_target(
+                &claimed_b,
+                ExecutionState::Unknown,
+                Some("ack_lost_2"),
+                "ack lost 2",
+                r#"{"host":"herdr","receipt":false}"#,
+                None,
+                false,
+                t0 + 190,
+            )
+            .unwrap();
+        let retry_b2 = match fx
+            .store
+            .resolve_delivery_human(
+                &ResolveDeliveryParams {
+                    operation_id: "op_11000000000000000000000000000005",
+                    principal_id: "mgr:deepseek-desktop",
+                    canonical_args: b"b-redispatch-2",
+                    selector: CancelSelector::MessageId(&claimed_b.message_id),
+                    action: ResolveDeliveryAction::Redispatch,
+                    confirm_not_received: true,
+                    user_confirmed: true,
+                    note: None,
+                    auto_report: &inconclusive,
+                    desktop_check: Some(&b_check),
+                    redispatch_authority: RedispatchAuthority {
+                        auth_scope: &scope_b1,
+                        connection_id: Some(conn_b1),
+                        conversation_id: Some(conv_b1),
+                    },
+                    now_ms: t0 + 200,
+                },
+                || {
+                    let b = rbyte;
+                    rbyte += 1;
+                    Ok([b; 16])
+                },
+            )
+            .unwrap()
+        {
+            HumanResolveOutcome::Resolved {
+                redispatched_item: Some(it),
+                ..
+            } => *it,
+            other => panic!("expected B redispatch #2, got {other:?}"),
+        };
+        // Revoking B cancels B's queued redispatch (`CancelledByRevocation`)!
+        let rev_b = fx
+            .store
+            .revoke_management_client_with_queue_coordinated("deepseek-desktop", t0 + 210, || Ok(true), || {})
+            .unwrap();
+        assert_eq!(rev_b.cancelled_task_ids, vec![retry_b2.message_id.clone()]);
+        assert_eq!(
+            fx.store.get_queue_item(&retry_b2.message_id).unwrap().unwrap().state,
+            QueueItemState::Cancelled
+        );
+
+        // Drain `dep_id` by claiming it & pushing it into `delivery_unknown` to test agent-origin
+        // preservation + A re-pair new generation + CLI redispatch!
+        let claimed_dep = match fx
+            .store
+            .claim_next_delivery_batch(&target_a.instance_id, Some(&dep_id), t0 + 220)
+            .unwrap()
+        {
+            QueueBatchClaimResult::Claimed { items, .. } => items[0].clone(),
+            other => panic!("expected dep claim, got {other:?}"),
+        };
+        fx.store
+            .finish_queue_item_unknown_and_pause_target(
+                &claimed_dep,
+                ExecutionState::Unknown,
+                Some("ack_lost_dep"),
+                "ack lost dep",
+                r#"{"host":"herdr","receipt":false}"#,
+                None,
+                false,
+                t0 + 225,
+            )
+            .unwrap();
+
+        // 3. Client A RE-PAIRS with a NEW generation (`paired_a2`), redispatches agent-origin `dep_id`
+        //    -> agent-origin item MUST keep original agent `origin_class`, `from_type`, and `auth_scope`!
+        let paired_a2 = t0 + 300;
+        let conn_a2 = "c_33333333333333333333333333333333";
+        let conv_a2 = "v_33333333333333333333333333333333";
+        fx.store
+            .upsert_management_client("claude-desktop", "desktop", "Claude", "strong", &cred_a2, paired_a2)
+            .unwrap();
+        fx.store
+            .open_management_connection(conn_a2, "claude-desktop", Some(conv_a2), &cred_a2, paired_a2, t0 + 305)
+            .unwrap();
+        let scope_a2 = format_management_client_auth_scope("claude-desktop", paired_a2);
+        let a2_check = DesktopAdmissionCheck {
+            client_id: "claude-desktop",
+            expected_credential_hash: &cred_a2,
+            expected_paired_at: paired_a2,
+            connection_id: conn_a2,
+        };
+        let retry_dep = match fx
+            .store
+            .resolve_delivery_human(
+                &ResolveDeliveryParams {
+                    operation_id: "op_11000000000000000000000000000006",
+                    principal_id: "mgr:claude-desktop",
+                    canonical_args: b"a2-redispatch-agent",
+                    selector: CancelSelector::MessageId(&dep_id),
+                    action: ResolveDeliveryAction::Redispatch,
+                    confirm_not_received: true,
+                    user_confirmed: true,
+                    note: None,
+                    auto_report: &inconclusive,
+                    desktop_check: Some(&a2_check),
+                    redispatch_authority: RedispatchAuthority {
+                        auth_scope: &scope_a2,
+                        connection_id: Some(conn_a2),
+                        conversation_id: Some(conv_a2),
+                    },
+                    now_ms: t0 + 310,
+                },
+                || {
+                    let b = rbyte;
+                    rbyte += 1;
+                    Ok([b; 16])
+                },
+            )
+            .unwrap()
+        {
+            HumanResolveOutcome::Resolved {
+                redispatched_item: Some(it),
+                ..
+            } => *it,
+            other => panic!("expected agent redispatch, got {other:?}"),
+        };
+        assert_eq!(retry_dep.origin_class, QueueOriginClass::Peer);
+        assert_eq!(retry_dep.from_type, "agent");
+        assert_eq!(retry_dep.from_id, sender.instance_id);
+        assert_eq!(retry_dep.auth_scope, format!("agent:{}", sender.instance_id));
+        // Finish `retry_dep` delivered so target is clean.
+        let claimed_rdep = match fx
+            .store
+            .claim_next_delivery_batch(&target_a.instance_id, Some(&retry_dep.message_id), t0 + 315)
+            .unwrap()
+        {
+            QueueBatchClaimResult::Claimed { items, .. } => items[0].clone(),
+            other => panic!("expected rdep claim, got {other:?}"),
+        };
+        fx.store
+            .finish_queue_item_delivered(
+                &claimed_rdep,
+                ExecutionState::TurnEnded,
+                None,
+                r#"{"host":"herdr","receipt":true}"#,
+                None,
+                false,
+                t0 + 320,
+            )
+            .unwrap();
+
+        // 4. Management item from A2 goes unknown -> A re-pairs to A3 (new generation!) ->
+        //    A3 redispatches it -> bound to A3's NEW generation and claims cleanly!
+        let admit_mgmt_unknown_with_scope = |store: &mut Store,
+                                             op_id: &str,
+                                             scope: &str,
+                                             conn: &str,
+                                             conv: &str,
+                                             rand_b: u8,
+                                             now_ms: i64|
+         -> DeliveryQueueItem {
+            let meta = QueueEnqueueMeta {
+                message_kind: QueueMessageKind::SendMessage,
+                origin_class: QueueOriginClass::Management,
+                from_type: "management",
+                from_id: "mgr:claude-desktop",
+                auth_scope: scope,
+                auth_connection_id: Some(conn),
+                auth_conversation_id: Some(conv),
+                target_host: HostKind::Herdr,
+                target_session_id: &sess_id,
+                target_instance_id: &target_a.instance_id,
+                target_pane_id: "w1:p2",
+                target_address: "herdr/main/db@w1:p2",
+                target_display: "db",
+                subject: Some("Fix11"),
+            };
+            let ask_id = match store
+                .admit_management_task_with_queue(
+                    &NewAskParams {
+                        operation_id: op_id,
+                        principal_id: "mgr:claude-desktop",
+                        canonical_args: op_id.as_bytes(),
+                        from_type: "management",
+                        from_id: "mgr:claude-desktop",
+                        from_connection_id: Some(conn),
+                        from_conversation_id: Some(conv),
+                        from_address: "mgr:claude-desktop#c_33333333333333333333333333333333",
+                        from_session_id: None,
+                        from_pane_id: None,
+                        to_instance_id: &target_a.instance_id,
+                        to_session_id: &sess_id,
+                        to_pane_id: "w1:p2",
+                        to_address: "herdr/main/db@w1:p2",
+                        subject: "Fix11",
+                        subject_source: SubjectSource::Explicit,
+                        body: "check fix11 new-gen",
+                        id_prefix: "mgr",
+                        now_ms,
+                    },
+                    "send_message",
+                    None,
+                    &meta,
+                    None,
+                    || Ok([rand_b; 16]),
+                    |id| {
+                        let r = render_management_send_envelope(
+                            id,
+                            "mgr:claude-desktop#c_33333333333333333333333333333333",
+                            "Fix11",
+                            SubjectSource::Explicit,
+                            "check fix11 new-gen",
+                        )?;
+                        Ok((r.marker, r.text))
+                    },
+                )
+                .unwrap()
+            {
+                AskAdmission::Admitted { ask_id } => ask_id,
+                other => panic!("expected admitted ask, got {other:?}"),
+            };
+            let claimed = match store.claim_queue_item_sending(&ask_id, now_ms + 5).unwrap() {
+                QueueClaimResult::Claimed { item, .. } => *item,
+                other => panic!("expected claimed, got {other:?}"),
+            };
+            store
+                .finish_queue_item_unknown_and_pause_target(
+                    &claimed,
+                    ExecutionState::Unknown,
+                    Some("ack_lost_a2"),
+                    "ack lost a2",
+                    r#"{"host":"herdr","receipt":false}"#,
+                    None,
+                    false,
+                    now_ms + 10,
+                )
+                .unwrap();
+            claimed
+        };
+        let orig_a2 = admit_mgmt_unknown_with_scope(
+            &mut fx.store,
+            "op_11000000000000000000000000000007",
+            &scope_a2,
+            conn_a2,
+            conv_a2,
+            0x31,
+            t0 + 330,
+        );
+        // Re-pair client A to a BRAND-NEW generation (`paired_a3`) superseding `paired_a2`!
+        let cred_a3 = [0xA3u8; 32];
+        let paired_a3 = t0 + 345;
+        let conn_a3 = "c_55555555555555555555555555555555";
+        let conv_a3 = "v_55555555555555555555555555555555";
+        fx.store
+            .upsert_management_client("claude-desktop", "desktop", "Claude", "strong", &cred_a3, paired_a3)
+            .unwrap();
+        fx.store
+            .open_management_connection(conn_a3, "claude-desktop", Some(conv_a3), &cred_a3, paired_a3, t0 + 346)
+            .unwrap();
+        let scope_a3 = format_management_client_auth_scope("claude-desktop", paired_a3);
+        let a3_check = DesktopAdmissionCheck {
+            client_id: "claude-desktop",
+            expected_credential_hash: &cred_a3,
+            expected_paired_at: paired_a3,
+            connection_id: conn_a3,
+        };
+        let retry_a2 = match fx
+            .store
+            .resolve_delivery_human(
+                &ResolveDeliveryParams {
+                    operation_id: "op_11000000000000000000000000000008",
+                    principal_id: "mgr:claude-desktop",
+                    canonical_args: b"a3-redispatch-mgmt",
+                    selector: CancelSelector::MessageId(&orig_a2.message_id),
+                    action: ResolveDeliveryAction::Redispatch,
+                    confirm_not_received: true,
+                    user_confirmed: true,
+                    note: None,
+                    auto_report: &inconclusive,
+                    desktop_check: Some(&a3_check),
+                    redispatch_authority: RedispatchAuthority {
+                        auth_scope: &scope_a3,
+                        connection_id: Some(conn_a3),
+                        conversation_id: Some(conv_a3),
+                    },
+                    now_ms: t0 + 350,
+                },
+                || {
+                    let b = rbyte;
+                    rbyte += 1;
+                    Ok([b; 16])
+                },
+            )
+            .unwrap()
+        {
+            HumanResolveOutcome::Resolved {
+                redispatched_item: Some(it),
+                ..
+            } => *it,
+            other => panic!("expected A3 new-gen redispatch, got {other:?}"),
+        };
+        assert_eq!(retry_a2.auth_scope, scope_a3);
+        let claimed_a2 = match fx
+            .store
+            .claim_next_delivery_batch(&target_a.instance_id, Some(&retry_a2.message_id), t0 + 360)
+            .unwrap()
+        {
+            QueueBatchClaimResult::Claimed { items, .. } => items[0].clone(),
+            other => panic!("A2 new-gen redispatch must claim cleanly, got {other:?}"),
+        };
+        fx.store
+            .finish_queue_item_unknown_and_pause_target(
+                &claimed_a2,
+                ExecutionState::Unknown,
+                Some("ack_lost_a2"),
+                "ack lost a2",
+                r#"{"host":"herdr","receipt":false}"#,
+                None,
+                false,
+                t0 + 370,
+            )
+            .unwrap();
+        // Revoke A2, then CLI redispatches -> bound to `management_cli:mgr:cli:501` and claims cleanly!
+        fx.store
+            .revoke_management_client_with_queue_coordinated("claude-desktop", t0 + 380, || Ok(true), || {})
+            .unwrap();
+        let retry_cli = match fx
+            .store
+            .resolve_delivery_human(
+                &ResolveDeliveryParams {
+                    operation_id: "op_11000000000000000000000000000009",
+                    principal_id: "mgr:cli:501",
+                    canonical_args: b"cli-redispatch",
+                    selector: CancelSelector::MessageId(&claimed_a2.message_id),
+                    action: ResolveDeliveryAction::Redispatch,
+                    confirm_not_received: true,
+                    user_confirmed: true,
+                    note: None,
+                    auto_report: &inconclusive,
+                    desktop_check: None,
+                    redispatch_authority: RedispatchAuthority {
+                        auth_scope: "management_cli:mgr:cli:501",
+                        connection_id: Some("c_44444444444444444444444444444444"),
+                        conversation_id: Some("v_44444444444444444444444444444444"),
+                    },
+                    now_ms: t0 + 390,
+                },
+                || {
+                    let b = rbyte;
+                    rbyte += 1;
+                    Ok([b; 16])
+                },
+            )
+            .unwrap()
+        {
+            HumanResolveOutcome::Resolved {
+                redispatched_item: Some(it),
+                ..
+            } => *it,
+            other => panic!("expected CLI redispatch, got {other:?}"),
+        };
+        assert_eq!(retry_cli.auth_scope, "management_cli:mgr:cli:501");
+        assert!(matches!(
+            fx.store
+                .claim_next_delivery_batch(&target_a.instance_id, Some(&retry_cli.message_id), t0 + 400)
+                .unwrap(),
+            QueueBatchClaimResult::Claimed { .. }
+        ));
+    }
+
+    #[test]
+    fn queue_fix09_pre_turn1_branch_b_atomic_claim_recovery_prefix_and_revocation() {
+        use patmat_core::envelope::render_management_send_envelope;
+        use patmat_core::identity::Incarnation;
+        use patmat_core::results::{ResultMode, TaskKind};
+        use crate::{NewAfterStartSeed, NewTaskMetaParams, PreTurn1FirstPromptClaim};
+
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = 1_798_000_000_000i64;
+        let mut store = Store::open(dir.path(), t0).unwrap();
+        let sess = store
+            .upsert_workspace_session(HostKind::Herdr, "main", "/tmp/herdr.sock", "gen-1", t0, || [0x01; 16])
+            .unwrap();
+
+        let cred_a1 = [0xC1u8; 32];
+        let cred_a2 = [0xC2u8; 32];
+        let paired_a1 = t0 + 10;
+        store
+            .upsert_management_client("claude-desktop", "desktop", "Claude", "strong", &cred_a1, paired_a1)
+            .unwrap();
+        let conn_1 = "c_91111111111111111111111111111111";
+        let conv_1 = "v_91111111111111111111111111111111";
+        store
+            .open_management_connection(conn_1, "claude-desktop", Some(conv_1), &cred_a1, paired_a1, t0 + 12)
+            .unwrap();
+
+        let term_inc = Incarnation {
+            kind: "host_terminal".into(),
+            value: "term-w1:p10".into(),
+            source: "herdr:codex_spawn".into(),
+        };
+        let start_op_1 = "op_09000000000000000000000000000001";
+        store
+            .reserve_operation(start_op_1, "mgr:claude-desktop", "start_agent", b"start-1", t0 + 15)
+            .unwrap();
+        let inst = store
+            .commit_started_main_agent(
+                &sess.session_id,
+                "w1:p10",
+                "codex",
+                &term_inc,
+                Some("codex-b"),
+                start_op_1,
+                &[NewAfterStartSeed {
+                    mode: AfterStartMode::FirstPromptPrefix,
+                    payload: "PREFIX_RULE: Always be concise.".into(),
+                }],
+                "pending",
+                t0 + 20,
+                || [0x10; 16],
+                |id| format!(r#"{{"instance_id":"{id}"}}"#),
+            )
+            .unwrap();
+
+        let scope_a1 = format_management_client_auth_scope("claude-desktop", paired_a1);
+        fn make_meta<'a>(
+            sess_id: &'a str,
+            conn: &'a str,
+            conv: &'a str,
+            scope: &'a str,
+            inst_id: &'a str,
+        ) -> QueueEnqueueMeta<'a> {
+            QueueEnqueueMeta {
+                message_kind: QueueMessageKind::SendMessage,
+                origin_class: QueueOriginClass::Management,
+                from_type: "management",
+                from_id: "mgr:claude-desktop",
+                auth_scope: scope,
+                auth_connection_id: Some(conn),
+                auth_conversation_id: Some(conv),
+                target_host: HostKind::Herdr,
+                target_session_id: sess_id,
+                target_instance_id: inst_id,
+                target_pane_id: "w1:p10",
+                target_address: "herdr/main/codex-b@w1:p10",
+                target_display: "codex-b",
+                subject: Some("Turn1"),
+            }
+        }
+        fn make_ask<'a>(
+            sess_id: &'a str,
+            conn: &'a str,
+            conv: &'a str,
+            op: &'a str,
+            inst_id: &'a str,
+            now_ms: i64,
+        ) -> NewAskParams<'a> {
+            NewAskParams {
+                operation_id: op,
+                principal_id: "mgr:claude-desktop",
+                canonical_args: op.as_bytes(),
+                from_type: "management",
+                from_id: "mgr:claude-desktop",
+                from_connection_id: Some(conn),
+                from_conversation_id: Some(conv),
+                from_address: "mgr:claude-desktop#c_91111111111111111111111111111111",
+                from_session_id: None,
+                from_pane_id: None,
+                to_instance_id: inst_id,
+                to_session_id: sess_id,
+                to_pane_id: "w1:p10",
+                to_address: "herdr/main/codex-b@w1:p10",
+                subject: "Turn1",
+                subject_source: SubjectSource::Explicit,
+                body: "bootstrap codex turn 1",
+                id_prefix: "mgr",
+                now_ms,
+            }
+        }
+        let task_meta = NewTaskMetaParams {
+            task_kind: TaskKind::ManagementSend,
+            result_mode: ResultMode::AutoResult,
+            parent_instance_id: None,
+            target_cwd: Some("/tmp"),
+            target_kind: Some("codex"),
+            target_name: Some("codex-b"),
+            codex_session_id: None,
+            input_marker: None,
+            transcript_path: None,
+            transcript_baseline_offset: None,
+        };
+
+        // 1. Revoked auth MUST be rejected with `CredentialRevoked` and zero queue/prefix mutations!
+        store
+            .revoke_management_client_with_queue_coordinated("claude-desktop", t0 + 30, || Ok(true), || {})
+            .unwrap();
+        let rev_err = store
+            .admit_and_claim_pre_turn1_management_first_prompt(
+                &make_ask(&sess.session_id, conn_1, conv_1, "op_09000000000000000000000000000002", &inst.instance_id, t0 + 35),
+                "send_message",
+                Some(start_op_1),
+                "codex",
+                &term_inc.kind,
+                &term_inc.value,
+                &make_meta(&sess.session_id, conn_1, conv_1, &scope_a1, &inst.instance_id),
+                Some(&task_meta),
+                || Ok([0x21; 16]),
+                |id, pref| {
+                    let body = pref
+                        .map(|p| format!("{p}\n\nbootstrap codex turn 1"))
+                        .unwrap_or_else(|| "bootstrap codex turn 1".into());
+                    let r = render_management_send_envelope(id, "mgr:claude-desktop#c_1", "Turn1", SubjectSource::Explicit, &body)?;
+                    Ok((r.marker, r.text))
+                },
+            )
+            .unwrap_err();
+        assert_eq!(rev_err.code, ErrorCode::CredentialRevoked);
+        assert!(store.get_pending_first_prompt_prefix(&inst.instance_id).unwrap().is_some());
+
+        // 2. Re-pair client A (new gen) AND disconnect connection: disconnect != revocation!
+        let paired_a2 = t0 + 40;
+        store
+            .upsert_management_client("claude-desktop", "desktop", "Claude", "strong", &cred_a2, paired_a2)
+            .unwrap();
+        let conn_2 = "c_92222222222222222222222222222222";
+        store
+            .open_management_connection(conn_2, "claude-desktop", Some(conv_1), &cred_a2, paired_a2, t0 + 42)
+            .unwrap();
+        store.close_management_connection(conn_2, t0 + 43).unwrap();
+        let scope_a2 = format_management_client_auth_scope("claude-desktop", paired_a2);
+
+        // 3. Prefix render failure rolls back atomically: zero queue rows, prefix remains `pending`!
+        let render_err = store
+            .admit_and_claim_pre_turn1_management_first_prompt(
+                &make_ask(&sess.session_id, conn_1, conv_1, "op_09000000000000000000000000000003", &inst.instance_id, t0 + 45),
+                "send_message",
+                Some(start_op_1),
+                "codex",
+                &term_inc.kind,
+                &term_inc.value,
+                &make_meta(&sess.session_id, conn_1, conv_1, &scope_a2, &inst.instance_id),
+                Some(&task_meta),
+                || Ok([0x22; 16]),
+                |_id, pref| {
+                    assert!(pref.is_some());
+                    Err(PatmatError::new(ErrorCode::MessageTooLarge, "prefix too large"))
+                },
+            )
+            .unwrap_err();
+        assert_eq!(render_err.code, ErrorCode::MessageTooLarge);
+        assert_eq!(
+            store.list_pending_queue_items_for_target(&inst.instance_id).unwrap().len(),
+            0
+        );
+        assert!(store.get_pending_first_prompt_prefix(&inst.instance_id).unwrap().is_some());
+
+        // 4. Atomic admit+claim succeeds (despite client disconnect!), normal worker CANNOT steal it,
+        //    and explicit host send failure resets `first_prompt_prefix` back to `pending`!
+        let (claimed_fail, pref1) = match store
+            .admit_and_claim_pre_turn1_management_first_prompt(
+                &make_ask(&sess.session_id, conn_1, conv_1, "op_09000000000000000000000000000004", &inst.instance_id, t0 + 50),
+                "send_message",
+                Some(start_op_1),
+                "codex",
+                &term_inc.kind,
+                &term_inc.value,
+                &make_meta(&sess.session_id, conn_1, conv_1, &scope_a2, &inst.instance_id),
+                Some(&task_meta),
+                || Ok([0x23; 16]),
+                |id, pref| {
+                    let body = pref
+                        .map(|p| format!("{p}\n\nbootstrap codex turn 1"))
+                        .unwrap_or_else(|| "bootstrap codex turn 1".into());
+                    let r = render_management_send_envelope(id, "mgr:claude-desktop#c_2", "Turn1", SubjectSource::Explicit, &body)?;
+                    Ok((r.marker, r.text))
+                },
+            )
+            .unwrap()
+        {
+            PreTurn1FirstPromptClaim::Claimed {
+                item,
+                claimed_first_prompt_prefix,
+            } => (*item, claimed_first_prompt_prefix),
+            other => panic!("expected claimed, got {other:?}"),
+        };
+        assert!(pref1.as_deref().unwrap().contains("PREFIX_RULE"));
+        assert_eq!(claimed_fail.state, QueueItemState::Sending);
+        assert_eq!(claimed_fail.claim_state, SendClaimState::Claimed);
+        assert_eq!(claimed_fail.attempt_count, 1);
+        assert!(claimed_fail.rendered_envelope.contains("PREFIX_RULE"));
+        // Normal queue worker MUST NOT steal this `sending` bootstrap item!
+        assert!(matches!(
+            store
+                .claim_next_delivery_batch(&inst.instance_id, None, t0 + 51)
+                .unwrap(),
+            QueueBatchClaimResult::NotQueued
+        ));
+        // Host send fails -> resets `first_prompt_prefix` back to `pending`!
+        store
+            .finish_queue_item_failed(
+                &claimed_fail,
+                QueueItemState::Failed,
+                ExecutionState::Unknown,
+                Some("invalid_params"),
+                "host rejected",
+                r#"{"host":"herdr","receipt":false}"#,
+                None,
+                true,
+                t0 + 55,
+            )
+            .unwrap();
+        assert!(store.get_pending_first_prompt_prefix(&inst.instance_id).unwrap().is_some());
+
+        // 5. Lost receipt -> `finish_queue_item_unknown_and_pause_target` pauses target, marks
+        //    prefix `unknown`, rejects another Branch B claim on paused target, preserves single
+        //    `instance_id` on in-place upgrade, and `resolve_delivery` finds it by original ID!
+        let (claimed_unk, pref2) = match store
+            .admit_and_claim_pre_turn1_management_first_prompt(
+                &make_ask(&sess.session_id, conn_1, conv_1, "op_09000000000000000000000000000005", &inst.instance_id, t0 + 60),
+                "send_message",
+                Some(start_op_1),
+                "codex",
+                &term_inc.kind,
+                &term_inc.value,
+                &make_meta(&sess.session_id, conn_1, conv_1, &scope_a2, &inst.instance_id),
+                Some(&task_meta),
+                || Ok([0x24; 16]),
+                |id, pref| {
+                    let body = pref
+                        .map(|p| format!("{p}\n\nbootstrap codex turn 1"))
+                        .unwrap_or_else(|| "bootstrap codex turn 1".into());
+                    let r = render_management_send_envelope(id, "mgr:claude-desktop#c_2", "Turn1", SubjectSource::Explicit, &body)?;
+                    Ok((r.marker, r.text))
+                },
+            )
+            .unwrap()
+        {
+            PreTurn1FirstPromptClaim::Claimed {
+                item,
+                claimed_first_prompt_prefix,
+            } => (*item, claimed_first_prompt_prefix),
+            other => panic!("expected claimed #2, got {other:?}"),
+        };
+        assert!(pref2.is_some());
+        store
+            .finish_queue_item_unknown_and_pause_target(
+                &claimed_unk,
+                ExecutionState::Unknown,
+                Some("transport_lost"),
+                "lost receipt",
+                r#"{"host":"herdr","receipt":false}"#,
+                None,
+                true,
+                t0 + 65,
+            )
+            .unwrap();
+        let tqs = store.get_target_queue_state(&inst.instance_id).unwrap().unwrap();
+        assert_eq!(tqs.paused_reason.as_deref(), Some("delivery_unknown"));
+        assert_eq!(tqs.paused_item_id.as_deref(), Some(claimed_unk.message_id.as_str()));
+        assert_eq!(
+            store
+                .get_after_start_state(&inst.instance_id, AfterStartMode::FirstPromptPrefix)
+                .unwrap()
+                .unwrap()
+                .state,
+            AfterStartState::Unknown
+        );
+        // Existing unknown pause MUST reject another Branch B claim!
+        let paused_err = store
+            .admit_and_claim_pre_turn1_management_first_prompt(
+                &make_ask(&sess.session_id, conn_1, conv_1, "op_09000000000000000000000000000006", &inst.instance_id, t0 + 70),
+                "send_message",
+                None,
+                "codex",
+                &term_inc.kind,
+                &term_inc.value,
+                &make_meta(&sess.session_id, conn_1, conv_1, &scope_a2, &inst.instance_id),
+                Some(&task_meta),
+                || Ok([0x25; 16]),
+                |id, _| Ok((format!("[pat&mat {id}]"), "body".into())),
+            )
+            .unwrap_err();
+        assert_eq!(paused_err.code, ErrorCode::OperationConflict);
+
+        // In-place Codex first-session upgrade preserves the EXACT same `instance_id`!
+        let upgraded_inc = Incarnation {
+            kind: "host_session".into(),
+            value: "v1:term-w1:p10:44444444-5555-6666-7777-888888888888".into(),
+            source: "herdr:codex".into(),
+        };
+        let upgraded_rec = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p10",
+                "codex",
+                &upgraded_inc,
+                Some("codex-b"),
+                t0 + 75,
+                || [0x99; 16],
+            )
+            .unwrap();
+        assert_eq!(upgraded_rec.instance_id, inst.instance_id);
+
+        // `resolve_delivery` finds Branch B unknown item by original ID & unpauses target!
+        let inconclusive = AutoVerificationReport {
+            verdict: AutoVerificationVerdict::Inconclusive,
+            basis: "no_receipt_evidence".into(),
+            original_instance_verified: true,
+            input_marker_matched: false,
+            input_submitted: false,
+            marker_only_in_draft: false,
+            turn_or_seq_advanced: false,
+            codex_session_matched: false,
+            codex_turn_id: None,
+            reply_committed: false,
+            auto_result_committed: false,
+            observed_status: Some("idle".into()),
+            seq_before: None,
+            seq_after: None,
+            turn_before: None,
+            turn_after: None,
+        };
+        let resolved = store
+            .resolve_delivery_human(
+                &ResolveDeliveryParams {
+                    operation_id: "op_09000000000000000000000000000007",
+                    principal_id: "mgr:cli:501",
+                    canonical_args: b"abandon-branch-b",
+                    selector: CancelSelector::MessageId(&claimed_unk.message_id),
+                    action: ResolveDeliveryAction::Abandon,
+                    confirm_not_received: true,
+                    user_confirmed: true,
+                    note: None,
+                    auto_report: &inconclusive,
+                    desktop_check: None,
+                    redispatch_authority: RedispatchAuthority {
+                        auth_scope: "management_cli:mgr:cli:501",
+                        connection_id: None,
+                        conversation_id: None,
+                    },
+                    now_ms: t0 + 80,
+                },
+                || Ok([0x26; 16]),
+            )
+            .unwrap();
+        assert!(matches!(
+            resolved,
+            HumanResolveOutcome::Resolved {
+                target_unpaused: true,
+                ..
+            }
+        ));
+
+        // 6. Crash after claim -> startup recovery transitions `sending -> delivery_unknown`,
+        //    pauses target, marks `first_prompt_prefix` `unknown`, and recovers `start_agent` op!
+        let term_inc2 = Incarnation {
+            kind: "host_terminal".into(),
+            value: "term-w1:p11".into(),
+            source: "herdr:codex_spawn".into(),
+        };
+        let start_op_2 = "op_09000000000000000000000000000008";
+        store
+            .reserve_operation(start_op_2, "mgr:claude-desktop", "start_agent", b"start-2", t0 + 90)
+            .unwrap();
+        let inst2 = store
+            .commit_started_main_agent(
+                &sess.session_id,
+                "w1:p11",
+                "codex",
+                &term_inc2,
+                Some("codex-crash"),
+                start_op_2,
+                &[NewAfterStartSeed {
+                    mode: AfterStartMode::FirstPromptPrefix,
+                    payload: "CRASH_PREFIX".into(),
+                }],
+                "pending",
+                t0 + 95,
+                || [0x11; 16],
+                |id| format!(r#"{{"instance_id":"{id}"}}"#),
+            )
+            .unwrap();
+        let crash_meta = QueueEnqueueMeta {
+            target_pane_id: "w1:p11",
+            target_address: "herdr/main/codex-crash@w1:p11",
+            target_display: "codex-crash",
+            ..make_meta(&sess.session_id, conn_1, conv_1, &scope_a2, &inst2.instance_id)
+        };
+        let crash_ask = NewAskParams {
+            to_pane_id: "w1:p11",
+            to_address: "herdr/main/codex-crash@w1:p11",
+            ..make_ask(&sess.session_id, conn_1, conv_1, "op_09000000000000000000000000000009", &inst2.instance_id, t0 + 100)
+        };
+        let crash_item = match store
+            .admit_and_claim_pre_turn1_management_first_prompt(
+                &crash_ask,
+                "send_message",
+                Some(start_op_2),
+                "codex",
+                &term_inc2.kind,
+                &term_inc2.value,
+                &crash_meta,
+                Some(&task_meta),
+                || Ok([0x27; 16]),
+                |id, pref| {
+                    let body = pref
+                        .map(|p| format!("{p}\n\ncrash test"))
+                        .unwrap_or_else(|| "crash test".into());
+                    let r = render_management_send_envelope(id, "mgr:claude-desktop#c_2", "Turn1", SubjectSource::Explicit, &body)?;
+                    Ok((r.marker, r.text))
+                },
+            )
+            .unwrap()
+        {
+            PreTurn1FirstPromptClaim::Claimed { item, .. } => *item,
+            other => panic!("expected crash claim, got {other:?}"),
+        };
+        drop(store);
+
+        let recovered = Store::open(dir.path(), t0 + 200).unwrap();
+        let q_rec = recovered.get_queue_item(&crash_item.message_id).unwrap().unwrap();
+        assert_eq!(q_rec.state, QueueItemState::DeliveryUnknown);
+        assert_eq!(q_rec.claim_state, SendClaimState::UncertainSent);
+        assert_eq!(q_rec.last_error_code.as_deref(), Some("interrupted_during_send"));
+        let tqs2 = recovered.get_target_queue_state(&inst2.instance_id).unwrap().unwrap();
+        assert_eq!(tqs2.paused_reason.as_deref(), Some("delivery_unknown"));
+        assert_eq!(tqs2.paused_item_id.as_deref(), Some(crash_item.message_id.as_str()));
+        assert_eq!(
+            recovered
+                .get_delivery_resolution(&crash_item.message_id)
+                .unwrap()
+                .unwrap()
+                .resolution_state,
+            ResolutionState::Pending
+        );
+        assert_eq!(
+            recovered
+                .get_after_start_state(&inst2.instance_id, AfterStartMode::FirstPromptPrefix)
+                .unwrap()
+                .unwrap()
+                .state,
+            AfterStartState::Unknown
+        );
+        let start_op_rec = recovered.get_operation(start_op_2).unwrap().unwrap();
+        assert_eq!(start_op_rec.state, "unknown");
+        assert_eq!(start_op_rec.request_id.as_deref(), Some(crash_item.message_id.as_str()));
     }
 }
 

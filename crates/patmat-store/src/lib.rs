@@ -27,7 +27,8 @@ pub use queue::{
     DeliveryBatchRecord, DeliveryQueueItem, DeliveryResolutionRecord, ExistingPendingSlot,
     HumanResolveOutcome, LateEvidenceReconcile, PendingSlotPolicy, QueueBatchClaimResult,
     QueueClaimResult, QueueCrashRecoveryReport, QueueEnqueueMeta, QueuedAskAdmission,
-    QueuedNoticeAdmission, ResolveDeliveryParams, RevokeClientOutcome, TargetQueueState,
+    QueuedNoticeAdmission, RedispatchAuthority, ResolveDeliveryParams, RevokeClientOutcome,
+    TargetQueueState,
 };
 pub use recovery::{ActiveWorkSnapshot, QueueResumeEligibility, inspect_active_work_readonly};
 pub use reservations::{
@@ -202,6 +203,25 @@ pub struct RenamePreservedCounts {
 pub enum AskAdmission {
     /// Newly admitted in `asks` + `deliveries(state='queued')` with a unique Q14 ask ID.
     Admitted { ask_id: String },
+    /// Exact replay of an already admitted `operation_id`.
+    Replay {
+        state: String,
+        request_id: Option<String>,
+        outcome_json: Option<String>,
+    },
+}
+
+/// Outcome of atomically admitting AND claiming a protected Branch B pre-turn-1 Codex first prompt
+/// (`herdr` `codex` `CreatedIdentityPending`, FIX-09) inside a single `BEGIN IMMEDIATE` transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreTurn1FirstPromptClaim {
+    /// Newly admitted AND atomically claimed (`state = 'sending'`, `claim_state = 'claimed'`,
+    /// `deliveries.state = 'sending'`, optional `first_prompt_prefix` atomically marked `'sending'`)
+    /// so normal queue workers cannot steal it before turn-1 bootstrap completes.
+    Claimed {
+        item: Box<DeliveryQueueItem>,
+        claimed_first_prompt_prefix: Option<String>,
+    },
     /// Exact replay of an already admitted `operation_id`.
     Replay {
         state: String,
@@ -753,19 +773,19 @@ impl Store {
                 format!("recover sending operations: {e}"),
             )
         })?;
-        // Phase 2 #27: any `spawn` operation left in `'pending'` across a daemon crash (e.g.
-        // between Stage 2 child commit and Stage 3 initial prompt completion) must recover to
-        // `'unknown'` while retaining its Stage 2 `outcome_json` (child address) and any linked
-        // `request_id` so callers never see a misleading `'completed'` without Turn 1.
+        // Phase 2 #27 + Phase 3 FIX-09: any `spawn` or `start_agent` operation left in `'pending'`
+        // across a daemon crash (e.g. between Stage 2 commit and Stage 3 initial prompt completion)
+        // must recover to `'unknown'` while retaining its Stage 2 `outcome_json` and any linked
+        // `request_id` so callers never see a misleading `'completed'` or eternal `'pending'`.
         tx.execute(
             "UPDATE operations SET state = 'unknown', updated_at = ?1
-             WHERE method = 'spawn' AND state = 'pending'",
+             WHERE method IN ('spawn', 'start_agent') AND state = 'pending'",
             params![now_ms],
         )
         .map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
-                format!("recover pending spawn operations: {e}"),
+                format!("recover pending spawn/start_agent operations: {e}"),
             )
         })?;
         let queued_deliv_sql = if self.schema_version >= 3 {
@@ -2229,6 +2249,78 @@ impl Store {
         now_ms: i64,
         build_outcome_json: impl FnOnce(RenamePreservedCounts) -> String,
     ) -> Result<RenamePreservedCounts, PatmatError> {
+        self.complete_manage_rename_agent_inner(
+            operation_id,
+            instance_id,
+            expected_session_id,
+            expected_pane_id,
+            expected_kind,
+            expected_incarnation_kind,
+            expected_incarnation_value,
+            new_full_name,
+            new_address,
+            desktop_check,
+            now_ms,
+            build_outcome_json,
+            #[cfg(any(test, feature = "test-support"))]
+            false,
+        )
+    }
+
+    /// Test-only commit-fault entry point simulating SQLite commit failure AFTER host card rename
+    /// succeeded (FIX-07.2).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_manage_rename_agent_commit_fault(
+        &mut self,
+        operation_id: &str,
+        instance_id: &str,
+        expected_session_id: &str,
+        expected_pane_id: &str,
+        expected_kind: &str,
+        expected_incarnation_kind: &str,
+        expected_incarnation_value: &str,
+        new_full_name: &str,
+        new_address: &str,
+        desktop_check: Option<&DesktopAdmissionCheck<'_>>,
+        now_ms: i64,
+        build_outcome_json: impl FnOnce(RenamePreservedCounts) -> String,
+    ) -> Result<RenamePreservedCounts, PatmatError> {
+        self.complete_manage_rename_agent_inner(
+            operation_id,
+            instance_id,
+            expected_session_id,
+            expected_pane_id,
+            expected_kind,
+            expected_incarnation_kind,
+            expected_incarnation_value,
+            new_full_name,
+            new_address,
+            desktop_check,
+            now_ms,
+            build_outcome_json,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn complete_manage_rename_agent_inner(
+        &mut self,
+        operation_id: &str,
+        instance_id: &str,
+        expected_session_id: &str,
+        expected_pane_id: &str,
+        expected_kind: &str,
+        expected_incarnation_kind: &str,
+        expected_incarnation_value: &str,
+        new_full_name: &str,
+        new_address: &str,
+        desktop_check: Option<&DesktopAdmissionCheck<'_>>,
+        now_ms: i64,
+        build_outcome_json: impl FnOnce(RenamePreservedCounts) -> String,
+        #[cfg(any(test, feature = "test-support"))] inject_commit_fault: bool,
+    ) -> Result<RenamePreservedCounts, PatmatError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -2457,6 +2549,24 @@ impl Store {
                 ErrorCode::StoreFailure,
                 format!("expected 1 operation row for {operation_id}, updated {op_rows}"),
             ));
+        }
+
+        #[cfg(any(test, feature = "test-support"))]
+        if inject_commit_fault {
+            tx.execute_batch(
+                "PRAGMA defer_foreign_keys = ON;
+                 INSERT INTO management_connections (
+                     connection_id, client_id, conversation_id, connected_at, disconnected_at
+                 ) VALUES (
+                     'c_fault_inject_rename_commit', '__patmat_nonexistent_fault_client__', NULL, 0, NULL
+                 );",
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("inject rename commit fault: {e}"),
+                )
+            })?;
         }
 
         tx.commit().map_err(|e| {
@@ -3212,6 +3322,478 @@ impl Store {
             #[cfg(any(test, feature = "test-support"))]
             false,
         )?)
+    }
+
+    /// Narrow protected atomic admission + claim transaction for `start_agent` Branch B
+    /// (`herdr` `codex` `CreatedIdentityPending`, FIX-09 / SPEC-6).
+    ///
+    /// Executes strictly inside ONE `BEGIN IMMEDIATE` transaction:
+    /// 1. Checks `operations` replay/conflict for `req.operation_id`.
+    /// 2. Verifies target is STILL the exact same live started Main Agent instance
+    ///    (`ended_at IS NULL`, exact 5-field identity match, not a sub-agent).
+    /// 3. Verifies NO existing `target_queue_states` pause, NO earlier queued/sending item,
+    ///    and NO unresolved `delivery_unknown` item on this target.
+    /// 4. Verifies pairing generation is NOT revoked (`check_management_auth_active_in_tx`,
+    ///    intentionally ignoring mere client disconnect).
+    /// 5. Atomically inspects & allocates any pending `first_prompt_prefix` and renders the
+    ///    composed envelope (rolling back cleanly on render/prefix failure).
+    /// 6. Inserts `operations`, `asks`, `deliveries(state='sending')`,
+    ///    `delivery_queue(state='sending', claim_state='claimed')`, `task_results_meta`, links
+    ///    `start_operation_id`, and marks `first_prompt_prefix` `'sending'` so normal queue
+    ///    workers cannot steal the turn-1 bootstrap item while crash recovery and
+    ///    `resolve_delivery` have full durable queue visibility from the moment of claim.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_and_claim_pre_turn1_management_first_prompt(
+        &mut self,
+        req: &NewAskParams<'_>,
+        op_method: &str,
+        start_operation_id: Option<&str>,
+        expected_target_kind: &str,
+        expected_incarnation_kind: &str,
+        expected_incarnation_value: &str,
+        queue_meta: &QueueEnqueueMeta<'_>,
+        task_meta: Option<&NewTaskMetaParams<'_>>,
+        mut next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        render_envelope: impl FnOnce(&str, Option<&str>) -> Result<(String, String), PatmatError>,
+    ) -> Result<PreTurn1FirstPromptClaim, PatmatError> {
+        if self.schema_version < 3 {
+            return Err(store_err(
+                ErrorCode::StoreFailure,
+                "pre-turn-1 first prompt claim requires schema v3+",
+            ));
+        }
+        if req.from_type != "management"
+            || queue_meta.origin_class != patmat_core::queue::QueueOriginClass::Management
+            || queue_meta.target_instance_id != req.to_instance_id
+        {
+            return Err(PatmatError::new(
+                ErrorCode::InvalidArgument,
+                "pre-turn-1 claimed admission is restricted to management tasks targeting the started instance",
+            )
+            .with_stage("admission"));
+        }
+
+        let digest = sha256_hex(req.canonical_args);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("admit_and_claim_pre_turn1 tx: {e}"),
+                )
+            })?;
+
+        // 1. Replay / conflict check on `req.operation_id`.
+        type OpRow = (String, String, String, String, Option<String>, Option<String>);
+        let existing: Option<OpRow> = tx
+            .query_row(
+                "SELECT principal_id, method, args_sha256, state, request_id, outcome_json
+                 FROM operations WHERE operation_id = ?1",
+                params![req.operation_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("select pre-turn-1 op: {e}"),
+                )
+            })?;
+        if let Some((pid, method, sha, state, request_id, outcome_json)) = existing {
+            if pid == req.principal_id && method == op_method && sha == digest {
+                return Ok(PreTurn1FirstPromptClaim::Replay {
+                    state,
+                    request_id,
+                    outcome_json,
+                });
+            }
+            return Err(PatmatError::new(
+                ErrorCode::OperationConflict,
+                format!(
+                    "operation_id {} was already used for a different request",
+                    req.operation_id
+                ),
+            )
+            .with_stage("admission")
+            .with_operation_id(req.operation_id));
+        }
+
+        // 2. Verify target is STILL the exact same live started Main Agent instance.
+        type StoredInstRow = (String, String, String, String, String, Option<i64>);
+        let stored: Option<StoredInstRow> = tx
+            .query_row(
+                "SELECT session_id, pane_id, kind, incarnation_kind, incarnation_value, ended_at
+                 FROM instances WHERE instance_id = ?1",
+                params![req.to_instance_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("verify started instance in pre-turn-1 claim: {e}"),
+                )
+            })?;
+        match stored {
+            Some((sess_id, pane_id, kind, inc_kind, inc_val, None))
+                if sess_id == req.to_session_id
+                    && pane_id == req.to_pane_id
+                    && kind == expected_target_kind
+                    && inc_kind == expected_incarnation_kind
+                    && inc_val == expected_incarnation_value => {}
+            _ => {
+                return Err(PatmatError::new(
+                    ErrorCode::StaleInstance,
+                    format!(
+                        "started target instance {} is no longer live or its identity changed; pre-turn-1 first prompt refused.",
+                        req.to_instance_id
+                    ),
+                )
+                .with_stage("admission")
+                .with_target(req.to_address));
+            }
+        }
+        if cards::is_sub_agent_in_tx(
+            &tx,
+            self.schema_version,
+            req.to_instance_id,
+            req.to_session_id,
+            req.to_pane_id,
+        )? {
+            return Err(PatmatError::new(
+                ErrorCode::NotAuthorized,
+                "pre-turn-1 Main Agent first prompt path cannot target a sub-agent.",
+            )
+            .with_stage("admission")
+            .with_target(req.to_address));
+        }
+
+        // 3. Verify NO existing target pause, NO earlier queued/sending item, and NO unresolved
+        //    `delivery_unknown` item on this target.
+        if let Some(tqs) =
+            queue::load_target_queue_state_in_conn(&tx, self.schema_version, req.to_instance_id)?
+        {
+            if let Some(reason) = tqs.paused_reason {
+                return Err(PatmatError::new(
+                    ErrorCode::OperationConflict,
+                    format!(
+                        "target {} queue is already paused ({reason}); refusing pre-turn-1 first prompt.",
+                        req.to_address
+                    ),
+                )
+                .with_stage("admission")
+                .with_target(req.to_address));
+            }
+        }
+        let active_queue_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM delivery_queue
+                 WHERE target_instance_id = ?1 AND state IN ('queued', 'sending')",
+                params![req.to_instance_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("check earlier queued items in pre-turn-1 claim: {e}"),
+                )
+            })?;
+        if active_queue_count > 0 {
+            return Err(PatmatError::new(
+                ErrorCode::OperationConflict,
+                format!(
+                    "target {} already has {active_queue_count} queued/sending item(s); refusing pre-turn-1 direct claim.",
+                    req.to_address
+                ),
+            )
+            .with_stage("admission")
+            .with_target(req.to_address));
+        }
+        if self.schema_version >= 5 {
+            let unresolved_unknown: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*)
+                     FROM delivery_queue dq
+                     LEFT JOIN delivery_resolutions dr ON dr.message_id = dq.message_id
+                     WHERE dq.target_instance_id = ?1
+                       AND dq.state = 'delivery_unknown'
+                       AND (dr.resolution_state IS NULL OR dr.resolution_state = 'pending')",
+                    params![req.to_instance_id],
+                    |row| row.get(0),
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("check unresolved unknown items in pre-turn-1 claim: {e}"),
+                    )
+                })?;
+            if unresolved_unknown > 0 {
+                return Err(PatmatError::new(
+                    ErrorCode::OperationConflict,
+                    format!(
+                        "target {} has an unresolved delivery_unknown item; refusing pre-turn-1 direct claim.",
+                        req.to_address
+                    ),
+                )
+                .with_stage("admission")
+                .with_target(req.to_address));
+            }
+        }
+
+        // 4. Verify pairing generation is NOT revoked (disconnect alone does NOT revoke pairing!).
+        if let Some(revoked_client_id) =
+            queue::check_management_auth_active_in_tx(&tx, queue_meta.auth_scope)?
+        {
+            return Err(PatmatError::new(
+                ErrorCode::CredentialRevoked,
+                format!(
+                    "management authorization for {revoked_client_id} was revoked or superseded before pre-turn-1 first prompt; not sent."
+                ),
+            )
+            .with_stage("auth")
+            .with_target(req.to_address));
+        }
+
+        // 5. Atomically inspect any `first_prompt_prefix` row for this started instance.
+        let prefix_row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT state, payload FROM after_start_states
+                 WHERE child_instance_id = ?1 AND mode = ?2",
+                params![
+                    req.to_instance_id,
+                    patmat_core::config::AfterStartMode::FirstPromptPrefix.as_str()
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("load first_prompt_prefix in pre-turn-1 claim: {e}"),
+                )
+            })?;
+        let pending_prefix: Option<String> = match prefix_row {
+            Some((st, payload)) if st == "pending" => Some(payload),
+            Some((st, _)) if st == "sending" || st == "unknown" => {
+                return Err(PatmatError::new(
+                    ErrorCode::OperationConflict,
+                    format!(
+                        "first_prompt_prefix for {} is already in state '{st}'; refusing duplicate pre-turn-1 claim.",
+                        req.to_address
+                    ),
+                )
+                .with_stage("first_prompt")
+                .with_target(req.to_address));
+            }
+            _ => None,
+        };
+
+        // 6. Allocate unique Q14 ask ID in the shared message namespace.
+        let mut allocated: Option<String> = None;
+        for _ in 0..3 {
+            let bytes = next_random().map_err(|e| {
+                PatmatError::new(ErrorCode::IdGenerationFailed, e.message).with_stage("admission")
+            })?;
+            let cand = format_message_id(req.id_prefix, bytes);
+            let taken: bool = tx
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM deliveries WHERE message_id = ?1
+                        UNION ALL SELECT 1 FROM asks WHERE id = ?1
+                        UNION ALL SELECT 1 FROM notices WHERE id = ?1
+                        UNION ALL SELECT 1 FROM expired_tombstones WHERE id = ?1
+                    )",
+                    params![cand],
+                    |row| row.get(0),
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("check pre-turn-1 ask id uniqueness: {e}"),
+                    )
+                })?;
+            if !taken {
+                allocated = Some(cand);
+                break;
+            }
+        }
+        let Some(ask_id) = allocated else {
+            return Err(PatmatError::new(
+                ErrorCode::IdGenerationFailed,
+                "failed to allocate a unique ask id after 3 attempts",
+            )
+            .with_stage("admission"));
+        };
+
+        // 7. Render envelope (with optional `first_prompt_prefix` composed). Any render/prefix
+        //    failure aborts & rolls back the transaction cleanly with zero partial mutations!
+        let (input_marker, rendered_envelope) =
+            render_envelope(&ask_id, pending_prefix.as_deref())?;
+
+        // 8. Persist `operations`, `asks`, `deliveries(sending)`, `delivery_queue(sending+claimed)`,
+        //    `task_results_meta`, optional `start_operation_id` link, and `first_prompt_prefix(sending)`.
+        tx.execute(
+            "INSERT INTO operations (operation_id, principal_id, method, args_sha256, state, request_id, outcome_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'pending', ?5, NULL, ?6, ?6)",
+            params![req.operation_id, req.principal_id, op_method, digest, ask_id, req.now_ms],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert pre-turn-1 ask op: {e}")))?;
+
+        if let Some(start_op) = start_operation_id {
+            tx.execute(
+                "UPDATE operations SET request_id = ?1, updated_at = ?2
+                 WHERE operation_id = ?3 AND request_id IS NULL",
+                params![ask_id, req.now_ms, start_op],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("link start_agent op to pre-turn-1 ask: {e}"),
+                )
+            })?;
+        }
+
+        let subject_source_str = match req.subject_source {
+            SubjectSource::Explicit => "explicit",
+            SubjectSource::Summary => "summary",
+        };
+        let open_ms = retention_days_to_ms(self.retention.open_ask_days);
+        let expires_at = req.now_ms.saturating_add(open_ms);
+        tx.execute(
+            "INSERT INTO asks (
+                id, operation_id, from_type, from_id, from_connection_id, from_conversation_id,
+                from_address, from_session_id, from_pane_id, to_instance_id, to_session_id,
+                to_pane_id, to_address, subject, subject_source, body, created_at, expires_at,
+                execution, execution_evidence_json, acceptance
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 'unknown', NULL, 'unverified')",
+            params![
+                ask_id,
+                req.operation_id,
+                req.from_type,
+                req.from_id,
+                req.from_connection_id,
+                req.from_conversation_id,
+                req.from_address,
+                req.from_session_id,
+                req.from_pane_id,
+                req.to_instance_id,
+                req.to_session_id,
+                req.to_pane_id,
+                req.to_address,
+                req.subject,
+                subject_source_str,
+                req.body,
+                req.now_ms,
+                expires_at,
+            ],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert pre-turn-1 ask: {e}")))?;
+
+        tx.execute(
+            "INSERT INTO deliveries (message_id, operation_id, message_kind, target_instance_id, state, host_code, evidence_json, started_at, finished_at)
+             VALUES (?1, ?2, 'ask', ?3, 'sending', NULL, NULL, ?4, NULL)",
+            params![ask_id, req.operation_id, req.to_instance_id, req.now_ms],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("insert pre-turn-1 sending delivery: {e}"),
+            )
+        })?;
+
+        queue::insert_claimed_queue_item_in_tx(
+            &tx,
+            self.schema_version,
+            &ask_id,
+            req.operation_id,
+            queue_meta,
+            &input_marker,
+            &rendered_envelope,
+            req.now_ms,
+        )?;
+
+        if let Some(tmeta) = task_meta {
+            let mut eff_meta = tmeta.clone();
+            if eff_meta.input_marker.is_none() {
+                eff_meta.input_marker = Some(input_marker.as_str());
+            }
+            results::insert_task_results_meta_in_tx(
+                &tx,
+                self.schema_version,
+                &ask_id,
+                &eff_meta,
+                req.now_ms,
+            )?;
+        }
+
+        if pending_prefix.is_some() {
+            let updated = tx
+                .execute(
+                    "UPDATE after_start_states
+                     SET state = 'sending', updated_at = ?1
+                     WHERE child_instance_id = ?2 AND mode = ?3 AND state = 'pending'",
+                    params![
+                        req.now_ms,
+                        req.to_instance_id,
+                        patmat_core::config::AfterStartMode::FirstPromptPrefix.as_str()
+                    ],
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("claim first_prompt_prefix in pre-turn-1 tx: {e}"),
+                    )
+                })?;
+            if updated != 1 {
+                return Err(store_err(
+                    ErrorCode::StoreFailure,
+                    format!(
+                        "expected 1 pending first_prompt_prefix row for {}, updated {updated}",
+                        req.to_instance_id
+                    ),
+                ));
+            }
+        }
+
+        let item =
+            queue::load_queue_item_by_message_id_in_conn(&tx, self.schema_version, &ask_id)?
+                .ok_or_else(|| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("newly claimed pre-turn-1 queue item {ask_id} missing"),
+                    )
+                })?;
+
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("commit admit_and_claim_pre_turn1: {e}"),
+            )
+        })?;
+
+        Ok(PreTurn1FirstPromptClaim::Claimed {
+            item: Box::new(item),
+            claimed_first_prompt_prefix: pending_prefix,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -13961,6 +14543,11 @@ mod tests {
                     note: Some("abandoned after verification"),
                     auto_report: &inconcl_report,
                     desktop_check: None,
+                    redispatch_authority: RedispatchAuthority {
+                        auth_scope: "management_cli:mgr:cli:501",
+                        connection_id: None,
+                        conversation_id: None,
+                    },
                     now_ms: t0 + 30,
                 },
                 || Ok([0x74; 16]),
@@ -13998,6 +14585,11 @@ mod tests {
                     note: Some("confirmed received"),
                     auto_report: &inconcl_report,
                     desktop_check: None,
+                    redispatch_authority: RedispatchAuthority {
+                        auth_scope: "management_cli:mgr:cli:501",
+                        connection_id: None,
+                        conversation_id: None,
+                    },
                     now_ms: t0 + 35,
                 },
                 || Ok([0x75; 16]),
