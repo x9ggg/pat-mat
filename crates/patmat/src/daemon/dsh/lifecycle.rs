@@ -12830,7 +12830,7 @@ if __name__ == "__main__":
         let fx = Fix27Fixture::new(
             "d_fix27_ttl_approval",
             true,
-            Some(r#"{"queue_cap": 4, "ttl_ms": 400}"#),
+            Some(r#"{"queue_cap": 4, "ttl_ms": 800}"#),
         );
         let g1 = fx.gate("g_ttl_pre");
         let g2 = fx.gate("g_ttl_post");
@@ -12850,11 +12850,12 @@ if __name__ == "__main__":
                 ..
             }
         ));
-        // Burn most of the TTL while Working, then enter a long approval wait (> 3x TTL).
-        thread::sleep(Duration::from_millis(250));
+        // Burn part of the Working TTL (leaving generous headroom for CI scheduling jitter before
+        // the mock bridge emits `session/request_permission`), then enter a long approval wait (> 3x TTL).
+        thread::sleep(Duration::from_millis(150));
         fx.open_gate(&g1);
         fx.wait_status("blocked");
-        thread::sleep(Duration::from_millis(1300));
+        thread::sleep(Duration::from_millis(2500));
         let row = fx.job(&key);
         assert_eq!(
             row.state,
@@ -12867,7 +12868,7 @@ if __name__ == "__main__":
         // Approval -> `Working` tail (tool continues): MUST NOT be instantly TTL-killed.
         fx.approve();
         fx.wait_status("working");
-        thread::sleep(Duration::from_millis(120));
+        thread::sleep(Duration::from_millis(150));
         assert_eq!(fx.job(&key).state, NotificationJobState::Pending);
         fx.open_gate(&g2);
         fx.wait_job_state(&key, NotificationJobState::Delivered);

@@ -3634,9 +3634,16 @@ fn hc_transient_foreground_shell_defers_queue_and_avoids_false_target_gone() {
 
     // 3. Foreground shell completes and `api-hc` returns to `codex` `idle` -> queued ask delivers!
     sb.seed_hc_terminals(make_hc_terms("codex", "idle"));
+    let mut last_result_out = String::new();
     assert!(
         wait_until(Duration::from_secs(5), || {
             let r = sb.run_no_stdin(&["result", &ask_id, "--json"], &hc_web_env);
+            last_result_out = format!(
+                "code={:?} stdout={} stderr={}",
+                r.status.code(),
+                String::from_utf8_lossy(&r.stdout),
+                String::from_utf8_lossy(&r.stderr)
+            );
             r.status.success()
                 && serde_json::from_slice::<Value>(&r.stdout)
                     .ok()
@@ -3644,7 +3651,7 @@ fn hc_transient_foreground_shell_defers_queue_and_avoids_false_target_gone() {
                     .as_deref()
                     == Some("delivered")
         }),
-        "queued ask must deliver cleanly once hc foreground shell finishes"
+        "queued ask must deliver cleanly once hc foreground shell finishes (last={last_result_out})"
     );
     assert!(
         sb.hc_deliveries().iter().any(|d| d["text"]

@@ -1144,10 +1144,10 @@ fn read_existing_private_file_bounded_with_ops<O: PrivateObjectOps>(
 mod native {
     use super::*;
     use std::ffi::c_void;
-    use std::fs::{self, File, OpenOptions};
+    use std::fs::{self, File};
     use std::io::{self, Read, Write};
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::fs::MetadataExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use std::ptr;
     use std::sync::OnceLock;
@@ -1176,11 +1176,13 @@ mod native {
     const FILE_SHARE_DELETE: u32 = 0x0000_0004;
     const CREATE_NEW: u32 = 1;
     const OPEN_EXISTING: u32 = 3;
+    const OPEN_ALWAYS: u32 = 4;
     const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const FILE_ID_INFO_CLASS: u32 = 18;
     const ERROR_FILE_NOT_FOUND: i32 = 2;
     const ERROR_PATH_NOT_FOUND: i32 = 3;
+    const ERROR_ALREADY_EXISTS: i32 = 183;
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
     const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
 
@@ -1212,6 +1214,9 @@ mod native {
     const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
 
     const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
     const FILE_TYPE_CHAR: u32 = 0x0002;
 
     const WAIT_OBJECT_0: u32 = 0x0000_0000;
@@ -1418,6 +1423,8 @@ mod native {
         fn ReleaseMutex(h_mutex: *mut c_void) -> i32;
         fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
         fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
+        fn GetHandleInformation(h_object: *mut c_void, lpdw_flags: *mut u32) -> i32;
+        fn SetHandleInformation(h_object: *mut c_void, dw_mask: u32, dw_flags: u32) -> i32;
         fn GetFileType(h_file: *mut c_void) -> u32;
         fn GetFileInformationByHandle(
             h_file: *mut c_void,
@@ -2689,8 +2696,8 @@ mod native {
             Err(e) if e.kind() == io::ErrorKind::NotFound => false,
             Err(e) => return Err(e),
         };
-        let file = if create_new && !read && write && !append {
-            create_private_file_new_windows(path)?
+        let (file, created_now) = if create_new && !read && write && !append {
+            (create_private_file_new_windows(path)?, true)
         } else {
             let access_mode = match (read, write, append) {
                 (true, false, false) => GENERIC_READ,
@@ -2705,19 +2712,56 @@ mod native {
                     ));
                 }
             };
-            let mut opts = OpenOptions::new();
-            opts.read(read)
-                .write(write)
-                .create(create)
-                .create_new(create_new)
-                .append(append)
-                .access_mode(access_mode)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-            opts.open(path)?
+            let disposition = if create_new {
+                CREATE_NEW
+            } else if create {
+                OPEN_ALWAYS
+            } else {
+                OPEN_EXISTING
+            };
+            // Always supply an explicit owner-only security descriptor (`O:{TokenUser}D:P(...)`,
+            // `bInheritHandle = FALSE`) when creating files so concurrent openers on elevated
+            // Windows accounts never observe an intermediate `BUILTIN\Administrators` owner SID.
+            let sd_opt =
+                if create || create_new {
+                    Some(allocate_owner_only_sd().map_err(|err| {
+                        io::Error::new(io::ErrorKind::PermissionDenied, err.message)
+                    })?)
+                } else {
+                    None
+                };
+            let sa = sd_opt.as_ref().map(|sd| SecurityAttributes {
+                n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+                lp_security_descriptor: sd.0,
+                b_inherit_handle: 0,
+            });
+            let sa_ptr = sa
+                .as_ref()
+                .map_or(ptr::null(), |s| s as *const SecurityAttributes);
+            let wide = path_to_wide_null_checked(path)?;
+            let raw = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    access_mode,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    sa_ptr,
+                    disposition,
+                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                    ptr::null_mut(),
+                )
+            };
+            if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            let already_existed = disposition == OPEN_ALWAYS
+                && io::Error::last_os_error().raw_os_error() == Some(ERROR_ALREADY_EXISTS);
+            let created_now = create_new || (disposition == OPEN_ALWAYS && !already_existed);
+            // SAFETY: `raw` is a newly opened valid file handle owned solely by this caller.
+            (unsafe { File::from_raw_handle(raw) }, created_now)
         };
         let inspected = inspect_file_handle_identity(&file)
             .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
-        if (!existed || create_new) && (write || append) {
+        if (!existed || created_now || create_new) && (write || append) {
             let protect_res = apply_owner_only_dacl(path)
                 .and_then(|()| verify_owner_only_path(path, "security"))
                 .and_then(|()| {
@@ -3045,6 +3089,50 @@ mod native {
         String::from_utf16(slice).ok()
     }
 
+    /// Temporarily clear `HANDLE_FLAG_INHERIT` on this process's standard input/output/error
+    /// handles while executing `f` (e.g. spawning a detached background daemon).
+    ///
+    /// On Windows, `std::process::Command::spawn` calls `CreateProcessW(..., bInheritHandles = TRUE)`
+    /// without `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`; if our own stdout/stderr are inheritable pipes
+    /// created by a caller capturing our output (`Command::output()`, PowerShell `$out = & ...`),
+    /// a long-lived detached child would otherwise inherit those pipe write-ends and hang the caller
+    /// forever waiting for EOF even when the child redirects its own stdio to `NUL`/log files.
+    pub fn with_non_inheritable_stdio_handles_windows<R>(f: impl FnOnce() -> R) -> R {
+        static STDIO_INHERIT_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+        let _lock = STDIO_INHERIT_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        struct RestoreGuard(Vec<*mut c_void>);
+        impl Drop for RestoreGuard {
+            fn drop(&mut self) {
+                for &h in &self.0 {
+                    unsafe {
+                        let _ = SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+                    }
+                }
+            }
+        }
+
+        let mut cleared = Vec::with_capacity(3);
+        for std_id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            let h = unsafe { GetStdHandle(std_id) };
+            if h.is_null() || h == INVALID_HANDLE_VALUE {
+                continue;
+            }
+            let mut flags: u32 = 0;
+            if unsafe { GetHandleInformation(h, &raw mut flags) } != 0
+                && (flags & HANDLE_FLAG_INHERIT) != 0
+                && unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0) } != 0
+            {
+                cleared.push(h);
+            }
+        }
+        let _restore = RestoreGuard(cleared);
+        f()
+    }
+
     /// Return `true` iff standard input is attached to an interactive Windows console.
     pub fn stdin_is_console_tty() -> bool {
         let h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
@@ -3090,7 +3178,8 @@ pub use native::{
     query_process_user_sid, read_existing_private_file_bounded_windows,
     replace_file_atomic_windows, stdin_is_console_tty, verify_existing_private_dir_windows,
     verify_owner_only_file_handle_windows, verify_owner_only_path,
-    verify_private_regular_file_windows, write_private_file_exclusive_windows,
+    verify_private_regular_file_windows, with_non_inheritable_stdio_handles_windows,
+    write_private_file_exclusive_windows,
 };
 
 #[cfg(windows)]

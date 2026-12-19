@@ -859,7 +859,9 @@ pub(crate) fn live_child_incarnation_matches(
         }
     } else {
         live_child.identity_verified
-            && live_child.incarnation.as_ref() == Some(child_incarnation)
+            && live_child.incarnation.as_ref().is_some_and(|inc| {
+                inc.kind == child_incarnation.kind && inc.value == child_incarnation.value
+            })
             && child_inst_live.incarnation_kind == child_incarnation.kind
             && child_inst_live.incarnation_value == child_incarnation.value
     }
@@ -1762,4 +1764,77 @@ fn replay_steer_outcome(
         .with_host(host_kind.as_str())
         .with_operation_id(operation_id),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_child_incarnation_matches_ignores_source_label_for_store_reconstructed_incarnation() {
+        let inst = InstanceRecord {
+            instance_id: "inst-hc-1".into(),
+            session_id: "sess-hc-1".into(),
+            pane_id: "t2".into(),
+            kind: "codex".into(),
+            incarnation_kind: "process".into(),
+            incarnation_value: "12345:999999".into(),
+            current_name: Some("api-hc".into()),
+            first_seen_at: 1,
+            last_seen_at: 1,
+            ended_at: None,
+        };
+        let store_inc = Incarnation {
+            kind: inst.incarnation_kind.clone(),
+            value: inst.incarnation_value.clone(),
+            source: "store".into(),
+        };
+        let live_agent = HostAgent {
+            pane_id: "t2".into(),
+            name: Some("api-hc".into()),
+            kind: "codex".into(),
+            status: "idle".into(),
+            incarnation: Some(Incarnation {
+                kind: "process".into(),
+                value: "12345:999999".into(),
+                source: "hc:foreground_pid".into(),
+            }),
+            listed: true,
+            identity_verified: true,
+            delivery_eligible: true,
+            raw: Value::Null,
+        };
+        assert!(
+            live_child_incarnation_matches(HostKind::Hc, &live_agent, "codex", &store_inc, &inst),
+            "identical (kind, value) must match across 'store' vs 'hc:foreground_pid' source labels"
+        );
+
+        let mut wrong_val = live_agent.clone();
+        wrong_val.incarnation = Some(Incarnation {
+            kind: "process".into(),
+            value: "12345:888888".into(),
+            source: "hc:foreground_pid".into(),
+        });
+        assert!(!live_child_incarnation_matches(
+            HostKind::Hc,
+            &wrong_val,
+            "codex",
+            &store_inc,
+            &inst
+        ));
+
+        let mut wrong_kind = live_agent;
+        wrong_kind.incarnation = Some(Incarnation {
+            kind: "terminal".into(),
+            value: "12345:999999".into(),
+            source: "hc:terminal_pid_created".into(),
+        });
+        assert!(!live_child_incarnation_matches(
+            HostKind::Hc,
+            &wrong_kind,
+            "codex",
+            &store_inc,
+            &inst
+        ));
+    }
 }

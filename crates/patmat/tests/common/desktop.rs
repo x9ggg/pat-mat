@@ -930,15 +930,15 @@ pub fn f4_wrong_peer_chains(valid_chain: &VerifiedChain) -> Vec<(&'static str, V
         cases.push((label, c));
     }
 
-    // Swapped code identity at the EXACT trusted canonical path (CDHash mismatch).
-    let mut swapped_cdhash = valid_chain.clone();
-    swapped_cdhash.peer.signature.cdhash =
-        Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string());
-    cases.push(("peer_swapped_cdhash", swapped_cdhash));
-
-    // Missing CDHash at the exact trusted canonical path (must fail on macOS where CDHash is bound).
+    // Swapped / missing CDHash and invalid code signature at the EXACT trusted canonical path
+    // (must fail on macOS where Mach-O CDHash is bound).
     #[cfg(target_os = "macos")]
     {
+        let mut swapped_cdhash = valid_chain.clone();
+        swapped_cdhash.peer.signature.cdhash =
+            Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string());
+        cases.push(("peer_swapped_cdhash", swapped_cdhash));
+
         let mut missing_cdhash = valid_chain.clone();
         missing_cdhash.peer.signature.cdhash = None;
         cases.push(("peer_missing_cdhash", missing_cdhash));
@@ -1095,24 +1095,47 @@ pub fn assert_f4_wrong_peers_rejected(
         "F4 {client_id}: valid peer + chain must expose 3 tools"
     );
 
-    let mut swapped_cdhash = valid_chain.clone();
-    swapped_cdhash.peer.signature.cdhash =
-        Some("ffffffffffffffffffffffffffffffffffffffff".to_string());
-    sb.set_mock_chain(client_id, &swapped_cdhash);
+    #[cfg(target_os = "macos")]
+    {
+        let mut swapped_cdhash = valid_chain.clone();
+        swapped_cdhash.peer.signature.cdhash =
+            Some("ffffffffffffffffffffffffffffffffffffffff".to_string());
+        sb.set_mock_chain(client_id, &swapped_cdhash);
+        assert_eq!(
+            open_mcp.tools_list(11)["result"]["tools"],
+            json!([]),
+            "F4 {client_id}: live peer CDHash swap must immediately drop tools/list to []"
+        );
+        let live_denied = open_mcp.call_tool(
+            12,
+            "ask_agent",
+            json!({ "to": "herdr/beta/qa@w1:p3", "body": "F4 live peer drift (cdhash)" }),
+            None,
+        );
+        assert_eq!(live_denied["result"]["isError"], true);
+        assert_eq!(
+            live_denied["result"]["structuredContent"]["error"]["code"],
+            "auth_denied"
+        );
+    }
+
+    let mut shell_peer = valid_chain.clone();
+    shell_peer.peer.canonical_executable = PathBuf::from("/bin/sh");
+    sb.set_mock_chain(client_id, &shell_peer);
     assert_eq!(
-        open_mcp.tools_list(11)["result"]["tools"],
+        open_mcp.tools_list(13)["result"]["tools"],
         json!([]),
-        "F4 {client_id}: live peer CDHash swap must immediately drop tools/list to []"
+        "F4 {client_id}: live peer drift to /bin/sh must immediately drop tools/list to []"
     );
-    let live_denied = open_mcp.call_tool(
-        12,
+    let live_shell_denied = open_mcp.call_tool(
+        14,
         "ask_agent",
-        json!({ "to": "herdr/beta/qa@w1:p3", "body": "F4 live peer drift" }),
+        json!({ "to": "herdr/beta/qa@w1:p3", "body": "F4 live peer drift (shell)" }),
         None,
     );
-    assert_eq!(live_denied["result"]["isError"], true);
+    assert_eq!(live_shell_denied["result"]["isError"], true);
     assert_eq!(
-        live_denied["result"]["structuredContent"]["error"]["code"],
+        live_shell_denied["result"]["structuredContent"]["error"]["code"],
         "auth_denied"
     );
     open_mcp.close_and_wait();

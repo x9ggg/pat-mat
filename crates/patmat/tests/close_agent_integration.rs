@@ -889,17 +889,67 @@ esac
         );
     }
 
-    fn set_herdr_status(&self, pane: &str, status: &str) {
-        let p = self.mock_state.join("agents.json");
-        let mut doc: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
-        for a in doc["result"]["agents"].as_array_mut().unwrap() {
-            if a["pane_id"] == pane {
-                a["agent_status"] = Value::String(status.to_string());
-                let next = a["state_change_seq"].as_i64().unwrap_or(0) + 1;
-                a["state_change_seq"] = json!(next);
+    /// Mutate mock `agents.json` or `terminals.json` under the same `mkdir` lock (`agents.lock` /
+    /// `terminals.lock`) and atomic temp-file rename protocol used by the mock `herdr`/`hc` scripts
+    /// so concurrent background `pane report-metadata` / `prompt` / `send` calls can never clobber
+    /// test-driven state transitions.
+    fn mutate_mock_json(&self, file_name: &str, lock_name: &str, f: impl FnOnce(&mut Value)) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+
+        let lock_dir = self.mock_state.join(lock_name);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match fs::create_dir(&lock_dir) {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out acquiring mock lock {}",
+                        lock_dir.display()
+                    );
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("failed to acquire mock lock {}: {e}", lock_dir.display()),
             }
         }
-        fs::write(&p, doc.to_string()).unwrap();
+        struct LockGuard(PathBuf);
+        impl Drop for LockGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir(&self.0);
+            }
+        }
+        let _guard = LockGuard(lock_dir);
+
+        let path = self.mock_state.join(file_name);
+        let mut doc: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        f(&mut doc);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .mock_state
+            .join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+        fs::write(&tmp, doc.to_string()).unwrap();
+        fs::rename(&tmp, &path).unwrap();
+    }
+
+    fn mutate_herdr_agents(&self, f: impl FnOnce(&mut Value)) {
+        self.mutate_mock_json("agents.json", "agents.lock", f);
+    }
+
+    fn mutate_hc_terminals(&self, f: impl FnOnce(&mut Value)) {
+        self.mutate_mock_json("terminals.json", "terminals.lock", f);
+    }
+
+    fn set_herdr_status(&self, pane: &str, status: &str) {
+        self.mutate_herdr_agents(|doc| {
+            for a in doc["result"]["agents"].as_array_mut().unwrap() {
+                if a["pane_id"] == pane {
+                    a["agent_status"] = Value::String(status.to_string());
+                    let next = a["state_change_seq"].as_i64().unwrap_or(0) + 1;
+                    a["state_change_seq"] = json!(next);
+                }
+            }
+        });
     }
 
     fn set_herdr_screen(&self, pane: &str, screen: &str) {
@@ -911,13 +961,12 @@ esac
     }
 
     fn remove_herdr_agent(&self, pane: &str) {
-        let p = self.mock_state.join("agents.json");
-        let mut doc: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
-        doc["result"]["agents"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|a| a["pane_id"] != pane);
-        fs::write(&p, doc.to_string()).unwrap();
+        self.mutate_herdr_agents(|doc| {
+            doc["result"]["agents"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|a| a["pane_id"] != pane);
+        });
     }
 
     fn add_or_replace_herdr_agent(
@@ -928,41 +977,39 @@ esac
         terminal_id: &str,
         status: &str,
     ) {
-        let p = self.mock_state.join("agents.json");
-        let mut doc: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
-        let arr = doc["result"]["agents"].as_array_mut().unwrap();
-        arr.retain(|a| a["pane_id"] != pane);
-        arr.push(json!({
-            "pane_id": pane,
-            "name": name,
-            "agent": "claude",
-            "agent_status": status,
-            "cwd": format!("/tmp/proj-{name}"),
-            "tab_id": format!("tab-{pane}"),
-            "terminal_id": terminal_id,
-            "state_change_seq": 1,
-            "agent_session": {
+        self.mutate_herdr_agents(|doc| {
+            let arr = doc["result"]["agents"].as_array_mut().unwrap();
+            arr.retain(|a| a["pane_id"] != pane);
+            arr.push(json!({
+                "pane_id": pane,
+                "name": name,
                 "agent": "claude",
-                "source": "herdr:claude",
-                "kind": "id",
-                "value": session_val
-            },
-            "tokens": {"name": name, "short": name, "role": "worker"}
-        }));
-        fs::write(&p, doc.to_string()).unwrap();
+                "agent_status": status,
+                "cwd": format!("/tmp/proj-{name}"),
+                "tab_id": format!("tab-{pane}"),
+                "terminal_id": terminal_id,
+                "state_change_seq": 1,
+                "agent_session": {
+                    "agent": "claude",
+                    "source": "herdr:claude",
+                    "kind": "id",
+                    "value": session_val
+                },
+                "tokens": {"name": name, "short": name, "role": "worker"}
+            }));
+        });
     }
 
     fn set_hc_status(&self, addr: &str, status: &str) {
-        let p = self.mock_state.join("terminals.json");
-        let mut doc: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
-        for t in doc["result"]["terminals"].as_array_mut().unwrap() {
-            if t["address"] == addr {
-                t["status"]["state"] = Value::String(status.to_string());
-                let next = t["turn"].as_i64().unwrap_or(0) + 1;
-                t["turn"] = json!(next);
+        self.mutate_hc_terminals(|doc| {
+            for t in doc["result"]["terminals"].as_array_mut().unwrap() {
+                if t["address"] == addr {
+                    t["status"]["state"] = Value::String(status.to_string());
+                    let next = t["turn"].as_i64().unwrap_or(0) + 1;
+                    t["turn"] = json!(next);
+                }
             }
-        }
-        fs::write(&p, doc.to_string()).unwrap();
+        });
     }
 
     fn set_hc_screen(&self, addr: &str, screen: &str) {
@@ -970,29 +1017,27 @@ esac
     }
 
     fn set_hc_foreground_shell(&self, addr: &str, fg_name: &str, include_status: bool) {
-        let p = self.mock_state.join("terminals.json");
-        let mut doc: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
-        for t in doc["result"]["terminals"].as_array_mut().unwrap() {
-            if t["address"] == addr {
-                t["foreground"]["name"] = json!(fg_name);
-                if include_status {
-                    t["status"] = json!({"app": "claude", "state": "idle"});
-                } else {
-                    t["status"] = Value::Null;
+        self.mutate_hc_terminals(|doc| {
+            for t in doc["result"]["terminals"].as_array_mut().unwrap() {
+                if t["address"] == addr {
+                    t["foreground"]["name"] = json!(fg_name);
+                    if include_status {
+                        t["status"] = json!({"app": "claude", "state": "idle"});
+                    } else {
+                        t["status"] = Value::Null;
+                    }
                 }
             }
-        }
-        fs::write(&p, doc.to_string()).unwrap();
+        });
     }
 
     fn remove_hc_terminal(&self, addr: &str) {
-        let p = self.mock_state.join("terminals.json");
-        let mut doc: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
-        doc["result"]["terminals"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|t| t["address"] != addr);
-        fs::write(&p, doc.to_string()).unwrap();
+        self.mutate_hc_terminals(|doc| {
+            doc["result"]["terminals"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|t| t["address"] != addr);
+        });
     }
 
     fn log_lines(&self, filename: &str) -> Vec<String> {
@@ -2921,19 +2966,14 @@ fn fix06_parent_verified_unverified_verified_zero_host_closes() {
     //     `hc` unverified (`identity_verified == false`):
     //    - `herdr`: clear `agent_session` on `w1:p1` (keeping `terminal_id`).
     //    - `hc`: clear `pid` / `created_ms` on `t1` while keeping `state: "live"`, `reported: true`, `claude`.
-    let orig_herdr_agents = fs::read_to_string(sb.mock_state.join("agents.json")).unwrap();
-    let orig_hc_terms = fs::read_to_string(sb.mock_state.join("terminals.json")).unwrap();
-    {
-        let mut doc: Value = serde_json::from_str(&orig_herdr_agents).unwrap();
+    sb.mutate_herdr_agents(|doc| {
         for a in doc["result"]["agents"].as_array_mut().unwrap() {
             if a["pane_id"] == "w1:p1" {
                 a["agent_session"] = Value::Null;
             }
         }
-        fs::write(sb.mock_state.join("agents.json"), doc.to_string()).unwrap();
-    }
-    {
-        let mut doc: Value = serde_json::from_str(&orig_hc_terms).unwrap();
+    });
+    sb.mutate_hc_terminals(|doc| {
         for t in doc["result"]["terminals"].as_array_mut().unwrap() {
             if t["address"] == "t1" {
                 t["pid"] = Value::Null;
@@ -2942,8 +2982,7 @@ fn fix06_parent_verified_unverified_verified_zero_host_closes() {
                 t["foreground"]["pid"] = Value::Null;
             }
         }
-        fs::write(sb.mock_state.join("terminals.json"), doc.to_string()).unwrap();
-    }
+    });
 
     // Let background parent-exit monitor poll multiple cycles AND run `manage who` reconciliation:
     // ZERO host closes are allowed while parent identity is transiently degraded/unverified!
@@ -2959,18 +2998,14 @@ fn fix06_parent_verified_unverified_verified_zero_host_closes() {
     );
 
     // 2b. Now also clear `terminal_id` on `w1:p1` so `herdr` reports `listed == true, identity_verified == false`:
-    {
-        let mut doc: Value =
-            serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
-                .unwrap();
+    sb.mutate_herdr_agents(|doc| {
         for a in doc["result"]["agents"].as_array_mut().unwrap() {
             if a["pane_id"] == "w1:p1" {
                 a["agent_session"] = Value::Null;
                 a["terminal_id"] = Value::Null;
             }
         }
-        fs::write(sb.mock_state.join("agents.json"), doc.to_string()).unwrap();
-    }
+    });
     thread::sleep(Duration::from_millis(260));
     let who_unv = sb.run_manage(&["manage", "who", "--json"], None);
     assert!(who_unv.status.success());
@@ -2990,10 +3025,7 @@ fn fix06_parent_verified_unverified_verified_zero_host_closes() {
     );
 
     // 3. Recover BOTH parents back to verified (`verified -> unverified -> verified`).
-    {
-        let mut doc: Value =
-            serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
-                .unwrap();
+    sb.mutate_herdr_agents(|doc| {
         for a in doc["result"]["agents"].as_array_mut().unwrap() {
             if a["pane_id"] == "w1:p1" {
                 a["terminal_id"] = json!("term_lead_1");
@@ -3005,13 +3037,8 @@ fn fix06_parent_verified_unverified_verified_zero_host_closes() {
                 });
             }
         }
-        fs::write(sb.mock_state.join("agents.json"), doc.to_string()).unwrap();
-    }
-    {
-        let mut doc: Value = serde_json::from_str(
-            &fs::read_to_string(sb.mock_state.join("terminals.json")).unwrap(),
-        )
-        .unwrap();
+    });
+    sb.mutate_hc_terminals(|doc| {
         for t in doc["result"]["terminals"].as_array_mut().unwrap() {
             if t["address"] == "t1" {
                 t["pid"] = json!(4001);
@@ -3020,8 +3047,7 @@ fn fix06_parent_verified_unverified_verified_zero_host_closes() {
                 t["foreground"]["pid"] = json!(4001);
             }
         }
-        fs::write(sb.mock_state.join("terminals.json"), doc.to_string()).unwrap();
-    }
+    });
 
     thread::sleep(Duration::from_millis(260));
     assert_eq!(sb.log_lines("herdr_closes.log").len(), 0);

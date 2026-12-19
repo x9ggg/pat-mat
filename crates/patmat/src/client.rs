@@ -1547,7 +1547,12 @@ fn spawn_detached_daemon(
     #[cfg(windows)]
     cmd.creation_flags(patmat::sys_windows::DETACHED_DAEMON_CREATION_FLAGS);
 
-    cmd.spawn().map_err(|e| {
+    #[cfg(windows)]
+    let spawn_res = patmat::sys_windows::with_non_inheritable_stdio_handles_windows(|| cmd.spawn());
+    #[cfg(not(windows))]
+    let spawn_res = cmd.spawn();
+
+    spawn_res.map_err(|e| {
         PatmatError::new(
             ErrorCode::DaemonUnavailable,
             format!("failed to start patmat daemon: {e}"),
