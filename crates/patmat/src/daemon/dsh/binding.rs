@@ -49,6 +49,7 @@ pub fn normalize_endpoint(raw: &str) -> String {
     if let Ok(canon) = std::fs::canonicalize(trimmed) {
         return canon.to_string_lossy().into_owned();
     }
+    #[cfg(target_os = "macos")]
     if let Some(rest) = trimmed.strip_prefix("/tmp/") {
         return format!("/private/tmp/{rest}");
     }
@@ -860,5 +861,18 @@ mod tests {
         assert!(
             verify_caller_provenance(&binding, &own_claims, Some(my_pid), ClientKind::Mcp).is_ok()
         );
+    }
+
+    #[test]
+    fn normalize_endpoint_only_rewrites_tmp_to_private_tmp_on_macos() {
+        let missing = "/tmp/patmat-nonexistent-endpoint-check-987654321.sock";
+        let norm = normalize_endpoint(missing);
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            norm,
+            "/private/tmp/patmat-nonexistent-endpoint-check-987654321.sock"
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(norm, missing);
     }
 }

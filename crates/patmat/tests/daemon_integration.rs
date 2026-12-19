@@ -505,30 +505,35 @@ fn detached_daemon_closes_inherited_pipe_fds_so_caller_reaches_eof() {
     )
     .unwrap();
 
-    // Create a pipe whose write-end does NOT have FD_CLOEXEC set, simulating a shell or
-    // multi-threaded caller leaking an extra FD >= 3 into `patmat-rs who`, which then
-    // auto-starts the detached `patmat-rs daemon run` process.
+    // Create a pipe with FD_CLOEXEC set in the parent test process so sibling parallel test
+    // threads spawning child processes can NEVER inherit `write_fd` and hold it open. Then clear
+    // FD_CLOEXEC on `write_fd` strictly inside our child's `pre_exec` right before `exec`,
+    // simulating a caller leaking an extra FD >= 3 into `patmat-rs who`, which then auto-starts
+    // the detached `patmat-rs daemon run` process.
     let mut fds = [0 as libc::c_int; 2];
     assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
     let read_fd = fds[0];
     let write_fd = fds[1];
-    // Explicitly ensure write_fd is NOT FD_CLOEXEC so the child inherits it across exec.
     unsafe {
-        let flags = libc::fcntl(write_fd, libc::F_GETFD);
-        assert!(flags >= 0);
-        assert_eq!(
-            libc::fcntl(write_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC),
-            0
-        );
+        for fd in [read_fd, write_fd] {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            assert!(flags >= 0);
+            assert_eq!(libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC), 0);
+        }
     }
 
     let mut cmd = sb.cmd(&["who", "--json"]);
     cmd.env("HERDR_ENV", "1").env("HERDR_PANE_ID", "w1:p1");
     unsafe {
         cmd.pre_exec(move || {
-            // Child closes only the read end; it inherits write_fd (>= 3) across exec and
+            // Child closes only the read end and clears FD_CLOEXEC on write_fd strictly inside
+            // this forked child so ONLY `patmat-rs who` inherits write_fd (>= 3) across exec and
             // passes it through to `spawn_detached_daemon`.
             libc::close(read_fd);
+            let flags = libc::fcntl(write_fd, libc::F_GETFD);
+            if flags < 0 || libc::fcntl(write_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
             Ok(())
         });
     }

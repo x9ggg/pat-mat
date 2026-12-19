@@ -1151,86 +1151,109 @@ mod native {
                 .pending
                 .lock()
                 .map_err(|_| io::Error::other("Windows IPC listener mutex poisoned"))?;
-            if guard.is_none() {
-                *guard = Some(create_pending_pipe_instance(&self.config, false)?);
-            }
-            let already_connected = guard
-                .as_ref()
-                .expect("pending armed above")
-                .already_connected;
 
-            if !already_connected {
-                let wait_ms = if self.nonblocking.load(Ordering::SeqCst) {
-                    0
-                } else {
-                    INFINITE
-                };
-                let wr = {
-                    let pending = guard.as_ref().expect("pending armed above");
-                    unsafe { WaitForSingleObject(pending.connect_event.0, wait_ms) }
-                };
-                if wr == WAIT_TIMEOUT {
-                    return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            // Retry transiently aborted pending ConnectNamedPipe operations (e.g., Windows
+            // automatically cancels pending overlapped I/O with `ERROR_OPERATION_ABORTED (995)`
+            // when the thread that previously armed `next_pending` exits, or if a connecting
+            // peer disconnects before `accept()` completes).
+            for attempt in 0..3 {
+                if guard.is_none() {
+                    *guard = Some(create_pending_pipe_instance(&self.config, false)?);
                 }
-                if wr != WAIT_OBJECT_0 {
-                    let err = io::Error::last_os_error();
-                    if let Some(mut broken) = guard.take() {
-                        broken.cancel_and_wait();
-                    }
-                    if let Ok(next_pending) = create_pending_pipe_instance(&self.config, false) {
-                        *guard = Some(next_pending);
-                    }
-                    return Err(err);
-                }
-                let ov_ok = {
-                    let pending = guard.as_mut().expect("pending armed above");
-                    let mut ignored: u32 = 0;
-                    unsafe {
-                        GetOverlappedResult(
-                            pending.handle.0,
-                            pending.overlapped.as_mut() as *mut Overlapped,
-                            &raw mut ignored,
-                            0,
-                        )
-                    }
-                };
-                if ov_ok == 0 {
-                    let err = io::Error::last_os_error();
-                    // Clear the broken pipe instance so subsequent accept() calls recover cleanly
-                    // instead of looping forever on the same signaled event.
-                    if let Some(mut broken) = guard.take() {
-                        broken.cancel_and_wait();
-                    }
-                    if let Ok(next_pending) = create_pending_pipe_instance(&self.config, false) {
-                        *guard = Some(next_pending);
-                    }
-                    return Err(err);
-                }
-            }
+                let already_connected = guard
+                    .as_ref()
+                    .expect("pending armed above")
+                    .already_connected;
 
-            let PendingPipeInstance {
-                handle,
-                connect_event,
-                overlapped,
-                ..
-            } = guard.take().expect("pending checked above");
-            drop(overlapped);
-            drop(connect_event);
-            // Arm the next listener instance immediately so concurrent clients never hit ENOENT.
-            let next_pending = create_pending_pipe_instance(&self.config, false)?;
-            *guard = Some(next_pending);
+                if !already_connected {
+                    let wait_ms = if self.nonblocking.load(Ordering::SeqCst) {
+                        0
+                    } else {
+                        INFINITE
+                    };
+                    let wr = {
+                        let pending = guard.as_ref().expect("pending armed above");
+                        unsafe { WaitForSingleObject(pending.connect_event.0, wait_ms) }
+                    };
+                    if wr == WAIT_TIMEOUT {
+                        return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                    }
+                    if wr != WAIT_OBJECT_0 {
+                        let err = io::Error::last_os_error();
+                        // Arm the replacement pipe instance BEFORE dropping the broken one so
+                        // the Named Pipe server never transiently drops to zero instances.
+                        let next = create_pending_pipe_instance(&self.config, false).ok();
+                        if let Some(mut broken) = guard.take() {
+                            broken.cancel_and_wait();
+                        }
+                        *guard = next;
+                        return Err(err);
+                    }
+                    let ov_ok = {
+                        let pending = guard.as_mut().expect("pending armed above");
+                        let mut ignored: u32 = 0;
+                        unsafe {
+                            GetOverlappedResult(
+                                pending.handle.0,
+                                pending.overlapped.as_mut() as *mut Overlapped,
+                                &raw mut ignored,
+                                0,
+                            )
+                        }
+                    };
+                    if ov_ok == 0 {
+                        let err = io::Error::last_os_error();
+                        let raw_code = err.raw_os_error();
+                        // Arm the replacement pipe instance BEFORE dropping the aborted/broken
+                        // one so concurrent clients never hit spurious ERROR_FILE_NOT_FOUND.
+                        let next_res = create_pending_pipe_instance(&self.config, false);
+                        if let Some(mut broken) = guard.take() {
+                            broken.cancel_and_wait();
+                        }
+                        if let Ok(next_pending) = next_res {
+                            *guard = Some(next_pending);
+                            let retryable = matches!(
+                                raw_code,
+                                Some(WIN32_ERROR_OPERATION_ABORTED)
+                                    | Some(WIN32_ERROR_NO_DATA)
+                                    | Some(WIN32_ERROR_PIPE_NOT_CONNECTED)
+                            );
+                            if retryable && attempt < 2 {
+                                continue;
+                            }
+                        }
+                        return Err(err);
+                    }
+                }
 
-            let stream = WindowsIpcStream {
-                inner: Arc::new(PipeInner {
+                let PendingPipeInstance {
                     handle,
-                    is_server: true,
-                    config: self.config.clone(),
-                    read_timeout_ms: AtomicU64::new(0),
-                    write_timeout_ms: AtomicU64::new(0),
-                    shutdown: AtomicBool::new(false),
-                }),
-            };
-            Ok((stream, ()))
+                    connect_event,
+                    overlapped,
+                    ..
+                } = guard.take().expect("pending checked above");
+                drop(overlapped);
+                drop(connect_event);
+                // Arm the next listener instance immediately so concurrent clients never hit ENOENT.
+                let next_pending = create_pending_pipe_instance(&self.config, false)?;
+                *guard = Some(next_pending);
+
+                let stream = WindowsIpcStream {
+                    inner: Arc::new(PipeInner {
+                        handle,
+                        is_server: true,
+                        config: self.config.clone(),
+                        read_timeout_ms: AtomicU64::new(0),
+                        write_timeout_ms: AtomicU64::new(0),
+                        shutdown: AtomicBool::new(false),
+                    }),
+                };
+                return Ok((stream, ()));
+            }
+
+            Err(io::Error::other(
+                "Windows Named Pipe accept exhausted transient re-arm retries",
+            ))
         }
     }
 
