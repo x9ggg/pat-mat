@@ -450,7 +450,7 @@ mod tests {
     use crate::desktop::registration::validate_registration_plan;
 
     fn chatgpt_app() -> PathBuf {
-        PathBuf::from("/Applications/ChatGPT.app")
+        crate::desktop::test_abs_path("/Applications/ChatGPT.app")
     }
 
     fn valid_chatgpt_bundle() -> InspectedBundle {
@@ -475,7 +475,7 @@ mod tests {
 
     fn test_trusted_peer() -> TrustedPatmatIdentity {
         TrustedPatmatIdentity {
-            canonical_executable: PathBuf::from("/Users/test/.local/bin/patmat-rs"),
+            canonical_executable: crate::desktop::test_abs_path("/Users/test/.local/bin/patmat-rs"),
             code_cdhash: Some(TEST_PEER_CDHASH.to_string()),
         }
     }
@@ -485,7 +485,7 @@ mod tests {
             pid: 3000,
             ppid,
             start_time_us: 3_000_000,
-            canonical_executable: PathBuf::from("/Users/test/.local/bin/patmat-rs"),
+            canonical_executable: crate::desktop::test_abs_path("/Users/test/.local/bin/patmat-rs"),
             in_paired_bundle: false,
             signature: VerifiedCodeSignature {
                 valid: true,
@@ -652,8 +652,8 @@ mod tests {
         assert_eq!(chain_policy.allowed_chains.len(), 1);
         assert_eq!(chain_policy.allowed_chains[0].hops.len(), 2);
 
-        let exe = Path::new("/Users/example/pat-mat/target/release/patmat-rs");
-        let plan = PROFILE.registration(exe);
+        let exe = crate::desktop::test_abs_path("/Users/example/pat-mat/target/release/patmat-rs");
+        let plan = PROFILE.registration(&exe);
         validate_registration_plan(&plan).unwrap();
         assert_eq!(plan.format, RegistrationFormat::TomlMcpServers);
         assert_eq!(
@@ -858,7 +858,7 @@ mod tests {
                     pid: 2002,
                     ppid: 2001,
                     start_time_us: 2_300_000,
-                    canonical_executable: PathBuf::from("/bin/zsh"),
+                    canonical_executable: crate::desktop::test_abs_path("/bin/zsh"),
                     in_paired_bundle: false,
                     signature: VerifiedCodeSignature {
                         valid: true,
@@ -902,7 +902,7 @@ mod tests {
                 pid: 2000,
                 ppid: 1000,
                 start_time_us: 2_000_000,
-                canonical_executable: PathBuf::from(
+                canonical_executable: crate::desktop::test_abs_path(
                     "/opt/homebrew/lib/node_modules/@openai/codex/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex",
                 ),
                 in_paired_bundle: false,
@@ -926,7 +926,7 @@ mod tests {
 
         // 12. F4: Valid 2-hop ancestor chain with wrong peer executable or swapped CDHash fails.
         let mut wrong_peer = valid_two_hop_codex_chain("159.0.8154.59");
-        wrong_peer.peer.canonical_executable = PathBuf::from("/usr/bin/python3");
+        wrong_peer.peer.canonical_executable = crate::desktop::test_abs_path("/usr/bin/python3");
         assert!(evaluate_origin_with_invariants(&PROFILE, &record, &wrong_peer, &trusted).is_err());
 
         let mut swapped_peer_cdhash = valid_two_hop_codex_chain("159.0.8154.59");
@@ -1007,18 +1007,21 @@ env_vars = ["HERDR_ENV", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "HC_TERMINAL_ID",
 command = "/usr/local/bin/node_repl"
 args = []
 "#;
-        let exe = Path::new("/Users/example/pat-mat/target/release/patmat-rs");
-        let merged = merge_codex_toml_management_entry(initial, exe).unwrap();
+        let exe = crate::desktop::test_abs_path("/Users/example/pat-mat/target/release/patmat-rs");
+        let exe_str = exe.to_string_lossy();
+        let merged = merge_codex_toml_management_entry(initial, &exe).unwrap();
         assert!(merged.contains("# User Codex config"));
         assert!(merged.contains("model = \"gpt-5\""));
         assert!(merged.contains("[mcp_servers.patmat]\ncommand = \"/Users/example/.local/bin/patmat\"\nargs = [\"mcp\"]\nenv_vars = ["));
         assert!(merged.contains("[mcp_servers.node_repl]"));
-        assert!(merged.contains("[mcp_servers.patmat-manage]\ncommand = \"/Users/example/pat-mat/target/release/patmat-rs\"\nargs = [\"mcp\", \"--manage\", \"--client\", \"codex-desktop\"]"));
+        assert!(merged.contains(&format!(
+            "[mcp_servers.patmat-manage]\ncommand = \"{exe_str}\"\nargs = [\"mcp\", \"--manage\", \"--client\", \"codex-desktop\"]"
+        )));
         assert!(!merged.to_ascii_lowercase().contains("token"));
         assert!(!merged.to_ascii_lowercase().contains("credential"));
 
         // Idempotent re-merge must not duplicate `[mcp_servers.patmat-manage]`.
-        let merged_twice = merge_codex_toml_management_entry(&merged, exe).unwrap();
+        let merged_twice = merge_codex_toml_management_entry(&merged, &exe).unwrap();
         assert_eq!(
             merged_twice.matches("[mcp_servers.patmat-manage]").count(),
             1
@@ -1033,9 +1036,9 @@ args = []
 
         // Conflicting inline key or subtable fails loudly instead of silently clobbering.
         let conflict = "[mcp_servers]\npatmat-manage = { command = \"/bin/echo\" }\n";
-        assert!(merge_codex_toml_management_entry(conflict, exe).is_err());
+        assert!(merge_codex_toml_management_entry(conflict, &exe).is_err());
 
         let subtable_conflict = "[mcp_servers.patmat-manage.env]\nFOO = \"bar\"\n";
-        assert!(merge_codex_toml_management_entry(subtable_conflict, exe).is_err());
+        assert!(merge_codex_toml_management_entry(subtable_conflict, &exe).is_err());
     }
 }

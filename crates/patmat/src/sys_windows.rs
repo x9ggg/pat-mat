@@ -142,6 +142,19 @@ pub fn build_owner_only_sddl(user_sid: &str) -> Result<String, String> {
     Ok(format!("D:P(A;;GA;;;{user_sid})(A;;GA;;;SY)"))
 }
 
+/// Build a full self-relative owner-and-DACL SDDL string
+/// (`O:{user_sid}D:P(A;;GA;;;{user_sid})(A;;GA;;;SY)`) that explicitly binds the object owner to
+/// `TokenUser` (`user_sid`) alongside the protected owner-only DACL.
+///
+/// Explicit `O:{user_sid}` is required for elevated Windows Administrator tokens whose default
+/// `TokenOwner` is `BUILTIN\Administrators` (`S-1-5-32-544`) rather than `TokenUser`; without an
+/// explicit Owner SID, newly created NTFS objects inherit `S-1-5-32-544` as owner and fail strict
+/// `audit_owner_only_dacl` verification.
+pub fn build_owner_and_dacl_sddl(user_sid: &str) -> Result<String, String> {
+    let dacl = build_owner_only_sddl(user_sid)?;
+    Ok(format!("O:{user_sid}{dacl}"))
+}
+
 /// Simplified ACE classification used by [`audit_owner_only_dacl`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1156,6 +1169,7 @@ mod native {
     const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
     const READ_CONTROL: u32 = 0x0002_0000;
     const WRITE_DAC: u32 = 0x0004_0000;
+    const WRITE_OWNER: u32 = 0x0008_0000;
     const FILE_GENERIC_WRITE_NO_OVERWRITE: u32 = 0x0012_0114;
     const FILE_SHARE_READ: u32 = 0x0000_0001;
     const FILE_SHARE_WRITE: u32 = 0x0000_0002;
@@ -1442,6 +1456,11 @@ mod native {
             string_sd_revision: u32,
             security_descriptor: *mut *mut c_void,
             security_descriptor_size: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorOwner(
+            p_security_descriptor: *mut c_void,
+            p_owner: *mut *mut c_void,
+            lpb_owner_defaulted: *mut i32,
         ) -> i32;
         fn GetSecurityDescriptorDacl(
             p_security_descriptor: *mut c_void,
@@ -1783,11 +1802,11 @@ mod native {
         ))
     }
 
-    /// Allocate a self-relative Windows `SECURITY_DESCRIPTOR` with a protected owner-only DACL
-    /// for the current user (`D:P(A;;GA;;;{sid})(A;;GA;;;SY)`).
+    /// Allocate a self-relative Windows `SECURITY_DESCRIPTOR` with an explicit `TokenUser` Owner
+    /// SID and a protected owner-only DACL (`O:{sid}D:P(A;;GA;;;{sid})(A;;GA;;;SY)`).
     pub(crate) fn allocate_owner_only_sd() -> Result<LocalAllocBuf, PatmatError> {
         let sid = current_user_sid()?;
-        let sddl = build_owner_only_sddl(&sid)
+        let sddl = build_owner_and_dacl_sddl(&sid)
             .map_err(|msg| PatmatError::new(ErrorCode::AuthDenied, msg).with_stage("security"))?;
         let wide = to_wide_null(&sddl);
         let mut sd: *mut c_void = ptr::null_mut();
@@ -1811,15 +1830,29 @@ mod native {
         Ok(LocalAllocBuf(sd))
     }
 
-    /// Apply a protected owner-only DACL (`D:P(A;;GA;;;{user_sid})(A;;GA;;;SY)`) to a file or dir.
-    pub fn apply_owner_only_dacl(path: &Path) -> Result<(), PatmatError> {
-        let sd = allocate_owner_only_sd()?;
+    fn extract_owner_and_dacl_from_sd(
+        sd: *mut c_void,
+        path: &Path,
+        stage: &'static str,
+    ) -> Result<(*mut c_void, *mut c_void), PatmatError> {
+        let mut owner_sid: *mut c_void = ptr::null_mut();
+        let mut owner_defaulted: i32 = 0;
+        if unsafe { GetSecurityDescriptorOwner(sd, &raw mut owner_sid, &raw mut owner_defaulted) }
+            == 0
+            || owner_sid.is_null()
+        {
+            return Err(PatmatError::new(
+                ErrorCode::DaemonUnavailable,
+                format!("failed to extract owner SID for {}", path.display()),
+            )
+            .with_stage(stage));
+        }
         let mut dacl_present: i32 = 0;
         let mut dacl: *mut c_void = ptr::null_mut();
         let mut dacl_defaulted: i32 = 0;
         if unsafe {
             GetSecurityDescriptorDacl(
-                sd.0,
+                sd,
                 &raw mut dacl_present,
                 &raw mut dacl,
                 &raw mut dacl_defaulted,
@@ -1832,15 +1865,25 @@ mod native {
                 ErrorCode::DaemonUnavailable,
                 format!("failed to extract owner-only DACL for {}", path.display()),
             )
-            .with_stage("security"));
+            .with_stage(stage));
         }
+        Ok((owner_sid, dacl))
+    }
+
+    /// Apply explicit `TokenUser` ownership and a protected owner-only DACL
+    /// (`O:{user_sid}D:P(A;;GA;;;{user_sid})(A;;GA;;;SY)`) to a file or dir.
+    pub fn apply_owner_only_dacl(path: &Path) -> Result<(), PatmatError> {
+        let sd = allocate_owner_only_sd()?;
+        let (owner_sid, dacl) = extract_owner_and_dacl_from_sd(sd.0, path, "security")?;
         let wide_path = path_to_wide_null(path);
         let rc = unsafe {
             SetNamedSecurityInfoW(
                 wide_path.as_ptr(),
                 SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                ptr::null_mut(),
+                OWNER_SECURITY_INFORMATION
+                    | DACL_SECURITY_INFORMATION
+                    | PROTECTED_DACL_SECURITY_INFORMATION,
+                owner_sid,
                 ptr::null_mut(),
                 dacl,
                 ptr::null_mut(),
@@ -1865,32 +1908,15 @@ mod native {
         stage: &'static str,
     ) -> Result<(), PatmatError> {
         let sd = allocate_owner_only_sd().map_err(|e| e.with_stage(stage))?;
-        let mut dacl_present: i32 = 0;
-        let mut dacl: *mut c_void = ptr::null_mut();
-        let mut dacl_defaulted: i32 = 0;
-        if unsafe {
-            GetSecurityDescriptorDacl(
-                sd.0,
-                &raw mut dacl_present,
-                &raw mut dacl,
-                &raw mut dacl_defaulted,
-            )
-        } == 0
-            || dacl_present == 0
-            || dacl.is_null()
-        {
-            return Err(PatmatError::new(
-                ErrorCode::DaemonUnavailable,
-                format!("failed to extract owner-only DACL for {}", path.display()),
-            )
-            .with_stage(stage));
-        }
+        let (owner_sid, dacl) = extract_owner_and_dacl_from_sd(sd.0, path, stage)?;
         let rc = unsafe {
             SetSecurityInfo(
                 handle,
                 SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                ptr::null_mut(),
+                OWNER_SECURITY_INFORMATION
+                    | DACL_SECURITY_INFORMATION
+                    | PROTECTED_DACL_SECURITY_INFORMATION,
+                owner_sid,
                 ptr::null_mut(),
                 dacl,
                 ptr::null_mut(),
@@ -2147,7 +2173,7 @@ mod native {
         let raw = unsafe {
             CreateFileW(
                 wide.as_ptr(),
-                GENERIC_WRITE | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC,
+                GENERIC_WRITE | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | WRITE_OWNER,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 &raw const sa,
                 CREATE_NEW,
@@ -2235,18 +2261,20 @@ mod native {
             expected_identity: WindowsFileIdentity,
             stage: &'static str,
         ) -> Result<(), PatmatError> {
-            let handle =
-                open_dir_handle_no_reparse(path, FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC)
-                    .map_err(|err| {
-                    PatmatError::new(
-                        ErrorCode::AuthDenied,
-                        format!(
-                            "cannot open newly created directory {} for DACL protection: {err}",
-                            path.display()
-                        ),
-                    )
-                    .with_stage(stage)
-                })?;
+            let handle = open_dir_handle_no_reparse(
+                path,
+                FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+            )
+            .map_err(|err| {
+                PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "cannot open newly created directory {} for DACL protection: {err}",
+                        path.display()
+                    ),
+                )
+                .with_stage(stage)
+            })?;
             let inspected = inspect_dir_handle_raw(handle.0).map_err(|err| {
                 PatmatError::new(
                     ErrorCode::AuthDenied,
@@ -3077,10 +3105,17 @@ mod tests {
         let owner = "S-1-5-21-3623811015-3361044348-30300820-1001";
         let sddl = build_owner_only_sddl(owner).unwrap();
         assert_eq!(sddl, format!("D:P(A;;GA;;;{owner})(A;;GA;;;SY)"));
+        let full_sddl = build_owner_and_dacl_sddl(owner).unwrap();
+        assert_eq!(
+            full_sddl,
+            format!("O:{owner}D:P(A;;GA;;;{owner})(A;;GA;;;SY)")
+        );
 
         // Injection / invalid SID rejected
         assert!(build_owner_only_sddl("S-1-5-21-1)(A;;GA;;;WD").is_err());
         assert!(build_owner_only_sddl("S-1-1-0").is_err());
+        assert!(build_owner_and_dacl_sddl("S-1-5-21-1)(A;;GA;;;WD").is_err());
+        assert!(build_owner_and_dacl_sddl("S-1-1-0").is_err());
 
         // Strict owner + SYSTEM protected DACL passes
         let ok = audit_owner_only_dacl(

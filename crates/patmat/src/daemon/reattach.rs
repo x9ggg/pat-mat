@@ -307,9 +307,8 @@ mod tests {
     fn test_paths(dir: &TempDir) -> RuntimePaths {
         let state_dir = dir.path().join("state");
         let rt_dir = dir.path().join("rt");
-        fs::create_dir_all(&state_dir).unwrap();
-        #[cfg(unix)]
-        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let uid = crate::paths::effective_uid();
+        crate::paths::ensure_private_dir(&state_dir, uid).unwrap();
         RuntimePaths {
             daemon_lock: state_dir.join("daemon.lock"),
             spawn_lock: state_dir.join("spawn.lock"),
@@ -321,7 +320,7 @@ mod tests {
             state_dir,
             runtime_dir: rt_dir,
             test_mode: true,
-            uid: crate::paths::effective_uid(),
+            uid,
         }
     }
 

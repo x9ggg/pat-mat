@@ -6001,6 +6001,8 @@ mod tests {
         );
         let gate = QueueResumeGateStore::path_in(dir);
         std::fs::write(&gate, "{corrupt").unwrap();
+        #[cfg(windows)]
+        patmat::sys_windows::apply_owner_only_dacl(&gate).unwrap();
         let st = QueueGateDiskState::load_readonly(dir, uid);
         assert!(st.is_paused());
         assert!(st.load_error().unwrap().contains("invalid JSON"));
@@ -6009,6 +6011,8 @@ mod tests {
             serde_json::to_string(&fix29_gate(Some(0), Some(0), Some(0))).unwrap(),
         )
         .unwrap();
+        #[cfg(windows)]
+        patmat::sys_windows::apply_owner_only_dacl(&gate).unwrap();
         let st = QueueGateDiskState::load_readonly(dir, uid);
         assert_eq!(st.as_str(), "loaded");
         assert!(!st.is_paused());

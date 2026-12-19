@@ -593,15 +593,39 @@ pub fn parse_herdr_process_info(val: &Value) -> (Option<String>, Vec<u32>, Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    fn sample_abs_dsh() -> PathBuf {
+        #[cfg(windows)]
+        {
+            PathBuf::from(r"C:\opt\dsh\dsh.exe")
+        }
+        #[cfg(not(windows))]
+        {
+            PathBuf::from("/opt/homebrew/bin/dsh")
+        }
+    }
+
+    fn sample_abs_patmat() -> PathBuf {
+        #[cfg(windows)]
+        {
+            PathBuf::from(r"C:\Program Files\patmat\patmat-rs.exe")
+        }
+        #[cfg(not(windows))]
+        {
+            PathBuf::from("/usr/local/bin/patmat-rs")
+        }
+    }
 
     #[test]
     fn validates_strict_acp_launch_argv_and_rejects_arbitrary_profiles() {
-        let ok = validate_dsh_launch_argv(Path::new("/opt/homebrew/bin/dsh"), "acp").unwrap();
+        let dsh = sample_abs_dsh();
+        let ok = validate_dsh_launch_argv(&dsh, "acp").unwrap();
         assert_eq!(ok, vec!["--profile", "acp"]);
 
         assert!(validate_dsh_launch_argv(Path::new("dsh"), "acp").is_err());
-        assert!(validate_dsh_launch_argv(Path::new("/opt/homebrew/bin/dsh"), "web").is_err());
-        assert!(validate_dsh_launch_argv(Path::new("/opt/homebrew/bin/dsh"), "headless").is_err());
+        assert!(validate_dsh_launch_argv(&dsh, "web").is_err());
+        assert!(validate_dsh_launch_argv(&dsh, "headless").is_err());
     }
 
     #[test]
@@ -635,8 +659,9 @@ mod tests {
 
     #[test]
     fn builds_ordinary_mcp_spec_without_manage_or_cross_host_leak() {
+        let patmat_bin = sample_abs_patmat();
         let herdr_spec = build_ordinary_mcp_server_spec(
-            Path::new("/usr/local/bin/patmat-rs"),
+            &patmat_bin,
             HostKind::Herdr,
             "/private/tmp/herdr.sock",
             "w1:p1",
@@ -645,7 +670,7 @@ mod tests {
         .unwrap();
         assert!(herdr_spec.get("type").is_none());
         assert_eq!(herdr_spec["name"], "patmat");
-        assert_eq!(herdr_spec["command"], "/usr/local/bin/patmat-rs");
+        assert_eq!(herdr_spec["command"], patmat_bin.to_string_lossy().as_ref());
         assert_eq!(herdr_spec["args"], json!(["mcp"]));
         let env = herdr_spec["env"].as_array().unwrap();
         assert!(
@@ -662,7 +687,7 @@ mod tests {
         );
 
         let hc_spec = build_ordinary_mcp_server_spec(
-            Path::new("/usr/local/bin/patmat-rs"),
+            &patmat_bin,
             HostKind::Hc,
             "/private/tmp/hc.sock",
             "t1",
@@ -690,7 +715,7 @@ mod tests {
         // Cross-host env and management credentials must be rejected.
         assert!(
             build_ordinary_mcp_server_spec(
-                Path::new("/usr/local/bin/patmat-rs"),
+                &patmat_bin,
                 HostKind::Hc,
                 "default",
                 "t1",
@@ -700,7 +725,7 @@ mod tests {
         );
         assert!(
             build_ordinary_mcp_server_spec(
-                Path::new("/usr/local/bin/patmat-rs"),
+                &patmat_bin,
                 HostKind::Herdr,
                 "/private/tmp/herdr.sock",
                 "w1:p1",

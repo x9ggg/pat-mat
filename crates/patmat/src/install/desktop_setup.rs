@@ -364,9 +364,19 @@ fn prove_shared_cli_structural_isolation_for_platform(
         argv_role: None,
     };
 
+    let synthetic_macos_abs = |unix_path: &str| -> PathBuf {
+        #[cfg(windows)]
+        {
+            if unix_path.starts_with('/') {
+                return PathBuf::from(format!("C:{unix_path}"));
+            }
+        }
+        PathBuf::from(unix_path)
+    };
+
     match client_id {
         AGY_CLIENT_ID => {
-            let app = PathBuf::from("/Applications/Antigravity.app");
+            let app = synthetic_macos_abs("/Applications/Antigravity.app");
             let inspected = InspectedBundle {
                 canonical_app_path: app.clone(),
                 bundle_id: Some(AGY_BUNDLE_ID.to_string()),
@@ -391,7 +401,7 @@ fn prove_shared_cli_structural_isolation_for_platform(
                     pid: 2000,
                     ppid: 1,
                     start_time_us: 2_000_000,
-                    canonical_executable: PathBuf::from("/Users/example/.local/bin/agy"),
+                    canonical_executable: synthetic_macos_abs("/Users/example/.local/bin/agy"),
                     in_paired_bundle: false,
                     signature: VerifiedCodeSignature {
                         valid: true,
@@ -449,7 +459,7 @@ fn prove_shared_cli_structural_isolation_for_platform(
             )
         }
         CODEX_CLIENT_ID => {
-            let app = PathBuf::from("/Applications/ChatGPT.app");
+            let app = synthetic_macos_abs("/Applications/ChatGPT.app");
             let inspected = InspectedBundle {
                 canonical_app_path: app.clone(),
                 bundle_id: Some(CODEX_BUNDLE_ID.to_string()),
@@ -492,7 +502,7 @@ fn prove_shared_cli_structural_isolation_for_platform(
                     pid: 2000,
                     ppid: 1,
                     start_time_us: 2_000_000,
-                    canonical_executable: PathBuf::from("/opt/homebrew/bin/codex"),
+                    canonical_executable: synthetic_macos_abs("/opt/homebrew/bin/codex"),
                     in_paired_bundle: false,
                     signature: VerifiedCodeSignature {
                         valid: true,

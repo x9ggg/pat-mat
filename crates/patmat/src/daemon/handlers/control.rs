@@ -637,14 +637,10 @@ mod tests {
         let state_dir = tmp.path().join("state");
         let runtime_dir = tmp.path().join("run");
         let config_dir = tmp.path().join("config");
-        fs::create_dir_all(&state_dir).unwrap();
+        let uid = effective_uid();
+        crate::paths::ensure_private_dir(&state_dir, uid).unwrap();
         fs::create_dir_all(&runtime_dir).unwrap();
         fs::create_dir_all(&config_dir).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
-        }
         let now = now_utc_ms();
         let store = Store::open(&state_dir, now).unwrap();
         let paths = RuntimePaths {
@@ -1164,6 +1160,8 @@ mod tests {
             "max_paused_queue_seq": 0
         }"#;
         fs::write(&gate_path, legacy_json).unwrap();
+        #[cfg(windows)]
+        patmat::sys_windows::apply_owner_only_dacl(&gate_path).unwrap();
         let loaded = QueueResumeGateStore::load_readonly(&state.paths.state_dir, state.paths.uid)
             .unwrap()
             .unwrap();

@@ -85,18 +85,18 @@ impl<'a> LoadedManifest<'a> {
 }
 
 pub(crate) fn logical_paths_match(a: &Path, b: &Path) -> bool {
-    if a == b || crate::paths::normalize_tmp_path(a) == crate::paths::normalize_tmp_path(b) {
-        return true;
-    }
+    let basic =
+        a == b || crate::paths::normalize_tmp_path(a) == crate::paths::normalize_tmp_path(b);
     #[cfg(windows)]
     {
-        if patmat::sys_windows::normalize_windows_key_path(a)
-            == patmat::sys_windows::normalize_windows_key_path(b)
-        {
-            return true;
-        }
+        basic
+            || patmat::sys_windows::normalize_windows_key_path(a)
+                == patmat::sys_windows::normalize_windows_key_path(b)
     }
-    false
+    #[cfg(not(windows))]
+    {
+        basic
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
