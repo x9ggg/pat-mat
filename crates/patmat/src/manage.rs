@@ -25,7 +25,7 @@ use std::time::Duration;
 
 #[cfg(any(target_os = "macos", feature = "test-support"))]
 use patmat::desktop::SigningPolicy;
-#[cfg(all(test, unix))]
+#[cfg(all(test, target_os = "macos"))]
 use patmat::desktop::evaluate_origin_with_invariants;
 use patmat::desktop::{
     DesktopPairingSnapshot, DesktopPlanContext, ExpectedIdentity, InspectedBundle,
@@ -1492,11 +1492,6 @@ pub fn process_executable_path(pid: i32) -> Option<String> {
     }
     let slice = &buf[..(rc as usize).min(buf.len())];
     String::from_utf8(slice.to_vec()).ok()
-}
-
-#[cfg(target_os = "linux")]
-pub fn process_executable_path(pid: i32) -> Option<String> {
-    crate::sys_linux::process_executable_path(pid)
 }
 
 /// Kernel-verified identity of the invoking CLI instance (direct parent process of `patmat-rs`)

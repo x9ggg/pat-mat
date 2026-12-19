@@ -6216,19 +6216,19 @@ mod fix25_windows_purge_tests {
     fn make_isolated_install_env(dir: &Path) -> InstallEnv {
         let home = dir.join("home");
         let repo = dir.join("repo");
-        let state_dir = home.join(".local/state/patmat");
+        let state_dir = home.join(".local").join("state").join("patmat");
         fs::create_dir_all(repo.join("scripts")).unwrap();
         InstallEnv {
             home: home.clone(),
             path_env: String::new(),
-            shim_path: repo.join("scripts/patmat"),
+            shim_path: repo.join("scripts").join("patmat"),
             repo_root: repo,
             binary_path: None,
             binary_override: None,
-            herdr_config_path: home.join(".config/herdr/config.toml"),
-            herdr_app_home: home.join(".config/herdr-app"),
+            herdr_config_path: home.join(".config").join("herdr").join("config.toml"),
+            herdr_app_home: home.join(".config").join("herdr-app"),
             install_state_dir: state_dir.clone(),
-            patmat_config_dir: home.join(".config/patmat"),
+            patmat_config_dir: home.join(".config").join("patmat"),
             patmat_state_dir: state_dir,
             ignored_install_state_dir_env: None,
             pinned_ref: None,

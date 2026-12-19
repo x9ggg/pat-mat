@@ -63,12 +63,12 @@ pub fn verify_peer_credentials(
     let creds = get_peer_creds(stream)?;
     #[cfg(target_os = "linux")]
     {
-        return crate::sys_linux::validate_linux_peer_cred(
+        crate::sys_linux::validate_linux_peer_cred(
             creds.uid,
             creds.gid,
             creds.pid.map_or(0, |p| p as i32),
             expected_uid,
-        );
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {

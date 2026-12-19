@@ -465,10 +465,7 @@ pub fn process_executable_path_verified(pid: i32) -> Option<PathBuf> {
 
 #[cfg(target_os = "linux")]
 pub fn process_executable_path_verified(pid: i32) -> Option<PathBuf> {
-    if pid <= 0 {
-        return None;
-    }
-    fs::read_link(format!("/proc/{pid}/exe")).ok()
+    crate::sys_linux::process_executable_path(pid).map(PathBuf::from)
 }
 
 #[cfg(windows)]
