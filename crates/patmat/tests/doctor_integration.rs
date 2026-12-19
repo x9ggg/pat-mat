@@ -34,7 +34,13 @@ impl DoctorSandbox {
         let root = TempDir::new().unwrap();
         let sock_dir = tempfile::Builder::new()
             .prefix("pmdoc-")
-            .tempdir_in("/private/tmp")
+            .tempdir_in(if cfg!(target_os = "macos") {
+                std::path::PathBuf::from("/private/tmp")
+            } else if cfg!(unix) {
+                std::path::PathBuf::from("/tmp")
+            } else {
+                std::env::temp_dir()
+            })
             .unwrap();
         fs::set_permissions(sock_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -452,10 +458,16 @@ case "${1:-}" in
         if [ "$mode" = "blocked" ]; then
           printf '{"error":{"code":"agent_blocked","message":"waiting on approval"}}\n' >&2
           exit 1
+        elif [ "$mode" = "rejected" ]; then
+          printf '{"error":{"code":"pane_closed","message":"pane closed"}}\n' >&2
+          exit 1
         else
           printf '{"error":{"code":"agent_prompt_stalled","message":"prompt stalled"}}\n' >&2
           exit 1
         fi
+        ;;
+      read)
+        printf '\033[1m›\033[0m \033[2mAsk to do anything\033[0m\n  ? for shortcuts\n'
         ;;
     esac
     ;;
@@ -541,11 +553,12 @@ esac
     let passive_stdout = String::from_utf8_lossy(&passive_txt.stdout);
     assert!(!passive_stdout.contains("active check may start the patmat daemon"));
 
-    // 3. MF-19a: `ask --json` hitting `agent_prompt_stalled` (exit 7) and `agent_blocked` (exit 6)
+    // 3. MF-19a: `ask --json` hitting `pane_closed` (exit 6) and `agent_prompt_stalled` (exit 7)
     //    MUST include the durable `RequestRecord` in `"data"` alongside `"ok": false` and `"error"`.
+    //    (Run `rejected` before `stalled` because Phase 3 #39 pauses `db` after `delivery_unknown`.)
     for (mode, exp_exit, exp_code, exp_deliv) in [
+        ("rejected", 6, "delivery_failed", "failed"),
         ("stalled", 7, "delivery_unknown", "unknown"),
-        ("blocked", 6, "blocked", "failed"),
     ] {
         fs::write(sb.mock_state.join("prompt_mode"), mode).unwrap();
         let mut child = sb
@@ -586,6 +599,35 @@ esac
         assert_eq!(j["data"]["to"]["pane_id"], "w1:p2");
     }
 
+    // Subsequent ask to paused `db` after `delivery_unknown` queues with `target_paused` (#39 AC4).
+    fs::write(sb.mock_state.join("prompt_mode"), "blocked").unwrap();
+    let mut paused_child = sb
+        .cmd(&["ask", "db", "-s", "mf19-paused", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("HERDR_SOCKET_PATH", sb.mock_state.join("herdr.sock"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        paused_child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"after unknown")
+            .unwrap();
+    }
+    drop(paused_child.stdin.take());
+    let paused_out = paused_child.wait_with_output().unwrap();
+    assert_eq!(paused_out.status.code(), Some(0));
+    let pj: Value = serde_json::from_slice(&paused_out.stdout).unwrap();
+    assert_eq!(pj["data"]["delivery"], "queued");
+    assert_eq!(pj["data"]["defer_reason"], "target_paused");
+    assert_eq!(pj["data"]["target_paused_reason"], "delivery_unknown");
+
     // 4. MF-19a: Parse errors across ALL JSON-capable CLI commands emit one structured JSON error
     //    on stdout regardless of whether `--json` appears BEFORE or AFTER the bad flag!
     for args in [
@@ -621,4 +663,183 @@ esac
             "expected usage error for {args:?}: {j}"
         );
     }
+}
+
+#[test]
+fn issue47_doctor_no_start_reports_manual_stop_login_item_last_error_and_queue_gate() {
+    let sb = DoctorSandbox::new();
+    sb.install_mock_herdr();
+    let service_dir = sb.state_dir.join("service-isolated");
+    fs::create_dir_all(&service_dir).unwrap();
+
+    // 1. Start then manually stop the daemon so service-state.json records paused_by_manual_stop.
+    let start = sb
+        .cmd(&["daemon", "start", "--json"])
+        .env("PATMAT_SERVICE_DIR", &service_dir)
+        .output()
+        .unwrap();
+    assert!(start.status.success());
+    let stop = sb
+        .cmd(&["daemon", "stop", "--json"])
+        .env("PATMAT_SERVICE_DIR", &service_dir)
+        .output()
+        .unwrap();
+    assert!(stop.status.success());
+    assert!(!sb.socket_path.exists());
+
+    // 2. Seed a degraded service unit (unsafe KeepAlive=true / Restart=always), a redacted
+    //    last_error in service-state.json, and an armed queue-resume-gate.json.
+    let platform = patmat_core::service::TargetPlatform::current()
+        .unwrap_or(patmat_core::service::TargetPlatform::MacosArm64);
+    let unit_fname = Path::new(platform.default_service_unit_rel_path())
+        .file_name()
+        .unwrap();
+    let unit_path = service_dir.join(unit_fname);
+    let degraded_unit = match platform.service_manager_kind() {
+        patmat_core::service::ServiceManagerKind::Launchd => {
+            "<plist><dict><key>Label</key><string>com.patmat.daemon</string><key>KeepAlive</key><true/></dict></plist>"
+        }
+        patmat_core::service::ServiceManagerKind::SystemdUser => "[Service]\nRestart=always\n",
+        patmat_core::service::ServiceManagerKind::WindowsLoginItem => "@echo off\r\n",
+    };
+    fs::write(&unit_path, degraded_unit).unwrap();
+
+    let state_path = sb.state_dir.join("service-state.json");
+    let mut svc_rec: patmat_core::service::ServiceLifecycleRecord =
+        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    svc_rec.last_error = Some(patmat_core::service::LastDaemonError::redacted(
+        1_700_000_000_000,
+        "host_unavailable",
+        Some("ipc".into()),
+        Some("who".into()),
+        "daemon returned 'host_unavailable' for who",
+        Some("Verify herdr is installed and run `patmat doctor`.".into()),
+    ));
+    fs::write(&state_path, serde_json::to_vec_pretty(&svc_rec).unwrap()).unwrap();
+    fs::set_permissions(&state_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let gate_path = sb.state_dir.join("queue-resume-gate.json");
+    let gate = patmat_core::service::QueueResumeGateRecord::armed(
+        patmat_core::service::QueuePauseReason::UninstallPreservedData,
+        1_700_000_000_000,
+        Some("0.1.0".into()),
+        patmat_core::service::UninstallWorkSummary {
+            running_count: 0,
+            queued_count: 2,
+            delivery_unknown_count: 1,
+            items: Vec::new(),
+            source: "test".into(),
+        },
+    );
+    fs::write(&gate_path, serde_json::to_vec_pretty(&gate).unwrap()).unwrap();
+    fs::set_permissions(&gate_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // 3. Run `doctor --no-start --json` -> strictly zero-wake & reports every required signal!
+    let out = sb
+        .cmd(&["doctor", "--no-start", "--json"])
+        .env("PATMAT_SERVICE_DIR", &service_dir)
+        .output()
+        .unwrap();
+    assert!(
+        !sb.socket_path.exists(),
+        "doctor --no-start must remain strictly zero-wake"
+    );
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        !doc["data"]["wake_operations"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !doc["data"]["passive_operations"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let checks = doc["data"]["checks"].as_array().unwrap();
+    let daemon_chk = checks
+        .iter()
+        .find(|c| c["layer"] == "daemon" && c["component"] == "daemon")
+        .unwrap();
+    assert_eq!(daemon_chk["status"], "warn");
+    assert_eq!(daemon_chk["code"], "daemon_stopped");
+    assert_eq!(daemon_chk["wakes_service"], false);
+    assert!(
+        daemon_chk["message"]
+            .as_str()
+            .unwrap()
+            .contains("manual `daemon stop`")
+    );
+
+    let login_chk = checks
+        .iter()
+        .find(|c| c["layer"] == "daemon" && c["component"] == "login_autostart")
+        .unwrap();
+    assert_eq!(login_chk["status"], "warn");
+    assert_eq!(login_chk["code"], "login_autostart_degraded");
+    assert_eq!(login_chk["wakes_service"], false);
+
+    let err_chk = checks
+        .iter()
+        .find(|c| c["layer"] == "daemon" && c["component"] == "last_error")
+        .unwrap();
+    assert_eq!(err_chk["status"], "warn");
+    assert_eq!(err_chk["code"], "host_unavailable");
+    assert_eq!(err_chk["wakes_service"], false);
+
+    let gate_chk = checks
+        .iter()
+        .find(|c| c["layer"] == "daemon" && c["component"] == "queue_resume_gate")
+        .unwrap();
+    assert_eq!(gate_chk["status"], "warn");
+    assert_eq!(gate_chk["code"], "queue_paused_pending_confirm");
+    assert_eq!(gate_chk["wakes_service"], false);
+
+    // 4. Replace degraded unit with policy-compliant preview -> login_autostart turns `pass`!
+    //    On Linux systemd, `WantedBy=default.target` alone without a `default.target.wants`
+    //    symlink must first report `login_autostart_disabled`, then turn `pass` once enabled.
+    let valid_unit = patmat_core::service::ServiceUnitPolicy::default()
+        .render_unit_preview(platform, "/tmp/patmat-rs");
+    fs::write(&unit_path, valid_unit).unwrap();
+    if platform.service_manager_kind() == patmat_core::service::ServiceManagerKind::SystemdUser {
+        let out_no_wants = sb
+            .cmd(&["doctor", "--no-start", "--json"])
+            .env("PATMAT_SERVICE_DIR", &service_dir)
+            .output()
+            .unwrap();
+        let doc_no_wants: Value = serde_json::from_slice(&out_no_wants.stdout).unwrap();
+        let login_no_wants = doc_no_wants["data"]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["layer"] == "daemon" && c["component"] == "login_autostart")
+            .unwrap();
+        assert_eq!(login_no_wants["status"], "warn");
+        assert_eq!(login_no_wants["code"], "login_autostart_disabled");
+
+        let wants_dir = service_dir.join("default.target.wants");
+        fs::create_dir_all(&wants_dir).unwrap();
+        std::os::unix::fs::symlink(
+            format!("../{}", unit_fname.to_string_lossy()),
+            wants_dir.join(unit_fname),
+        )
+        .unwrap();
+    }
+    let out2 = sb
+        .cmd(&["doctor", "--no-start", "--json"])
+        .env("PATMAT_SERVICE_DIR", &service_dir)
+        .output()
+        .unwrap();
+    assert!(!sb.socket_path.exists());
+    let doc2: Value = serde_json::from_slice(&out2.stdout).unwrap();
+    let login_chk2 = doc2["data"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["layer"] == "daemon" && c["component"] == "login_autostart")
+        .unwrap();
+    assert_eq!(login_chk2["status"], "pass");
+    assert_eq!(login_chk2["wakes_service"], false);
 }

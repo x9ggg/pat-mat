@@ -1,0 +1,580 @@
+name: Windows x64
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Record Windows runner privilege and symlink environment (honest acceptance scope)
+        run: |
+          $ErrorActionPreference = "Stop"
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+          $isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
+          $devMode = $null
+          try {
+            $devMode = (Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock" -Name "AllowDevelopmentWithoutDevLicense" -ErrorAction Stop).AllowDevelopmentWithoutDevLicense
+          } catch {
+            $devMode = "unavailable"
+          }
+
+          $probeRoot = Join-Path $env:RUNNER_TEMP ("patmat-symlink-probe-" + [Guid]::NewGuid().ToString("N"))
+          $fileSymlinkOk = $false
+          $dirSymlinkOk = $false
+          try {
+            New-Item -ItemType Directory -Path (Join-Path $probeRoot "target-dir") -Force | Out-Null
+            Set-Content -LiteralPath (Join-Path $probeRoot "target.txt") -Value "probe" -NoNewline
+            try {
+              New-Item -ItemType SymbolicLink -Path (Join-Path $probeRoot "link-file.txt") -Target (Join-Path $probeRoot "target.txt") -ErrorAction Stop | Out-Null
+              $fileSymlinkOk = $true
+            } catch {
+              $fileSymlinkOk = $false
+            }
+            try {
+              New-Item -ItemType SymbolicLink -Path (Join-Path $probeRoot "link-dir") -Target (Join-Path $probeRoot "target-dir") -ErrorAction Stop | Out-Null
+              $dirSymlinkOk = $true
+            } catch {
+              $dirSymlinkOk = $false
+            }
+          } finally {
+            if (Test-Path -LiteralPath $probeRoot) {
+              Remove-Item -LiteralPath $probeRoot -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+          Write-Host "Windows runner account      : $($identity.Name)"
+          Write-Host "Runner is Administrator     : $isAdmin"
+          Write-Host "Developer Mode registry     : $devMode"
+          Write-Host "File symlink probe succeeded: $fileSymlinkOk"
+          Write-Host "Dir symlink probe succeeded : $dirSymlinkOk"
+          if ($isAdmin) {
+            Write-Host "NOTE: This CI runner has Administrator privileges; a green run here does NOT prove non-admin / non-Developer-Mode symlink or UAC behavior."
+          } elseif (-not $fileSymlinkOk -or -not $dirSymlinkOk) {
+            Write-Host "NOTE: Runner is non-admin and unprivileged symlink creation is unavailable."
+          }
+
+      - name: Install stable Rust toolchain (x86_64-pc-windows-msvc)
+        run: |
+          $ErrorActionPreference = "Stop"
+          rustup toolchain install stable --target x86_64-pc-windows-msvc --component rustfmt --component clippy
+          if ($LASTEXITCODE -ne 0) { throw "rustup toolchain install failed with exit $LASTEXITCODE" }
+          rustup default stable
+          if ($LASTEXITCODE -ne 0) { throw "rustup default failed with exit $LASTEXITCODE" }
+          rustc --version
+          if ($LASTEXITCODE -ne 0) { throw "rustc --version failed with exit $LASTEXITCODE" }
+          cargo --version
+          if ($LASTEXITCODE -ne 0) { throw "cargo --version failed with exit $LASTEXITCODE" }
+
+      - name: Install MSRV Rust 1.85.0 toolchain (x86_64-pc-windows-msvc)
+        run: |
+          $ErrorActionPreference = "Stop"
+          rustup toolchain install 1.85.0 --profile minimal --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "rustup toolchain install 1.85.0 failed with exit $LASTEXITCODE" }
+          rustc +1.85.0 --version
+          if ($LASTEXITCODE -ne 0) { throw "rustc +1.85.0 --version failed with exit $LASTEXITCODE" }
+          cargo +1.85.0 --version
+          if ($LASTEXITCODE -ne 0) { throw "cargo +1.85.0 --version failed with exit $LASTEXITCODE" }
+
+      - name: Lint PowerShell scripts and JSON
+        run: |
+          $ErrorActionPreference = "Stop"
+          $scripts = @("install.ps1", "scripts/package-windows-bundle.ps1")
+          foreach ($s in $scripts) {
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $s).Path, [ref]$null, [ref]$errors) | Out-Null
+            if ($errors -and $errors.Count -gt 0) {
+              throw "PowerShell syntax error in ${s}: $($errors | Out-String)"
+            }
+          }
+          Get-Content -Raw mods/patmat/mod.json | ConvertFrom-Json | Out-Null
+
+      - name: Rust format and Windows clippy checks
+        run: |
+          $ErrorActionPreference = "Stop"
+          # NOTE (§1.4 F): Keep `--lib --bins` + `windows_platform_integration` split on Windows
+          # because Unix-only integration test targets depend directly on Unix sockets/permissions.
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { throw "cargo fmt --all -- --check failed with exit $LASTEXITCODE" }
+          cargo clippy --workspace --lib --bins --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw "cargo clippy --workspace --lib --bins failed with exit $LASTEXITCODE" }
+          cargo clippy --workspace --lib --bins --all-features --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw "cargo clippy --workspace --lib --bins --all-features failed with exit $LASTEXITCODE" }
+          cargo clippy --package patmat --test windows_platform_integration --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw "cargo clippy windows_platform_integration (default features) failed with exit $LASTEXITCODE" }
+          cargo clippy --package patmat --test windows_platform_integration --features test-support --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw "cargo clippy windows_platform_integration (test-support) failed with exit $LASTEXITCODE" }
+
+      - name: MSRV 1.85.0 Windows check (lib/bins + windows_platform_integration)
+        run: |
+          $ErrorActionPreference = "Stop"
+          # NOTE (§1.4 F): MSRV keeps the same Windows target split as stable clippy; Unix-only
+          # integration test targets are never compiled on Windows.
+          cargo +1.85.0 check --workspace --lib --bins --locked
+          if ($LASTEXITCODE -ne 0) { throw "cargo +1.85.0 check --workspace --lib --bins failed with exit $LASTEXITCODE" }
+          cargo +1.85.0 check --workspace --lib --bins --all-features --locked
+          if ($LASTEXITCODE -ne 0) { throw "cargo +1.85.0 check --workspace --lib --bins --all-features failed with exit $LASTEXITCODE" }
+          cargo +1.85.0 check --package patmat --test windows_platform_integration --locked
+          if ($LASTEXITCODE -ne 0) { throw "cargo +1.85.0 check windows_platform_integration (default features) failed with exit $LASTEXITCODE" }
+          cargo +1.85.0 check --package patmat --test windows_platform_integration --features test-support --locked
+          if ($LASTEXITCODE -ne 0) { throw "cargo +1.85.0 check windows_platform_integration (test-support) failed with exit $LASTEXITCODE" }
+
+      - name: Windows unit-test clippy in a temporary workspace copy (Unix-only integration tests disabled)
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $false
+          # The repository Cargo.toml files are never modified: the workspace is copied into
+          # RUNNER_TEMP (without target/.git), and only the copy sets `autotests = false` for the
+          # patmat crate so `--tests` covers lib/bin unit tests without Unix-only integration tests.
+          $repoRoot = (Resolve-Path .).Path
+          $guardedFiles = @("Cargo.toml", "Cargo.lock", "crates/patmat/Cargo.toml")
+          $hashesBefore = @{}
+          foreach ($rel in $guardedFiles) {
+            $hashesBefore[$rel] = (Get-FileHash -LiteralPath (Join-Path $repoRoot $rel) -Algorithm SHA256).Hash
+          }
+
+          $clippyRoot = Join-Path $env:RUNNER_TEMP ("patmat-unit-clippy-" + [Guid]::NewGuid().ToString("N"))
+          $origCargoTargetDir = $env:CARGO_TARGET_DIR
+          $pushed = $false
+          try {
+            New-Item -ItemType Directory -Path $clippyRoot -Force | Out-Null
+            robocopy $repoRoot $clippyRoot /E /XD (Join-Path $repoRoot "target") (Join-Path $repoRoot ".git") /NFL /NDL /NJH /NJS /NP | Out-Host
+            $robocopyExit = $LASTEXITCODE
+            # robocopy exit codes 0-7 mean success; 8 or higher means at least one copy failure.
+            if ($robocopyExit -lt 0 -or $robocopyExit -ge 8) { throw "robocopy workspace copy failed with exit $robocopyExit" }
+            foreach ($excluded in @("target", ".git")) {
+              if (Test-Path -LiteralPath (Join-Path $clippyRoot $excluded)) {
+                throw "temporary clippy workspace unexpectedly contains $excluded"
+              }
+            }
+
+            $tmpManifest = Join-Path $clippyRoot "crates/patmat/Cargo.toml"
+            $manifestText = [System.IO.File]::ReadAllText($tmpManifest)
+            if ($manifestText -match '(?m)^\s*autotests\s*=') {
+              throw "crates/patmat/Cargo.toml unexpectedly already sets autotests"
+            }
+            $packageHeader = [regex]'(?m)^\[package\][ \t]*(?=\r?$)'
+            $patchedManifest = $packageHeader.Replace($manifestText, "[package]`nautotests = false", 1)
+            if ($patchedManifest -eq $manifestText -or $patchedManifest -notmatch '(?m)^autotests = false') {
+              throw "failed to disable autotests in the temporary crates/patmat/Cargo.toml copy"
+            }
+            [System.IO.File]::WriteAllText($tmpManifest, $patchedManifest)
+
+            # Reuse the repository target dir for dependency artifacts; sources stay in the copy.
+            $env:CARGO_TARGET_DIR = Join-Path $repoRoot "target"
+            Push-Location -LiteralPath $clippyRoot
+            $pushed = $true
+            cargo clippy --workspace --tests --locked -- -D warnings
+            if ($LASTEXITCODE -ne 0) { throw "temp-copy cargo clippy --workspace --tests failed with exit $LASTEXITCODE" }
+            cargo clippy --workspace --tests --all-features --locked -- -D warnings
+            if ($LASTEXITCODE -ne 0) { throw "temp-copy cargo clippy --workspace --tests --all-features failed with exit $LASTEXITCODE" }
+
+            $tmpLockHash = (Get-FileHash -LiteralPath (Join-Path $clippyRoot "Cargo.lock") -Algorithm SHA256).Hash
+            if ($tmpLockHash -ne $hashesBefore["Cargo.lock"]) {
+              throw "temporary workspace Cargo.lock changed; autotests = false must keep --locked valid"
+            }
+          } finally {
+            if ($pushed) { Pop-Location }
+            $env:CARGO_TARGET_DIR = $origCargoTargetDir
+            if (Test-Path -LiteralPath $clippyRoot) {
+              Remove-Item -LiteralPath $clippyRoot -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+          foreach ($rel in $guardedFiles) {
+            $hashAfter = (Get-FileHash -LiteralPath (Join-Path $repoRoot $rel) -Algorithm SHA256).Hash
+            if ($hashAfter -ne $hashesBefore[$rel]) {
+              throw "repository $rel was modified by the temp-copy clippy step"
+            }
+          }
+          git diff --exit-code -- Cargo.toml Cargo.lock crates/patmat/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw "repository Cargo manifests or lockfile differ from checkout (git diff exit $LASTEXITCODE)" }
+
+      - name: Run Windows Rust unit tests
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo test --workspace --lib --bins --locked
+          if ($LASTEXITCODE -ne 0) { throw "cargo test --workspace --lib --bins failed with exit $LASTEXITCODE" }
+
+      - name: Run Windows platform integration tests
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo test --locked -p patmat --features test-support --test windows_platform_integration -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw "cargo test windows_platform_integration failed with exit $LASTEXITCODE" }
+
+      - name: Build Windows x64 release binary (x86_64-pc-windows-msvc) and derive version dynamically
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --release --locked --target x86_64-pc-windows-msvc --package patmat --bin patmat-rs
+          if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed with exit $LASTEXITCODE" }
+
+          $metaRaw = (& cargo metadata --no-deps --format-version 1 --locked) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed with exit $LASTEXITCODE" }
+          $meta = $metaRaw | ConvertFrom-Json
+          $wsVersion = ($meta.packages | Where-Object { $_.name -eq "patmat" } | Select-Object -First 1).version
+          if ([string]::IsNullOrWhiteSpace($wsVersion)) {
+            throw "failed to resolve patmat workspace version from cargo metadata"
+          }
+
+          $binVerOut = (& "target/x86_64-pc-windows-msvc/release/patmat-rs.exe" --version) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "patmat-rs.exe --version failed with exit $LASTEXITCODE" }
+          if ($binVerOut.Trim() -ne "patmat $wsVersion") {
+            throw "built binary version '$($binVerOut.Trim())' does not match workspace version 'patmat $wsVersion'"
+          }
+
+          "PATMAT_RELEASE_VERSION=$wsVersion" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Derived workspace/binary release version: $wsVersion"
+
+      - name: Package and 6-point verify standalone Windows x64 release bundle
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = $env:PATMAT_RELEASE_VERSION
+          if ([string]::IsNullOrWhiteSpace($ver)) {
+            throw "PATMAT_RELEASE_VERSION was not exported by the build step"
+          }
+          pwsh -NoProfile -File scripts/package-windows-bundle.ps1 `
+            -Version $ver `
+            -BinaryPath target/x86_64-pc-windows-msvc/release/patmat-rs.exe `
+            -OutDir dist
+          if ($LASTEXITCODE -ne 0) { throw "package-windows-bundle.ps1 failed with exit $LASTEXITCODE" }
+
+      - name: Smoke-test install.ps1 dry-run, hostless/host-stubbed install, autostart lifecycle, and user-edited .cmd preservation
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $false
+          $ver = $env:PATMAT_RELEASE_VERSION
+          if ([string]::IsNullOrWhiteSpace($ver)) {
+            throw "PATMAT_RELEASE_VERSION was not exported by the build step"
+          }
+          $distPath = (Resolve-Path dist).Path
+
+          # 1. Zero-write, zero-download -DryRun -Json verification.
+          $dryJson = (& pwsh -NoProfile -File install.ps1 -DryRun -Json -ReleaseVersion $ver) -join "`n"
+          if ($LASTEXITCODE -ne 0) {
+            throw "install.ps1 -DryRun -Json exited ${LASTEXITCODE}: $dryJson"
+          }
+          $parsed = $dryJson | ConvertFrom-Json
+          if (-not $parsed.ok -or $parsed.data.target -ne "windows-x64" -or $parsed.data.patmat_version -ne $ver) {
+            throw "install.ps1 -DryRun -Json check failed (expected version=$ver): $dryJson"
+          }
+
+          $origHome = $env:HOME
+          $origUserProfile = $env:USERPROFILE
+          $origAppData = $env:APPDATA
+          $origLocalAppData = $env:LOCALAPPDATA
+          $origPatmatHome = $env:PATMAT_HOME
+          $origPatmatBin = $env:PATMAT_BIN
+          $origPath = $env:PATH
+
+          $isoRoot = Join-Path $env:RUNNER_TEMP ("patmat-iso-" + [Guid]::NewGuid().ToString("N"))
+          $isoStubRoot = Join-Path $env:RUNNER_TEMP ("patmat-iso-stub-" + [Guid]::NewGuid().ToString("N"))
+          try {
+            # =========================================================================
+            # Phase A: Hostless base install (-SkipPathUpdate), launcher checks,
+            #          upgrade, disable/re-enable autostart, user-edited .cmd
+            #          preservation, and selective uninstall.
+            # =========================================================================
+            $isoHome = Join-Path $isoRoot "user"
+            $isoAppData = Join-Path $isoHome "AppData\Roaming"
+            $isoLocalAppData = Join-Path $isoHome "AppData\Local"
+            $isoInstallDir = Join-Path $isoHome "pat-mat"
+            New-Item -ItemType Directory -Path $isoAppData, $isoLocalAppData -Force | Out-Null
+
+            $env:HOME = $isoHome
+            $env:USERPROFILE = $isoHome
+            $env:APPDATA = $isoAppData
+            $env:LOCALAPPDATA = $isoLocalAppData
+            $env:PATMAT_HOME = $isoInstallDir
+            Remove-Item Env:PATMAT_BIN -ErrorAction SilentlyContinue
+
+            if ((Get-Command herdr -ErrorAction SilentlyContinue) -or (Get-Command hc -ErrorAction SilentlyContinue)) {
+              throw "expected hostless PATH without herdr or hc before base install check"
+            }
+
+            $userPathBefore = [Environment]::GetEnvironmentVariable("Path", "User")
+            $hostlessOut = (& pwsh -NoProfile -File install.ps1 -ReleaseBaseUrl $distPath -ReleaseVersion $ver -InstallDir $isoInstallDir -SkipPathUpdate -Json) -join "`n"
+            if ($LASTEXITCODE -ne 0) {
+              throw "hostless install.ps1 failed with exit ${LASTEXITCODE}: $hostlessOut"
+            }
+            $hostlessParsed = $hostlessOut | ConvertFrom-Json
+            if (-not $hostlessParsed.ok) {
+              throw "hostless install.ps1 did not return ok=true: $hostlessOut"
+            }
+            $hostMissingWarn = @($hostlessParsed.data.plan.conflicts | Where-Object { $_.kind -eq "host_missing" -and $_.severity -eq "warn" })
+            if ($hostMissingWarn.Count -eq 0) {
+              throw "expected host_missing warning in hostless install plan: $hostlessOut"
+            }
+            $isoManifestPath = Join-Path $isoLocalAppData "patmat\state\install-manifest.json"
+            if (-not (Test-Path -LiteralPath $isoManifestPath -PathType Leaf)) {
+              throw "expected install-manifest.json at $isoManifestPath"
+            }
+            $isoManifest = Get-Content -LiteralPath $isoManifestPath -Raw | ConvertFrom-Json
+            $winLoginEntry = $isoManifest.entries | Where-Object { $_.id -eq "service:windows_login_item" } | Select-Object -First 1
+            if (-not $winLoginEntry -or $winLoginEntry.kind -ne "service_unit" -or [string]::IsNullOrWhiteSpace($winLoginEntry.content_sha256)) {
+              throw "expected service:windows_login_item (kind=service_unit, content_sha256) in install-manifest.json"
+            }
+
+            # Verify -SkipPathUpdate did NOT mutate User PATH, and real install dir launcher works.
+            $userPathAfter = [Environment]::GetEnvironmentVariable("Path", "User")
+            if ($userPathAfter -ne $userPathBefore) {
+              throw "-SkipPathUpdate unexpectedly modified HKCU User Path"
+            }
+            $launcher = Join-Path $isoInstallDir "bin\patmat.cmd"
+            $installedExe = Join-Path $isoInstallDir "bin\patmat-rs.exe"
+            if (-not (Test-Path -LiteralPath $launcher -PathType Leaf) -or -not (Test-Path -LiteralPath $installedExe -PathType Leaf)) {
+              throw "expected installed Windows launcher and binary inside $isoInstallDir\bin"
+            }
+
+            $verOut = (& $launcher version) -join "`n"
+            if ($LASTEXITCODE -ne 0 -or $verOut.Trim() -ne "patmat $ver") {
+              throw "installed patmat.cmd version failed (exit=$LASTEXITCODE, expected 'patmat $ver'): $verOut"
+            }
+
+            # Verify FIX-18.2: explicit missing PATMAT_BIN exits 4 immediately (never falls back).
+            $env:PATMAT_BIN = Join-Path $isoRoot "missing\patmat-rs.exe"
+            & $launcher version 2>$null | Out-Null
+            $missingBinExit = $LASTEXITCODE
+            Remove-Item Env:PATMAT_BIN -ErrorAction SilentlyContinue
+            if ($missingBinExit -ne 4) {
+              throw "expected patmat.cmd with missing PATMAT_BIN to exit 4, got exit $missingBinExit"
+            }
+
+            # Verify passive stopped daemon status (exit 4, state=stopped, running=false, login_item enabled).
+            $statusJson = (& $launcher daemon status --json 2>$null) -join "`n"
+            $statusExit = $LASTEXITCODE
+            if ($statusExit -ne 4) {
+              throw "expected exit 4 (daemon_unavailable) for stopped daemon status, got exit ${statusExit}: $statusJson"
+            }
+            $statusParsed = $statusJson | ConvertFrom-Json
+            if ($statusParsed.data.state -ne "stopped" -or $statusParsed.data.running -ne $false) {
+              throw "expected stopped daemon status JSON (state=stopped, running=false), got: $statusJson"
+            }
+            if ($statusParsed.data.login_item.state -ne "enabled" -or $statusParsed.data.login_item.enabled -ne $true) {
+              throw "expected enabled Windows login startup item after install, got: $statusJson"
+            }
+
+            # Verify hostless doctor --no-start --json explicitly reports host_unavailable (exit 1)
+            # and no host config was created for an absent host.
+            $docHostlessJson = (& $launcher doctor --no-start --json 2>$null) -join "`n"
+            $docHostlessExit = $LASTEXITCODE
+            if ($docHostlessExit -ne 1) {
+              throw "expected hostless doctor --no-start --json to exit 1 (host_unavailable), got exit ${docHostlessExit}: $docHostlessJson"
+            }
+            $docHostless = $docHostlessJson | ConvertFrom-Json
+            $hostFail = $docHostless.data.checks | Where-Object { $_.layer -eq "install" -and $_.component -eq "hosts" } | Select-Object -First 1
+            if (-not $hostFail -or $hostFail.status -ne "fail" -or $hostFail.code -ne "host_unavailable") {
+              throw "expected hostless doctor install/hosts fail (host_unavailable), got: $docHostlessJson"
+            }
+            if (Test-Path -LiteralPath (Join-Path $isoHome ".config\herdr\config.toml")) {
+              throw "hostless install unexpectedly created herdr config.toml without a host"
+            }
+
+            # Verify startup item created & upgrade preserves user config.
+            $startupItem = Join-Path $isoAppData "Microsoft\Windows\Start Menu\Programs\Startup\patmat-daemon.cmd"
+            if (-not (Test-Path -LiteralPath $startupItem -PathType Leaf)) {
+              throw "expected Windows login startup item at $startupItem"
+            }
+            $cfgDir = Join-Path $isoAppData "patmat"
+            New-Item -ItemType Directory -Path $cfgDir -Force | Out-Null
+            Set-Content -LiteralPath (Join-Path $cfgDir "config.toml") -Value "# user-preserved-setting`n" -NoNewline
+
+            # Upgrade in place and confirm user config preserved.
+            & pwsh -NoProfile -File install.ps1 -ReleaseBaseUrl $distPath -ReleaseVersion $ver -InstallDir $isoInstallDir -SkipPathUpdate | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "upgrade install.ps1 failed with exit $LASTEXITCODE" }
+            $cfgAfter = Get-Content -LiteralPath (Join-Path $cfgDir "config.toml") -Raw
+            if (-not $cfgAfter.Contains("user-preserved-setting")) {
+              throw "upgrade did not preserve user config.toml"
+            }
+
+            # Disable autostart (-NoLoginAutostart) and verify unmodified managed .cmd is removed.
+            & pwsh -NoProfile -File install.ps1 -ReleaseBaseUrl $distPath -ReleaseVersion $ver -InstallDir $isoInstallDir -SkipPathUpdate -NoLoginAutostart | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "disable-autostart install.ps1 failed with exit $LASTEXITCODE" }
+            if (Test-Path -LiteralPath $startupItem) {
+              throw "expected -NoLoginAutostart to remove unmodified managed startup item $startupItem"
+            }
+            $manifestAfterDisable = Get-Content -LiteralPath $isoManifestPath -Raw | ConvertFrom-Json
+            if (@($manifestAfterDisable.entries | Where-Object { $_.id -eq "service:windows_login_item" }).Count -gt 0) {
+              throw "expected service:windows_login_item to be cleared from manifest after -NoLoginAutostart"
+            }
+            $disabledStatusJson = (& $launcher daemon status --json 2>$null) -join "`n"
+            if ($LASTEXITCODE -ne 4) { throw "expected exit 4 for stopped daemon after -NoLoginAutostart, got $LASTEXITCODE" }
+            $disabledStatus = $disabledStatusJson | ConvertFrom-Json
+            if ($disabledStatus.data.login_item.enabled -ne $false -or $disabledStatus.data.login_item.state -notin @("disabled", "not_installed")) {
+              throw "expected disabled/not_installed login_item after -NoLoginAutostart, got: $disabledStatusJson"
+            }
+
+            # Re-enable autostart and verify startup item is enabled again.
+            & pwsh -NoProfile -File install.ps1 -ReleaseBaseUrl $distPath -ReleaseVersion $ver -InstallDir $isoInstallDir -SkipPathUpdate | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "re-enable autostart install.ps1 failed with exit $LASTEXITCODE" }
+            if (-not (Test-Path -LiteralPath $startupItem -PathType Leaf)) {
+              throw "expected startup item to exist after re-enabling autostart"
+            }
+            $reenabledStatusJson = (& $launcher daemon status --json 2>$null) -join "`n"
+            if ($LASTEXITCODE -ne 4) { throw "expected exit 4 for stopped daemon after re-enable, got $LASTEXITCODE" }
+            $reenabledStatus = $reenabledStatusJson | ConvertFrom-Json
+            if ($reenabledStatus.data.login_item.enabled -ne $true -or $reenabledStatus.data.login_item.state -ne "enabled") {
+              throw "expected enabled login_item after re-enabling autostart, got: $reenabledStatusJson"
+            }
+
+            # User-edited patmat-daemon.cmd MUST be preserved across BOTH upgrade AND selective uninstall,
+            # and surfaced in left_in_place (category=service_login_item).
+            Add-Content -LiteralPath $startupItem -Value "`r`nREM user-custom-startup-edit"
+            $editedUpgradeJson = (& pwsh -NoProfile -File install.ps1 -ReleaseBaseUrl $distPath -ReleaseVersion $ver -InstallDir $isoInstallDir -SkipPathUpdate -Json) -join "`n"
+            if ($LASTEXITCODE -ne 0) { throw "upgrade with user-edited startup .cmd failed with exit ${LASTEXITCODE}: $editedUpgradeJson" }
+            $editedUpgrade = $editedUpgradeJson | ConvertFrom-Json
+            if (-not $editedUpgrade.ok) {
+              throw "upgrade with user-edited startup .cmd did not return ok=true: $editedUpgradeJson"
+            }
+            $upgLeft = @($editedUpgrade.data.left_in_place | Where-Object { $_.category -eq "service_login_item" })
+            if ($upgLeft.Count -eq 0) {
+              throw "expected service_login_item in upgrade left_in_place for user-edited .cmd: $editedUpgradeJson"
+            }
+            $editedAfterUpgrade = Get-Content -LiteralPath $startupItem -Raw
+            if (-not $editedAfterUpgrade.Contains("user-custom-startup-edit")) {
+              throw "upgrade overwrote user-edited patmat-daemon.cmd"
+            }
+
+            $editedUninstallJson = (& $launcher uninstall --json) -join "`n"
+            if ($LASTEXITCODE -ne 0) { throw "uninstall with user-edited .cmd failed with exit ${LASTEXITCODE}: $editedUninstallJson" }
+            $editedUninstall = $editedUninstallJson | ConvertFrom-Json
+            if (-not $editedUninstall.ok) {
+              throw "uninstall with user-edited .cmd did not return ok=true: $editedUninstallJson"
+            }
+            $uninstLeft = @($editedUninstall.data.left_in_place | Where-Object { $_.category -eq "service_login_item" })
+            if ($uninstLeft.Count -eq 0) {
+              throw "expected service_login_item in uninstall left_in_place for user-edited .cmd: $editedUninstallJson"
+            }
+            if (-not (Test-Path -LiteralPath $startupItem -PathType Leaf)) {
+              throw "selective uninstall deleted user-edited patmat-daemon.cmd"
+            }
+            $editedAfterUninstall = Get-Content -LiteralPath $startupItem -Raw
+            if (-not $editedAfterUninstall.Contains("user-custom-startup-edit")) {
+              throw "selective uninstall altered user-edited patmat-daemon.cmd"
+            }
+            if (-not (Test-Path -LiteralPath (Join-Path $cfgDir "config.toml") -PathType Leaf)) {
+              throw "personal config.toml should be preserved on normal uninstall"
+            }
+
+            # Clean owned startup item removal on selective uninstall (unmodified managed .cmd).
+            Remove-Item -LiteralPath $startupItem -Force
+            & pwsh -NoProfile -File install.ps1 -ReleaseBaseUrl $distPath -ReleaseVersion $ver -InstallDir $isoInstallDir -SkipPathUpdate | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "reinstall for clean uninstall check failed with exit $LASTEXITCODE" }
+            if (-not (Test-Path -LiteralPath $startupItem -PathType Leaf)) {
+              throw "expected fresh owned startup item before selective uninstall"
+            }
+            & $launcher uninstall --json | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "selective uninstall failed with exit $LASTEXITCODE" }
+            if (Test-Path -LiteralPath $startupItem) {
+              throw "owned Windows startup item was not removed on selective uninstall"
+            }
+            if (-not (Test-Path -LiteralPath (Join-Path $cfgDir "config.toml") -PathType Leaf)) {
+              throw "personal config.toml should be preserved on normal uninstall"
+            }
+
+            # =========================================================================
+            # Phase B: Host-stubbed install (`herdr.cmd` stub on isolated PATH).
+            # =========================================================================
+            $stubHome = Join-Path $isoStubRoot "user"
+            $stubAppData = Join-Path $stubHome "AppData\Roaming"
+            $stubLocalAppData = Join-Path $stubHome "AppData\Local"
+            $stubInstallDir = Join-Path $stubHome "pat-mat"
+            $stubBinDir = Join-Path $isoStubRoot "stub-bin"
+            New-Item -ItemType Directory -Path $stubAppData, $stubLocalAppData, $stubBinDir -Force | Out-Null
+
+            Set-Content -LiteralPath (Join-Path $stubBinDir "herdr.cmd") -Value @(
+              '@echo off',
+              'if "%~1"=="--version" echo herdr 0.9.5-ci-stub',
+              'exit /b 0'
+            )
+
+            $env:HOME = $stubHome
+            $env:USERPROFILE = $stubHome
+            $env:APPDATA = $stubAppData
+            $env:LOCALAPPDATA = $stubLocalAppData
+            $env:PATMAT_HOME = $stubInstallDir
+            $env:PATH = "$stubBinDir;$stubInstallDir\bin;$origPath"
+
+            $stubInstallJson = (& pwsh -NoProfile -File install.ps1 -ReleaseBaseUrl $distPath -ReleaseVersion $ver -InstallDir $stubInstallDir -SkipPathUpdate -Json) -join "`n"
+            if ($LASTEXITCODE -ne 0) {
+              throw "host-stubbed install.ps1 failed with exit ${LASTEXITCODE}: $stubInstallJson"
+            }
+            $stubInstall = $stubInstallJson | ConvertFrom-Json
+            if (-not $stubInstall.ok) {
+              throw "host-stubbed install.ps1 did not return ok=true: $stubInstallJson"
+            }
+
+            $stubLauncher = Join-Path $stubInstallDir "bin\patmat.cmd"
+            $stubStartupItem = Join-Path $stubAppData "Microsoft\Windows\Start Menu\Programs\Startup\patmat-daemon.cmd"
+            $stubHerdrCfg = Join-Path $stubHome ".config\herdr\config.toml"
+            if (-not (Test-Path -LiteralPath $stubStartupItem -PathType Leaf)) {
+              throw "host-stubbed install did not create startup item $stubStartupItem"
+            }
+            if (-not (Test-Path -LiteralPath $stubHerdrCfg -PathType Leaf)) {
+              throw "host-stubbed install did not create herdr sidebar config at $stubHerdrCfg"
+            }
+
+            $docStubJson = (& $stubLauncher doctor --no-start --json 2>$null) -join "`n"
+            $docStubExit = $LASTEXITCODE
+            $docStub = $docStubJson | ConvertFrom-Json
+            $hasJq = [bool](Get-Command jq -ErrorAction SilentlyContinue)
+            $failedChecks = @($docStub.data.checks | Where-Object { $_.status -eq "fail" })
+            if ($hasJq) {
+              if ($docStubExit -ne 0 -or -not $docStub.ok) {
+                throw "host-stubbed doctor --no-start --json expected exit 0 (jq available), got exit ${docStubExit}: $docStubJson"
+              }
+            } else {
+              $nonJqFails = @($failedChecks | Where-Object { -not ($_.layer -eq "install" -and $_.component -eq "jq") })
+              if ($docStubExit -ne 1 -or $nonJqFails.Count -gt 0) {
+                throw "host-stubbed doctor --no-start --json had unexpected failures (jq absent, exit=${docStubExit}): $docStubJson"
+              }
+            }
+            $binChk = $docStub.data.checks | Where-Object { $_.layer -eq "install" -and $_.component -eq "patmat_binary" } | Select-Object -First 1
+            $pathChk = $docStub.data.checks | Where-Object { $_.layer -eq "install" -and $_.component -eq "path" } | Select-Object -First 1
+            $sidebarChk = $docStub.data.checks | Where-Object { $_.layer -eq "install" -and $_.component -eq "herdr_sidebar" } | Select-Object -First 1
+            $daemonChk = $docStub.data.checks | Where-Object { $_.layer -eq "daemon" -and $_.component -eq "daemon" } | Select-Object -First 1
+            if (-not $binChk -or $binChk.status -ne "pass" -or -not $pathChk -or $pathChk.status -ne "pass" -or -not $sidebarChk -or $sidebarChk.status -ne "pass") {
+              throw "host-stubbed doctor missing expected install pass checks: $docStubJson"
+            }
+            if (-not $daemonChk -or $daemonChk.code -ne "daemon_stopped" -or $daemonChk.wakes_service -ne $false) {
+              throw "host-stubbed doctor daemon check did not remain passive/stopped: $docStubJson"
+            }
+
+            & $stubLauncher uninstall --json | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "host-stubbed uninstall failed with exit $LASTEXITCODE" }
+            if (Test-Path -LiteralPath $stubStartupItem) {
+              throw "host-stubbed uninstall did not remove owned startup item"
+            }
+          } finally {
+            $env:HOME = $origHome
+            $env:USERPROFILE = $origUserProfile
+            $env:APPDATA = $origAppData
+            $env:LOCALAPPDATA = $origLocalAppData
+            $env:PATMAT_HOME = $origPatmatHome
+            $env:PATMAT_BIN = $origPatmatBin
+            $env:PATH = $origPath
+            foreach ($cleanupDir in @($isoRoot, $isoStubRoot)) {
+              if (Test-Path -LiteralPath $cleanupDir) {
+                Remove-Item -LiteralPath $cleanupDir -Recurse -Force -ErrorAction SilentlyContinue
+              }
+            }
+          }
+
+      - name: Upload Windows x64 release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: patmat-windows-x64-bundle
+          path: |
+            dist/patmat-*-windows-x64.zip
+            dist/SHA256SUMS
+          retention-days: 7

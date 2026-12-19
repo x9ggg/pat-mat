@@ -18,6 +18,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -45,7 +46,8 @@ use crate::daemon::dsh::lifecycle::{
     LaunchResourceState, SelftestOp, SelftestRunBeginResult, SelftestRunResourcesResult,
     backfill_hc_terminal_process_identity_with_runner, extract_hc_terminal_pid,
     extract_readonly_account_credentials, is_structured_hc_already_finished,
-    is_structured_hc_not_found, probe_hc_core_observation_with_runner, valid_hc_core_id,
+    is_structured_hc_not_found, probe_hc_core_observation_with_runner,
+    require_existing_account_transport, valid_hc_core_id,
     verify_hc_get_backfill_response_with_runner, verify_hc_terminal_process_identity,
     verify_socket_incarnation,
 };
@@ -6257,6 +6259,8 @@ fn daemon_ask(
             to: to.to_string(),
             subject,
             body,
+            replace: false,
+            replace_id: None,
         },
     };
     client.call_with_timeout("ask", &params, Duration::from_secs(45))
@@ -6341,6 +6345,7 @@ pub fn resolve_workspace_base(
             )
             .with_stage("selftest"));
         }
+        #[cfg(unix)]
         if meta.uid() != uid {
             return Err(PatmatError::new(
                 ErrorCode::InvalidArgument,
@@ -6351,6 +6356,11 @@ pub fn resolve_workspace_base(
                 ),
             )
             .with_stage("selftest"));
+        }
+        #[cfg(windows)]
+        {
+            let _ = uid;
+            patmat::sys_windows::verify_owner_only_path(root, "selftest")?;
         }
         let canon = fs::canonicalize(root).map_err(|e| {
             PatmatError::new(
@@ -6381,8 +6391,14 @@ fn create_exclusive_private_dir(
     expected_parent: &Path,
     uid: u32,
 ) -> Result<(), PatmatError> {
-    let mut db = DirBuilder::new();
-    db.mode(0o700);
+    #[cfg(unix)]
+    let db = {
+        let mut db = DirBuilder::new();
+        db.mode(0o700);
+        db
+    };
+    #[cfg(not(unix))]
+    let db = DirBuilder::new();
     db.create(dir).map_err(|e| {
         PatmatError::new(
             ErrorCode::InternalError,
@@ -6400,14 +6416,24 @@ fn create_exclusive_private_dir(
         )
         .with_stage("selftest")
     })?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() || meta.uid() != uid {
+    #[cfg(unix)]
+    let bad_owner = meta.uid() != uid;
+    #[cfg(not(unix))]
+    let bad_owner = {
+        let _ = uid;
+        false
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() || bad_owner {
         return Err(PatmatError::new(
             ErrorCode::InternalError,
             format!("unsafe directory ownership or symlink at {}", dir.display()),
         )
         .with_stage("selftest"));
     }
+    #[cfg(unix)]
     let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    #[cfg(windows)]
+    let _ = patmat::sys_windows::apply_owner_only_dacl(dir);
     let canon_dir = fs::canonicalize(dir).map_err(|e| {
         PatmatError::new(
             ErrorCode::InternalError,
@@ -6431,20 +6457,17 @@ fn create_exclusive_private_dir(
 
 /// Write a private `0600` file using `O_NOFOLLOW` so symlinks are never followed.
 fn write_private_file(path: &Path, content: &str) -> Result<(), PatmatError> {
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|e| {
-            PatmatError::new(
-                ErrorCode::InternalError,
-                format!("failed to write {}: {e}", path.display()),
-            )
-            .with_stage("selftest")
-        })?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    let mut f = opts.open(path).map_err(|e| {
+        PatmatError::new(
+            ErrorCode::InternalError,
+            format!("failed to write {}: {e}", path.display()),
+        )
+        .with_stage("selftest")
+    })?;
     f.write_all(content.as_bytes()).map_err(|e| {
         PatmatError::new(
             ErrorCode::InternalError,
@@ -6452,7 +6475,10 @@ fn write_private_file(path: &Path, content: &str) -> Result<(), PatmatError> {
         )
         .with_stage("selftest")
     })?;
+    #[cfg(unix)]
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    #[cfg(windows)]
+    let _ = patmat::sys_windows::apply_owner_only_dacl(path);
     Ok(())
 }
 
@@ -6478,12 +6504,19 @@ pub fn safe_remove_owned_dir(
             path.display()
         ));
     }
+    #[cfg(unix)]
     if meta.uid() != expected_uid {
         return Err(format!(
             "refused removal of {}: owner uid {} != expected {expected_uid}",
             path.display(),
             meta.uid()
         ));
+    }
+    #[cfg(windows)]
+    {
+        let _ = expected_uid;
+        patmat::sys_windows::verify_owner_only_path(path, "selftest")
+            .map_err(|e| format!("refused removal of {}: {}", path.display(), e.message))?;
     }
     let name = path
         .file_name()
@@ -6940,6 +6973,7 @@ impl SelftestWorkspace {
         let patmat_wrapper = bin_dir.join("patmat");
         let wrapper_body = build_restricted_patmat_wrapper(&current_exe, &wrapper_log, paths);
         write_private_file(&patmat_wrapper, &wrapper_body)?;
+        #[cfg(unix)]
         fs::set_permissions(&patmat_wrapper, fs::Permissions::from_mode(0o700)).map_err(|e| {
             PatmatError::new(
                 ErrorCode::InternalError,
@@ -9527,7 +9561,9 @@ impl IsolatedHostEnv for HcSelftestEnv {
     ) -> Result<ThreeAgents, PatmatError> {
         for dir in [&self.xdg_run, &self.xdg_state, &self.xdg_cfg] {
             let mut db = DirBuilder::new();
-            db.recursive(true).mode(0o700);
+            db.recursive(true);
+            #[cfg(unix)]
+            db.mode(0o700);
             db.create(dir).map_err(|e| {
                 PatmatError::new(
                     ErrorCode::InternalError,
@@ -10101,6 +10137,70 @@ impl HcSelftestEnv {
 // Issue #15: Daemon-held `dsh --profile acp` selftest runner (rulings #83 Part 3 & #99)
 // =============================================================================
 
+fn precheck_dsh_existing_auth_with<T, FTransport, FExtract>(
+    use_existing_auth: bool,
+    require_transport: FTransport,
+    extract_credentials: FExtract,
+) -> Option<PatmatError>
+where
+    FTransport: FnOnce() -> Result<(), PatmatError>,
+    FExtract: FnOnce() -> Result<T, PatmatError>,
+{
+    if !use_existing_auth {
+        return None;
+    }
+    if let Err(err) = require_transport() {
+        return Some(err);
+    }
+    match extract_credentials() {
+        Ok(secret) => {
+            // Drop and zeroize immediately; Daemon will re-read directly into memory per instance.
+            drop(secret);
+            None
+        }
+        Err(err) => Some(err),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_dsh_existing_auth_unavailable_report(
+    host: HostKind,
+    host_version: String,
+    host_surface: Option<String>,
+    client_version: String,
+    isolation_label: &str,
+    workspace_strategy: &str,
+    nonce: String,
+    duration_ms: u64,
+    cleanup: CleanupReport,
+    workspace_retained: Option<String>,
+    auth_err: &PatmatError,
+) -> CombinationReport {
+    CombinationReport {
+        host: host.as_str().to_string(),
+        host_version,
+        host_surface,
+        client: "dsh".to_string(),
+        client_version,
+        status: SelftestStatus::Unverified,
+        reason_code: Some("authentication_unavailable".to_string()),
+        block_reason: Some(SelftestBlockReason::AuthenticationRequired),
+        message: Some(format!(
+            "Read-only existing DeepSeek account auth unavailable: {} (no paid scenarios started; ~/.dsh/.credentials.yaml was never modified).",
+            auth_err.message
+        )),
+        isolation: isolation_label.to_string(),
+        transport: "acp_stdio_mcp".to_string(),
+        mcp_status: "isolated_mcp_configured".to_string(),
+        workspace_strategy: workspace_strategy.to_string(),
+        nonce,
+        duration_ms,
+        scenarios: Vec::new(),
+        cleanup,
+        workspace_retained,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_dsh_combination(
     run_id: &str,
@@ -10159,7 +10259,9 @@ fn run_dsh_combination(
     let dsh_home = ws.root.join("dsh_home");
     {
         let mut db = DirBuilder::new();
-        db.recursive(true).mode(0o700);
+        db.recursive(true);
+        #[cfg(unix)]
+        db.mode(0o700);
         if let Err(e) = db.create(&dsh_home) {
             let _ = ws.remove(paths.uid);
             return CombinationReport {
@@ -10229,26 +10331,22 @@ fn run_dsh_combination(
     };
     let has_safe_auth = deepseek_api_key.is_some() || use_existing_auth || fake_auth;
 
-    // If the user explicitly selected the read-only existing-auth account path, pre-validate that
-    // the local credentials source exists, has owner-only permissions, no symlinks, and contains a
-    // valid official `deepseek-account-platform/default` grant BEFORE launching host sessions.
-    let existing_auth_precheck_err = if use_existing_auth {
-        let real_home = std::env::var("HOME").ok();
-        match extract_readonly_account_credentials(
-            real_home.as_deref(),
-            existing_auth_source_override.as_deref(),
-            paths.uid,
-        ) {
-            Ok(secret) => {
-                // Drop and zeroize immediately; Daemon will re-read directly into memory per instance.
-                drop(secret);
-                None
-            }
-            Err(err) => Some(err),
-        }
-    } else {
-        None
-    };
+    // If the user explicitly selected the read-only existing-auth account path, verify platform
+    // credential transport capability first and then pre-validate that the local credentials
+    // source exists, has owner-only permissions, no symlinks, and contains a valid official
+    // `deepseek-account-platform/default` grant BEFORE launching host sessions.
+    let existing_auth_precheck_err = precheck_dsh_existing_auth_with(
+        use_existing_auth,
+        require_existing_account_transport,
+        || {
+            let real_home = std::env::var("HOME").ok();
+            extract_readonly_account_credentials(
+                real_home.as_deref(),
+                existing_auth_source_override.as_deref(),
+                paths.uid,
+            )
+        },
+    );
 
     if let Some(auth_err) = existing_auth_precheck_err {
         let mut cleanup = CleanupReport::default();
@@ -10260,29 +10358,19 @@ fn run_dsh_combination(
                 .errors
                 .push(format!("failed to remove temp workspace: {e}"));
         }
-        return CombinationReport {
-            host: host.as_str().to_string(),
+        return build_dsh_existing_auth_unavailable_report(
+            host,
             host_version,
             host_surface,
-            client: "dsh".to_string(),
             client_version,
-            status: SelftestStatus::Unverified,
-            reason_code: Some("authentication_unavailable".to_string()),
-            block_reason: Some(SelftestBlockReason::AuthenticationRequired),
-            message: Some(format!(
-                "Read-only existing DeepSeek account auth unavailable: {} (no paid scenarios started; ~/.dsh/.credentials.yaml was never modified).",
-                auth_err.message
-            )),
-            isolation: isolation_label.to_string(),
-            transport: "acp_stdio_mcp".to_string(),
-            mcp_status: "isolated_mcp_configured".to_string(),
-            workspace_strategy: ws.workspace_strategy.to_string(),
+            isolation_label,
+            ws.workspace_strategy,
             nonce,
-            duration_ms: combo_start.elapsed().as_millis() as u64,
-            scenarios: Vec::new(),
+            combo_start.elapsed().as_millis() as u64,
             cleanup,
             workspace_retained,
-        };
+            &auth_err,
+        );
     }
 
     // F3: Mint a short-lived authenticated selftest run context bound to this coordinator
@@ -11144,7 +11232,9 @@ impl DshSelftestEnv {
                 let hc = self.hc.as_mut().expect("hc env present");
                 for dir in [&hc.xdg_run, &hc.xdg_state, &hc.xdg_cfg] {
                     let mut db = DirBuilder::new();
-                    db.recursive(true).mode(0o700);
+                    db.recursive(true);
+                    #[cfg(unix)]
+                    db.mode(0o700);
                     db.create(dir).map_err(|e| {
                         PatmatError::new(
                             ErrorCode::InternalError,
@@ -11225,7 +11315,9 @@ impl DshSelftestEnv {
         let dsh_sub_home = self.dsh_home.join(full_name);
         let dsh_isolated_home = self.home_dir.join(full_name);
         let mut db = DirBuilder::new();
-        db.recursive(true).mode(0o700);
+        db.recursive(true);
+        #[cfg(unix)]
+        db.mode(0o700);
         let _ = db.create(&dsh_sub_home);
         let _ = db.create(&dsh_isolated_home);
         let (hc_session, hc_xdg_run, hc_xdg_state, hc_xdg_cfg) = match &self.hc {
@@ -12290,11 +12382,28 @@ fn run_cmd_with_timeout(
 }
 
 fn find_on_path(path_env: &str, name: &str) -> Option<PathBuf> {
-    for dir in path_env.split(':').filter(|s| !s.is_empty()) {
-        let cand = Path::new(dir).join(name);
-        if let Ok(meta) = fs::metadata(&cand) {
-            if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
-                return Some(cand);
+    for dir in std::env::split_paths(path_env) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        #[cfg(windows)]
+        let cands = [
+            dir.join(format!("{name}.exe")),
+            dir.join(format!("{name}.cmd")),
+            dir.join(format!("{name}.bat")),
+            dir.join(name),
+        ];
+        #[cfg(not(windows))]
+        let cands = [dir.join(name)];
+        for cand in cands {
+            if let Ok(meta) = fs::metadata(&cand) {
+                #[cfg(unix)]
+                let exec = meta.is_file() && (meta.permissions().mode() & 0o111) != 0;
+                #[cfg(not(unix))]
+                let exec = meta.is_file();
+                if exec {
+                    return Some(cand);
+                }
             }
         }
     }
@@ -12349,6 +12458,7 @@ fn embedded_build_revision() -> String {
 }
 
 fn socket_generation(path: &str) -> String {
+    #[cfg(unix)]
     if let Ok(meta) = fs::symlink_metadata(path) {
         if !meta.file_type().is_symlink() {
             return format!("sock:{}:{}", meta.dev(), meta.ino());
@@ -12362,20 +12472,21 @@ fn write_private_json<T: Serialize>(path: &Path, val: &T) -> std::io::Result<()>
         fs::create_dir_all(parent)?;
     }
     let bytes = serde_json::to_vec_pretty(val).map_err(std::io::Error::other)?;
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    let mut f = opts.open(path)?;
     f.write_all(&bytes)?;
     f.write_all(b"\n")?;
+    #[cfg(unix)]
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    #[cfg(windows)]
+    let _ = patmat::sys_windows::apply_owner_only_dacl(path);
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use patmat_core::envelope::SubjectSource;
@@ -12430,6 +12541,25 @@ mod tests {
             turn_state: None,
             terminal_outcome: None,
             result_status: None,
+            queue_state: None,
+            defer_reason: None,
+            last_attempt_at: None,
+            target_paused_reason: None,
+            replaced_by: None,
+            cancel_reason: None,
+            task_kind: None,
+            result_mode: None,
+            result_source: None,
+            result_availability: None,
+            auto_result: None,
+            discrepancy: None,
+            parent_instance_id: None,
+            elapsed_ms: None,
+            completed_at: None,
+            notification_suppressed: None,
+            delivery_resolution: None,
+            batch: None,
+            retry_of_id: None,
         }
     }
 
@@ -13474,6 +13604,25 @@ mod tests {
                 turn_state: None,
                 terminal_outcome: None,
                 result_status: None,
+                queue_state: None,
+                defer_reason: None,
+                last_attempt_at: None,
+                target_paused_reason: None,
+                replaced_by: None,
+                cancel_reason: None,
+                task_kind: None,
+                result_mode: None,
+                result_source: None,
+                result_availability: None,
+                auto_result: None,
+                discrepancy: None,
+                parent_instance_id: None,
+                elapsed_ms: None,
+                completed_at: None,
+                notification_suppressed: None,
+                delivery_resolution: None,
+                batch: None,
+                retry_of_id: None,
             }
         };
 
@@ -14172,6 +14321,25 @@ mod tests {
             turn_state: None,
             terminal_outcome: None,
             result_status: None,
+            queue_state: None,
+            defer_reason: None,
+            last_attempt_at: None,
+            target_paused_reason: None,
+            replaced_by: None,
+            cancel_reason: None,
+            task_kind: None,
+            result_mode: None,
+            result_source: None,
+            result_availability: None,
+            auto_result: None,
+            discrepancy: None,
+            parent_instance_id: None,
+            elapsed_ms: None,
+            completed_at: None,
+            notification_suppressed: None,
+            delivery_resolution: None,
+            batch: None,
+            retry_of_id: None,
         };
         let rep = evaluate_round_trip(&RoundTripCheckInput {
             scenario_name: "round_trip_receive",
@@ -14245,6 +14413,25 @@ mod tests {
             turn_state: None,
             terminal_outcome: None,
             result_status: None,
+            queue_state: None,
+            defer_reason: None,
+            last_attempt_at: None,
+            target_paused_reason: None,
+            replaced_by: None,
+            cancel_reason: None,
+            task_kind: None,
+            result_mode: None,
+            result_source: None,
+            result_availability: None,
+            auto_result: None,
+            discrepancy: None,
+            parent_instance_id: None,
+            elapsed_ms: None,
+            completed_at: None,
+            notification_suppressed: None,
+            delivery_resolution: None,
+            batch: None,
+            retry_of_id: None,
         };
 
         let t0 = Instant::now();
@@ -16324,5 +16511,126 @@ exit 0
             serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
         assert_eq!(disk.resources[0].process_pid, Some(my_pid));
         assert_eq!(disk.resources[0].process_start_us, Some(my_start_us));
+    }
+}
+
+#[cfg(test)]
+mod dsh_existing_auth_platform_tests {
+    use super::*;
+    use crate::daemon::dsh::lifecycle::require_existing_account_transport_for_platform;
+
+    #[test]
+    fn dsh_selftest_existing_auth_precheck_rejects_windows_before_reading_and_maps_unverified() {
+        let mut extract_calls = 0usize;
+        let auth_err = precheck_dsh_existing_auth_with(
+            true,
+            || require_existing_account_transport_for_platform(false),
+            || -> Result<(), PatmatError> {
+                extract_calls += 1;
+                Ok(())
+            },
+        )
+        .expect("Windows existing-auth precheck must fail early");
+        assert_eq!(auth_err.code, ErrorCode::AuthDenied);
+        assert_eq!(auth_err.stage.as_deref(), Some("dsh"));
+        assert!(auth_err.message.contains("Windows"), "{auth_err:?}");
+        assert_eq!(
+            extract_calls, 0,
+            "selftest precheck must fail BEFORE reading credential files on Windows"
+        );
+
+        let report = build_dsh_existing_auth_unavailable_report(
+            HostKind::Herdr,
+            "herdr 1.0".to_string(),
+            None,
+            "dsh 1.0".to_string(),
+            "isolated_workdir_with_existing_auth",
+            "system_temp",
+            "nonce123".to_string(),
+            5,
+            CleanupReport::default(),
+            None,
+            &auth_err,
+        );
+        assert_eq!(report.status, SelftestStatus::Unverified);
+        assert_eq!(
+            report.reason_code.as_deref(),
+            Some("authentication_unavailable")
+        );
+        assert_eq!(
+            report.block_reason,
+            Some(SelftestBlockReason::AuthenticationRequired)
+        );
+        assert_eq!(report.isolation, "isolated_workdir_with_existing_auth");
+        assert!(report.scenarios.is_empty());
+        let msg = report.message.as_deref().unwrap_or_default();
+        assert!(
+            msg.contains("Read-only existing DeepSeek account auth unavailable:")
+                && msg.contains("Windows")
+                && msg.contains(
+                    "(no paid scenarios started; ~/.dsh/.credentials.yaml was never modified)."
+                ),
+            "unexpected selftest report message: {msg}"
+        );
+    }
+
+    #[test]
+    fn dsh_selftest_existing_auth_precheck_preserves_api_key_priority_zero_cred_and_unix_extract() {
+        // 1. DEEPSEEK_API_KEY present (`use_existing_auth = false` even with `--allow-existing-auth`)
+        //    and zero-credential mode (`allow_existing_auth = false`) bypass the existing-auth check.
+        for (deepseek_api_key, allow_existing_auth) in [(Some("sk-live-key"), true), (None, false)]
+        {
+            let use_existing_auth = deepseek_api_key.is_none() && allow_existing_auth;
+            assert!(!use_existing_auth);
+            let err = precheck_dsh_existing_auth_with(
+                use_existing_auth,
+                || panic!("transport check must not run when use_existing_auth is false"),
+                || -> Result<(), PatmatError> {
+                    panic!("credential reader must not run when use_existing_auth is false")
+                },
+            );
+            assert!(err.is_none());
+        }
+
+        // 2. Unix synthetic credentials precheck continues to pass cleanly.
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let uid = unsafe { libc::geteuid() };
+            let dsh_dir = tmp.path().join(".dsh");
+            fs::create_dir(&dsh_dir).unwrap();
+            fs::set_permissions(&dsh_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let creds = dsh_dir.join(".credentials.yaml");
+            fs::write(
+                &creds,
+                "version: 1\nrecords:\n  deepseek-account-platform/default:\n    kind: grant\n    payload:\n      version: 1\n      token: dsh_mock_selftest_precheck_tok\n      issuer: https://platform.deepseek.com\n",
+            )
+            .unwrap();
+            fs::set_permissions(&creds, fs::Permissions::from_mode(0o600)).unwrap();
+            let home_str = tmp.path().to_string_lossy().into_owned();
+
+            let err =
+                precheck_dsh_existing_auth_with(true, require_existing_account_transport, || {
+                    extract_readonly_account_credentials(Some(&home_str), None, uid)
+                });
+            assert!(err.is_none(), "expected Unix precheck to pass: {err:?}");
+        }
+
+        // 3. On non-Unix (Windows), calling the real precheck with `require_existing_account_transport`
+        //    returns the early capability error without invoking `extract_readonly_account_credentials`.
+        #[cfg(not(unix))]
+        {
+            let mut extract_calls = 0usize;
+            let err =
+                precheck_dsh_existing_auth_with(true, require_existing_account_transport, || {
+                    extract_calls += 1;
+                    extract_readonly_account_credentials(None, None, 0)
+                })
+                .expect("Windows real transport precheck must fail early");
+            assert_eq!(err.code, ErrorCode::AuthDenied);
+            assert_eq!(err.stage.as_deref(), Some("dsh"));
+            assert!(err.message.contains("Windows"), "{err:?}");
+            assert_eq!(extract_calls, 0);
+        }
     }
 }

@@ -21,6 +21,7 @@
 //! - Per P0-C, `conversation_key` always returns `ConversationKey::ConnectionLocal`.
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -302,9 +303,12 @@ pub fn resolve_antigravity_config_target(
 fn read_existing_json_doc(path: &Path) -> Result<(Value, Option<u32>), String> {
     match fs::read_to_string(path) {
         Ok(raw) => {
+            #[cfg(unix)]
             let mode = fs::metadata(path)
                 .ok()
                 .map(|m| m.permissions().mode() & 0o777);
+            #[cfg(not(unix))]
+            let mode: Option<u32> = None;
             if raw.trim().is_empty() {
                 return Ok((Value::Object(Default::default()), mode));
             }
@@ -380,13 +384,22 @@ fn atomic_write_target_preserving_mode(
     let tmp_path = parent.join(format!(".{file_name}.patmat-tmp-{pid}"));
     fs::write(&tmp_path, content)
         .map_err(|e| format!("failed to write temp config {}: {e}", tmp_path.display()))?;
-    let mode = existing_mode.unwrap_or(0o600);
-    if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode)) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "failed to set permissions on {}: {e}",
-            tmp_path.display()
-        ));
+    #[cfg(unix)]
+    {
+        let mode = existing_mode.unwrap_or(0o600);
+        if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode)) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "failed to set permissions on {}: {e}",
+                tmp_path.display()
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = existing_mode;
+    #[cfg(windows)]
+    if target_path.exists() {
+        let _ = fs::remove_file(target_path);
     }
     if let Err(e) = fs::rename(&tmp_path, target_path) {
         let _ = fs::remove_file(&tmp_path);
@@ -478,7 +491,7 @@ pub fn remove_antigravity_registration(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::os::unix::fs::symlink;
 

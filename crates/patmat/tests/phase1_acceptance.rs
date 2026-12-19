@@ -86,7 +86,13 @@ impl AcceptanceSandbox {
         let root = TempDir::new().expect("create temp root");
         let sock_dir = tempfile::Builder::new()
             .prefix("pmacc-")
-            .tempdir_in("/private/tmp")
+            .tempdir_in(if cfg!(target_os = "macos") {
+                std::path::PathBuf::from("/private/tmp")
+            } else if cfg!(unix) {
+                std::path::PathBuf::from("/tmp")
+            } else {
+                std::env::temp_dir()
+            })
             .expect("create short socket dir in /private/tmp");
         fs::set_permissions(sock_dir.path(), fs::Permissions::from_mode(0o700))
             .expect("chmod 0700 sock_dir");
@@ -517,6 +523,16 @@ case "${1:-}" in
             exit 1
             ;;
         esac
+        ;;
+      read)
+        target=$1
+        if [ -f "$state/screen_${target}" ]; then
+          cat "$state/screen_${target}"
+        elif [ -f "$state/screen" ]; then
+          cat "$state/screen"
+        else
+          printf '\033[1m›\033[0m \033[2mAsk to do anything\033[0m\n  ? for shortcuts\n'
+        fi
         ;;
       send-keys)
         target=${1:-}

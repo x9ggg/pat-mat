@@ -3,8 +3,13 @@
 
 pub mod after_start;
 pub mod cards;
+pub mod close;
+pub mod notifications;
 pub mod projections;
+pub mod queue;
+pub mod recovery;
 pub mod reservations;
+pub mod results;
 pub mod turns;
 
 pub use after_start::{AfterStartRecord, AfterStartState, NewAfterStartSeed};
@@ -12,21 +17,54 @@ pub use cards::{
     InstanceReconcileStatus, LongTermCardKey, LongTermCardMutation, LongTermCardRecord,
     canonicalize_card_kind,
 };
+pub use close::{
+    ClosedAskTermination, ClosedInstanceTerminationSummary, ClosedQueueTermination,
+    ClosedTurnTermination, ClosedUnknownDeliveryItem, OpenTargetAskSummary,
+};
+pub use notifications::{
+    EnqueueNotificationJobParams, NOTIFICATION_JOB_PAYLOAD_ALLOWED_KEYS,
+    NOTIFICATION_JOBS_SCHEMA_VERSION, NotificationCrashRecoveryReport, NotificationJobCasKey,
+    NotificationJobClaimResult, NotificationJobEnqueueOutcome, NotificationJobRecord,
+    NotificationJobState, NotificationKind, NotificationTaskKind, TargetClosedNotificationPayload,
+    is_notification_seq_gated, validate_notification_job_payload_json,
+};
 pub use patmat_core::evidence::{ManagedTurnOutcome, ManagedTurnState};
 pub use projections::{CardProjectionRecord, ProjectionUpdateOutcome};
+pub use queue::{
+    AutoVerifyCommitOutcome, CancelAuthority, CancelSelector, CancelledTaskRecord,
+    DeliveryBatchRecord, DeliveryQueueItem, DeliveryResolutionRecord, ExistingPendingSlot,
+    HumanResolveOutcome, LateEvidenceReconcile, PendingSlotPolicy, QueueBatchClaimResult,
+    QueueClaimResult, QueueCrashRecoveryReport, QueueEnqueueMeta, QueuedAskAdmission,
+    QueuedNoticeAdmission, RedispatchAuthority, ResolveDeliveryParams, RevokeClientOutcome,
+    TargetQueueState,
+};
+pub use recovery::{
+    ActiveWorkSnapshot, NotificationResumeEligibility, QueueResumeEligibility,
+    inspect_active_work_readonly,
+};
 pub use reservations::{
     NewSpawnReservationParams, SpawnAdmission, SpawnCapacitySnapshot, SpawnReservationDetail,
     SpawnReservationRecord, SpawnReservationState,
+};
+pub use results::{
+    ActiveInstanceAsk, AutoResultCommitOutcome, LiveTranscriptPeerInfo, NewTaskMetaParams,
+    OpenAutoResultCandidate, ReplyReconcileMode, ResultRevisionRecord, TaskHistoryFilter,
+    TaskHistoryRow, TaskResultMetaRecord, read_agy_conversation_summaries_ro,
 };
 pub use turns::{
     ChildTurnCandidate, ManagedTurnFinalizeResult, ManagedTurnRecord, StopPrepareOutcome,
 };
 
 use std::collections::BTreeSet;
+#[cfg(unix)]
 use std::ffi::{CStr, CString};
-use std::fs::{self, OpenOptions};
+use std::fs;
+#[cfg(unix)]
+use std::fs::OpenOptions;
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -41,16 +79,21 @@ use patmat_core::evidence::{DeliveryState, ExecutionState, NotificationState, Re
 use patmat_core::identity::{HostKind, Incarnation};
 use patmat_core::ids::{IdKind, format_id, format_message_id, is_legacy_ask_id};
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, TransactionBehavior, backup::Backup, params,
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, backup::Backup,
+    params,
 };
 use sha2::{Digest, Sha256};
 
 /// Current schema `PRAGMA user_version` supported by this build.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 6;
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("migrations/0001_initial.sql")),
     (2, include_str!("migrations/0002_phase2.sql")),
+    (3, include_str!("migrations/0003_delivery_queue.sql")),
+    (4, include_str!("migrations/0004_phase3_turns_results.sql")),
+    (5, include_str!("migrations/0005_delivery_recovery.sql")),
+    (6, include_str!("migrations/0006_notification_jobs.sql")),
 ];
 
 const DAY_MS: i64 = 86_400_000;
@@ -159,11 +202,38 @@ pub struct DesktopAdmissionCheck<'a> {
     pub connection_id: &'a str,
 }
 
+/// Counts of preserved relationships verified atomically during Main-Agent-only `rename_agent` (#36).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RenamePreservedCounts {
+    pub preserved_child_count: usize,
+    pub preserved_pending_queue_count: usize,
+    pub preserved_open_ask_count: usize,
+}
+
 /// Result of Transaction A for a persistent `ask`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AskAdmission {
     /// Newly admitted in `asks` + `deliveries(state='queued')` with a unique Q14 ask ID.
     Admitted { ask_id: String },
+    /// Exact replay of an already admitted `operation_id`.
+    Replay {
+        state: String,
+        request_id: Option<String>,
+        outcome_json: Option<String>,
+    },
+}
+
+/// Outcome of atomically admitting AND claiming a protected Branch B pre-turn-1 Codex first prompt
+/// (`herdr` `codex` `CreatedIdentityPending`, FIX-09) inside a single `BEGIN IMMEDIATE` transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreTurn1FirstPromptClaim {
+    /// Newly admitted AND atomically claimed (`state = 'sending'`, `claim_state = 'claimed'`,
+    /// `deliveries.state = 'sending'`, optional `first_prompt_prefix` atomically marked `'sending'`)
+    /// so normal queue workers cannot steal it before turn-1 bootstrap completes.
+    Claimed {
+        item: Box<DeliveryQueueItem>,
+        claimed_first_prompt_prefix: Option<String>,
+    },
     /// Exact replay of an already admitted `operation_id`.
     Replay {
         state: String,
@@ -205,6 +275,18 @@ pub struct PersistedAskRecord {
     pub turn: Option<i64>,
     pub turn_state: Option<ManagedTurnState>,
     pub terminal_outcome: Option<ManagedTurnOutcome>,
+    pub queue_state: Option<String>,
+    pub defer_reason: Option<String>,
+    pub last_attempt_at: Option<i64>,
+    pub target_paused_reason: Option<String>,
+    pub replaced_by: Option<String>,
+    pub cancel_reason: Option<String>,
+    pub task_meta: Option<TaskResultMetaRecord>,
+    pub result_revisions: Vec<ResultRevisionRecord>,
+    pub last_reply_reconcile: Option<ReplyReconcileMode>,
+    pub delivery_resolution: Option<DeliveryResolutionRecord>,
+    pub batch: Option<DeliveryBatchRecord>,
+    pub retry_of_id: Option<String>,
 }
 
 /// Persisted operation record from `operations` (used by `result --operation`, rulings Q5, Q16).
@@ -306,6 +388,7 @@ pub struct CleanupReport {
     pub expired_after_start_states: usize,
     pub expired_card_projections: usize,
     pub expired_spawn_reservations: usize,
+    pub expired_notification_jobs: usize,
     pub expired_instances: usize,
     pub expired_operations: usize,
     pub expired_management_connections: usize,
@@ -500,6 +583,7 @@ impl Store {
                     format!("failed to create backup dir {}: {e}", backup_dir.display()),
                 )
             })?;
+            #[cfg(unix)]
             let _ = fs::set_permissions(&backup_dir, fs::Permissions::from_mode(0o700));
             let backup_path = backup_dir.join(format!("state-v{current_version}-{now_ms}.sqlite3"));
             create_online_backup(&conn, &backup_path)?;
@@ -654,20 +738,38 @@ impl Store {
         &mut self.conn
     }
 
-    /// Mark incomplete Phase 1 deliveries/notifications interrupted by a prior daemon crash
-    /// without resending automatically (rulings Q8, Q18).
+    /// Mark incomplete Phase 1/2/3 deliveries and notifications interrupted by a prior daemon crash
+    /// without resending automatically (rulings Q8, Q18; Issue #39 AC1 & AC4).
     fn recover_interrupted_on_startup(&mut self, now_ms: i64) -> Result<(), PatmatError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("startup recovery tx: {e}")))?;
-        tx.execute(
+
+        // Phase 3 #39/#40: recover durable `delivery_queue` FIRST so:
+        // - `sending` items become `delivery_unknown` (`uncertain_sent`) AND pause their target;
+        // - `queued` management items for revoked/superseded clients are cancelled (`credential_revoked`);
+        // - remaining `queued` items stay `queued` (`confirmed_not_sent`) and are NOT flipped to `failed`.
+        let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
+        let _ =
+            queue::recover_queue_on_startup_in_tx(&tx, self.schema_version, answered_ms, now_ms)?;
+
+        let queued_op_sql = if self.schema_version >= 3 {
             "UPDATE operations SET state = 'failed', updated_at = ?1
              WHERE state = 'pending'
-               AND operation_id IN (SELECT operation_id FROM deliveries WHERE state = 'queued')",
-            params![now_ms],
-        )
-        .map_err(|e| {
+               AND operation_id IN (
+                   SELECT d.operation_id FROM deliveries d
+                   WHERE d.state = 'queued'
+                     AND d.message_id NOT IN (
+                         SELECT dq.message_id FROM delivery_queue dq WHERE dq.state = 'queued'
+                     )
+               )"
+        } else {
+            "UPDATE operations SET state = 'failed', updated_at = ?1
+             WHERE state = 'pending'
+               AND operation_id IN (SELECT operation_id FROM deliveries WHERE state = 'queued')"
+        };
+        tx.execute(queued_op_sql, params![now_ms]).map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
                 format!("recover queued operations: {e}"),
@@ -685,46 +787,44 @@ impl Store {
                 format!("recover sending operations: {e}"),
             )
         })?;
-        // Phase 2 #27: any `spawn` operation left in `'pending'` across a daemon crash (e.g.
-        // between Stage 2 child commit and Stage 3 initial prompt completion) must recover to
-        // `'unknown'` while retaining its Stage 2 `outcome_json` (child address) and any linked
-        // `request_id` so callers never see a misleading `'completed'` without Turn 1.
+        // Phase 2 #27 + Phase 3 FIX-09: any `spawn` or `start_agent` operation left in `'pending'`
+        // across a daemon crash (e.g. between Stage 2 commit and Stage 3 initial prompt completion)
+        // must recover to `'unknown'` while retaining its Stage 2 `outcome_json` and any linked
+        // `request_id` so callers never see a misleading `'completed'` or eternal `'pending'`.
         tx.execute(
             "UPDATE operations SET state = 'unknown', updated_at = ?1
-             WHERE method = 'spawn' AND state = 'pending'",
+             WHERE method IN ('spawn', 'start_agent') AND state = 'pending'",
             params![now_ms],
         )
         .map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
-                format!("recover pending spawn operations: {e}"),
+                format!("recover pending spawn/start_agent operations: {e}"),
             )
         })?;
-        tx.execute(
-            "UPDATE deliveries SET state = 'failed', host_code = 'interrupted_before_send', finished_at = ?1 WHERE state = 'queued'",
-            params![now_ms],
-        )
-        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("recover queued deliveries: {e}")))?;
+        let queued_deliv_sql = if self.schema_version >= 3 {
+            "UPDATE deliveries SET state = 'failed', host_code = 'interrupted_before_send', finished_at = ?1
+             WHERE state = 'queued'
+               AND message_id NOT IN (SELECT message_id FROM delivery_queue WHERE state = 'queued')"
+        } else {
+            "UPDATE deliveries SET state = 'failed', host_code = 'interrupted_before_send', finished_at = ?1 WHERE state = 'queued'"
+        };
+        tx.execute(queued_deliv_sql, params![now_ms]).map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("recover queued deliveries: {e}"),
+            )
+        })?;
         tx.execute(
             "UPDATE deliveries SET state = 'unknown', host_code = 'interrupted_during_send', finished_at = ?1 WHERE state = 'sending'",
             params![now_ms],
         )
         .map_err(|e| store_err(ErrorCode::StoreFailure, format!("recover sending deliveries: {e}")))?;
-        tx.execute(
-            "UPDATE notifications SET state = 'failed', finished_at = ?1, error_code = 'interrupted_before_notify' WHERE state = 'pending'",
-            params![now_ms],
-        )
-        .map_err(|e| {
-            store_err(
-                ErrorCode::StoreFailure,
-                format!("recover pending notifications: {e}"),
-            )
-        })?;
-        tx.execute(
-            "UPDATE notifications SET state = 'unknown', finished_at = ?1, error_code = 'interrupted_during_notify' WHERE state = 'claimed'",
-            params![now_ms],
-        )
-        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("recover claimed notifications: {e}")))?;
+        let _ = notifications::recover_notification_jobs_on_startup_in_tx(
+            &tx,
+            self.schema_version,
+            now_ms,
+        )?;
         tx.execute(
             "UPDATE management_connections SET disconnected_at = ?1 WHERE disconnected_at IS NULL",
             params![now_ms],
@@ -1255,6 +1355,20 @@ impl Store {
                     &old_id,
                     now_ms,
                 )?;
+                let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
+                let mut ended_queued = queue::terminate_queued_items_for_ended_target_in_tx(
+                    &tx,
+                    self.schema_version,
+                    &old_id,
+                    "stale_instance",
+                    answered_ms,
+                    now_ms,
+                )?;
+                for id in ended_queued.drain(..) {
+                    if !archived_asks.contains(&id) {
+                        archived_asks.push(id);
+                    }
+                }
                 let _ = reservations::release_reservation_for_child_in_tx(
                     &tx,
                     self.schema_version,
@@ -1664,6 +1778,152 @@ impl Store {
         Ok((child_rec, rel_rec))
     }
 
+    /// Atomically commit a newly launched independent Main Agent (`start_agent`, Phase 3 #36):
+    /// - Ends any stale live instance previously recorded at `(session_id, pane_id)`.
+    /// - Inserts the new live Main Agent `instances` row.
+    /// - Strictly DOES NOT insert into `spawn_relations` or `spawn_reservations` (NOT a sub-agent,
+    ///   NEVER consumes sub-agent concurrency quota).
+    /// - Seeds optional `after_start_states` rows (`post_start_once` / `first_prompt_prefix`).
+    /// - Updates the `operations` row (`state = op_state`, `outcome_json`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_started_main_agent(
+        &mut self,
+        session_id: &str,
+        pane_id: &str,
+        kind: &str,
+        incarnation: &Incarnation,
+        current_name: Option<&str>,
+        operation_id: &str,
+        after_start_seeds: &[NewAfterStartSeed],
+        op_state: &str,
+        now_ms: i64,
+        new_random: impl FnOnce() -> [u8; 16],
+        build_outcome_json: impl FnOnce(&str) -> String,
+    ) -> Result<InstanceRecord, PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("commit_started_main_agent tx: {e}"),
+                )
+            })?;
+
+        let stale_ids: Vec<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT instance_id FROM instances WHERE session_id = ?1 AND pane_id = ?2 AND ended_at IS NULL",
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("select stale main-agent pane instance: {e}"),
+                    )
+                })?;
+            let rows = stmt
+                .query_map(params![session_id, pane_id], |row| row.get(0))
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("query stale main-agent pane instance: {e}"),
+                    )
+                })?;
+            rows.collect::<Result<Vec<String>, _>>().map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("read stale main-agent pane instance: {e}"),
+                )
+            })?
+        };
+        tx.execute(
+            "UPDATE instances SET ended_at = ?1 WHERE session_id = ?2 AND pane_id = ?3 AND ended_at IS NULL",
+            params![now_ms, session_id, pane_id],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("end stale main-agent pane instance: {e}"),
+            )
+        })?;
+        for stale_id in stale_ids {
+            turns::close_open_turns_for_child_in_tx(&tx, self.schema_version, &stale_id, now_ms)?;
+            reservations::release_reservation_for_child_in_tx(
+                &tx,
+                self.schema_version,
+                &stale_id,
+                now_ms,
+            )?;
+        }
+
+        let instance_id = format_id(IdKind::Instance, new_random());
+        tx.execute(
+            "INSERT INTO instances (instance_id, session_id, pane_id, kind, incarnation_kind, incarnation_value, current_name, first_seen_at, last_seen_at, ended_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
+            params![
+                instance_id,
+                session_id,
+                pane_id,
+                kind,
+                incarnation.kind,
+                incarnation.value,
+                current_name,
+                now_ms,
+                now_ms
+            ],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("insert started main agent instance: {e}"),
+            )
+        })?;
+
+        for seed in after_start_seeds {
+            after_start::insert_after_start_in_tx(
+                &tx,
+                &instance_id,
+                operation_id,
+                seed.mode,
+                &seed.payload,
+                now_ms,
+            )?;
+        }
+
+        let outcome_json = build_outcome_json(&instance_id);
+        validate_persisted_outcome_json(&outcome_json)?;
+        tx.execute(
+            "UPDATE operations SET state = ?1, outcome_json = ?2, updated_at = ?3 WHERE operation_id = ?4",
+            params![op_state, outcome_json, now_ms, operation_id],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("update start_agent operation stage 2: {e}"),
+            )
+        })?;
+
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("commit_started_main_agent commit: {e}"),
+            )
+        })?;
+
+        Ok(InstanceRecord {
+            instance_id,
+            session_id: session_id.to_string(),
+            pane_id: pane_id.to_string(),
+            kind: kind.to_string(),
+            incarnation_kind: incarnation.kind.clone(),
+            incarnation_value: incarnation.value.clone(),
+            current_name: current_name.map(str::to_string),
+            first_seen_at: now_ms,
+            last_seen_at: now_ms,
+            ended_at: None,
+        })
+    }
+
     /// Look up the active authoritative parent-child ownership record for `child_instance_id`
     /// (rulings Q24). Returns `None` if this instance was not spawned through the daemon or its
     /// relation has already ended.
@@ -1973,6 +2233,359 @@ impl Store {
         Ok(())
     }
 
+    /// Atomically commit a Main-Agent-only safe rename (`rename_agent`, Phase 3 #36) inside one
+    /// `BEGIN IMMEDIATE` transaction:
+    /// - Re-verifies desktop client/connection validity (if desktop caller).
+    /// - Re-verifies target instance is still live (`ended_at IS NULL`) with exact 5-field identity.
+    /// - Re-verifies target is NOT a sub-agent (active `spawn_relations` or `spawn_reservations`).
+    /// - Updates ONLY `instances.current_name` and pending `delivery_queue` display metadata,
+    ///   strictly preserving `instance_id`, `spawn_relations`, `delivery_queue` IDs/order, `asks`,
+    ///   and `replies`, and NEVER mutating `long_term_cards`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_manage_rename_agent(
+        &mut self,
+        operation_id: &str,
+        instance_id: &str,
+        expected_session_id: &str,
+        expected_pane_id: &str,
+        expected_kind: &str,
+        expected_incarnation_kind: &str,
+        expected_incarnation_value: &str,
+        new_full_name: &str,
+        new_address: &str,
+        desktop_check: Option<&DesktopAdmissionCheck<'_>>,
+        now_ms: i64,
+        build_outcome_json: impl FnOnce(RenamePreservedCounts) -> String,
+    ) -> Result<RenamePreservedCounts, PatmatError> {
+        self.complete_manage_rename_agent_inner(
+            operation_id,
+            instance_id,
+            expected_session_id,
+            expected_pane_id,
+            expected_kind,
+            expected_incarnation_kind,
+            expected_incarnation_value,
+            new_full_name,
+            new_address,
+            desktop_check,
+            now_ms,
+            build_outcome_json,
+            #[cfg(any(test, feature = "test-support"))]
+            false,
+        )
+    }
+
+    /// Test-only commit-fault entry point simulating SQLite commit failure AFTER host card rename
+    /// succeeded (FIX-07.2).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_manage_rename_agent_commit_fault(
+        &mut self,
+        operation_id: &str,
+        instance_id: &str,
+        expected_session_id: &str,
+        expected_pane_id: &str,
+        expected_kind: &str,
+        expected_incarnation_kind: &str,
+        expected_incarnation_value: &str,
+        new_full_name: &str,
+        new_address: &str,
+        desktop_check: Option<&DesktopAdmissionCheck<'_>>,
+        now_ms: i64,
+        build_outcome_json: impl FnOnce(RenamePreservedCounts) -> String,
+    ) -> Result<RenamePreservedCounts, PatmatError> {
+        self.complete_manage_rename_agent_inner(
+            operation_id,
+            instance_id,
+            expected_session_id,
+            expected_pane_id,
+            expected_kind,
+            expected_incarnation_kind,
+            expected_incarnation_value,
+            new_full_name,
+            new_address,
+            desktop_check,
+            now_ms,
+            build_outcome_json,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn complete_manage_rename_agent_inner(
+        &mut self,
+        operation_id: &str,
+        instance_id: &str,
+        expected_session_id: &str,
+        expected_pane_id: &str,
+        expected_kind: &str,
+        expected_incarnation_kind: &str,
+        expected_incarnation_value: &str,
+        new_full_name: &str,
+        new_address: &str,
+        desktop_check: Option<&DesktopAdmissionCheck<'_>>,
+        now_ms: i64,
+        build_outcome_json: impl FnOnce(RenamePreservedCounts) -> String,
+        #[cfg(any(test, feature = "test-support"))] inject_commit_fault: bool,
+    ) -> Result<RenamePreservedCounts, PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("complete_manage_rename_agent tx: {e}"),
+                )
+            })?;
+
+        if let Some(chk) = desktop_check {
+            let client_row: Option<(Vec<u8>, i64, Option<i64>)> = tx
+                .query_row(
+                    "SELECT credential_hash, paired_at, revoked_at
+                     FROM management_clients WHERE client_id = ?1",
+                    params![chk.client_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("verify desktop client in rename_agent: {e}"),
+                    )
+                })?;
+            let Some((cred_hash, paired_at, revoked_at)) = client_row else {
+                return Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!("desktop client {} is no longer paired.", chk.client_id),
+                )
+                .with_stage("auth"));
+            };
+            if revoked_at.is_some()
+                || paired_at != chk.expected_paired_at
+                || !constant_time_eq(&cred_hash, chk.expected_credential_hash)
+            {
+                return Err(PatmatError::new(
+                    ErrorCode::CredentialRevoked,
+                    format!(
+                        "desktop client {} was revoked before rename_agent completed.",
+                        chk.client_id
+                    ),
+                )
+                .with_stage("auth"));
+            }
+            let conn_row: Option<(String, Option<i64>)> = tx
+                .query_row(
+                    "SELECT client_id, disconnected_at
+                     FROM management_connections WHERE connection_id = ?1",
+                    params![chk.connection_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("verify desktop connection in rename_agent: {e}"),
+                    )
+                })?;
+            if !matches!(conn_row, Some((cid, None)) if cid == chk.client_id) {
+                return Err(PatmatError::new(
+                    ErrorCode::CredentialRevoked,
+                    "management connection was disconnected or revoked before rename_agent completed.",
+                )
+                .with_stage("auth"));
+            }
+        }
+
+        type StoredInstRow = (String, String, String, String, String, Option<i64>);
+        let stored: Option<StoredInstRow> = tx
+            .query_row(
+                "SELECT session_id, pane_id, kind, incarnation_kind, incarnation_value, ended_at
+                 FROM instances WHERE instance_id = ?1",
+                params![instance_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("load target instance in rename_agent: {e}"),
+                )
+            })?;
+        match stored {
+            Some((sess_id, pane_id, kind, inc_kind, inc_val, None))
+                if sess_id == expected_session_id
+                    && pane_id == expected_pane_id
+                    && kind == expected_kind
+                    && inc_kind == expected_incarnation_kind
+                    && inc_val == expected_incarnation_value => {}
+            _ => {
+                return Err(PatmatError::new(
+                    ErrorCode::StaleInstance,
+                    format!(
+                        "target instance {instance_id} is no longer live or its identity changed; rename_agent refused."
+                    ),
+                )
+                .with_stage("identity"));
+            }
+        }
+
+        if cards::is_sub_agent_in_tx(
+            &tx,
+            self.schema_version,
+            instance_id,
+            expected_session_id,
+            expected_pane_id,
+        )? {
+            return Err(PatmatError::new(
+                ErrorCode::NotAuthorized,
+                "rename_agent is only permitted for Main Agents; sub-agent renaming is forbidden.",
+            )
+            .with_stage("auth")
+            .with_target(instance_id));
+        }
+
+        let inst_rows = tx
+            .execute(
+                "UPDATE instances SET current_name = ?1, last_seen_at = ?2 WHERE instance_id = ?3",
+                params![new_full_name, now_ms, instance_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("update renamed instance current_name: {e}"),
+                )
+            })?;
+        if inst_rows != 1 {
+            return Err(store_err(
+                ErrorCode::StoreFailure,
+                format!("expected 1 instance row for {instance_id}, updated {inst_rows}"),
+            ));
+        }
+
+        if self.schema_version >= 3 {
+            tx.execute(
+                "UPDATE delivery_queue
+                 SET target_address = ?1, target_display = ?2, updated_at = ?3
+                 WHERE target_instance_id = ?4 AND state IN ('queued', 'sending')",
+                params![new_address, new_full_name, now_ms, instance_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("refresh pending queue display after rename: {e}"),
+                )
+            })?;
+        }
+
+        let preserved_child_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM spawn_relations WHERE parent_instance_id = ?1 AND ended_at IS NULL",
+                params![instance_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("count active child relations on rename: {e}"),
+                )
+            })?;
+
+        let preserved_pending_queue_count: i64 = if self.schema_version >= 3 {
+            tx.query_row(
+                "SELECT COUNT(*) FROM delivery_queue WHERE target_instance_id = ?1 AND state IN ('queued', 'sending')",
+                params![instance_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("count pending queue items on rename: {e}"),
+                )
+            })?
+        } else {
+            0
+        };
+
+        let preserved_open_ask_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*)
+                 FROM asks a
+                 LEFT JOIN replies r ON r.ask_id = a.id
+                 WHERE (a.to_instance_id = ?1 OR (a.from_type = 'agent' AND a.from_id = ?1))
+                   AND r.ask_id IS NULL
+                   AND a.expires_at > ?2",
+                params![instance_id, now_ms],
+                |row| row.get(0),
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("count open asks on rename: {e}"),
+                )
+            })?;
+
+        let counts = RenamePreservedCounts {
+            preserved_child_count: preserved_child_count.max(0) as usize,
+            preserved_pending_queue_count: preserved_pending_queue_count.max(0) as usize,
+            preserved_open_ask_count: preserved_open_ask_count.max(0) as usize,
+        };
+        let outcome_json = build_outcome_json(counts);
+        validate_persisted_outcome_json(&outcome_json)?;
+        let op_rows = tx
+            .execute(
+                "UPDATE operations SET state = 'completed', outcome_json = ?1, updated_at = ?2 WHERE operation_id = ?3",
+                params![outcome_json, now_ms, operation_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("complete rename_agent op: {e}"),
+                )
+            })?;
+        if op_rows != 1 {
+            return Err(store_err(
+                ErrorCode::StoreFailure,
+                format!("expected 1 operation row for {operation_id}, updated {op_rows}"),
+            ));
+        }
+
+        #[cfg(any(test, feature = "test-support"))]
+        if inject_commit_fault {
+            tx.execute_batch(
+                "PRAGMA defer_foreign_keys = ON;
+                 INSERT INTO management_connections (
+                     connection_id, client_id, conversation_id, connected_at, disconnected_at
+                 ) VALUES (
+                     'c_fault_inject_rename_commit', '__patmat_nonexistent_fault_client__', NULL, 0, NULL
+                 );",
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("inject rename commit fault: {e}"),
+                )
+            })?;
+        }
+
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("commit complete_manage_rename_agent: {e}"),
+            )
+        })?;
+        Ok(counts)
+    }
+
     /// Transaction A for one-way `tell` notices (rulings Q8, Q10, Q14):
     /// - Reserves `operation_id` (handling replay / `operation_conflict`).
     /// - Allocates a unique Q14 message ID (retrying up to 3 times on collision; `id_generation_failed` on exhaustion).
@@ -1988,8 +2601,176 @@ impl Store {
         to_instance_id: &str,
         id_prefix: &str,
         now_ms: i64,
-        mut next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
     ) -> Result<NoticeAdmission, PatmatError> {
+        match self.admit_notice_inner(
+            operation_id,
+            principal_id,
+            canonical_args,
+            from_instance_id,
+            to_instance_id,
+            id_prefix,
+            now_ms,
+            None,
+            PendingSlotPolicy::default(),
+            next_random,
+            |_| Ok((String::new(), String::new())),
+            #[cfg(any(test, feature = "test-support"))]
+            false,
+        )? {
+            QueuedNoticeAdmission::Admitted { message_id, .. } => {
+                Ok(NoticeAdmission::Admitted { message_id })
+            }
+            QueuedNoticeAdmission::Replay {
+                state,
+                request_id,
+                outcome_json,
+            } => Ok(NoticeAdmission::Replay {
+                state,
+                request_id,
+                outcome_json,
+            }),
+            QueuedNoticeAdmission::PendingSlotOccupied(_) => {
+                unreachable!("PendingSlotPolicy::default() never returns PendingSlotOccupied")
+            }
+        }
+    }
+
+    /// Transaction A for one-way `tell` notices with atomic v3 `delivery_queue` persistence
+    /// (Issue #39 AC1): persists `operations`, `notices`, `deliveries(queued)`, AND
+    /// `delivery_queue(queued)` in one `BEGIN IMMEDIATE` transaction before reporting acceptance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_notice_with_queue(
+        &mut self,
+        operation_id: &str,
+        principal_id: &str,
+        canonical_args: &[u8],
+        from_instance_id: &str,
+        to_instance_id: &str,
+        id_prefix: &str,
+        now_ms: i64,
+        queue_meta: &QueueEnqueueMeta<'_>,
+        next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
+    ) -> Result<NoticeAdmission, PatmatError> {
+        match self.admit_notice_inner(
+            operation_id,
+            principal_id,
+            canonical_args,
+            from_instance_id,
+            to_instance_id,
+            id_prefix,
+            now_ms,
+            Some(queue_meta),
+            PendingSlotPolicy::default(),
+            next_random,
+            render_envelope,
+            #[cfg(any(test, feature = "test-support"))]
+            false,
+        )? {
+            QueuedNoticeAdmission::Admitted { message_id, .. } => {
+                Ok(NoticeAdmission::Admitted { message_id })
+            }
+            QueuedNoticeAdmission::Replay {
+                state,
+                request_id,
+                outcome_json,
+            } => Ok(NoticeAdmission::Replay {
+                state,
+                request_id,
+                outcome_json,
+            }),
+            QueuedNoticeAdmission::PendingSlotOccupied(_) => {
+                unreachable!("PendingSlotPolicy::default() never returns PendingSlotOccupied")
+            }
+        }
+    }
+
+    /// Transaction A for one-way `tell` notices with atomic v3 `delivery_queue` persistence AND
+    /// ordinary single-pending-slot deduplication / atomic replacement (Issue #40 AC1/AC2).
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_notice_with_slot(
+        &mut self,
+        operation_id: &str,
+        principal_id: &str,
+        canonical_args: &[u8],
+        from_instance_id: &str,
+        to_instance_id: &str,
+        id_prefix: &str,
+        now_ms: i64,
+        queue_meta: &QueueEnqueueMeta<'_>,
+        slot_policy: PendingSlotPolicy<'_>,
+        next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
+    ) -> Result<QueuedNoticeAdmission, PatmatError> {
+        self.admit_notice_inner(
+            operation_id,
+            principal_id,
+            canonical_args,
+            from_instance_id,
+            to_instance_id,
+            id_prefix,
+            now_ms,
+            Some(queue_meta),
+            slot_policy,
+            next_random,
+            render_envelope,
+            #[cfg(any(test, feature = "test-support"))]
+            false,
+        )
+    }
+
+    /// Test-only fault-injection entry point triggering a real SQLite deferred-FK `COMMIT` failure
+    /// during queued `tell` admission / slot replacement (#40 AC4).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_notice_with_slot_commit_fault(
+        &mut self,
+        operation_id: &str,
+        principal_id: &str,
+        canonical_args: &[u8],
+        from_instance_id: &str,
+        to_instance_id: &str,
+        id_prefix: &str,
+        now_ms: i64,
+        queue_meta: &QueueEnqueueMeta<'_>,
+        slot_policy: PendingSlotPolicy<'_>,
+        next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
+    ) -> Result<QueuedNoticeAdmission, PatmatError> {
+        self.admit_notice_inner(
+            operation_id,
+            principal_id,
+            canonical_args,
+            from_instance_id,
+            to_instance_id,
+            id_prefix,
+            now_ms,
+            Some(queue_meta),
+            slot_policy,
+            next_random,
+            render_envelope,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn admit_notice_inner(
+        &mut self,
+        operation_id: &str,
+        principal_id: &str,
+        canonical_args: &[u8],
+        from_instance_id: &str,
+        to_instance_id: &str,
+        id_prefix: &str,
+        now_ms: i64,
+        queue_meta: Option<&QueueEnqueueMeta<'_>>,
+        slot_policy: PendingSlotPolicy<'_>,
+        mut next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
+        #[cfg(any(test, feature = "test-support"))] inject_commit_fault: bool,
+    ) -> Result<QueuedNoticeAdmission, PatmatError> {
         let digest = sha256_hex(canonical_args);
         let tx = self
             .conn
@@ -2026,7 +2807,7 @@ impl Store {
         if let Some(row) = existing {
             if row.principal_id == principal_id && row.method == "tell" && row.args_sha256 == digest
             {
-                return Ok(NoticeAdmission::Replay {
+                return Ok(QueuedNoticeAdmission::Replay {
                     state: row.state,
                     request_id: row.request_id,
                     outcome_json: row.outcome_json,
@@ -2046,6 +2827,45 @@ impl Store {
             from_instance_id,
             to_instance_id,
         )?;
+
+        // Issue #40 AC1/AC2: check ordinary shared pending slot across `ask` and `tell`.
+        let mut replace_old: Option<DeliveryQueueItem> = None;
+        if let Some(meta) = queue_meta {
+            if slot_policy.enforce_ordinary_slot
+                && patmat_core::queue::is_ordinary_shared_slot_item(
+                    meta.from_type,
+                    meta.origin_class,
+                    meta.message_kind,
+                )
+            {
+                let is_parent_target: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM spawn_relations WHERE child_instance_id = ?1 AND parent_instance_id = ?2 AND ended_at IS NULL)",
+                        params![to_instance_id, from_instance_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(false);
+                match queue::check_and_prepare_ordinary_slot_in_tx(
+                    &tx,
+                    self.schema_version,
+                    meta.from_id,
+                    meta.target_instance_id,
+                    meta.target_address,
+                    meta.target_host,
+                    slot_policy,
+                    is_parent_target,
+                    now_ms,
+                )? {
+                    queue::OrdinarySlotCheck::Proceed => {}
+                    queue::OrdinarySlotCheck::Occupied(slot) => {
+                        return Ok(QueuedNoticeAdmission::PendingSlotOccupied(Box::new(slot)));
+                    }
+                    queue::OrdinarySlotCheck::Replace(old) => {
+                        replace_old = Some(*old);
+                    }
+                }
+            }
+        }
 
         // Q14: allocate unique message ID in the shared deliveries namespace (up to 3 retries).
         let mut allocated: Option<String> = None;
@@ -2075,6 +2895,20 @@ impl Store {
             )
             .with_stage("admission"));
         };
+
+        let mut replaced_id: Option<String> = None;
+        if let Some(old_item) = replace_old {
+            let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
+            queue::mark_queue_item_replaced_in_tx(
+                &tx,
+                self.schema_version,
+                &old_item,
+                &message_id,
+                answered_ms,
+                now_ms,
+            )?;
+            replaced_id = Some(old_item.message_id);
+        }
 
         tx.execute(
             "INSERT INTO operations (operation_id, principal_id, method, args_sha256, state, request_id, outcome_json, created_at, updated_at)
@@ -2106,10 +2940,45 @@ impl Store {
         )
         .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert delivery: {e}")))?;
 
+        if let Some(meta) = queue_meta {
+            let (input_marker, rendered_envelope) = render_envelope(&message_id)?;
+            queue::insert_queue_item_in_tx(
+                &tx,
+                self.schema_version,
+                &message_id,
+                operation_id,
+                meta,
+                &input_marker,
+                &rendered_envelope,
+                now_ms,
+            )?;
+        }
+
+        #[cfg(any(test, feature = "test-support"))]
+        if inject_commit_fault {
+            tx.execute_batch(
+                "PRAGMA defer_foreign_keys = ON;
+                 INSERT INTO management_connections (
+                     connection_id, client_id, conversation_id, connected_at, disconnected_at
+                 ) VALUES (
+                     'c_fault_inject_tell_slot_commit', '__patmat_nonexistent_fault_client__', NULL, 0, NULL
+                 );",
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("inject notice commit fault: {e}"),
+                )
+            })?;
+        }
+
         tx.commit()
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("commit admit_notice: {e}")))?;
 
-        Ok(NoticeAdmission::Admitted { message_id })
+        Ok(QueuedNoticeAdmission::Admitted {
+            message_id,
+            replaced_id,
+        })
     }
 
     /// Transaction B: conditionally claim `deliveries.state = 'sending'` before invoking the host
@@ -2190,7 +3059,186 @@ impl Store {
         req: &NewAskParams<'_>,
         next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
     ) -> Result<AskAdmission, PatmatError> {
-        self.admit_ask_inner(req, None, next_random)
+        Self::unwrap_non_slot_ask_admission(self.admit_ask_inner(
+            req,
+            "ask",
+            None,
+            None,
+            PendingSlotPolicy::default(),
+            None,
+            next_random,
+            |_| Ok((String::new(), String::new())),
+            #[cfg(any(test, feature = "test-support"))]
+            false,
+        )?)
+    }
+
+    /// Transaction A for persistent `ask` requests with atomic v3 `delivery_queue` persistence
+    /// (Issue #39 AC1): atomically writes `operations`, `asks`, `deliveries(queued)`, optional
+    /// `managed_turns`, and `delivery_queue(queued)` before acceptance is reported.
+    pub fn admit_ask_with_queue(
+        &mut self,
+        req: &NewAskParams<'_>,
+        queue_meta: &QueueEnqueueMeta<'_>,
+        next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
+    ) -> Result<AskAdmission, PatmatError> {
+        Self::unwrap_non_slot_ask_admission(self.admit_ask_inner(
+            req,
+            "ask",
+            None,
+            Some(queue_meta),
+            PendingSlotPolicy::default(),
+            None,
+            next_random,
+            render_envelope,
+            #[cfg(any(test, feature = "test-support"))]
+            false,
+        )?)
+    }
+
+    /// Transaction A for persistent `ask` requests with atomic v3 `delivery_queue` AND v4
+    /// `task_results_meta` persistence (Issue #43).
+    pub fn admit_ask_with_meta_and_queue(
+        &mut self,
+        req: &NewAskParams<'_>,
+        queue_meta: Option<&QueueEnqueueMeta<'_>>,
+        task_meta: Option<&NewTaskMetaParams<'_>>,
+        next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
+    ) -> Result<AskAdmission, PatmatError> {
+        Self::unwrap_non_slot_ask_admission(self.admit_ask_inner(
+            req,
+            "ask",
+            None,
+            queue_meta,
+            PendingSlotPolicy::default(),
+            task_meta,
+            next_random,
+            render_envelope,
+            #[cfg(any(test, feature = "test-support"))]
+            false,
+        )?)
+    }
+
+    /// Transaction A for persistent `ask` requests with atomic v3 `delivery_queue` persistence AND
+    /// ordinary single-pending-slot deduplication / atomic replacement (Issue #40 AC1/AC2).
+    pub fn admit_ask_with_slot(
+        &mut self,
+        req: &NewAskParams<'_>,
+        queue_meta: &QueueEnqueueMeta<'_>,
+        slot_policy: PendingSlotPolicy<'_>,
+        next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
+    ) -> Result<QueuedAskAdmission, PatmatError> {
+        self.admit_ask_inner(
+            req,
+            "ask",
+            None,
+            Some(queue_meta),
+            slot_policy,
+            None,
+            next_random,
+            render_envelope,
+            #[cfg(any(test, feature = "test-support"))]
+            false,
+        )
+    }
+
+    /// Transaction A for persistent `ask` requests combining ordinary single-pending-slot
+    /// deduplication/replacement (#40) with v4 `task_results_meta` persistence (#43).
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_ask_with_slot_and_meta(
+        &mut self,
+        req: &NewAskParams<'_>,
+        queue_meta: &QueueEnqueueMeta<'_>,
+        slot_policy: PendingSlotPolicy<'_>,
+        task_meta: Option<&NewTaskMetaParams<'_>>,
+        next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
+    ) -> Result<QueuedAskAdmission, PatmatError> {
+        self.admit_ask_inner(
+            req,
+            "ask",
+            None,
+            Some(queue_meta),
+            slot_policy,
+            task_meta,
+            next_random,
+            render_envelope,
+            #[cfg(any(test, feature = "test-support"))]
+            false,
+        )
+    }
+
+    /// Test-only fault-injection entry point triggering a real SQLite deferred-FK `COMMIT` failure
+    /// during queued `ask` admission / slot replacement (#40 AC4).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn admit_ask_with_slot_commit_fault(
+        &mut self,
+        req: &NewAskParams<'_>,
+        queue_meta: &QueueEnqueueMeta<'_>,
+        slot_policy: PendingSlotPolicy<'_>,
+        next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
+    ) -> Result<QueuedAskAdmission, PatmatError> {
+        self.admit_ask_inner(
+            req,
+            "ask",
+            None,
+            Some(queue_meta),
+            slot_policy,
+            None,
+            next_random,
+            render_envelope,
+            true,
+        )
+    }
+
+    /// Test-only fault-injection entry point combining slot replacement + v4 `task_results_meta`
+    /// with a real SQLite deferred-FK `COMMIT` failure (#40 AC4 + #43).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_ask_with_slot_and_meta_commit_fault(
+        &mut self,
+        req: &NewAskParams<'_>,
+        queue_meta: &QueueEnqueueMeta<'_>,
+        slot_policy: PendingSlotPolicy<'_>,
+        task_meta: Option<&NewTaskMetaParams<'_>>,
+        next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
+    ) -> Result<QueuedAskAdmission, PatmatError> {
+        self.admit_ask_inner(
+            req,
+            "ask",
+            None,
+            Some(queue_meta),
+            slot_policy,
+            task_meta,
+            next_random,
+            render_envelope,
+            true,
+        )
+    }
+
+    fn unwrap_non_slot_ask_admission(adm: QueuedAskAdmission) -> Result<AskAdmission, PatmatError> {
+        match adm {
+            QueuedAskAdmission::Admitted { ask_id, .. } => Ok(AskAdmission::Admitted { ask_id }),
+            QueuedAskAdmission::Replay {
+                state,
+                request_id,
+                outcome_json,
+            } => Ok(AskAdmission::Replay {
+                state,
+                request_id,
+                outcome_json,
+            }),
+            QueuedAskAdmission::PendingSlotOccupied(_) => {
+                unreachable!("PendingSlotPolicy::default() never returns PendingSlotOccupied")
+            }
+        }
     }
 
     /// Transaction A for management `ask_agent` requests (F7): executes the same atomic admission
@@ -2205,15 +3253,576 @@ impl Store {
         desktop_check: Option<&DesktopAdmissionCheck<'_>>,
         next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
     ) -> Result<AskAdmission, PatmatError> {
-        self.admit_ask_inner(req, desktop_check, next_random)
+        Self::unwrap_non_slot_ask_admission(self.admit_ask_inner(
+            req,
+            "ask",
+            desktop_check,
+            None,
+            PendingSlotPolicy::default(),
+            None,
+            next_random,
+            |_| Ok((String::new(), String::new())),
+            #[cfg(any(test, feature = "test-support"))]
+            false,
+        )?)
     }
 
-    fn admit_ask_inner(
+    /// Transaction A for management `ask_agent` requests with atomic v3 `delivery_queue`
+    /// persistence (Issue #39 AC1 + F7).
+    pub fn admit_management_ask_with_queue(
         &mut self,
         req: &NewAskParams<'_>,
         desktop_check: Option<&DesktopAdmissionCheck<'_>>,
-        mut next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        queue_meta: &QueueEnqueueMeta<'_>,
+        next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
     ) -> Result<AskAdmission, PatmatError> {
+        match self.admit_ask_inner(
+            req,
+            "ask",
+            desktop_check,
+            Some(queue_meta),
+            PendingSlotPolicy::default(),
+            None,
+            next_random,
+            render_envelope,
+            #[cfg(any(test, feature = "test-support"))]
+            false,
+        )? {
+            QueuedAskAdmission::Admitted { ask_id, .. } => Ok(AskAdmission::Admitted { ask_id }),
+            QueuedAskAdmission::Replay {
+                state,
+                request_id,
+                outcome_json,
+            } => Ok(AskAdmission::Replay {
+                state,
+                request_id,
+                outcome_json,
+            }),
+            QueuedAskAdmission::PendingSlotOccupied(_) => {
+                unreachable!("PendingSlotPolicy::default() never returns PendingSlotOccupied")
+            }
+        }
+    }
+
+    /// Transaction A for management `ask_agent` or `send_message` targeting a Main Agent with
+    /// atomic v3 `delivery_queue` + v4 `task_results_meta` persistence and F7 desktop re-check (#43).
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_management_task_with_queue(
+        &mut self,
+        req: &NewAskParams<'_>,
+        op_method: &str,
+        desktop_check: Option<&DesktopAdmissionCheck<'_>>,
+        queue_meta: &QueueEnqueueMeta<'_>,
+        task_meta: Option<&NewTaskMetaParams<'_>>,
+        next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
+    ) -> Result<AskAdmission, PatmatError> {
+        Self::unwrap_non_slot_ask_admission(self.admit_ask_inner(
+            req,
+            op_method,
+            desktop_check,
+            Some(queue_meta),
+            PendingSlotPolicy::default(),
+            task_meta,
+            next_random,
+            render_envelope,
+            #[cfg(any(test, feature = "test-support"))]
+            false,
+        )?)
+    }
+
+    /// Narrow protected atomic admission + claim transaction for `start_agent` Branch B
+    /// (`herdr` `codex` `CreatedIdentityPending`, FIX-09 / SPEC-6).
+    ///
+    /// Executes strictly inside ONE `BEGIN IMMEDIATE` transaction:
+    /// 1. Checks `operations` replay/conflict for `req.operation_id`.
+    /// 2. Verifies target is STILL the exact same live started Main Agent instance
+    ///    (`ended_at IS NULL`, exact 5-field identity match, not a sub-agent).
+    /// 3. Verifies NO existing `target_queue_states` pause, NO earlier queued/sending item,
+    ///    and NO unresolved `delivery_unknown` item on this target.
+    /// 4. Verifies pairing generation is NOT revoked (`check_management_auth_active_in_tx`,
+    ///    intentionally ignoring mere client disconnect).
+    /// 5. Atomically inspects & allocates any pending `first_prompt_prefix` and renders the
+    ///    composed envelope (rolling back cleanly on render/prefix failure).
+    /// 6. Inserts `operations`, `asks`, `deliveries(state='sending')`,
+    ///    `delivery_queue(state='sending', claim_state='claimed')`, `task_results_meta`, links
+    ///    `start_operation_id`, and marks `first_prompt_prefix` `'sending'` so normal queue
+    ///    workers cannot steal the turn-1 bootstrap item while crash recovery and
+    ///    `resolve_delivery` have full durable queue visibility from the moment of claim.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_and_claim_pre_turn1_management_first_prompt(
+        &mut self,
+        req: &NewAskParams<'_>,
+        op_method: &str,
+        start_operation_id: Option<&str>,
+        expected_target_kind: &str,
+        expected_incarnation_kind: &str,
+        expected_incarnation_value: &str,
+        queue_meta: &QueueEnqueueMeta<'_>,
+        task_meta: Option<&NewTaskMetaParams<'_>>,
+        mut next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        render_envelope: impl FnOnce(&str, Option<&str>) -> Result<(String, String), PatmatError>,
+    ) -> Result<PreTurn1FirstPromptClaim, PatmatError> {
+        if self.schema_version < 3 {
+            return Err(store_err(
+                ErrorCode::StoreFailure,
+                "pre-turn-1 first prompt claim requires schema v3+",
+            ));
+        }
+        if req.from_type != "management"
+            || queue_meta.origin_class != patmat_core::queue::QueueOriginClass::Management
+            || queue_meta.target_instance_id != req.to_instance_id
+        {
+            return Err(PatmatError::new(
+                ErrorCode::InvalidArgument,
+                "pre-turn-1 claimed admission is restricted to management tasks targeting the started instance",
+            )
+            .with_stage("admission"));
+        }
+
+        let digest = sha256_hex(req.canonical_args);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("admit_and_claim_pre_turn1 tx: {e}"),
+                )
+            })?;
+
+        // 1. Replay / conflict check on `req.operation_id`.
+        type OpRow = (
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+        );
+        let existing: Option<OpRow> = tx
+            .query_row(
+                "SELECT principal_id, method, args_sha256, state, request_id, outcome_json
+                 FROM operations WHERE operation_id = ?1",
+                params![req.operation_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("select pre-turn-1 op: {e}"),
+                )
+            })?;
+        if let Some((pid, method, sha, state, request_id, outcome_json)) = existing {
+            if pid == req.principal_id && method == op_method && sha == digest {
+                return Ok(PreTurn1FirstPromptClaim::Replay {
+                    state,
+                    request_id,
+                    outcome_json,
+                });
+            }
+            return Err(PatmatError::new(
+                ErrorCode::OperationConflict,
+                format!(
+                    "operation_id {} was already used for a different request",
+                    req.operation_id
+                ),
+            )
+            .with_stage("admission")
+            .with_operation_id(req.operation_id));
+        }
+
+        // 2. Verify target is STILL the exact same live started Main Agent instance.
+        type StoredInstRow = (String, String, String, String, String, Option<i64>);
+        let stored: Option<StoredInstRow> = tx
+            .query_row(
+                "SELECT session_id, pane_id, kind, incarnation_kind, incarnation_value, ended_at
+                 FROM instances WHERE instance_id = ?1",
+                params![req.to_instance_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("verify started instance in pre-turn-1 claim: {e}"),
+                )
+            })?;
+        match stored {
+            Some((sess_id, pane_id, kind, inc_kind, inc_val, None))
+                if sess_id == req.to_session_id
+                    && pane_id == req.to_pane_id
+                    && kind == expected_target_kind
+                    && inc_kind == expected_incarnation_kind
+                    && inc_val == expected_incarnation_value => {}
+            _ => {
+                return Err(PatmatError::new(
+                    ErrorCode::StaleInstance,
+                    format!(
+                        "started target instance {} is no longer live or its identity changed; pre-turn-1 first prompt refused.",
+                        req.to_instance_id
+                    ),
+                )
+                .with_stage("admission")
+                .with_target(req.to_address));
+            }
+        }
+        if cards::is_sub_agent_in_tx(
+            &tx,
+            self.schema_version,
+            req.to_instance_id,
+            req.to_session_id,
+            req.to_pane_id,
+        )? {
+            return Err(PatmatError::new(
+                ErrorCode::NotAuthorized,
+                "pre-turn-1 Main Agent first prompt path cannot target a sub-agent.",
+            )
+            .with_stage("admission")
+            .with_target(req.to_address));
+        }
+
+        // 3. Verify NO existing target pause, NO earlier queued/sending item, and NO unresolved
+        //    `delivery_unknown` item on this target.
+        if let Some(tqs) =
+            queue::load_target_queue_state_in_conn(&tx, self.schema_version, req.to_instance_id)?
+        {
+            if let Some(reason) = tqs.paused_reason {
+                return Err(PatmatError::new(
+                    ErrorCode::OperationConflict,
+                    format!(
+                        "target {} queue is already paused ({reason}); refusing pre-turn-1 first prompt.",
+                        req.to_address
+                    ),
+                )
+                .with_stage("admission")
+                .with_target(req.to_address));
+            }
+        }
+        let active_queue_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM delivery_queue
+                 WHERE target_instance_id = ?1 AND state IN ('queued', 'sending')",
+                params![req.to_instance_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("check earlier queued items in pre-turn-1 claim: {e}"),
+                )
+            })?;
+        if active_queue_count > 0 {
+            return Err(PatmatError::new(
+                ErrorCode::OperationConflict,
+                format!(
+                    "target {} already has {active_queue_count} queued/sending item(s); refusing pre-turn-1 direct claim.",
+                    req.to_address
+                ),
+            )
+            .with_stage("admission")
+            .with_target(req.to_address));
+        }
+        if self.schema_version >= 5 {
+            let unresolved_unknown: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*)
+                     FROM delivery_queue dq
+                     LEFT JOIN delivery_resolutions dr ON dr.message_id = dq.message_id
+                     WHERE dq.target_instance_id = ?1
+                       AND dq.state = 'delivery_unknown'
+                       AND (dr.resolution_state IS NULL OR dr.resolution_state = 'pending')",
+                    params![req.to_instance_id],
+                    |row| row.get(0),
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("check unresolved unknown items in pre-turn-1 claim: {e}"),
+                    )
+                })?;
+            if unresolved_unknown > 0 {
+                return Err(PatmatError::new(
+                    ErrorCode::OperationConflict,
+                    format!(
+                        "target {} has an unresolved delivery_unknown item; refusing pre-turn-1 direct claim.",
+                        req.to_address
+                    ),
+                )
+                .with_stage("admission")
+                .with_target(req.to_address));
+            }
+        }
+
+        // 4. Verify pairing generation is NOT revoked (disconnect alone does NOT revoke pairing!).
+        if let Some(revoked_client_id) =
+            queue::check_management_auth_active_in_tx(&tx, queue_meta.auth_scope)?
+        {
+            return Err(PatmatError::new(
+                ErrorCode::CredentialRevoked,
+                format!(
+                    "management authorization for {revoked_client_id} was revoked or superseded before pre-turn-1 first prompt; not sent."
+                ),
+            )
+            .with_stage("auth")
+            .with_target(req.to_address));
+        }
+
+        // 5. Atomically inspect any `first_prompt_prefix` row for this started instance.
+        let prefix_row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT state, payload FROM after_start_states
+                 WHERE child_instance_id = ?1 AND mode = ?2",
+                params![
+                    req.to_instance_id,
+                    patmat_core::config::AfterStartMode::FirstPromptPrefix.as_str()
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("load first_prompt_prefix in pre-turn-1 claim: {e}"),
+                )
+            })?;
+        let pending_prefix: Option<String> = match prefix_row {
+            Some((st, payload)) if st == "pending" => Some(payload),
+            Some((st, _)) if st == "sending" || st == "unknown" => {
+                return Err(PatmatError::new(
+                    ErrorCode::OperationConflict,
+                    format!(
+                        "first_prompt_prefix for {} is already in state '{st}'; refusing duplicate pre-turn-1 claim.",
+                        req.to_address
+                    ),
+                )
+                .with_stage("first_prompt")
+                .with_target(req.to_address));
+            }
+            _ => None,
+        };
+
+        // 6. Allocate unique Q14 ask ID in the shared message namespace.
+        let mut allocated: Option<String> = None;
+        for _ in 0..3 {
+            let bytes = next_random().map_err(|e| {
+                PatmatError::new(ErrorCode::IdGenerationFailed, e.message).with_stage("admission")
+            })?;
+            let cand = format_message_id(req.id_prefix, bytes);
+            let taken: bool = tx
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM deliveries WHERE message_id = ?1
+                        UNION ALL SELECT 1 FROM asks WHERE id = ?1
+                        UNION ALL SELECT 1 FROM notices WHERE id = ?1
+                        UNION ALL SELECT 1 FROM expired_tombstones WHERE id = ?1
+                    )",
+                    params![cand],
+                    |row| row.get(0),
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("check pre-turn-1 ask id uniqueness: {e}"),
+                    )
+                })?;
+            if !taken {
+                allocated = Some(cand);
+                break;
+            }
+        }
+        let Some(ask_id) = allocated else {
+            return Err(PatmatError::new(
+                ErrorCode::IdGenerationFailed,
+                "failed to allocate a unique ask id after 3 attempts",
+            )
+            .with_stage("admission"));
+        };
+
+        // 7. Render envelope (with optional `first_prompt_prefix` composed). Any render/prefix
+        //    failure aborts & rolls back the transaction cleanly with zero partial mutations!
+        let (input_marker, rendered_envelope) =
+            render_envelope(&ask_id, pending_prefix.as_deref())?;
+
+        // 8. Persist `operations`, `asks`, `deliveries(sending)`, `delivery_queue(sending+claimed)`,
+        //    `task_results_meta`, optional `start_operation_id` link, and `first_prompt_prefix(sending)`.
+        tx.execute(
+            "INSERT INTO operations (operation_id, principal_id, method, args_sha256, state, request_id, outcome_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'pending', ?5, NULL, ?6, ?6)",
+            params![req.operation_id, req.principal_id, op_method, digest, ask_id, req.now_ms],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert pre-turn-1 ask op: {e}")))?;
+
+        if let Some(start_op) = start_operation_id {
+            tx.execute(
+                "UPDATE operations SET request_id = ?1, updated_at = ?2
+                 WHERE operation_id = ?3 AND request_id IS NULL",
+                params![ask_id, req.now_ms, start_op],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("link start_agent op to pre-turn-1 ask: {e}"),
+                )
+            })?;
+        }
+
+        let subject_source_str = match req.subject_source {
+            SubjectSource::Explicit => "explicit",
+            SubjectSource::Summary => "summary",
+        };
+        let open_ms = retention_days_to_ms(self.retention.open_ask_days);
+        let expires_at = req.now_ms.saturating_add(open_ms);
+        tx.execute(
+            "INSERT INTO asks (
+                id, operation_id, from_type, from_id, from_connection_id, from_conversation_id,
+                from_address, from_session_id, from_pane_id, to_instance_id, to_session_id,
+                to_pane_id, to_address, subject, subject_source, body, created_at, expires_at,
+                execution, execution_evidence_json, acceptance
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 'unknown', NULL, 'unverified')",
+            params![
+                ask_id,
+                req.operation_id,
+                req.from_type,
+                req.from_id,
+                req.from_connection_id,
+                req.from_conversation_id,
+                req.from_address,
+                req.from_session_id,
+                req.from_pane_id,
+                req.to_instance_id,
+                req.to_session_id,
+                req.to_pane_id,
+                req.to_address,
+                req.subject,
+                subject_source_str,
+                req.body,
+                req.now_ms,
+                expires_at,
+            ],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert pre-turn-1 ask: {e}")))?;
+
+        tx.execute(
+            "INSERT INTO deliveries (message_id, operation_id, message_kind, target_instance_id, state, host_code, evidence_json, started_at, finished_at)
+             VALUES (?1, ?2, 'ask', ?3, 'sending', NULL, NULL, ?4, NULL)",
+            params![ask_id, req.operation_id, req.to_instance_id, req.now_ms],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("insert pre-turn-1 sending delivery: {e}"),
+            )
+        })?;
+
+        queue::insert_claimed_queue_item_in_tx(
+            &tx,
+            self.schema_version,
+            &ask_id,
+            req.operation_id,
+            queue_meta,
+            &input_marker,
+            &rendered_envelope,
+            req.now_ms,
+        )?;
+
+        if let Some(tmeta) = task_meta {
+            let mut eff_meta = tmeta.clone();
+            if eff_meta.input_marker.is_none() {
+                eff_meta.input_marker = Some(input_marker.as_str());
+            }
+            results::insert_task_results_meta_in_tx(
+                &tx,
+                self.schema_version,
+                &ask_id,
+                &eff_meta,
+                req.now_ms,
+            )?;
+        }
+
+        if pending_prefix.is_some() {
+            let updated = tx
+                .execute(
+                    "UPDATE after_start_states
+                     SET state = 'sending', updated_at = ?1
+                     WHERE child_instance_id = ?2 AND mode = ?3 AND state = 'pending'",
+                    params![
+                        req.now_ms,
+                        req.to_instance_id,
+                        patmat_core::config::AfterStartMode::FirstPromptPrefix.as_str()
+                    ],
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("claim first_prompt_prefix in pre-turn-1 tx: {e}"),
+                    )
+                })?;
+            if updated != 1 {
+                return Err(store_err(
+                    ErrorCode::StoreFailure,
+                    format!(
+                        "expected 1 pending first_prompt_prefix row for {}, updated {updated}",
+                        req.to_instance_id
+                    ),
+                ));
+            }
+        }
+
+        let item = queue::load_queue_item_by_message_id_in_conn(&tx, self.schema_version, &ask_id)?
+            .ok_or_else(|| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("newly claimed pre-turn-1 queue item {ask_id} missing"),
+                )
+            })?;
+
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("commit admit_and_claim_pre_turn1: {e}"),
+            )
+        })?;
+
+        Ok(PreTurn1FirstPromptClaim::Claimed {
+            item: Box::new(item),
+            claimed_first_prompt_prefix: pending_prefix,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn admit_ask_inner(
+        &mut self,
+        req: &NewAskParams<'_>,
+        op_method: &str,
+        desktop_check: Option<&DesktopAdmissionCheck<'_>>,
+        queue_meta: Option<&QueueEnqueueMeta<'_>>,
+        slot_policy: PendingSlotPolicy<'_>,
+        task_meta: Option<&NewTaskMetaParams<'_>>,
+        mut next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
+        #[cfg(any(test, feature = "test-support"))] inject_commit_fault: bool,
+    ) -> Result<QueuedAskAdmission, PatmatError> {
         let digest = sha256_hex(req.canonical_args);
         let tx = self
             .conn
@@ -2249,10 +3858,10 @@ impl Store {
 
         if let Some(row) = existing {
             if row.principal_id == req.principal_id
-                && row.method == "ask"
+                && row.method == op_method
                 && row.args_sha256 == digest
             {
-                return Ok(AskAdmission::Replay {
+                return Ok(QueuedAskAdmission::Replay {
                     state: row.state,
                     request_id: row.request_id,
                     outcome_json: row.outcome_json,
@@ -2273,80 +3882,7 @@ impl Store {
         // validity inside the IMMEDIATE admission transaction so a concurrent `manage revoke`,
         // re-pair credential rotation, or connection disconnect cannot admit an unpersisted ask.
         if let Some(chk) = desktop_check {
-            let client_row: Option<(Vec<u8>, i64, Option<i64>)> = tx
-                .query_row(
-                    "SELECT credential_hash, paired_at, revoked_at
-                     FROM management_clients WHERE client_id = ?1",
-                    params![chk.client_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()
-                .map_err(|e| {
-                    store_err(
-                        ErrorCode::StoreFailure,
-                        format!("verify desktop client in admit_management_ask: {e}"),
-                    )
-                })?;
-            let Some((cred_hash, paired_at, revoked_at)) = client_row else {
-                return Err(PatmatError::new(
-                    ErrorCode::AuthDenied,
-                    format!(
-                        "desktop client {} is no longer paired; ask was not admitted.",
-                        chk.client_id
-                    ),
-                )
-                .with_stage("auth"));
-            };
-            if revoked_at.is_some() {
-                return Err(PatmatError::new(
-                    ErrorCode::CredentialRevoked,
-                    format!(
-                        "desktop client {} was revoked before ask admission; ask was not admitted.",
-                        chk.client_id
-                    ),
-                )
-                .with_stage("auth"));
-            }
-            if paired_at != chk.expected_paired_at
-                || !constant_time_eq(&cred_hash, chk.expected_credential_hash)
-            {
-                return Err(PatmatError::new(
-                    ErrorCode::CredentialRevoked,
-                    format!(
-                        "desktop client {} pairing generation changed before ask admission; ask was not admitted.",
-                        chk.client_id
-                    ),
-                )
-                .with_stage("auth"));
-            }
-            let conn_row: Option<(String, Option<i64>)> = tx
-                .query_row(
-                    "SELECT client_id, disconnected_at
-                     FROM management_connections WHERE connection_id = ?1",
-                    params![chk.connection_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()
-                .map_err(|e| {
-                    store_err(
-                        ErrorCode::StoreFailure,
-                        format!("verify management connection in admit_management_ask: {e}"),
-                    )
-                })?;
-            let Some((conn_client_id, disconnected_at)) = conn_row else {
-                return Err(PatmatError::new(
-                    ErrorCode::AuthDenied,
-                    "management connection is no longer valid; ask was not admitted.",
-                )
-                .with_stage("auth"));
-            };
-            if conn_client_id != chk.client_id || disconnected_at.is_some() {
-                return Err(PatmatError::new(
-                    ErrorCode::CredentialRevoked,
-                    "management connection was disconnected or revoked before ask admission; ask was not admitted.",
-                )
-                .with_stage("auth"));
-            }
+            verify_desktop_admission_in_tx(&tx, chk, "ask admission")?;
         }
 
         // Ruling #82 §②: verify inside Transaction A that recipient (and agent sender) are still
@@ -2401,9 +3937,43 @@ impl Store {
             }
         }
 
-        // ADR 0006 + Issue #27: enforce centralized single-layer isolation and single-open-turn
-        // constraints atomically inside Transaction A BEFORE inserting operations/asks.
-        let pending_turn = turns::prepare_managed_turn_in_tx(&tx, self.schema_version, req)?;
+        // ADR 0006 + Issue #27: enforce centralized single-layer isolation BEFORE checking the
+        // ordinary pending slot or allocating a managed turn.
+        let target_parent_id = turns::enforce_ask_isolation_in_tx(&tx, self.schema_version, req)?;
+
+        // Issue #40 AC1/AC2: enforce one unstarted pending item per ordinary (sender, target)
+        // across `ask` and `tell`. Runs BEFORE managed-turn busy check so a parent replacing or
+        // duplicating its own still-queued child ask observes the pending slot cleanly.
+        let mut replace_old: Option<DeliveryQueueItem> = None;
+        if let Some(meta) = queue_meta {
+            if slot_policy.enforce_ordinary_slot
+                && patmat_core::queue::is_ordinary_shared_slot_item(
+                    meta.from_type,
+                    meta.origin_class,
+                    meta.message_kind,
+                )
+            {
+                match queue::check_and_prepare_ordinary_slot_in_tx(
+                    &tx,
+                    self.schema_version,
+                    meta.from_id,
+                    meta.target_instance_id,
+                    meta.target_address,
+                    meta.target_host,
+                    slot_policy,
+                    target_parent_id.is_some(),
+                    req.now_ms,
+                )? {
+                    queue::OrdinarySlotCheck::Proceed => {}
+                    queue::OrdinarySlotCheck::Occupied(slot) => {
+                        return Ok(QueuedAskAdmission::PendingSlotOccupied(Box::new(slot)));
+                    }
+                    queue::OrdinarySlotCheck::Replace(old) => {
+                        replace_old = Some(*old);
+                    }
+                }
+            }
+        }
 
         // Q14: allocate unique ask ID in the shared message namespace (up to 3 retries).
         let mut allocated: Option<String> = None;
@@ -2442,10 +4012,34 @@ impl Store {
             .with_stage("admission"));
         };
 
+        let mut replaced_id: Option<String> = None;
+        if let Some(old_item) = replace_old {
+            let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
+            queue::mark_queue_item_replaced_in_tx(
+                &tx,
+                self.schema_version,
+                &old_item,
+                &ask_id,
+                answered_ms,
+                req.now_ms,
+            )?;
+            replaced_id = Some(old_item.message_id);
+        }
+
+        // Enforce single-open-turn / pending-management / paused-queue constraints and allocate
+        // the next managed turn (if targeting own child). Runs AFTER releasing any replaced
+        // undelivered turn so replacing a queued child ask preserves turn numbering cleanly.
+        let pending_turn = match target_parent_id.as_deref() {
+            Some(parent_id) => {
+                turns::allocate_managed_turn_in_tx(&tx, self.schema_version, req, parent_id)?
+            }
+            None => None,
+        };
+
         tx.execute(
             "INSERT INTO operations (operation_id, principal_id, method, args_sha256, state, request_id, outcome_json, created_at, updated_at)
-             VALUES (?1, ?2, 'ask', ?3, 'pending', ?4, NULL, ?5, ?5)",
-            params![req.operation_id, req.principal_id, digest, ask_id, req.now_ms],
+             VALUES (?1, ?2, ?3, ?4, 'pending', ?5, NULL, ?6, ?6)",
+            params![req.operation_id, req.principal_id, op_method, digest, ask_id, req.now_ms],
         )
         .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert ask op: {e}")))?;
 
@@ -2496,10 +4090,65 @@ impl Store {
             turns::insert_managed_turn_in_tx(&tx, &ask_id, pending, req.now_ms)?;
         }
 
+        let mut rendered_marker_for_meta: Option<String> = None;
+        if let Some(meta) = queue_meta {
+            let (input_marker, rendered_envelope) = render_envelope(&ask_id)?;
+            rendered_marker_for_meta = Some(input_marker.clone());
+            queue::insert_queue_item_in_tx(
+                &tx,
+                self.schema_version,
+                &ask_id,
+                req.operation_id,
+                meta,
+                &input_marker,
+                &rendered_envelope,
+                req.now_ms,
+            )?;
+        }
+
+        if let Some(tmeta) = task_meta {
+            let mut eff_meta = tmeta.clone();
+            if eff_meta.input_marker.is_none() {
+                eff_meta.input_marker = rendered_marker_for_meta.as_deref();
+            }
+            if eff_meta.parent_instance_id.is_none() {
+                eff_meta.parent_instance_id =
+                    pending_turn.as_ref().map(|p| p.parent_instance_id.as_str());
+            }
+            results::insert_task_results_meta_in_tx(
+                &tx,
+                self.schema_version,
+                &ask_id,
+                &eff_meta,
+                req.now_ms,
+            )?;
+        }
+
+        #[cfg(any(test, feature = "test-support"))]
+        if inject_commit_fault {
+            tx.execute_batch(
+                "PRAGMA defer_foreign_keys = ON;
+                 INSERT INTO management_connections (
+                     connection_id, client_id, conversation_id, connected_at, disconnected_at
+                 ) VALUES (
+                     'c_fault_inject_ask_slot_commit', '__patmat_nonexistent_fault_client__', NULL, 0, NULL
+                 );",
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("inject ask commit fault: {e}"),
+                )
+            })?;
+        }
+
         tx.commit()
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("commit admit_ask: {e}")))?;
 
-        Ok(AskAdmission::Admitted { ask_id })
+        Ok(QueuedAskAdmission::Admitted {
+            ask_id,
+            replaced_id,
+        })
     }
 
     /// Transaction C for persistent `ask` requests (rulings Q8, Q10, Q17 & board #61):
@@ -2708,7 +4357,33 @@ impl Store {
             ));
         };
 
-        // 3. Check open-request expiry before accepting a reply (rulings Q10).
+        // 3. Check open-request expiry and cancelled/replaced status before accepting a reply (Q10, #40).
+        if matches!(
+            ask.queue_state.as_deref(),
+            Some("cancelled") | Some("replaced")
+        ) {
+            let (code, msg) = if ask.queue_state.as_deref() == Some("replaced") {
+                (
+                    ErrorCode::Replaced,
+                    format!(
+                        "ask {} was replaced before delivery and no longer accepts replies.",
+                        req.ask_id
+                    ),
+                )
+            } else {
+                (
+                    ErrorCode::Cancelled,
+                    format!(
+                        "ask {} was cancelled before delivery and no longer accepts replies.",
+                        req.ask_id
+                    ),
+                )
+            };
+            return Err(PatmatError::new(code, msg)
+                .with_stage("state")
+                .with_request_id(req.ask_id)
+                .with_delivery(DeliveryState::Failed));
+        }
         if ask.reply.is_none() && ask.expires_at <= req.now_ms {
             return Err(PatmatError::new(
                 ErrorCode::RequestExpired,
@@ -2890,6 +4565,21 @@ impl Store {
             .with_operation_id(req.operation_id));
         }
 
+        // 7a. Reconcile against any earlier auto-result (both arrival orders, #43 AC3) BEFORE
+        //     closing the managed turn, so an explicit reply superseding an auto-closed turn
+        //     succeeds without reopening or double-advancing while still rejecting terminal
+        //     `interrupted`/`exited`/`abandoned` turns.
+        let (reconcile_mode, reply_revision_seq) = results::reconcile_explicit_reply_in_tx(
+            &tx,
+            self.schema_version,
+            req.ask_id,
+            ask.turn_state,
+            ask.terminal_outcome,
+            req.kind,
+            req.body,
+            req.now_ms,
+        )?;
+
         // 7b. If this ask belongs to a managed turn, atomically close it as `closed(answered|refused)`
         //     or reject late replies after `closed(interrupted|exited|abandoned)` (rolling back tx).
         let closed_turn = turns::close_managed_turn_on_reply_in_tx(
@@ -2897,11 +4587,29 @@ impl Store {
             self.schema_version,
             req.ask_id,
             req.kind,
+            reconcile_mode != ReplyReconcileMode::Standard,
+            req.now_ms,
+        )?;
+
+        // 7c. (#42 AC4) Reconcile late explicit reply against any pending `delivery_resolutions`
+        //     row (or linked unstarted redispatch) atomically inside this same transaction!
+        //     Never modifies original `deliveries.state` (`'unknown'`) or `receipt` (`false`).
+        let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
+        let reply_outcome_label = match req.kind {
+            ReplyKind::Refusal => "refused",
+            ReplyKind::Answer => "answered",
+        };
+        let late_reconcile = queue::reconcile_late_evidence_in_tx(
+            &tx,
+            self.schema_version,
+            req.ask_id,
+            &ask.to_instance_id,
+            reply_outcome_label,
+            answered_ms,
             req.now_ms,
         )?;
 
         // 8. Recalculate answered ask retention (default 30 days from saved_at, Q10 / #33).
-        let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
         let answered_expires_at = req.now_ms.saturating_add(answered_ms);
         tx.execute(
             "UPDATE asks SET expires_at = ?1 WHERE id = ?2",
@@ -2914,28 +4622,155 @@ impl Store {
             )
         })?;
 
-        // 9. Insert exactly one notification row (Q18).
-        let (notif_state, notif_error) = if ask.from_type == "agent" {
-            tx.execute(
-                "INSERT INTO notifications (ask_id, target_instance_id, state, claimed_at, finished_at, error_code)
-                 VALUES (?1, ?2, 'pending', NULL, NULL, NULL)",
-                params![req.ask_id, ask.from_id],
-            )
-            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert notification: {e}")))?;
-            ("pending".to_string(), None)
-        } else {
-            tx.execute(
-                "INSERT INTO notifications (ask_id, target_instance_id, state, claimed_at, finished_at, error_code)
-                 VALUES (?1, NULL, 'skipped', NULL, ?2, 'no_pane')",
-                params![req.ask_id, req.now_ms],
-            )
-            .map_err(|e| {
-                store_err(
-                    ErrorCode::StoreFailure,
-                    format!("insert management notification: {e}"),
+        // 9. Insert or update notification row (Q18 + #43 AC3 reconciliation + FIX-10 v6 jobs):
+        //    - `Standard`: enqueue generation-scoped `notification_jobs` row (`success`/`refusal`/
+        //      `failure` for agent, synced into legacy `notifications`; `skipped/no_pane` for management).
+        //    - `DeduplicatedAgainstAuto`: preserve existing notification job & projection (or insert
+        //      skipped/dedup), never sending a duplicate notification.
+        //    - `CorrectedAuto`: for agent initiator, supersede any still-`pending` older generation
+        //      (leaving any already-`claimed` older generation untouched so stale receipts finish
+        //      only their own row) and enqueue a new `correction` generation at `reply_revision_seq`.
+        let (notif_state, notif_error) = match reconcile_mode {
+            ReplyReconcileMode::Standard => {
+                if ask.from_type == "agent" {
+                    if self.schema_version >= notifications::NOTIFICATION_JOBS_SCHEMA_VERSION {
+                        let notif_kind = match req.kind {
+                            ReplyKind::Refusal => NotificationKind::Refusal,
+                            ReplyKind::Answer if !req.body.trim().is_empty() => {
+                                NotificationKind::Success
+                            }
+                            ReplyKind::Answer => NotificationKind::Failure,
+                        };
+                        let _ = notifications::enqueue_notification_job_in_tx(
+                            &tx,
+                            self.schema_version,
+                            &EnqueueNotificationJobParams {
+                                task_id: req.ask_id,
+                                task_kind: NotificationTaskKind::Ask,
+                                notification_kind: notif_kind,
+                                revision_seq: reply_revision_seq,
+                                target_instance_id: &ask.from_id,
+                                close_reason: None,
+                                payload_json: None,
+                                now_ms: req.now_ms,
+                            },
+                        )?;
+                    } else {
+                        tx.execute(
+                            "INSERT INTO notifications (ask_id, target_instance_id, state, claimed_at, finished_at, error_code)
+                             VALUES (?1, ?2, 'pending', NULL, NULL, NULL)",
+                            params![req.ask_id, ask.from_id],
+                        )
+                        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert notification: {e}")))?;
+                    }
+                    ("pending".to_string(), None)
+                } else {
+                    tx.execute(
+                        "INSERT INTO notifications (ask_id, target_instance_id, state, claimed_at, finished_at, error_code)
+                         VALUES (?1, NULL, 'skipped', NULL, ?2, 'no_pane')",
+                        params![req.ask_id, req.now_ms],
+                    )
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("insert management notification: {e}"),
+                        )
+                    })?;
+                    ("skipped".to_string(), Some("no_pane".to_string()))
+                }
+            }
+            ReplyReconcileMode::DeduplicatedAgainstAuto => {
+                let err_code = if ask.from_type == "agent" {
+                    "deduplicated_against_auto"
+                } else {
+                    "no_pane"
+                };
+                tx.execute(
+                    "INSERT OR IGNORE INTO notifications (ask_id, target_instance_id, state, claimed_at, finished_at, error_code)
+                     VALUES (?1, NULL, 'skipped', NULL, ?2, ?3)",
+                    params![req.ask_id, req.now_ms, err_code],
                 )
-            })?;
-            ("skipped".to_string(), Some("no_pane".to_string()))
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("ensure dedup notification: {e}"),
+                    )
+                })?;
+                let existing_n: Option<(String, Option<String>)> = tx
+                    .query_row(
+                        "SELECT state, error_code FROM notifications WHERE ask_id = ?1",
+                        params![req.ask_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("load dedup notification: {e}"),
+                        )
+                    })?;
+                existing_n.unwrap_or_else(|| ("skipped".to_string(), Some(err_code.to_string())))
+            }
+            ReplyReconcileMode::CorrectedAuto => {
+                if ask.from_type == "agent" {
+                    if self.schema_version >= notifications::NOTIFICATION_JOBS_SCHEMA_VERSION {
+                        let _ = notifications::supersede_older_pending_ask_notification_jobs_in_tx(
+                            &tx,
+                            self.schema_version,
+                            req.ask_id,
+                            reply_revision_seq,
+                            "superseded_by_correction",
+                            req.now_ms,
+                        )?;
+                        let _ = notifications::enqueue_notification_job_in_tx(
+                            &tx,
+                            self.schema_version,
+                            &EnqueueNotificationJobParams {
+                                task_id: req.ask_id,
+                                task_kind: NotificationTaskKind::Ask,
+                                notification_kind: NotificationKind::Correction,
+                                revision_seq: reply_revision_seq,
+                                target_instance_id: &ask.from_id,
+                                close_reason: None,
+                                payload_json: None,
+                                now_ms: req.now_ms,
+                            },
+                        )?;
+                    } else {
+                        tx.execute(
+                            "INSERT INTO notifications (ask_id, target_instance_id, state, claimed_at, finished_at, error_code)
+                             VALUES (?1, ?2, 'pending', NULL, NULL, NULL)
+                             ON CONFLICT(ask_id) DO UPDATE SET
+                                target_instance_id = excluded.target_instance_id,
+                                state = 'pending',
+                                claimed_at = NULL,
+                                finished_at = NULL,
+                                error_code = NULL",
+                            params![req.ask_id, ask.from_id],
+                        )
+                        .map_err(|e| {
+                            store_err(
+                                ErrorCode::StoreFailure,
+                                format!("arm correction notification: {e}"),
+                            )
+                        })?;
+                    }
+                    ("pending".to_string(), None)
+                } else {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO notifications (ask_id, target_instance_id, state, claimed_at, finished_at, error_code)
+                         VALUES (?1, NULL, 'skipped', NULL, ?2, 'no_pane')",
+                        params![req.ask_id, req.now_ms],
+                    )
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("ensure management correction notification: {e}"),
+                        )
+                    })?;
+                    ("skipped".to_string(), Some("no_pane".to_string()))
+                }
+            }
         };
 
         tx.execute(
@@ -2943,6 +4778,12 @@ impl Store {
             params![req.now_ms, req.operation_id],
         )
         .map_err(|e| store_err(ErrorCode::StoreFailure, format!("complete reply op: {e}")))?;
+
+        let refreshed_meta = results::load_task_meta_in_conn(&tx, self.schema_version, req.ask_id)?;
+        let refreshed_revs =
+            results::load_result_revisions_in_conn(&tx, self.schema_version, req.ask_id)?;
+        let refreshed_resolution =
+            queue::load_delivery_resolution_in_conn(&tx, self.schema_version, req.ask_id)?;
 
         tx.commit()
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("commit reply tx: {e}")))?;
@@ -2959,6 +4800,13 @@ impl Store {
         });
         ask.notification_state = Some(notif_state);
         ask.notification_error = notif_error;
+        ask.task_meta = refreshed_meta;
+        ask.result_revisions = refreshed_revs;
+        ask.last_reply_reconcile = Some(reconcile_mode);
+        ask.delivery_resolution = refreshed_resolution;
+        if late_reconcile.unpaused_target_instance_id.is_some() {
+            ask.target_paused_reason = None;
+        }
         if let Some(mt) = closed_turn {
             ask.turn = Some(mt.turn);
             ask.turn_state = Some(mt.state);
@@ -2980,24 +4828,35 @@ impl Store {
                     format!("claim_notification tx: {e}"),
                 )
             })?;
-        let changed = tx
-            .execute(
-                "UPDATE notifications SET state = 'claimed', claimed_at = ?1 WHERE ask_id = ?2 AND state = 'pending'",
-                params![now_ms, ask_id],
-            )
-            .map_err(|e| {
-                store_err(
-                    ErrorCode::StoreFailure,
-                    format!("claim_notification update: {e}"),
-                )
-            })?;
+        let claimed = match notifications::claim_latest_ask_notification_job_legacy_in_tx(
+            &tx,
+            self.schema_version,
+            ask_id,
+            now_ms,
+        )? {
+            Some(v) => v,
+            None => {
+                let changed = tx
+                    .execute(
+                        "UPDATE notifications SET state = 'claimed', claimed_at = ?1 WHERE ask_id = ?2 AND state = 'pending'",
+                        params![now_ms, ask_id],
+                    )
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("claim_notification update: {e}"),
+                        )
+                    })?;
+                changed == 1
+            }
+        };
         tx.commit().map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
                 format!("claim_notification commit: {e}"),
             )
         })?;
-        Ok(changed == 1)
+        Ok(claimed)
     }
 
     /// Mark a `pending` notification as `skipped` without invoking the host (e.g. requester gone
@@ -3017,24 +4876,36 @@ impl Store {
                     format!("skip_notification tx: {e}"),
                 )
             })?;
-        let changed = tx
-            .execute(
-                "UPDATE notifications SET state = 'skipped', finished_at = ?1, error_code = ?2 WHERE ask_id = ?3 AND state = 'pending'",
-                params![now_ms, error_code, ask_id],
-            )
-            .map_err(|e| {
-                store_err(
-                    ErrorCode::StoreFailure,
-                    format!("skip_notification update: {e}"),
-                )
-            })?;
+        let skipped = match notifications::skip_latest_ask_notification_job_legacy_in_tx(
+            &tx,
+            self.schema_version,
+            ask_id,
+            error_code,
+            now_ms,
+        )? {
+            Some(v) => v,
+            None => {
+                let changed = tx
+                    .execute(
+                        "UPDATE notifications SET state = 'skipped', finished_at = ?1, error_code = ?2 WHERE ask_id = ?3 AND state = 'pending'",
+                        params![now_ms, error_code, ask_id],
+                    )
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("skip_notification update: {e}"),
+                        )
+                    })?;
+                changed == 1
+            }
+        };
         tx.commit().map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
                 format!("skip_notification commit: {e}"),
             )
         })?;
-        Ok(changed == 1)
+        Ok(skipped)
     }
 
     /// Mark a `pending` notification as `failed` without invoking the host (e.g. bounded async
@@ -3054,24 +4925,36 @@ impl Store {
                     format!("fail_pending_notification tx: {e}"),
                 )
             })?;
-        let changed = tx
-            .execute(
-                "UPDATE notifications SET state = 'failed', finished_at = ?1, error_code = ?2 WHERE ask_id = ?3 AND state = 'pending'",
-                params![now_ms, error_code, ask_id],
-            )
-            .map_err(|e| {
-                store_err(
-                    ErrorCode::StoreFailure,
-                    format!("fail_pending_notification update: {e}"),
-                )
-            })?;
+        let failed = match notifications::fail_latest_pending_ask_notification_job_legacy_in_tx(
+            &tx,
+            self.schema_version,
+            ask_id,
+            error_code,
+            now_ms,
+        )? {
+            Some(v) => v,
+            None => {
+                let changed = tx
+                    .execute(
+                        "UPDATE notifications SET state = 'failed', finished_at = ?1, error_code = ?2 WHERE ask_id = ?3 AND state = 'pending'",
+                        params![now_ms, error_code, ask_id],
+                    )
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("fail_pending_notification update: {e}"),
+                        )
+                    })?;
+                changed == 1
+            }
+        };
         tx.commit().map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
                 format!("fail_pending_notification commit: {e}"),
             )
         })?;
-        Ok(changed == 1)
+        Ok(failed)
     }
 
     /// Record the final outcome of a claimed notification (`delivered`, `failed`, or `unknown`,
@@ -3092,16 +4975,25 @@ impl Store {
                     format!("finish_notification tx: {e}"),
                 )
             })?;
-        tx.execute(
-            "UPDATE notifications SET state = ?1, finished_at = ?2, error_code = ?3 WHERE ask_id = ?4",
-            params![state.as_str(), now_ms, error_code, ask_id],
-        )
-        .map_err(|e| {
-            store_err(
-                ErrorCode::StoreFailure,
-                format!("finish_notification update: {e}"),
+        if !notifications::finish_claimed_ask_notification_job_legacy_in_tx(
+            &tx,
+            self.schema_version,
+            ask_id,
+            state,
+            error_code,
+            now_ms,
+        )? {
+            tx.execute(
+                "UPDATE notifications SET state = ?1, finished_at = ?2, error_code = ?3 WHERE ask_id = ?4",
+                params![state.as_str(), now_ms, error_code, ask_id],
             )
-        })?;
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("finish_notification update: {e}"),
+                )
+            })?;
+        }
         tx.commit().map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
@@ -3205,6 +5097,198 @@ impl Store {
             )
             .optional()
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("get_session: {e}")))
+    }
+
+    /// List all known workspace sessions ordered by host, session name, and recency (Issue #35).
+    pub fn list_workspace_sessions(&self) -> Result<Vec<SessionRecord>, PatmatError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT session_id, host, session_name, endpoint, host_generation, last_seen_at
+                 FROM workspace_sessions
+                 ORDER BY host ASC, session_name ASC, last_seen_at DESC",
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("prepare list_workspace_sessions: {e}"),
+                )
+            })?;
+        let rows = stmt
+            .query_map([], |row| {
+                let host_str: String = row.get(1)?;
+                let host = if host_str == "hc" {
+                    HostKind::Hc
+                } else {
+                    HostKind::Herdr
+                };
+                Ok(SessionRecord {
+                    session_id: row.get(0)?,
+                    host,
+                    session_name: row.get(2)?,
+                    endpoint: row.get(3)?,
+                    host_generation: row.get(4)?,
+                    last_seen_at: row.get(5)?,
+                })
+            })
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("query list_workspace_sessions: {e}"),
+                )
+            })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("decode list_workspace_sessions: {e}"),
+            )
+        })
+    }
+
+    /// List all known instances in `session_id` (both live `ended_at IS NULL` and exited),
+    /// ordered live-first then most-recently-seen first (Issue #35).
+    pub fn list_instances_in_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<InstanceRecord>, PatmatError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT instance_id, session_id, pane_id, kind, incarnation_kind,
+                        incarnation_value, current_name, first_seen_at, last_seen_at, ended_at
+                 FROM instances
+                 WHERE session_id = ?1
+                 ORDER BY (ended_at IS NOT NULL) ASC, last_seen_at DESC, instance_id ASC",
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("prepare list_instances_in_session: {e}"),
+                )
+            })?;
+        let rows = stmt
+            .query_map(params![session_id], |row| {
+                Ok(InstanceRecord {
+                    instance_id: row.get(0)?,
+                    session_id: row.get(1)?,
+                    pane_id: row.get(2)?,
+                    kind: row.get(3)?,
+                    incarnation_kind: row.get(4)?,
+                    incarnation_value: row.get(5)?,
+                    current_name: row.get(6)?,
+                    first_seen_at: row.get(7)?,
+                    last_seen_at: row.get(8)?,
+                    ended_at: row.get(9)?,
+                })
+            })
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("query list_instances_in_session: {e}"),
+                )
+            })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("decode list_instances_in_session: {e}"),
+            )
+        })
+    }
+
+    /// Map each `to_instance_id` in `session_id` to its most recent unreplied ask
+    /// `(ask_id, subject, created_at)` (Issue #35 cross-session task/elapsed visibility).
+    pub fn list_active_asks_for_session(
+        &self,
+        session_id: &str,
+    ) -> Result<std::collections::HashMap<String, (String, String, i64)>, PatmatError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT a.to_instance_id, a.id, a.subject, a.created_at
+                 FROM asks a
+                 LEFT JOIN replies r ON r.ask_id = a.id
+                 LEFT JOIN deliveries d ON d.message_id = a.id
+                 WHERE a.to_session_id = ?1
+                   AND r.ask_id IS NULL
+                   AND COALESCE(d.state, 'delivered') != 'failed'
+                 ORDER BY a.created_at DESC, a.id DESC",
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("prepare list_active_asks_for_session: {e}"),
+                )
+            })?;
+        let rows = stmt
+            .query_map(params![session_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("query list_active_asks_for_session: {e}"),
+                )
+            })?;
+        let mut out = std::collections::HashMap::new();
+        for r in rows {
+            let (inst_id, ask_id, subject, created_at) = r.map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("decode list_active_asks_for_session: {e}"),
+                )
+            })?;
+            out.entry(inst_id).or_insert((ask_id, subject, created_at));
+        }
+        Ok(out)
+    }
+
+    /// Map each unreleased sub-agent reservation's `child_instance_id` in `session_id` to its
+    /// `parent_instance_id` (Issue #35 parent-child reporting for unbound reservations too).
+    pub fn list_unreleased_subagent_reservations_in_session(
+        &self,
+        session_id: &str,
+    ) -> Result<std::collections::HashMap<String, String>, PatmatError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT child_instance_id, parent_instance_id
+                 FROM spawn_reservations
+                 WHERE session_id = ?1
+                   AND released_at IS NULL
+                   AND child_instance_id IS NOT NULL",
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("prepare list_unreleased_subagent_reservations_in_session: {e}"),
+                )
+            })?;
+        let rows = stmt
+            .query_map(params![session_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("query list_unreleased_subagent_reservations_in_session: {e}"),
+                )
+            })?;
+        let mut out = std::collections::HashMap::new();
+        for r in rows {
+            let (child_id, parent_id) = r.map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("decode list_unreleased_subagent_reservations_in_session: {e}"),
+                )
+            })?;
+            out.insert(child_id, parent_id);
+        }
+        Ok(out)
     }
 
     /// Read-only lookup of a persisted ask alongside its delivery, reply, and notification state
@@ -3575,6 +5659,117 @@ impl Store {
         Ok(())
     }
 
+    /// Atomically update `origin_requirement` for a single active (non-revoked) management client
+    /// during explicit per-client scope upgrade (Issue #35; ADR 0005), disconnecting any prior
+    /// active connections so old pre-upgrade connections cannot replay stale scope.
+    pub fn upgrade_management_client_origin(
+        &mut self,
+        client_id: &str,
+        expected_paired_at: i64,
+        new_origin_requirement: &str,
+        now_ms: i64,
+    ) -> Result<(ManagementClientRecord, usize), PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("upgrade management client tx: {e}"),
+                )
+            })?;
+
+        let existing: Option<ManagementClientRecord> = tx
+            .query_row(
+                "SELECT client_id, client_type, display_name, origin_requirement,
+                        credential_hash, paired_at, revoked_at, last_used_at
+                 FROM management_clients WHERE client_id = ?1",
+                params![client_id],
+                |row| {
+                    Ok(ManagementClientRecord {
+                        client_id: row.get(0)?,
+                        client_type: row.get(1)?,
+                        display_name: row.get(2)?,
+                        origin_requirement: row.get(3)?,
+                        credential_hash: row.get(4)?,
+                        paired_at: row.get(5)?,
+                        revoked_at: row.get(6)?,
+                        last_used_at: row.get(7)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("select upgrade client: {e}"),
+                )
+            })?;
+
+        let Some(mut rec) = existing else {
+            return Err(PatmatError::new(
+                ErrorCode::TargetNotFound,
+                format!("management client {client_id} is not paired"),
+            )
+            .with_stage("auth")
+            .with_target(client_id));
+        };
+        if rec.revoked_at.is_some() {
+            return Err(PatmatError::new(
+                ErrorCode::CredentialRevoked,
+                format!(
+                    "management client {client_id} has been revoked; pair again before upgrading"
+                ),
+            )
+            .with_stage("auth")
+            .with_target(client_id));
+        }
+        if rec.paired_at != expected_paired_at {
+            return Err(PatmatError::new(
+                ErrorCode::OperationConflict,
+                format!(
+                    "management client {client_id} pairing changed concurrently; retry upgrade"
+                ),
+            )
+            .with_stage("auth")
+            .with_target(client_id));
+        }
+
+        tx.execute(
+            "UPDATE management_clients SET origin_requirement = ?1 WHERE client_id = ?2",
+            params![new_origin_requirement, client_id],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("update management client origin_requirement: {e}"),
+            )
+        })?;
+
+        let disconnected = tx
+            .execute(
+                "UPDATE management_connections SET disconnected_at = ?1
+                 WHERE client_id = ?2 AND disconnected_at IS NULL",
+                params![now_ms, client_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("disconnect pre-upgrade management connections: {e}"),
+                )
+            })?;
+
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("commit management client upgrade: {e}"),
+            )
+        })?;
+
+        rec.origin_requirement = new_origin_requirement.to_string();
+        Ok((rec, disconnected))
+    }
+
     /// Revoke a paired management client atomically: commit `revoked_at` and mark all active
     /// connections for `client_id` as disconnected (rulings Q22).
     pub fn revoke_management_client(
@@ -3601,6 +5796,29 @@ impl Store {
         stage_remove_file: impl FnOnce() -> Result<bool, PatmatError>,
         restore_file: impl FnOnce(),
     ) -> Result<(i64, usize, bool), PatmatError> {
+        let out = self.revoke_management_client_with_queue_coordinated(
+            client_id,
+            now_ms,
+            stage_remove_file,
+            restore_file,
+        )?;
+        Ok((
+            out.revoked_at,
+            out.disconnected_connections,
+            out.credential_removed,
+        ))
+    }
+
+    /// Revoke a paired management client coordinated with reversible credential-file staging AND
+    /// atomic cancellation of ONLY that authorization's unstarted `queued` items in the SAME
+    /// `BEGIN IMMEDIATE` transaction (Issue #40 AC3/AC4; F7).
+    pub fn revoke_management_client_with_queue_coordinated(
+        &mut self,
+        client_id: &str,
+        now_ms: i64,
+        stage_remove_file: impl FnOnce() -> Result<bool, PatmatError>,
+        restore_file: impl FnOnce(),
+    ) -> Result<RevokeClientOutcome, PatmatError> {
         self.revoke_management_client_coordinated_inner(
             client_id,
             now_ms,
@@ -3622,6 +5840,29 @@ impl Store {
         stage_remove_file: impl FnOnce() -> Result<bool, PatmatError>,
         restore_file: impl FnOnce(),
     ) -> Result<(i64, usize, bool), PatmatError> {
+        let out = self.revoke_management_client_with_queue_coordinated_with_commit_fault(
+            client_id,
+            now_ms,
+            stage_remove_file,
+            restore_file,
+        )?;
+        Ok((
+            out.revoked_at,
+            out.disconnected_connections,
+            out.credential_removed,
+        ))
+    }
+
+    /// Test-only fault-injection entry point for coordinated revocation + queue cancellation (#40 AC4).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn revoke_management_client_with_queue_coordinated_with_commit_fault(
+        &mut self,
+        client_id: &str,
+        now_ms: i64,
+        stage_remove_file: impl FnOnce() -> Result<bool, PatmatError>,
+        restore_file: impl FnOnce(),
+    ) -> Result<RevokeClientOutcome, PatmatError> {
         self.revoke_management_client_coordinated_inner(
             client_id,
             now_ms,
@@ -3638,7 +5879,7 @@ impl Store {
         stage_remove_file: impl FnOnce() -> Result<bool, PatmatError>,
         restore_file: impl FnOnce(),
         #[cfg(any(test, feature = "test-support"))] inject_commit_fault: bool,
-    ) -> Result<(i64, usize, bool), PatmatError> {
+    ) -> Result<RevokeClientOutcome, PatmatError> {
         let mut restore_file = Some(restore_file);
         let tx = self
             .conn
@@ -3690,6 +5931,19 @@ impl Store {
                 )
             })?;
 
+        // Issue #40 AC3/AC4: cancel ONLY this client's unstarted `queued` management items inside
+        // the SAME `BEGIN IMMEDIATE` transaction BEFORE staging credential removal and committing,
+        // so any staging or commit failure rolls back auth + queue state atomically.
+        let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
+        let (cancelled_task_ids, affected_target_instance_ids) =
+            queue::cancel_queued_items_for_revoked_client_in_tx(
+                &tx,
+                self.schema_version,
+                client_id,
+                answered_ms,
+                now_ms,
+            )?;
+
         let credential_removed = stage_remove_file()?;
 
         #[cfg(any(test, feature = "test-support"))]
@@ -3723,7 +5977,13 @@ impl Store {
             ));
         }
 
-        Ok((effective_revoked, disconnected, credential_removed))
+        Ok(RevokeClientOutcome {
+            revoked_at: effective_revoked,
+            disconnected_connections: disconnected,
+            credential_removed,
+            cancelled_task_ids,
+            affected_target_instance_ids,
+        })
     }
 
     /// Reconcile per-desktop credential files in `credentials_dir` against the authoritative
@@ -3763,7 +6023,14 @@ impl Store {
                 format!("cannot inspect db metadata during credential recovery: {e}"),
             )
         })?;
-        self.reconcile_management_credentials_for_uid(credentials_dir, db_meta.uid())
+        #[cfg(unix)]
+        let expected_uid = db_meta.uid();
+        #[cfg(not(unix))]
+        let expected_uid = {
+            let _ = db_meta;
+            1u32
+        };
+        self.reconcile_management_credentials_for_uid(credentials_dir, expected_uid)
     }
 
     fn reconcile_management_credentials_for_uid(
@@ -3793,6 +6060,7 @@ impl Store {
                     format!("cannot read credentials directory during recovery: {e}"),
                 )
             })?;
+            verify_credentials_dir_fd(&dir_file, expected_uid, dir_identity)?;
             for name in entry_names {
                 if name.starts_with('.') && name.ends_with(".tmp") {
                     if remove_safe_regular_file_at(
@@ -3863,6 +6131,7 @@ impl Store {
                                     actions += 1;
                                 }
                             }
+                            #[cfg(unix)]
                             CredentialObservation::UnsafePermissions(mode) => {
                                 verify_credentials_dir_fd(&dir_file, expected_uid, dir_identity)?;
                                 let prev_obs = read_safe_credential_hash_at(
@@ -3980,6 +6249,7 @@ impl Store {
                                             ),
                                         ));
                                     }
+                                    #[cfg(unix)]
                                     CredentialObservation::UnsafePermissions(prev_mode) => {
                                         if !matches!(token_obs, CredentialObservation::Missing)
                                             && remove_safe_regular_file_at(
@@ -4061,7 +6331,7 @@ impl Store {
         })();
 
         if actions > 0 {
-            let _ = dir_file.sync_all();
+            sync_credentials_dir_best_effort(&dir_file);
         }
         result.map(|()| actions)
     }
@@ -4301,7 +6571,36 @@ impl Store {
               )";
 
         // Tombstone expired open asks for 7 additional days before deleting expired asks (Q10).
-        let tombstone_sql = if self.schema_version >= 2 {
+        // For schema v5+, ONLY pin `delivery_unknown` rows whose `delivery_resolutions` row is
+        // still `'pending'` (or missing); resolved `delivery_unknown` rows (`auto_confirmed_received`,
+        // `human_confirm_received`, `human_abandoned`, `human_redispatched`) MUST expire and prune
+        // cleanly once past retention TTL (`docs/privacy-and-retention.md` §3; Standards #8).
+        let active_or_paused_queue_ids_sql = if self.schema_version >= 5 {
+            "SELECT dq.message_id FROM delivery_queue dq
+             LEFT JOIN delivery_resolutions dr ON dr.message_id = dq.message_id
+             WHERE dq.state IN ('queued', 'sending')
+                OR (dq.state = 'delivery_unknown' AND (dr.message_id IS NULL OR dr.resolution_state = 'pending'))
+             UNION
+             SELECT paused_item_id FROM target_queue_states WHERE paused_item_id IS NOT NULL"
+        } else {
+            "SELECT message_id FROM delivery_queue
+             WHERE state IN ('queued', 'sending', 'delivery_unknown')
+             UNION
+             SELECT paused_item_id FROM target_queue_states WHERE paused_item_id IS NOT NULL"
+        };
+
+        let tombstone_sql = if self.schema_version >= 3 {
+            format!(
+                "INSERT OR IGNORE INTO expired_tombstones (id, expired_at)
+                 SELECT a.id, ?1
+                 FROM asks a
+                 LEFT JOIN replies r ON r.ask_id = a.id
+                 WHERE a.expires_at <= ?1
+                   AND r.ask_id IS NULL
+                   AND a.id NOT IN ({LIVE_PROTECTED_MANAGED_ASK_IDS_SQL})
+                   AND a.id NOT IN ({active_or_paused_queue_ids_sql})"
+            )
+        } else if self.schema_version >= 2 {
             format!(
                 "INSERT OR IGNORE INTO expired_tombstones (id, expired_at)
                  SELECT a.id, ?1
@@ -4329,12 +6628,25 @@ impl Store {
         // MF-08 (rulings Q10): bump `operations.updated_at = now_ms` for every operation detaching
         // from an expiring ask/reply/notice or closing spawn_relation/v2 row right now, so detached
         // operations survive for 7 additional days post-expiry (`result --operation` tombstone window).
-        let expiring_asks_subquery = if self.schema_version >= 2 {
+        let expiring_asks_subquery = if self.schema_version >= 3 {
+            format!(
+                "SELECT id FROM asks WHERE expires_at <= ?1
+                 AND id NOT IN ({LIVE_PROTECTED_MANAGED_ASK_IDS_SQL})
+                 AND id NOT IN ({active_or_paused_queue_ids_sql})"
+            )
+        } else if self.schema_version >= 2 {
             format!(
                 "SELECT id FROM asks WHERE expires_at <= ?1 AND id NOT IN ({LIVE_PROTECTED_MANAGED_ASK_IDS_SQL})"
             )
         } else {
             "SELECT id FROM asks WHERE expires_at <= ?1".to_string()
+        };
+        let expiring_notices_subquery = if self.schema_version >= 3 {
+            format!(
+                "SELECT id FROM notices WHERE expires_at <= ?1 AND id NOT IN ({active_or_paused_queue_ids_sql})"
+            )
+        } else {
+            "SELECT id FROM notices WHERE expires_at <= ?1".to_string()
         };
         let extend_ops_sql = format!(
             "UPDATE operations
@@ -4344,7 +6656,7 @@ impl Store {
                  UNION
                  SELECT operation_id FROM replies WHERE ask_id IN ({expiring_asks_subquery})
                  UNION
-                 SELECT operation_id FROM notices WHERE expires_at <= ?1
+                 SELECT operation_id FROM notices WHERE id IN ({expiring_notices_subquery})
                  UNION
                  SELECT operation_id FROM spawn_relations WHERE ended_at IS NOT NULL AND ended_at <= ?2
              )"
@@ -4415,6 +6727,107 @@ impl Store {
                 })?;
         }
 
+        if self.schema_version >= 5 {
+            // Collect resolved expiring `delivery_resolutions` message_ids FIRST and delete BOTH
+            // `delivery_resolutions` and their `delivery_queue` rows in strict FK order BEFORE
+            // subsequent `expiring_asks_subquery` / `expiring_notices_subquery` deletes execute
+            // (so deleting `delivery_resolutions` never causes `dr.message_id IS NULL` to re-pin
+            // resolved `delivery_unknown` rows!).
+            let resolved_expiring_ids: Vec<String> = {
+                let sql = format!(
+                    "SELECT dr.message_id
+                     FROM delivery_resolutions dr
+                     JOIN delivery_queue dq ON dq.message_id = dr.message_id
+                     WHERE dr.resolution_state != 'pending'
+                       AND dq.state NOT IN ('queued', 'sending')
+                       AND dq.message_id NOT IN (
+                           SELECT paused_item_id FROM target_queue_states WHERE paused_item_id IS NOT NULL
+                       )
+                       AND (
+                           dq.message_id IN ({expiring_asks_subquery})
+                           OR dq.message_id IN ({expiring_notices_subquery})
+                       )"
+                );
+                let mut stmt = tx.prepare(&sql).map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("prepare resolved delivery_resolutions cleanup: {e}"),
+                    )
+                })?;
+                let rows = stmt
+                    .query_map(params![now_ms], |row| row.get::<_, String>(0))
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("query resolved delivery_resolutions cleanup: {e}"),
+                        )
+                    })?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("read resolved delivery_resolutions cleanup: {e}"),
+                    )
+                })?
+            };
+            if !resolved_expiring_ids.is_empty() {
+                let mut del_res = tx
+                    .prepare("DELETE FROM delivery_resolutions WHERE message_id = ?1")
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("prepare delete delivery_resolutions: {e}"),
+                        )
+                    })?;
+                let mut del_dq = tx
+                    .prepare("DELETE FROM delivery_queue WHERE message_id = ?1")
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("prepare delete resolved delivery_queue: {e}"),
+                        )
+                    })?;
+                for msg_id in &resolved_expiring_ids {
+                    del_res.execute(params![msg_id]).map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("cleanup delivery_resolutions: {e}"),
+                        )
+                    })?;
+                    del_dq.execute(params![msg_id]).map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("cleanup resolved delivery_queue: {e}"),
+                        )
+                    })?;
+                }
+            }
+        }
+
+        if self.schema_version >= 3 {
+            // Delete expired terminal delivery_queue rows referencing expiring asks/notices BEFORE
+            // deleting asks, notices, instances, or operations (strict FK order).
+            tx.execute(
+                &format!(
+                    "DELETE FROM delivery_queue
+                     WHERE state NOT IN ('queued', 'sending', 'delivery_unknown')
+                       AND message_id NOT IN (
+                           SELECT paused_item_id FROM target_queue_states WHERE paused_item_id IS NOT NULL
+                       )
+                       AND (
+                           message_id IN ({expiring_asks_subquery})
+                           OR message_id IN ({expiring_notices_subquery})
+                       )"
+                ),
+                params![now_ms],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("cleanup delivery_queue: {e}"),
+                )
+            })?;
+        }
+
         tx.execute(
             &format!(
                 "DELETE FROM deliveries
@@ -4430,6 +6843,31 @@ impl Store {
             )
         })?;
 
+        if self.schema_version >= 4 {
+            tx.execute(
+                &format!("DELETE FROM result_revisions WHERE ask_id IN ({expiring_asks_subquery})"),
+                params![now_ms],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("cleanup result_revisions: {e}"),
+                )
+            })?;
+            tx.execute(
+                &format!(
+                    "DELETE FROM task_results_meta WHERE ask_id IN ({expiring_asks_subquery})"
+                ),
+                params![now_ms],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("cleanup task_results_meta: {e}"),
+                )
+            })?;
+        }
+
         report.expired_asks = tx
             .execute(
                 &format!("DELETE FROM asks WHERE id IN ({expiring_asks_subquery})"),
@@ -4439,9 +6877,11 @@ impl Store {
 
         // Delete notice delivery metadata alongside expired notices (rulings Q10: 7 days).
         tx.execute(
-            "DELETE FROM deliveries
-             WHERE message_kind = 'tell'
-               AND message_id IN (SELECT id FROM notices WHERE expires_at <= ?1)",
+            &format!(
+                "DELETE FROM deliveries
+                 WHERE message_kind = 'tell'
+                   AND message_id IN ({expiring_notices_subquery})"
+            ),
             params![now_ms],
         )
         .map_err(|e| {
@@ -4453,7 +6893,7 @@ impl Store {
 
         report.expired_notices = tx
             .execute(
-                "DELETE FROM notices WHERE expires_at <= ?1",
+                &format!("DELETE FROM notices WHERE id IN ({expiring_notices_subquery})"),
                 params![now_ms],
             )
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("cleanup notices: {e}")))?;
@@ -4518,7 +6958,97 @@ impl Store {
                 })?;
         }
 
-        let instances_cleanup_sql = if self.schema_version >= 2 {
+        if self.schema_version >= 3 {
+            tx.execute(
+                "DELETE FROM target_queue_states
+                 WHERE paused_reason IS NULL
+                   AND target_instance_id IN (
+                       SELECT instance_id FROM instances WHERE ended_at IS NOT NULL AND ended_at <= ?1
+                   )",
+                params![inst_cutoff],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("cleanup target_queue_states: {e}"),
+                )
+            })?;
+        }
+
+        if self.schema_version >= notifications::NOTIFICATION_JOBS_SCHEMA_VERSION {
+            report.expired_notification_jobs =
+                notifications::prune_expired_notification_jobs_in_tx(
+                    &tx,
+                    self.schema_version,
+                    now_ms,
+                    policy,
+                )?;
+        }
+
+        let instances_cleanup_sql = if self.schema_version >= 6 {
+            "DELETE FROM instances
+             WHERE ended_at IS NOT NULL AND ended_at <= ?1
+               AND instance_id NOT IN (SELECT from_id FROM asks WHERE from_type = 'agent')
+               AND instance_id NOT IN (SELECT to_instance_id FROM asks)
+               AND instance_id NOT IN (SELECT target_instance_id FROM deliveries)
+               AND instance_id NOT IN (SELECT target_instance_id FROM delivery_queue)
+               AND instance_id NOT IN (SELECT target_instance_id FROM delivery_resolutions)
+               AND instance_id NOT IN (SELECT target_instance_id FROM target_queue_states)
+               AND instance_id NOT IN (SELECT by_instance_id FROM replies)
+               AND instance_id NOT IN (SELECT target_instance_id FROM notifications WHERE target_instance_id IS NOT NULL)
+               AND instance_id NOT IN (SELECT target_instance_id FROM notification_jobs)
+               AND instance_id NOT IN (SELECT from_instance_id FROM notices)
+               AND instance_id NOT IN (SELECT to_instance_id FROM notices)
+               AND instance_id NOT IN (SELECT child_instance_id FROM spawn_relations)
+               AND instance_id NOT IN (SELECT parent_instance_id FROM spawn_relations)
+               AND instance_id NOT IN (SELECT child_instance_id FROM after_start_states)
+               AND instance_id NOT IN (SELECT child_instance_id FROM managed_turns)
+               AND instance_id NOT IN (SELECT parent_instance_id FROM managed_turns)
+               AND instance_id NOT IN (SELECT instance_id FROM card_projections)
+               AND instance_id NOT IN (SELECT parent_instance_id FROM spawn_reservations)
+               AND instance_id NOT IN (SELECT child_instance_id FROM spawn_reservations WHERE child_instance_id IS NOT NULL)"
+        } else if self.schema_version >= 5 {
+            "DELETE FROM instances
+             WHERE ended_at IS NOT NULL AND ended_at <= ?1
+               AND instance_id NOT IN (SELECT from_id FROM asks WHERE from_type = 'agent')
+               AND instance_id NOT IN (SELECT to_instance_id FROM asks)
+               AND instance_id NOT IN (SELECT target_instance_id FROM deliveries)
+               AND instance_id NOT IN (SELECT target_instance_id FROM delivery_queue)
+               AND instance_id NOT IN (SELECT target_instance_id FROM delivery_resolutions)
+               AND instance_id NOT IN (SELECT target_instance_id FROM target_queue_states)
+               AND instance_id NOT IN (SELECT by_instance_id FROM replies)
+               AND instance_id NOT IN (SELECT target_instance_id FROM notifications WHERE target_instance_id IS NOT NULL)
+               AND instance_id NOT IN (SELECT from_instance_id FROM notices)
+               AND instance_id NOT IN (SELECT to_instance_id FROM notices)
+               AND instance_id NOT IN (SELECT child_instance_id FROM spawn_relations)
+               AND instance_id NOT IN (SELECT parent_instance_id FROM spawn_relations)
+               AND instance_id NOT IN (SELECT child_instance_id FROM after_start_states)
+               AND instance_id NOT IN (SELECT child_instance_id FROM managed_turns)
+               AND instance_id NOT IN (SELECT parent_instance_id FROM managed_turns)
+               AND instance_id NOT IN (SELECT instance_id FROM card_projections)
+               AND instance_id NOT IN (SELECT parent_instance_id FROM spawn_reservations)
+               AND instance_id NOT IN (SELECT child_instance_id FROM spawn_reservations WHERE child_instance_id IS NOT NULL)"
+        } else if self.schema_version >= 3 {
+            "DELETE FROM instances
+             WHERE ended_at IS NOT NULL AND ended_at <= ?1
+               AND instance_id NOT IN (SELECT from_id FROM asks WHERE from_type = 'agent')
+               AND instance_id NOT IN (SELECT to_instance_id FROM asks)
+               AND instance_id NOT IN (SELECT target_instance_id FROM deliveries)
+               AND instance_id NOT IN (SELECT target_instance_id FROM delivery_queue)
+               AND instance_id NOT IN (SELECT target_instance_id FROM target_queue_states)
+               AND instance_id NOT IN (SELECT by_instance_id FROM replies)
+               AND instance_id NOT IN (SELECT target_instance_id FROM notifications WHERE target_instance_id IS NOT NULL)
+               AND instance_id NOT IN (SELECT from_instance_id FROM notices)
+               AND instance_id NOT IN (SELECT to_instance_id FROM notices)
+               AND instance_id NOT IN (SELECT child_instance_id FROM spawn_relations)
+               AND instance_id NOT IN (SELECT parent_instance_id FROM spawn_relations)
+               AND instance_id NOT IN (SELECT child_instance_id FROM after_start_states)
+               AND instance_id NOT IN (SELECT child_instance_id FROM managed_turns)
+               AND instance_id NOT IN (SELECT parent_instance_id FROM managed_turns)
+               AND instance_id NOT IN (SELECT instance_id FROM card_projections)
+               AND instance_id NOT IN (SELECT parent_instance_id FROM spawn_reservations)
+               AND instance_id NOT IN (SELECT child_instance_id FROM spawn_reservations WHERE child_instance_id IS NOT NULL)"
+        } else if self.schema_version >= 2 {
             "DELETE FROM instances
              WHERE ended_at IS NOT NULL AND ended_at <= ?1
                AND instance_id NOT IN (SELECT from_id FROM asks WHERE from_type = 'agent')
@@ -4554,7 +7084,18 @@ impl Store {
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("cleanup instances: {e}")))?;
 
         let op_cutoff = now_ms.saturating_sub(tombstone_ms);
-        let ops_cleanup_sql = if self.schema_version >= 2 {
+        let ops_cleanup_sql = if self.schema_version >= 3 {
+            "DELETE FROM operations
+             WHERE updated_at <= ?1
+               AND operation_id NOT IN (SELECT operation_id FROM asks)
+               AND operation_id NOT IN (SELECT operation_id FROM deliveries)
+               AND operation_id NOT IN (SELECT operation_id FROM delivery_queue)
+               AND operation_id NOT IN (SELECT operation_id FROM replies)
+               AND operation_id NOT IN (SELECT operation_id FROM notices)
+               AND operation_id NOT IN (SELECT operation_id FROM spawn_relations)
+               AND operation_id NOT IN (SELECT operation_id FROM after_start_states)
+               AND operation_id NOT IN (SELECT operation_id FROM spawn_reservations)"
+        } else if self.schema_version >= 2 {
             "DELETE FROM operations
              WHERE updated_at <= ?1
                AND operation_id NOT IN (SELECT operation_id FROM asks)
@@ -4681,6 +7222,102 @@ pub fn inspect_personal_data_readonly(state_dir: &Path) -> PersonalDataSnapshot 
     inspect_personal_data_readonly_with_wal_meta(state_dir, wal_meta)
 }
 
+/// Strictly read-only inspection of `management_clients` and active `management_connections`
+/// counts for installer and `patmat manage desktop-plan` reporting (Issue #35 AC4).
+///
+/// Never creates `state.sqlite3`, refuses symlinked DB files, and returns `Ok(Vec::new())` if
+/// no database exists yet. Credentials are NOT returned to callers of `desktop-plan` (callers
+/// project non-secret metadata only).
+pub fn inspect_management_clients_readonly(
+    state_dir: &Path,
+) -> Result<Vec<(ManagementClientRecord, usize)>, PatmatError> {
+    let db_path = state_dir.join("state.sqlite3");
+    match fs::symlink_metadata(&db_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(store_err(
+                    ErrorCode::StoreFailure,
+                    format!("refusing symlinked or non-regular DB {}", db_path.display()),
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(store_err(
+                ErrorCode::StoreFailure,
+                format!("cannot stat {}: {e}", db_path.display()),
+            ));
+        }
+    }
+
+    let conn = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!("open read-only {}: {e}", db_path.display()),
+        )
+    })?;
+    let _ = conn.busy_timeout(Duration::from_millis(500));
+
+    let has_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='management_clients')",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        != 0;
+    if !has_table {
+        return Ok(Vec::new());
+    }
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT c.client_id, c.client_type, c.display_name, c.origin_requirement,
+                    c.credential_hash, c.paired_at, c.revoked_at, c.last_used_at,
+                    (SELECT COUNT(*) FROM management_connections mc
+                     WHERE mc.client_id = c.client_id AND mc.disconnected_at IS NULL)
+             FROM management_clients c
+             ORDER BY c.client_id",
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("prepare readonly management_clients: {e}"),
+            )
+        })?;
+    let rows = stmt
+        .query_map([], |row| {
+            let rec = ManagementClientRecord {
+                client_id: row.get(0)?,
+                client_type: row.get(1)?,
+                display_name: row.get(2)?,
+                origin_requirement: row.get(3)?,
+                credential_hash: row.get(4)?,
+                paired_at: row.get(5)?,
+                revoked_at: row.get(6)?,
+                last_used_at: row.get(7)?,
+            };
+            let count = row.get::<_, i64>(8).unwrap_or(0).max(0) as usize;
+            Ok((rec, count))
+        })
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("query readonly management_clients: {e}"),
+            )
+        })?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!("decode readonly management_clients: {e}"),
+        )
+    })
+}
+
 fn inspect_personal_data_readonly_with_wal_meta(
     state_dir: &Path,
     wal_meta: std::io::Result<fs::Metadata>,
@@ -4771,6 +7408,7 @@ fn inspect_personal_data_readonly_with_wal_meta(
         }
     };
     let _ = conn.pragma_update(None, "query_only", "ON");
+    let _ = conn.pragma_update(None, "temp_store", "MEMORY");
 
     let user_ver: Result<i64, _> = conn.pragma_query_value(None, "user_version", |row| row.get(0));
     match user_ver {
@@ -4895,7 +7533,7 @@ fn inspect_personal_data_readonly_with_wal_meta(
     snap
 }
 
-fn sqlite_immutable_ro_uri(path: &Path) -> String {
+pub(crate) fn sqlite_immutable_ro_uri(path: &Path) -> String {
     let raw = path.to_string_lossy();
     let mut encoded = String::with_capacity(raw.len() + 32);
     encoded.push_str("file:");
@@ -4911,7 +7549,7 @@ fn sqlite_immutable_ro_uri(path: &Path) -> String {
     encoded
 }
 
-fn table_exists_ro(conn: &Connection, table: &str) -> Result<bool, rusqlite::Error> {
+pub(crate) fn table_exists_ro(conn: &Connection, table: &str) -> Result<bool, rusqlite::Error> {
     Ok(conn
         .query_row(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
@@ -4933,6 +7571,93 @@ fn count_table_rows_ro(conn: &Connection, table: &str) -> Result<usize, rusqlite
     Ok(usize::try_from(n).unwrap_or(0))
 }
 
+/// Re-verify desktop pairing generation (`revoked_at IS NULL`, matching `paired_at` and
+/// `credential_hash`) AND active `management_connections` row atomically inside `BEGIN IMMEDIATE`
+/// (shared by `admit_ask_inner` and `queue::cancel_queue_item_inner`; F7 + Issue #40 AC3/AC4).
+pub(crate) fn verify_desktop_admission_in_tx(
+    tx: &Transaction<'_>,
+    chk: &DesktopAdmissionCheck<'_>,
+    action_label: &str,
+) -> Result<(), PatmatError> {
+    let client_row: Option<(Vec<u8>, i64, Option<i64>)> = tx
+        .query_row(
+            "SELECT credential_hash, paired_at, revoked_at
+             FROM management_clients WHERE client_id = ?1",
+            params![chk.client_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("verify desktop client in {action_label}: {e}"),
+            )
+        })?;
+    let Some((cred_hash, paired_at, revoked_at)) = client_row else {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "desktop client {} is no longer paired; {action_label} refused.",
+                chk.client_id
+            ),
+        )
+        .with_stage("auth"));
+    };
+    if revoked_at.is_some() {
+        return Err(PatmatError::new(
+            ErrorCode::CredentialRevoked,
+            format!(
+                "desktop client {} was revoked before {action_label}; operation refused.",
+                chk.client_id
+            ),
+        )
+        .with_stage("auth"));
+    }
+    if paired_at != chk.expected_paired_at
+        || !constant_time_eq(&cred_hash, chk.expected_credential_hash)
+    {
+        return Err(PatmatError::new(
+            ErrorCode::CredentialRevoked,
+            format!(
+                "desktop client {} pairing generation changed before {action_label}; operation refused.",
+                chk.client_id
+            ),
+        )
+        .with_stage("auth"));
+    }
+    let conn_row: Option<(String, Option<i64>)> = tx
+        .query_row(
+            "SELECT client_id, disconnected_at
+             FROM management_connections WHERE connection_id = ?1",
+            params![chk.connection_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("verify management connection in {action_label}: {e}"),
+            )
+        })?;
+    let Some((conn_client_id, disconnected_at)) = conn_row else {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!("management connection is no longer valid; {action_label} refused."),
+        )
+        .with_stage("auth"));
+    };
+    if conn_client_id != chk.client_id || disconnected_at.is_some() {
+        return Err(PatmatError::new(
+            ErrorCode::CredentialRevoked,
+            format!(
+                "management connection was disconnected or revoked before {action_label}; operation refused."
+            ),
+        )
+        .with_stage("auth"));
+    }
+    Ok(())
+}
+
 fn load_ask_in_conn(
     conn: &Connection,
     schema_version: i64,
@@ -4947,7 +7672,7 @@ fn load_ask_in_conn(
                 a.subject, a.subject_source, a.body, a.created_at, a.expires_at,
                 COALESCE(d.state, 'unknown'), d.host_code, a.execution, a.acceptance,
                 r.operation_id, r.by_instance_id, r.by_address, r.kind, r.body, r.saved_at,
-                n.state, n.error_code
+                n.state, n.error_code, d.evidence_json
              FROM asks a
              JOIN workspace_sessions ws ON ws.session_id = a.to_session_id
              LEFT JOIN deliveries d ON d.message_id = a.id
@@ -4989,6 +7714,11 @@ fn load_ask_in_conn(
                     }
                     None => None,
                 };
+                let evidence_json: Option<String> = row.get(31)?;
+                let replaced_by =
+                    queue::extract_evidence_str(evidence_json.as_deref(), "replaced_by");
+                let cancel_reason =
+                    queue::extract_evidence_str(evidence_json.as_deref(), "cancel_reason");
                 Ok(PersistedAskRecord {
                     id: row.get(0)?,
                     operation_id: row.get(1)?,
@@ -5019,6 +7749,18 @@ fn load_ask_in_conn(
                     turn: None,
                     turn_state: None,
                     terminal_outcome: None,
+                    queue_state: None,
+                    defer_reason: None,
+                    last_attempt_at: None,
+                    target_paused_reason: None,
+                    replaced_by,
+                    cancel_reason,
+                    task_meta: None,
+                    result_revisions: Vec::new(),
+                    last_reply_reconcile: None,
+                    delivery_resolution: None,
+                    batch: None,
+                    retry_of_id: None,
                 })
             },
         )
@@ -5030,6 +7772,26 @@ fn load_ask_in_conn(
         rec.turn = turn;
         rec.turn_state = turn_state;
         rec.terminal_outcome = terminal_outcome;
+        let (queue_state, defer_reason, last_attempt_at, target_paused_reason) =
+            queue::load_ask_queue_summary_in_conn(
+                conn,
+                schema_version,
+                ask_id,
+                &rec.to_instance_id,
+            )?;
+        rec.queue_state = queue_state;
+        rec.defer_reason = defer_reason;
+        rec.last_attempt_at = last_attempt_at;
+        rec.target_paused_reason = target_paused_reason;
+        rec.task_meta = results::load_task_meta_in_conn(conn, schema_version, ask_id)?;
+        rec.result_revisions =
+            results::load_result_revisions_in_conn(conn, schema_version, ask_id)?;
+        rec.delivery_resolution =
+            queue::load_delivery_resolution_in_conn(conn, schema_version, ask_id)?;
+        let (batch, retry_of_id) =
+            queue::load_ask_recovery_meta_in_conn(conn, schema_version, ask_id)?;
+        rec.batch = batch;
+        rec.retry_of_id = retry_of_id;
     }
     Ok(row_opt)
 }
@@ -5167,7 +7929,10 @@ fn run_integrity_checks(conn: &Connection) -> Result<(), PatmatError> {
 }
 
 fn set_private_mode(path: &Path) {
+    #[cfg(unix)]
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 fn tighten_sidecars(db_path: &Path) {
@@ -5264,17 +8029,502 @@ const MAX_CREDENTIAL_FILE_BYTES: u64 = 128;
 enum CredentialObservation {
     Missing,
     Valid([u8; 32]),
+    #[cfg(unix)]
     UnsafePermissions(u32),
     UnsafeFile,
     Malformed,
     IoError(std::io::Error),
 }
 
+#[cfg(unix)]
+fn sync_credentials_dir_best_effort(dir_file: &fs::File) {
+    let _ = dir_file.sync_all();
+}
+
+#[cfg(not(unix))]
+fn sync_credentials_dir_best_effort(_dir_path: &Path) {}
+
+#[cfg(unix)]
 struct VerifiedCredentialsDir {
     file: fs::File,
     identity: (u64, u64),
 }
 
+#[cfg(windows)]
+struct VerifiedCredentialsDir {
+    file: PathBuf,
+    identity: patmat_core::windows_file_identity::WindowsFileIdentity,
+}
+
+#[cfg(not(any(unix, windows)))]
+struct VerifiedCredentialsDir {
+    file: PathBuf,
+    identity: (u64, u64),
+}
+
+#[cfg(not(any(unix, windows)))]
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
+
+#[cfg(not(unix))]
+fn is_safe_single_component_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+}
+
+#[cfg(not(unix))]
+fn read_dir_entry_names_at(dir_path: &Path) -> Result<Vec<String>, std::io::Error> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(dir_path)? {
+        let entry = entry?;
+        if let Some(name) = entry.file_name().to_str() {
+            if name != "." && name != ".." {
+                names.push(name.to_string());
+            }
+        }
+    }
+    Ok(names)
+}
+
+#[cfg(windows)]
+fn open_verified_credentials_dir(
+    credentials_dir: &Path,
+    _expected_uid: u32,
+) -> Result<Option<VerifiedCredentialsDir>, PatmatError> {
+    use patmat_core::windows_file_identity::{WindowsIdentityError, inspect_dir_identity};
+
+    match inspect_dir_identity(credentials_dir) {
+        Ok(inspected) => Ok(Some(VerifiedCredentialsDir {
+            file: credentials_dir.to_path_buf(),
+            identity: inspected.identity,
+        })),
+        Err(WindowsIdentityError::NotFound) => Ok(None),
+        Err(WindowsIdentityError::ReparsePoint) => Err(store_err(
+            ErrorCode::StoreFailure,
+            "refusing symlinked credentials directory during recovery",
+        )),
+        Err(WindowsIdentityError::WrongObjectKind { .. }) => Err(store_err(
+            ErrorCode::StoreFailure,
+            "refusing non-directory credentials path during recovery",
+        )),
+        Err(e) => Err(store_err(
+            ErrorCode::StoreFailure,
+            format!("cannot inspect credentials directory during recovery: {e}"),
+        )),
+    }
+}
+
+#[cfg(windows)]
+fn verify_credentials_dir_fd(
+    dir_path: &Path,
+    _expected_uid: u32,
+    expected_identity: patmat_core::windows_file_identity::WindowsFileIdentity,
+) -> Result<(), PatmatError> {
+    use patmat_core::windows_file_identity::{WindowsIdentityError, verify_dir_identity};
+
+    match verify_dir_identity(dir_path, expected_identity) {
+        Ok(()) => Ok(()),
+        Err(WindowsIdentityError::ReparsePoint) => Err(store_err(
+            ErrorCode::StoreFailure,
+            "credentials directory became a symlink/reparse point during recovery",
+        )),
+        Err(WindowsIdentityError::WrongObjectKind { .. }) => Err(store_err(
+            ErrorCode::StoreFailure,
+            "credentials directory path is no longer a directory during recovery",
+        )),
+        Err(WindowsIdentityError::IdentityMismatch { .. }) => Err(store_err(
+            ErrorCode::StoreFailure,
+            "credentials directory identity changed during recovery",
+        )),
+        Err(e) => Err(store_err(
+            ErrorCode::StoreFailure,
+            format!("cannot re-verify credentials directory during recovery: {e}"),
+        )),
+    }
+}
+
+#[cfg(windows)]
+fn read_safe_credential_hash_at(
+    dir_path: &Path,
+    name: &str,
+    _expected_uid: u32,
+) -> CredentialObservation {
+    use patmat_core::windows_file_identity::{WindowsIdentityError, open_regular_file_no_reparse};
+
+    if !is_safe_single_component_name(name) {
+        return CredentialObservation::UnsafeFile;
+    }
+    let full = dir_path.join(name);
+    let (file, inspected) = match open_regular_file_no_reparse(&full) {
+        Ok(pair) => pair,
+        Err(WindowsIdentityError::NotFound) => return CredentialObservation::Missing,
+        Err(
+            WindowsIdentityError::ReparsePoint
+            | WindowsIdentityError::WrongObjectKind { .. }
+            | WindowsIdentityError::UnstableIdentity
+            | WindowsIdentityError::IdentityMismatch { .. },
+        ) => return CredentialObservation::UnsafeFile,
+        Err(WindowsIdentityError::Io(e)) => return CredentialObservation::IoError(e),
+    };
+    if inspected.file_size > MAX_CREDENTIAL_FILE_BYTES {
+        return CredentialObservation::Malformed;
+    }
+    let mut buf = Vec::new();
+    if let Err(e) = file
+        .take(MAX_CREDENTIAL_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+    {
+        return CredentialObservation::IoError(e);
+    }
+    if buf.len() as u64 > MAX_CREDENTIAL_FILE_BYTES {
+        return CredentialObservation::Malformed;
+    }
+    let Ok(raw) = std::str::from_utf8(&buf) else {
+        return CredentialObservation::Malformed;
+    };
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if !is_valid_credential_hex_token(trimmed) {
+        return CredentialObservation::Malformed;
+    }
+    CredentialObservation::Valid(sha256_bytes(trimmed.as_bytes()))
+}
+
+#[cfg(windows)]
+fn remove_safe_regular_file_at(
+    dir_path: &Path,
+    expected_dir_identity: patmat_core::windows_file_identity::WindowsFileIdentity,
+    name: &str,
+    expected_uid: u32,
+    label: &str,
+) -> Result<bool, PatmatError> {
+    use patmat_core::windows_file_identity::{
+        WindowsIdentityError, inspect_regular_file_identity,
+        remove_regular_file_if_identity_matches,
+    };
+
+    if !is_safe_single_component_name(name) {
+        return Err(store_err(
+            ErrorCode::StoreFailure,
+            format!("refusing unsafe {label} name during credential recovery"),
+        ));
+    }
+    verify_credentials_dir_fd(dir_path, expected_uid, expected_dir_identity)?;
+    let full = dir_path.join(name);
+    let inspected = match inspect_regular_file_identity(&full) {
+        Ok(info) => info,
+        Err(WindowsIdentityError::NotFound) => return Ok(false),
+        Err(
+            WindowsIdentityError::ReparsePoint
+            | WindowsIdentityError::WrongObjectKind { .. }
+            | WindowsIdentityError::UnstableIdentity,
+        ) => {
+            return Err(store_err(
+                ErrorCode::StoreFailure,
+                format!("refusing unsafe {label} during credential recovery"),
+            ));
+        }
+        Err(e) => {
+            return Err(store_err(
+                ErrorCode::StoreFailure,
+                format!("cannot inspect {label} during credential recovery: {e}"),
+            ));
+        }
+    };
+    verify_credentials_dir_fd(dir_path, expected_uid, expected_dir_identity)?;
+    match remove_regular_file_if_identity_matches(&full, Some(inspected.identity)) {
+        Ok(removed) => Ok(removed),
+        Err(WindowsIdentityError::NotFound) => Ok(false),
+        Err(
+            WindowsIdentityError::ReparsePoint
+            | WindowsIdentityError::WrongObjectKind { .. }
+            | WindowsIdentityError::IdentityMismatch { .. }
+            | WindowsIdentityError::UnstableIdentity,
+        ) => Err(store_err(
+            ErrorCode::StoreFailure,
+            format!("refusing unsafe or replaced {label} during credential recovery"),
+        )),
+        Err(WindowsIdentityError::Io(e)) => Err(store_err(
+            ErrorCode::StoreFailure,
+            format!("failed to remove {label} during credential recovery: {e}"),
+        )),
+    }
+}
+
+#[cfg(windows)]
+fn restore_private_prev_to_token_at(
+    dir_path: &Path,
+    expected_dir_identity: patmat_core::windows_file_identity::WindowsFileIdentity,
+    prev_name: &str,
+    token_name: &str,
+    expected_uid: u32,
+    client_id: &str,
+) -> Result<(), PatmatError> {
+    use patmat_core::windows_file_identity::{
+        WindowsIdentityError, inspect_regular_file_identity, verify_regular_file_identity,
+    };
+
+    if !is_safe_single_component_name(prev_name) || !is_safe_single_component_name(token_name) {
+        return Err(store_err(
+            ErrorCode::StoreFailure,
+            format!("refusing unsafe credential name for client {client_id} during recovery"),
+        ));
+    }
+    verify_credentials_dir_fd(dir_path, expected_uid, expected_dir_identity)?;
+    let prev_full = dir_path.join(prev_name);
+    let token_full = dir_path.join(token_name);
+    let prev_inspected = match inspect_regular_file_identity(&prev_full) {
+        Ok(info) => info,
+        Err(
+            WindowsIdentityError::ReparsePoint
+            | WindowsIdentityError::WrongObjectKind { .. }
+            | WindowsIdentityError::UnstableIdentity,
+        ) => {
+            return Err(store_err(
+                ErrorCode::StoreFailure,
+                format!("refusing unsafe credential backup for client {client_id}"),
+            ));
+        }
+        Err(e) => {
+            return Err(store_err(
+                ErrorCode::StoreFailure,
+                format!("cannot inspect credential backup for client {client_id}: {e}"),
+            ));
+        }
+    };
+    match inspect_regular_file_identity(&token_full) {
+        Ok(_) | Err(WindowsIdentityError::NotFound) => {}
+        Err(
+            WindowsIdentityError::ReparsePoint
+            | WindowsIdentityError::WrongObjectKind { .. }
+            | WindowsIdentityError::UnstableIdentity,
+        ) => {
+            return Err(store_err(
+                ErrorCode::StoreFailure,
+                format!("refusing to overwrite unsafe credential file for client {client_id}"),
+            ));
+        }
+        Err(e) => {
+            return Err(store_err(
+                ErrorCode::StoreFailure,
+                format!(
+                    "cannot inspect credential file for client {client_id} before restore: {e}"
+                ),
+            ));
+        }
+    }
+    verify_credentials_dir_fd(dir_path, expected_uid, expected_dir_identity)?;
+    verify_regular_file_identity(&prev_full, prev_inspected.identity).map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!("credential backup for client {client_id} changed before restore: {e}"),
+        )
+    })?;
+    fs::rename(&prev_full, &token_full).map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!("failed to restore credential file for client {client_id}: {e}"),
+        )
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_verified_credentials_dir(
+    credentials_dir: &Path,
+    _expected_uid: u32,
+) -> Result<Option<VerifiedCredentialsDir>, PatmatError> {
+    let dir_meta = match fs::symlink_metadata(credentials_dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(store_err(
+                ErrorCode::StoreFailure,
+                format!("cannot inspect credentials directory during recovery: {e}"),
+            ));
+        }
+    };
+    if is_reparse_or_symlink(&dir_meta) {
+        return Err(store_err(
+            ErrorCode::StoreFailure,
+            "refusing symlinked credentials directory during recovery",
+        ));
+    }
+    if !dir_meta.file_type().is_dir() {
+        return Err(store_err(
+            ErrorCode::StoreFailure,
+            "refusing non-directory credentials path during recovery",
+        ));
+    }
+    Ok(Some(VerifiedCredentialsDir {
+        file: credentials_dir.to_path_buf(),
+        identity: (0, 0),
+    }))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn verify_credentials_dir_fd(
+    dir_path: &Path,
+    _expected_uid: u32,
+    _expected_identity: (u64, u64),
+) -> Result<(), PatmatError> {
+    let dir_meta = fs::symlink_metadata(dir_path).map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!("cannot re-verify credentials directory during recovery: {e}"),
+        )
+    })?;
+    if is_reparse_or_symlink(&dir_meta) || !dir_meta.file_type().is_dir() {
+        return Err(store_err(
+            ErrorCode::StoreFailure,
+            "credentials directory is no longer a safe directory during recovery",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_safe_credential_hash_at(
+    dir_path: &Path,
+    name: &str,
+    _expected_uid: u32,
+) -> CredentialObservation {
+    if !is_safe_single_component_name(name) {
+        return CredentialObservation::UnsafeFile;
+    }
+    let full = dir_path.join(name);
+    let meta = match fs::symlink_metadata(&full) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return CredentialObservation::Missing;
+        }
+        Err(e) => return CredentialObservation::IoError(e),
+    };
+    if is_reparse_or_symlink(&meta) || !meta.file_type().is_file() {
+        return CredentialObservation::UnsafeFile;
+    }
+    if meta.len() > MAX_CREDENTIAL_FILE_BYTES {
+        return CredentialObservation::Malformed;
+    }
+    let file = match fs::File::open(&full) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return CredentialObservation::Missing;
+        }
+        Err(e) => return CredentialObservation::IoError(e),
+    };
+    let mut buf = Vec::new();
+    if let Err(e) = file
+        .take(MAX_CREDENTIAL_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+    {
+        return CredentialObservation::IoError(e);
+    }
+    if buf.len() as u64 > MAX_CREDENTIAL_FILE_BYTES {
+        return CredentialObservation::Malformed;
+    }
+    let Ok(raw) = std::str::from_utf8(&buf) else {
+        return CredentialObservation::Malformed;
+    };
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if !is_valid_credential_hex_token(trimmed) {
+        return CredentialObservation::Malformed;
+    }
+    CredentialObservation::Valid(sha256_bytes(trimmed.as_bytes()))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn remove_safe_regular_file_at(
+    dir_path: &Path,
+    expected_dir_identity: (u64, u64),
+    name: &str,
+    expected_uid: u32,
+    label: &str,
+) -> Result<bool, PatmatError> {
+    if !is_safe_single_component_name(name) {
+        return Err(store_err(
+            ErrorCode::StoreFailure,
+            format!("refusing unsafe {label} name during credential recovery"),
+        ));
+    }
+    verify_credentials_dir_fd(dir_path, expected_uid, expected_dir_identity)?;
+    let full = dir_path.join(name);
+    let meta = match fs::symlink_metadata(&full) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(store_err(
+                ErrorCode::StoreFailure,
+                format!("cannot inspect {label} during credential recovery: {e}"),
+            ));
+        }
+    };
+    if is_reparse_or_symlink(&meta) || !meta.file_type().is_file() {
+        return Err(store_err(
+            ErrorCode::StoreFailure,
+            format!("refusing unsafe {label} during credential recovery"),
+        ));
+    }
+    match fs::remove_file(&full) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(store_err(
+            ErrorCode::StoreFailure,
+            format!("failed to remove {label} during credential recovery: {e}"),
+        )),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn restore_private_prev_to_token_at(
+    dir_path: &Path,
+    expected_dir_identity: (u64, u64),
+    prev_name: &str,
+    token_name: &str,
+    expected_uid: u32,
+    client_id: &str,
+) -> Result<(), PatmatError> {
+    if !is_safe_single_component_name(prev_name) || !is_safe_single_component_name(token_name) {
+        return Err(store_err(
+            ErrorCode::StoreFailure,
+            format!("refusing unsafe credential name for client {client_id} during recovery"),
+        ));
+    }
+    verify_credentials_dir_fd(dir_path, expected_uid, expected_dir_identity)?;
+    let prev_full = dir_path.join(prev_name);
+    let token_full = dir_path.join(token_name);
+    let prev_meta = fs::symlink_metadata(&prev_full).map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!("cannot inspect credential backup for client {client_id}: {e}"),
+        )
+    })?;
+    if is_reparse_or_symlink(&prev_meta) || !prev_meta.file_type().is_file() {
+        return Err(store_err(
+            ErrorCode::StoreFailure,
+            format!("refusing unsafe credential backup for client {client_id}"),
+        ));
+    }
+    if let Ok(tok_meta) = fs::symlink_metadata(&token_full) {
+        if is_reparse_or_symlink(&tok_meta) || !tok_meta.file_type().is_file() {
+            return Err(store_err(
+                ErrorCode::StoreFailure,
+                format!("refusing to overwrite unsafe credential file for client {client_id}"),
+            ));
+        }
+    }
+    fs::rename(&prev_full, &token_full).map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!("failed to restore credential file for client {client_id}: {e}"),
+        )
+    })
+}
+
+#[cfg(unix)]
 fn open_verified_credentials_dir(
     credentials_dir: &Path,
     expected_uid: u32,
@@ -5361,6 +8611,7 @@ fn open_verified_credentials_dir(
     }))
 }
 
+#[cfg(unix)]
 fn verify_credentials_dir_fd(
     dir_file: &fs::File,
     expected_uid: u32,
@@ -5390,6 +8641,7 @@ fn verify_credentials_dir_fd(
     Ok(())
 }
 
+#[cfg(unix)]
 fn single_component_cstring(name: &str) -> Result<CString, std::io::Error> {
     if name.is_empty()
         || name == "."
@@ -5410,14 +8662,17 @@ fn single_component_cstring(name: &str) -> Result<CString, std::io::Error> {
     })
 }
 
+#[cfg(unix)]
 fn stat_is_regular(st: &libc::stat) -> bool {
     (st.st_mode & libc::S_IFMT) == libc::S_IFREG
 }
 
+#[cfg(unix)]
 fn stat_is_symlink(st: &libc::stat) -> bool {
     (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
 }
 
+#[cfg(unix)]
 #[allow(clippy::unnecessary_cast)]
 fn stat_perm_mode(st: &libc::stat) -> u32 {
     (st.st_mode as u32) & 0o777
@@ -5446,8 +8701,10 @@ fn clear_errno() {
     }
 }
 
+#[cfg(unix)]
 struct OwnedDirStream(*mut libc::DIR);
 
+#[cfg(unix)]
 impl Drop for OwnedDirStream {
     fn drop(&mut self) {
         // SAFETY: `self.0` was returned non-null by `fdopendir` and is closed exactly once here.
@@ -5457,6 +8714,7 @@ impl Drop for OwnedDirStream {
     }
 }
 
+#[cfg(unix)]
 fn read_dir_entry_names_at(dir_file: &fs::File) -> Result<Vec<String>, std::io::Error> {
     // SAFETY: `dir_file` is an open directory FD borrowed for the call duration.
     let dup_fd = unsafe { libc::fcntl(dir_file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
@@ -5508,6 +8766,7 @@ fn read_dir_entry_names_at(dir_file: &fs::File) -> Result<Vec<String>, std::io::
     Ok(names)
 }
 
+#[cfg(unix)]
 fn fstatat_nofollow(dir_file: &fs::File, name: &str) -> Result<libc::stat, std::io::Error> {
     let c_name = single_component_cstring(name)?;
     let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
@@ -5529,6 +8788,7 @@ fn fstatat_nofollow(dir_file: &fs::File, name: &str) -> Result<libc::stat, std::
     Ok(unsafe { st.assume_init() })
 }
 
+#[cfg(unix)]
 fn fstat_file(file: &fs::File) -> Result<libc::stat, std::io::Error> {
     let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
     // SAFETY: `file` is an open FD borrowed for the call duration and `st` points to writable
@@ -5541,6 +8801,7 @@ fn fstat_file(file: &fs::File) -> Result<libc::stat, std::io::Error> {
     Ok(unsafe { st.assume_init() })
 }
 
+#[cfg(unix)]
 fn openat_readonly_nofollow_nonblock(
     dir_file: &fs::File,
     name: &str,
@@ -5564,6 +8825,7 @@ fn openat_readonly_nofollow_nonblock(
     }
 }
 
+#[cfg(unix)]
 fn unlinkat_file(dir_file: &fs::File, name: &str) -> Result<(), std::io::Error> {
     let c_name = single_component_cstring(name)?;
     // SAFETY: `dir_file` is an open directory FD borrowed for the call duration and `c_name` is a
@@ -5575,6 +8837,7 @@ fn unlinkat_file(dir_file: &fs::File, name: &str) -> Result<(), std::io::Error> 
     Ok(())
 }
 
+#[cfg(unix)]
 fn renameat_in_dir(
     dir_file: &fs::File,
     from_name: &str,
@@ -5592,6 +8855,7 @@ fn renameat_in_dir(
     Ok(())
 }
 
+#[cfg(unix)]
 fn emit_credential_recovery_anomaly(
     anomalies: &mut Vec<CredentialRecoveryAnomaly>,
     client_id: &str,
@@ -5617,6 +8881,7 @@ fn emit_credential_recovery_anomaly(
     });
 }
 
+#[cfg(unix)]
 fn read_safe_credential_hash_at(
     dir_file: &fs::File,
     name: &str,
@@ -5687,6 +8952,7 @@ fn read_safe_credential_hash_at(
     CredentialObservation::Valid(sha256_bytes(trimmed.as_bytes()))
 }
 
+#[cfg(unix)]
 fn remove_safe_regular_file_at(
     dir_file: &fs::File,
     expected_dir_identity: (u64, u64),
@@ -5724,6 +8990,7 @@ fn remove_safe_regular_file_at(
     }
 }
 
+#[cfg(unix)]
 fn ensure_safe_target_for_replace_at(
     dir_file: &fs::File,
     name: &str,
@@ -5750,6 +9017,7 @@ fn ensure_safe_target_for_replace_at(
     }
 }
 
+#[cfg(unix)]
 fn restore_private_prev_to_token_at(
     dir_file: &fs::File,
     expected_dir_identity: (u64, u64),
@@ -5860,7 +9128,7 @@ fn store_err(code: ErrorCode, msg: impl Into<String>) -> PatmatError {
     PatmatError::new(code, msg).with_stage("store")
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
@@ -7768,9 +11036,9 @@ mod tests {
             .unwrap();
         assert_eq!(count, 1, "WAL contents must survive online backup");
 
-        // Verify a valid v1 -> v2 upgrade succeeds and leaves no stray `.tmp` backup files.
+        // Verify a valid v1 -> current SCHEMA_VERSION upgrade succeeds and leaves no stray `.tmp` backup files.
         let upgraded = Store::open(dir_up.path(), t0 + 20).unwrap();
-        assert_eq!(upgraded.schema_version(), 2);
+        assert_eq!(upgraded.schema_version(), SCHEMA_VERSION);
         let entries: Vec<_> = fs::read_dir(dir_up.path().join("backups"))
             .unwrap()
             .filter_map(|e| e.ok())
@@ -7881,23 +11149,19 @@ mod tests {
             assert_eq!(ask_ids.len(), 2);
         }
 
-        // Reopen store (simulating daemon restart): pending -> failed (`interrupted_before_notify`),
-        // claimed -> unknown (`interrupted_during_notify`), and neither can be claimed again!
+        // Reopen store (simulating daemon restart, FIX-10.8):
+        // - v6 `notification_jobs`: `pending` is preserved for post-restart re-verification;
+        //   `claimed` recovers to `unknown` (`interrupted_during_notify`) and cannot be claimed again!
+        // - Legacy v4/v5 untracked `notifications` rows remain conservative (`pending -> failed` /
+        //   `interrupted_before_notify`, `claimed -> unknown` / `interrupted_during_notify`).
         let mut reopened = Store::open(dir.path(), t0 + 100).unwrap();
         let rec_pending = reopened
             .get_ask_record("a-01010101010101010101010101010101")
             .unwrap()
             .unwrap();
-        assert_eq!(rec_pending.notification_state.as_deref(), Some("failed"));
-        assert_eq!(
-            rec_pending.notification_error.as_deref(),
-            Some("interrupted_before_notify")
-        );
-        assert!(
-            !reopened
-                .claim_notification("a-01010101010101010101010101010101", t0 + 110)
-                .unwrap()
-        );
+        assert_eq!(rec_pending.notification_state.as_deref(), Some("pending"));
+        assert_eq!(rec_pending.notification_error.as_deref(), None);
+        assert_eq!(reopened.count_pending_notification_jobs().unwrap(), 1);
 
         let rec_claimed = reopened
             .get_ask_record("a-02020202020202020202020202020202")
@@ -7911,6 +11175,134 @@ mod tests {
         assert!(
             !reopened
                 .claim_notification("a-02020202020202020202020202020202", t0 + 110)
+                .unwrap()
+        );
+        drop(reopened);
+
+        // Also verify pre-v6 (v5) legacy DB upgrade preserves conservative recovery on legacy rows.
+        let legacy_dir = TempDir::new().unwrap();
+        let v5_migrations: &[(i64, &str)] = &MIGRATIONS[..5];
+        let (legacy_pending_id, legacy_claimed_id) = {
+            let mut v5 =
+                Store::open_with_migrations(legacy_dir.path(), t0, 5, v5_migrations).unwrap();
+            let sess = v5
+                .upsert_workspace_session(HostKind::Herdr, "s", "/tmp/h.sock", "gen1", t0, || {
+                    [11u8; 16]
+                })
+                .unwrap();
+            let inst_a = v5
+                .reconcile_instance(
+                    &sess.session_id,
+                    "w1:p1",
+                    "dsh",
+                    &Incarnation {
+                        kind: "dsh_acp".into(),
+                        value: "la1".into(),
+                        source: "dsh".into(),
+                    },
+                    Some("a"),
+                    t0,
+                    || [12u8; 16],
+                )
+                .unwrap();
+            let inst_r = v5
+                .reconcile_instance(
+                    &sess.session_id,
+                    "w1:p3",
+                    "dsh",
+                    &Incarnation {
+                        kind: "dsh_acp".into(),
+                        value: "lr1".into(),
+                        source: "dsh".into(),
+                    },
+                    Some("r"),
+                    t0,
+                    || [13u8; 16],
+                )
+                .unwrap();
+            let mut ids = Vec::new();
+            for (idx, claim_it) in [(3u8, false), (4u8, true)] {
+                let op_ask = format!("op_{:032x}", (idx as usize) * 10 + 1);
+                let op_rep = format!("op_{:032x}", (idx as usize) * 10 + 2);
+                let ask_id = match v5
+                    .admit_ask(
+                        &NewAskParams {
+                            operation_id: &op_ask,
+                            principal_id: &inst_a.instance_id,
+                            canonical_args: b"{}",
+                            from_type: "agent",
+                            from_id: &inst_a.instance_id,
+                            from_connection_id: None,
+                            from_conversation_id: None,
+                            from_address: "a@w1:p1",
+                            from_session_id: Some(&sess.session_id),
+                            from_pane_id: Some("w1:p1"),
+                            to_instance_id: &inst_r.instance_id,
+                            to_session_id: &sess.session_id,
+                            to_pane_id: "w1:p3",
+                            to_address: "r@w1:p3",
+                            subject: "sub",
+                            subject_source: SubjectSource::Explicit,
+                            body: "body",
+                            id_prefix: "a",
+                            now_ms: t0 + 10,
+                        },
+                        || Ok([idx; 16]),
+                    )
+                    .unwrap()
+                {
+                    AskAdmission::Admitted { ask_id } => ask_id,
+                    other => panic!("expected Admitted, got {other:?}"),
+                };
+                v5.commit_reply(&CommitReplyParams {
+                    operation_id: &op_rep,
+                    ask_id: &ask_id,
+                    canonical_args: b"{}",
+                    caller_inst: &inst_r,
+                    caller_by_address: "r@w1:p3",
+                    explicit_target: None,
+                    live_roster: &[],
+                    kind: ReplyKind::Answer,
+                    body: "answer",
+                    now_ms: t0 + 20,
+                })
+                .unwrap();
+                if claim_it {
+                    assert!(v5.claim_notification(&ask_id, t0 + 25).unwrap());
+                }
+                ids.push(ask_id);
+            }
+            (ids[0].clone(), ids[1].clone())
+        };
+
+        let mut upgraded = Store::open(legacy_dir.path(), t0 + 100).unwrap();
+        assert_eq!(upgraded.schema_version(), SCHEMA_VERSION);
+        let lp = upgraded
+            .get_ask_record(&legacy_pending_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(lp.notification_state.as_deref(), Some("failed"));
+        assert_eq!(
+            lp.notification_error.as_deref(),
+            Some("interrupted_before_notify")
+        );
+        assert!(
+            !upgraded
+                .claim_notification(&legacy_pending_id, t0 + 110)
+                .unwrap()
+        );
+        let lc = upgraded
+            .get_ask_record(&legacy_claimed_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(lc.notification_state.as_deref(), Some("unknown"));
+        assert_eq!(
+            lc.notification_error.as_deref(),
+            Some("interrupted_during_notify")
+        );
+        assert!(
+            !upgraded
+                .claim_notification(&legacy_claimed_id, t0 + 110)
                 .unwrap()
         );
     }
@@ -9176,15 +12568,15 @@ mod tests {
             )
         };
 
-        // 2. Open with production `Store::open` (SCHEMA_VERSION = 2): MUST auto-backup v1,
-        //    upgrade to v2, pass `PRAGMA foreign_key_check`, and preserve 100% of v1 rows.
+        // 2. Open with production `Store::open` (current SCHEMA_VERSION): MUST auto-backup v1,
+        //    upgrade forward, pass `PRAGMA foreign_key_check`, and preserve 100% of v1 rows.
         let store = Store::open(dir.path(), t0 + 100).unwrap();
-        assert_eq!(store.schema_version(), 2);
+        assert_eq!(store.schema_version(), SCHEMA_VERSION);
         let user_ver: i64 = store
             .connection()
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(user_ver, 2);
+        assert_eq!(user_ver, SCHEMA_VERSION);
 
         let backup_path = dir
             .path()
@@ -11225,5 +14617,487 @@ mod tests {
         );
         assert!(!clean_shm.exists());
         fs::remove_dir(&clean_wal).unwrap();
+    }
+
+    /// Regression test for Standards #8 (D6):
+    /// Resolved `delivery_unknown` rows (`delivery_resolutions.resolution_state != 'pending'`)
+    /// MUST be pruned past retention TTL alongside their `delivery_resolutions`, `delivery_queue`,
+    /// `asks`, `notices`, `deliveries`, `operations`, and ended `instances` rows (with
+    /// `PRAGMA foreign_key_check == 0`), while `pending` `delivery_unknown` rows stay pinned!
+    #[test]
+    fn cleanup_prunes_resolved_delivery_unknown_while_pinning_pending_delivery_unknown() {
+        use patmat_core::queue::{QueueMessageKind, QueueOriginClass, ResolveDeliveryAction};
+
+        let dir = TempDir::new().unwrap();
+        let t0 = 1_700_000_000_000i64;
+        let day = 24 * 60 * 60 * 1000i64;
+        let mut store = Store::open(dir.path(), t0).unwrap();
+
+        let sess = store
+            .upsert_workspace_session(
+                HostKind::Herdr,
+                "ret-d6",
+                "/tmp/ret-d6.sock",
+                "g1",
+                t0,
+                || [0x61; 16],
+            )
+            .unwrap();
+        let sender = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p1",
+                "codex",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "sender-d6".into(),
+                    source: "herdr".into(),
+                },
+                Some("sender"),
+                t0,
+                || [0x62; 16],
+            )
+            .unwrap();
+        let target_resolved = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p2",
+                "claude",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "resolved-target-d6".into(),
+                    source: "herdr".into(),
+                },
+                Some("resolved-target"),
+                t0,
+                || [0x63; 16],
+            )
+            .unwrap();
+        let target_pending = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p3",
+                "claude",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "pending-target-d6".into(),
+                    source: "herdr".into(),
+                },
+                Some("pending-target"),
+                t0,
+                || [0x64; 16],
+            )
+            .unwrap();
+
+        let admit_unknown_ask = |store: &mut Store,
+                                 op_id: &str,
+                                 target: &InstanceRecord,
+                                 rand_byte: u8,
+                                 now: i64|
+         -> String {
+            let ask = NewAskParams {
+                operation_id: op_id,
+                principal_id: &sender.instance_id,
+                canonical_args: op_id.as_bytes(),
+                from_type: "agent",
+                from_id: &sender.instance_id,
+                from_connection_id: None,
+                from_conversation_id: None,
+                from_address: "sender@w1:p1",
+                from_session_id: Some(&sess.session_id),
+                from_pane_id: Some("w1:p1"),
+                to_instance_id: &target.instance_id,
+                to_session_id: &sess.session_id,
+                to_pane_id: &target.pane_id,
+                to_address: target.current_name.as_deref().unwrap_or(&target.pane_id),
+                subject: "d6",
+                subject_source: SubjectSource::Explicit,
+                body: "check unknown retention",
+                id_prefix: "ask",
+                now_ms: now,
+            };
+            let qmeta = QueueEnqueueMeta {
+                message_kind: QueueMessageKind::Ask,
+                origin_class: QueueOriginClass::Peer,
+                from_type: "agent",
+                from_id: &sender.instance_id,
+                auth_scope: &format!("peer:{}", sender.instance_id),
+                auth_connection_id: None,
+                auth_conversation_id: None,
+                target_host: HostKind::Herdr,
+                target_session_id: &sess.session_id,
+                target_instance_id: &target.instance_id,
+                target_pane_id: &target.pane_id,
+                target_address: target.current_name.as_deref().unwrap_or(&target.pane_id),
+                target_display: target.current_name.as_deref().unwrap_or(&target.pane_id),
+                subject: Some("d6"),
+            };
+            let ask_id = match store
+                .admit_ask_with_meta_and_queue(
+                    &ask,
+                    Some(&qmeta),
+                    None,
+                    || Ok([rand_byte; 16]),
+                    |id| Ok((format!("mk-{id}"), format!("env-{id}"))),
+                )
+                .unwrap()
+            {
+                AskAdmission::Admitted { ask_id } => ask_id,
+                other => panic!("expected admitted ask, got {other:?}"),
+            };
+            let claimed = match store
+                .claim_next_delivery_batch(&target.instance_id, Some(&ask_id), now + 1)
+                .unwrap()
+            {
+                QueueBatchClaimResult::Claimed { items, .. } => items,
+                other => panic!("expected claimed batch, got {other:?}"),
+            };
+            store
+                .finish_queue_batch_unknown_and_pause_target(
+                    &claimed,
+                    ExecutionState::Unknown,
+                    Some("ack_lost"),
+                    "ack lost",
+                    &[r#"{"receipt":false}"#.to_string()],
+                    &[None],
+                    false,
+                    now + 2,
+                )
+                .unwrap();
+            ask_id
+        };
+
+        // 1. Create a resolved `delivery_unknown` ask AND a resolved `delivery_unknown` notice on
+        //    `target_resolved`, plus a PENDING `delivery_unknown` ask on `target_pending`.
+        let resolved_ask_op = "op_d6000000000000000000000000000001";
+        let resolved_ask_id =
+            admit_unknown_ask(&mut store, resolved_ask_op, &target_resolved, 0x71, t0 + 10);
+
+        let resolved_notice_op = "op_d6000000000000000000000000000002";
+        let resolved_notice_id = match store
+            .admit_notice_with_queue(
+                resolved_notice_op,
+                &sender.instance_id,
+                resolved_notice_op.as_bytes(),
+                &sender.instance_id,
+                &target_resolved.instance_id,
+                "ntc",
+                t0 + 20,
+                &QueueEnqueueMeta {
+                    message_kind: QueueMessageKind::Tell,
+                    origin_class: QueueOriginClass::Peer,
+                    from_type: "agent",
+                    from_id: &sender.instance_id,
+                    auth_scope: &format!("peer:{}", sender.instance_id),
+                    auth_connection_id: None,
+                    auth_conversation_id: None,
+                    target_host: HostKind::Herdr,
+                    target_session_id: &sess.session_id,
+                    target_instance_id: &target_resolved.instance_id,
+                    target_pane_id: &target_resolved.pane_id,
+                    target_address: "resolved-target",
+                    target_display: "resolved-target",
+                    subject: None,
+                },
+                || Ok([0x72; 16]),
+                |id| Ok((format!("mk-{id}"), format!("env-{id}"))),
+            )
+            .unwrap()
+        {
+            NoticeAdmission::Admitted { message_id } => message_id,
+            other => panic!("expected admitted notice, got {other:?}"),
+        };
+
+        let inconcl_report = patmat_core::queue::evaluate_auto_verification(
+            &patmat_core::queue::AutoVerificationInput {
+                original_instance_verified: true,
+                ..Default::default()
+            },
+        );
+
+        // Resolve the first unknown ask via human abandon so the notice can be claimed and
+        // pushed into `delivery_unknown` too, then resolve the notice as well!
+        store
+            .resolve_delivery_human(
+                &ResolveDeliveryParams {
+                    operation_id: "op_d6_res_ask",
+                    principal_id: "mgr:cli:501",
+                    canonical_args: b"res-ask",
+                    selector: CancelSelector::MessageId(&resolved_ask_id),
+                    action: ResolveDeliveryAction::Abandon,
+                    confirm_not_received: false,
+                    user_confirmed: true,
+                    note: Some("abandoned after verification"),
+                    auto_report: &inconcl_report,
+                    desktop_check: None,
+                    redispatch_authority: RedispatchAuthority {
+                        auth_scope: "management_cli:mgr:cli:501",
+                        connection_id: None,
+                        conversation_id: None,
+                    },
+                    now_ms: t0 + 30,
+                },
+                || Ok([0x74; 16]),
+            )
+            .unwrap();
+        let claimed_notice = match store
+            .claim_next_delivery_batch(
+                &target_resolved.instance_id,
+                Some(&resolved_notice_id),
+                t0 + 31,
+            )
+            .unwrap()
+        {
+            QueueBatchClaimResult::Claimed { items, .. } => items,
+            other => panic!("expected claimed notice batch, got {other:?}"),
+        };
+        store
+            .finish_queue_batch_unknown_and_pause_target(
+                &claimed_notice,
+                ExecutionState::Unknown,
+                Some("ack_lost"),
+                "ack lost notice",
+                &[r#"{"receipt":false}"#.to_string()],
+                &[None],
+                false,
+                t0 + 32,
+            )
+            .unwrap();
+        store
+            .resolve_delivery_human(
+                &ResolveDeliveryParams {
+                    operation_id: "op_d6_res_notice",
+                    principal_id: "mgr:cli:501",
+                    canonical_args: b"res-notice",
+                    selector: CancelSelector::MessageId(&resolved_notice_id),
+                    action: ResolveDeliveryAction::ConfirmReceived,
+                    confirm_not_received: false,
+                    user_confirmed: true,
+                    note: Some("confirmed received"),
+                    auto_report: &inconcl_report,
+                    desktop_check: None,
+                    redispatch_authority: RedispatchAuthority {
+                        auth_scope: "management_cli:mgr:cli:501",
+                        connection_id: None,
+                        conversation_id: None,
+                    },
+                    now_ms: t0 + 35,
+                },
+                || Ok([0x75; 16]),
+            )
+            .unwrap();
+
+        let pending_ask_op = "op_d6000000000000000000000000000003";
+        let pending_ask_id =
+            admit_unknown_ask(&mut store, pending_ask_op, &target_pending, 0x73, t0 + 40);
+
+        // Confirm `delivery_queue.state` is STILL `'delivery_unknown'` on the resolved rows
+        // (matching #42's intentional audit invariant).
+        assert_eq!(
+            store
+                .get_queue_item(&resolved_ask_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            patmat_core::queue::QueueItemState::DeliveryUnknown
+        );
+        assert_eq!(
+            store
+                .get_queue_item(&resolved_notice_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            patmat_core::queue::QueueItemState::DeliveryUnknown
+        );
+
+        // End `target_resolved` and `target_pending` at `t0 + 100`.
+        store
+            .conn
+            .execute(
+                "UPDATE instances SET ended_at = ?1 WHERE instance_id IN (?2, ?3)",
+                params![
+                    t0 + 100,
+                    &target_resolved.instance_id,
+                    &target_pending.instance_id
+                ],
+            )
+            .unwrap();
+
+        // Advance well past all retention windows (open ask 90d, notice 7d, ended instance 30d) ->
+        // first pass deletes resolved asks/notices/delivery_queue/delivery_resolutions/target_resolved
+        // and bumps detaching operations for the 7d tombstone window; second pass 8 days later
+        // deletes the detached operations as well!
+        let t_past_ttl = t0 + 95 * day;
+        store.run_cleanup(t_past_ttl).unwrap();
+        let t_past_tombstone = t_past_ttl + 8 * day;
+        store.run_cleanup(t_past_tombstone).unwrap();
+
+        // PRAGMA foreign_key_check MUST return 0 violations!
+        let fk_violations: usize = store
+            .conn
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .query_map([], |_r| Ok(()))
+            .unwrap()
+            .count();
+        assert_eq!(fk_violations, 0, "PRAGMA foreign_key_check must be clean");
+
+        // Resolved `delivery_unknown` ask, notice, resolutions, queue rows, ended instance, and
+        // operations MUST all be pruned!
+        assert!(
+            store
+                .get_delivery_resolution(&resolved_ask_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_delivery_resolution(&resolved_notice_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.get_queue_item(&resolved_ask_id).unwrap().is_none());
+        assert!(store.get_queue_item(&resolved_notice_id).unwrap().is_none());
+        assert!(store.get_ask_record(&resolved_ask_id).unwrap().is_none());
+        let notice_count: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM notices WHERE id = ?1",
+                params![&resolved_notice_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            notice_count, 0,
+            "resolved delivery_unknown notice must be pruned"
+        );
+        assert!(
+            store
+                .get_instance(&target_resolved.instance_id)
+                .unwrap()
+                .is_none(),
+            "ended instance whose delivery_unknown rows were all resolved must be pruned"
+        );
+        let resolved_ops_left: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM operations WHERE operation_id IN (?1, ?2)",
+                params![resolved_ask_op, resolved_notice_op],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            resolved_ops_left, 0,
+            "operations for pruned resolved delivery_unknown rows must expire after tombstone window"
+        );
+
+        // Meanwhile, PENDING `delivery_unknown` ask + resolution + queue row + target_pending +
+        // operation MUST ALL stay pinned!
+        assert!(
+            store
+                .get_delivery_resolution(&pending_ask_id)
+                .unwrap()
+                .is_some()
+        );
+        assert!(store.get_queue_item(&pending_ask_id).unwrap().is_some());
+        assert!(store.get_ask_record(&pending_ask_id).unwrap().is_some());
+        assert!(
+            store
+                .get_instance(&target_pending.instance_id)
+                .unwrap()
+                .is_some()
+        );
+        let pending_op_left: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM operations WHERE operation_id = ?1",
+                params![pending_ask_op],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            pending_op_left, 1,
+            "pending delivery_unknown operation must stay pinned"
+        );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_credential_recovery_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn windows_reconcile_restores_prev_cleans_stale_and_verifies_dir_identity() {
+        let dir = TempDir::new().unwrap();
+        let cred_dir = dir.path().join("credentials");
+        fs::create_dir_all(&cred_dir).unwrap();
+
+        let tok_old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let tok_new = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let hash_old = sha256_bytes(tok_old.as_bytes());
+        let hash_new = sha256_bytes(tok_new.as_bytes());
+
+        // Case 1: DB holds `hash_old`, `.token` has `tok_new`, `.prev` has `tok_old`, plus `.tmp`.
+        {
+            let mut store = Store::open(dir.path(), 1_000).unwrap();
+            store
+                .upsert_management_client(
+                    "claude-desktop",
+                    "desktop",
+                    "Claude Desktop",
+                    r#"{"version":2}"#,
+                    &hash_old,
+                    1_000,
+                )
+                .unwrap();
+        }
+        let token_path = cred_dir.join("claude-desktop.token");
+        let prev_path = cred_dir.join(".claude-desktop.prev");
+        let tmp_path = cred_dir.join(".claude-desktop.deadbeef.tmp");
+        fs::write(&token_path, format!("{tok_new}\n")).unwrap();
+        fs::write(&prev_path, format!("{tok_old}\n")).unwrap();
+        fs::write(&tmp_path, format!("{tok_new}\n")).unwrap();
+
+        {
+            let _store = Store::open(dir.path(), 2_000).unwrap();
+        }
+        assert_eq!(fs::read_to_string(&token_path).unwrap().trim(), tok_old);
+        assert!(!prev_path.exists());
+        assert!(!tmp_path.exists());
+
+        // Case 2: DB holds `hash_new`, `.token` has `tok_new`, `.prev` still exists -> `.prev` cleaned.
+        {
+            let mut store = Store::open(dir.path(), 3_000).unwrap();
+            store
+                .upsert_management_client(
+                    "claude-desktop",
+                    "desktop",
+                    "Claude Desktop",
+                    r#"{"version":2}"#,
+                    &hash_new,
+                    3_000,
+                )
+                .unwrap();
+        }
+        fs::write(&token_path, format!("{tok_new}\n")).unwrap();
+        fs::write(&prev_path, format!("{tok_old}\n")).unwrap();
+
+        {
+            let _store = Store::open(dir.path(), 4_000).unwrap();
+        }
+        assert_eq!(fs::read_to_string(&token_path).unwrap().trim(), tok_new);
+        assert!(!prev_path.exists());
+
+        // Case 3: Dir verification rejects replaced directory identity.
+        let verified = open_verified_credentials_dir(&cred_dir, 1)
+            .unwrap()
+            .expect("existing credentials dir");
+        let moved = dir.path().join("credentials-moved");
+        fs::rename(&cred_dir, &moved).unwrap();
+        fs::create_dir(&cred_dir).unwrap();
+        let err = verify_credentials_dir_fd(&cred_dir, 1, verified.identity)
+            .expect_err("replaced directory identity must fail closed");
+        assert_eq!(err.code, ErrorCode::StoreFailure);
     }
 }

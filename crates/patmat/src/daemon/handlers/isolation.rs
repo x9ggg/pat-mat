@@ -14,6 +14,8 @@
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::evidence::{ManagedTurnOutcome, ManagedTurnState, ReplyKind};
 use patmat_core::identity::HostKind;
+use patmat_core::results::AutoResultKind;
+use patmat_proto::ManagementScope;
 use patmat_store::{PersistedAskRecord, Store};
 
 /// Reject `spawn` if the caller is already a sub-agent (single-layer isolation, ADR 0006).
@@ -146,28 +148,56 @@ pub fn ensure_can_tell(
     Ok(())
 }
 
-/// Enforce ADR 0006 single-layer isolation for management `ask_agent`:
-/// management clients MUST NOT bypass the parent agent to dispatch requests to any sub-agent.
-pub fn ensure_manage_can_ask_agent(
+/// Enforce ADR 0005 / ADR 0006 sub-agent isolation for management dispatch (`ask_agent` &
+/// `send_message`):
+/// - `LegacyBasic` pairings MUST NOT bypass the parent agent to target any sub-agent (`NotAuthorized`).
+/// - Unbound `spawn_reservations` ALWAYS reject with `NotAuthorized` even under `Full` scope.
+/// - `Full` scope (upgraded desktop MCP or explicit management CLI) MAY target a live bound
+///   sub-agent (`spawn_relations.ended_at IS NULL`), returning `Ok(Some(parent_instance_id))` so
+///   the task shares the sub-agent's single monotonic `managed_turns` sequence (#43 AC1).
+/// - Returns `Ok(None)` when targeting a Main Agent.
+pub fn ensure_manage_target_allowed(
     store: &Store,
+    scope: ManagementScope,
     target_instance_id: &str,
     target_label: &str,
     host: HostKind,
-) -> Result<(), PatmatError> {
-    if store.get_spawn_relation_any(target_instance_id)?.is_some()
-        || store.has_unreleased_subagent_reservation_for_instance(target_instance_id)?
-    {
+) -> Result<Option<String>, PatmatError> {
+    if let Some(rel) = store.get_spawn_relation_any(target_instance_id)? {
+        if !scope.allows(ManagementScope::Full) {
+            return Err(PatmatError::new(
+                ErrorCode::NotAuthorized,
+                format!(
+                    "management clients with legacy_basic scope cannot dispatch requests directly to sub-agent {target_label}; ask the parent agent instead or upgrade the pairing."
+                ),
+            )
+            .with_stage("auth")
+            .with_host(host.as_str())
+            .with_target(target_label));
+        }
+        if rel.ended_at.is_some() {
+            return Err(PatmatError::new(
+                ErrorCode::StaleInstance,
+                format!("sub-agent {target_label} ownership has ended; request was not delivered."),
+            )
+            .with_stage("admission")
+            .with_host(host.as_str())
+            .with_target(target_label));
+        }
+        return Ok(Some(rel.parent_instance_id));
+    }
+    if store.has_unreleased_subagent_reservation_for_instance(target_instance_id)? {
         return Err(PatmatError::new(
             ErrorCode::NotAuthorized,
             format!(
-                "management clients cannot dispatch requests directly to sub-agent {target_label}; ask the parent agent instead."
+                "target {target_label} is an unbound sub-agent reservation (single-layer isolation); inspect before dispatching requests."
             ),
         )
         .with_stage("auth")
         .with_host(host.as_str())
         .with_target(target_label));
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Derive the canonical fine-grained `result_status` label for a persisted ask record.
@@ -180,6 +210,18 @@ pub fn derive_result_status(p: &PersistedAskRecord) -> Option<String> {
             ReplyKind::Refusal => Some("refused".to_string()),
             ReplyKind::Answer => Some("answered".to_string()),
         };
+    }
+    if let Some(auto_kind) = p.task_meta.as_ref().and_then(|m| m.auto_result_kind) {
+        return Some(
+            match auto_kind {
+                AutoResultKind::FinalAnswer => "answered",
+                AutoResultKind::Clarification => "clarification",
+                AutoResultKind::NoOutput => "no_output",
+                AutoResultKind::Failed => "failed",
+                AutoResultKind::Interrupted => "interrupted",
+            }
+            .to_string(),
+        );
     }
     if let Some(outcome) = p.terminal_outcome {
         return match outcome {
@@ -194,5 +236,21 @@ pub fn derive_result_status(p: &PersistedAskRecord) -> Option<String> {
     if p.turn_state == Some(ManagedTurnState::AwaitingReply) {
         return Some("no_reply".to_string());
     }
-    None
+    if let Some(ref res) = p.delivery_resolution {
+        match res.resolution_state {
+            patmat_core::queue::ResolutionState::HumanAbandoned => {
+                return Some("abandoned".to_string());
+            }
+            patmat_core::queue::ResolutionState::HumanRedispatched => {
+                return Some("redispatched".to_string());
+            }
+            _ => {}
+        }
+    }
+    match p.queue_state.as_deref() {
+        Some("replaced") => Some("replaced".to_string()),
+        Some("cancelled") => Some("cancelled".to_string()),
+        Some("ended_target_gone") => Some("target_gone".to_string()),
+        _ => None,
+    }
 }

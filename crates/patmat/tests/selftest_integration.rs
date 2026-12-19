@@ -34,7 +34,13 @@ impl SelftestSandbox {
         let root = TempDir::new().unwrap();
         let sock_dir = tempfile::Builder::new()
             .prefix("pmst13-")
-            .tempdir_in("/private/tmp")
+            .tempdir_in(if cfg!(target_os = "macos") {
+                std::path::PathBuf::from("/private/tmp")
+            } else if cfg!(unix) {
+                std::path::PathBuf::from("/tmp")
+            } else {
+                std::env::temp_dir()
+            })
             .unwrap();
         fs::set_permissions(sock_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -246,6 +252,9 @@ case "${{1:-}}" in
           exit 1
         fi
         printf '%s\n' "$out"
+        ;;
+      read)
+        printf '\033[1m›\033[0m \033[2mAsk to do anything\033[0m\n  ? for shortcuts\n'
         ;;
       prompt)
         target=$1; text=$2
@@ -1109,6 +1118,9 @@ case "${{1:-}}" in
         [ -n "$out" ] || {{ printf '{{"error":{{"code":"not_found","message":"no agent %s"}}}}\n' "$target" >&2; exit 1; }}
         printf '%s\n' "$out"
         ;;
+      read)
+        printf '\033[1m›\033[0m \033[2mAsk to do anything\033[0m\n  ? for shortcuts\n'
+        ;;
       prompt)
         target=$1; text=$2
         mode=$(cat "$state/prompt_mode" 2>/dev/null || echo ok)
@@ -1116,10 +1128,13 @@ case "${{1:-}}" in
         if [ "$mode" = "reply_before_stall" ] && grep -q '\[pat&mat ask ' <<<"$text"; then
           ask_id=$(printf '%s\n' "$text" | sed -n 's/^\[pat&mat ask \([^]]*\)\].*/\1/p' | head -1)
           # Commit reply synchronously BEFORE returning agent_prompt_stalled so Tx C runs AFTER reply!
+          rep_pane="$target"
+          rep_uuid="uuid-db-1"
+          if [ "$target" = "w1:p5" ]; then rep_uuid="uuid-dbb-1"; fi
           printf 'Early reply before stall' \
             | PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="{state_dir}" PATMAT_SOCKET="{socket_path}" \
-              HERDR_ENV=1 HERDR_PANE_ID="w1:p2" HERDR_SOCKET_PATH="$state/herdr.sock" \
-              CODEX_THREAD_ID="uuid-db-1" \
+              HERDR_ENV=1 HERDR_PANE_ID="$rep_pane" HERDR_SOCKET_PATH="$state/herdr.sock" \
+              CODEX_THREAD_ID="$rep_uuid" \
               "{patmat_bin}" reply "$ask_id" >/dev/null 2>&1 || true
           printf '{{"error":{{"code":"agent_prompt_stalled","message":"stalled after early reply"}}}}\n' >&2
           exit 1
@@ -1158,6 +1173,14 @@ esac
         ("CODEX_THREAD_ID", "uuid-db-1"),
     ];
 
+    let dba_env = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p4"),
+        ("HERDR_SOCKET_PATH", sock_str.as_str()),
+        ("CODEX_THREAD_ID", "uuid-dba-1"),
+    ];
+    let _ = db_env;
+
     // 1. Cold-started Codex (`w1:p3`) with bare `terminal_id` and NO `agent_session`:
     //    listed read-only in `who`, rejected with `identity_unverified` (exit 9, 0 prompt calls) on `ask`.
     fs::write(
@@ -1181,6 +1204,18 @@ esac
                         "pane_id": "w1:p3", "name": "cold", "agent": "codex", "agent_status": "idle",
                         "terminal_id": "term_3", "state_change_seq": 1,
                         "tokens": {"name": "cold"}
+                    },
+                    {
+                        "pane_id": "w1:p4", "name": "db-a", "agent": "codex", "agent_status": "idle",
+                        "terminal_id": "term_4", "state_change_seq": 1,
+                        "agent_session": {"agent": "codex", "source": "herdr:codex", "kind": "id", "value": "uuid-dba-1"},
+                        "tokens": {"name": "db-a"}
+                    },
+                    {
+                        "pane_id": "w1:p5", "name": "db-b", "agent": "codex", "agent_status": "idle",
+                        "terminal_id": "term_5", "state_change_seq": 1,
+                        "agent_session": {"agent": "codex", "source": "herdr:codex", "kind": "id", "value": "uuid-dbb-1"},
+                        "tokens": {"name": "db-b"}
                     }
                 ]
             }
@@ -1201,7 +1236,7 @@ esac
         "idle codex with verified agent_session must resolve"
     );
     let who_arr: Value = serde_json::from_slice(&who.stdout).unwrap();
-    assert_eq!(who_arr.as_array().unwrap().len(), 3);
+    assert_eq!(who_arr.as_array().unwrap().len(), 5);
 
     // Asking `cold` (bare terminal_id, no agent_session) -> exit 9 `identity_unverified`, 0 deliveries!
     let mut cold_cmd = sb.cmd(&["ask", "cold", "--json"]);
@@ -1219,9 +1254,10 @@ esac
     assert_eq!(cold_j["error"]["code"], "identity_unverified");
     assert!(!sb.mock_state.join("prompt_calls").exists());
 
-    // 2. Ordering A: `ask -> stalled -> unknown -> reply -> result`
+    // 2. Ordering A: `ask -> stalled -> unknown -> reply -> result` (isolated target `db-a` so its
+    //    Phase 3 #39 `delivery_unknown` pause does not affect Ordering B or Step 4 targets).
     fs::write(sb.mock_state.join("prompt_mode"), "stalled").unwrap();
-    let mut a1 = sb.cmd(&["ask", "db", "-s", "OrderA", "--json"]);
+    let mut a1 = sb.cmd(&["ask", "db-a", "-s", "OrderA", "--json"]);
     a1.envs(web_env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1238,7 +1274,7 @@ esac
 
     fs::write(sb.mock_state.join("prompt_mode"), "ok").unwrap();
     let mut r1 = sb.cmd(&["reply", &id1, "--json"]);
-    r1.envs(db_env)
+    r1.envs(dba_env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1262,7 +1298,7 @@ esac
 
     // 3. Ordering B: `ask -> reply -> stalled -> unknown -> result` (Tx C runs AFTER reply committed!)
     fs::write(sb.mock_state.join("prompt_mode"), "reply_before_stall").unwrap();
-    let mut a2 = sb.cmd(&["ask", "db", "-s", "OrderB", "--json"]);
+    let mut a2 = sb.cmd(&["ask", "db-b", "-s", "OrderB", "--json"]);
     a2.envs(web_env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -6,6 +6,7 @@
 //! baseline host-normalized agent objects.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::identity::HostKind;
@@ -159,7 +160,7 @@ pub(crate) fn collect_preserved_live_panes(
 }
 
 pub fn handle_who(
-    state: &DaemonState,
+    state: &Arc<DaemonState>,
     client_kind: ClientKind,
     peer: PeerCreds,
     params: Value,
@@ -647,7 +648,12 @@ pub fn handle_who(
         ));
     }
 
-    // 4. Phase 2 #28: AFTER releasing `session_reconcile_lock` (preserving Level 1 -> Level 3 lock
+    // 4. Phase 3 #38: AFTER releasing `session_reconcile_lock`, clean up owned sub-agents of any
+    //    parent confirmed exited during roster reconciliation (no-op with zero host calls when no
+    //    ended parent holds active `spawn_relations`).
+    let _ = super::manage_close::cleanup_confirmed_exited_parents(state, &[]);
+
+    // 5. Phase 2 #28: AFTER releasing `session_reconcile_lock` (preserving Level 1 -> Level 3 lock
     //    hierarchy), synchronize daemon-owned monotonic compact progress projections one-way for
     //    live sub-agents and scrub stale progress tokens left behind on reused Main Agent panes.
     let mut progress_by_pane: HashMap<String, ProgressProjectionInfo> = HashMap::new();
@@ -818,7 +824,7 @@ pub fn handle_who(
     serde_json::to_value(result).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::fs;
@@ -839,7 +845,7 @@ mod tests {
         tmp: &std::path::Path,
         bin_dir: &std::path::Path,
         mock_state: &std::path::Path,
-    ) -> DaemonState {
+    ) -> Arc<DaemonState> {
         let state_dir = tmp.join("state");
         let runtime_dir = tmp.join("run");
         fs::create_dir_all(&state_dir).unwrap();
@@ -866,7 +872,13 @@ mod tests {
             herdr_bin: Some(bin_dir.join("herdr")),
             hc_bin: Some(bin_dir.join("hc")),
         };
-        DaemonState::new("d_who_test".into(), now, paths, store, exec_env)
+        Arc::new(DaemonState::new(
+            "d_who_test".into(),
+            now,
+            paths,
+            store,
+            exec_env,
+        ))
     }
 
     #[test]

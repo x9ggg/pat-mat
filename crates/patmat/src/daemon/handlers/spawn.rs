@@ -28,6 +28,7 @@ use patmat_core::readiness::{
     compose_first_prompt_body, evaluate_startup_readiness, plan_context_injection,
     validate_after_start_payload,
 };
+use patmat_core::results::{ResultAvailability, ResultMode, ResultSource, TaskKind};
 use patmat_core::screen::{InputState, ScreenPromptKind};
 use patmat_core::spawn::{
     build_spawn_cli_args, check_display_name_width, derive_spawn_base, is_hc_reserved_name,
@@ -44,14 +45,16 @@ use patmat_host::{
     VerifiedInstance, WorkspaceSession,
 };
 use patmat_proto::{
-    AfterStartSummary, AskFromInfo, AskToInfo, OrdinaryParams, RequestRecord, RpcError, SpawnArgs,
-    SpawnCapacitySummary, SpawnReadiness, SpawnResult, SpawnStage, rpc_code,
+    AfterStartSummary, AskFromInfo, AskToInfo, ClientKind, OrdinaryParams, RequestRecord, RpcError,
+    SpawnArgs, SpawnCapacitySummary, SpawnReadiness, SpawnResult, SpawnStage, rpc_code,
 };
 use patmat_store::{
     AfterStartState, AskAdmission, NewAfterStartSeed, NewAskParams, NewSpawnReservationParams,
-    OperationReservation, SpawnAdmission, SpawnReservationState,
+    NewTaskMetaParams, OperationReservation, SpawnAdmission, SpawnReservationState,
 };
 use serde_json::{Value, json};
+
+use std::sync::Arc;
 
 use crate::daemon::handlers::ask::{
     classify_deliver_err_certainty, project_codex_caller_identity_with_rule,
@@ -67,7 +70,8 @@ use crate::selftest::check_agy_spawn_preflight;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
 
 pub fn handle_spawn(
-    state: &DaemonState,
+    state: &Arc<DaemonState>,
+    client_kind: ClientKind,
     peer: PeerCreds,
     params: Value,
 ) -> Result<Value, RpcError> {
@@ -312,12 +316,19 @@ pub fn handle_spawn(
         }
     }
 
-    // 2. Verify caller identity against live host evidence (NO SQLite lock held).
+    // 2. Verify caller identity against live host (or daemon-held `dsh`) evidence (NO SQLite lock held).
     let now = now_utc_ms();
     let adapter = state.adapter(host_kind);
-    let caller = adapter
-        .identify_caller(&parsed.caller, peer.pid, now)
-        .map_err(|e| RpcError::application(&e))?;
+    let caller = match crate::daemon::dsh::identify_caller_if_dsh(
+        state,
+        &parsed.caller,
+        peer.pid,
+        client_kind,
+    ) {
+        Some(res) => res,
+        None => adapter.identify_caller(&parsed.caller, peer.pid, now),
+    }
+    .map_err(|e| RpcError::application(&e))?;
 
     let (Some(caller_pane), Some(mut caller_agent)) =
         (caller.pane_id.clone(), caller.agent.clone())
@@ -707,7 +718,17 @@ pub fn handle_spawn(
         hc_scope: parsed.caller.hc_scope.clone(),
     };
 
-    let evidence = match adapter.spawn(&parent_verified, &spec) {
+    let evidence = match if canonical_kind == "dsh" {
+        state.dsh.launch_formal_instance(
+            state,
+            &caller.session,
+            Some(&parent_verified),
+            &spec,
+            patmat_core::reattach::ExecutionOwnerKind::ManagedSubAgent,
+        )
+    } else {
+        adapter.spawn(&parent_verified, &spec)
+    } {
         Ok(ev) => ev,
         Err(mut err) => {
             let release_slot = should_release_reservation_on_spawn_error(&err);
@@ -982,6 +1003,14 @@ pub fn handle_spawn(
     }
 
     let mut result = final_result.expect("commit_spawn_child invoked outcome closure");
+    if canonical_kind == "dsh" {
+        state.dsh.rebind_instance_id(
+            state,
+            &caller.session,
+            &evidence.pane_id,
+            &result.child_instance_id,
+        );
+    }
     let mut active_child_incarnation = child_incarnation.clone();
     let mut safe_for_initial_prompt = evidence.safe_for_post_start_once;
 
@@ -1040,25 +1069,29 @@ pub fn handle_spawn(
                 pane_id: evidence.pane_id.clone(),
             };
             // Re-verify live child continuity immediately before claiming & dispatching `post_start_once`.
-            let continuity_fail: Option<&str> = match adapter.inspect(&child_addr, now_utc_ms()) {
-                Ok(live) => {
-                    let same_inc = live.incarnation.as_ref() == Some(&child_incarnation)
-                        || (host_kind == HostKind::Herdr
-                            && canonical_kind == "codex"
-                            && herdr_codex_spawn_terminal_incarnation(&live).as_ref()
-                                == Some(&child_incarnation));
-                    if !live.listed || live.kind != canonical_kind || !same_inc {
-                        Some("stale_instance")
-                    } else if live.status == "blocked" {
-                        Some("blocked")
-                    } else if live.status == "working" {
-                        Some("working")
-                    } else {
-                        None
+            let continuity_fail: Option<&str> =
+                match match crate::daemon::dsh::inspect_if_dsh(state, &child_addr) {
+                    Some(res) => res,
+                    None => adapter.inspect(&child_addr, now_utc_ms()),
+                } {
+                    Ok(live) => {
+                        let same_inc = live.incarnation.as_ref() == Some(&child_incarnation)
+                            || (host_kind == HostKind::Herdr
+                                && canonical_kind == "codex"
+                                && herdr_codex_spawn_terminal_incarnation(&live).as_ref()
+                                    == Some(&child_incarnation));
+                        if !live.listed || live.kind != canonical_kind || !same_inc {
+                            Some("stale_instance")
+                        } else if live.status == "blocked" {
+                            Some("blocked")
+                        } else if live.status == "working" {
+                            Some("working")
+                        } else {
+                            None
+                        }
                     }
-                }
-                Err(_) => Some("target_gone"),
-            };
+                    Err(_) => Some("target_gone"),
+                };
             if let Some(reason) = continuity_fail {
                 safe_for_initial_prompt = false;
                 {
@@ -1108,12 +1141,29 @@ pub fn handle_spawn(
                             .or_else(|| a.raw.get("turn"))
                             .and_then(Value::as_i64)
                     });
-                    let (as_state, as_err) = match adapter.send_post_start_once(
-                        &child_addr,
-                        &evidence.name,
-                        seq_before,
-                        post_payload,
-                    ) {
+                    let (as_state, as_err) = match if canonical_kind == "dsh" {
+                        let verified_ps = VerifiedInstance {
+                            instance_id: child_id.clone(),
+                            session: caller.session.clone(),
+                            pane_id: child_addr.pane_id.clone(),
+                            kind: "dsh".to_string(),
+                            incarnation: child_incarnation.clone(),
+                        };
+                        let ps_env = Envelope {
+                            marker: format!("[pat&mat post_start {}]", child_id),
+                            text: post_payload.to_string(),
+                            seq_before,
+                            target_label: evidence.name.clone(),
+                        };
+                        crate::daemon::dsh::deliver_or_host(state, adapter, &verified_ps, &ps_env)
+                    } else {
+                        adapter.send_post_start_once(
+                            &child_addr,
+                            &evidence.name,
+                            seq_before,
+                            post_payload,
+                        )
+                    } {
                         Ok(deliv) => match deliv.classification.delivery {
                             DeliveryState::Delivered => (AfterStartState::Confirmed, None),
                             DeliveryState::Failed => (
@@ -1571,10 +1621,13 @@ fn deliver_initial_prompt_turn1(
     // and drop `_child_guard` before any post-delivery Q14 session reconciliation.
     let (linked_ask_id, final_deliv_state, final_op_state) = {
         let child_lock = state.instance_locks.lock_for(&child_id);
-        let _child_guard = child_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut child_guard = Some(child_lock.lock().unwrap_or_else(|e| e.into_inner()));
 
         // Re-inspect live child immediately before Transaction A.
-        let fresh_child = match adapter.inspect(&child_addr, now_utc_ms()) {
+        let fresh_child = match match crate::daemon::dsh::inspect_if_dsh(state, &child_addr) {
+            Some(res) => res,
+            None => adapter.inspect(&child_addr, now_utc_ms()),
+        } {
             Ok(live) => live,
             Err(e) => {
                 let code = if e.code == ErrorCode::TargetNotFound {
@@ -1757,6 +1810,31 @@ fn deliver_initial_prompt_turn1(
                 }
             };
             let _ = store.link_spawn_operation_request_id(spawn_operation_id, &ask_id, admit_now);
+            let child_session_sid =
+                crate::daemon::auto_result::extract_transcript_session_id_from_target(
+                    canonical_kind,
+                    fresh_child
+                        .incarnation
+                        .as_ref()
+                        .or(Some(active_child_incarnation)),
+                    Some(&fresh_child.raw),
+                );
+            let _ = store.upsert_task_results_meta(
+                &ask_id,
+                &NewTaskMetaParams {
+                    task_kind: TaskKind::ParentSpawnPrompt,
+                    result_mode: ResultMode::AutoResult,
+                    parent_instance_id: Some(parent_instance_id),
+                    target_cwd: Some(&result.cwd),
+                    target_kind: Some(canonical_kind),
+                    target_name: Some(&child_name),
+                    codex_session_id: child_session_sid.as_deref(),
+                    input_marker: None,
+                    transcript_path: None,
+                    transcript_baseline_offset: None,
+                },
+                admit_now,
+            );
             ask_id
         };
         state.waiters.notify_ask(spawn_operation_id);
@@ -1894,101 +1972,125 @@ fn deliver_initial_prompt_turn1(
             target_label: child_name.clone(),
         };
 
-        // External host delivery ONCE (zero SQLite lock held, zero auto-retry).
-        let (deliv_state, exec_state, host_code, evidence_json, stage_err) = match adapter
-            .deliver(&verified_child, &envelope)
+        // #43/#44/#45 AC1: Capture transcript baseline byte offset & input marker BEFORE delivery.
         {
-            Ok(ev) => {
-                let class = ev.classification;
-                let ev_json =
-                    serde_json::to_string(&class.evidence).unwrap_or_else(|_| "{}".into());
-                let err_opt = if class.delivery == DeliveryState::Delivered {
-                    None
-                } else {
-                    let mut err = class
-                        .into_error(
-                            host_kind.as_str(),
-                            &target_qualified,
-                            &ask_id,
-                            spawn_operation_id,
-                        )
-                        .unwrap_or_else(|| {
-                            PatmatError::new(
-                                if class.delivery == DeliveryState::Failed {
-                                    ErrorCode::DeliveryFailed
-                                } else {
-                                    ErrorCode::DeliveryUnknown
-                                },
-                                class.message.clone(),
+            let (sid, path, offset) =
+                crate::daemon::auto_result::capture_transcript_baseline_for_instance(
+                    state,
+                    Some(&verified_child.instance_id),
+                    canonical_kind,
+                    Some(&verified_child.incarnation),
+                    Some(&fresh_child.raw),
+                );
+            let mut store = state.store();
+            let _ = store.update_task_transcript_binding(
+                &ask_id,
+                sid.as_deref(),
+                Some(&envelope.marker),
+                path.as_deref(),
+                offset,
+                now_utc_ms(),
+            );
+        }
+
+        // External host/ACP delivery ONCE (zero SQLite lock held, zero auto-retry; drop
+        // `child_guard` before `dsh` ACP delivery so nested MCP `reply`/`who` never deadlocks!).
+        if crate::daemon::dsh::is_dsh_target(state, &verified_child) {
+            drop(child_guard.take());
+        }
+        let (deliv_state, exec_state, host_code, evidence_json, stage_err) =
+            match crate::daemon::dsh::deliver_or_host(state, adapter, &verified_child, &envelope) {
+                Ok(ev) => {
+                    let class = ev.classification;
+                    let ev_json =
+                        serde_json::to_string(&class.evidence).unwrap_or_else(|_| "{}".into());
+                    let err_opt = if class.delivery == DeliveryState::Delivered {
+                        None
+                    } else {
+                        let mut err = class
+                            .into_error(
+                                host_kind.as_str(),
+                                &target_qualified,
+                                &ask_id,
+                                spawn_operation_id,
                             )
-                            .with_stage("delivery")
-                            .with_host(host_kind.as_str())
-                            .with_target(&target_qualified)
-                            .with_request_id(&ask_id)
-                            .with_operation_id(spawn_operation_id)
-                            .with_delivery(class.delivery)
-                        });
-                    if class.delivery == DeliveryState::Failed {
+                            .unwrap_or_else(|| {
+                                PatmatError::new(
+                                    if class.delivery == DeliveryState::Failed {
+                                        ErrorCode::DeliveryFailed
+                                    } else {
+                                        ErrorCode::DeliveryUnknown
+                                    },
+                                    class.message.clone(),
+                                )
+                                .with_stage("delivery")
+                                .with_host(host_kind.as_str())
+                                .with_target(&target_qualified)
+                                .with_request_id(&ask_id)
+                                .with_operation_id(spawn_operation_id)
+                                .with_delivery(class.delivery)
+                            });
+                        if class.delivery == DeliveryState::Failed {
+                            let safe = !matches!(
+                                err.code,
+                                ErrorCode::CapabilityUnverified | ErrorCode::MessageTooLarge
+                            );
+                            err = err.with_retry_safe(safe).with_next_step(format!(
+                                "Sub-agent {child_name} ({child_pane}, {child_id}) is preserved. Retry explicitly with `patmat ask {child_name}` once ready."
+                            ));
+                        } else {
+                            err = err.with_retry_safe(false).with_next_step(format!(
+                                "Do NOT resend automatically. Observe a late reply with `patmat result {ask_id} --wait 60` or `patmat result --child {child_name} --wait 60`."
+                            ));
+                        }
+                        Some(err.normalized())
+                    };
+                    (
+                        class.delivery,
+                        class.execution,
+                        class.host_code,
+                        ev_json,
+                        err_opt,
+                    )
+                }
+                Err(err) => {
+                    let d = classify_deliver_err_certainty(&err);
+                    let mut err = err
+                        .with_host(host_kind.as_str())
+                        .with_target(&target_qualified)
+                        .with_request_id(&ask_id)
+                        .with_operation_id(spawn_operation_id)
+                        .with_delivery(d);
+                    if d == DeliveryState::Failed {
                         let safe = !matches!(
                             err.code,
                             ErrorCode::CapabilityUnverified | ErrorCode::MessageTooLarge
                         );
                         err = err.with_retry_safe(safe).with_next_step(format!(
-                                "Sub-agent {child_name} ({child_pane}, {child_id}) is preserved. Retry explicitly with `patmat ask {child_name}` once ready."
-                            ));
-                    } else {
-                        err = err.with_retry_safe(false).with_next_step(format!(
-                                "Do NOT resend automatically. Observe a late reply with `patmat result {ask_id} --wait 60` or `patmat result --child {child_name} --wait 60`."
-                            ));
-                    }
-                    Some(err.normalized())
-                };
-                (
-                    class.delivery,
-                    class.execution,
-                    class.host_code,
-                    ev_json,
-                    err_opt,
-                )
-            }
-            Err(err) => {
-                let d = classify_deliver_err_certainty(&err);
-                let mut err = err
-                    .with_host(host_kind.as_str())
-                    .with_target(&target_qualified)
-                    .with_request_id(&ask_id)
-                    .with_operation_id(spawn_operation_id)
-                    .with_delivery(d);
-                if d == DeliveryState::Failed {
-                    let safe = !matches!(
-                        err.code,
-                        ErrorCode::CapabilityUnverified | ErrorCode::MessageTooLarge
-                    );
-                    err = err.with_retry_safe(safe).with_next_step(format!(
                             "Sub-agent {child_name} ({child_pane}, {child_id}) is preserved. Retry explicitly with `patmat ask {child_name}` once ready."
                         ));
-                } else {
-                    err = err.with_retry_safe(false).with_next_step(format!(
+                    } else {
+                        err = err.with_retry_safe(false).with_next_step(format!(
                             "Do NOT resend automatically. Observe a late reply with `patmat result {ask_id} --wait 60` or `patmat result --child {child_name} --wait 60`."
                         ));
+                    }
+                    let err = err.normalized();
+                    let ev_json = serde_json::json!({
+                        "host": host_kind.as_str(),
+                        "receipt": false,
+                        "error_code": err.code.as_str(),
+                        "delivery": d.as_str(),
+                    })
+                    .to_string();
+                    (
+                        d,
+                        ExecutionState::Unknown,
+                        Some(err.code.as_str().to_string()),
+                        ev_json,
+                        Some(err),
+                    )
                 }
-                let err = err.normalized();
-                let ev_json = serde_json::json!({
-                    "host": host_kind.as_str(),
-                    "receipt": false,
-                    "error_code": err.code.as_str(),
-                    "delivery": d.as_str(),
-                })
-                .to_string();
-                (
-                    d,
-                    ExecutionState::Unknown,
-                    Some(err.code.as_str().to_string()),
-                    ev_json,
-                    Some(err),
-                )
-            }
-        };
+            };
 
         let ask_op_state = match deliv_state {
             DeliveryState::Delivered => "completed",
@@ -2042,6 +2144,25 @@ fn deliver_initial_prompt_turn1(
             turn_state: turn_state_opt,
             terminal_outcome: None,
             result_status: None,
+            queue_state: None,
+            defer_reason: None,
+            last_attempt_at: None,
+            target_paused_reason: None,
+            replaced_by: None,
+            cancel_reason: None,
+            task_kind: Some(TaskKind::ParentSpawnPrompt.as_str().to_string()),
+            result_mode: Some(ResultMode::AutoResult.as_str().to_string()),
+            result_source: Some(ResultSource::None.as_str().to_string()),
+            result_availability: Some(ResultAvailability::Pending.as_str().to_string()),
+            auto_result: None,
+            discrepancy: None,
+            parent_instance_id: Some(parent_instance_id.to_string()),
+            elapsed_ms: Some(now_utc_ms().saturating_sub(admit_now).max(0)),
+            completed_at: None,
+            notification_suppressed: None,
+            delivery_resolution: None,
+            batch: None,
+            retry_of_id: None,
         };
 
         let ask_outcome_json = match stage_err.as_ref() {
@@ -2270,6 +2391,22 @@ fn deliver_initial_prompt_turn1(
                     now_utc_ms(),
                     random_16,
                 );
+                let upgraded_sid =
+                    crate::daemon::auto_result::extract_transcript_session_id_from_target(
+                        canonical_kind,
+                        Some(new_inc),
+                        Some(&upgraded.raw),
+                    );
+                if upgraded_sid.is_some() {
+                    let _ = store.update_task_transcript_binding(
+                        &linked_ask_id,
+                        upgraded_sid.as_deref(),
+                        None,
+                        None,
+                        None,
+                        now_utc_ms(),
+                    );
+                }
                 result.identity_stage = Some(StartupIdentityStage::IdentityVerifiedNotReady);
                 if result.readiness == SpawnReadiness::IdentityPending {
                     result.readiness = match upgraded.status.as_str() {

@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Barrier};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use patmat_proto::{MAX_FRAME_BYTES, PROTO_VERSION, read_frame, write_frame};
 use patmat_store::Store;
@@ -47,7 +48,13 @@ impl Sandbox {
         let root = TempDir::new().unwrap();
         let sock_dir = tempfile::Builder::new()
             .prefix("pmint8-")
-            .tempdir_in("/private/tmp")
+            .tempdir_in(if cfg!(target_os = "macos") {
+                std::path::PathBuf::from("/private/tmp")
+            } else if cfg!(unix) {
+                std::path::PathBuf::from("/tmp")
+            } else {
+                std::env::temp_dir()
+            })
             .unwrap();
         fs::set_permissions(sock_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -180,12 +187,13 @@ case "${1:-}" in
       prompt)
         target=$1 text=$2
         mode=$(cat "$state/prompt_mode" 2>/dev/null || echo ok)
-        if [ "$mode" != blocked ]; then
+        if [ "$mode" != blocked ] && [ "$mode" != rejected ]; then
           jq -cn --arg p "$target" --arg t "$text" '{pane:$p, text:$t}' >>"$state/deliveries"
         fi
         case "$mode" in
           ok) printf '{"result":{"ok":true}}\n' ;;
           blocked) printf '{"error":{"code":"agent_blocked","message":"blocked"}}\n' >&2; exit 1 ;;
+          rejected) printf '{"error":{"code":"rejected","message":"explicitly rejected"}}\n' >&2; exit 1 ;;
           stalled_advance)
             tmp=$(mktemp)
             jq --arg t "$target" '.result.agents |= map(if (.pane_id == $t or .name == $t) then .state_change_seq = ((.state_change_seq // 0) + 1) else . end)' "$state/agents.json" >"$tmp"
@@ -202,6 +210,20 @@ case "${1:-}" in
             exit 1
             ;;
         esac
+        ;;
+      read)
+        target=$1
+        if [ -f "$state/read_fail_${target}" ]; then
+          printf '{"error":{"code":"read_failed","message":"injected screen read failure"}}\n' >&2
+          exit 1
+        fi
+        if [ -f "$state/screen_${target}" ]; then
+          cat "$state/screen_${target}"
+        elif [ -f "$state/screen" ]; then
+          cat "$state/screen"
+        else
+          printf '────────────────────────────────────────\n\033[1m›\033[0m \033[2mAsk to do anything\033[0m\n────────────────────────────────────────\n  ? for shortcuts\n'
+        fi
         ;;
     esac
     ;;
@@ -248,6 +270,10 @@ case "${1:-}" in
     ;;
   get)
     addr=$2
+    if [ -f "$state/hc_get_fail_${addr}" ]; then
+      printf '{"error":{"kind":"unavailable","message":"injected hc get transient failure"}}\n' >&2
+      exit 1
+    fi
     out=$(jq -c --arg a "$addr" '[.result.terminals[] | select(.address == $a)][0] // empty' "$state/terminals.json")
     if [ -z "$out" ]; then
       printf '{"error":{"kind":"not_found","message":"no terminal %s"}}\n' "$addr" >&2
@@ -258,10 +284,13 @@ case "${1:-}" in
   send)
     addr=$2; text=$3
     mode=$(cat "$state/send_mode" 2>/dev/null || echo started)
-    [ "$mode" = blocked ] || jq -cn --arg p "$addr" --arg t "$text" '{pane:$p, text:$t}' >>"$state/deliveries"
+    if [ "$mode" != blocked ] && [ "$mode" != transient ]; then
+      jq -cn --arg p "$addr" --arg t "$text" '{pane:$p, text:$t}' >>"$state/deliveries"
+    fi
     case "$mode" in
       started) printf '{"started":true}\n' ;;
       blocked) printf '{"error":{"kind":"blocked","message":"blocked"}}\n' >&2; exit 1 ;;
+      transient) printf '{"error":{"kind":"unavailable","message":"hc socket temporarily unreachable"}}\n' >&2; exit 1 ;;
       not_started_turn_advances)
         tmp=$(mktemp)
         jq --arg a "$addr" '.result.terminals |= map(if .address == $a then .turn = ((.turn // 0) + 1) else . end)' "$state/terminals.json" >"$tmp"
@@ -344,6 +373,49 @@ fn seed_three_herdr_agents(sb: &Sandbox) {
     .unwrap();
 }
 
+fn set_herdr_agent_status(sb: &Sandbox, pane_id: &str, status: &str) {
+    let p = sb.mock_state.join("agents.json");
+    let mut doc: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+    for a in doc["result"]["agents"].as_array_mut().unwrap() {
+        if a["pane_id"] == pane_id {
+            a["agent_status"] = json!(status);
+        }
+    }
+    fs::write(&p, doc.to_string()).unwrap();
+}
+
+fn set_herdr_screen(sb: &Sandbox, pane_id: &str, content: Option<&str>) {
+    let p = sb.mock_state.join(format!("screen_{pane_id}"));
+    match content {
+        Some(text) => fs::write(p, text).unwrap(),
+        None => {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+fn set_hc_terminal_status(sb: &Sandbox, addr: &str, state: &str) {
+    let p = sb.mock_state.join("terminals.json");
+    let mut doc: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+    for t in doc["result"]["terminals"].as_array_mut().unwrap() {
+        if t["address"] == addr {
+            t["status"]["state"] = json!(state);
+        }
+    }
+    fs::write(&p, doc.to_string()).unwrap();
+}
+
+fn poll_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if pred() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    pred()
+}
+
 #[test]
 fn concurrent_asks_out_of_order_replies_escaped_summary_and_all_q15_forms() {
     let sb = Sandbox::new();
@@ -401,6 +473,9 @@ fn concurrent_asks_out_of_order_replies_escaped_summary_and_all_q15_forms() {
     let id3 = a3_json["data"]["id"].as_str().unwrap().to_string();
 
     // 2. Out-of-order replies:
+    //    FIX-10.7: requester `web@w1:p1` finishes its turn (`idle` + empty input) before replies arrive
+    //    so synchronous notification delivery is safe and immediate.
+    set_herdr_agent_status(&sb, "w1:p1", "idle");
     //    - First reply to Ask 2 using ID-only form `patmat reply <id2>`
     let r2 = sb.run_with_stdin(
         &["reply", &id2, "--json"],
@@ -630,6 +705,9 @@ fn concurrent_duplicate_replies_have_strictly_one_winner() {
         .unwrap()
         .to_string();
 
+    // FIX-10.7: transition requester `w1:p1` to `idle` with empty input before replies race.
+    set_herdr_agent_status(&sb, "w1:p1", "idle");
+
     let n_threads = 8;
     let barrier = Arc::new(Barrier::new(n_threads));
     let mut handles = Vec::with_capacity(n_threads);
@@ -772,8 +850,11 @@ fn store_write_failure_never_reports_success_and_notification_failure_preserves_
         );
     }
 
-    // 2. Notification failure (requester blocked) -> reply STILL exits 0, emits Q18 warning,
-    //    and preserves the answer durably in SQLite!
+    // 2. Notification failure (host rejects prompt after safe pre-send check) -> reply STILL
+    //    exits 0, emits Q18 warning, and preserves the answer durably in SQLite!
+    //    FIX-10.7: transition `w1:p1` to `idle` + empty input so pre-send protection passes and
+    //    the host `prompt_mode=blocked` rejection path is exercised.
+    set_herdr_agent_status(&sb, "w1:p1", "idle");
     fs::write(sb.mock_state.join("prompt_mode"), "blocked\n").unwrap();
     let blocked_rep = sb.run_with_stdin(
         &["reply", &ask1, "--json"],
@@ -891,6 +972,8 @@ fn hc_delivery_unknown_then_reply_preserves_independent_dimensions() {
 
     // 2. Recipient `api` still replies cleanly via formal stdio MCP -> `delivery` stays `"unknown"`,
     //    `answer` becomes `"answered"`, `acceptance` stays `"unverified"` (Q17)!
+    //    FIX-10.7: transition requester `t1` to `idle` so hc native notification delivers immediately.
+    set_hc_terminal_status(&sb, "t1", "idle");
     fs::write(sb.mock_state.join("send_mode"), "started\n").unwrap();
     let mcp_input = format!(
         "{}\n{}\n",
@@ -1365,9 +1448,12 @@ fn f9_cli_and_formal_mcp_ask_failure_parity_and_late_reply_recovery() {
     sb.install_mock_herdr();
     let web_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
     let db_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")];
+    let other_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p3")];
 
-    // (a) Pre-persistence `blocked` (target status is already "blocked" in host roster):
-    //     NO ask record is admitted, NO `data` is fabricated, and 0 host prompt calls occur.
+    // (a) Phase 3 #39 AC2 + #40 AC1 + #41 AC1: `blocked` target status durably enqueues and defers
+    //     (`delivery="queued"`, `defer_reason="target_blocked"`) with 0 host prompt calls on BOTH
+    //     CLI (`web`) and formal MCP (`other`, distinct ordinary sender per #40 single-pending-slot),
+    //     then automatically delivers merged once `db` unblocks to `idle`.
     fs::write(
         sb.mock_state.join("agents.json"),
         json!({
@@ -1384,6 +1470,12 @@ fn f9_cli_and_formal_mcp_ask_failure_parity_and_late_reply_recovery() {
                         "agent_status": "blocked", "cwd": "/tmp/db", "state_change_seq": 5,
                         "agent_session": {"value": "sess-db-1"},
                         "tokens": {"name": "db"}
+                    },
+                    {
+                        "pane_id": "w1:p3", "name": "other", "agent": "grok",
+                        "agent_status": "idle", "cwd": "/tmp/other", "state_change_seq": 2,
+                        "agent_session": {"value": "sess-other-1"},
+                        "tokens": {"name": "other"}
                     }
                 ]
             }
@@ -1398,49 +1490,71 @@ fn f9_cli_and_formal_mcp_ask_failure_parity_and_late_reply_recovery() {
         &web_env,
         "pre blocked body",
     );
-    assert_exit_code(&cli_pre_out, 6, "f9 pre-persistence blocked");
+    assert_exit_code(&cli_pre_out, 0, "f9 blocked target queues durably");
     let cli_pre: Value = serde_json::from_slice(&cli_pre_out.stdout).unwrap();
     let mcp_pre = run_formal_mcp_call(
         &sb,
-        &web_env,
+        &other_env,
         "ask",
         json!({"to": "db", "subject": "Pre blocked", "body": "pre blocked body"}),
     );
-    assert_cli_mcp_failure_parity(&cli_pre, &mcp_pre, false, "pre-persistence blocked");
-    assert_eq!(cli_pre["error"]["code"], "blocked");
-    assert_eq!(cli_pre["error"]["stage"], "delivery");
-    assert_eq!(cli_pre["error"]["target"], "db");
-    assert_eq!(cli_pre["error"]["delivery"], "failed");
-    assert!(cli_pre["error"]["request_id"].is_null());
-    assert!(mcp_pre["structuredContent"]["error"]["request_id"].is_null());
+    assert_eq!(cli_pre["ok"], true);
+    assert_eq!(cli_pre["data"]["delivery"], "queued");
+    assert_eq!(cli_pre["data"]["defer_reason"], "target_blocked");
+    assert_eq!(mcp_pre["isError"], false);
+    assert_eq!(mcp_pre["structuredContent"]["data"]["delivery"], "queued");
+    assert_eq!(
+        mcp_pre["structuredContent"]["data"]["defer_reason"],
+        "queue_ahead"
+    );
     assert_eq!(sb.deliveries().len(), deliv_before_a);
     assert_eq!(count_herdr_prompt_calls(&sb), prompts_before_a);
 
-    // Switch target `db` back to `idle` for post-persistence tests.
+    // Switch target `db` back to `idle` and wait for both queued asks to drain merged in 1 host
+    // input (#41 compatible peer batching).
+    let cli_pre_id = cli_pre["data"]["id"].as_str().unwrap().to_string();
+    let mcp_pre_id = mcp_pre["structuredContent"]["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     seed_three_herdr_agents(&sb);
+    let wait_drain_deadline = Instant::now() + Duration::from_secs(5);
+    while sb.deliveries().len() < deliv_before_a + 1 && Instant::now() < wait_drain_deadline {
+        thread::sleep(Duration::from_millis(30));
+    }
+    let delivs_after_a = sb.deliveries();
+    assert_eq!(
+        delivs_after_a.len(),
+        deliv_before_a + 1,
+        "queued blocked peer asks must merge and deliver automatically in 1 host input once db returns to idle"
+    );
+    let merged_a = delivs_after_a[deliv_before_a]["text"].as_str().unwrap();
+    assert!(merged_a.contains("[pat&mat batch count=2 origin=peer]"));
+    assert!(merged_a.contains(&cli_pre_id));
+    assert!(merged_a.contains(&mcp_pre_id));
 
-    // (b) Post-persistence `blocked` (admitted in Tx A, host prompt returns `agent_blocked`):
+    // (b) Post-persistence permanent rejection (admitted in Tx A, host prompt returns `rejected`):
     //     BOTH CLI and formal stdio MCP attach the durable `RequestRecord` in `data` and
     //     execute zero extra host deliveries during zero-wait recovery lookup.
-    fs::write(sb.mock_state.join("prompt_mode"), "blocked\n").unwrap();
+    fs::write(sb.mock_state.join("prompt_mode"), "rejected\n").unwrap();
     let deliv_before_b = sb.deliveries().len();
     let prompts_before_b = count_herdr_prompt_calls(&sb);
     let cli_post_out = sb.run_with_stdin(
-        &["ask", "db", "-s", "Post blocked", "--json"],
+        &["ask", "db", "-s", "Post rejected", "--json"],
         &web_env,
-        "post blocked body",
+        "post rejected body",
     );
-    assert_exit_code(&cli_post_out, 6, "f9 post-persistence blocked");
+    assert_exit_code(&cli_post_out, 6, "f9 post-persistence rejected");
     let cli_post: Value = serde_json::from_slice(&cli_post_out.stdout).unwrap();
     assert_eq!(count_herdr_prompt_calls(&sb), prompts_before_b + 1);
     let mcp_post = run_formal_mcp_call(
         &sb,
         &web_env,
         "ask",
-        json!({"to": "db", "subject": "Post blocked", "body": "post blocked body"}),
+        json!({"to": "db", "subject": "Post rejected", "body": "post rejected body"}),
     );
-    assert_cli_mcp_failure_parity(&cli_post, &mcp_post, true, "post-persistence blocked");
-    assert_eq!(cli_post["error"]["code"], "blocked");
+    assert_cli_mcp_failure_parity(&cli_post, &mcp_post, true, "post-persistence rejected");
+    assert_eq!(cli_post["error"]["code"], "delivery_failed");
     assert_eq!(cli_post["error"]["target"], "db@w1:p2");
     assert_eq!(cli_post["error"]["delivery"], "failed");
     assert_eq!(mcp_post["structuredContent"]["data"]["delivery"], "failed");
@@ -1450,10 +1564,12 @@ fn f9_cli_and_formal_mcp_ask_failure_parity_and_late_reply_recovery() {
 
     // (c) `delivery_unknown` (exit 7): BOTH CLI and formal stdio MCP attach durable `data`
     //     with `delivery="unknown"` and strictly 1 host delivery each (zero extra retries).
+    //     Under Phase 3 #39 AC4, `delivery_unknown` pauses ONLY the affected target (`other` vs `db`),
+    //     so CLI tests `other` while MCP tests `db` (proving target pause isolation + CLI/MCP parity!).
     fs::write(sb.mock_state.join("prompt_mode"), "stalled_advance\n").unwrap();
     let deliv_before_c = sb.deliveries().len();
     let cli_unk_out = sb.run_with_stdin(
-        &["ask", "db", "-s", "Uncertain delivery", "--json"],
+        &["ask", "other", "-s", "Uncertain delivery", "--json"],
         &web_env,
         "uncertain body",
     );
@@ -1461,18 +1577,39 @@ fn f9_cli_and_formal_mcp_ask_failure_parity_and_late_reply_recovery() {
     let cli_unk: Value = serde_json::from_slice(&cli_unk_out.stdout).unwrap();
     assert_eq!(sb.deliveries().len(), deliv_before_c + 1);
 
+    // Paused `other` defers subsequent asks without hitting the host!
+    let paused_followup = sb.run_with_stdin(
+        &["ask", "other", "-s", "Paused followup", "--json"],
+        &web_env,
+        "must stay paused",
+    );
+    assert_exit_code(&paused_followup, 0, "paused other defers follow-up");
+    let paused_json: Value = serde_json::from_slice(&paused_followup.stdout).unwrap();
+    assert_eq!(paused_json["data"]["delivery"], "queued");
+    assert_eq!(paused_json["data"]["defer_reason"], "target_paused");
+    assert_eq!(
+        paused_json["data"]["target_paused_reason"],
+        "delivery_unknown"
+    );
+    assert_eq!(sb.deliveries().len(), deliv_before_c + 1);
+
+    // Unpaused `db` is unaffected by paused `other` and runs MCP `delivery_unknown` parity check!
     let mcp_unk = run_formal_mcp_call(
         &sb,
         &web_env,
         "ask",
         json!({"to": "db", "subject": "Uncertain delivery", "body": "uncertain body"}),
     );
-    assert_cli_mcp_failure_parity(&cli_unk, &mcp_unk, true, "delivery_unknown");
     assert_eq!(cli_unk["error"]["code"], "delivery_unknown");
     assert_eq!(cli_unk["error"]["exit_code"], 7);
     assert_eq!(cli_unk["error"]["stage"], "delivery");
-    assert_eq!(cli_unk["error"]["target"], "db@w1:p2");
     assert_eq!(cli_unk["error"]["delivery"], "unknown");
+    assert_eq!(mcp_unk["isError"], true);
+    assert_eq!(
+        mcp_unk["structuredContent"]["error"]["code"],
+        "delivery_unknown"
+    );
+    assert_eq!(mcp_unk["structuredContent"]["error"]["exit_code"], 7);
     assert_eq!(mcp_unk["structuredContent"]["data"]["delivery"], "unknown");
     assert_eq!(mcp_unk["structuredContent"]["data"]["answer"], "pending");
     assert_eq!(
@@ -1487,49 +1624,59 @@ fn f9_cli_and_formal_mcp_ask_failure_parity_and_late_reply_recovery() {
 
     // (e) Lookup failure during zero-wait recovery: preserve ORIGINAL `delivery_unknown` error,
     //     do NOT overwrite it with the lookup error, do NOT fabricate `data`, NEVER resend `ask`.
+    //     Use a fresh sandbox so target queues are unpaused before `stalled_then_break_lookup`.
+    let sb_lf = Sandbox::new();
+    sb_lf.install_mock_herdr();
+    seed_three_herdr_agents(&sb_lf);
     fs::write(
-        sb.mock_state.join("prompt_mode"),
+        sb_lf.mock_state.join("prompt_mode"),
         "stalled_then_break_lookup\n",
     )
     .unwrap();
-    let deliv_before_e = sb.deliveries().len();
-    let prompts_before_e = count_herdr_prompt_calls(&sb);
-    let cli_lf_out = sb.run_with_stdin(
-        &["ask", "db", "-s", "Lookup fail", "--json"],
+    let deliv_before_e = sb_lf.deliveries().len();
+    let prompts_before_e = count_herdr_prompt_calls(&sb_lf);
+    let cli_lf_out = sb_lf.run_with_stdin(
+        &["ask", "other", "-s", "Lookup fail", "--json"],
         &web_env,
         "lookup fail body",
     );
     assert_exit_code(&cli_lf_out, 7, "f9 delivery_unknown lookup failure");
     let cli_lf: Value = serde_json::from_slice(&cli_lf_out.stdout).unwrap();
-    assert_eq!(sb.deliveries().len(), deliv_before_e + 1);
-    assert_eq!(count_herdr_prompt_calls(&sb), prompts_before_e + 1);
+    assert_eq!(sb_lf.deliveries().len(), deliv_before_e + 1);
+    assert_eq!(count_herdr_prompt_calls(&sb_lf), prompts_before_e + 1);
 
     let mcp_lf = run_formal_mcp_call(
-        &sb,
+        &sb_lf,
         &web_env,
         "ask",
         json!({"to": "db", "subject": "Lookup fail", "body": "lookup fail body"}),
     );
-    assert_cli_mcp_failure_parity(&cli_lf, &mcp_lf, false, "zero-wait lookup failure");
     assert_eq!(cli_lf["error"]["code"], "delivery_unknown");
+    assert_eq!(mcp_lf["isError"], true);
+    assert_eq!(
+        mcp_lf["structuredContent"]["error"]["code"],
+        "delivery_unknown"
+    );
+    assert!(cli_lf["data"].is_null());
+    assert!(mcp_lf["structuredContent"]["data"].is_null());
     assert!(cli_lf["error"]["request_id"].is_string());
     assert!(mcp_lf["structuredContent"]["error"]["request_id"].is_string());
     assert!(cli_lf["error"]["operation_id"].is_string());
     assert!(mcp_lf["structuredContent"]["error"]["operation_id"].is_string());
     assert_eq!(
-        sb.deliveries().len(),
+        sb_lf.deliveries().len(),
         deliv_before_e + 2,
         "lookup failure must NEVER resend ask"
     );
-    assert_eq!(count_herdr_prompt_calls(&sb), prompts_before_e + 2);
+    assert_eq!(count_herdr_prompt_calls(&sb_lf), prompts_before_e + 2);
 
     // Once transient lookup fault clears, `get_result` recovers the durable record cleanly with 0 deliveries.
     let mcp_lf_id = mcp_lf["structuredContent"]["error"]["request_id"]
         .as_str()
         .unwrap()
         .to_string();
-    let deliv_before_recover = sb.deliveries().len();
-    let rec_mcp = run_formal_mcp_call(&sb, &web_env, "get_result", json!({"id": mcp_lf_id}));
+    let deliv_before_recover = sb_lf.deliveries().len();
+    let rec_mcp = run_formal_mcp_call(&sb_lf, &web_env, "get_result", json!({"id": mcp_lf_id}));
     assert_eq!(rec_mcp["isError"], true);
     assert_eq!(
         rec_mcp["structuredContent"]["error"]["code"],
@@ -1544,7 +1691,8 @@ fn f9_cli_and_formal_mcp_ask_failure_parity_and_late_reply_recovery() {
             .contains("--wait 60"),
         "STD-2: get_result delivery_unknown next_step must specify --wait 60: {rec_mcp}"
     );
-    assert_eq!(sb.deliveries().len(), deliv_before_recover);
+    assert_eq!(sb_lf.deliveries().len(), deliv_before_recover);
+    sb_lf.stop_daemon();
 
     // (f) Late reply arriving after `delivery_unknown` -> `get_result` recovery parity!
     fs::write(sb.mock_state.join("prompt_mode"), "ok\n").unwrap();
@@ -2016,4 +2164,474 @@ fn s3_ask_and_reply_get_operation_failure_returns_store_failure_with_zero_card_w
     assert!(reply_replay_ok["result"].is_object());
     assert_eq!(count_herdr_card_writes(), writes_before_rep_replay);
     assert_eq!(sb.deliveries().len(), delivs_before_rep_replay);
+}
+
+#[test]
+fn fix10_herdr_and_hc_input_protection_defers_and_delivers_once() {
+    // FIX-10.7 & FIX-10.9 #1:
+    // - herdr: working, confirmation dialog, single-line & multiline draft, and read_screen failure
+    //   all defer to `pending` with 0 host prompt calls, then drain and deliver EXACTLY ONCE when safe.
+    // - hc: transient inspect failure defers to `pending` (0 `hc send` calls) and delivers once on
+    //   recovery, whereas definite post-claim host rejection finishes as `failed` (never retried).
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    seed_three_herdr_agents(&sb);
+    let web_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+    let db_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")];
+
+    let count_p1 = |sb: &Sandbox, needle: &str| -> usize {
+        sb.deliveries()
+            .into_iter()
+            .filter(|d| {
+                d["pane"] == "w1:p1" && d["text"].as_str().is_some_and(|t| t.contains(needle))
+            })
+            .count()
+    };
+
+    // 1. Requester `working` -> pending (0 host prompts) -> idle -> delivered once.
+    let a_work = sb.run_with_stdin(
+        &["ask", "db", "-s", "While working", "--json"],
+        &web_env,
+        "q1",
+    );
+    assert_exit_code(&a_work, 0, "ask while working");
+    let id_work = serde_json::from_slice::<Value>(&a_work.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r_work = sb.run_with_stdin(&["reply", &id_work, "--json"], &db_env, "ans working");
+    assert_exit_code(&r_work, 0, "reply while requester working");
+    let r_work_j: Value = serde_json::from_slice(&r_work.stdout).unwrap();
+    assert_eq!(r_work_j["data"]["notification"], "pending");
+    thread::sleep(Duration::from_millis(220));
+    assert_eq!(
+        count_p1(&sb, &id_work),
+        0,
+        "working requester must receive 0 host prompt calls"
+    );
+
+    set_herdr_agent_status(&sb, "w1:p1", "idle");
+    assert!(
+        poll_until(Duration::from_secs(5), || count_p1(&sb, &id_work) == 1),
+        "deferred working notification must deliver once requester becomes idle"
+    );
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(count_p1(&sb, &id_work), 1, "must deliver EXACTLY ONCE");
+
+    // 2. Confirmation dialog on `idle` requester -> pending (0 host prompts) -> cleared -> delivered once.
+    set_herdr_screen(
+        &sb,
+        "w1:p1",
+        Some("Allow running shell command?\n› 1. Yes, allow once\n  2. No, reject\n"),
+    );
+    let a_dlg = sb.run_with_stdin(
+        &["ask", "db", "-s", "Confirm dialog", "--json"],
+        &web_env,
+        "q2",
+    );
+    assert_exit_code(&a_dlg, 0, "ask confirm dialog");
+    let id_dlg = serde_json::from_slice::<Value>(&a_dlg.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r_dlg = sb.run_with_stdin(&["reply", &id_dlg, "--json"], &db_env, "ans dialog");
+    assert_exit_code(&r_dlg, 0, "reply during confirm dialog");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&r_dlg.stdout).unwrap()["data"]["notification"],
+        "pending"
+    );
+    thread::sleep(Duration::from_millis(220));
+    assert_eq!(
+        count_p1(&sb, &id_dlg),
+        0,
+        "confirmation dialog must receive 0 host prompt calls"
+    );
+    set_herdr_screen(&sb, "w1:p1", None);
+    assert!(
+        poll_until(Duration::from_secs(5), || count_p1(&sb, &id_dlg) == 1),
+        "deferred confirmation-dialog notification must deliver after dialog clears"
+    );
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(count_p1(&sb, &id_dlg), 1);
+
+    // 3. FIX-10.9 #1: Unsent single-line draft -> multiline draft -> stays `pending` (0 host prompts)
+    //    -> draft cleared -> delivered EXACTLY ONCE!
+    set_herdr_screen(
+        &sb,
+        "w1:p1",
+        Some(
+            "────────────────────────────────────────\n› half typed human draft\n────────────────────────────────────────\n  ? for shortcuts\n",
+        ),
+    );
+    let a_draft = sb.run_with_stdin(
+        &["ask", "db", "-s", "Human draft", "--json"],
+        &web_env,
+        "q3",
+    );
+    assert_exit_code(&a_draft, 0, "ask human draft");
+    let id_draft = serde_json::from_slice::<Value>(&a_draft.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r_draft = sb.run_with_stdin(&["reply", &id_draft, "--json"], &db_env, "ans draft");
+    assert_exit_code(&r_draft, 0, "reply during human draft");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&r_draft.stdout).unwrap()["data"]["notification"],
+        "pending"
+    );
+    thread::sleep(Duration::from_millis(220));
+    assert_eq!(
+        count_p1(&sb, &id_draft),
+        0,
+        "unsent single-line draft must receive 0 host prompt calls"
+    );
+    // Switch to a multiline draft: MUST still stay `pending` with 0 host prompts!
+    set_herdr_screen(
+        &sb,
+        "w1:p1",
+        Some(
+            "────────────────────────────────────────\n› \n  continued second line of draft\n────────────────────────────────────────\n  ? for shortcuts\n",
+        ),
+    );
+    thread::sleep(Duration::from_millis(320));
+    assert_eq!(
+        count_p1(&sb, &id_draft),
+        0,
+        "multiline draft must receive 0 host prompt calls"
+    );
+    // Clear draft -> delivered EXACTLY ONCE!
+    set_herdr_screen(&sb, "w1:p1", None);
+    assert!(
+        poll_until(Duration::from_secs(5), || count_p1(&sb, &id_draft) == 1),
+        "deferred draft notification must deliver once draft clears"
+    );
+    thread::sleep(Duration::from_millis(250));
+    assert_eq!(
+        count_p1(&sb, &id_draft),
+        1,
+        "draft notification must deliver EXACTLY ONCE"
+    );
+
+    // 4. `read_screen` failure -> `pending` (0 host prompts) -> recovers -> delivered EXACTLY ONCE!
+    let rf = sb.mock_state.join("read_fail_w1:p1");
+    fs::write(&rf, "1").unwrap();
+    let a_rf = sb.run_with_stdin(&["ask", "db", "-s", "Read fail", "--json"], &web_env, "q4");
+    assert_exit_code(&a_rf, 0, "ask read fail");
+    let id_rf = serde_json::from_slice::<Value>(&a_rf.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r_rf = sb.run_with_stdin(&["reply", &id_rf, "--json"], &db_env, "ans read fail");
+    assert_exit_code(&r_rf, 0, "reply during read_screen failure");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&r_rf.stdout).unwrap()["data"]["notification"],
+        "pending"
+    );
+    thread::sleep(Duration::from_millis(220));
+    assert_eq!(
+        count_p1(&sb, &id_rf),
+        0,
+        "read_screen failure must receive 0 host prompt calls"
+    );
+    fs::remove_file(&rf).unwrap();
+    assert!(
+        poll_until(Duration::from_secs(5), || count_p1(&sb, &id_rf) == 1),
+        "deferred read_screen-fail notification must deliver once read_screen recovers"
+    );
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(count_p1(&sb, &id_rf), 1);
+
+    // 5. `hc`: transient inspect unreachability -> `pending` (0 sends) -> recovers -> delivered once;
+    //    definite post-claim `hc send` rejection -> `failed` (never retried).
+    sb.stop_daemon();
+    let sb_hc = Sandbox::new();
+    sb_hc.install_mock_hc();
+    fs::write(
+        sb_hc.mock_state.join("terminals.json"),
+        json!({
+            "result": {
+                "terminals": [
+                    {
+                        "address": "t1", "name": "t1", "state": "live", "reported": true, "turn": 1,
+                        "pid": 6101, "created_ms": 1700000101000i64, "cwd": "/tmp/hc1",
+                        "foreground": {"name": "claude", "cwd": "/tmp/hc1"},
+                        "status": {"app": "claude", "state": "idle"},
+                        "labels": {"patmat.name": "hc-req", "patmat.short": "Req"}
+                    },
+                    {
+                        "address": "t2", "name": "t2", "state": "live", "reported": true, "turn": 2,
+                        "pid": 6102, "created_ms": 1700000102000i64, "cwd": "/tmp/hc2",
+                        "foreground": {"name": "codex", "cwd": "/tmp/hc2"},
+                        "status": {"app": "codex", "state": "idle"},
+                        "labels": {"patmat.name": "hc-rep", "patmat.short": "Rep"}
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let hc1_env = [("HERDR_ENV", "0"), ("HC_TERMINAL_ID", "t1")];
+    let hc2_env = [("HERDR_ENV", "0"), ("HC_TERMINAL_ID", "t2")];
+
+    let ha1 = sb_hc.run_with_stdin(
+        &["ask", "hc-rep", "-s", "HC transient", "--json"],
+        &hc1_env,
+        "hc q1",
+    );
+    assert_exit_code(&ha1, 0, "hc ask transient");
+    let hid1 = serde_json::from_slice::<Value>(&ha1.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let hc_get_fail = sb_hc.mock_state.join("hc_get_fail_t1");
+    fs::write(&hc_get_fail, "1").unwrap();
+    let hr1 = sb_hc.run_with_stdin(&["reply", &hid1, "--json"], &hc2_env, "hc ans 1");
+    assert_exit_code(&hr1, 0, "hc reply transient");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&hr1.stdout).unwrap()["data"]["notification"],
+        "pending"
+    );
+    thread::sleep(Duration::from_millis(220));
+    assert_eq!(
+        sb_hc
+            .deliveries()
+            .iter()
+            .filter(|d| d["pane"] == "t1" && d["text"].as_str().is_some_and(|t| t.contains(&hid1)))
+            .count(),
+        0
+    );
+    fs::remove_file(&hc_get_fail).unwrap();
+    assert!(
+        poll_until(Duration::from_secs(5), || {
+            sb_hc
+                .deliveries()
+                .iter()
+                .filter(|d| {
+                    d["pane"] == "t1" && d["text"].as_str().is_some_and(|t| t.contains(&hid1))
+                })
+                .count()
+                == 1
+        }),
+        "hc transient notification must deliver once hc get recovers"
+    );
+
+    let ha2 = sb_hc.run_with_stdin(
+        &["ask", "hc-rep", "-s", "HC definite fail", "--json"],
+        &hc1_env,
+        "hc q2",
+    );
+    assert_exit_code(&ha2, 0, "hc ask definite fail");
+    let hid2 = serde_json::from_slice::<Value>(&ha2.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fs::write(sb_hc.mock_state.join("send_mode"), "blocked\n").unwrap();
+    let hr2 = sb_hc.run_with_stdin(&["reply", &hid2, "--json"], &hc2_env, "hc ans 2");
+    assert_exit_code(&hr2, 0, "hc reply definite fail");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&hr2.stdout).unwrap()["data"]["notification"],
+        "failed"
+    );
+    fs::write(sb_hc.mock_state.join("send_mode"), "started\n").unwrap();
+    thread::sleep(Duration::from_millis(250));
+    assert_eq!(
+        sb_hc
+            .deliveries()
+            .iter()
+            .filter(|d| d["pane"] == "t1" && d["text"].as_str().is_some_and(|t| t.contains(&hid2)))
+            .count(),
+        0,
+        "hc definite failed notification must NEVER be retried"
+    );
+}
+
+#[test]
+fn fix10_crash_after_notification_claim_recovers_to_unknown_without_resend() {
+    // FIX-10.9 #8: daemon crashes strictly AFTER CAS-claiming the notification job in SQLite and
+    // BEFORE sending host prompt -> startup recovery transitions `claimed -> unknown`
+    // (`interrupted_during_notify`) and NEVER re-sends!
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    seed_three_herdr_agents(&sb);
+    let web_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+    let db_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")];
+
+    let ask_out = sb.run_with_stdin(
+        &["ask", "db", "-s", "Crash after claim", "--json"],
+        &web_env,
+        "body",
+    );
+    assert_exit_code(&ask_out, 0, "ask before crash");
+    let ask_id = serde_json::from_slice::<Value>(&ask_out.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    set_herdr_agent_status(&sb, "w1:p1", "idle");
+    let crash_flag = sb.state_dir.join("test_notif_crash_after_claim.flag");
+    let crash_marker = sb.state_dir.join("test_notif_crashed_after_claim.marker");
+    fs::write(&crash_flag, format!("{ask_id}:success:1\n")).unwrap();
+
+    // `reply` commits reply + CAS-claims notification job, then daemon exits 99 before host prompt!
+    let _rep = sb.run_with_stdin(&["reply", &ask_id, "--json"], &db_env, "saved before crash");
+    assert!(
+        poll_until(Duration::from_secs(5), || crash_marker.exists()),
+        "daemon must reach post-claim crash hook"
+    );
+    assert_eq!(
+        sb.deliveries()
+            .iter()
+            .filter(|d| d["pane"] == "w1:p1")
+            .count(),
+        0,
+        "crashed notification must have 0 host prompt deliveries"
+    );
+
+    // Next client call auto-starts a fresh daemon -> startup recovery runs immediately.
+    let res = sb.run_with_stdin(&["result", &ask_id, "--json"], &web_env, "");
+    assert_exit_code(&res, 0, "result after post-claim crash recovery");
+    let res_j: Value = serde_json::from_slice(&res.stdout).unwrap();
+    assert_eq!(res_j["data"]["answer"], "answered");
+    assert_eq!(res_j["data"]["reply"]["body"], "saved before crash");
+    assert_eq!(res_j["data"]["notification"], "unknown");
+
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        sb.deliveries()
+            .iter()
+            .filter(|d| d["pane"] == "w1:p1")
+            .count(),
+        0,
+        "recovered `unknown` notification MUST NEVER be re-sent!"
+    );
+
+    sb.stop_daemon();
+    let store = Store::open(&sb.state_dir, 9_999_999).unwrap();
+    let (job_state, job_err): (String, Option<String>) = store
+        .connection()
+        .query_row(
+            "SELECT state, error_code FROM notification_jobs WHERE task_id = ?1 AND notification_kind = 'success' AND revision_seq = 1",
+            [&ask_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(job_state, "unknown");
+    assert_eq!(job_err.as_deref(), Some("interrupted_during_notify"));
+}
+
+#[test]
+fn fix10_delivery_unknown_target_pause_blocks_notification_bypass_until_resolved() {
+    // FIX-10.9 #10: When target `web@w1:p1` is paused in `target_queue_states` for
+    // `delivery_unknown`, even if `w1:p1` is `idle` with an empty input box, reply notifications
+    // MUST stay `pending` with 0 host prompt calls (including across daemon restart) until the
+    // human resolves `delivery_unknown` via `resolve_delivery`!
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    seed_three_herdr_agents(&sb);
+    fs::write(
+        sb.state_dir.join("test_auth_policy.json"),
+        json!({ "mode": "approve" }).to_string(),
+    )
+    .unwrap();
+    set_herdr_agent_status(&sb, "w1:p1", "idle");
+
+    let web_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+    let db_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")];
+    let other_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p3")];
+
+    // 1. `web` asks `db` cleanly.
+    let ask_out = sb.run_with_stdin(
+        &["ask", "db", "-s", "Paused target reply", "--json"],
+        &web_env,
+        "Please reply later",
+    );
+    assert_exit_code(&ask_out, 0, "ask from web to db");
+    let ask_id = serde_json::from_slice::<Value>(&ask_out.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Trigger `delivery_unknown` targeting `web@w1:p1`, pausing `w1:p1` in `target_queue_states`.
+    fs::write(sb.mock_state.join("prompt_mode"), "stalled_advance\n").unwrap();
+    let unk_out = sb.run_with_stdin(
+        &["ask", "web", "-s", "Uncertain prompt", "--json"],
+        &other_env,
+        "Did this land?",
+    );
+    assert_exit_code(
+        &unk_out,
+        7,
+        "stalled ask to web must exit 7 delivery_unknown",
+    );
+    let unk_id = serde_json::from_slice::<Value>(&unk_out.stdout).unwrap()["error"]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fs::write(sb.mock_state.join("prompt_mode"), "ok\n").unwrap();
+    set_herdr_agent_status(&sb, "w1:p1", "idle");
+
+    let count_reply_delivs = |sb: &Sandbox| -> usize {
+        sb.deliveries()
+            .into_iter()
+            .filter(|d| {
+                d["pane"] == "w1:p1" && d["text"].as_str().is_some_and(|t| t.contains(&ask_id))
+            })
+            .count()
+    };
+
+    // 3. `db` replies while `w1:p1` is `idle` + empty screen + `prompt_mode=ok`, BUT paused for
+    //    `delivery_unknown` -> MUST stay `pending` with 0 host prompt calls!
+    let rep_out = sb.run_with_stdin(
+        &["reply", &ask_id, "--json"],
+        &db_env,
+        "Must NOT bypass delivery_unknown pause",
+    );
+    assert_exit_code(&rep_out, 0, "reply while requester paused");
+    let rep_j: Value = serde_json::from_slice(&rep_out.stdout).unwrap();
+    assert_eq!(rep_j["data"]["notification"], "pending");
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        count_reply_delivs(&sb),
+        0,
+        "paused delivery_unknown target MUST block notification bypass"
+    );
+
+    // 4. Restart daemon -> STILL paused with 0 host prompt calls!
+    sb.stop_daemon();
+    let res_still = sb.run_with_stdin(&["result", &ask_id, "--json"], &db_env, "");
+    assert_exit_code(&res_still, 0, "bystander result check after restart");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&res_still.stdout).unwrap()["data"]["notification"],
+        "pending"
+    );
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        count_reply_delivs(&sb),
+        0,
+        "notification MUST remain blocked after daemon restart while delivery_unknown is unresolved"
+    );
+
+    // 5. Resolve `delivery_unknown` -> unpauses `w1:p1` -> deferred notification delivers EXACTLY ONCE!
+    let resolve_out = sb
+        .cmd(&[
+            "manage",
+            "resolve-delivery",
+            &unk_id,
+            "--action",
+            "abandon",
+            "--note",
+            "verified manually",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_exit_code(&resolve_out, 0, "manage resolve-delivery abandon");
+
+    assert!(
+        poll_until(Duration::from_secs(5), || count_reply_delivs(&sb) == 1),
+        "deferred reply notification must deliver once delivery_unknown pause is resolved"
+    );
+    thread::sleep(Duration::from_millis(250));
+    assert_eq!(count_reply_delivs(&sb), 1, "must deliver EXACTLY ONCE");
 }

@@ -13,6 +13,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -26,21 +27,32 @@ use patmat_core::doctor::{
 };
 use patmat_core::error::{DeliveryCertainty, ErrorCode, PatmatError};
 use patmat_core::identity::{CallerClaims, select_entry};
+use patmat_core::service::{
+    LoginItemState, PASSIVE_OPERATIONS, ServiceLifecycleRecord, ServiceRunState, WAKE_OPERATIONS,
+    format_uptime_compact,
+};
 use patmat_host::process::HostExecEnv;
 use patmat_proto::{ClientKind, DoctorDaemonResult, DoctorParams, PROTO_VERSION};
 
+use crate::cli::{QueueGateDiskState, queue_gate_load_failed_remediation};
 use crate::client::DaemonClient;
 use crate::daemon::handlers::doctor::DoctorDaemonPayload;
+use crate::daemon::reattach::ExecutionReattachRegistry;
 use crate::install::config::{
     inspect_agy_allows_patmat, inspect_codex_mcp, inspect_herdr_sidebar, inspect_pointer,
     sha256_hex,
 };
-use crate::install::manifest::InstallManifest;
+use crate::install::manifest::{EntryKind, InstallManifest};
 use crate::install::plan::{
-    is_executable_file, read_git_state_readonly, read_version_for_source_path,
-    resolve_git_ref_readonly, resolve_install_state_dir_from_process,
+    find_repo_binary_for_platform, is_executable_file, read_git_state_readonly,
+    read_shim_version_from_file, read_version_for_source_path, resolve_git_ref_readonly,
+    resolve_home_dir_from_env, resolve_install_state_dir_from_process, resolve_shim_and_repo_root,
 };
 use crate::paths::RuntimePaths;
+use crate::service::{
+    QueueResumeGateStore, ServiceStateStore, probe_login_autostart_readonly,
+    read_last_daemon_error_readonly,
+};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -87,8 +99,9 @@ pub fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
     let mut checks = Vec::new();
 
     let path_env = std::env::var("PATH").unwrap_or_default();
-    let home = std::env::var("HOME").unwrap_or_default();
-    let home_path = PathBuf::from(&home);
+    let home_path =
+        resolve_home_dir_from_env(cfg!(windows), |k| std::env::var(k).ok()).unwrap_or_default();
+    let home = home_path.to_string_lossy().into_owned();
     let paths_res = RuntimePaths::resolve();
     let test_mode = paths_res.as_ref().is_ok_and(|p| p.test_mode);
     let test_mode_requested = std::env::var("PATMAT_TEST_MODE").as_deref() == Ok("1");
@@ -234,6 +247,11 @@ pub fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
         may_start_host: !opts.no_start,
         checks,
         troubleshooting_doc,
+        wake_operations: WAKE_OPERATIONS.iter().map(|s| (*s).to_string()).collect(),
+        passive_operations: PASSIVE_OPERATIONS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
     }
 }
 
@@ -263,9 +281,12 @@ fn check_install_layer(
 ) {
     // Rust runtime binary
     if let Some(bin) = rust_bin {
+        #[cfg(unix)]
         let exec_ok = fs::metadata(bin)
             .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
             .unwrap_or(false);
+        #[cfg(not(unix))]
+        let exec_ok = fs::metadata(bin).map(|m| m.is_file()).unwrap_or(false);
         if exec_ok {
             checks.push(
                 DoctorCheck::new(
@@ -305,12 +326,22 @@ fn check_install_layer(
     // patmat on PATH + source/version/duplicate/degradation detection (Q29, Issue #32 AC3)
     let patmat_hits = find_all_on_path(path_env, "patmat");
     if patmat_hits.is_empty() {
-        let next = match shim_path {
-            Some(s) => format!(
-                "Run \"{}\" install and add ~/.local/bin to PATH.",
-                s.display()
-            ),
-            None => "Run patmat install and add ~/.local/bin to PATH.".to_string(),
+        let next = if cfg!(windows) {
+            match shim_path {
+                Some(s) => format!(
+                    "Run \"{}\" install and add its bin directory to user PATH (or rerun install.ps1).",
+                    s.display()
+                ),
+                None => "Run install.ps1 or add the patmat bin directory to user PATH.".to_string(),
+            }
+        } else {
+            match shim_path {
+                Some(s) => format!(
+                    "Run \"{}\" install and add ~/.local/bin to PATH.",
+                    s.display()
+                ),
+                None => "Run patmat install and add ~/.local/bin to PATH.".to_string(),
+            }
         };
         checks.push(
             DoctorCheck::new(
@@ -366,10 +397,12 @@ fn check_install_layer(
             }
             checks.push(chk);
         } else {
+            let is_launcher_parent = |p: &Path| p.ends_with("scripts") || p.ends_with("bin");
             let source_conflict = expected_shim_canon.as_ref().is_some_and(|exp| {
-                exp != first_canon && first_canon.parent().is_some_and(|p| p.ends_with("scripts"))
+                exp != first_canon && first_canon.parent().is_some_and(is_launcher_parent)
             });
-            let local_bin_not_symlink = *first_hit == home.join(".local/bin/patmat")
+            let local_bin_not_symlink = !cfg!(windows)
+                && *first_hit == home.join(".local/bin/patmat")
                 && fs::symlink_metadata(first_hit)
                     .map(|m| !m.file_type().is_symlink())
                     .unwrap_or(false);
@@ -379,9 +412,9 @@ fn check_install_layer(
                 .is_none()
                 && first_canon
                     .parent()
-                    .filter(|p| p.ends_with("scripts"))
+                    .filter(|p| is_launcher_parent(p))
                     .and_then(Path::parent)
-                    .is_some_and(|r| !is_executable_file(&r.join("target/release/patmat-rs")));
+                    .is_some_and(|r| find_repo_binary_for_platform(r, cfg!(windows)).is_none());
 
             let mut chk = if source_conflict {
                 let exp = expected_shim_canon.as_ref().unwrap();
@@ -415,19 +448,26 @@ fn check_install_layer(
                 .with_reason("not_a_symlink")
                 .with_next_step("Remove the standalone copy and rerun patmat install.")
             } else if companion_bin_missing {
+                let expected_bin_label = if cfg!(windows) {
+                    "bin\\patmat-rs.exe or target\\release\\patmat-rs.exe"
+                } else {
+                    "bin/patmat-rs or target/release/patmat-rs"
+                };
                 DoctorCheck::new(
                     DoctorLayer::Install,
                     "path",
                     CheckStatus::Warn,
                     format!(
-                        "patmat on PATH ({} -> {}) is missing its release binary target/release/patmat-rs.",
+                        "patmat on PATH ({} -> {}) is missing its runtime binary ({expected_bin_label}).",
                         first_hit.display(),
                         first_canon.display()
                     ),
                 )
                 .with_code("binary_degraded")
                 .with_reason("companion_binary_missing")
-                .with_next_step("Run patmat install to build target/release/patmat-rs.")
+                .with_next_step(format!(
+                    "Run patmat install (or reinstall the release bundle) to provide {expected_bin_label}."
+                ))
             } else {
                 let ver_suffix = first_ver
                     .as_deref()
@@ -468,7 +508,7 @@ fn check_install_layer(
                 "jq is not installed.",
             )
             .with_code("missing_dependency")
-            .with_next_step("Install jq (e.g. brew install jq)."),
+            .with_next_step(jq_install_hint_for_os(std::env::consts::OS)),
         );
     }
 
@@ -961,63 +1001,127 @@ fn check_install_layer(
                 );
             } else if let Some(ref exp_root) = expected_root_canon {
                 if &canon_dir != exp_root {
-                    let points_to_other_repo = canon_dir.join("scripts/patmat").is_file();
-                    let (code, reason, msg) = if points_to_other_repo {
-                        (
-                            "skill_source_conflict",
-                            "points_to_other_checkout",
-                            format!(
-                                "{}'s skill ({}) points to another pat-mat checkout {} ({}), expected {}",
-                                cli.bin,
-                                skill_dir.display(),
-                                canon_dir.display(),
-                                skill_ver.as_deref().unwrap_or("unknown"),
-                                exp_root.display()
-                            ),
-                        )
-                    } else if !is_symlink {
-                        (
-                            "skill_degraded",
-                            "copied_non_symlink",
-                            format!(
-                                "{}'s skill ({}) is a standalone directory copy instead of a symlink to {}",
-                                cli.bin,
-                                skill_dir.display(),
-                                exp_root.display()
-                            ),
-                        )
+                    let managed_copied_skill = !is_symlink
+                        && (cfg!(windows)
+                            || manifest.is_some_and(|m| {
+                                let skill_ids: &[&str] =
+                                    if skill_dir == home.join(".agents/skills/pat-mat") {
+                                        &["skill:codex", "skill:agy"]
+                                    } else {
+                                        &[]
+                                    };
+                                let own_id = format!("skill:{}", cli.bin);
+                                let check_entry = |id: &str| {
+                                    m.find_entry(id).is_some_and(|e| {
+                                        e.kind == EntryKind::CopiedFile
+                                            && crate::install::manifest::logical_paths_match(
+                                                Path::new(&e.path),
+                                                &skill_file,
+                                            )
+                                    })
+                                };
+                                check_entry(&own_id) || skill_ids.iter().any(|id| check_entry(id))
+                            }));
+                    if managed_copied_skill {
+                        let expected_skill = exp_root.join("SKILL.md");
+                        if files_identical(&expected_skill, &skill_file) {
+                            checks.push(
+                                DoctorCheck::new(
+                                    DoctorLayer::Install,
+                                    format!("skill_{}", cli.bin),
+                                    CheckStatus::Pass,
+                                    format!(
+                                        "{} can read the skill (managed copy {})",
+                                        cli.bin,
+                                        skill_file.display()
+                                    ),
+                                )
+                                .with_path(skill_file.to_string_lossy().into_owned())
+                                .with_target(expected_skill.to_string_lossy().into_owned())
+                                .with_version(VERSION),
+                            );
+                        } else {
+                            checks.push(
+                                DoctorCheck::new(
+                                    DoctorLayer::Install,
+                                    format!("skill_{}", cli.bin),
+                                    CheckStatus::Warn,
+                                    format!(
+                                        "{}'s managed skill copy ({}) differs from {}",
+                                        cli.bin,
+                                        skill_file.display(),
+                                        expected_skill.display()
+                                    ),
+                                )
+                                .with_code("skill_outdated")
+                                .with_reason("copied_skill_differs")
+                                .with_path(skill_file.to_string_lossy().into_owned())
+                                .with_target(expected_skill.to_string_lossy().into_owned())
+                                .with_next_step(
+                                    "Review local edits or rerun patmat install to refresh the managed SKILL.md copy.",
+                                ),
+                            );
+                        }
                     } else {
-                        (
-                            "skill_source_conflict",
-                            "points_to_other_directory",
-                            format!(
-                                "{}'s skill ({}) points to {}, expected {}",
-                                cli.bin,
-                                skill_dir.display(),
-                                canon_dir.display(),
-                                exp_root.display()
-                            ),
+                        let points_to_other_repo = canon_dir.join("scripts/patmat").is_file()
+                            || canon_dir.join("bin/patmat.cmd").is_file();
+                        let (code, reason, msg) = if points_to_other_repo {
+                            (
+                                "skill_source_conflict",
+                                "points_to_other_checkout",
+                                format!(
+                                    "{}'s skill ({}) points to another pat-mat checkout {} ({}), expected {}",
+                                    cli.bin,
+                                    skill_dir.display(),
+                                    canon_dir.display(),
+                                    skill_ver.as_deref().unwrap_or("unknown"),
+                                    exp_root.display()
+                                ),
+                            )
+                        } else if !is_symlink {
+                            (
+                                "skill_degraded",
+                                "copied_non_symlink",
+                                format!(
+                                    "{}'s skill ({}) is a standalone directory copy instead of a symlink to {}",
+                                    cli.bin,
+                                    skill_dir.display(),
+                                    exp_root.display()
+                                ),
+                            )
+                        } else {
+                            (
+                                "skill_source_conflict",
+                                "points_to_other_directory",
+                                format!(
+                                    "{}'s skill ({}) points to {}, expected {}",
+                                    cli.bin,
+                                    skill_dir.display(),
+                                    canon_dir.display(),
+                                    exp_root.display()
+                                ),
+                            )
+                        };
+                        let mut chk = DoctorCheck::new(
+                            DoctorLayer::Install,
+                            format!("skill_{}", cli.bin),
+                            CheckStatus::Warn,
+                            msg,
                         )
-                    };
-                    let mut chk = DoctorCheck::new(
-                        DoctorLayer::Install,
-                        format!("skill_{}", cli.bin),
-                        CheckStatus::Warn,
-                        msg,
-                    )
-                    .with_code(code)
-                    .with_reason(reason)
-                    .with_path(skill_dir.to_string_lossy().into_owned())
-                    .with_target(canon_dir.to_string_lossy().into_owned())
-                    .with_next_step(format!(
-                        "Repoint {} to {} (or rerun patmat install after removing the old link).",
-                        skill_dir.display(),
-                        exp_root.display()
-                    ));
-                    if let Some(v) = skill_ver {
-                        chk = chk.with_version(v);
+                        .with_code(code)
+                        .with_reason(reason)
+                        .with_path(skill_dir.to_string_lossy().into_owned())
+                        .with_target(canon_dir.to_string_lossy().into_owned())
+                        .with_next_step(format!(
+                            "Repoint {} to {} (or rerun patmat install after removing the old link).",
+                            skill_dir.display(),
+                            exp_root.display()
+                        ));
+                        if let Some(v) = skill_ver {
+                            chk = chk.with_version(v);
+                        }
+                        checks.push(chk);
                     }
-                    checks.push(chk);
                 } else {
                     let ver_suffix = skill_ver
                         .as_deref()
@@ -1970,52 +2074,41 @@ fn check_daemon_layer(
         return None;
     }
 
+    let state_rec = ServiceStateStore::load_readonly(paths).ok().flatten();
+    let preserved_handles = ExecutionReattachRegistry::count_surviving_readonly(paths);
+
     let client_res = if no_start {
         if !paths.socket_path.exists() {
+            let (msg, next) =
+                describe_stopped_daemon(paths, state_rec.as_ref(), preserved_handles, false);
             checks.push(
-                DoctorCheck::new(
-                    DoctorLayer::Daemon,
-                    "daemon",
-                    CheckStatus::Warn,
-                    format!(
-                        "patmat daemon is not running (not started because --no-start was set; socket {}).",
-                        paths.socket_path.display()
-                    ),
-                )
-                .with_code("daemon_stopped")
-                .with_path(paths.socket_path.to_string_lossy().into_owned())
-                .with_wakes_service(false)
-                .with_next_step(
-                    "Run patmat doctor (without --no-start) or patmat daemon run to start the daemon.",
-                ),
+                DoctorCheck::new(DoctorLayer::Daemon, "daemon", CheckStatus::Warn, msg)
+                    .with_code("daemon_stopped")
+                    .with_path(paths.socket_path.to_string_lossy().into_owned())
+                    .with_wakes_service(false)
+                    .with_next_step(next),
             );
+            append_passive_service_checks(checks, paths, None, state_rec.as_ref());
             return None;
         }
         // Socket exists: try connecting without auto-starting.
-        match std::os::unix::net::UnixStream::connect(&paths.socket_path) {
+        match crate::sys::LocalIpcStream::connect(&paths.socket_path) {
             Err(e)
                 if matches!(
                     e.kind(),
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
                 ) =>
             {
+                let (msg, next) =
+                    describe_stopped_daemon(paths, state_rec.as_ref(), preserved_handles, true);
                 checks.push(
-                    DoctorCheck::new(
-                        DoctorLayer::Daemon,
-                        "daemon",
-                        CheckStatus::Warn,
-                        format!(
-                            "patmat daemon is not running (stale socket at {}; not started because --no-start was set).",
-                            paths.socket_path.display()
-                        ),
-                    )
-                    .with_code("daemon_stopped")
-                    .with_path(paths.socket_path.to_string_lossy().into_owned())
-                    .with_wakes_service(false)
-                    .with_next_step(
-                        "Run patmat doctor (without --no-start) or patmat daemon run to recover the stale socket.",
-                    ),
+                    DoctorCheck::new(DoctorLayer::Daemon, "daemon", CheckStatus::Warn, msg)
+                        .with_code("daemon_stopped")
+                        .with_path(paths.socket_path.to_string_lossy().into_owned())
+                        .with_wakes_service(false)
+                        .with_next_step(next),
                 );
+                append_passive_service_checks(checks, paths, None, state_rec.as_ref());
                 return None;
             }
             _ => DaemonClient::connect_existing(paths, client_kind),
@@ -2041,6 +2134,7 @@ fn check_daemon_layer(
                 c = c.with_next_step(next);
             }
             checks.push(c);
+            append_passive_service_checks(checks, paths, None, state_rec.as_ref());
             return None;
         }
     };
@@ -2066,18 +2160,31 @@ fn check_daemon_layer(
                 c = c.with_next_step(next);
             }
             checks.push(c);
+            append_passive_service_checks(checks, paths, None, state_rec.as_ref());
             return None;
         }
     };
     let dr = &payload.base;
 
+    let uptime_part = dr
+        .uptime_ms
+        .map(|ms| format!(" uptime={}", format_uptime_compact(ms)))
+        .unwrap_or_default();
+    let mode_part = dr
+        .start_mode
+        .map(|m| format!(" mode={}", m.as_str()))
+        .unwrap_or_default();
+    let gen_part = dr
+        .generation
+        .map(|g| format!(" gen={g}"))
+        .unwrap_or_default();
     checks.push(
         DoctorCheck::new(
             DoctorLayer::Daemon,
             "daemon",
             CheckStatus::Pass,
             format!(
-                "patmat daemon running: id={} pid={} proto={} schema={} socket={}",
+                "patmat daemon running: id={} pid={} proto={} schema={}{uptime_part}{gen_part}{mode_part} socket={}",
                 dr.daemon_id, dr.pid, dr.proto, dr.schema_version, dr.socket
             ),
         )
@@ -2085,6 +2192,7 @@ fn check_daemon_layer(
         .with_path(dr.socket.clone())
         .with_wakes_service(!no_start),
     );
+    append_passive_service_checks(checks, paths, Some(dr), state_rec.as_ref());
 
     // Distinct presentation of SQL query failures vs `delivery_unknown` records vs clean 0 rows
     // (Issue #12 AC1, Q17, P2 risk #2).
@@ -2135,6 +2243,170 @@ fn check_daemon_layer(
     Some(payload)
 }
 
+fn describe_stopped_daemon(
+    paths: &RuntimePaths,
+    state_rec: Option<&ServiceLifecycleRecord>,
+    preserved_handles: usize,
+    stale_socket: bool,
+) -> (String, String) {
+    let handles_note = if preserved_handles > 0 {
+        format!("; {preserved_handles} independent execution handle(s) preserved")
+    } else {
+        String::new()
+    };
+    let ver_note = state_rec
+        .and_then(|r| r.version.as_deref())
+        .map(|v| format!("; last version {v}"))
+        .unwrap_or_default();
+
+    if state_rec.is_some_and(|r| r.paused_by_manual_stop) {
+        (
+            format!(
+                "patmat daemon is stopped (paused by manual `daemon stop`; service manager will not auto-relaunch{ver_note}{handles_note}; not started because --no-start was set; socket {}).",
+                paths.socket_path.display()
+            ),
+            "Run `patmat daemon start`, any active `patmat` command, or re-login to resume scheduling; passive checks never wake the service.".to_string(),
+        )
+    } else if stale_socket || state_rec.is_some_and(|r| r.state == ServiceRunState::Running) {
+        (
+            format!(
+                "patmat daemon is not running (unclean exit / stale socket at {}{ver_note}{handles_note}; not started because --no-start was set).",
+                paths.socket_path.display()
+            ),
+            "Run `patmat daemon start` or `patmat doctor` (without --no-start) to recover the stale socket.".to_string(),
+        )
+    } else {
+        (
+            format!(
+                "patmat daemon is not running (not started because --no-start was set{ver_note}{handles_note}; socket {}).",
+                paths.socket_path.display()
+            ),
+            "Run `patmat daemon start` or `patmat doctor` (without --no-start) to start the daemon."
+                .to_string(),
+        )
+    }
+}
+
+fn append_passive_service_checks(
+    checks: &mut Vec<DoctorCheck>,
+    paths: &RuntimePaths,
+    live_daemon: Option<&DoctorDaemonResult>,
+    state_rec: Option<&ServiceLifecycleRecord>,
+) {
+    let login = probe_login_autostart_readonly(paths);
+    let (login_status, login_code) = match login.state {
+        LoginItemState::Enabled => (CheckStatus::Pass, None),
+        LoginItemState::NotInstalled | LoginItemState::Unmanaged => (
+            CheckStatus::NotApplicable,
+            Some("login_autostart_not_installed"),
+        ),
+        LoginItemState::Disabled => (CheckStatus::Warn, Some("login_autostart_disabled")),
+        LoginItemState::Degraded => (CheckStatus::Warn, Some("login_autostart_degraded")),
+    };
+    let mut login_chk = DoctorCheck::new(
+        DoctorLayer::Daemon,
+        "login_autostart",
+        login_status,
+        login.summary,
+    )
+    .with_wakes_service(false);
+    if let Some(code) = login_code {
+        login_chk = login_chk.with_code(code);
+    }
+    if let Some(unit) = login.unit_path {
+        login_chk = login_chk.with_path(unit);
+    }
+    if let Some(next) = login.next_step {
+        login_chk = login_chk.with_next_step(next);
+    }
+    checks.push(login_chk);
+
+    let last_error = live_daemon
+        .and_then(|d| d.last_error.clone())
+        .or_else(|| read_last_daemon_error_readonly(paths, state_rec));
+    if let Some(le) = last_error {
+        let mut err_chk = DoctorCheck::new(
+            DoctorLayer::Daemon,
+            "last_error",
+            CheckStatus::Warn,
+            format!("Last daemon error ({}): {}", le.code, le.summary),
+        )
+        .with_code(le.code)
+        .with_wakes_service(false);
+        if let Some(next) = le.next_step {
+            err_chk = err_chk.with_next_step(next);
+        }
+        checks.push(err_chk);
+    } else {
+        checks.push(
+            DoctorCheck::new(
+                DoctorLayer::Daemon,
+                "last_error",
+                CheckStatus::Pass,
+                "no recent daemon errors recorded",
+            )
+            .with_wakes_service(false),
+        );
+    }
+
+    // Three-state (`Missing` / `Loaded` / `LoadFailed`) read-only gate diagnosis shared with
+    // `patmat daemon status` / `resume-queue` (FIX-29): never swallow load errors.
+    let gate_state = QueueGateDiskState::load_readonly(&paths.state_dir, paths.uid);
+    if let Some(reason) = gate_state.load_error() {
+        checks.push(
+            DoctorCheck::new(
+                DoctorLayer::Daemon,
+                "queue_resume_gate",
+                CheckStatus::Fail,
+                format!(
+                    "queue-resume-gate.json failed to load; old queued work and pending notifications stay paused (fail-closed): {reason}"
+                ),
+            )
+            .with_code("queue_resume_gate_load_failed")
+            .with_path(
+                QueueResumeGateStore::path_in(&paths.state_dir)
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+            .with_wakes_service(false)
+            .with_next_step(queue_gate_load_failed_remediation(&paths.state_dir, reason)),
+        );
+        return;
+    }
+    let queue_gate = gate_state.record();
+    let paused = live_daemon
+        .and_then(|d| d.queue_paused_pending_confirm)
+        .unwrap_or_else(|| gate_state.is_paused());
+    if paused {
+        let pending = queue_gate
+            .map(|g| {
+                format!(
+                    " (queued={}, delivery_unknown={}, pending_notifications={})",
+                    g.pending_snapshot.queued_count,
+                    g.pending_snapshot.delivery_unknown_count,
+                    g.pending_notification_count
+                        .map_or_else(|| "unknown".to_string(), |n| n.to_string())
+                )
+            })
+            .unwrap_or_default();
+        checks.push(
+            DoctorCheck::new(
+                DoctorLayer::Daemon,
+                "queue_resume_gate",
+                CheckStatus::Warn,
+                format!(
+                    "Old queued work is paused after uninstall/reinstall{pending}; confirmed-unsent items await explicit user confirmation and delivery_unknown items stay isolated."
+                ),
+            )
+            .with_code("queue_paused_pending_confirm")
+            .with_wakes_service(false)
+            .with_next_step(
+                "Inspect pending items with `patmat daemon resume-queue --dry-run`, then confirm with `patmat daemon resume-queue --confirm`; delivery_unknown items still require `patmat manage resolve-delivery`.",
+            ),
+        );
+    }
+}
+
 fn inspect_runtime_paths_readonly(paths: &RuntimePaths) -> Result<(), PatmatError> {
     for dir in [&paths.state_dir, &paths.runtime_dir] {
         if let Ok(meta) = fs::symlink_metadata(dir) {
@@ -2156,31 +2428,36 @@ fn inspect_runtime_paths_readonly(paths: &RuntimePaths) -> Result<(), PatmatErro
                 )
                 .with_stage("daemon"));
             }
-            if meta.uid() != paths.uid {
-                return Err(PatmatError::new(
-                    ErrorCode::AuthDenied,
-                    format!(
-                        "directory {} is owned by uid {}, expected {}",
-                        dir.display(),
-                        meta.uid(),
-                        paths.uid
-                    ),
-                )
-                .with_stage("daemon"));
+            #[cfg(unix)]
+            {
+                if meta.uid() != paths.uid {
+                    return Err(PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        format!(
+                            "directory {} is owned by uid {}, expected {}",
+                            dir.display(),
+                            meta.uid(),
+                            paths.uid
+                        ),
+                    )
+                    .with_stage("daemon"));
+                }
+                let mode = meta.permissions().mode() & 0o777;
+                if (mode & 0o077) != 0 {
+                    return Err(PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        format!(
+                            "directory {} has unsafe permissions {:04o}; expected 0700",
+                            dir.display(),
+                            mode
+                        ),
+                    )
+                    .with_stage("daemon")
+                    .with_next_step(format!("Run chmod 0700 \"{}\".", dir.display())));
+                }
             }
-            let mode = meta.permissions().mode() & 0o777;
-            if (mode & 0o077) != 0 {
-                return Err(PatmatError::new(
-                    ErrorCode::AuthDenied,
-                    format!(
-                        "directory {} has unsafe permissions {:04o}; expected 0700",
-                        dir.display(),
-                        mode
-                    ),
-                )
-                .with_stage("daemon")
-                .with_next_step(format!("Run chmod 0700 \"{}\".", dir.display())));
-            }
+            #[cfg(windows)]
+            patmat::sys_windows::verify_owner_only_path(dir, "daemon")?;
         }
     }
 
@@ -2195,6 +2472,7 @@ fn inspect_runtime_paths_readonly(paths: &RuntimePaths) -> Result<(), PatmatErro
             )
             .with_stage("daemon"));
         }
+        #[cfg(unix)]
         if meta.uid() != paths.uid {
             return Err(PatmatError::new(
                 ErrorCode::AuthDenied,
@@ -2207,6 +2485,8 @@ fn inspect_runtime_paths_readonly(paths: &RuntimePaths) -> Result<(), PatmatErro
             )
             .with_stage("daemon"));
         }
+        #[cfg(windows)]
+        patmat::sys_windows::verify_owner_only_path(&paths.socket_path, "daemon")?;
     }
 
     Ok(())
@@ -2470,7 +2750,15 @@ fn check_management_layer(
     if let Some(p) = paths {
         let cred_dir = p.state_dir.join("credentials");
         if let Ok(meta) = fs::symlink_metadata(&cred_dir) {
-            if meta.file_type().is_symlink() || (meta.permissions().mode() & 0o077) != 0 {
+            #[cfg(unix)]
+            let cred_unsafe =
+                meta.file_type().is_symlink() || (meta.permissions().mode() & 0o077) != 0;
+            #[cfg(windows)]
+            let cred_unsafe = meta.file_type().is_symlink()
+                || patmat::sys_windows::verify_owner_only_path(&cred_dir, "auth").is_err();
+            #[cfg(not(any(unix, windows)))]
+            let cred_unsafe = meta.file_type().is_symlink();
+            if cred_unsafe {
                 checks.push(
                     DoctorCheck::new(
                         DoctorLayer::Management,
@@ -2511,43 +2799,25 @@ fn check_management_layer(
     }
 }
 
+fn jq_install_hint_for_os(os: &str) -> &'static str {
+    match os {
+        "macos" => "Install jq (e.g. brew install jq).",
+        "windows" => "Install jq (e.g. winget install jqlang.jq or choco install jq).",
+        _ => {
+            "Install jq via your package manager (e.g. sudo apt install jq or sudo dnf install jq)."
+        }
+    }
+}
+
 fn resolve_shim_and_root() -> (Option<PathBuf>, Option<PathBuf>) {
-    if let Ok(shim) = std::env::var("PATMAT_SHIM_PATH") {
-        if !shim.is_empty() {
-            let p = PathBuf::from(shim);
-            let root = p.parent().and_then(Path::parent).map(Path::to_path_buf);
-            return (Some(p), root);
-        }
+    match resolve_shim_and_repo_root() {
+        Some((shim, root)) => (Some(shim), Some(root)),
+        None => (None, None),
     }
-    if let Ok(exe) = std::env::current_exe() {
-        let mut cur = exe.parent();
-        while let Some(dir) = cur {
-            if dir.join("SKILL.md").is_file() && dir.join("scripts/patmat").is_file() {
-                return (Some(dir.join("scripts/patmat")), Some(dir.to_path_buf()));
-            }
-            cur = dir.parent();
-        }
-    }
-    (None, None)
 }
 
 fn read_shim_version(shim: &Path) -> Option<String> {
-    let content = fs::read_to_string(shim).ok()?;
-    for line in content.lines().take(30) {
-        if let Some(rest) = line.strip_prefix("VERSION=") {
-            let v = rest
-                .split('#')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .trim_matches('"')
-                .trim_matches('\'');
-            if !v.is_empty() {
-                return Some(v.to_string());
-            }
-        }
-    }
-    None
+    read_shim_version_from_file(shim)
 }
 
 fn find_cli_binary(exec_env: &HostExecEnv, path_env: &str, cli: &str) -> Option<PathBuf> {
@@ -2564,11 +2834,30 @@ fn find_on_path(path_env: &str, name: &str) -> Option<PathBuf> {
 
 fn find_all_on_path(path_env: &str, name: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    for dir in path_env.split(':').filter(|s| !s.is_empty()) {
-        let cand = Path::new(dir).join(name);
-        if let Ok(meta) = fs::metadata(&cand) {
-            if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
-                out.push(cand);
+    for dir in std::env::split_paths(path_env) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        #[cfg(windows)]
+        let cands = [
+            dir.join(format!("{name}.exe")),
+            dir.join(format!("{name}.cmd")),
+            dir.join(format!("{name}.bat")),
+            dir.join(name),
+        ];
+        #[cfg(not(windows))]
+        let cands = [dir.join(name)];
+        for cand in cands {
+            if let Ok(meta) = fs::metadata(&cand) {
+                #[cfg(unix)]
+                let is_exec = meta.is_file() && (meta.permissions().mode() & 0o111) != 0;
+                #[cfg(not(unix))]
+                let is_exec = meta.is_file();
+                if is_exec {
+                    out.push(cand);
+                    #[cfg(windows)]
+                    break;
+                }
             }
         }
     }
@@ -2728,7 +3017,7 @@ fn extract_plist_string_value(xml: &str, key: &str) -> Option<String> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -2778,6 +3067,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn doctor_kimi_binary_lookup_respects_prod_dirs_aliases_and_test_isolation() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2802,5 +3092,14 @@ mod tests {
         let isolated_env =
             HostExecEnv::resolve(&path_env, Some(fake_home.to_str().unwrap()), None, false);
         assert_eq!(find_cli_binary(&isolated_env, &path_env, "kimi"), None);
+    }
+
+    #[test]
+    fn jq_install_hint_is_platform_appropriate() {
+        assert!(jq_install_hint_for_os("macos").contains("brew install jq"));
+        assert!(jq_install_hint_for_os("windows").contains("winget install jqlang.jq"));
+        assert!(!jq_install_hint_for_os("windows").contains("brew"));
+        assert!(jq_install_hint_for_os("linux").contains("apt install jq"));
+        assert!(!jq_install_hint_for_os("linux").contains("brew"));
     }
 }

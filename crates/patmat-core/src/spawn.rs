@@ -12,10 +12,12 @@ pub use crate::address::{
     validate_display_name as check_display_name_width,
 };
 
-/// Canonical coding-agent kinds allowed for `patmat spawn` (excludes `dsh` per rulings Q25).
+/// Canonical coding-agent kinds allowed for `patmat spawn` and `start_agent`
+/// (includes formal DeepSeek `dsh` ACP execution per Phase 3 Issue #45).
 pub const SPAWNABLE_KINDS: &[&str] = &[
     "claude",
     "codex",
+    "dsh",
     "gemini",
     "grok",
     "kimi",
@@ -64,19 +66,11 @@ pub fn cli_executable_candidates(kind: &str) -> Vec<&str> {
     }
 }
 
-/// Normalize and validate a `spawn` kind against the allowlist (rulings Q24, Q25).
+/// Normalize and validate a `spawn` / `start_agent` kind against the allowlist (rulings Q24, #45).
 ///
-/// - `dsh` returns `client_unsupported` (exit 12, rulings Q25).
-/// - All other disallowed kinds (shells, arbitrary commands) return `unsupported_kind` (exit 2).
+/// - Allowed coding-agent CLIs (including formal `dsh` via ACP stdio adapter) return their canonical name.
+/// - Disallowed kinds (shells, arbitrary commands) return `unsupported_kind` (exit 2).
 pub fn normalize_spawn_kind(raw: &str) -> Result<&'static str, PatmatError> {
-    if raw.eq_ignore_ascii_case("dsh") {
-        return Err(PatmatError::new(
-            ErrorCode::ClientUnsupported,
-            "Unsupported agent kind: dsh is not enabled for spawning until a verified host adapter is available.",
-        )
-        .with_stage("validation")
-        .with_next_step("Use a supported coding agent CLI (e.g. codex, claude, gemini, grok, kimi, agy)."));
-    }
     let resolved = SPAWN_KIND_ALIASES
         .iter()
         .find(|&&(alias, _)| alias == raw)
@@ -88,7 +82,7 @@ pub fn normalize_spawn_kind(raw: &str) -> Result<&'static str, PatmatError> {
     Err(PatmatError::new(
         ErrorCode::UnsupportedKind,
         format!(
-            "Unsupported agent kind: {raw}. Expected a supported coding agent CLI (e.g. codex, claude, gemini, grok, kimi, agy)."
+            "Unsupported agent kind: {raw}. Expected a supported coding agent CLI (e.g. codex, claude, dsh, gemini, grok, kimi, agy)."
         ),
     )
     .with_stage("validation"))
@@ -205,9 +199,7 @@ mod tests {
             vec!["kimi", "kimi-code", "kimi-cli"]
         );
 
-        let dsh = normalize_spawn_kind("dsh").unwrap_err();
-        assert_eq!(dsh.code, ErrorCode::ClientUnsupported);
-        assert_eq!(dsh.exit_code, 12);
+        assert_eq!(normalize_spawn_kind("dsh").unwrap(), "dsh");
 
         for bad in [
             "sh", "bash", "zsh", "python3", "node", "/bin/sh", "./evil", "kimi-1.2",

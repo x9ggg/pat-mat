@@ -372,11 +372,11 @@ EOF
   local no_jq_bin="$TEST_SANDBOX/no-jq-bin"
   mkdir -p "$no_jq_bin"
   local cmd target
-  for cmd in env bash dirname basename readlink git cat; do
-    target=$(command -v "$cmd")
-    ln -s "$target" "$no_jq_bin/$cmd"
+  for cmd in env sh bash dirname basename readlink git cat rm mkdir sed tr grep awk pwd ls head tail wc cut chmod stat; do
+    target=$(command -v "$cmd" 2>/dev/null || true)
+    [ -n "$target" ] && ln -sf "$target" "$no_jq_bin/$cmd"
   done
-  if PATH="$MOCK_BIN:$no_jq_bin:/bin" command -v jq >/dev/null 2>&1; then
+  if PATH="$MOCK_BIN:$no_jq_bin" command -v jq >/dev/null 2>&1; then
     fail "no-jq-bin PATH unexpectedly resolves jq"
   fi
 
@@ -405,7 +405,7 @@ EOF
   rc=0
   out_nojq=$(
     unset PATMAT_TEST_MODE
-    PATH="$MOCK_BIN:$no_jq_bin:/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATH="$MOCK_BIN:$no_jq_bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
       PATMAT_BIN="" PATMAT_INSTALL_STATE_DIR="$poison_state" \
       "$checkout/scripts/patmat" uninstall --purge-data --dry-run --json
   ) || rc=$?
@@ -457,7 +457,7 @@ EOF
   rc=0
   out_ctrl_nojq=$(
     unset PATMAT_TEST_MODE
-    PATH="$MOCK_BIN:$no_jq_bin:/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATH="$MOCK_BIN:$no_jq_bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
       PATMAT_BIN="" PATMAT_INSTALL_STATE_DIR="$ctrl_state" \
       "$checkout/scripts/patmat" uninstall --purge-data --dry-run --json
   ) || rc=$?
@@ -483,7 +483,7 @@ EOF
   rc=0
   ok_nojq=$(
     unset PATMAT_TEST_MODE
-    PATH="$MOCK_BIN:$no_jq_bin:/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATH="$MOCK_BIN:$no_jq_bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
       PATMAT_BIN="" PATMAT_INSTALL_STATE_DIR="" \
       "$checkout/scripts/patmat" uninstall --purge-data --dry-run --json
   ) || rc=$?
@@ -518,7 +518,7 @@ EOF
   rc=0
   inst_nojq=$(
     unset PATMAT_TEST_MODE
-    PATH="$MOCK_BIN:$no_jq_bin:/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATH="$MOCK_BIN:$no_jq_bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
       PATMAT_BIN="" PATMAT_INSTALL_STATE_DIR="$poison_state" \
       "$checkout/scripts/patmat" install --dry-run --json
   ) || rc=$?

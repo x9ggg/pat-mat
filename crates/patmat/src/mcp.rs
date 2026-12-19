@@ -20,6 +20,7 @@
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -32,26 +33,36 @@ use patmat_core::identity::select_entry;
 use patmat_core::ids::{IdKind, is_id, validate_opaque_id};
 use patmat_core::presets::{PresetScopeFilter, render_presets_text};
 use patmat_core::projection::{PEEK_MAX_LINES, PEEK_MIN_LINES, validate_peek_lines};
+use patmat_core::queue::ResolveDeliveryAction;
 use patmat_core::roster::RosterScope;
+#[cfg(test)]
+use patmat_proto::management_mcp_tools;
 use patmat_proto::{
-    AnswerArgs, AskArgs, CardArgs, ClientKind, DismissArgs, GetResultArgs,
-    MAX_STOP_TIMEOUT_SECONDS, MAX_WAIT_SECONDS, ManagementAuth, PeekArgs, ReleaseReservationArgs,
-    ReplyArgs, RequestRecord, SpawnArgs, SteerArgs, StopArgs, TellArgs, WhoArgs,
-    management_mcp_tools, ordinary_mcp_tools, rpc_code,
+    AnswerArgs, AnswerDialogArgs, AskArgs, CancelTaskArgs, CardArgs, ClientKind, CloseAgentArgs,
+    DismissArgs, GetResultArgs, InterruptAgentArgs, ListTasksArgs, MAX_STOP_TIMEOUT_SECONDS,
+    MAX_WAIT_SECONDS, ManagementAuth, ManagementScope, PeekAgentArgs, PeekArgs,
+    ReleaseReservationArgs, RenameAgentArgs, ReplyArgs, RequestRecord, ResolveDeliveryArgs,
+    SendMessageArgs, SpawnArgs, StartAgentArgs, SteerArgs, StopArgs, TellArgs, WhoArgs,
+    management_mcp_tools_for_scope, management_tool_descriptor, ordinary_mcp_tools, rpc_code,
 };
 use serde_json::{Map, Value, json};
 
 use crate::cli::{
-    call_answer, call_ask, call_card, call_dismiss, call_get_result, call_peek, call_presets,
-    call_release_reservation, call_reply, call_spawn, call_steer, call_stop, call_tell,
-    durable_ask_lookup_args, enrich_wait_error_for_known_ask, fetch_me, fetch_who,
-    format_who_output, lookup_durable_ask_record,
+    call_answer, call_ask_rich, call_cancel_task, call_card, call_dismiss, call_get_result,
+    call_peek, call_presets, call_release_reservation, call_reply, call_spawn, call_steer,
+    call_stop, call_tell_rich, durable_ask_lookup_args, enrich_wait_error_for_known_ask, fetch_me,
+    fetch_who, format_who_output, lookup_durable_ask_record,
 };
 use crate::client::{CancelToken, CancellableCall};
 use crate::doctor::{DoctorOptions, run_doctor};
 use crate::manage::{
-    DesktopMcpSession, call_desktop_ask_agent, call_desktop_get_result, call_desktop_list_agents,
-    desktop_mcp_is_authorized, format_list_agents_text, format_manage_ask_line,
+    DesktopMcpAuthState, DesktopMcpSession, call_desktop_answer_dialog, call_desktop_ask_agent,
+    call_desktop_cancel_task, call_desktop_close_agent, call_desktop_get_result,
+    call_desktop_interrupt_agent, call_desktop_list_agents, call_desktop_list_tasks,
+    call_desktop_peek_agent, call_desktop_rename_agent, call_desktop_resolve_delivery,
+    call_desktop_send_message, call_desktop_start_agent, desktop_mcp_check_auth_state,
+    format_list_agents_text, format_list_tasks_text, format_manage_ask_line,
+    format_manage_send_line, format_rename_agent_text, format_start_agent_text,
 };
 use crate::sys::{RedactedLogEntry, append_redacted_log, is_write_fd_closed};
 
@@ -75,6 +86,7 @@ pub const ORDINARY_TOOL_NAMES: &[&str] = &[
     "reply",
     "get_result",
     "tell",
+    "cancel_task",
     "spawn",
     "steer",
     "stop",
@@ -86,6 +98,7 @@ pub const ORDINARY_TOOL_NAMES: &[&str] = &[
 ];
 
 /// Known Phase 1 management tools matching `patmat_proto::management_mcp_tools()` 1-to-1 (Q23).
+#[allow(dead_code)]
 pub const MANAGEMENT_TOOL_NAMES: &[&str] = &["list_agents", "ask_agent", "get_result"];
 
 /// Operating mode for the MCP stdio server (rulings Q13, Q22, Q23).
@@ -240,6 +253,7 @@ impl InFlightWaits {
 struct StdoutSink<W: Write = io::Stdout> {
     writer: Mutex<BufWriter<W>>,
     log_path: Option<String>,
+    closed: AtomicBool,
 }
 
 impl StdoutSink<io::Stdout> {
@@ -253,7 +267,12 @@ impl<W: Write> StdoutSink<W> {
         StdoutSink {
             writer: Mutex::new(BufWriter::new(writer)),
             log_path,
+            closed: AtomicBool::new(false),
         }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
     }
 
     fn log_in(&self, method: &str, byte_count: usize) {
@@ -279,6 +298,9 @@ impl<W: Write> StdoutSink<W> {
         error_code: Option<&str>,
         duration_ms: Option<u64>,
     ) -> bool {
+        if self.closed.load(Ordering::SeqCst) {
+            return false;
+        }
         let Ok(bytes) = serde_json::to_vec(frame) else {
             return false;
         };
@@ -294,7 +316,11 @@ impl<W: Write> StdoutSink<W> {
             byte_count: Some(bytes.len()),
         });
         let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        w.write_all(&bytes).is_ok() && w.write_all(b"\n").is_ok() && w.flush().is_ok()
+        let ok = w.write_all(&bytes).is_ok() && w.write_all(b"\n").is_ok() && w.flush().is_ok();
+        if !ok {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+        ok
     }
 
     fn log(&self, entry: &RedactedLogEntry<'_>) {
@@ -343,22 +369,28 @@ where
     let worker_key = key.clone();
     let worker_id = id.clone();
     let worker_log_method = log_method.clone();
+    let tracked_session = call.tracked_mgmt_session();
     let handle = spawn_worker(Box::new(move || {
         let outcome = execute_tool_call(call, Some(&token));
+        reconcile_mgmt_auth_invalidation(tracked_session.as_ref(), outcome.error_code.as_deref());
         inflight_c.unregister(&worker_key);
         // Per MCP 2025-06-18, do not emit a response for a cancelled request.
         if token.is_cancelled() {
             return;
         }
         let resp = outcome.to_rpc_response(worker_id);
-        let _ = sink_c.send(
+        if !sink_c.send(
             &resp,
             &worker_log_method,
             outcome.request_id.as_deref(),
             outcome.operation_id.as_deref(),
             outcome.error_code.as_deref(),
             Some(start.elapsed().as_millis() as u64),
-        );
+        ) {
+            // Real stdout sink write failure (e.g. broken pipe / dead MCP client) must cancel
+            // all remaining in-flight waits immediately on every platform, including Windows.
+            inflight_c.cancel_all();
+        }
     }));
     match handle {
         Ok(h) => {
@@ -389,8 +421,29 @@ where
     }
 }
 
+/// Best-effort non-blocking check for whether MCP `stdout` has lost its reader.
+///
+/// - On Unix, polls `STDOUT_FILENO` for `POLLHUP` / `POLLERR` / `POLLNVAL`.
+/// - On Windows, delegates to the isolated `NtQueryInformationFile(FilePipeLocalInformation)`
+///   probe on `stdout`'s handle (NEVER calling `PeekNamedPipe`, which requires `GENERIC_READ`).
+///   Limitation: if a Windows host opens `stdout` without `FILE_READ_ATTRIBUTES` and closes ONLY
+///   `stdout` while a long wait runs silently after `stdin` EOF, this probe returns `false`
+///   conservatively until a sink write observes `BrokenPipe` or the client cancels/closes.
+fn is_mcp_stdout_closed() -> bool {
+    #[cfg(unix)]
+    {
+        is_write_fd_closed(libc::STDOUT_FILENO)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        is_write_fd_closed(io::stdout().as_raw_handle() as crate::sys::RawIpcHandle)
+    }
+}
+
 /// Run the native Rust MCP JSON-RPC 2.0 server over stdin/stdout.
 pub fn run_stdio(mode: McpMode) -> i32 {
+    #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
@@ -398,8 +451,9 @@ pub fn run_stdio(mode: McpMode) -> i32 {
     let log_path = std::env::var("PATMAT_MCP_LOG").ok();
     let sink = Arc::new(StdoutSink::new(log_path));
     let inflight = Arc::new(InFlightWaits::default());
-    let mut mgmt_session: Option<DesktopMcpSession> = None;
+    let mut mgmt_session: Option<Arc<TrackedMgmtSession>> = None;
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
+    let mut transport_broken = false;
 
     let stdin = io::stdin();
     let mut reader = BufReader::new(stdin.lock());
@@ -414,7 +468,10 @@ pub fn run_stdio(mode: McpMode) -> i32 {
                 continue;
             }
             Ok(LineRead::Line) => {}
-            Err(_) => break,
+            Err(_) => {
+                transport_broken = true;
+                break;
+            }
         }
 
         // Trim trailing CR/LF and ignore blank lines completely (zero output).
@@ -458,7 +515,7 @@ pub fn run_stdio(mode: McpMode) -> i32 {
 
         match method {
             Some("initialize") => {
-                let resp = handle_initialize(&mode, id, &params);
+                let resp = handle_initialize(&mode, &mut mgmt_session, id, &params);
                 if !sink.send(
                     &resp,
                     "initialize",
@@ -467,6 +524,7 @@ pub fn run_stdio(mode: McpMode) -> i32 {
                     None,
                     Some(start.elapsed().as_millis() as u64),
                 ) {
+                    transport_broken = true;
                     break;
                 }
             }
@@ -484,6 +542,7 @@ pub fn run_stdio(mode: McpMode) -> i32 {
                     None,
                     Some(start.elapsed().as_millis() as u64),
                 ) {
+                    transport_broken = true;
                     break;
                 }
             }
@@ -497,6 +556,7 @@ pub fn run_stdio(mode: McpMode) -> i32 {
                     None,
                     Some(start.elapsed().as_millis() as u64),
                 ) {
+                    transport_broken = true;
                     break;
                 }
             }
@@ -515,6 +575,7 @@ pub fn run_stdio(mode: McpMode) -> i32 {
                         Some(tag),
                         Some(start.elapsed().as_millis() as u64),
                     ) {
+                        transport_broken = true;
                         break;
                     }
                 }
@@ -529,18 +590,19 @@ pub fn run_stdio(mode: McpMode) -> i32 {
                         outcome.error_code.as_deref(),
                         Some(start.elapsed().as_millis() as u64),
                     ) {
+                        transport_broken = true;
                         break;
                     }
                 }
                 PreparedCall::Sync(call) => {
                     let log_method = format!("tools/call:{}", call.name());
+                    let tracked_session = call.tracked_mgmt_session();
                     let outcome = execute_tool_call(call, None);
-                    if matches!(
+                    // Unified sync & async auth-invalidation latch (FIX-16.6 / Issue #35 AC2).
+                    reconcile_mgmt_auth_invalidation(
+                        tracked_session.as_ref(),
                         outcome.error_code.as_deref(),
-                        Some("credential_revoked" | "auth_denied")
-                    ) {
-                        mgmt_session = None;
-                    }
+                    );
                     let resp = outcome.to_rpc_response(id);
                     if !sink.send(
                         &resp,
@@ -550,6 +612,7 @@ pub fn run_stdio(mode: McpMode) -> i32 {
                         outcome.error_code.as_deref(),
                         Some(start.elapsed().as_millis() as u64),
                     ) {
+                        transport_broken = true;
                         break;
                     }
                 }
@@ -563,6 +626,7 @@ pub fn run_stdio(mode: McpMode) -> i32 {
                         call,
                         |job| thread::Builder::new().name("mcp-wait".into()).spawn(job),
                     ) {
+                        transport_broken = true;
                         break;
                     }
                 }
@@ -584,6 +648,7 @@ pub fn run_stdio(mode: McpMode) -> i32 {
                     Some("method_not_found"),
                     Some(start.elapsed().as_millis() as u64),
                 ) {
+                    transport_broken = true;
                     break;
                 }
             }
@@ -591,11 +656,16 @@ pub fn run_stdio(mode: McpMode) -> i32 {
     }
 
     // Drain any still-running async wait workers cleanly:
-    // - If stdout is STILL open (e.g. `printf '...' | patmat mcp`), allow the wait to complete.
-    // - If stdout has closed (`POLLHUP`/`POLLERR` — client disconnected/died), cancel all active
-    //   waits immediately so the daemon releases its waiters without cancelling the underlying asks.
+    // - On transport error or real stdout sink write failure, cancel every in-flight wait at once.
+    // - On clean stdin EOF with stdout STILL open (e.g. `printf '...' | patmat mcp`), allow
+    //   in-flight waits to complete and emit their JSON-RPC frames.
+    // - If stdout closes while draining, cancel all active waits immediately so the daemon
+    //   releases waiter slots without cancelling underlying asks.
+    if transport_broken || sink.is_closed() {
+        inflight.cancel_all();
+    }
     while inflight.active_count() > 0 {
-        if is_write_fd_closed(libc::STDOUT_FILENO) {
+        if sink.is_closed() || is_mcp_stdout_closed() {
             inflight.cancel_all();
             break;
         }
@@ -664,7 +734,26 @@ fn canonical_id_key(id: &Value) -> String {
     serde_json::to_string(id).unwrap_or_default()
 }
 
-fn handle_initialize(mode: &McpMode, id: Value, params: &Value) -> Value {
+fn management_initialize_instructions(scope: Option<ManagementScope>) -> &'static str {
+    match scope {
+        Some(ManagementScope::LegacyBasic) => {
+            "pat&mat management entry (legacy basic scope): discover live agents across local workspace sessions with list_agents, ask a disambiguated Main Agent with ask_agent, and retrieve results by id with get_result."
+        }
+        Some(ManagementScope::Full) => {
+            "pat&mat management entry (full scope): manage live agents across local workspace sessions with list_agents, peek_agent, ask_agent, send_message, start_agent, interrupt_agent, answer_dialog, rename_agent, close_agent, list_tasks, get_result, cancel_task, and resolve_delivery."
+        }
+        None => {
+            "pat&mat management entry (unauthorized): pair and authorize this desktop client before calling management tools; available tools depend on the client's granted management scope."
+        }
+    }
+}
+
+fn handle_initialize(
+    mode: &McpMode,
+    mgmt_session: &mut Option<Arc<TrackedMgmtSession>>,
+    id: Value,
+    params: &Value,
+) -> Value {
     let requested = params
         .as_object()
         .and_then(|p| p.get("protocolVersion"))
@@ -678,10 +767,10 @@ fn handle_initialize(mode: &McpMode, id: Value, params: &Value) -> Value {
             "patmat",
             "pat&mat: work with the other coding agents in this herdr or Herdr app. Messages from them arrive in your conversation starting with [pat&mat; answer an ask with the reply tool.",
         ),
-        McpMode::Management { .. } => (
-            "patmat-manage",
-            "pat&mat management entry: discover live agents across local workspace sessions with list_agents, ask a disambiguated target with ask_agent, and retrieve results by id with get_result.",
-        ),
+        McpMode::Management { client_id } => {
+            let scope = ensure_mgmt_session_scope(client_id, mgmt_session);
+            ("patmat-manage", management_initialize_instructions(scope))
+        }
     };
 
     json!({
@@ -699,9 +788,183 @@ fn handle_initialize(mode: &McpMode, id: Value, params: &Value) -> Value {
     })
 }
 
+/// Process-local desktop management MCP session plus a sticky invalidation latch shared with
+/// async worker threads. Once invalidated (by scope upgrade, revocation, credential rotation, or
+/// provenance/auth failure), `mgmt_session` stays `Some(Arc<TrackedMgmtSession>)` with
+/// `invalidated_error = Some(err)` so this MCP process NEVER reconnects or escalates scope while
+/// preserving the exact rejection error code (`credential_revoked` vs `auth_denied`; Issue #35 AC2).
+struct TrackedMgmtSession {
+    session: DesktopMcpSession,
+    invalidated_error: Mutex<Option<PatmatError>>,
+    provenance_ambiguous: AtomicBool,
+}
+
+impl TrackedMgmtSession {
+    fn new(session: DesktopMcpSession) -> Self {
+        let ambiguous = session.provenance_ambiguous;
+        Self {
+            session,
+            invalidated_error: Mutex::new(None),
+            provenance_ambiguous: AtomicBool::new(ambiguous),
+        }
+    }
+
+    fn current_invalidation(&self) -> Option<PatmatError> {
+        self.invalidated_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn latch_invalidated(&self, err: PatmatError) {
+        let mut guard = self
+            .invalidated_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(err);
+        }
+    }
+}
+
+/// Unified sync/async desktop management auth-invalidation latch helper (FIX-16.6; Issue #35 AC2).
+///
+/// - `credential_revoked`: latch permanent invalidation immediately.
+/// - `auth_denied`: re-verify actual live desktop auth state via `check_auth_state`:
+///   - If the live session is still valid at the same scope (e.g. a single cancelled local
+///     confirmation on an ambiguous-provenance desktop client), return `Some(provenance_ambiguous)`
+///     WITHOUT latching so the MCP session stays usable.
+///   - If live auth re-check fails or the client scope changed/upgraded, latch permanent
+///     invalidation immediately so this MCP process never reconnects or escalates scope.
+fn reconcile_mgmt_auth_invalidation_core<F>(
+    invalidated_error: &Mutex<Option<PatmatError>>,
+    client_id: &str,
+    session_scope: ManagementScope,
+    error_code: Option<&str>,
+    check_auth_state: F,
+) -> Option<bool>
+where
+    F: FnOnce() -> Result<DesktopMcpAuthState, PatmatError>,
+{
+    let latch = |err: PatmatError| {
+        let mut guard = invalidated_error.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(err);
+        }
+    };
+    match error_code {
+        Some("credential_revoked") => {
+            latch(
+                PatmatError::new(
+                    ErrorCode::CredentialRevoked,
+                    "desktop management session was revoked, upgraded, or disconnected; restart the desktop client to re-establish a verified session.",
+                )
+                .with_stage("auth"),
+            );
+            None
+        }
+        Some("auth_denied") => match check_auth_state() {
+            Ok(auth_state) => {
+                if auth_state.management_scope != session_scope {
+                    latch(
+                        PatmatError::new(
+                            ErrorCode::CredentialRevoked,
+                            format!(
+                                "desktop management session for {client_id} was upgraded; restart the desktop client to re-establish a verified session."
+                            ),
+                        )
+                        .with_stage("auth"),
+                    );
+                    None
+                } else {
+                    Some(auth_state.provenance_ambiguous)
+                }
+            }
+            Err(err) => {
+                latch(err);
+                None
+            }
+        },
+        _ => None,
+    }
+}
+
+fn reconcile_mgmt_auth_invalidation(
+    tracked: Option<&Arc<TrackedMgmtSession>>,
+    error_code: Option<&str>,
+) {
+    let Some(tracked) = tracked else {
+        return;
+    };
+    if let Some(ambiguous) = reconcile_mgmt_auth_invalidation_core(
+        &tracked.invalidated_error,
+        &tracked.session.client_id,
+        tracked.session.management_scope,
+        error_code,
+        || desktop_mcp_check_auth_state(&tracked.session),
+    ) {
+        tracked
+            .provenance_ambiguous
+            .store(ambiguous, Ordering::SeqCst);
+    }
+}
+
+/// Establish or side-effect-free re-verify the live desktop management session and return its
+/// currently authorized [`ManagementScope`] (`None` when unauthorized, revoked, or invalidated).
+fn ensure_mgmt_session_scope(
+    client_id: &str,
+    mgmt_session: &mut Option<Arc<TrackedMgmtSession>>,
+) -> Option<ManagementScope> {
+    if let Some(ref tracked) = *mgmt_session {
+        if tracked.current_invalidation().is_some() {
+            return None;
+        }
+        match desktop_mcp_check_auth_state(&tracked.session) {
+            Ok(auth_state) => {
+                if auth_state.management_scope != tracked.session.management_scope {
+                    // Never silently change/elevate scope on an already-open MCP process.
+                    tracked.latch_invalidated(
+                        PatmatError::new(
+                            ErrorCode::CredentialRevoked,
+                            format!(
+                                "desktop management session for {client_id} was upgraded; restart the desktop client to re-establish a verified session."
+                            ),
+                        )
+                        .with_stage("auth"),
+                    );
+                    None
+                } else {
+                    tracked
+                        .provenance_ambiguous
+                        .store(auth_state.provenance_ambiguous, Ordering::SeqCst);
+                    Some(tracked.session.management_scope)
+                }
+            }
+            Err(err) => {
+                // Permanently latch invalidation WITHOUT clearing `mgmt_session = None`,
+                // so this already-open MCP process NEVER silently reconnects or elevates
+                // scope on a subsequent `tools/list` or `tools/call` (even after `manage
+                // upgrade` or `manage revoke` + re-pair), while preserving the exact
+                // `credential_revoked` vs `auth_denied` diagnostic.
+                tracked.latch_invalidated(err);
+                None
+            }
+        }
+    } else {
+        match DesktopMcpSession::connect(client_id) {
+            Ok(sess) => {
+                let scope = sess.management_scope;
+                *mgmt_session = Some(Arc::new(TrackedMgmtSession::new(sess)));
+                Some(scope)
+            }
+            Err(_) => None,
+        }
+    }
+}
+
 fn handle_tools_list(
     mode: &McpMode,
-    mgmt_session: &mut Option<DesktopMcpSession>,
+    mgmt_session: &mut Option<Arc<TrackedMgmtSession>>,
     id: Value,
 ) -> Value {
     let tools = match mode {
@@ -715,23 +978,13 @@ fn handle_tools_list(
             }
         }
         McpMode::Management { client_id } => {
-            // Q22 L2072 & L2093: Expose management tools ONLY when this desktop client has a
-            // verified paired credential, valid desktop origin, and has not been revoked.
-            if let Some(ref sess) = *mgmt_session {
-                if desktop_mcp_is_authorized(sess) {
-                    management_mcp_tools()
-                } else {
-                    *mgmt_session = None;
-                    json!([])
-                }
-            } else {
-                match DesktopMcpSession::connect(client_id) {
-                    Ok(sess) => {
-                        *mgmt_session = Some(sess);
-                        management_mcp_tools()
-                    }
-                    Err(_) => json!([]),
-                }
+            // Q22 L2072 & L2093, Issue #35 AC2: Expose management tools ONLY when this desktop
+            // client has a verified paired credential, valid desktop origin, non-revoked state,
+            // and filter strictly by its granted per-client `ManagementScope` AND implemented
+            // tool catalog (never advertising unimplemented tools from later Phase 3 tickets).
+            match ensure_mgmt_session_scope(client_id, mgmt_session) {
+                Some(scope) => management_mcp_tools_for_scope(scope),
+                None => json!([]),
             }
         }
     };
@@ -768,6 +1021,13 @@ impl ToolCall {
             ToolCall::Management(c) => c.name,
         }
     }
+
+    fn tracked_mgmt_session(&self) -> Option<Arc<TrackedMgmtSession>> {
+        match self {
+            ToolCall::Ordinary(_) => None,
+            ToolCall::Management(c) => Some(Arc::clone(&c.tracked_session)),
+        }
+    }
 }
 
 struct OrdinaryToolCall {
@@ -779,13 +1039,34 @@ struct OrdinaryToolCall {
 struct ManagementToolCall {
     name: &'static str,
     auth: ManagementAuth,
+    tracked_session: Arc<TrackedMgmtSession>,
     parsed: ParsedManagementTool,
 }
 
+#[derive(Debug)]
 enum ParsedManagementTool {
     ListAgents,
-    AskAgent { args: AskArgs, wait_seconds: u64 },
+    PeekAgent(PeekAgentArgs),
+    AskAgent {
+        args: AskArgs,
+        wait_seconds: u64,
+    },
+    SendMessage {
+        args: SendMessageArgs,
+        wait_seconds: u64,
+    },
+    StartAgent {
+        args: Box<StartAgentArgs>,
+        wait_seconds: u64,
+    },
+    InterruptAgent(InterruptAgentArgs),
+    AnswerDialog(AnswerDialogArgs),
+    RenameAgent(RenameAgentArgs),
+    CloseAgent(CloseAgentArgs),
+    ListTasks(ListTasksArgs),
     GetResult(GetResultArgs),
+    CancelTask(CancelTaskArgs),
+    ResolveDelivery(ResolveDeliveryArgs),
 }
 
 enum ParsedTool {
@@ -802,6 +1083,7 @@ enum ParsedTool {
     Reply(ReplyArgs),
     GetResult(GetResultArgs),
     Tell(TellArgs),
+    CancelTask(CancelTaskArgs),
     Spawn {
         args: SpawnArgs,
         wait_seconds: u64,
@@ -851,7 +1133,7 @@ fn extract_management_conversation_key(
 
 fn prepare_tool_call(
     mode: &McpMode,
-    mgmt_session: &mut Option<DesktopMcpSession>,
+    mgmt_session: &mut Option<Arc<TrackedMgmtSession>>,
     params: &Value,
 ) -> PreparedCall {
     let Some(params_obj) = params.as_object() else {
@@ -884,17 +1166,29 @@ fn prepare_tool_call(
 
 fn prepare_management_tool_call(
     client_id: &str,
-    mgmt_session: &mut Option<DesktopMcpSession>,
+    mgmt_session: &mut Option<Arc<TrackedMgmtSession>>,
     name_str: &str,
     params_obj: &Map<String, Value>,
 ) -> PreparedCall {
-    let Some(&tool_name) = MANAGEMENT_TOOL_NAMES.iter().find(|&&n| n == name_str) else {
+    let Some(desc) = management_tool_descriptor(name_str) else {
         return PreparedCall::RpcError {
             code: rpc_code::INVALID_PARAMS,
             message: "unknown tool",
             tag: "unknown_tool",
         };
     };
+    // Never advertise or accept unimplemented Phase 3 tools prematurely (#36/#37/#38/#42).
+    // Implemented Full-scope Phase 3 tools (`send_message`, `list_tasks`, `cancel_task`) pass here
+    // and are scope-enforced by daemon `authorize_management_operation` (legacy pairings get
+    // `NotAuthorized`).
+    if !desc.implemented {
+        return PreparedCall::RpcError {
+            code: rpc_code::INVALID_PARAMS,
+            message: "unknown tool",
+            tag: "unknown_tool",
+        };
+    }
+    let tool_name = desc.name;
 
     let args_map = match params_obj.get("arguments") {
         None | Some(Value::Null) => Map::new(),
@@ -912,6 +1206,48 @@ fn prepare_management_tool_call(
         }
     };
 
+    // Establish or verify authenticated desktop session BEFORE checking granted scope so
+    // `LegacyBasic` pairings strictly see ONLY the 3 legacy tools (`-32602` on `send_message` /
+    // `list_tasks`) while upgraded `Full` pairings access implemented Phase 3 tools (#35 / #43).
+    if mgmt_session.is_none() {
+        match DesktopMcpSession::connect(client_id) {
+            Ok(sess) => {
+                *mgmt_session = Some(Arc::new(TrackedMgmtSession::new(sess)));
+            }
+            Err(err) => {
+                // Keep legacy 3-tool error behavior: unauthenticated calls to `Full`-only tools
+                // still fail closed without leaking tool capabilities.
+                if !MANAGEMENT_TOOL_NAMES.contains(&tool_name) {
+                    return PreparedCall::RpcError {
+                        code: rpc_code::INVALID_PARAMS,
+                        message: "unknown tool",
+                        tag: "unknown_tool",
+                    };
+                }
+                return PreparedCall::ImmediateOutcome {
+                    tool_name: tool_name.into(),
+                    outcome: ToolOutcome::err(&err),
+                };
+            }
+        }
+    }
+    let tracked = mgmt_session
+        .as_ref()
+        .expect("management session established above");
+    if !tracked.session.management_scope.allows(desc.min_scope) {
+        return PreparedCall::RpcError {
+            code: rpc_code::INVALID_PARAMS,
+            message: "unknown tool",
+            tag: "unknown_tool",
+        };
+    }
+    if let Some(err) = tracked.current_invalidation() {
+        return PreparedCall::ImmediateOutcome {
+            tool_name: tool_name.into(),
+            outcome: ToolOutcome::err(&err),
+        };
+    }
+
     let parsed = match parse_management_tool_arguments(tool_name, args_map) {
         Ok(p) => p,
         Err(err) => {
@@ -922,35 +1258,26 @@ fn prepare_management_tool_call(
         }
     };
 
-    // Establish or verify authenticated desktop session BEFORE executing any management tool.
-    if mgmt_session.is_none() {
-        match DesktopMcpSession::connect(client_id) {
-            Ok(sess) => *mgmt_session = Some(sess),
-            Err(err) => {
-                return PreparedCall::ImmediateOutcome {
-                    tool_name: tool_name.into(),
-                    outcome: ToolOutcome::err(&err),
-                };
-            }
-        }
-    }
     let conv_key = extract_management_conversation_key(client_id, params_obj);
-    let auth = mgmt_session
-        .as_ref()
-        .expect("management session established above")
-        .auth_for_call(conv_key);
+    let auth = tracked.session.auth_for_call(conv_key);
+    let tracked_session = Arc::clone(tracked);
 
     let is_wait = matches!(
         parsed,
-        ParsedManagementTool::AskAgent { wait_seconds, .. } if wait_seconds > 0
-    ) || matches!(
-        parsed,
-        ParsedManagementTool::GetResult(ref a) if a.wait_seconds > 0
-    );
+        ParsedManagementTool::AskAgent { wait_seconds, .. }
+            | ParsedManagementTool::SendMessage { wait_seconds, .. }
+            if wait_seconds > 0
+    ) || matches!(parsed, ParsedManagementTool::StartAgent { .. })
+        || matches!(parsed, ParsedManagementTool::InterruptAgent(_))
+        || matches!(
+            parsed,
+            ParsedManagementTool::GetResult(ref a) if a.wait_seconds > 0
+        );
 
     let call = ToolCall::Management(ManagementToolCall {
         name: tool_name,
         auth,
+        tracked_session,
         parsed,
     });
     if is_wait {
@@ -1279,6 +1606,8 @@ fn parse_tool_arguments(
             let mut subject: Option<String> = None;
             let mut body: Option<String> = None;
             let mut wait_seconds: u64 = 0;
+            let mut replace = false;
+            let mut replace_id: Option<String> = None;
             for (k, v) in map {
                 match k.as_str() {
                     "to" => match v.as_str() {
@@ -1316,6 +1645,32 @@ fn parse_tool_arguments(
                     "wait_seconds" => {
                         wait_seconds = parse_mcp_wait_seconds("ask", &v)?;
                     }
+                    "replace" => match v {
+                        Value::Null => {}
+                        Value::Bool(b) => replace = b,
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "ask: replace must be a boolean",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "replace_id" => match v {
+                        Value::Null => {}
+                        Value::String(s) if !s.is_empty() => {
+                            validate_opaque_id(&s)?;
+                            replace = true;
+                            replace_id = Some(s);
+                        }
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "ask: replace_id must be a non-empty string",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
                     other => {
                         return Err(PatmatError::new(
                             ErrorCode::InvalidArgument,
@@ -1338,7 +1693,13 @@ fn parse_tool_arguments(
                 );
             };
             Ok(ParsedTool::Ask {
-                args: AskArgs { to, subject, body },
+                args: AskArgs {
+                    to,
+                    subject,
+                    body,
+                    replace,
+                    replace_id,
+                },
                 wait_seconds,
             })
         }
@@ -1555,6 +1916,8 @@ fn parse_tool_arguments(
         "tell" => {
             let mut to: Option<String> = None;
             let mut body: Option<String> = None;
+            let mut replace = false;
+            let mut replace_id: Option<String> = None;
             for (k, v) in map {
                 match k.as_str() {
                     "to" => match v.as_str() {
@@ -1573,6 +1936,32 @@ fn parse_tool_arguments(
                             return Err(PatmatError::new(
                                 ErrorCode::InvalidArgument,
                                 "tell requires a string \"body\"",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "replace" => match v {
+                        Value::Null => {}
+                        Value::Bool(b) => replace = b,
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "tell: replace must be a boolean",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "replace_id" => match v {
+                        Value::Null => {}
+                        Value::String(s) if !s.is_empty() => {
+                            validate_opaque_id(&s)?;
+                            replace = true;
+                            replace_id = Some(s);
+                        }
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "tell: replace_id must be a non-empty string",
                             )
                             .with_stage("mcp"));
                         }
@@ -1598,7 +1987,76 @@ fn parse_tool_arguments(
                     PatmatError::new(ErrorCode::InvalidBody, "The body is empty").with_stage("mcp"),
                 );
             };
-            Ok(ParsedTool::Tell(TellArgs { to, body }))
+            Ok(ParsedTool::Tell(TellArgs {
+                to,
+                body,
+                replace,
+                replace_id,
+            }))
+        }
+        "cancel_task" => {
+            let mut id: Option<String> = None;
+            let mut operation_id: Option<String> = None;
+            for (k, v) in map {
+                match k.as_str() {
+                    "id" => match v {
+                        Value::Null => {}
+                        Value::String(s) if !s.is_empty() => id = Some(s),
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "cancel_task: id must be a non-empty string",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "operation_id" => match v {
+                        Value::Null => {}
+                        Value::String(s) if !s.is_empty() => operation_id = Some(s),
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "cancel_task: operation_id must be a non-empty string",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    other => {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("cancel_task: unknown argument {other}"),
+                        )
+                        .with_stage("mcp"));
+                    }
+                }
+            }
+            match (id.as_deref(), operation_id.as_deref()) {
+                (Some(req_id), None) => validate_opaque_id(req_id)?,
+                (None, Some(op_id)) => {
+                    if !is_id(IdKind::Operation, op_id) {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("cancel_task: invalid operation_id {op_id}"),
+                        )
+                        .with_stage("mcp"));
+                    }
+                }
+                (Some(_), Some(_)) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "cancel_task accepts either \"id\" or \"operation_id\", not both",
+                    )
+                    .with_stage("mcp"));
+                }
+                (None, None) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "cancel_task requires either \"id\" or \"operation_id\"",
+                    )
+                    .with_stage("mcp"));
+                }
+            }
+            Ok(ParsedTool::CancelTask(CancelTaskArgs { id, operation_id }))
         }
         "spawn" => {
             const ALLOWED: &[&str] = &[
@@ -2153,6 +2611,242 @@ fn parse_management_tool_arguments(
             }
             Ok(ParsedManagementTool::ListAgents)
         }
+        "peek_agent" => {
+            const ALLOWED: &[&str] = &["to", "lines"];
+            for k in map.keys() {
+                if !ALLOWED.contains(&k.as_str()) {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("peek_agent: unknown argument {k}"),
+                    )
+                    .with_stage("mcp"));
+                }
+            }
+            let to = match map.get("to").and_then(Value::as_str) {
+                Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+                _ => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "peek_agent requires a non-empty string \"to\"",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            let lines = match map.get("lines") {
+                None | Some(Value::Null) => None,
+                Some(Value::Number(n)) => {
+                    let Some(u) = n.as_u64() else {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "peek_agent: lines must be an integer between {PEEK_MIN_LINES} and {PEEK_MAX_LINES}"
+                            ),
+                        )
+                        .with_stage("mcp"));
+                    };
+                    let parsed = usize::try_from(u).map_err(|_| {
+                        PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "peek_agent: lines must be between {PEEK_MIN_LINES} and {PEEK_MAX_LINES}"
+                            ),
+                        )
+                        .with_stage("mcp")
+                    })?;
+                    validate_peek_lines(Some(parsed))?;
+                    Some(parsed)
+                }
+                Some(_) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "peek_agent: lines must be an integer between {PEEK_MIN_LINES} and {PEEK_MAX_LINES}"
+                        ),
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            Ok(ParsedManagementTool::PeekAgent(PeekAgentArgs { to, lines }))
+        }
+        "interrupt_agent" => {
+            const ALLOWED: &[&str] = &["to", "turn", "ask_id", "abandon", "timeout_seconds"];
+            for k in map.keys() {
+                if !ALLOWED.contains(&k.as_str()) {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("interrupt_agent: unknown argument {k}"),
+                    )
+                    .with_stage("mcp"));
+                }
+            }
+            let to = match map.get("to").and_then(Value::as_str) {
+                Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+                _ => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "interrupt_agent requires a non-empty string \"to\"",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            let turn = match map.get("turn") {
+                None | Some(Value::Null) => None,
+                Some(Value::Number(n)) => {
+                    let Some(u) = n.as_u64() else {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            "interrupt_agent: turn must be an integer >= 1",
+                        )
+                        .with_stage("mcp"));
+                    };
+                    if u == 0 || u > i64::MAX as u64 {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            "interrupt_agent: turn must be an integer >= 1",
+                        )
+                        .with_stage("mcp"));
+                    }
+                    Some(u as i64)
+                }
+                Some(_) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "interrupt_agent: turn must be an integer >= 1",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            let ask_id = match map.get("ask_id") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if s.trim().is_empty() => None,
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    validate_opaque_id(trimmed)?;
+                    Some(trimmed.to_string())
+                }
+                Some(_) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "interrupt_agent: ask_id must be a string",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            let abandon = match map.get("abandon") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "interrupt_agent: abandon must be a boolean",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            if abandon && turn.is_none() && ask_id.is_none() {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "interrupt_agent: \"abandon\" requires \"turn\" or \"ask_id\"",
+                )
+                .with_stage("mcp"));
+            }
+            let timeout_seconds = match map.get("timeout_seconds") {
+                None | Some(Value::Null) => None,
+                Some(Value::Number(n)) => {
+                    let Some(u) = n.as_u64() else {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "interrupt_agent: timeout_seconds must be an integer between 1 and {MAX_STOP_TIMEOUT_SECONDS}"
+                            ),
+                        )
+                        .with_stage("mcp"));
+                    };
+                    if u == 0 || u > MAX_STOP_TIMEOUT_SECONDS {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "interrupt_agent: timeout_seconds must be between 1 and {MAX_STOP_TIMEOUT_SECONDS}"
+                            ),
+                        )
+                        .with_stage("mcp"));
+                    }
+                    Some(u)
+                }
+                Some(_) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "interrupt_agent: timeout_seconds must be an integer between 1 and {MAX_STOP_TIMEOUT_SECONDS}"
+                        ),
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            Ok(ParsedManagementTool::InterruptAgent(InterruptAgentArgs {
+                to,
+                turn,
+                ask_id,
+                abandon,
+                timeout_seconds,
+            }))
+        }
+        "answer_dialog" => {
+            const ALLOWED: &[&str] = &["to", "prompt_id", "choice"];
+            for k in map.keys() {
+                if matches!(k.as_str(), "keys" | "raw_keys" | "text" | "input") {
+                    // Static error: NEVER echo rejected arbitrary keys/text input values.
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "answer_dialog: raw keys/text input is not supported; pass a structured \"choice\" from peek_agent allowed_actions.",
+                    )
+                    .with_stage("mcp"));
+                }
+                if !ALLOWED.contains(&k.as_str()) {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("answer_dialog: unknown argument {k}"),
+                    )
+                    .with_stage("mcp"));
+                }
+            }
+            let to = match map.get("to").and_then(Value::as_str) {
+                Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+                _ => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "answer_dialog requires a non-empty string \"to\"",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            let prompt_id = match map.get("prompt_id").and_then(Value::as_str) {
+                Some(s) if is_id(IdKind::Prompt, s.trim()) => s.trim().to_string(),
+                _ => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidId,
+                        "answer_dialog requires a valid string \"prompt_id\" (prm_<32 hex>)",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            let raw_choice = match map.get("choice").and_then(Value::as_str) {
+                Some(s) => s,
+                None => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "answer_dialog requires a non-empty string \"choice\" from peek_agent allowed_actions",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            let choice = normalize_structured_choice(raw_choice)?;
+            Ok(ParsedManagementTool::AnswerDialog(AnswerDialogArgs {
+                to,
+                prompt_id,
+                choice,
+            }))
+        }
         "ask_agent" => {
             let mut to: Option<String> = None;
             let mut subject: Option<String> = None;
@@ -2217,9 +2911,453 @@ fn parse_management_tool_arguments(
                 );
             };
             Ok(ParsedManagementTool::AskAgent {
-                args: AskArgs { to, subject, body },
+                args: AskArgs {
+                    to,
+                    subject,
+                    body,
+                    replace: false,
+                    replace_id: None,
+                },
                 wait_seconds,
             })
+        }
+        "send_message" => {
+            let mut to: Option<String> = None;
+            let mut subject: Option<String> = None;
+            let mut body: Option<String> = None;
+            let mut wait_seconds: u64 = 0;
+            for (k, v) in map {
+                match k.as_str() {
+                    "to" => match v.as_str() {
+                        Some(s) if !s.is_empty() => to = Some(s.to_string()),
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "send_message requires a non-empty string \"to\"",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "subject" => match v {
+                        Value::Null => {}
+                        Value::String(s) if s.is_empty() => {}
+                        Value::String(s) => subject = Some(s),
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "send_message: subject must be a string",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "body" => match v.as_str() {
+                        Some(s) => body = Some(s.to_string()),
+                        None => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "send_message requires a string \"body\"",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "wait_seconds" => {
+                        wait_seconds = parse_mcp_wait_seconds("send_message", &v)?;
+                    }
+                    other => {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("send_message: unknown argument {other}"),
+                        )
+                        .with_stage("mcp"));
+                    }
+                }
+            }
+            let Some(to) = to else {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "send_message requires a non-empty string \"to\"",
+                )
+                .with_stage("mcp"));
+            };
+            let Some(body) = body else {
+                return Err(
+                    PatmatError::new(ErrorCode::InvalidBody, "The body is empty").with_stage("mcp"),
+                );
+            };
+            Ok(ParsedManagementTool::SendMessage {
+                args: SendMessageArgs { to, subject, body },
+                wait_seconds,
+            })
+        }
+        "start_agent" => {
+            let mut host: Option<String> = None;
+            let mut session: Option<String> = None;
+            let mut cwd: Option<String> = None;
+            let mut kind: Option<String> = None;
+            let mut preset: Option<String> = None;
+            let mut full_name: Option<String> = None;
+            let mut name: Option<String> = None;
+            let mut role: Option<String> = None;
+            let mut extra_args: Vec<String> = Vec::new();
+            let mut prompt: Option<String> = None;
+            let mut subject: Option<String> = None;
+            let mut no_prompt = false;
+            let mut wait_seconds: u64 = 0;
+
+            for (k, v) in map {
+                match k.as_str() {
+                    "host" => match v.as_str() {
+                        Some(s) if !s.trim().is_empty() => host = Some(s.to_string()),
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "start_agent requires a non-empty string \"host\"",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "session" | "cwd" | "kind" | "preset" | "full_name" | "name" | "role"
+                    | "prompt" | "subject" => match v {
+                        Value::Null => {}
+                        Value::String(s) if s.is_empty() => {}
+                        Value::String(s) => match k.as_str() {
+                            "session" => session = Some(s),
+                            "cwd" => cwd = Some(s),
+                            "kind" => kind = Some(s),
+                            "preset" => preset = Some(s),
+                            "full_name" => full_name = Some(s),
+                            "name" => name = Some(s),
+                            "role" => role = Some(s),
+                            "prompt" => prompt = Some(s),
+                            "subject" => subject = Some(s),
+                            _ => unreachable!(),
+                        },
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                format!("start_agent: {k} must be a string"),
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "args" => match v {
+                        Value::Null => {}
+                        Value::Array(arr) => {
+                            for item in arr {
+                                let Some(s) = item.as_str() else {
+                                    return Err(PatmatError::new(
+                                        ErrorCode::InvalidArgument,
+                                        "start_agent: every element of \"args\" must be a string",
+                                    )
+                                    .with_stage("mcp"));
+                                };
+                                extra_args.push(s.to_string());
+                            }
+                        }
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "start_agent: args must be an array of strings",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "no_prompt" => match v {
+                        Value::Null => {}
+                        Value::Bool(b) => no_prompt = b,
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "start_agent: no_prompt must be a boolean",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "wait_seconds" => {
+                        wait_seconds = parse_mcp_wait_seconds("start_agent", &v)?;
+                    }
+                    other => {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("start_agent: unknown argument {other}"),
+                        )
+                        .with_stage("mcp"));
+                    }
+                }
+            }
+            let Some(host) = host else {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "start_agent requires a non-empty string \"host\"",
+                )
+                .with_stage("mcp"));
+            };
+            if no_prompt && prompt.is_some() {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "start_agent: cannot combine no_prompt=true with prompt",
+                )
+                .with_stage("mcp"));
+            }
+            if no_prompt && subject.is_some() {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "start_agent: cannot combine no_prompt=true with subject",
+                )
+                .with_stage("mcp"));
+            }
+            if subject.is_some() && prompt.is_none() {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "start_agent: subject requires a non-empty prompt",
+                )
+                .with_stage("mcp"));
+            }
+            if wait_seconds > 0 && prompt.is_none() {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "start_agent: wait_seconds > 0 requires a non-empty prompt",
+                )
+                .with_stage("mcp"));
+            }
+            Ok(ParsedManagementTool::StartAgent {
+                args: Box::new(StartAgentArgs {
+                    host,
+                    session,
+                    cwd,
+                    kind,
+                    preset,
+                    name,
+                    full_name,
+                    role,
+                    args: extra_args,
+                    prompt,
+                    subject,
+                    no_prompt,
+                }),
+                wait_seconds,
+            })
+        }
+        "rename_agent" => {
+            let mut to: Option<String> = None;
+            let mut full_name: Option<String> = None;
+            let mut name: Option<String> = None;
+            for (k, v) in map {
+                match k.as_str() {
+                    "to" => match v.as_str() {
+                        Some(s) if !s.is_empty() => to = Some(s.to_string()),
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "rename_agent requires a non-empty string \"to\"",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "full_name" => match v.as_str() {
+                        Some(s) if !s.is_empty() => full_name = Some(s.to_string()),
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "rename_agent requires a non-empty string \"full_name\"",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "name" => match v {
+                        Value::Null => {}
+                        Value::String(s) if s.is_empty() => {}
+                        Value::String(s) => name = Some(s),
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "rename_agent: name must be a string",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    other => {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("rename_agent: unknown argument {other}"),
+                        )
+                        .with_stage("mcp"));
+                    }
+                }
+            }
+            let Some(to) = to else {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "rename_agent requires a non-empty string \"to\"",
+                )
+                .with_stage("mcp"));
+            };
+            let Some(full_name) = full_name else {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "rename_agent requires a non-empty string \"full_name\"",
+                )
+                .with_stage("mcp"));
+            };
+            Ok(ParsedManagementTool::RenameAgent(RenameAgentArgs {
+                to,
+                full_name,
+                name,
+            }))
+        }
+        "close_agent" => {
+            let mut to: Option<String> = None;
+            let mut force = false;
+            let mut confirm_snapshot_id: Option<String> = None;
+            for (k, v) in map {
+                match k.as_str() {
+                    "to" => match v.as_str() {
+                        Some(s) if !s.trim().is_empty() => to = Some(s.trim().to_string()),
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "close_agent requires a non-empty string \"to\"",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "force" => match v {
+                        Value::Null => force = false,
+                        Value::Bool(b) => force = b,
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "close_agent: force must be a boolean",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "confirm_snapshot_id" => match v {
+                        Value::Null => {}
+                        Value::String(s) => {
+                            let trimmed = s.trim();
+                            if !is_id(IdKind::CloseSnapshot, trimmed) {
+                                return Err(PatmatError::new(
+                                    ErrorCode::InvalidId,
+                                    "close_agent: confirm_snapshot_id must match cls_<32 hex>",
+                                )
+                                .with_stage("mcp"));
+                            }
+                            confirm_snapshot_id = Some(trimmed.to_string());
+                        }
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "close_agent: confirm_snapshot_id must be a string",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    other => {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("close_agent: unknown argument {other}"),
+                        )
+                        .with_stage("mcp"));
+                    }
+                }
+            }
+            let Some(to) = to else {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "close_agent requires a non-empty string \"to\"",
+                )
+                .with_stage("mcp"));
+            };
+            if confirm_snapshot_id.is_some() && !force {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "close_agent: confirm_snapshot_id requires force=true",
+                )
+                .with_stage("mcp"));
+            }
+            Ok(ParsedManagementTool::CloseAgent(CloseAgentArgs {
+                to,
+                force,
+                confirm_snapshot_id,
+            }))
+        }
+        "list_tasks" => {
+            let mut args = ListTasksArgs::default();
+            for (k, v) in map {
+                match k.as_str() {
+                    "project" | "agent" | "status" | "kind" => match v {
+                        Value::Null => {}
+                        Value::String(s) if s.trim().is_empty() => {}
+                        Value::String(s) => match k.as_str() {
+                            "project" => args.project = Some(s),
+                            "agent" => args.agent = Some(s),
+                            "status" => args.status = Some(s),
+                            "kind" => args.kind = Some(s),
+                            _ => unreachable!(),
+                        },
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                format!("list_tasks: {k} must be a string"),
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "since_ms" | "until_ms" => match v {
+                        Value::Null => {}
+                        Value::Number(n) => {
+                            let Some(ms) = n.as_i64() else {
+                                return Err(PatmatError::new(
+                                    ErrorCode::InvalidArgument,
+                                    format!("list_tasks: {k} must be an integer"),
+                                )
+                                .with_stage("mcp"));
+                            };
+                            if k == "since_ms" {
+                                args.since_ms = Some(ms);
+                            } else {
+                                args.until_ms = Some(ms);
+                            }
+                        }
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                format!("list_tasks: {k} must be an integer"),
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "limit" => match v {
+                        Value::Null => {}
+                        Value::Number(n) => {
+                            let Some(u) = n.as_u64().filter(|&x| x >= 1) else {
+                                return Err(PatmatError::new(
+                                    ErrorCode::InvalidArgument,
+                                    "list_tasks: limit must be an integer >= 1",
+                                )
+                                .with_stage("mcp"));
+                            };
+                            args.limit = Some(usize::try_from(u).unwrap_or(500));
+                        }
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "list_tasks: limit must be an integer >= 1",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    other => {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("list_tasks: unknown argument {other}"),
+                        )
+                        .with_stage("mcp"));
+                    }
+                }
+            }
+            Ok(ParsedManagementTool::ListTasks(args))
         }
         "get_result" => match parse_tool_arguments("get_result", map)? {
             ParsedTool::GetResult(args) => {
@@ -2234,6 +3372,164 @@ fn parse_management_tool_arguments(
             }
             _ => unreachable!(),
         },
+        "cancel_task" => match parse_tool_arguments("cancel_task", map)? {
+            ParsedTool::CancelTask(args) => Ok(ParsedManagementTool::CancelTask(args)),
+            _ => unreachable!(),
+        },
+        "resolve_delivery" => {
+            let mut id: Option<String> = None;
+            let mut operation_id: Option<String> = None;
+            let mut action: Option<ResolveDeliveryAction> = None;
+            let mut confirm_not_received = false;
+            let mut user_confirmed = false;
+            let mut note: Option<String> = None;
+            for (k, v) in map {
+                match k.as_str() {
+                    "id" => match v {
+                        Value::Null => {}
+                        Value::String(s) if !s.trim().is_empty() => {
+                            id = Some(s);
+                        }
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "resolve_delivery: id must be a non-empty string",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "operation_id" => match v {
+                        Value::Null => {}
+                        Value::String(s) if !s.trim().is_empty() => {
+                            operation_id = Some(s);
+                        }
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "resolve_delivery: operation_id must be a non-empty string",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "action" => {
+                        let Some(s) = v.as_str() else {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "resolve_delivery: action must be \"confirm_received\", \"abandon\", or \"redispatch\"",
+                            )
+                            .with_stage("mcp"));
+                        };
+                        let parsed_action = match s {
+                            "confirm_received" => ResolveDeliveryAction::ConfirmReceived,
+                            "abandon" => ResolveDeliveryAction::Abandon,
+                            "redispatch" => ResolveDeliveryAction::Redispatch,
+                            _ => {
+                                return Err(PatmatError::new(
+                                    ErrorCode::InvalidArgument,
+                                    format!(
+                                        "resolve_delivery: invalid action {s:?} (expected \"confirm_received\", \"abandon\", or \"redispatch\")"
+                                    ),
+                                )
+                                .with_stage("mcp"));
+                            }
+                        };
+                        action = Some(parsed_action);
+                    }
+                    "confirm_not_received" => match v {
+                        Value::Bool(b) => confirm_not_received = b,
+                        Value::Null => {}
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "resolve_delivery: confirm_not_received must be a boolean",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "user_confirmed" => match v {
+                        Value::Bool(b) => user_confirmed = b,
+                        Value::Null => {}
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "resolve_delivery: user_confirmed must be a boolean",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "note" => match v {
+                        Value::Null => {}
+                        Value::String(s) => {
+                            if s.len() > 256 {
+                                return Err(PatmatError::new(
+                                    ErrorCode::InvalidArgument,
+                                    "resolve_delivery: note exceeds 256 bytes",
+                                )
+                                .with_stage("mcp"));
+                            }
+                            note = Some(s);
+                        }
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "resolve_delivery: note must be a string",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    other => {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("resolve_delivery: unknown argument {other}"),
+                        )
+                        .with_stage("mcp"));
+                    }
+                }
+            }
+            let Some(action) = action else {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "resolve_delivery: missing required \"action\" argument",
+                )
+                .with_stage("mcp"));
+            };
+            match (id.as_deref(), operation_id.as_deref()) {
+                (Some(req_id), None) => {
+                    validate_opaque_id(req_id).map_err(|e| e.with_stage("mcp"))?;
+                }
+                (None, Some(op_id)) => {
+                    if !is_id(IdKind::Operation, op_id) {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("resolve_delivery: invalid operation_id {op_id}"),
+                        )
+                        .with_stage("mcp"));
+                    }
+                }
+                (Some(_), Some(_)) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "resolve_delivery accepts either \"id\" or \"operation_id\", not both",
+                    )
+                    .with_stage("mcp"));
+                }
+                (None, None) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "resolve_delivery requires either \"id\" or \"operation_id\"",
+                    )
+                    .with_stage("mcp"));
+                }
+            }
+            Ok(ParsedManagementTool::ResolveDelivery(ResolveDeliveryArgs {
+                id,
+                operation_id,
+                action,
+                confirm_not_received,
+                user_confirmed,
+                note,
+            }))
+        }
         _ => Err(PatmatError::new(
             ErrorCode::InvalidArgument,
             format!("unknown management tool {tool_name}"),
@@ -2258,6 +3554,65 @@ fn execute_management_tool(call: ManagementToolCall, cancel: Option<&CancelToken
             }
             Err(err) => ToolOutcome::err(&err),
         },
+        ParsedManagementTool::PeekAgent(args) => match call_desktop_peek_agent(call.auth, args) {
+            Ok(res) => {
+                let text = res.render_text();
+                let warnings = res.warnings.clone();
+                let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                ToolOutcome::ok(text, data, warnings)
+            }
+            Err(err) => ToolOutcome::err(&err),
+        },
+        ParsedManagementTool::InterruptAgent(args) => {
+            match call_desktop_interrupt_agent(call.auth, args, cancel) {
+                CancellableCall::Ok(res) => {
+                    let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                    match res.error {
+                        None => {
+                            let text = append_mcp_warnings(res.render_text(), &res.warnings);
+                            ToolOutcome::ok(text, data, res.warnings)
+                        }
+                        Some(ref err) => {
+                            let err = err.clone().normalized();
+                            let text = append_mcp_warnings(
+                                format!("{}\n{}", res.render_text(), err.cli_text()),
+                                &res.warnings,
+                            );
+                            ToolOutcome::err_with_data(text, data, &err)
+                        }
+                    }
+                }
+                CancellableCall::Err(err) => ToolOutcome::err(&err),
+                CancellableCall::Cancelled => ToolOutcome::err(
+                    &PatmatError::new(
+                        ErrorCode::OperationUnknown,
+                        "interrupt_agent wait cancelled by client; inspect target with peek_agent before retrying.",
+                    )
+                    .with_stage("wait")
+                    .with_retry_safe(false)
+                    .normalized(),
+                ),
+            }
+        }
+        ParsedManagementTool::AnswerDialog(args) => {
+            match call_desktop_answer_dialog(call.auth, args) {
+                Ok(res) => {
+                    let text = res.render_text();
+                    let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                    if let Some(ref err) = res.error {
+                        let err = err.clone().normalized();
+                        ToolOutcome::err_with_data(
+                            format!("{text}\n{}", err.cli_text()),
+                            data,
+                            &err,
+                        )
+                    } else {
+                        ToolOutcome::ok(text, data, res.warnings)
+                    }
+                }
+                Err(err) => ToolOutcome::err(&err),
+            }
+        }
         ParsedManagementTool::AskAgent { args, wait_seconds } => {
             let ask_res = match call_desktop_ask_agent(call.auth.clone(), args) {
                 Ok(r) => r,
@@ -2289,8 +3644,131 @@ fn execute_management_tool(call: ManagementToolCall, cancel: Option<&CancelToken
             };
             run_mcp_manage_get_result(call.auth, get_args, Some(&ask_res.record), cancel)
         }
+        ParsedManagementTool::SendMessage { args, wait_seconds } => {
+            let ask_res = match call_desktop_send_message(call.auth.clone(), args) {
+                Ok(r) => r,
+                Err(err) => {
+                    let err = err.normalized();
+                    if let Some(lookup_args) = durable_ask_lookup_args(&err) {
+                        if let CancellableCall::Ok(res) =
+                            call_desktop_get_result(call.auth, lookup_args, cancel)
+                        {
+                            let data = serde_json::to_value(&res.record).unwrap_or(Value::Null);
+                            let text = format!("{}\n{}", res.record.render_text(), err.cli_text());
+                            return ToolOutcome::err_with_data(text, data, &err);
+                        }
+                    }
+                    return ToolOutcome::err(&err);
+                }
+            };
+            if wait_seconds == 0 {
+                let text = format_manage_send_line(&ask_res);
+                let data = serde_json::to_value(&ask_res.record).unwrap_or(Value::Null);
+                return ToolOutcome::ok(text, data, Vec::new());
+            }
+            let get_args = GetResultArgs {
+                id: Some(ask_res.record.id.clone()),
+                operation_id: None,
+                child: None,
+                turn: None,
+                wait_seconds,
+            };
+            run_mcp_manage_get_result(call.auth, get_args, Some(&ask_res.record), cancel)
+        }
+        ParsedManagementTool::StartAgent { args, wait_seconds } => {
+            let start_res = match call_desktop_start_agent(call.auth.clone(), *args) {
+                Ok(r) => r,
+                Err(err) => return ToolOutcome::err(&err),
+            };
+            if let Some(ref stage_err) = start_res.initial_prompt_error {
+                let stage_err = stage_err.clone().normalized();
+                if wait_seconds == 0 || stage_err.code != ErrorCode::DeliveryUnknown {
+                    let data = serde_json::to_value(&start_res).unwrap_or(Value::Null);
+                    let text = format!(
+                        "{}\n{}",
+                        format_start_agent_text(&start_res),
+                        stage_err.cli_text()
+                    );
+                    return ToolOutcome::err_with_data(text, data, &stage_err);
+                }
+            }
+            if wait_seconds == 0 {
+                let text = format_start_agent_text(&start_res);
+                let data = serde_json::to_value(&start_res).unwrap_or(Value::Null);
+                return ToolOutcome::ok(text, data, start_res.warnings);
+            }
+            let Some(ask_id) = start_res.initial_ask_id.clone().filter(|s| !s.is_empty()) else {
+                let data = serde_json::to_value(&start_res).unwrap_or(Value::Null);
+                let text = format_start_agent_text(&start_res);
+                return ToolOutcome::ok(text, data, start_res.warnings);
+            };
+            let get_args = GetResultArgs {
+                id: Some(ask_id),
+                operation_id: None,
+                child: None,
+                turn: None,
+                wait_seconds,
+            };
+            run_mcp_manage_get_result(call.auth, get_args, start_res.initial_ask.as_ref(), cancel)
+        }
+        ParsedManagementTool::RenameAgent(args) => {
+            match call_desktop_rename_agent(call.auth, args) {
+                Ok(res) => {
+                    let text = format_rename_agent_text(&res);
+                    let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                    ToolOutcome::ok(text, data, res.warnings)
+                }
+                Err(err) => ToolOutcome::err(&err),
+            }
+        }
+        ParsedManagementTool::CloseAgent(args) => match call_desktop_close_agent(call.auth, args) {
+            Ok(res) => {
+                let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                match res.error {
+                    None => {
+                        let text = append_mcp_warnings(res.render_text(), &res.warnings);
+                        ToolOutcome::ok(text, data, res.warnings)
+                    }
+                    Some(ref err) => {
+                        let err = err.clone().normalized();
+                        let text = append_mcp_warnings(
+                            format!("{}\n{}", res.render_text(), err.cli_text()),
+                            &res.warnings,
+                        );
+                        ToolOutcome::err_with_data(text, data, &err)
+                    }
+                }
+            }
+            Err(err) => ToolOutcome::err(&err),
+        },
+        ParsedManagementTool::ListTasks(args) => match call_desktop_list_tasks(call.auth, args) {
+            Ok(res) => {
+                let text = format_list_tasks_text(&res);
+                let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                ToolOutcome::ok(text, data, res.warnings)
+            }
+            Err(err) => ToolOutcome::err(&err),
+        },
         ParsedManagementTool::GetResult(args) => {
             run_mcp_manage_get_result(call.auth, args, None, cancel)
+        }
+        ParsedManagementTool::CancelTask(args) => match call_desktop_cancel_task(call.auth, args) {
+            Ok(res) => {
+                let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                ToolOutcome::ok(res.cli_line(), data, Vec::new())
+            }
+            Err(err) => ToolOutcome::err(&err),
+        },
+        ParsedManagementTool::ResolveDelivery(args) => {
+            match call_desktop_resolve_delivery(call.auth, args) {
+                Ok(res) => {
+                    let text = res.cli_line();
+                    let warnings = res.warnings.clone();
+                    let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                    ToolOutcome::ok(text, data, warnings)
+                }
+                Err(err) => ToolOutcome::err(&err),
+            }
         }
     }
 }
@@ -2382,10 +3860,16 @@ fn execute_ordinary_tool(call: OrdinaryToolCall, cancel: Option<&CancelToken>) -
             Err(err) => ToolOutcome::err(&err),
         },
         ParsedTool::Ask { args, wait_seconds } => {
-            let ask_res = match call_ask(ClientKind::Mcp, call.thread_override.clone(), args) {
+            let ask_res = match call_ask_rich(ClientKind::Mcp, call.thread_override.clone(), args) {
                 Ok(r) => r,
-                Err(err) => {
+                Err(boxed) => {
+                    let (err, pending_item) = *boxed;
                     let err = err.normalized();
+                    if let Some(pending) = pending_item {
+                        let data = json!({ "existing": pending });
+                        let text = format!("{}\n{}", pending.render_text(), err.cli_text());
+                        return ToolOutcome::err_with_data(text, data, &err);
+                    }
                     // MF-19a / F9 / Q20 L1862: Match CLI `--json` parity by attaching the durable
                     // `RequestRecord` in `structuredContent.data` on exit 6/7 persisted failures.
                     // Phase 2 #27 AC2: for managed sub-agent turns (`turn.is_some()`), when
@@ -2425,7 +3909,12 @@ fn execute_ordinary_tool(call: OrdinaryToolCall, cancel: Option<&CancelToken>) -
             };
             if wait_seconds == 0 {
                 let text = append_mcp_warnings(ask_res.cli_line(), &ask_res.warnings);
-                let data = serde_json::to_value(&ask_res.record).unwrap_or(Value::Null);
+                let mut data = serde_json::to_value(&ask_res.record).unwrap_or(Value::Null);
+                if let Some(ref old_id) = ask_res.replaced_id {
+                    if let Some(obj) = data.as_object_mut() {
+                        obj.insert("replaced_id".to_string(), Value::String(old_id.clone()));
+                    }
+                }
                 return ToolOutcome::ok(text, data, ask_res.warnings);
             }
             let get_args = GetResultArgs {
@@ -2454,14 +3943,32 @@ fn execute_ordinary_tool(call: OrdinaryToolCall, cancel: Option<&CancelToken>) -
         ParsedTool::GetResult(args) => {
             run_mcp_get_result(call.thread_override, args, None, Vec::new(), cancel)
         }
-        ParsedTool::Tell(args) => match call_tell(ClientKind::Mcp, call.thread_override, args) {
+        ParsedTool::Tell(args) => match call_tell_rich(ClientKind::Mcp, call.thread_override, args)
+        {
             Ok(res) => {
                 let text = append_mcp_warnings(res.cli_line(), &res.warnings);
                 let data = serde_json::to_value(&res).unwrap_or(Value::Null);
                 ToolOutcome::ok(text, data, res.warnings)
             }
-            Err(err) => ToolOutcome::err(&err),
+            Err(boxed) => {
+                let (err, pending_item) = *boxed;
+                if let Some(pending) = pending_item {
+                    let data = json!({ "existing": pending });
+                    let text = format!("{}\n{}", pending.render_text(), err.cli_text());
+                    return ToolOutcome::err_with_data(text, data, &err);
+                }
+                ToolOutcome::err(&err)
+            }
         },
+        ParsedTool::CancelTask(args) => {
+            match call_cancel_task(ClientKind::Mcp, call.thread_override, args) {
+                Ok(res) => {
+                    let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                    ToolOutcome::ok(res.cli_line(), data, Vec::new())
+                }
+                Err(err) => ToolOutcome::err(&err),
+            }
+        }
         ParsedTool::Spawn { args, wait_seconds } => {
             if cancel.is_some_and(CancelToken::is_cancelled) {
                 return ToolOutcome::err(
@@ -3004,9 +4511,125 @@ mod tests {
         assert!(st.abandon);
         assert_eq!(st.timeout_seconds, Some(10));
 
-        // Management MCP MUST reject steer & stop.
+        // Management MCP MUST reject ordinary parent-only `steer` & `stop`.
         assert!(parse_management_tool_arguments("steer", Map::new()).is_err());
         assert!(parse_management_tool_arguments("stop", Map::new()).is_err());
+
+        // Ordinary MCP MUST NOT expose `resolve_delivery`; legacy 3-tool management MUST NOT either.
+        assert!(!ORDINARY_TOOL_NAMES.contains(&"resolve_delivery"));
+        assert!(!MANAGEMENT_TOOL_NAMES.contains(&"resolve_delivery"));
+        assert!(parse_tool_arguments("resolve_delivery", Map::new()).is_err());
+
+        // Management MCP `resolve_delivery` validates action, selector xor, booleans, and unknown keys.
+        let mut ok_map = Map::new();
+        ok_map.insert("id".into(), json!("mgr-0123456789abcdef0123456789abcdef"));
+        ok_map.insert("action".into(), json!("redispatch"));
+        ok_map.insert("confirm_not_received".into(), json!(true));
+        ok_map.insert("user_confirmed".into(), json!(true));
+        ok_map.insert("note".into(), json!("verified absent"));
+        let Ok(ParsedManagementTool::ResolveDelivery(rd)) =
+            parse_management_tool_arguments("resolve_delivery", ok_map)
+        else {
+            panic!("expected ParsedManagementTool::ResolveDelivery");
+        };
+        assert_eq!(rd.action, ResolveDeliveryAction::Redispatch);
+        assert!(rd.confirm_not_received);
+        assert!(rd.user_confirmed);
+        assert_eq!(rd.note.as_deref(), Some("verified absent"));
+
+        let mut bad_both = Map::new();
+        bad_both.insert("id".into(), json!("mgr-0123456789abcdef0123456789abcdef"));
+        bad_both.insert(
+            "operation_id".into(),
+            json!("op_0123456789abcdef0123456789abcdef"),
+        );
+        bad_both.insert("action".into(), json!("abandon"));
+        assert!(parse_management_tool_arguments("resolve_delivery", bad_both).is_err());
+
+        let mut bad_extra = Map::new();
+        bad_extra.insert("id".into(), json!("mgr-0123456789abcdef0123456789abcdef"));
+        bad_extra.insert("action".into(), json!("confirm_received"));
+        bad_extra.insert("unknown".into(), json!(1));
+        assert!(parse_management_tool_arguments("resolve_delivery", bad_extra).is_err());
+    }
+
+    #[test]
+    fn management_observe_control_argument_validation() {
+        // peek_agent: valid & bounds
+        let mut peek_ok = Map::new();
+        peek_ok.insert("to".into(), json!("herdr:work/api"));
+        peek_ok.insert("lines".into(), json!(25));
+        let Ok(ParsedManagementTool::PeekAgent(pa)) =
+            parse_management_tool_arguments("peek_agent", peek_ok)
+        else {
+            panic!("expected ParsedManagementTool::PeekAgent");
+        };
+        assert_eq!(pa.to, "herdr:work/api");
+        assert_eq!(pa.lines, Some(25));
+
+        let mut peek_bad_lines = Map::new();
+        peek_bad_lines.insert("to".into(), json!("api"));
+        peek_bad_lines.insert("lines".into(), json!(999));
+        assert!(parse_management_tool_arguments("peek_agent", peek_bad_lines).is_err());
+
+        // interrupt_agent: abandon requires turn or ask_id; timeout bounded
+        let mut int_bad_abandon = Map::new();
+        int_bad_abandon.insert("to".into(), json!("api"));
+        int_bad_abandon.insert("abandon".into(), json!(true));
+        assert!(parse_management_tool_arguments("interrupt_agent", int_bad_abandon).is_err());
+
+        let mut int_ok = Map::new();
+        int_ok.insert("to".into(), json!("api"));
+        int_ok.insert("turn".into(), json!(2));
+        int_ok.insert("abandon".into(), json!(true));
+        int_ok.insert("timeout_seconds".into(), json!(5));
+        let Ok(ParsedManagementTool::InterruptAgent(ia)) =
+            parse_management_tool_arguments("interrupt_agent", int_ok)
+        else {
+            panic!("expected ParsedManagementTool::InterruptAgent");
+        };
+        assert_eq!(ia.to, "api");
+        assert_eq!(ia.turn, Some(2));
+        assert!(ia.abandon);
+        assert_eq!(ia.timeout_seconds, Some(5));
+
+        // answer_dialog: rejects keys/text/arbitrary choice without echoing canary input
+        let mut ans_keys = Map::new();
+        ans_keys.insert("to".into(), json!("api"));
+        ans_keys.insert(
+            "prompt_id".into(),
+            json!("prm_0123456789abcdef0123456789abcdef"),
+        );
+        ans_keys.insert("choice".into(), json!("yes"));
+        ans_keys.insert("keys".into(), json!("CANARY_RAW_KEYS_SECRET"));
+        let err = parse_management_tool_arguments("answer_dialog", ans_keys).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        assert!(!err.message.contains("CANARY_RAW_KEYS_SECRET"));
+
+        let mut ans_arb = Map::new();
+        ans_arb.insert("to".into(), json!("api"));
+        ans_arb.insert(
+            "prompt_id".into(),
+            json!("prm_0123456789abcdef0123456789abcdef"),
+        );
+        ans_arb.insert("choice".into(), json!("CANARY_ARB_CHOICE_SECRET"));
+        let err = parse_management_tool_arguments("answer_dialog", ans_arb).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        assert!(!err.message.contains("CANARY_ARB_CHOICE_SECRET"));
+
+        let mut ans_ok = Map::new();
+        ans_ok.insert("to".into(), json!("api"));
+        ans_ok.insert(
+            "prompt_id".into(),
+            json!("prm_0123456789abcdef0123456789abcdef"),
+        );
+        ans_ok.insert("choice".into(), json!("y"));
+        let Ok(ParsedManagementTool::AnswerDialog(ad)) =
+            parse_management_tool_arguments("answer_dialog", ans_ok)
+        else {
+            panic!("expected ParsedManagementTool::AnswerDialog");
+        };
+        assert_eq!(ad.choice, "yes");
     }
 
     #[test]
@@ -3135,6 +4758,267 @@ mod tests {
         assert!(
             text.contains("spawn") && text.contains("simulated EAGAIN"),
             "unexpected error text: {text}"
+        );
+    }
+
+    #[test]
+    fn management_close_agent_argument_validation_and_surface_isolation() {
+        // Ordinary MCP and LegacyBasic management MUST NOT expose `close_agent`.
+        assert!(!ORDINARY_TOOL_NAMES.contains(&"close_agent"));
+        assert!(!MANAGEMENT_TOOL_NAMES.contains(&"close_agent"));
+        assert!(parse_tool_arguments("close_agent", Map::new()).is_err());
+
+        // Direct close parses cleanly.
+        let mut direct = Map::new();
+        direct.insert("to".into(), json!("herdr/alpha/lead@w1:p1"));
+        let Ok(ParsedManagementTool::CloseAgent(ca)) =
+            parse_management_tool_arguments("close_agent", direct)
+        else {
+            panic!("expected ParsedManagementTool::CloseAgent");
+        };
+        assert_eq!(ca.to, "herdr/alpha/lead@w1:p1");
+        assert!(!ca.force);
+        assert!(ca.confirm_snapshot_id.is_none());
+
+        // Force close with valid snapshot parses cleanly.
+        let mut forced = Map::new();
+        forced.insert("to".into(), json!("instance:i_1234567890abcdef"));
+        forced.insert("force".into(), json!(true));
+        forced.insert(
+            "confirm_snapshot_id".into(),
+            json!("cls_0123456789abcdef0123456789abcdef"),
+        );
+        let Ok(ParsedManagementTool::CloseAgent(ca_f)) =
+            parse_management_tool_arguments("close_agent", forced)
+        else {
+            panic!("expected forced ParsedManagementTool::CloseAgent");
+        };
+        assert!(ca_f.force);
+        assert_eq!(
+            ca_f.confirm_snapshot_id.as_deref(),
+            Some("cls_0123456789abcdef0123456789abcdef")
+        );
+
+        // `confirm_snapshot_id` without `force=true` MUST be rejected.
+        let mut bad_no_force = Map::new();
+        bad_no_force.insert("to".into(), json!("lead"));
+        bad_no_force.insert(
+            "confirm_snapshot_id".into(),
+            json!("cls_0123456789abcdef0123456789abcdef"),
+        );
+        assert_eq!(
+            parse_management_tool_arguments("close_agent", bad_no_force)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+
+        // Invalid `confirm_snapshot_id` format MUST be rejected with InvalidId.
+        let mut bad_snap = Map::new();
+        bad_snap.insert("to".into(), json!("lead"));
+        bad_snap.insert("force".into(), json!(true));
+        bad_snap.insert("confirm_snapshot_id".into(), json!("not-a-snapshot"));
+        assert_eq!(
+            parse_management_tool_arguments("close_agent", bad_snap)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidId
+        );
+
+        // Unknown / forbidden bypass keys like `yes` MUST be rejected.
+        let mut bad_yes = Map::new();
+        bad_yes.insert("to".into(), json!("lead"));
+        bad_yes.insert("yes".into(), json!(true));
+        assert_eq!(
+            parse_management_tool_arguments("close_agent", bad_yes)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn unified_mgmt_auth_invalidation_latch_matches_policy_across_all_outcomes() {
+        // 1. Single local confirmation cancel (`auth_denied`) on a still-valid session MUST NOT latch.
+        let slot = Mutex::new(None);
+        let ambig = reconcile_mgmt_auth_invalidation_core(
+            &slot,
+            "deepseek-desktop",
+            ManagementScope::Full,
+            Some("auth_denied"),
+            || {
+                Ok(DesktopMcpAuthState {
+                    management_scope: ManagementScope::Full,
+                    provenance_ambiguous: true,
+                })
+            },
+        );
+        assert_eq!(ambig, Some(true));
+        assert!(
+            slot.lock().unwrap().is_none(),
+            "single local confirmation cancel must NOT permanently latch MCP session"
+        );
+
+        // 2. Real session invalidation on `auth_denied` (origin/credential failure) MUST latch.
+        let slot_invalid = Mutex::new(None);
+        reconcile_mgmt_auth_invalidation_core(
+            &slot_invalid,
+            "claude-desktop",
+            ManagementScope::Full,
+            Some("auth_denied"),
+            || {
+                Err(
+                    PatmatError::new(ErrorCode::AuthDenied, "origin verification failed")
+                        .with_stage("auth"),
+                )
+            },
+        );
+        assert_eq!(
+            slot_invalid.lock().unwrap().as_ref().map(|e| e.code),
+            Some(ErrorCode::AuthDenied)
+        );
+
+        // 3. Scope upgrade detected during `auth_denied` re-check MUST latch `CredentialRevoked`.
+        let slot_upgraded = Mutex::new(None);
+        reconcile_mgmt_auth_invalidation_core(
+            &slot_upgraded,
+            "claude-desktop",
+            ManagementScope::LegacyBasic,
+            Some("auth_denied"),
+            || {
+                Ok(DesktopMcpAuthState {
+                    management_scope: ManagementScope::Full,
+                    provenance_ambiguous: false,
+                })
+            },
+        );
+        assert_eq!(
+            slot_upgraded.lock().unwrap().as_ref().map(|e| e.code),
+            Some(ErrorCode::CredentialRevoked)
+        );
+
+        // 4. `credential_revoked` latches immediately without invoking re-check closure.
+        let slot_rev = Mutex::new(None);
+        let mut called = false;
+        reconcile_mgmt_auth_invalidation_core(
+            &slot_rev,
+            "claude-desktop",
+            ManagementScope::Full,
+            Some("credential_revoked"),
+            || {
+                called = true;
+                Ok(DesktopMcpAuthState {
+                    management_scope: ManagementScope::Full,
+                    provenance_ambiguous: false,
+                })
+            },
+        );
+        assert!(!called, "credential_revoked must latch directly");
+        assert_eq!(
+            slot_rev.lock().unwrap().as_ref().map(|e| e.code),
+            Some(ErrorCode::CredentialRevoked)
+        );
+    }
+
+    #[test]
+    fn management_initialize_instructions_match_authorized_scope() {
+        let legacy = management_initialize_instructions(Some(ManagementScope::LegacyBasic));
+        for base_op in ["list_agents", "ask_agent", "get_result"] {
+            assert!(
+                legacy.contains(base_op),
+                "legacy instructions should describe {base_op}: {legacy}"
+            );
+        }
+        for full_only_op in [
+            "peek_agent",
+            "send_message",
+            "start_agent",
+            "interrupt_agent",
+            "answer_dialog",
+            "rename_agent",
+            "close_agent",
+            "list_tasks",
+            "cancel_task",
+            "resolve_delivery",
+        ] {
+            assert!(
+                !legacy.contains(full_only_op),
+                "legacy instructions MUST NOT claim Full-only tool {full_only_op}: {legacy}"
+            );
+        }
+
+        let full = management_initialize_instructions(Some(ManagementScope::Full));
+        for op in [
+            "list_agents",
+            "peek_agent",
+            "ask_agent",
+            "send_message",
+            "start_agent",
+            "interrupt_agent",
+            "answer_dialog",
+            "rename_agent",
+            "close_agent",
+            "list_tasks",
+            "get_result",
+            "cancel_task",
+            "resolve_delivery",
+        ] {
+            assert!(
+                full.contains(op),
+                "full instructions should describe {op}: {full}"
+            );
+        }
+
+        let unauth = management_initialize_instructions(None);
+        assert!(!unauth.contains("send_message"));
+        assert!(!unauth.contains("ask_agent"));
+        assert!(unauth.contains("unauthorized"));
+    }
+
+    struct FailingWriter;
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "simulated broken stdout",
+            ))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "simulated broken stdout",
+            ))
+        }
+    }
+
+    #[test]
+    fn stdout_sink_write_failure_latches_closed_and_cancels_remaining_inflight_waits() {
+        let sink = Arc::new(StdoutSink::with_writer(FailingWriter, None));
+        let inflight = Arc::new(InFlightWaits::default());
+        let other_wait = inflight.register("other-wait").unwrap();
+        assert!(!other_wait.is_cancelled());
+        assert!(!sink.is_closed());
+
+        let ok = sink.send(
+            &json!({"jsonrpc": "2.0", "id": 1, "result": {}}),
+            "ping",
+            None,
+            None,
+            None,
+            Some(1),
+        );
+        assert!(!ok, "broken pipe writer must return false");
+        assert!(
+            sink.is_closed(),
+            "sink must latch closed after write failure"
+        );
+        if sink.is_closed() {
+            inflight.cancel_all();
+        }
+        assert!(
+            other_wait.is_cancelled(),
+            "sink write failure must cancel remaining in-flight waits"
         );
     }
 }

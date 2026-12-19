@@ -875,7 +875,16 @@ fn deepseek_desktop_lifecycle_disconnect_reconnect_revocation_and_failure_scenar
         json!({ "to": "herdr/beta/qa@w1:p3", "body": "probe blocked" }),
         None,
     );
-    assert_eq!(blocked["result"]["isError"], true);
+    // Phase 3 #39 AC2: blocked targets defer durably (`queued`, `target_blocked`) with zero deliveries.
+    assert_eq!(blocked["result"]["isError"], false, "blocked={blocked}");
+    assert_eq!(
+        blocked["result"]["structuredContent"]["data"]["delivery"],
+        "queued"
+    );
+    assert_eq!(
+        blocked["result"]["structuredContent"]["data"]["defer_reason"],
+        "target_blocked"
+    );
     assert_eq!(
         sb.deliveries().len(),
         deliveries_before_block,

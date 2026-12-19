@@ -16,6 +16,7 @@ use patmat_core::readiness::{StartupIdentityStage, StartupReadinessKind};
 use patmat_core::screen::{
     InputState, ScreenAssessment, ScreenPromptKind, assess_screen, assess_screen_for_host,
 };
+use patmat_core::transport::HostRelayPolicy;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -424,6 +425,12 @@ pub trait HostAdapter: Send + Sync {
         now_ms: i64,
     ) -> HostResult<CallerEvidence>;
 
+    /// Query the live host's explicit private file-relay policy for `claims`, if advertised
+    /// (Issue #48, Q8). Defaults to [`HostRelayPolicy::Unspecified`].
+    fn private_relay_policy(&self, _claims: &CallerClaims) -> HostRelayPolicy {
+        HostRelayPolicy::Unspecified
+    }
+
     fn update_card(&self, _target: &VerifiedInstance, _card: &CardPatch) -> HostResult<HostAgent> {
         Err(PatmatError::new(
             ErrorCode::CapabilityUnverified,
@@ -469,6 +476,21 @@ pub trait HostAdapter: Send + Sync {
             ErrorCode::CapabilityUnverified,
             "spawn migration not yet enabled on this adapter",
         ))
+    }
+
+    /// Launch an independent Main Agent (NO parent relationship, NO `parent` metadata token, NO
+    /// `HC_TERMINAL_ID` inheritance) in the specified workspace session (Phase 3 Issue #36).
+    fn start_main_agent(
+        &self,
+        _session: &WorkspaceSession,
+        _spec: &SpawnSpec,
+    ) -> HostResult<SpawnEvidence> {
+        Err(PatmatError::new(
+            ErrorCode::CapabilityUnverified,
+            "independent Main Agent launch not enabled on this adapter",
+        )
+        .with_stage("start_agent")
+        .with_host(self.host_kind().as_str()))
     }
 
     fn dismiss(&self, _child: &VerifiedInstance, _spec: &DismissSpec) -> HostResult<CloseEvidence> {

@@ -12,6 +12,7 @@ use std::ffi::{CStr, CString};
 use std::path::{Component, Path, PathBuf};
 
 use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_proto::ManagementScope;
 use serde::{Deserialize, Serialize};
 
 use crate::desktop::profile::{
@@ -128,6 +129,13 @@ pub struct OriginRequirementRecord {
     pub cdhash: Option<String>,
     #[serde(default)]
     pub test_mode_mock: bool,
+    /// Per-client Phase 3 management scope (Issue #35; ADR 0005). Defaults strictly to
+    /// [`ManagementScope::LegacyBasic`] so existing Phase 1/2 pairings never silently escalate.
+    #[serde(default)]
+    pub management_scope: ManagementScope,
+    /// UTC milliseconds when this client was explicitly upgraded to [`ManagementScope::Full`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_upgraded_at: Option<i64>,
 }
 
 /// OS-verified dynamic code-signature evidence for one running process in the launch chain.
@@ -411,6 +419,8 @@ pub fn verify_inspected_bundle(
         allowed_launch_chain: profile.allowed_launch_chain(),
         cdhash: inspected.cdhash.clone(),
         test_mode_mock: inspected.test_mode_mock,
+        management_scope: ManagementScope::LegacyBasic,
+        scope_upgraded_at: None,
     })
 }
 
@@ -1396,6 +1406,33 @@ fn helper_matches_rule(
         && node.canonical_executable == expected_path
 }
 
+/// Full outcome of verified desktop origin evaluation including provenance ambiguity metadata
+/// (Issue #35; ADR 0005 / Q5 / Q29).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedOriginOutcome {
+    pub verified_role: String,
+    pub provenance_ambiguous: bool,
+    pub ambiguity_reason: Option<String>,
+}
+
+/// Full P0-B + F4 + Phase 3 origin evaluation returning both the verified role and whether the
+/// legal launch chain still has provenance ambiguity requiring independent local user confirmation
+/// on newly added sensitive Phase 3 operations.
+pub fn evaluate_origin_detailed(
+    profile: &dyn DesktopProfile,
+    record: &OriginRequirementRecord,
+    chain: &VerifiedChain,
+    trusted_peer: &TrustedPatmatIdentity,
+) -> Result<VerifiedOriginOutcome, PatmatError> {
+    let verified_role = evaluate_origin_with_invariants(profile, record, chain, trusted_peer)?;
+    let ambiguity_reason = profile.provenance_ambiguity(chain, &verified_role);
+    Ok(VerifiedOriginOutcome {
+        verified_role,
+        provenance_ambiguous: ambiguity_reason.is_some(),
+        ambiguity_reason,
+    })
+}
+
 /// Full P0-B + F4 origin evaluation:
 /// 1. Enforces universal direct IPC peer executable + live code identity, kernel, timestamp,
 ///    containment, blacklist, and signature invariants.
@@ -1500,7 +1537,7 @@ mod tests {
 
     fn good_bundle() -> InspectedBundle {
         InspectedBundle {
-            canonical_app_path: PathBuf::from("/Applications/Claude.app"),
+            canonical_app_path: crate::desktop::test_abs_path("/Applications/Claude.app"),
             bundle_id: Some("com.anthropic.claudefordesktop".to_string()),
             signing_id: Some("com.anthropic.claudefordesktop".to_string()),
             team_id: Some("Q6L2SF6YDW".to_string()),
@@ -1516,21 +1553,23 @@ mod tests {
 
     fn test_trusted_peer() -> TrustedPatmatIdentity {
         TrustedPatmatIdentity {
-            canonical_executable: PathBuf::from("/Users/test/.local/bin/patmat-rs"),
+            canonical_executable: crate::desktop::test_abs_path("/Users/test/.local/bin/patmat-rs"),
             code_cdhash: Some(TEST_PATMAT_CDHASH.to_string()),
         }
     }
 
     fn direct_chain() -> VerifiedChain {
         VerifiedChain {
-            paired_app_path: PathBuf::from("/Applications/Claude.app"),
+            paired_app_path: crate::desktop::test_abs_path("/Applications/Claude.app"),
             paired_bundle_id: "com.anthropic.claudefordesktop".to_string(),
             paired_team_id: "Q6L2SF6YDW".to_string(),
             peer: VerifiedProcessNode {
                 pid: 300,
                 ppid: 100,
                 start_time_us: 3_000,
-                canonical_executable: PathBuf::from("/Users/test/.local/bin/patmat-rs"),
+                canonical_executable: crate::desktop::test_abs_path(
+                    "/Users/test/.local/bin/patmat-rs",
+                ),
                 in_paired_bundle: false,
                 signature: VerifiedCodeSignature {
                     valid: true,
@@ -1548,7 +1587,7 @@ mod tests {
                 pid: 100,
                 ppid: 1,
                 start_time_us: 1_000,
-                canonical_executable: PathBuf::from(
+                canonical_executable: crate::desktop::test_abs_path(
                     "/Applications/Claude.app/Contents/MacOS/Claude",
                 ),
                 in_paired_bundle: true,
@@ -1663,7 +1702,7 @@ mod tests {
             pid: 200,
             ppid: 100,
             start_time_us: 2_000,
-            canonical_executable: PathBuf::from(
+            canonical_executable: crate::desktop::test_abs_path(
                 "/Applications/Claude.app/Contents/Resources/bin/codex",
             ),
             in_paired_bundle: true,
@@ -1692,7 +1731,7 @@ mod tests {
             pid: 200,
             ppid: 100,
             start_time_us: 2_000,
-            canonical_executable: PathBuf::from(
+            canonical_executable: crate::desktop::test_abs_path(
                 "/Applications/Claude.app/Contents/Frameworks/Claude Helper.app/Contents/MacOS/Claude Helper",
             ),
             in_paired_bundle: true,
@@ -1721,7 +1760,7 @@ mod tests {
             pid: 200,
             ppid: 100,
             start_time_us: 2_000,
-            canonical_executable: PathBuf::from(
+            canonical_executable: crate::desktop::test_abs_path(
                 "/Applications/Claude.app/Contents/Frameworks/Claude Helper.app/Contents/MacOS/Claude Helper",
             ),
             in_paired_bundle: true,
@@ -1743,8 +1782,8 @@ mod tests {
 
         // 6. Path-prefix spoofing (`/Applications/Claude.appEvil/...`) is NOT inside bundle!
         assert!(!path_within_bundle(
-            Path::new("/Applications/Claude.appEvil/Contents/MacOS/Claude"),
-            Path::new("/Applications/Claude.app"),
+            &crate::desktop::test_abs_path("/Applications/Claude.appEvil/Contents/MacOS/Claude"),
+            &crate::desktop::test_abs_path("/Applications/Claude.app"),
         ));
 
         // 7. Same Team ID with different signing_id on anchor fails closed.
@@ -1786,7 +1825,7 @@ mod tests {
             "/Users/test/.local/bin/patmat",
         ] {
             let mut chain = direct_chain();
-            chain.peer.canonical_executable = PathBuf::from(bad_peer);
+            chain.peer.canonical_executable = crate::desktop::test_abs_path(bad_peer);
             assert_eq!(
                 validate_chain_invariants(&profile, &record, &chain, &trusted)
                     .unwrap_err()
@@ -1833,11 +1872,13 @@ mod tests {
                 code_cdhash: Some(TEST_PATMAT_CDHASH.to_string()),
             },
             TrustedPatmatIdentity {
-                canonical_executable: PathBuf::from("/bin/zsh"),
+                canonical_executable: crate::desktop::test_abs_path("/bin/zsh"),
                 code_cdhash: Some(TEST_PATMAT_CDHASH.to_string()),
             },
             TrustedPatmatIdentity {
-                canonical_executable: PathBuf::from("/Users/test/.local/bin/patmat-rs"),
+                canonical_executable: crate::desktop::test_abs_path(
+                    "/Users/test/.local/bin/patmat-rs",
+                ),
                 code_cdhash: Some("not-hex".to_string()),
             },
         ] {
@@ -1852,7 +1893,8 @@ mod tests {
 
     #[test]
     fn numeric_version_matcher_rejects_traversal_non_numeric_and_multi_segment() {
-        let app = Path::new("/Applications/ChatGPT.app");
+        let app_buf = crate::desktop::test_abs_path("/Applications/ChatGPT.app");
+        let app = app_buf.as_path();
         let matcher = RelativePathMatch::SingleNumericVersion {
             prefix: "Contents/Frameworks/Codex Framework.framework/Versions".to_string(),
             suffix: "Helpers/Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif)".to_string(),
@@ -2001,8 +2043,23 @@ mod tests {
 
     #[test]
     fn claude_disclaimer_argv_enforces_exact_eight_args_and_trusted_peer_binding() {
-        let disclaimer_exe = Path::new("/Applications/Claude.app/Contents/Helpers/disclaimer");
-        let trusted_patmat = Path::new("/Users/test/pat-mat/target/release/patmat-rs");
+        let disclaimer_str =
+            crate::desktop::test_abs_str("/Applications/Claude.app/Contents/Helpers/disclaimer");
+        let trusted_str =
+            crate::desktop::test_abs_str("/Users/test/pat-mat/target/release/patmat-rs");
+        let symlink_patmat_str = crate::desktop::test_abs_str("/Users/test/.local/bin/patmat-rs");
+        let rogue_str = crate::desktop::test_abs_str("/tmp/rogue-mcp");
+        let script_wrapper_str = crate::desktop::test_abs_str("/Users/test/.local/bin/patmat");
+        let script_target_path =
+            crate::desktop::test_abs_path("/Users/test/pat-mat/scripts/patmat");
+        let tmp_disclaimer_str = crate::desktop::test_abs_str("/tmp/disclaimer");
+        let traversal_str =
+            crate::desktop::test_abs_str("/Users/test/pat-mat/target/release/../release/patmat-rs");
+        let bin_sh_str = crate::desktop::test_abs_str("/bin/sh");
+        let other_patmat_str = crate::desktop::test_abs_str("/Users/test/other/patmat-rs");
+
+        let disclaimer_exe = Path::new(&disclaimer_str);
+        let trusted_patmat = Path::new(&trusted_str);
         let peer_ctx = PeerArgvContext {
             canonical_peer_executable: trusted_patmat,
             trusted_patmat_executable: trusted_patmat,
@@ -2010,10 +2067,10 @@ mod tests {
         let identity_resolver = |p: &Path| Some(p.to_path_buf());
 
         let exact_valid = [
-            "/Applications/Claude.app/Contents/Helpers/disclaimer",
+            disclaimer_str.as_str(),
             "--pgroup",
             "--",
-            "/Users/test/pat-mat/target/release/patmat-rs",
+            trusted_str.as_str(),
             "mcp",
             "--manage",
             "--client",
@@ -2033,10 +2090,10 @@ mod tests {
 
         // 2. Positive: `argv[3]` is an absolute symlink that canonicalizes to the verified peer.
         let symlink_valid = [
-            "/Applications/Claude.app/Contents/Helpers/disclaimer",
+            disclaimer_str.as_str(),
             "--pgroup",
             "--",
-            "/Users/test/.local/bin/patmat-rs",
+            symlink_patmat_str.as_str(),
             "mcp",
             "--manage",
             "--client",
@@ -2044,7 +2101,7 @@ mod tests {
         ];
         assert_eq!(
             classify_process_argv_with_peer(disclaimer_exe, &symlink_valid, Some(&peer_ctx), |p| {
-                if p == Path::new("/Users/test/.local/bin/patmat-rs") {
+                if p == Path::new(&symlink_patmat_str) {
                     Some(trusted_patmat.to_path_buf())
                 } else {
                     Some(p.to_path_buf())
@@ -2058,16 +2115,16 @@ mod tests {
 
         // 4. Negative: caller-chosen peer matching `argv[3]` but NOT matching `trusted_patmat_executable`
         //    (e.g. a rogue binary speaking IPC) MUST be rejected!
-        let rogue_bin = Path::new("/tmp/rogue-mcp");
+        let rogue_bin = Path::new(&rogue_str);
         let rogue_ctx = PeerArgvContext {
             canonical_peer_executable: rogue_bin,
             trusted_patmat_executable: trusted_patmat,
         };
         let rogue_argv = [
-            "/Applications/Claude.app/Contents/Helpers/disclaimer",
+            disclaimer_str.as_str(),
             "--pgroup",
             "--",
-            "/tmp/rogue-mcp",
+            rogue_str.as_str(),
             "mcp",
             "--manage",
             "--client",
@@ -2085,10 +2142,10 @@ mod tests {
 
         // 5. Negative: shell wrapper script (`scripts/patmat`) where canonicalize(argv[3]) != peer.
         let script_wrapper_argv = [
-            "/Applications/Claude.app/Contents/Helpers/disclaimer",
+            disclaimer_str.as_str(),
             "--pgroup",
             "--",
-            "/Users/test/.local/bin/patmat",
+            script_wrapper_str.as_str(),
             "mcp",
             "--manage",
             "--client",
@@ -2100,8 +2157,8 @@ mod tests {
                 &script_wrapper_argv,
                 Some(&peer_ctx),
                 |p| {
-                    if p == Path::new("/Users/test/.local/bin/patmat") {
-                        Some(PathBuf::from("/Users/test/pat-mat/scripts/patmat"))
+                    if p == Path::new(&script_wrapper_str) {
+                        Some(script_target_path.clone())
                     } else {
                         Some(p.to_path_buf())
                     }
@@ -2123,52 +2180,52 @@ mod tests {
         for bad in [
             // Disallowed disclaimer flags
             &[
-                "/Applications/Claude.app/Contents/Helpers/disclaimer",
+                disclaimer_str.as_str(),
                 "--exec",
                 "--",
-                "/Users/test/pat-mat/target/release/patmat-rs",
+                trusted_str.as_str(),
                 "mcp",
                 "--manage",
                 "--client",
                 "claude-desktop",
             ][..],
             &[
-                "/Applications/Claude.app/Contents/Helpers/disclaimer",
+                disclaimer_str.as_str(),
                 "--ports-only",
                 "--",
-                "/Users/test/pat-mat/target/release/patmat-rs",
+                trusted_str.as_str(),
                 "mcp",
                 "--manage",
                 "--client",
                 "claude-desktop",
             ][..],
             &[
-                "/Applications/Claude.app/Contents/Helpers/disclaimer",
+                disclaimer_str.as_str(),
                 "--responsible",
                 "--",
-                "/Users/test/pat-mat/target/release/patmat-rs",
+                trusted_str.as_str(),
                 "mcp",
                 "--manage",
                 "--client",
                 "claude-desktop",
             ][..],
             &[
-                "/Applications/Claude.app/Contents/Helpers/disclaimer",
+                disclaimer_str.as_str(),
                 "--pgroup",
                 "--responsible",
                 "--",
-                "/Users/test/pat-mat/target/release/patmat-rs",
+                trusted_str.as_str(),
                 "mcp",
                 "--manage",
                 "--client",
                 "claude-desktop",
             ][..],
             &[
-                "/Applications/Claude.app/Contents/Helpers/disclaimer",
+                disclaimer_str.as_str(),
                 "--pgroup",
                 "--pgroup",
                 "--",
-                "/Users/test/pat-mat/target/release/patmat-rs",
+                trusted_str.as_str(),
                 "mcp",
                 "--manage",
                 "--client",
@@ -2176,19 +2233,19 @@ mod tests {
             ][..],
             // Missing `--` or extra trailing argument
             &[
-                "/Applications/Claude.app/Contents/Helpers/disclaimer",
+                disclaimer_str.as_str(),
                 "--pgroup",
-                "/Users/test/pat-mat/target/release/patmat-rs",
+                trusted_str.as_str(),
                 "mcp",
                 "--manage",
                 "--client",
                 "claude-desktop",
             ][..],
             &[
-                "/Applications/Claude.app/Contents/Helpers/disclaimer",
+                disclaimer_str.as_str(),
                 "--pgroup",
                 "--",
-                "/Users/test/pat-mat/target/release/patmat-rs",
+                trusted_str.as_str(),
                 "mcp",
                 "--manage",
                 "--client",
@@ -2197,10 +2254,10 @@ mod tests {
             ][..],
             // Reordered patmat flags
             &[
-                "/Applications/Claude.app/Contents/Helpers/disclaimer",
+                disclaimer_str.as_str(),
                 "--pgroup",
                 "--",
-                "/Users/test/pat-mat/target/release/patmat-rs",
+                trusted_str.as_str(),
                 "mcp",
                 "--client",
                 "claude-desktop",
@@ -2208,10 +2265,10 @@ mod tests {
             ][..],
             // Wrong client ID
             &[
-                "/Applications/Claude.app/Contents/Helpers/disclaimer",
+                disclaimer_str.as_str(),
                 "--pgroup",
                 "--",
-                "/Users/test/pat-mat/target/release/patmat-rs",
+                trusted_str.as_str(),
                 "mcp",
                 "--manage",
                 "--client",
@@ -2222,17 +2279,17 @@ mod tests {
                 "disclaimer",
                 "--pgroup",
                 "--",
-                "/Users/test/pat-mat/target/release/patmat-rs",
+                trusted_str.as_str(),
                 "mcp",
                 "--manage",
                 "--client",
                 "claude-desktop",
             ][..],
             &[
-                "/tmp/disclaimer",
+                tmp_disclaimer_str.as_str(),
                 "--pgroup",
                 "--",
-                "/Users/test/pat-mat/target/release/patmat-rs",
+                trusted_str.as_str(),
                 "mcp",
                 "--manage",
                 "--client",
@@ -2240,7 +2297,7 @@ mod tests {
             ][..],
             // Relative or traversal argv[3]
             &[
-                "/Applications/Claude.app/Contents/Helpers/disclaimer",
+                disclaimer_str.as_str(),
                 "--pgroup",
                 "--",
                 "patmat-rs",
@@ -2250,10 +2307,10 @@ mod tests {
                 "claude-desktop",
             ][..],
             &[
-                "/Applications/Claude.app/Contents/Helpers/disclaimer",
+                disclaimer_str.as_str(),
                 "--pgroup",
                 "--",
-                "/Users/test/pat-mat/target/release/../release/patmat-rs",
+                traversal_str.as_str(),
                 "mcp",
                 "--manage",
                 "--client",
@@ -2261,20 +2318,20 @@ mod tests {
             ][..],
             // Shell or different executable in argv[3]
             &[
-                "/Applications/Claude.app/Contents/Helpers/disclaimer",
+                disclaimer_str.as_str(),
                 "--pgroup",
                 "--",
-                "/bin/sh",
+                bin_sh_str.as_str(),
                 "-c",
                 "patmat-rs mcp --manage --client claude-desktop",
                 "x",
                 "y",
             ][..],
             &[
-                "/Applications/Claude.app/Contents/Helpers/disclaimer",
+                disclaimer_str.as_str(),
                 "--pgroup",
                 "--",
-                "/Users/test/other/patmat-rs",
+                other_patmat_str.as_str(),
                 "mcp",
                 "--manage",
                 "--client",

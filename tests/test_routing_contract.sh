@@ -25,7 +25,7 @@ use_herdr() {
   {"pane_id":"w1:p6","name":"rev-b","agent":"grok","agent_status":"idle","cwd":"/tmp/b","tab_id":"t6","state_change_seq":1,"agent_session":{"value":"sess-r-6"},"tokens":{"name":"rev-b","short":"审查"}}
 ]}}
 EOF
-  ASKER=web ASKER_PANE=w1:p1 PEER=db PEER_PANE=w1:p2 PEER_SHORT=数据库
+  ASKER=web ASKER_PANE=w1:p1 PEER=db PEER_PANE=w1:p2 PEER_SHORT=数据库 OTHER_PANE=w1:p5
   SHELL_PANE=w1:p9 # a plain shell: herdr lists no agent there
 }
 
@@ -43,7 +43,7 @@ use_hc() {
   {"address":"t6","name":"t6","state":"live","reported":true,"turn":1,"pid":1006,"created_ms":1700000006000,"cwd":"/tmp/b","foreground":{"name":"grok"},"status":{"app":"grok","state":"idle"},"labels":{"patmat.name":"dup"}}
 ]}}
 EOF
-  ASKER=app ASKER_PANE=t1 PEER=api PEER_PANE=t2 PEER_SHORT=后端
+  ASKER=app ASKER_PANE=t1 PEER=api PEER_PANE=t2 PEER_SHORT=后端 OTHER_PANE=t5
   SHELL_PANE=t3 # an agent left a card here, then the terminal went back to zsh
 }
 
@@ -136,9 +136,28 @@ ask_from() {
   REPLY_TO=$(sed -n 's/.*(to=\([^,]*\), re=.*/\1/p' <<<"$text")
 }
 
+# set_pane_status <pane> <status>: update simulated host agent status (FIX-10.7 input-protection sync tests).
+set_pane_status() {
+  local pane=$1 status=$2 tmp="$TEST_SANDBOX/pane-status.tmp"
+  if [ "$HOST" = herdr ]; then
+    jq --arg p "$pane" --arg s "$status" \
+      '.result.agents |= map(if .pane_id == $p then .agent_status = $s else . end)' \
+      "$MOCK_STATE/agents.json" >"$tmp"
+    mv "$tmp" "$MOCK_STATE/agents.json"
+  else
+    jq --arg p "$pane" --arg s "$status" \
+      '.result.terminals |= map(if .address == $p then .status.state = $s else . end)' \
+      "$MOCK_STATE/terminals.json" >"$tmp"
+    mv "$tmp" "$MOCK_STATE/terminals.json"
+  fi
+}
+
 # reply_from <cli|mcp> <pane> <replier> <expected landing pane>: answer ASK_ID at REPLY_TO.
 reply_from() {
   local entry=$1 pane=$2 replier=$3 landing=$4 n
+  # FIX-10.7: requester finishes its turn (`idle` + empty input) before reply arrives so
+  # synchronous reply notification delivers immediately.
+  set_pane_status "$landing" "idle"
   n=$(deliveries)
   via "$entry" "$pane" reply "$REPLY_TO" "$ASK_ID" <<<"reply via $entry"
   assert_eq 0 "$RC" "reply via $entry failed: $OUT" || return 1
@@ -193,6 +212,7 @@ check_round_trips() {
   local id_cli id_mcp n
   ask_from cli "$ASKER_PANE" "$PEER" "$ASKER" "$ASKER_PANE" "$PEER_PANE" || return 1
   id_cli=$ASK_ID
+  set_pane_status "$ASKER_PANE" "idle"
   host_env "$PEER_PANE"
   n=$(deliveries)
   OUT=$(env "${ENV_ARGS[@]}" "$PATMAT" reply "$id_cli" <<<'id-only cli answer' 2>&1) || fail "ID-only CLI reply failed: $OUT"
@@ -202,6 +222,7 @@ check_round_trips() {
 
   ask_from mcp "$ASKER_PANE" "$PEER" "$ASKER" "$ASKER_PANE" "$PEER_PANE" || return 1
   id_mcp=$ASK_ID
+  set_pane_status "$ASKER_PANE" "idle"
   host_env "$PEER_PANE"
   n=$(deliveries)
   mcp_result "$(mcp_request reply "$(jq -cn --arg re "$id_mcp" '{re: $re, body: "refused via mcp", refuse: true}')" | env "${ENV_ARGS[@]}" "$PATMAT" mcp)"
@@ -252,13 +273,32 @@ check_no_misdelivery() {
     assert_contains "$OUT" "target_mismatch" "reply via $e ambiguous wrong target"
     assert_eq "$n" "$(deliveries)" "ambiguous wrong reply via $e must deliver nothing"
   done
-  # A recipient stopped at a prompt does not get the text typed into that prompt.
+  # A recipient stopped at a prompt does not get the text typed into that prompt; under Phase 3 #39
+  # AC2 + #40 AC1, CLI (`$ASKER_PANE`) defers (`target_blocked`), a duplicate from the same sender
+  # returns `pending_slot_occupied` (0 deliveries), and a distinct sender (`$OTHER_PANE`) via MCP
+  # queues behind it (`queue_ahead`, 0 deliveries)!
   printf 'blocked\n' >"$MOCK_STATE/$BLOCK_FILE"
-  for e in cli mcp; do
-    refused "$e" "$ASKER_PANE" ask "$PEER" "stopped at a confirmation or question prompt (blocked)"
-  done
-  # Q18: when the original requester is blocked at notification time, reply STILL commits durably
-  # (exit 0) with a warning and delivers ZERO prompts into the blocked pane!
+  n=$(deliveries)
+  via cli "$ASKER_PANE" ask "$PEER" <<<"should defer while blocked"
+  assert_eq 0 "$RC" "ask via cli to blocked $PEER must queue durably (#39 AC2): $OUT"
+  assert_contains "$OUT" "Queued ask " "ask via cli to blocked $PEER must report queued"
+  assert_contains "$OUT" "target_blocked" "ask via cli to blocked $PEER must report target_blocked"
+  assert_eq "$n" "$(deliveries)" "blocked $PEER via cli must receive zero deliveries"
+
+  via mcp "$ASKER_PANE" ask "$PEER" <<<"duplicate from same sender"
+  [ "$RC" -ne 0 ] || fail "duplicate ask from same sender while queued must fail (#40 AC1)"
+  assert_contains "$OUT" "pending_slot_occupied" "duplicate ask from same sender must report pending_slot_occupied"
+  assert_eq "$n" "$(deliveries)" "duplicate ask must deliver nothing"
+
+  via mcp "$OTHER_PANE" ask "$PEER" <<<"second peer should defer behind queue"
+  assert_eq 0 "$RC" "ask via mcp from distinct peer to blocked $PEER must queue durably (#39 AC2): $OUT"
+  assert_contains "$OUT" "Queued ask " "ask via mcp to blocked $PEER must report queued"
+  assert_contains "$OUT" "queue_ahead" "ask via mcp to blocked $PEER must report queue_ahead"
+  assert_eq "$n" "$(deliveries)" "blocked $PEER via mcp must receive zero deliveries"
+  # Q18: when the original requester is idle (passes FIX-10 pre-send protection) and the host
+  # rejects prompt delivery (`prompt_mode=blocked` / `send_mode=blocked`), reply STILL commits
+  # durably (exit 0) with a warning and delivers ZERO prompts into the blocked pane!
+  set_pane_status "$ASKER_PANE" "idle"
   n=$(deliveries)
   via cli "$PEER_PANE" reply "$ASKER@$ASKER_PANE" "$recorded_id" <<<"saved while asker blocked"
   assert_eq 0 "$RC" "reply with blocked requester must still commit durably (Q18): $OUT"
@@ -277,7 +317,13 @@ test_hc_no_misdelivery() {
   AMBIGUOUS=dup AMBIGUOUS_ERR="multiple agents are named dup" BLOCK_FILE=send_mode
   check_no_misdelivery
   # Both agents named dup are still reachable one by one through fullname@terminal.
+  # Unblock `send_mode` and let the 2 queued `api` asks drain cleanly (merged batch -> 2nd t2 delivery) before checking `dup@t6`.
   printf 'started\n' >"$MOCK_STATE/send_mode"
+  local i=0
+  while [ "$(grep -c '"pane":"t2"' "$MOCK_STATE/deliveries" 2>/dev/null || true)" -lt 2 ] && [ "$i" -lt 100 ]; do
+    sleep 0.05
+    i=$((i + 1))
+  done
   ask_from mcp t1 dup@t6 app t1 t6
 }
 
@@ -374,6 +420,11 @@ test_herdr_codex_unplaceable_thread_fails_closed() {
 
 test_hc_codex_terminals_are_isolated() {
   use_hc
+  # Mark `app` (t1) idle so `api` (t2) -> `app` (t1) delivers immediately under #39 AC2 input protection.
+  local tmp="$TEST_SANDBOX/terminals.tmp"
+  jq '.result.terminals |= map(if .address == "t1" then .status.state = "idle" else . end)' \
+    "$MOCK_STATE/terminals.json" >"$tmp"
+  mv "$tmp" "$MOCK_STATE/terminals.json"
   # In the Herdr app each terminal names itself in HC_TERMINAL_ID; a Codex thread id changes nothing on a Codex terminal.
   EXTRA_ENV=(CODEX_THREAD_ID=thread-x)
   ask_from cli t2 app api t2 t1 || return 1

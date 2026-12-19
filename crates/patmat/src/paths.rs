@@ -2,8 +2,13 @@
 //! feature-gated `test-support` overrides (rulings Q6).
 
 use std::ffi::OsStr;
+#[cfg(unix)]
 use std::fs::{self, DirBuilder, File, OpenOptions};
+#[cfg(not(unix))]
+use std::fs::{self, File};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -14,7 +19,31 @@ use patmat_core::error::{ErrorCode, ErrorRecovery, PatmatError};
 pub const MAX_CONFIG_FILE_BYTES: u64 = 1_048_576;
 
 /// Maximum Darwin `sun_path` encoded byte length before the terminating NUL (rulings Q6).
+#[cfg(unix)]
 pub const MAX_SUN_PATH_BYTES: usize = 103;
+
+/// Structured internal classification for private directory, socket, and lock-file verification
+/// (FIX-17.4). Preserves raw `std::io::Error` for genuine OS access restrictions while segregating
+/// integrity/security rejections (symlinks, reparse points, wrong type, wrong owner, unsafe
+/// permissions/DACL) so callers never match error message substrings to decide relay fallback.
+#[derive(Debug)]
+pub(crate) enum PrivatePathCheckError {
+    OsIo {
+        io: std::io::Error,
+        error: PatmatError,
+    },
+    Integrity(PatmatError),
+}
+
+impl PrivatePathCheckError {
+    pub(crate) fn into_patmat_error(self) -> PatmatError {
+        match self {
+            PrivatePathCheckError::OsIo { error, .. } | PrivatePathCheckError::Integrity(error) => {
+                error
+            }
+        }
+    }
+}
 
 /// Resolved user configuration locations (`~/.config/patmat/config.toml` in production, strictly
 /// isolated from `~/.local/state/patmat/` and isolated under `PATMAT_CONFIG_DIR` or sandbox
@@ -209,7 +238,7 @@ impl RuntimePaths {
         let uid = effective_uid();
         let prod_state = production_state_dir(uid)?;
         let prod_config = production_config_dir(uid)?;
-        let prod_runtime = PathBuf::from(format!("/private/tmp/patmat-{uid}"));
+        let prod_runtime = production_runtime_dir(uid)?;
 
         #[cfg(feature = "test-support")]
         if std::env::var("PATMAT_TEST_MODE").as_deref() == Ok("1") {
@@ -296,14 +325,129 @@ impl RuntimePaths {
         self.config_dir.join(CONFIG_FILE_NAME)
     }
 
+    /// Private persisted service lifecycle state (`service-state.json`, mode 0600).
+    pub fn service_state_path(&self) -> PathBuf {
+        self.state_dir.join("service-state.json")
+    }
+
+    /// Private pre-reinstall queue pause gate (`queue-resume-gate.json`, mode 0600).
+    #[allow(dead_code)] // Convenience accessor paired with `QueueResumeGateStore` for #46.
+    pub fn queue_resume_gate_path(&self) -> PathBuf {
+        self.state_dir.join("queue-resume-gate.json")
+    }
+
+    /// Private directory storing execution-side cross-service-switch reattach descriptors (`0700`).
+    pub fn exec_handles_dir(&self) -> PathBuf {
+        self.state_dir.join("exec-handles")
+    }
+
+    /// Private directory for host-permitted restricted-client file relay (`0700`; Issue #48).
+    pub fn relay_dir(&self) -> PathBuf {
+        self.state_dir.join("relay")
+    }
+
+    /// Private `0600` daemon-published relay descriptor (`relay/relay.json`).
+    pub fn relay_descriptor_path(&self) -> PathBuf {
+        self.relay_dir().join("relay.json")
+    }
+
+    /// Private `0700` directory holding pending relay request files (`relay/requests/`).
+    pub fn relay_requests_dir(&self) -> PathBuf {
+        self.relay_dir().join("requests")
+    }
+
+    /// Private `0700` directory holding signed relay response files (`relay/responses/`).
+    pub fn relay_responses_dir(&self) -> PathBuf {
+        self.relay_dir().join("responses")
+    }
+
+    /// Private `0700` directory holding requester `flock` lease files (`relay/leases/`).
+    pub fn relay_leases_dir(&self) -> PathBuf {
+        self.relay_dir().join("leases")
+    }
+
+    /// Ephemeral `0600` per-daemon-incarnation bearer token for the optional loopback HTTP entry.
+    pub fn loopback_token_path(&self) -> PathBuf {
+        self.runtime_dir.join("loopback.token")
+    }
+
+    /// Ephemeral `0600` bound loopback socket address file (`127.0.0.1:<port>` or `[::1]:<port>`).
+    pub fn loopback_addr_path(&self) -> PathBuf {
+        self.runtime_dir.join("loopback.addr")
+    }
+
+    /// Per-user OS service / login-autostart unit directory (strictly isolated under
+    /// `PATMAT_SERVICE_DIR` or `state_dir/service` when `self.test_mode` is true so tests
+    /// NEVER touch real user `~/Library/LaunchAgents` or `~/.config/systemd/user`).
+    pub fn service_unit_dir(&self) -> PathBuf {
+        #[cfg(feature = "test-support")]
+        if self.test_mode {
+            if let Ok(raw) = std::env::var("PATMAT_SERVICE_DIR") {
+                if !raw.is_empty() {
+                    let cand = normalize_tmp_path(Path::new(&raw));
+                    if cand.is_absolute() && !is_real_user_patmat_path(&cand) {
+                        return cand;
+                    }
+                }
+            }
+            return self.state_dir.join("service");
+        }
+        #[cfg(all(test, not(feature = "test-support")))]
+        if self.test_mode {
+            return self.state_dir.join("service");
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                let xdg_path = PathBuf::from(trimmed);
+                if xdg_path.is_absolute()
+                    && !xdg_path.components().any(|c| {
+                        matches!(
+                            c,
+                            std::path::Component::ParentDir | std::path::Component::CurDir
+                        )
+                    })
+                {
+                    return xdg_path.join("systemd/user");
+                }
+            }
+        }
+
+        let home = effective_user_home(self.uid)
+            .or_else(|| std::env::var("HOME").ok().map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let rel = patmat_core::service::TargetPlatform::current()
+            .unwrap_or(patmat_core::service::TargetPlatform::MacosArm64)
+            .default_service_unit_rel_path();
+        home.join(rel)
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or(home)
+    }
+
+    /// Full path to the per-user OS service/login-autostart unit file.
+    pub fn service_unit_path(&self, platform: patmat_core::service::TargetPlatform) -> PathBuf {
+        let fname = Path::new(platform.default_service_unit_rel_path())
+            .file_name()
+            .unwrap_or_else(|| OsStr::new("patmatd.service"));
+        self.service_unit_dir().join(fname)
+    }
+
     /// Create and verify `state_dir`, `logs`, `backups`, and `runtime_dir` with mode `0700` and
     /// same-UID ownership, rejecting symlinks or foreign-owned directories (rulings Q6).
     pub fn ensure_private_dirs(&self) -> Result<(), PatmatError> {
-        ensure_private_dir(&self.state_dir, self.uid)?;
-        ensure_private_dir(&self.log_dir, self.uid)?;
-        ensure_private_dir(&self.backups_dir, self.uid)?;
-        ensure_private_dir(&self.credentials_dir, self.uid)?;
-        ensure_private_dir(&self.runtime_dir, self.uid)?;
+        self.ensure_private_dirs_classified()
+            .map_err(PrivatePathCheckError::into_patmat_error)
+    }
+
+    pub(crate) fn ensure_private_dirs_classified(&self) -> Result<(), PrivatePathCheckError> {
+        ensure_private_dir_classified(&self.state_dir, self.uid)?;
+        ensure_private_dir_classified(&self.log_dir, self.uid)?;
+        ensure_private_dir_classified(&self.backups_dir, self.uid)?;
+        ensure_private_dir_classified(&self.credentials_dir, self.uid)?;
+        ensure_private_dir_classified(&self.runtime_dir, self.uid)?;
         Ok(())
     }
 
@@ -311,7 +455,9 @@ impl RuntimePaths {
     /// `runtime_dir` exists with mode `0700` first.
     pub fn verify_socket_path_safe(&self) -> Result<(), PatmatError> {
         ensure_private_dir(&self.runtime_dir, self.uid)?;
-        let _ = self.verify_existing_socket_entry_safe()?;
+        let _ = self
+            .verify_existing_socket_entry_safe_classified()
+            .map_err(PrivatePathCheckError::into_patmat_error)?;
         Ok(())
     }
 
@@ -321,83 +467,187 @@ impl RuntimePaths {
     /// Returns `Ok(false)` when either `runtime_dir` or `socket_path` does not exist; returns
     /// `Ok(true)` when both exist and pass symlink, type, ownership, and permission checks.
     pub fn verify_existing_socket_path_safe(&self) -> Result<bool, PatmatError> {
-        if !verify_existing_private_dir(&self.runtime_dir, self.uid)? {
-            return Ok(false);
-        }
-        self.verify_existing_socket_entry_safe()
+        self.verify_existing_socket_path_safe_classified()
+            .map_err(PrivatePathCheckError::into_patmat_error)
     }
 
-    fn verify_existing_socket_entry_safe(&self) -> Result<bool, PatmatError> {
+    pub(crate) fn verify_existing_socket_path_safe_classified(
+        &self,
+    ) -> Result<bool, PrivatePathCheckError> {
+        if !verify_existing_private_dir_classified(&self.runtime_dir, self.uid)? {
+            return Ok(false);
+        }
+        self.verify_existing_socket_entry_safe_classified()
+    }
+
+    fn verify_existing_socket_entry_safe_classified(&self) -> Result<bool, PrivatePathCheckError> {
         match fs::symlink_metadata(&self.socket_path) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
-                    return Err(PatmatError::new(
-                        ErrorCode::DaemonUnavailable,
-                        format!(
-                            "refusing symlinked socket path {}",
-                            self.socket_path.display()
-                        ),
-                    )
-                    .with_stage("daemon"));
+                    return Err(PrivatePathCheckError::Integrity(
+                        PatmatError::new(
+                            ErrorCode::DaemonUnavailable,
+                            format!(
+                                "refusing symlinked socket path {}",
+                                self.socket_path.display()
+                            ),
+                        )
+                        .with_stage("daemon"),
+                    ));
                 }
+                #[cfg(unix)]
                 if meta.uid() != self.uid {
-                    return Err(PatmatError::new(
-                        ErrorCode::AuthDenied,
-                        format!(
-                            "socket {} is owned by uid {}, expected {}",
-                            self.socket_path.display(),
-                            meta.uid(),
-                            self.uid
-                        ),
-                    )
-                    .with_stage("daemon"));
+                    return Err(PrivatePathCheckError::Integrity(
+                        PatmatError::new(
+                            ErrorCode::AuthDenied,
+                            format!(
+                                "socket {} is owned by uid {}, expected {}",
+                                self.socket_path.display(),
+                                meta.uid(),
+                                self.uid
+                            ),
+                        )
+                        .with_stage("daemon"),
+                    ));
                 }
+                #[cfg(windows)]
+                patmat::sys_windows::verify_owner_only_path(&self.socket_path, "daemon")
+                    .map_err(PrivatePathCheckError::Integrity)?;
                 Ok(true)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(PatmatError::new(
-                ErrorCode::DaemonUnavailable,
-                format!("cannot inspect socket {}: {e}", self.socket_path.display()),
-            )
-            .with_stage("daemon")),
+            Err(io) => Err(PrivatePathCheckError::OsIo {
+                error: PatmatError::new(
+                    ErrorCode::DaemonUnavailable,
+                    format!("cannot inspect socket {}: {io}", self.socket_path.display()),
+                )
+                .with_stage("daemon"),
+                io,
+            }),
         }
     }
 }
 
 pub fn effective_uid() -> u32 {
-    unsafe { libc::geteuid() }
+    #[cfg(unix)]
+    {
+        unsafe { libc::geteuid() }
+    }
+    #[cfg(windows)]
+    {
+        patmat::sys_windows::effective_uid()
+    }
 }
 
 /// Apply `umask 0077` for the daemon process (rulings Q6).
 pub fn set_private_umask() {
+    #[cfg(unix)]
     unsafe {
         libc::umask(0o077);
     }
 }
 
-/// Open a permanent lock file with `O_NOFOLLOW`, mode `0600`, verifying regular-file type and UID.
+/// Open a permanent lock file with `O_NOFOLLOW`, mode `0600` (or Windows owner-only DACL),
+/// verifying regular-file type and ownership.
 pub fn open_private_lock_file(path: &Path, uid: u32) -> Result<File, PatmatError> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(PatmatError::new(
-                ErrorCode::DaemonUnavailable,
-                format!("refusing symlinked lock file {}", path.display()),
-            )
-            .with_stage("daemon"));
+    open_private_lock_file_classified(path, uid).map_err(PrivatePathCheckError::into_patmat_error)
+}
+
+#[cfg(windows)]
+pub(crate) fn open_private_lock_file_classified(
+    path: &Path,
+    _uid: u32,
+) -> Result<File, PrivatePathCheckError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                return Err(PrivatePathCheckError::Integrity(
+                    PatmatError::new(
+                        ErrorCode::DaemonUnavailable,
+                        format!("lock path {} is not a regular file", path.display()),
+                    )
+                    .with_stage("daemon"),
+                ));
+            }
+            patmat::sys_windows::verify_owner_only_path(path, "daemon")
+                .map_err(PrivatePathCheckError::Integrity)?;
         }
-        if !meta.file_type().is_file() {
-            return Err(PatmatError::new(
-                ErrorCode::DaemonUnavailable,
-                format!("lock path {} is not a regular file", path.display()),
-            )
-            .with_stage("daemon"));
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(io) => {
+            return Err(PrivatePathCheckError::OsIo {
+                error: PatmatError::new(
+                    ErrorCode::DaemonUnavailable,
+                    format!("cannot inspect lock file {}: {io}", path.display()),
+                )
+                .with_stage("daemon"),
+                io,
+            });
         }
-        if meta.uid() != uid {
-            return Err(PatmatError::new(
-                ErrorCode::AuthDenied,
-                format!("lock file {} is owned by another user", path.display()),
+    }
+    patmat::sys_windows::open_private_file_windows(path, true, true, true, false, false).map_err(
+        |io| {
+            let error = PatmatError::new(
+                ErrorCode::DaemonUnavailable,
+                format!("failed to open lock file {}: {io}", path.display()),
             )
-            .with_stage("daemon"));
+            .with_stage("daemon");
+            // `open_private_file_windows` synthesizes `io::Error::new(PermissionDenied, ...)`
+            // without a raw Win32 OS error when rejecting a reparse point or unsafe DACL; only
+            // errors carrying a genuine OS error code are eligible to be classified as `OsIo`.
+            if io.raw_os_error().is_some() {
+                PrivatePathCheckError::OsIo { io, error }
+            } else {
+                PrivatePathCheckError::Integrity(error)
+            }
+        },
+    )
+}
+
+#[cfg(unix)]
+pub(crate) fn open_private_lock_file_classified(
+    path: &Path,
+    uid: u32,
+) -> Result<File, PrivatePathCheckError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(PrivatePathCheckError::Integrity(
+                    PatmatError::new(
+                        ErrorCode::DaemonUnavailable,
+                        format!("refusing symlinked lock file {}", path.display()),
+                    )
+                    .with_stage("daemon"),
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Err(PrivatePathCheckError::Integrity(
+                    PatmatError::new(
+                        ErrorCode::DaemonUnavailable,
+                        format!("lock path {} is not a regular file", path.display()),
+                    )
+                    .with_stage("daemon"),
+                ));
+            }
+            if meta.uid() != uid {
+                return Err(PrivatePathCheckError::Integrity(
+                    PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        format!("lock file {} is owned by another user", path.display()),
+                    )
+                    .with_stage("daemon"),
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(io) => {
+            return Err(PrivatePathCheckError::OsIo {
+                error: PatmatError::new(
+                    ErrorCode::DaemonUnavailable,
+                    format!("cannot inspect lock file {}: {io}", path.display()),
+                )
+                .with_stage("daemon"),
+                io,
+            });
         }
     }
 
@@ -408,27 +658,31 @@ pub fn open_private_lock_file(path: &Path, uid: u32) -> Result<File, PatmatError
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
-        .map_err(|e| {
-            PatmatError::new(
+        .map_err(|io| PrivatePathCheckError::OsIo {
+            error: PatmatError::new(
                 ErrorCode::DaemonUnavailable,
-                format!("failed to open lock file {}: {e}", path.display()),
+                format!("failed to open lock file {}: {io}", path.display()),
             )
-            .with_stage("daemon")
+            .with_stage("daemon"),
+            io,
         })?;
 
-    let meta = file.metadata().map_err(|e| {
-        PatmatError::new(
+    let meta = file.metadata().map_err(|io| PrivatePathCheckError::OsIo {
+        error: PatmatError::new(
             ErrorCode::DaemonUnavailable,
-            format!("cannot stat lock file {}: {e}", path.display()),
+            format!("cannot stat lock file {}: {io}", path.display()),
         )
-        .with_stage("daemon")
+        .with_stage("daemon"),
+        io,
     })?;
     if !meta.file_type().is_file() || meta.uid() != uid {
-        return Err(PatmatError::new(
-            ErrorCode::AuthDenied,
-            format!("lock file {} failed ownership/type check", path.display()),
-        )
-        .with_stage("daemon"));
+        return Err(PrivatePathCheckError::Integrity(
+            PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!("lock file {} failed ownership/type check", path.display()),
+            )
+            .with_stage("daemon"),
+        ));
     }
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     Ok(file)
@@ -442,75 +696,225 @@ pub fn open_private_lock_file(path: &Path, uid: u32) -> Result<File, PatmatError
 ///   and has no group/world permission bits set (`0700`).
 /// - Rejects symlinks, non-directories, wrong UID, unsafe permissions, and other metadata errors.
 pub fn verify_existing_private_dir(path: &Path, uid: u32) -> Result<bool, PatmatError> {
+    verify_existing_private_dir_classified(path, uid)
+        .map_err(PrivatePathCheckError::into_patmat_error)
+}
+
+#[cfg(windows)]
+pub(crate) fn verify_existing_private_dir_classified(
+    path: &Path,
+    _uid: u32,
+) -> Result<bool, PrivatePathCheckError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => patmat::sys_windows::verify_existing_private_dir_windows(path)
+            .map_err(PrivatePathCheckError::Integrity),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(io) => Err(PrivatePathCheckError::OsIo {
+            error: PatmatError::new(
+                ErrorCode::DaemonUnavailable,
+                format!("cannot inspect {}: {io}", path.display()),
+            )
+            .with_stage("daemon"),
+            io,
+        }),
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn verify_existing_private_dir_classified(
+    path: &Path,
+    uid: u32,
+) -> Result<bool, PrivatePathCheckError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
-                return Err(PatmatError::new(
-                    ErrorCode::DaemonUnavailable,
-                    format!("refusing symlinked directory {}", path.display()),
-                )
-                .with_stage("daemon"));
+                return Err(PrivatePathCheckError::Integrity(
+                    PatmatError::new(
+                        ErrorCode::DaemonUnavailable,
+                        format!("refusing symlinked directory {}", path.display()),
+                    )
+                    .with_stage("daemon"),
+                ));
             }
             if !meta.file_type().is_dir() {
-                return Err(PatmatError::new(
-                    ErrorCode::DaemonUnavailable,
-                    format!("path {} exists and is not a directory", path.display()),
-                )
-                .with_stage("daemon"));
+                return Err(PrivatePathCheckError::Integrity(
+                    PatmatError::new(
+                        ErrorCode::DaemonUnavailable,
+                        format!("path {} exists and is not a directory", path.display()),
+                    )
+                    .with_stage("daemon"),
+                ));
             }
             if meta.uid() != uid {
-                return Err(PatmatError::new(
-                    ErrorCode::AuthDenied,
-                    format!(
-                        "directory {} is owned by uid {}, expected {}",
-                        path.display(),
-                        meta.uid(),
-                        uid
-                    ),
-                )
-                .with_stage("daemon"));
+                return Err(PrivatePathCheckError::Integrity(
+                    PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        format!(
+                            "directory {} is owned by uid {}, expected {}",
+                            path.display(),
+                            meta.uid(),
+                            uid
+                        ),
+                    )
+                    .with_stage("daemon"),
+                ));
             }
             let mode = meta.permissions().mode() & 0o777;
             if (mode & 0o077) != 0 {
                 // Reject unsafe group/world permissions instead of silently trusting them (rulings Q6).
-                return Err(PatmatError::new(
-                    ErrorCode::AuthDenied,
-                    format!(
-                        "directory {} has unsafe permissions {:04o}; expected 0700",
-                        path.display(),
-                        mode
-                    ),
-                )
-                .with_stage("daemon")
-                .with_next_step(format!("Run chmod 0700 \"{}\".", path.display())));
+                return Err(PrivatePathCheckError::Integrity(
+                    PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        format!(
+                            "directory {} has unsafe permissions {:04o}; expected 0700",
+                            path.display(),
+                            mode
+                        ),
+                    )
+                    .with_stage("daemon")
+                    .with_next_step(format!("Run chmod 0700 \"{}\".", path.display())),
+                ));
             }
             Ok(true)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(PatmatError::new(
-            ErrorCode::DaemonUnavailable,
-            format!("cannot inspect {}: {e}", path.display()),
-        )
-        .with_stage("daemon")),
+        Err(io) => Err(PrivatePathCheckError::OsIo {
+            error: PatmatError::new(
+                ErrorCode::DaemonUnavailable,
+                format!("cannot inspect {}: {io}", path.display()),
+            )
+            .with_stage("daemon"),
+            io,
+        }),
     }
+}
+
+/// Verify an existing regular file strictly read-only: rejects symlinks, non-regular files,
+/// foreign UID ownership, group/world permission bits (`mode & 0o077 != 0`), and sizes exceeding
+/// `max_bytes` (Issue #48).
+#[cfg(windows)]
+pub fn verify_private_regular_file(
+    path: &Path,
+    _uid: u32,
+    max_bytes: u64,
+    stage: &'static str,
+) -> Result<fs::Metadata, PatmatError> {
+    patmat::sys_windows::verify_private_regular_file_windows(path, max_bytes, stage)
+}
+
+#[cfg(unix)]
+pub fn verify_private_regular_file(
+    path: &Path,
+    uid: u32,
+    max_bytes: u64,
+    stage: &'static str,
+) -> Result<fs::Metadata, PatmatError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        PatmatError::new(
+            if e.kind() == std::io::ErrorKind::NotFound {
+                ErrorCode::DaemonUnavailable
+            } else {
+                ErrorCode::AuthDenied
+            },
+            format!("cannot inspect private file {}: {e}", path.display()),
+        )
+        .with_stage(stage)
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!("refusing symlinked private file {}", path.display()),
+        )
+        .with_stage(stage));
+    }
+    if !meta.file_type().is_file() {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!("private path {} is not a regular file", path.display()),
+        )
+        .with_stage(stage));
+    }
+    if meta.uid() != uid {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "private file {} is owned by uid {}, expected {uid}",
+                path.display(),
+                meta.uid()
+            ),
+        )
+        .with_stage(stage));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if (mode & 0o077) != 0 {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "private file {} has unsafe permissions {:04o}; expected 0600",
+                path.display(),
+                mode
+            ),
+        )
+        .with_stage(stage)
+        .with_next_step(format!("Run chmod 0600 \"{}\".", path.display())));
+    }
+    if meta.len() > max_bytes {
+        return Err(PatmatError::new(
+            ErrorCode::MessageTooLarge,
+            format!(
+                "private file {} is {} bytes, exceeding limit {max_bytes}",
+                path.display(),
+                meta.len()
+            ),
+        )
+        .with_stage(stage));
+    }
+    Ok(meta)
 }
 
 /// Ensure a directory exists, is not a symlink, is owned by `uid`, and has mode `0700`.
 pub fn ensure_private_dir(path: &Path, uid: u32) -> Result<(), PatmatError> {
-    if verify_existing_private_dir(path, uid)? {
+    ensure_private_dir_classified(path, uid).map_err(PrivatePathCheckError::into_patmat_error)
+}
+
+#[cfg(windows)]
+pub(crate) fn ensure_private_dir_classified(
+    path: &Path,
+    _uid: u32,
+) -> Result<(), PrivatePathCheckError> {
+    patmat::sys_windows::ensure_private_dir_classified_windows(path, "daemon")
+        .map(|_| ())
+        .map_err(|err| match err {
+            patmat::sys_windows::WindowsPrivateDirError::OsIo { io, error } => {
+                PrivatePathCheckError::OsIo { io, error }
+            }
+            patmat::sys_windows::WindowsPrivateDirError::Integrity(error) => {
+                PrivatePathCheckError::Integrity(error)
+            }
+        })
+}
+
+#[cfg(unix)]
+pub(crate) fn ensure_private_dir_classified(
+    path: &Path,
+    uid: u32,
+) -> Result<(), PrivatePathCheckError> {
+    if verify_existing_private_dir_classified(path, uid)? {
         return Ok(());
     }
     if let Some(parent) = path.parent() {
         if !parent.exists() {
             let mut pb = DirBuilder::new();
             pb.recursive(true).mode(0o700);
-            pb.create(parent).map_err(|err| {
-                PatmatError::new(
-                    ErrorCode::DaemonUnavailable,
-                    format!("failed to create parent {}: {err}", parent.display()),
-                )
-                .with_stage("daemon")
-            })?;
+            pb.create(parent)
+                .map_err(|io| PrivatePathCheckError::OsIo {
+                    error: PatmatError::new(
+                        ErrorCode::DaemonUnavailable,
+                        format!("failed to create parent {}: {io}", parent.display()),
+                    )
+                    .with_stage("daemon"),
+                    io,
+                })?;
         }
     }
     let mut db = DirBuilder::new();
@@ -519,26 +923,41 @@ pub fn ensure_private_dir(path: &Path, uid: u32) -> Result<(), PatmatError> {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             // Concurrent directory creation race -> re-verify ownership & mode.
-            ensure_private_dir(path, uid)
+            ensure_private_dir_classified(path, uid)
         }
-        Err(err) => Err(PatmatError::new(
-            ErrorCode::DaemonUnavailable,
-            format!("failed to create {}: {err}", path.display()),
-        )
-        .with_stage("daemon")),
+        Err(io) => Err(PrivatePathCheckError::OsIo {
+            error: PatmatError::new(
+                ErrorCode::DaemonUnavailable,
+                format!("failed to create {}: {io}", path.display()),
+            )
+            .with_stage("daemon"),
+            io,
+        }),
     }
 }
 
 pub fn validate_sun_path(path: &Path) -> Result<(), PatmatError> {
-    let bytes = OsStr::as_bytes(path.as_os_str()).len();
-    if bytes > MAX_SUN_PATH_BYTES {
-        return Err(PatmatError::new(
-            ErrorCode::InvalidArgument,
-            format!(
-                "socket path {} is {bytes} bytes, exceeding the {MAX_SUN_PATH_BYTES}-byte limit",
-                path.display()
-            ),
-        ));
+    #[cfg(unix)]
+    {
+        let bytes = OsStr::as_bytes(path.as_os_str()).len();
+        if bytes > MAX_SUN_PATH_BYTES {
+            return Err(PatmatError::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "socket path {} is {bytes} bytes, exceeding the {MAX_SUN_PATH_BYTES}-byte limit",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if path.as_os_str().is_empty() {
+            return Err(PatmatError::new(
+                ErrorCode::InvalidArgument,
+                "socket endpoint path must not be empty",
+            ));
+        }
     }
     Ok(())
 }
@@ -557,7 +976,7 @@ pub fn normalize_tmp_path(path: &Path) -> PathBuf {
 
 /// Validate an explicit `PATMAT_CONFIG_DIR` override in `PATMAT_TEST_MODE=1`, refusing
 /// relative paths or any path pointing at the real user `~/.config/patmat` or `~/.local/state/patmat`.
-#[cfg(any(feature = "test-support", test))]
+#[cfg(any(feature = "test-support", all(test, unix)))]
 fn validate_test_config_dir(
     raw: &Path,
     prod_config: &Path,
@@ -621,52 +1040,234 @@ pub(crate) fn is_real_user_patmat_path(raw: &Path) -> bool {
         || canon_dir.starts_with(&canon_prod_state)
 }
 
-/// Resolve production `~/.config/patmat` from the effective UID's passwd entry (falling back
-/// to `$HOME` only if passwd lookup is unavailable). Strictly separated from `~/.local/state/patmat`.
-fn production_config_dir(uid: u32) -> Result<PathBuf, PatmatError> {
-    if let Some(home) = effective_user_home(uid) {
-        return Ok(home.join(".config/patmat"));
+/// Resolve the per-user runtime directory for the local IPC endpoint:
+/// - On macOS: `/private/tmp/patmat-<uid>` (guaranteed short `sun_path`, rulings Q6).
+/// - On Linux: `$XDG_RUNTIME_DIR/patmat` when `XDG_RUNTIME_DIR` is a safe same-UID `0700`
+///   non-symlink directory whose `patmatd.sock` fits `MAX_SUN_PATH_BYTES`; otherwise `/tmp/patmat-<uid>`.
+/// - On Windows: `%LOCALAPPDATA%\patmat\run` (owner-only DACL).
+fn production_runtime_dir(uid: u32) -> Result<PathBuf, PatmatError> {
+    #[cfg(target_os = "macos")]
+    {
+        Ok(PathBuf::from(format!("/private/tmp/patmat-{uid}")))
     }
-    let home = std::env::var("HOME").map_err(|_| {
-        PatmatError::new(
+    #[cfg(target_os = "linux")]
+    {
+        let xdg = std::env::var("XDG_RUNTIME_DIR").ok();
+        Ok(resolve_linux_production_runtime_dir(uid, xdg.as_deref()))
+    }
+    #[cfg(windows)]
+    {
+        let _ = uid;
+        if let Some(dirs) = patmat::sys_windows::windows_user_dirs_from_env(
+            std::env::var("USERPROFILE").ok().as_deref(),
+            std::env::var("APPDATA").ok().as_deref(),
+            std::env::var("LOCALAPPDATA").ok().as_deref(),
+        ) {
+            return Ok(dirs.runtime_dir);
+        }
+        Err(PatmatError::new(
             ErrorCode::DaemonUnavailable,
-            "cannot resolve effective user home directory",
-        )
-    })?;
-    Ok(PathBuf::from(home).join(".config/patmat"))
+            "cannot resolve Windows per-user runtime directory (%USERPROFILE%/%LOCALAPPDATA%)",
+        ))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        Ok(PathBuf::from(format!("/tmp/patmat-{uid}")))
+    }
 }
 
-/// Resolve production `~/.local/state/patmat` from the effective UID's passwd entry (falling back
-/// to `$HOME` only if passwd lookup is unavailable).
-fn production_state_dir(uid: u32) -> Result<PathBuf, PatmatError> {
-    if let Some(home) = effective_user_home(uid) {
-        return Ok(home.join(".local/state/patmat"));
+/// Pure/testable Linux runtime directory selector preferring a verified private `XDG_RUNTIME_DIR`
+/// (with `sun_path` length check) and falling back cleanly to `/tmp/patmat-<uid>`.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+pub(crate) fn resolve_linux_production_runtime_dir(
+    uid: u32,
+    xdg_runtime_dir: Option<&str>,
+) -> PathBuf {
+    if let Some(raw) = xdg_runtime_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let base = PathBuf::from(raw);
+        let clean = base.is_absolute()
+            && !base.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir | std::path::Component::CurDir
+                )
+            });
+        if clean && verify_existing_private_dir(&base, uid).ok() == Some(true) {
+            let candidate = base.join("patmat");
+            if validate_sun_path(&candidate.join("patmatd.sock")).is_ok() {
+                return candidate;
+            }
+        }
     }
-    let home = std::env::var("HOME").map_err(|_| {
-        PatmatError::new(
+    PathBuf::from(format!("/tmp/patmat-{uid}"))
+}
+
+/// Resolve production config directory (`~/.config/patmat` on Unix, `%APPDATA%\patmat` on Windows).
+fn production_config_dir(uid: u32) -> Result<PathBuf, PatmatError> {
+    #[cfg(windows)]
+    {
+        let _ = uid;
+        if let Some(dirs) = patmat::sys_windows::windows_user_dirs_from_env(
+            std::env::var("USERPROFILE").ok().as_deref(),
+            std::env::var("APPDATA").ok().as_deref(),
+            std::env::var("LOCALAPPDATA").ok().as_deref(),
+        ) {
+            return Ok(dirs.config_dir);
+        }
+        Err(PatmatError::new(
             ErrorCode::DaemonUnavailable,
-            "cannot resolve effective user home directory",
-        )
-    })?;
-    Ok(PathBuf::from(home).join(".local/state/patmat"))
+            "cannot resolve Windows user config directory (%USERPROFILE%/%APPDATA%)",
+        ))
+    }
+    #[cfg(unix)]
+    {
+        if let Some(home) = effective_user_home(uid) {
+            return Ok(home.join(".config/patmat"));
+        }
+        let home = std::env::var("HOME").map_err(|_| {
+            PatmatError::new(
+                ErrorCode::DaemonUnavailable,
+                "cannot resolve effective user home directory",
+            )
+        })?;
+        Ok(PathBuf::from(home).join(".config/patmat"))
+    }
+}
+
+/// Resolve production state directory (`~/.local/state/patmat` on Unix, `%LOCALAPPDATA%\patmat\state` on Windows).
+fn production_state_dir(uid: u32) -> Result<PathBuf, PatmatError> {
+    #[cfg(windows)]
+    {
+        let _ = uid;
+        if let Some(dirs) = patmat::sys_windows::windows_user_dirs_from_env(
+            std::env::var("USERPROFILE").ok().as_deref(),
+            std::env::var("APPDATA").ok().as_deref(),
+            std::env::var("LOCALAPPDATA").ok().as_deref(),
+        ) {
+            return Ok(dirs.state_dir);
+        }
+        Err(PatmatError::new(
+            ErrorCode::DaemonUnavailable,
+            "cannot resolve Windows user state directory (%USERPROFILE%/%LOCALAPPDATA%)",
+        ))
+    }
+    #[cfg(unix)]
+    {
+        if let Some(home) = effective_user_home(uid) {
+            return Ok(home.join(".local/state/patmat"));
+        }
+        let home = std::env::var("HOME").map_err(|_| {
+            PatmatError::new(
+                ErrorCode::DaemonUnavailable,
+                "cannot resolve effective user home directory",
+            )
+        })?;
+        Ok(PathBuf::from(home).join(".local/state/patmat"))
+    }
+}
+
+#[cfg(unix)]
+fn lookup_passwd_r_with_init_buf<T>(
+    uid: u32,
+    initial_buf_len: usize,
+    extract: impl FnOnce(&libc::passwd) -> Option<T>,
+) -> Option<T> {
+    const MAX_BUF_LEN: usize = 1024 * 1024;
+    let mut buf_len = initial_buf_len.clamp(1, MAX_BUF_LEN);
+    loop {
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let mut buf: Vec<u8> = vec![0u8; buf_len];
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid as libc::uid_t,
+                &mut pwd,
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == 0 {
+            if result.is_null() {
+                return None;
+            }
+            return extract(&pwd);
+        }
+        let is_erange = rc == libc::ERANGE
+            || (rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ERANGE));
+        if is_erange && buf_len < MAX_BUF_LEN {
+            buf_len = buf_len.saturating_mul(2).min(MAX_BUF_LEN);
+            continue;
+        }
+        return None;
+    }
+}
+
+#[cfg(unix)]
+fn lookup_passwd_r<T>(uid: u32, extract: impl FnOnce(&libc::passwd) -> Option<T>) -> Option<T> {
+    const DEFAULT_BUF_LEN: usize = 1024;
+    const MAX_BUF_LEN: usize = 1024 * 1024;
+    let sys_len = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
+    let init_len = if sys_len > 0 {
+        (sys_len as usize).clamp(DEFAULT_BUF_LEN, MAX_BUF_LEN)
+    } else {
+        DEFAULT_BUF_LEN
+    };
+    lookup_passwd_r_with_init_buf(uid, init_len, extract)
+}
+
+/// Thread-safe POSIX `getpwuid_r` lookup for the local OS user's home directory (`pw_dir`).
+#[cfg(unix)]
+pub(crate) fn passwd_home_dir_for_uid(uid: u32) -> Option<PathBuf> {
+    lookup_passwd_r(uid, |pwd| {
+        if pwd.pw_dir.is_null() {
+            return None;
+        }
+        let bytes = unsafe { std::ffi::CStr::from_ptr(pwd.pw_dir) }.to_bytes();
+        if bytes.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(OsStr::from_bytes(bytes)))
+        }
+    })
+}
+
+/// Thread-safe POSIX `getpwuid_r` lookup for the local OS username (`pw_name`, never trusting `$USER`).
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn passwd_username_for_uid(uid: u32) -> Option<String> {
+    lookup_passwd_r(uid, |pwd| {
+        if pwd.pw_name.is_null() {
+            return None;
+        }
+        let s = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }
+            .to_str()
+            .ok()?
+            .trim();
+        if s.is_empty() || s.contains('\0') {
+            None
+        } else {
+            Some(s.to_string())
+        }
+    })
 }
 
 fn effective_user_home(uid: u32) -> Option<PathBuf> {
-    unsafe {
-        let pw = libc::getpwuid(uid as libc::uid_t);
-        if pw.is_null() || (*pw).pw_dir.is_null() {
-            return None;
-        }
-        let cstr = std::ffi::CStr::from_ptr((*pw).pw_dir);
-        let bytes = cstr.to_bytes();
-        if bytes.is_empty() {
-            return None;
-        }
-        Some(PathBuf::from(OsStr::from_bytes(bytes)))
+    #[cfg(windows)]
+    {
+        let _ = uid;
+        std::env::var("USERPROFILE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+    }
+    #[cfg(unix)]
+    {
+        passwd_home_dir_for_uid(uid)
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
@@ -912,5 +1513,146 @@ mod tests {
         assert_eq!(err.recovery, ErrorRecovery::NeedsUser);
         assert!(!err.retry_safe);
         assert_eq!(fs::read(&bad_utf8).unwrap(), vec![0xff, 0xfe, 0x00]);
+    }
+
+    #[test]
+    fn linux_production_runtime_dir_prefers_private_xdg_and_falls_back_cleanly() {
+        let dir = TempDir::new().unwrap();
+        let uid = effective_uid();
+
+        // 1. Valid 0700 XDG_RUNTIME_DIR -> `<xdg>/patmat` (when short enough for sun_path).
+        let short_base = tempfile::Builder::new()
+            .prefix("pmxdg-")
+            .tempdir_in(if Path::new("/private/tmp").is_dir() {
+                "/private/tmp"
+            } else {
+                "/tmp"
+            })
+            .unwrap();
+        fs::set_permissions(short_base.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let resolved =
+            resolve_linux_production_runtime_dir(uid, Some(short_base.path().to_str().unwrap()));
+        assert_eq!(resolved, short_base.path().join("patmat"));
+
+        // 2. World/group-readable XDG_RUNTIME_DIR (0755) -> rejected, falls back to /tmp/patmat-<uid>.
+        let open_dir = dir.path().join("open-xdg");
+        fs::create_dir(&open_dir).unwrap();
+        fs::set_permissions(&open_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            resolve_linux_production_runtime_dir(uid, Some(open_dir.to_str().unwrap())),
+            PathBuf::from(format!("/tmp/patmat-{uid}"))
+        );
+
+        // 3. Symlinked XDG_RUNTIME_DIR -> rejected, falls back to /tmp/patmat-<uid>.
+        let link_dir = dir.path().join("link-xdg");
+        symlink(short_base.path(), &link_dir).unwrap();
+        assert_eq!(
+            resolve_linux_production_runtime_dir(uid, Some(link_dir.to_str().unwrap())),
+            PathBuf::from(format!("/tmp/patmat-{uid}"))
+        );
+
+        // 4. Absent XDG_RUNTIME_DIR -> /tmp/patmat-<uid>.
+        assert_eq!(
+            resolve_linux_production_runtime_dir(uid, None),
+            PathBuf::from(format!("/tmp/patmat-{uid}"))
+        );
+    }
+
+    #[test]
+    fn getpwuid_r_handles_erange_retry_and_concurrent_threads() {
+        let uid = effective_uid();
+        let expected_home = passwd_home_dir_for_uid(uid).expect("current uid must have pw_dir");
+        let expected_user = passwd_username_for_uid(uid).expect("current uid must have pw_name");
+        assert!(!expected_home.as_os_str().is_empty());
+        assert!(!expected_user.is_empty());
+
+        // Start with a tiny 1-byte buffer so ERANGE retry growth loop is deterministically exercised.
+        let retried_home = lookup_passwd_r_with_init_buf(uid, 1, |pwd| {
+            let bytes = unsafe { std::ffi::CStr::from_ptr(pwd.pw_dir) }.to_bytes();
+            Some(PathBuf::from(OsStr::from_bytes(bytes)))
+        })
+        .expect("ERANGE retry must succeed");
+        assert_eq!(retried_home, expected_home);
+
+        // Concurrent multi-threaded lookups must all agree without racing on static buffers.
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let eh = expected_home.clone();
+            let eu = expected_user.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..64 {
+                    assert_eq!(passwd_home_dir_for_uid(uid).as_ref(), Some(&eh));
+                    assert_eq!(passwd_username_for_uid(uid).as_ref(), Some(&eu));
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::process::Command;
+    use tempfile::TempDir;
+
+    #[test]
+    fn windows_ensure_private_dir_classified_atomic_dacl_and_error_classification() {
+        let dir = TempDir::new().unwrap();
+        let uid = effective_uid();
+
+        // 1. Creating a fresh private dir atomically sets and verifies an owner-only DACL.
+        let fresh = dir.path().join("private-state");
+        ensure_private_dir_classified(&fresh, uid).unwrap();
+        patmat::sys_windows::verify_owner_only_path(&fresh, "daemon").unwrap();
+        // Re-running on an already-verified private dir succeeds cleanly.
+        ensure_private_dir_classified(&fresh, uid).unwrap();
+
+        // 2. Existing directory with broad ACL fails closed as `Integrity` (AuthDenied), never `OsIo`.
+        let open_dir = dir.path().join("broad-acl");
+        fs::create_dir(&open_dir).unwrap();
+        let icacls = Command::new("icacls")
+            .args([open_dir.to_str().unwrap(), "/grant", "*S-1-1-0:R"])
+            .output();
+        if icacls.is_ok_and(|out| out.status.success()) {
+            match ensure_private_dir_classified(&open_dir, uid) {
+                Err(PrivatePathCheckError::Integrity(err)) => {
+                    assert_eq!(err.code, ErrorCode::AuthDenied);
+                }
+                other => panic!("expected Integrity(AuthDenied) for broad ACL dir, got {other:?}"),
+            }
+        }
+
+        // 3. Existing NTFS junction fails closed as `Integrity`, never `OsIo`.
+        let target_dir = dir.path().join("junction-target");
+        fs::create_dir(&target_dir).unwrap();
+        let junction = dir.path().join("junction-dir");
+        let mklink = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                junction.to_str().unwrap(),
+                target_dir.to_str().unwrap(),
+            ])
+            .output()
+            .expect("spawn cmd mklink /J");
+        assert!(mklink.status.success(), "mklink /J failed");
+        assert!(matches!(
+            ensure_private_dir_classified(&junction, uid),
+            Err(PrivatePathCheckError::Integrity(_))
+        ));
+        let _ = fs::remove_dir(&junction);
+
+        // 4. Genuine Win32 OS creation failure (parent is a regular file) classifies as `OsIo`.
+        let blocker_file = dir.path().join("not-a-dir");
+        fs::write(&blocker_file, b"file").unwrap();
+        let impossible = blocker_file.join("child");
+        assert!(matches!(
+            ensure_private_dir_classified(&impossible, uid),
+            Err(PrivatePathCheckError::OsIo { .. })
+        ));
     }
 }

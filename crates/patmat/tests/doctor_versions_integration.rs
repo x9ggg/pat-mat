@@ -38,7 +38,13 @@ impl VersionSandbox {
         let root = TempDir::new().unwrap();
         let sock_dir = tempfile::Builder::new()
             .prefix("pmver-")
-            .tempdir_in("/private/tmp")
+            .tempdir_in(if cfg!(target_os = "macos") {
+                std::path::PathBuf::from("/private/tmp")
+            } else if cfg!(unix) {
+                std::path::PathBuf::from("/tmp")
+            } else {
+                std::env::temp_dir()
+            })
             .unwrap();
         fs::set_permissions(sock_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -648,8 +654,85 @@ fn f14_version_drift_prerelease_unparseable_and_uninstalled_remain_non_blocking(
     assert!(!sb.mock_state.join("paid_model.log").exists());
 }
 
+/// Normalize only the ticking `uptime=<compact>` token inside the `daemon/daemon`
+/// check message so two consecutive active `doctor` calls straddling a 1-second
+/// wall-clock boundary (`uptime=0s` vs `uptime=1s`) still assert exact parity on
+/// every other field and message token (`id`, `pid`, `proto`, `schema`, `gen`,
+/// `mode`, `socket`, etc.).
+fn normalize_daemon_check_uptime(check: &Value) -> Value {
+    let mut out = check.clone();
+    let is_daemon_check = out.get("layer").and_then(Value::as_str) == Some("daemon")
+        && out.get("component").and_then(Value::as_str) == Some("daemon");
+    if !is_daemon_check {
+        return out;
+    }
+    let Some(msg) = out.get("message").and_then(Value::as_str) else {
+        return out;
+    };
+    let Some(prefix_idx) = msg.find(" uptime=") else {
+        return out;
+    };
+    let after_key = &msg[prefix_idx + " uptime=".len()..];
+    let Some(end_rel) = [" gen=", " mode=", " socket="]
+        .iter()
+        .filter_map(|delim| after_key.find(delim))
+        .min()
+    else {
+        return out;
+    };
+    let uptime_val = &after_key[..end_rel];
+    let valid_uptime = !uptime_val.is_empty()
+        && uptime_val.split(' ').all(|part| {
+            let mut chars = part.chars();
+            match chars.next_back() {
+                Some('d' | 'h' | 'm' | 's') => {
+                    let digits = chars.as_str();
+                    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+                }
+                _ => false,
+            }
+        });
+    if !valid_uptime {
+        return out;
+    }
+    let normalized = format!(
+        "{} uptime=<normalized>{}",
+        &msg[..prefix_idx],
+        &after_key[end_rel..]
+    );
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("message".to_string(), Value::String(normalized));
+    }
+    out
+}
+
 #[test]
 fn f14_cli_and_formal_stdio_mcp_doctor_exact_parity() {
+    // Sanity-check that uptime normalization handles 1s/1m ticks without masking non-uptime drift.
+    let sample_0s = json!({
+        "layer": "daemon",
+        "component": "daemon",
+        "message": "patmat daemon running: id=d_1 pid=42 proto=1 schema=6 uptime=0s gen=1 mode=on_demand socket=/tmp/d.sock"
+    });
+    let sample_1s = json!({
+        "layer": "daemon",
+        "component": "daemon",
+        "message": "patmat daemon running: id=d_1 pid=42 proto=1 schema=6 uptime=1m 0s gen=1 mode=on_demand socket=/tmp/d.sock"
+    });
+    let sample_bad = json!({
+        "layer": "daemon",
+        "component": "daemon",
+        "message": "patmat daemon running: id=d_1 pid=42 proto=1 schema=6 uptime=bogus gen=1 mode=on_demand socket=/tmp/d.sock"
+    });
+    assert_eq!(
+        normalize_daemon_check_uptime(&sample_0s),
+        normalize_daemon_check_uptime(&sample_1s)
+    );
+    assert_ne!(
+        normalize_daemon_check_uptime(&sample_0s),
+        normalize_daemon_check_uptime(&sample_bad)
+    );
+
     let sb = VersionSandbox::new();
     sb.seed_passing_install_layer(&["codex"]);
     sb.install_mock_herdr("herdr 0.9.5");
@@ -711,7 +794,11 @@ fn f14_cli_and_formal_stdio_mcp_doctor_exact_parity() {
     let mcp_checks = mcp_doc["data"]["checks"].as_array().unwrap();
     assert_eq!(cli_checks.len(), mcp_checks.len());
     for (c, m) in cli_checks.iter().zip(mcp_checks.iter()) {
-        assert_eq!(c, m, "CLI vs MCP doctor check mismatch");
+        assert_eq!(
+            normalize_daemon_check_uptime(c),
+            normalize_daemon_check_uptime(m),
+            "CLI vs MCP doctor check mismatch"
+        );
     }
 
     // Verify specific F14 fields survived MCP intact.

@@ -1668,3 +1668,93 @@ fn f4_f5_claude_peer_identity_and_verified_rust_binary_disclaimer_roundtrip() {
         "mgr-00000000000000000000000000000000",
     );
 }
+
+#[test]
+fn claude_desktop_plan_uses_shared_os_specific_dedicated_config_paths() {
+    use patmat::desktop::plan::{
+        DesktopIsolationKind, DesktopPlanContext, build_desktop_plan_for_platform,
+    };
+    use patmat::desktop::registration::{
+        claude_desktop_config_path_for_os, target_os_supports_shared_cli_isolation,
+    };
+    use std::collections::HashMap;
+
+    let sb = DesktopSandbox::new();
+    let home = sb.home_dir();
+    let win_appdata = sb.home_dir().join("FakeAppDataRoaming");
+
+    // Seed distinct dedicated Claude Desktop configs for macOS, Linux, and Windows, plus an
+    // unrelated Claude Code `~/.claude.json` that must never be conflated or modified.
+    let claude_code_cfg = home.join(".claude.json");
+    let claude_code_orig =
+        r#"{"mcpServers":{"claude-code-only":{"command":"/usr/bin/true","args":[]}}}"#;
+    fs::write(&claude_code_cfg, claude_code_orig).unwrap();
+
+    let cases: [(&str, Option<&Path>, &str); 3] = [
+        ("macos", None, "mac-server"),
+        ("linux", None, "linux-server"),
+        ("windows", Some(win_appdata.as_path()), "win-server"),
+    ];
+
+    for (target_os, appdata, server_name) in cases {
+        let cfg_path = claude_desktop_config_path_for_os(target_os, home, appdata);
+        fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+        let body = serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                server_name: { "command": "/usr/bin/true", "args": [] },
+                "patmat-manage": {
+                    "command": sb.patmat_bin().to_string_lossy(),
+                    "args": ["mcp", "--manage", "--client", CLIENT_ID]
+                }
+            }
+        }))
+        .unwrap();
+        fs::write(&cfg_path, body).unwrap();
+    }
+
+    let ctx = DesktopPlanContext {
+        home_dir: home.to_path_buf(),
+        applications_dirs: vec![home.join("Applications")],
+        trusted_executable: sb.patmat_bin(),
+        pairings: HashMap::new(),
+        isolation_overrides: HashMap::new(),
+    };
+
+    for (target_os, appdata, server_name) in cases {
+        let expected_path = claude_desktop_config_path_for_os(target_os, home, appdata);
+        let report = build_desktop_plan_for_platform(
+            &ctx,
+            target_os,
+            target_os_supports_shared_cli_isolation(target_os),
+            appdata,
+        );
+        assert!(report.zero_credentials_in_plan);
+        assert!(report.zero_credentials_in_configs);
+
+        let cl = report
+            .clients
+            .iter()
+            .find(|c| c.client_id == CLIENT_ID)
+            .unwrap();
+        assert_eq!(
+            cl.config.isolation_kind,
+            DesktopIsolationKind::DesktopDedicated
+        );
+        assert_eq!(
+            cl.config.entry_path.as_deref(),
+            Some(expected_path.to_string_lossy().as_ref())
+        );
+        assert!(cl.config.config_exists);
+        assert!(cl.config.registered_in_config);
+        assert_eq!(
+            cl.config.preserved_unrelated_entries,
+            vec![server_name.to_string()]
+        );
+        assert!(cl.config.auto_write_allowed);
+    }
+
+    assert_eq!(
+        fs::read_to_string(&claude_code_cfg).unwrap(),
+        claude_code_orig
+    );
+}

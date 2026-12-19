@@ -18,6 +18,9 @@
 
 #![cfg(feature = "test-support")]
 
+#[path = "common/relay_http.rs"]
+mod relay_http;
+
 use std::fs;
 use std::io::{BufReader, BufWriter, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -56,7 +59,13 @@ impl ParitySandbox {
         let root = TempDir::new().unwrap();
         let sock_dir = tempfile::Builder::new()
             .prefix("pm26-")
-            .tempdir_in("/private/tmp")
+            .tempdir_in(if cfg!(target_os = "macos") {
+                std::path::PathBuf::from("/private/tmp")
+            } else if cfg!(unix) {
+                std::path::PathBuf::from("/tmp")
+            } else {
+                std::env::temp_dir()
+            })
             .unwrap();
         fs::set_permissions(sock_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -252,7 +261,14 @@ case "${1:-}" in
         ;;
       read)
         : >"$state/read_called"
-        cat "$state/screen" 2>/dev/null || true
+        target=$1
+        if [ -f "$state/screen_${target}" ]; then
+          cat "$state/screen_${target}"
+        elif [ -f "$state/screen" ]; then
+          cat "$state/screen"
+        else
+          printf '────────────────────────────────────────\n\033[1m›\033[0m \033[2mAsk to do anything\033[0m\n────────────────────────────────────────\n  ? for shortcuts\n'
+        fi
         ;;
       send-keys)
         printf '{"result":{"sent":true}}\n'
@@ -344,6 +360,18 @@ printf '%s\n' "$*" >>"$state/hc.log"
 case "${1:-}" in
   --version)
     printf 'hc 0.1.22-mock\n'
+    ;;
+  info)
+    if [ -n "${HC_TERMINAL_SOCKET:-}" ] && [ -f "$state/hc_info_sock_${HC_TERMINAL_SOCKET##*/}" ]; then
+      cat "$state/hc_info_sock_${HC_TERMINAL_SOCKET##*/}"
+    elif [ -n "${HC_TERMINAL_SOCKET:-}" ] && [ -f "$state/hc_info_fail_unknown_socket" ]; then
+      printf '{"error":{"kind":"unreachable","message":"socket not found"}}\n' >&2
+      exit 1
+    elif [ -f "$state/hc_info.json" ]; then
+      cat "$state/hc_info.json"
+    else
+      printf '{"core":{"id":"mock"}}\n'
+    fi
     ;;
   connect)
     cat >/dev/null
@@ -770,15 +798,30 @@ fn collect_parity_matrix(is_herdr: bool) -> Vec<(&'static str, ErrorShape, Error
     let mcp = sb.mcp_call(&alice_env, "tell", json!({"to": "重名", "body": "hi"}));
     results.push(("ambiguous_target", cli_shape, extract_mcp_error(&mcp)));
 
-    // 3. blocked via normalized raw host `"error"` status (exit 6, needs_user, retry_safe=true)
-    let cli = sb.run_with_stdin(&["ask", "err-peer", "--json"], &alice_env, "ping\n");
-    let (cli_shape, _) = extract_cli_json_error(&cli);
-    let mcp = sb.mcp_call(&alice_env, "ask", json!({"to": "err-peer", "body": "ping"}));
-    results.push((
-        "blocked_from_error_status",
-        cli_shape,
-        extract_mcp_error(&mcp),
-    ));
+    // 3. Phase 3 #39 AC2 + #40 AC1: raw host `"error"` status normalizes to `"blocked"` and
+    //    durably defers on BOTH hosts (`delivery = "queued"`, `defer_reason = "target_blocked"`
+    //    for `alice` CLI -> `"queue_ahead"` for distinct sender `bob` MCP).
+    let cli_blk = sb.run_with_stdin(&["ask", "err-peer", "--json"], &alice_env, "ping\n");
+    assert!(
+        cli_blk.status.success(),
+        "blocked target must durably queue (is_herdr={is_herdr}): stdout={} stderr={}",
+        String::from_utf8_lossy(&cli_blk.stdout),
+        String::from_utf8_lossy(&cli_blk.stderr)
+    );
+    let cli_blk_doc: Value = serde_json::from_slice(&cli_blk.stdout).unwrap();
+    assert_eq!(cli_blk_doc["data"]["delivery"], "queued");
+    assert_eq!(cli_blk_doc["data"]["defer_reason"], "target_blocked");
+    let mcp_blk = sb.mcp_call(&bob_env, "ask", json!({"to": "err-peer", "body": "ping"}));
+    assert_ne!(mcp_blk["result"]["isError"].as_bool(), Some(true));
+    assert_eq!(mcp_blk["result"]["structuredContent"]["ok"], true);
+    assert_eq!(
+        mcp_blk["result"]["structuredContent"]["data"]["delivery"],
+        "queued"
+    );
+    assert_eq!(
+        mcp_blk["result"]["structuredContent"]["data"]["defer_reason"],
+        "queue_ahead"
+    );
 
     // 4. delivery_failed (exit 6)
     set_deliver_mode("rejected");
@@ -787,15 +830,28 @@ fn collect_parity_matrix(is_herdr: bool) -> Vec<(&'static str, ErrorShape, Error
     let mcp = sb.mcp_call(&alice_env, "tell", json!({"to": "bob", "body": "hi"}));
     results.push(("delivery_failed", cli_shape, extract_mcp_error(&mcp)));
 
-    // 5. delivery_unknown (exit 7, needs_user, retry_safe=false)
+    // 5. delivery_unknown (exit 7, waitable, retry_safe=false) + Phase 3 #39 AC4 per-target pause:
+    //    CLI pauses `amb-one`, MCP pauses `amb-two`, while `bob` remains completely unpaused!
     set_deliver_mode(if is_herdr {
         "stalled_advance"
     } else {
         "not_started_turn_advances"
     });
-    let cli = sb.run_with_stdin(&["tell", "bob", "--json"], &alice_env, "hi\n");
+    let cli = sb.run_with_stdin(&["tell", "amb-one", "--json"], &alice_env, "hi\n");
     let (cli_shape, _) = extract_cli_json_error(&cli);
-    let mcp = sb.mcp_call(&alice_env, "tell", json!({"to": "bob", "body": "hi"}));
+    // Subsequent send to paused `amb-one` defers with `target_paused` on BOTH hosts!
+    let paused_cli =
+        sb.run_with_stdin(&["tell", "amb-one", "--json"], &alice_env, "still paused\n");
+    assert!(paused_cli.status.success());
+    let paused_doc: Value = serde_json::from_slice(&paused_cli.stdout).unwrap();
+    assert_eq!(paused_doc["data"]["delivery"], "queued");
+    assert_eq!(paused_doc["data"]["defer_reason"], "target_paused");
+    assert_eq!(
+        paused_doc["data"]["target_paused_reason"],
+        "delivery_unknown"
+    );
+
+    let mcp = sb.mcp_call(&alice_env, "tell", json!({"to": "amb-two", "body": "hi"}));
     results.push(("delivery_unknown", cli_shape, extract_mcp_error(&mcp)));
 
     // Restore normal delivery
@@ -827,11 +883,31 @@ fn collect_parity_matrix(is_herdr: bool) -> Vec<(&'static str, ErrorShape, Error
     let mcp = sb.mcp_call(&alice_env, "card", json!({"full_name": "bob"}));
     results.push(("card_name_conflict", cli_shape, extract_mcp_error(&mcp)));
 
-    // 9. client_unsupported on `spawn dsh` (exit 12, Phase 1 boundary preserved)
-    let cli = sb.run_no_stdin(&["spawn", "dsh", "--cwd", "/tmp", "--json"], &alice_env);
+    // 9. invalid_argument on `spawn dsh` with arbitrary CLI args (exit 2 on BOTH hosts;
+    //    dsh runs strictly via `--profile acp` after Issue #45)
+    let cli = sb.run_no_stdin(
+        &[
+            "spawn",
+            "dsh",
+            "--cwd",
+            "/tmp",
+            "--json",
+            "--",
+            "--raw-flag",
+        ],
+        &alice_env,
+    );
     let (cli_shape, _) = extract_cli_json_error(&cli);
-    let mcp = sb.mcp_call(&alice_env, "spawn", json!({"kind": "dsh", "cwd": "/tmp"}));
-    results.push(("spawn_dsh_disabled", cli_shape, extract_mcp_error(&mcp)));
+    let mcp = sb.mcp_call(
+        &alice_env,
+        "spawn",
+        json!({"kind": "dsh", "cwd": "/tmp", "args": ["--raw-flag"]}),
+    );
+    results.push((
+        "spawn_dsh_raw_args_rejected",
+        cli_shape,
+        extract_mcp_error(&mcp),
+    ));
 
     // 10. child_working (exit 13) & not_parent (exit 9)
     fs::write(sb.mock_state.join("spawn_child_status"), "working").unwrap();
@@ -921,11 +997,6 @@ fn dual_host_error_parity_matrix_cli_json_and_mcp() {
     // Spot-check key structured recovery / retry_safe invariants.
     let by_name =
         |name: &str| -> &ErrorShape { &herdr_rows.iter().find(|(n, _, _)| *n == name).unwrap().1 };
-    let blocked = by_name("blocked_from_error_status");
-    assert_eq!(blocked.code, "blocked");
-    assert_eq!(blocked.exit_code, 6);
-    assert_eq!(blocked.recovery, "needs_user");
-    assert!(blocked.retry_safe);
 
     let unknown = by_name("delivery_unknown");
     assert_eq!(unknown.code, "delivery_unknown");
@@ -943,9 +1014,9 @@ fn dual_host_error_parity_matrix_cli_json_and_mcp() {
     assert_eq!(conflict.code, "operation_conflict");
     assert_eq!(conflict.exit_code, 11);
 
-    let dsh = by_name("spawn_dsh_disabled");
-    assert_eq!(dsh.code, "client_unsupported");
-    assert_eq!(dsh.exit_code, 12);
+    let dsh = by_name("spawn_dsh_raw_args_rejected");
+    assert_eq!(dsh.code, "invalid_argument");
+    assert_eq!(dsh.exit_code, 2);
 
     let gone = by_name("spawn_exited_immediately");
     assert_eq!(gone.code, "target_gone");
@@ -1351,6 +1422,25 @@ fn ipc_hello_capabilities_bidirectional_compatibility_and_fail_closed() {
                                     turn_state: None,
                                     terminal_outcome: None,
                                     result_status: Some("answered".into()),
+                                    queue_state: None,
+                                    defer_reason: None,
+                                    last_attempt_at: None,
+                                    target_paused_reason: None,
+                                    replaced_by: None,
+                                    cancel_reason: None,
+                                    task_kind: None,
+                                    result_mode: None,
+                                    result_source: None,
+                                    result_availability: None,
+                                    auto_result: None,
+                                    discrepancy: None,
+                                    parent_instance_id: None,
+                                    elapsed_ms: None,
+                                    completed_at: None,
+                                    notification_suppressed: None,
+                                    delivery_resolution: None,
+                                    batch: None,
+                                    retry_of_id: None,
                                 },
                                 error: None,
                             };
@@ -1859,4 +1949,514 @@ fn x4_host_error_canary_zero_persistence_across_steer_and_deliver_dual_host() {
             );
         }
     }
+}
+
+#[test]
+fn fix08_private_relay_enforces_host_veto_without_caller_and_across_multi_session() {
+    let sb = ParitySandbox::new();
+    sb.seed_herdr_roster();
+    sb.seed_hc_roster();
+    relay_http::write_config_toml(
+        &sb.state_dir,
+        "[relay]\nenabled = true\nallowed_hosts = [\"herdr\", \"hc\"]\n",
+    );
+
+    let start_out = sb.run_no_stdin(&["daemon", "start", "--json"], &[]);
+    assert!(
+        start_out.status.success(),
+        "daemon start failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&start_out.stdout),
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+    let desc = relay_http::read_relay_descriptor(&sb.state_dir);
+
+    let send_relay = |client_kind: &str,
+                      method: &str,
+                      host: HostKind,
+                      pane_id: Option<&str>,
+                      session_endpoint: Option<&str>,
+                      params: Value| {
+        let now = relay_http::now_utc_ms();
+        let env = relay_http::build_signed_relay_envelope(
+            &desc,
+            relay_http::new_relay_id(),
+            relay_http::new_nonce(),
+            client_kind,
+            method,
+            host,
+            pane_id.map(str::to_string),
+            session_endpoint.map(str::to_string),
+            now,
+            now + 30_000,
+            params,
+        );
+        relay_http::send_relay_envelope(&sb.state_dir, &env, true, Duration::from_secs(5))
+    };
+
+    // 1. Missing `caller` on `presets` and `doctor` + top-level herdr `allow_private_relay: false`
+    //    MUST be rejected with `not_authorized` (overrides session-level `true`).
+    fs::write(
+        sb.mock_state.join("sessions.json"),
+        json!({
+            "allow_private_relay": false,
+            "sessions": [{
+                "name": "default",
+                "running": true,
+                "socket_path": "/tmp/fix08-top.sock",
+                "allow_private_relay": true
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let presets_top_veto = send_relay("cli", "presets", HostKind::Herdr, None, None, json!({}));
+    assert_eq!(
+        presets_top_veto.response["error"]["data"]["code"], "not_authorized",
+        "missing caller on presets must honor top-level herdr veto: {presets_top_veto:?}"
+    );
+    let doctor_top_veto = send_relay(
+        "doctor",
+        "doctor",
+        HostKind::Herdr,
+        None,
+        None,
+        json!({"no_start": true}),
+    );
+    assert_eq!(
+        doctor_top_veto.response["error"]["data"]["code"], "not_authorized",
+        "missing caller on doctor must honor top-level herdr veto: {doctor_top_veto:?}"
+    );
+
+    // 2. `caller: null` on `presets` and `doctor` + `hc` explicit veto MUST be rejected with
+    //    `not_authorized`; unmatched user-supplied `hc` socket MUST NOT bypass the veto.
+    fs::write(
+        sb.mock_state.join("hc_info.json"),
+        json!({"result": {"core": {"allow_private_relay": false}}}).to_string(),
+    )
+    .unwrap();
+    fs::write(sb.mock_state.join("hc_info_fail_unknown_socket"), "1").unwrap();
+    let hc_presets_null = send_relay(
+        "cli",
+        "presets",
+        HostKind::Hc,
+        None,
+        None,
+        json!({"caller": null}),
+    );
+    assert_eq!(
+        hc_presets_null.response["error"]["data"]["code"], "not_authorized",
+        "caller:null on presets must honor hc veto: {hc_presets_null:?}"
+    );
+    let hc_doctor_null = send_relay(
+        "doctor",
+        "doctor",
+        HostKind::Hc,
+        None,
+        None,
+        json!({"caller": null, "no_start": true}),
+    );
+    assert_eq!(
+        hc_doctor_null.response["error"]["data"]["code"], "not_authorized",
+        "caller:null on doctor must honor hc veto: {hc_doctor_null:?}"
+    );
+    let hc_bogus_sock = send_relay(
+        "cli",
+        "presets",
+        HostKind::Hc,
+        None,
+        Some("/tmp/fix08-hc-bogus.sock"),
+        json!({"caller": null}),
+    );
+    assert_eq!(
+        hc_bogus_sock.response["error"]["data"]["code"], "not_authorized",
+        "unmatched bogus hc socket must NOT bypass hc veto: {hc_bogus_sock:?}"
+    );
+
+    // 3. Multi-session herdr: one session forbids, one explicitly permits, one is unspecified.
+    let sock_forbid = "/tmp/fix08-herdr-forbid.sock";
+    let sock_allow = "/tmp/fix08-herdr-allow.sock";
+    let sock_neutral = "/tmp/fix08-herdr-neutral.sock";
+    fs::write(
+        sb.mock_state.join("sessions.json"),
+        json!({
+            "sessions": [
+                {"name": "forbid", "running": true, "socket_path": sock_forbid, "allow_private_relay": false},
+                {"name": "allow", "running": true, "socket_path": sock_allow, "allow_private_relay": true},
+                {"name": "neutral", "running": true, "socket_path": sock_neutral}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 3a. Multi-session + no socket + one forbids -> denied for both callerless presets and ordinary who.
+    let multi_no_sock_presets =
+        send_relay("cli", "presets", HostKind::Herdr, None, None, json!({}));
+    assert_eq!(
+        multi_no_sock_presets.response["error"]["data"]["code"],
+        "not_authorized"
+    );
+    let multi_no_sock_who = send_relay(
+        "cli",
+        "who",
+        HostKind::Herdr,
+        Some("w1:p1"),
+        None,
+        json!({
+            "caller": {"host": "herdr", "pane_id": "w1:p1"},
+            "args": {}
+        }),
+    );
+    assert_eq!(
+        multi_no_sock_who.response["error"]["data"]["code"],
+        "not_authorized"
+    );
+
+    // 3b. Unmatched user-supplied socket MUST NEVER bypass a running session's veto.
+    let unmatched_presets = send_relay(
+        "cli",
+        "presets",
+        HostKind::Herdr,
+        None,
+        Some("/tmp/fix08-unmatched.sock"),
+        json!({}),
+    );
+    assert_eq!(
+        unmatched_presets.response["error"]["data"]["code"],
+        "not_authorized"
+    );
+    let unmatched_who = send_relay(
+        "cli",
+        "who",
+        HostKind::Herdr,
+        Some("w1:p1"),
+        Some("/tmp/fix08-unmatched.sock"),
+        json!({
+            "caller": {
+                "host": "herdr",
+                "pane_id": "w1:p1",
+                "socket_path": "/tmp/fix08-unmatched.sock"
+            },
+            "args": {}
+        }),
+    );
+    assert_eq!(
+        unmatched_who.response["error"]["data"]["code"],
+        "not_authorized"
+    );
+
+    // 3c. Explicitly pointing to the forbidding session -> `not_authorized`.
+    let forbid_session_who = send_relay(
+        "cli",
+        "who",
+        HostKind::Herdr,
+        Some("w1:p1"),
+        Some(sock_forbid),
+        json!({
+            "caller": {"host": "herdr", "pane_id": "w1:p1", "socket_path": sock_forbid},
+            "args": {}
+        }),
+    );
+    assert_eq!(
+        forbid_session_who.response["error"]["data"]["code"],
+        "not_authorized"
+    );
+
+    // 3d. Explicitly pointing to the allowed session -> succeeds!
+    //     Callerless `presets` / `doctor` must NOT fabricate any business caller identity.
+    let allowed_presets = send_relay(
+        "cli",
+        "presets",
+        HostKind::Herdr,
+        None,
+        Some(sock_allow),
+        json!({"caller": null}),
+    );
+    assert!(
+        allowed_presets.response["error"].is_null(),
+        "explicit allowed session presets failed: {allowed_presets:?}"
+    );
+    assert!(
+        allowed_presets.response["result"]["active_host"].is_null(),
+        "policy-query routing must NEVER fabricate active_host / caller identity: {allowed_presets:?}"
+    );
+
+    let allowed_doctor = send_relay(
+        "doctor",
+        "doctor",
+        HostKind::Herdr,
+        None,
+        Some(sock_allow),
+        json!({"caller": null, "no_start": true}),
+    );
+    assert!(
+        allowed_doctor.response["error"].is_null(),
+        "explicit allowed session doctor failed: {allowed_doctor:?}"
+    );
+    assert_eq!(
+        allowed_doctor.response["result"]["identity_checks"],
+        json!([]),
+        "policy-query routing must NEVER fabricate caller identity checks: {allowed_doctor:?}"
+    );
+
+    // Legitimate ordinary `who` on the allowed session and neutral (`Unspecified`) session succeed.
+    for ep in [sock_allow, sock_neutral] {
+        let ok_who = send_relay(
+            "cli",
+            "who",
+            HostKind::Herdr,
+            Some("w1:p1"),
+            Some(ep),
+            json!({
+                "caller": {"host": "herdr", "pane_id": "w1:p1", "socket_path": ep},
+                "args": {}
+            }),
+        );
+        assert!(
+            ok_who.response["error"].is_null(),
+            "legitimate ordinary who over relay failed for {ep}: {ok_who:?}"
+        );
+    }
+
+    // 4. Management calls remain unconditionally refused on relay (`not_authorized`).
+    let mgmt_list = send_relay(
+        "cli",
+        "list_agents",
+        HostKind::Herdr,
+        None,
+        Some(sock_allow),
+        json!({}),
+    );
+    assert_eq!(
+        mgmt_list.response["error"]["data"]["code"],
+        "not_authorized"
+    );
+    let mgmt_cli = send_relay(
+        "manage_cli",
+        "presets",
+        HostKind::Herdr,
+        None,
+        Some(sock_allow),
+        json!({}),
+    );
+    assert_eq!(mgmt_cli.response["error"]["data"]["code"], "not_authorized");
+    let mgmt_auth_payload = send_relay(
+        "cli",
+        "get_result",
+        HostKind::Herdr,
+        Some("w1:p1"),
+        Some(sock_allow),
+        json!({
+            "caller": {"host": "herdr", "pane_id": "w1:p1", "socket_path": sock_allow},
+            "auth": {"kind": "cli_session", "session_id": "ms_fake"},
+            "args": {"id": "a_00000000000000000000000000000000"}
+        }),
+    );
+    assert_eq!(
+        mgmt_auth_payload.response["error"]["data"]["code"],
+        "not_authorized"
+    );
+
+    // 5. Distinct error codes: mismatch -> `auth_denied`, invalid structure -> `invalid_argument`.
+    let mismatch_pane = send_relay(
+        "cli",
+        "presets",
+        HostKind::Herdr,
+        Some("w1:p1"),
+        Some(sock_allow),
+        json!({"caller": null}),
+    );
+    assert_eq!(
+        mismatch_pane.response["error"]["data"]["code"],
+        "auth_denied"
+    );
+    let mismatch_endpoint = send_relay(
+        "cli",
+        "who",
+        HostKind::Herdr,
+        Some("w1:p1"),
+        Some(sock_allow),
+        json!({
+            "caller": {"host": "herdr", "pane_id": "w1:p1", "socket_path": sock_forbid},
+            "args": {}
+        }),
+    );
+    assert_eq!(
+        mismatch_endpoint.response["error"]["data"]["code"],
+        "auth_denied"
+    );
+    let invalid_non_obj = send_relay(
+        "cli",
+        "presets",
+        HostKind::Herdr,
+        None,
+        Some(sock_allow),
+        json!(["bad"]),
+    );
+    assert_eq!(
+        invalid_non_obj.response["error"]["data"]["code"],
+        "invalid_argument"
+    );
+    let invalid_caller_shape = send_relay(
+        "cli",
+        "who",
+        HostKind::Herdr,
+        Some("w1:p1"),
+        Some(sock_allow),
+        json!({"caller": {"unexpected": true}}),
+    );
+    assert_eq!(
+        invalid_caller_shape.response["error"]["data"]["code"],
+        "invalid_argument"
+    );
+    let missing_caller_on_who = send_relay(
+        "cli",
+        "who",
+        HostKind::Herdr,
+        None,
+        Some(sock_allow),
+        json!({"args": {}}),
+    );
+    assert_eq!(
+        missing_caller_on_who.response["error"]["data"]["code"],
+        "invalid_argument"
+    );
+
+    // 6. Verify `require_host_signal = true` still distinguishes `Unspecified` vs `ExplicitlyPermitted`.
+    sb.stop_daemon();
+    relay_http::write_config_toml(
+        &sb.state_dir,
+        "[relay]\nenabled = true\nallowed_hosts = [\"herdr\"]\nrequire_host_signal = true\n",
+    );
+    assert!(
+        sb.run_no_stdin(&["daemon", "start", "--json"], &[])
+            .status
+            .success()
+    );
+    let strict_desc = relay_http::read_relay_descriptor(&sb.state_dir);
+    let send_strict = |ep: &str| {
+        let now = relay_http::now_utc_ms();
+        let env = relay_http::build_signed_relay_envelope(
+            &strict_desc,
+            relay_http::new_relay_id(),
+            relay_http::new_nonce(),
+            "cli",
+            "presets",
+            HostKind::Herdr,
+            None,
+            Some(ep.to_string()),
+            now,
+            now + 30_000,
+            json!({"caller": null}),
+        );
+        relay_http::send_relay_envelope(&sb.state_dir, &env, true, Duration::from_secs(5))
+    };
+    let strict_neutral = send_strict(sock_neutral);
+    assert_eq!(
+        strict_neutral.response["error"]["data"]["code"], "not_authorized",
+        "require_host_signal=true must deny Unspecified session: {strict_neutral:?}"
+    );
+    let strict_allowed = send_strict(sock_allow);
+    assert!(
+        strict_allowed.response["error"].is_null(),
+        "require_host_signal=true must allow ExplicitlyPermitted session: {strict_allowed:?}"
+    );
+}
+
+#[test]
+fn fix17_4_relay_fallback_distinguishes_os_restriction_from_integrity_and_management() {
+    use std::os::unix::fs::symlink;
+
+    let sb = ParitySandbox::new();
+    sb.seed_herdr_roster();
+    relay_http::write_config_toml(
+        &sb.state_dir,
+        "[relay]\nenabled = true\nallowed_hosts = [\"herdr\"]\n",
+    );
+    assert!(
+        sb.run_no_stdin(&["daemon", "start", "--json"], &[])
+            .status
+            .success()
+    );
+    assert!(sb.state_dir.join("relay/relay.json").exists());
+
+    let herdr_envs = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+
+    // 1. Real OS EACCES on direct IPC socket (`chmod 0000` on socket file):
+    //    - Ordinary `patmat who --json` falls back cleanly to private file-relay and succeeds.
+    //    - Management `patmat manage who --json` fails closed (`auth_denied`), zero relay.
+    let orig_sock_mode = fs::symlink_metadata(&sb.socket_path)
+        .unwrap()
+        .permissions()
+        .mode();
+    fs::set_permissions(&sb.socket_path, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let ordinary_eacces = sb.run_no_stdin(&["who", "--json"], &herdr_envs);
+    let mgmt_eacces = sb.run_no_stdin(&["manage", "who", "--json"], &[]);
+
+    fs::set_permissions(&sb.socket_path, fs::Permissions::from_mode(orig_sock_mode)).unwrap();
+
+    assert!(
+        ordinary_eacces.status.success(),
+        "real OS EACCES on direct IPC socket should fall back to host-permitted relay: stdout={} stderr={}",
+        String::from_utf8_lossy(&ordinary_eacces.stdout),
+        String::from_utf8_lossy(&ordinary_eacces.stderr)
+    );
+    let (mgmt_shape, _) = extract_cli_json_error(&mgmt_eacces);
+    assert_eq!(
+        mgmt_shape.code, "auth_denied",
+        "management command must refuse relay on direct IPC restriction"
+    );
+
+    // 2. Integrity attack: symlinked socket inside a directory literally named "Permission denied"
+    //    MUST fail closed (`daemon_unavailable`) and NEVER fall back to relay!
+    let short_tmp = tempfile::Builder::new()
+        .prefix("p17-")
+        .tempdir_in(if cfg!(target_os = "macos") {
+            "/private/tmp"
+        } else {
+            "/tmp"
+        })
+        .unwrap();
+    let decoy_rt = short_tmp.path().join("Permission denied");
+    fs::create_dir_all(&decoy_rt).unwrap();
+    fs::set_permissions(&decoy_rt, fs::Permissions::from_mode(0o700)).unwrap();
+    let sym_sock = decoy_rt.join("d.sock");
+    symlink(&sb.socket_path, &sym_sock).unwrap();
+
+    let sym_out = sb.run_no_stdin(
+        &["who", "--json"],
+        &[
+            ("HERDR_ENV", "1"),
+            ("HERDR_PANE_ID", "w1:p1"),
+            ("PATMAT_SOCKET", sym_sock.to_str().unwrap()),
+        ],
+    );
+    let (sym_shape, _) = extract_cli_json_error(&sym_out);
+    assert_eq!(
+        sym_shape.code, "daemon_unavailable",
+        "symlinked socket must NEVER fall back to relay even if path contains 'Permission denied'"
+    );
+
+    // 3. Integrity attack: unsafe 0755 runtime directory MUST fail closed (`auth_denied`) and
+    //    NEVER fall back to relay!
+    let open_rt = short_tmp.path().join("open755");
+    fs::create_dir_all(&open_rt).unwrap();
+    fs::set_permissions(&open_rt, fs::Permissions::from_mode(0o755)).unwrap();
+    let open_sock = open_rt.join("d.sock");
+    let open_out = sb.run_no_stdin(
+        &["who", "--json"],
+        &[
+            ("HERDR_ENV", "1"),
+            ("HERDR_PANE_ID", "w1:p1"),
+            ("PATMAT_SOCKET", open_sock.to_str().unwrap()),
+        ],
+    );
+    let (open_shape, _) = extract_cli_json_error(&open_out);
+    assert_eq!(
+        open_shape.code, "auth_denied",
+        "unsafe 0755 runtime_dir must NEVER fall back to relay"
+    );
+
+    sb.stop_daemon();
 }

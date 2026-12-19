@@ -1539,3 +1539,116 @@ fn f4_f5_codex_peer_identity_and_verified_rust_binary_registration() {
         "mgr-00000000000000000000000000000000",
     );
 }
+
+#[test]
+fn codex_unified_platform_isolation_policy_blocks_non_macos_and_unproven_macos() {
+    use patmat::desktop::plan::{
+        DesktopIsolationKind, DesktopPlanContext, DesktopVerificationStatus, IsolationProofResult,
+        build_desktop_plan_for_platform,
+    };
+    use patmat::desktop::registration::target_os_supports_shared_cli_isolation;
+    use std::collections::HashMap;
+
+    let sb = DesktopSandbox::new();
+    let codex_dir = sb.home_dir().join(".codex");
+    let dotfiles = sb.home_dir().join("dotfiles");
+    fs::create_dir_all(&codex_dir).unwrap();
+    fs::create_dir_all(&dotfiles).unwrap();
+    let real_cfg = dotfiles.join("codex.toml");
+    let cfg_link = codex_dir.join("config.toml");
+    let orig_toml = "[mcp_servers.patmat]\ncommand = \"/usr/local/bin/patmat\"\nargs = [\"mcp\"]\n\n[mcp_servers.other]\ncommand = \"/usr/bin/true\"\nargs = []\n";
+    fs::write(&real_cfg, orig_toml).unwrap();
+    symlink(&real_cfg, &cfg_link).unwrap();
+
+    let mut attempted_proven = HashMap::new();
+    attempted_proven.insert(
+        CODEX_CLIENT_ID.to_string(),
+        IsolationProofResult::Proven {
+            detail: "attempted bypass".to_string(),
+        },
+    );
+    let ctx_with_override = DesktopPlanContext {
+        home_dir: sb.home_dir().to_path_buf(),
+        applications_dirs: vec![sb.home_dir().join("Applications")],
+        trusted_executable: sb.patmat_bin(),
+        pairings: HashMap::new(),
+        isolation_overrides: attempted_proven,
+    };
+
+    // Non-macOS platforms MUST block Codex shared-config auto-write even with a Proven override.
+    for target_os in ["linux", "windows"] {
+        let supported = target_os_supports_shared_cli_isolation(target_os);
+        assert!(!supported);
+        let report =
+            build_desktop_plan_for_platform(&ctx_with_override, target_os, supported, None);
+        let codex = report
+            .clients
+            .iter()
+            .find(|c| c.client_id == CODEX_CLIENT_ID)
+            .unwrap();
+        assert_eq!(
+            codex.config.isolation_kind,
+            DesktopIsolationKind::SharedWithCli
+        );
+        assert!(codex.config.entry_is_symlink);
+        assert!(!codex.config.isolation_proof.is_proven());
+        assert!(!codex.config.auto_write_allowed);
+        assert_eq!(
+            codex.verification_status,
+            DesktopVerificationStatus::BlockedIsolationFailure
+        );
+        assert!(!codex.complete);
+        assert_eq!(
+            codex.config.preserved_unrelated_entries,
+            vec!["other".to_string(), "patmat".to_string()]
+        );
+    }
+
+    // macOS without explicit live proof ALSO keeps Codex blocked (`safe_to_suggest_shared_write == false`).
+    let ctx_default = DesktopPlanContext {
+        isolation_overrides: HashMap::new(),
+        ..ctx_with_override.clone()
+    };
+    let mac_default = build_desktop_plan_for_platform(
+        &ctx_default,
+        "macos",
+        target_os_supports_shared_cli_isolation("macos"),
+        None,
+    );
+    let mac_codex_default = mac_default
+        .clients
+        .iter()
+        .find(|c| c.client_id == CODEX_CLIENT_ID)
+        .unwrap();
+    assert!(!mac_codex_default.config.isolation_proof.is_proven());
+    assert!(!mac_codex_default.config.auto_write_allowed);
+    assert_eq!(
+        mac_codex_default.verification_status,
+        DesktopVerificationStatus::BlockedIsolationFailure
+    );
+
+    // Only on macOS with explicit Proven result does auto_write_allowed become true (still not complete).
+    let mac_proven = build_desktop_plan_for_platform(
+        &ctx_with_override,
+        "macos",
+        target_os_supports_shared_cli_isolation("macos"),
+        None,
+    );
+    let mac_codex_proven = mac_proven
+        .clients
+        .iter()
+        .find(|c| c.client_id == CODEX_CLIENT_ID)
+        .unwrap();
+    assert!(mac_codex_proven.config.isolation_proof.is_proven());
+    assert!(mac_codex_proven.config.auto_write_allowed);
+    assert!(!mac_codex_proven.complete);
+
+    // Original TOML bytes & symlink remain untouched.
+    assert_eq!(fs::read_to_string(&real_cfg).unwrap(), orig_toml);
+    assert!(
+        fs::symlink_metadata(&cfg_link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}

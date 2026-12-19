@@ -2,15 +2,25 @@
 //! daemon. Request arguments reject unknown fields; readers ignore unknown response fields.
 
 use patmat_core::answer::AnswerStatus;
+use patmat_core::close::{
+    AffectedTaskOutcomeKind, CloseImpactReason, CloseItemOutcomeKind, CloseStatus,
+};
 use patmat_core::config::{AfterStartMode, ConfigValidationIssue};
 use patmat_core::envelope::SubjectSource;
 use patmat_core::evidence::{ManagedTurnOutcome, ManagedTurnState, SteerStatus, StopStatus};
 use patmat_core::identity::{CallerClaims, HostKind};
 use patmat_core::presets::{PresetClientStatus, PresetScopeFilter, PresetView};
 use patmat_core::projection::{WaitingOn, format_elapsed_compact};
+use patmat_core::queue::{
+    AutoVerificationReport, ResolutionSource, ResolutionState, ResolveDeliveryAction,
+};
 use patmat_core::readiness::{ContextInjectionSummary, StartupIdentityStage};
 use patmat_core::roster::{RosterMatchKind, RosterScope, tilde_path};
 use patmat_core::screen::{InputState, ScreenAssessment, ScreenPromptKind};
+use patmat_core::service::{
+    DaemonStartMode, DaemonStopReason, LastDaemonError, PassiveHostSummary, QueueResumeGateRecord,
+    UninstallWorkSummary,
+};
 use patmat_core::{ErrorCode, PatmatError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -55,12 +65,26 @@ pub enum Method {
     Doctor,
     DaemonStatus,
     DaemonStop,
+    DaemonWorkInventory,
+    DaemonPrepareUninstall,
+    DaemonResumeQueue,
     ManageAuthorize,
     ManagePair,
+    ManageUpgrade,
     ManageConnections,
     ManageRevoke,
     ListAgents,
     AskAgent,
+    CancelTask,
+    ResolveDelivery,
+    SendMessage,
+    StartAgent,
+    RenameAgent,
+    CloseAgent,
+    ListTasks,
+    PeekAgent,
+    InterruptAgent,
+    AnswerDialog,
     Selftest,
 }
 
@@ -86,12 +110,26 @@ impl Method {
         Method::Doctor,
         Method::DaemonStatus,
         Method::DaemonStop,
+        Method::DaemonWorkInventory,
+        Method::DaemonPrepareUninstall,
+        Method::DaemonResumeQueue,
         Method::ManageAuthorize,
         Method::ManagePair,
+        Method::ManageUpgrade,
         Method::ManageConnections,
         Method::ManageRevoke,
         Method::ListAgents,
         Method::AskAgent,
+        Method::CancelTask,
+        Method::ResolveDelivery,
+        Method::SendMessage,
+        Method::StartAgent,
+        Method::RenameAgent,
+        Method::CloseAgent,
+        Method::ListTasks,
+        Method::PeekAgent,
+        Method::InterruptAgent,
+        Method::AnswerDialog,
         Method::Selftest,
     ];
 
@@ -117,12 +155,26 @@ impl Method {
             Method::Doctor => "doctor",
             Method::DaemonStatus => "daemon_status",
             Method::DaemonStop => "daemon_stop",
+            Method::DaemonWorkInventory => "daemon_work_inventory",
+            Method::DaemonPrepareUninstall => "daemon_prepare_uninstall",
+            Method::DaemonResumeQueue => "daemon_resume_queue",
             Method::ManageAuthorize => "manage_authorize",
             Method::ManagePair => "manage_pair",
+            Method::ManageUpgrade => "manage_upgrade",
             Method::ManageConnections => "manage_connections",
             Method::ManageRevoke => "manage_revoke",
             Method::ListAgents => "list_agents",
             Method::AskAgent => "ask_agent",
+            Method::CancelTask => "cancel_task",
+            Method::ResolveDelivery => "resolve_delivery",
+            Method::SendMessage => "send_message",
+            Method::StartAgent => "start_agent",
+            Method::RenameAgent => "rename_agent",
+            Method::CloseAgent => "close_agent",
+            Method::ListTasks => "list_tasks",
+            Method::PeekAgent => "peek_agent",
+            Method::InterruptAgent => "interrupt_agent",
+            Method::AnswerDialog => "answer_dialog",
             Method::Selftest => "selftest",
         }
     }
@@ -176,6 +228,22 @@ impl RpcError {
             code: rpc_code::APPLICATION_ERROR,
             message: err.message.clone(),
             data: serde_json::to_value(err).ok(),
+        }
+    }
+
+    /// An application failure carrying the Q20 error object plus one structured extra payload
+    /// field (e.g. `pending_item` for `pending_slot_occupied`). Standard [`Self::into_patmat_error`]
+    /// continues to deserialize [`PatmatError`] cleanly while rich callers can read the extra field.
+    pub fn application_with_extra(err: &PatmatError, extra_key: &str, extra_val: Value) -> Self {
+        let mut data =
+            serde_json::to_value(err).unwrap_or_else(|_| Value::Object(Default::default()));
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert(extra_key.to_string(), extra_val);
+        }
+        RpcError {
+            code: rpc_code::APPLICATION_ERROR,
+            message: err.message.clone(),
+            data: Some(data),
         }
     }
 
@@ -315,6 +383,53 @@ pub mod capability {
     /// Daemon supports parent-only structured sub-agent dialog answering (`Method::Answer`) with
     /// ephemeral in-memory one-time `prompt_id` issuance in `peek` and zero persistence (`#30`).
     pub const MANAGED_ANSWER_V1: &str = "managed.answer.v1";
+    /// Daemon supports per-target durable delivery queueing, crash-safe send claim, host-specific
+    /// input protection, sub-agent busy reasons, and per-target pause on `delivery_unknown` (`#39`).
+    pub const DELIVERY_QUEUE_V1: &str = "delivery.queue.v1";
+    /// Daemon supports ordinary shared pending-slot dedup & explicit replace (`ask`/`tell`),
+    /// atomic `cancel_task` (ordinary self-only + full management), and revocation-coupled queue
+    /// cancellation (`#40`).
+    pub const QUEUE_CONTROL_V1: &str = "delivery.queue_control.v1";
+    /// Daemon enforces shared Phase 3 management provenance/scope authorization, per-client
+    /// legacy-to-full desktop upgrade (`Method::ManageUpgrade`), ambiguous-provenance local
+    /// confirmation, and enriched per-session `list_agents` discovery (`#35`).
+    pub const MANAGEMENT_PHASE3_AUTH_V1: &str = "management.phase3_auth.v1";
+    /// Daemon supports explicit kernel-bound continuous CLI management sessions with 15-minute
+    /// idle timeout, non-renewing passive polling, and strict non-inheritance (`#35`).
+    pub const MANAGEMENT_CLI_SESSION_V1: &str = "management.cli_session.v1";
+    /// Client/library exposes four-desktop-client discovery, isolation, and credential-free
+    /// registration plans & verification status (`#35`).
+    pub const MANAGEMENT_DESKTOP_PLAN_V1: &str = "management.desktop_plan.v1";
+    /// Daemon supports Phase 3 per-user service lifecycle state, manual-stop pause semantics,
+    /// execution-side reattach descriptors, and pre-reinstall queue pause gates (`#47`).
+    pub const SERVICE_LIFECYCLE_V1: &str = "service.lifecycle.v1";
+    /// Daemon supports Phase 3 shared sub-agent turns between parent and management, `send_message`,
+    /// `list_tasks`, Codex automatic result matching/reconciliation, and original-initiator
+    /// success-notification suppression (`#43`).
+    pub const SHARED_TURNS_RESULTS_V1: &str = "managed.shared_turns_results.v1";
+    /// Daemon supports host-permitted private file-relay for restricted ordinary clients while
+    /// keeping global management & sessions strictly on direct verifiable IPC (`#48`).
+    pub const RESTRICTED_RELAY_V1: &str = "transport.restricted_relay.v1";
+    /// Daemon supports optional loopback-only local network entry with bearer token, Host/Origin,
+    /// and body-size enforcement (`#48`).
+    pub const LOOPBACK_HTTP_V1: &str = "transport.loopback_http.v1";
+    /// Daemon supports global management bounded screen peek (`peek_agent`), turn-scoped
+    /// interruption (`interrupt_agent`), and one-shot structured dialog answering (`answer_dialog`)
+    /// sharing per-instance locks, turn control, and zero-persistence invariants (`#37`).
+    pub const MANAGEMENT_OBSERVE_CONTROL_V1: &str = "management.observe_control.v1";
+    /// Daemon supports durable queue restart recovery, batch traceability, automatic
+    /// `delivery_unknown` verification, and full-management `resolve_delivery` (`#42`).
+    pub const DELIVERY_RECOVERY_V1: &str = "delivery.recovery.v1";
+    /// Daemon supports full-management independent Main Agent launch (`start_agent`) and
+    /// Main-Agent-only safe rename (`rename_agent`) (`#36`).
+    pub const MANAGEMENT_START_RENAME_V1: &str = "management.start_rename.v1";
+    /// Daemon supports full-management safe `close_agent` with verified idle direct close,
+    /// zero-draft-leak impact snapshot confirmation/re-verification, cascade sub-agent cleanup,
+    /// and confirmed parent-exit cleanup (`#38`).
+    pub const MANAGEMENT_CLOSE_AGENT_V1: &str = "management.close_agent.v1";
+    /// Daemon supports unified in-flight recovery, live uninstall work inventory & transition
+    /// coordination, and explicit post-reinstall queue resume confirmation (`#46`).
+    pub const INFLIGHT_RECOVERY_UNINSTALL_GUARD_V1: &str = "recovery.uninstall_guard.v1";
 }
 
 /// Capabilities actively supported and advertised by this daemon build.
@@ -336,6 +451,20 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     capability::SPAWN_RESERVATIONS_V1,
     capability::PEEK_AND_PROGRESS_V1,
     capability::MANAGED_ANSWER_V1,
+    capability::DELIVERY_QUEUE_V1,
+    capability::QUEUE_CONTROL_V1,
+    capability::MANAGEMENT_PHASE3_AUTH_V1,
+    capability::MANAGEMENT_CLI_SESSION_V1,
+    capability::MANAGEMENT_DESKTOP_PLAN_V1,
+    capability::SERVICE_LIFECYCLE_V1,
+    capability::SHARED_TURNS_RESULTS_V1,
+    capability::RESTRICTED_RELAY_V1,
+    capability::LOOPBACK_HTTP_V1,
+    capability::MANAGEMENT_OBSERVE_CONTROL_V1,
+    capability::DELIVERY_RECOVERY_V1,
+    capability::MANAGEMENT_START_RENAME_V1,
+    capability::MANAGEMENT_CLOSE_AGENT_V1,
+    capability::INFLIGHT_RECOVERY_UNINSTALL_GUARD_V1,
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -415,6 +544,10 @@ pub struct OrdinaryParams<A> {
 
 fn is_false(v: &bool) -> bool {
     !*v
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 fn is_default_scope(scope: &RosterScope) -> bool {
@@ -854,12 +987,65 @@ impl CardResult {
     }
 }
 
-/// Arguments for the `tell` IPC method (Issue #7; rulings Q13, Q14, Q17, Q19).
+/// Summary of an existing unstarted pending item occupying the caller's single ordinary pending
+/// slot (`ask` / `tell`) to a target (Phase 3 Issue #40 AC1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingSlotInfo {
+    pub id: String,
+    pub operation_id: String,
+    pub message_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    pub body: String,
+    pub target_instance_id: String,
+    pub target_address: String,
+    pub queue_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defer_reason: Option<String>,
+    pub created_at: i64,
+    pub waited_ms: i64,
+    pub waited_display: String,
+}
+
+impl PendingSlotInfo {
+    /// Human-readable summary showing original id, kind, waited duration, optional subject, and
+    /// full original content so the sender can decide whether to replace or cancel it.
+    pub fn render_text(&self) -> String {
+        let mut lines = vec![format!(
+            "Existing queued {} {} → {} (waited: {}{}):",
+            self.message_kind,
+            self.id,
+            self.target_address,
+            self.waited_display,
+            self.defer_reason
+                .as_deref()
+                .map(|r| format!(", reason: {r}"))
+                .unwrap_or_default()
+        )];
+        if let Some(subj) = self.subject.as_deref().filter(|s| !s.is_empty()) {
+            lines.push(format!("subject: {subj}"));
+        }
+        lines.push(format!("content:\n{}", self.body));
+        lines.join("\n")
+    }
+}
+
+/// Arguments for the `tell` IPC method (Issue #7; rulings Q13, Q14, Q17, Q19; extended in #40).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TellArgs {
     pub to: String,
     pub body: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub replace: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_id: Option<String>,
+}
+
+impl TellArgs {
+    pub fn requires_queue_control_cap(&self) -> bool {
+        self.replace || self.replace_id.is_some()
+    }
 }
 
 /// Result of the `tell` IPC method.
@@ -878,16 +1064,49 @@ pub struct TellResult {
     pub session: SessionSummary,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Durable per-target queue state (`queued`, `sending`, `delivered`, `failed`,
+    /// `delivery_unknown`, `cancelled`, `replaced`, `ended_target_gone`, #39/#40).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_state: Option<String>,
+    /// Canonical screen-text-free reason this notice was deferred while queued (#39).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defer_reason: Option<String>,
+    /// Last delivery/readiness attempt timestamp in UTC ms (#39).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_attempt_at: Option<i64>,
+    /// Set when the target's queue is paused (e.g. `delivery_unknown`, #39 AC4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_paused_reason: Option<String>,
+    /// Set when this `tell` explicitly replaced a previous unstarted queued message (#40).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_id: Option<String>,
 }
 
 impl TellResult {
-    /// Baseline one-line confirmation printed by `patmat tell` when delivery is confirmed.
+    /// Baseline one-line confirmation printed by `patmat tell` (distinguishes delivered vs queued).
     pub fn cli_line(&self) -> String {
-        format!("Delivered tell {} → {}.", self.id, self.to_brief)
+        let rep_suffix = match self.replaced_id.as_deref() {
+            Some(old) if !old.is_empty() => format!(" [replaced {old}]"),
+            _ => String::new(),
+        };
+        if self.delivery == "queued" {
+            let reason_suffix = match self.defer_reason.as_deref() {
+                Some(r) if !r.is_empty() => format!(" ({r})"),
+                _ => String::new(),
+            };
+            return format!(
+                "Queued tell {} → {}{}{}. Will deliver automatically when target is safe idle.",
+                self.id, self.to_brief, rep_suffix, reason_suffix
+            );
+        }
+        format!(
+            "Delivered tell {} → {}{}.",
+            self.id, self.to_brief, rep_suffix
+        )
     }
 }
 
-/// Arguments for the `ask` IPC method (Issue #8; rulings Q5, Q8, Q14, Q16, Q19).
+/// Arguments for the `ask` IPC method (Issue #8; rulings Q5, Q8, Q14, Q16, Q19; extended in #40).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AskArgs {
@@ -895,6 +1114,16 @@ pub struct AskArgs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
     pub body: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub replace: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_id: Option<String>,
+}
+
+impl AskArgs {
+    pub fn requires_queue_control_cap(&self) -> bool {
+        self.replace || self.replace_id.is_some()
+    }
 }
 
 /// Arguments for the `reply` IPC method (Issue #8; rulings Q15, Q18, Q19, Q29).
@@ -946,6 +1175,93 @@ pub struct ReplyInfo {
     pub saved_at: i64,
 }
 
+/// Matched automatic transcript result metadata (Phase 3 #43/#44; ADR 0007).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoResultInfo {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    pub saved_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<i64>,
+}
+
+/// One persisted result revision in the auto-result / explicit-reply reconciliation trail (#43).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResultRevisionInfo {
+    pub revision_seq: i64,
+    pub source: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    pub discrepancy_against_prev: bool,
+    pub created_at: i64,
+}
+
+/// Reconciliation and discrepancy trace between automatic transcript output and explicit `reply` (#43).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResultDiscrepancyInfo {
+    pub detected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notified_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revisions: Vec<ResultRevisionInfo>,
+}
+
+/// Persisted batch-membership traceability for merged ordinary peer batches (#41 / #42).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryBatchInfo {
+    pub batch_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_marker: Option<String>,
+    pub batch_size: i64,
+    pub batch_index: i64,
+}
+
+/// Separate persisted resolution record for a `delivery_unknown` item (#42; ADR 0008).
+///
+/// Strictly separates original delivery evidence (`host_receipt_recorded` stays `false`,
+/// `deliveries.state` stays `"unknown"`), automatic verification findings, explicit human
+/// management choice, any linked re-dispatched new ID, and observed actual outcome.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryResolutionInfo {
+    pub resolution_state: ResolutionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_source: Option<ResolutionSource>,
+    /// Always `false` for `delivery_unknown` records: human choice is NEVER forged as a host receipt.
+    pub host_receipt_recorded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_host_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_verification: Option<AutoVerificationReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_checked_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_decision: Option<ResolveDeliveryAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_operation_id: Option<String>,
+    pub user_confirmed: bool,
+    pub not_received_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redispatched_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redispatched_operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_outcome: Option<String>,
+}
+
 /// Standard Q16 request record shared by `ask`, `reply`, and (#9) `get_result`.
 ///
 /// Independently records `delivery`, `execution`, `answer`, `acceptance`, and `notification`
@@ -976,12 +1292,85 @@ pub struct RequestRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_outcome: Option<ManagedTurnOutcome>,
     /// Distinct result classification separating `answered`, `refused`, `no_reply`, `empty_reply`,
-    /// `read_failed`, and `interrupted` (#27 AC3).
+    /// `read_failed`, `interrupted`, `clarification`, `no_output`, and `failed` (#27 AC3 / #43).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_status: Option<String>,
+    /// Durable per-target queue state (`queued`, `sending`, `delivered`, `failed`,
+    /// `delivery_unknown`, `ended_target_gone`, #39).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_state: Option<String>,
+    /// Canonical screen-text-free reason this request is deferred while queued (#39).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defer_reason: Option<String>,
+    /// Last delivery/readiness attempt timestamp in UTC ms (#39).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_attempt_at: Option<i64>,
+    /// Set when the target's queue is paused (e.g. `delivery_unknown`, #39 AC4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_paused_reason: Option<String>,
+    /// Replacement message ID when this queued request was explicitly replaced before delivery (#40).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_by: Option<String>,
+    /// Cancellation reason when this queued request was cancelled before delivery (#40).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_reason: Option<String>,
+    /// High-level task kind (`peer_ask`, `parent_spawn_prompt`, `parent_child_ask`,
+    /// `management_ask`, `management_send`, #43).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_kind: Option<String>,
+    /// Result completion mode (`explicit_reply` or `auto_result`, #43).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_mode: Option<String>,
+    /// Authoritative result source (`none`, `auto_transcript`, `explicit_reply`,
+    /// `explicit_reply_corrected`, #43).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_source: Option<String>,
+    /// Truthful result availability (`pending`, `available`, `clarification`, `no_output`,
+    /// `unmatched`, `failed`, `refused`, `interrupted`, `exited`, `abandoned`, #43).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_availability: Option<String>,
+    /// Automatically matched transcript result (preserved alongside explicit reply if corrected, #43).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_result: Option<AutoResultInfo>,
+    /// Discrepancy trace and revision history when auto-result and explicit reply both arrive (#43).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discrepancy: Option<ResultDiscrepancyInfo>,
+    /// Authoritative spawning parent instance ID when the target is a sub-agent (#43).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_instance_id: Option<String>,
+    /// Observed elapsed wall-clock milliseconds from creation to completion (or query time, #43).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<i64>,
+    /// Completion timestamp in UTC ms once answered/clarified/failed/interrupted (#43).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<i64>,
+    /// True when the original initiator's active query/wait suppressed an unstarted success
+    /// notification (#43 AC4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_suppressed: Option<bool>,
+    /// Separate `delivery_unknown` verification & resolution audit record (#42; ADR 0008).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_resolution: Option<DeliveryResolutionInfo>,
+    /// Item-by-item merged batch membership metadata when sent inside a peer batch (#41/#42).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<DeliveryBatchInfo>,
+    /// Original `delivery_unknown` message ID when this request was created via confirmed redispatch (#42).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_of_id: Option<String>,
 }
 
-/// Result returned by the `ask` IPC method (Issue #8; rulings Q16, Q20).
+impl RequestRecord {
+    /// Return the authoritative result body (valid explicit `reply` always takes precedence over
+    /// an earlier automatic transcript result, #43 AC3).
+    pub fn authoritative_body(&self) -> Option<&str> {
+        if let Some(ref r) = self.reply {
+            return Some(r.body.as_str());
+        }
+        self.auto_result.as_ref().and_then(|a| a.body.as_deref())
+    }
+}
+
+/// Result returned by the `ask` IPC method (Issue #8; rulings Q16, Q20; extended in #40).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AskResult {
     #[serde(flatten)]
@@ -989,18 +1378,40 @@ pub struct AskResult {
     pub to_brief: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Set when this `ask` explicitly replaced a previous unstarted queued message (#40).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_id: Option<String>,
 }
 
 impl AskResult {
-    /// Baseline one-line confirmation printed by `patmat ask` when delivery is confirmed.
+    /// Baseline one-line confirmation printed by `patmat ask` (distinguishes delivered vs queued).
     pub fn cli_line(&self) -> String {
         let turn_suffix = match self.record.turn {
             Some(turn) => format!(" [turn {turn}]"),
             None => String::new(),
         };
+        let rep_suffix = match self.replaced_id.as_deref() {
+            Some(old) if !old.is_empty() => format!(" [replaced {old}]"),
+            _ => String::new(),
+        };
+        if self.record.delivery == "queued" {
+            let reason_suffix = match self.record.defer_reason.as_deref() {
+                Some(r) if !r.is_empty() => format!(" ({r})"),
+                _ => String::new(),
+            };
+            return format!(
+                "Queued ask {} → {}{}{}{}. Will deliver automatically when target is safe idle; inspect with \"patmat result {}\".",
+                self.record.id,
+                self.to_brief,
+                turn_suffix,
+                rep_suffix,
+                reason_suffix,
+                self.record.id
+            );
+        }
         format!(
-            "Delivered ask {} → {}{}. The reply will come back into this conversation as a new message starting with \"[pat&mat reply {}]\".",
-            self.record.id, self.to_brief, turn_suffix, self.record.id
+            "Delivered ask {} → {}{}{}. The reply will come back into this conversation as a new message starting with \"[pat&mat reply {}]\".",
+            self.record.id, self.to_brief, turn_suffix, rep_suffix, self.record.id
         )
     }
 }
@@ -1128,12 +1539,214 @@ impl RequestRecord {
             }
             lines.push(turn_line);
         }
+        if self.defer_reason.is_some()
+            || self.target_paused_reason.is_some()
+            || self.replaced_by.is_some()
+            || self.cancel_reason.is_some()
+            || matches!(
+                self.queue_state.as_deref(),
+                Some(
+                    "queued"
+                        | "sending"
+                        | "cancelled"
+                        | "replaced"
+                        | "ended_target_gone"
+                        | "delivery_unknown"
+                )
+            )
+        {
+            let mut qparts = Vec::new();
+            if let Some(ref qs) = self.queue_state {
+                qparts.push(format!("queue: {qs}"));
+            }
+            if let Some(ref dr) = self.defer_reason {
+                qparts.push(format!("defer_reason: {dr}"));
+            }
+            if let Some(ref pr) = self.target_paused_reason {
+                qparts.push(format!("target_paused: {pr}"));
+            }
+            if let Some(ref rb) = self.replaced_by {
+                qparts.push(format!("replaced_by: {rb}"));
+            }
+            if let Some(ref cr) = self.cancel_reason {
+                qparts.push(format!("cancel_reason: {cr}"));
+            }
+            if !qparts.is_empty() {
+                lines.push(qparts.join("  "));
+            }
+        }
+        if let Some(ref res) = self.delivery_resolution {
+            let mut dparts = vec![format!("resolution: {}", res.resolution_state.as_str())];
+            if let Some(src) = res.resolution_source {
+                dparts.push(format!("source: {}", src.as_str()));
+            }
+            if let Some(act) = res.human_decision {
+                dparts.push(format!("decision: {}", act.as_str()));
+            }
+            if let Some(ref rid) = res.redispatched_id {
+                dparts.push(format!("redispatched_id: {rid}"));
+            }
+            if let Some(ref out) = res.actual_outcome {
+                dparts.push(format!("outcome: {out}"));
+            }
+            lines.push(dparts.join("  "));
+        }
+        if let Some(ref orig_id) = self.retry_of_id {
+            lines.push(format!("retry_of_id: {orig_id}"));
+        }
+        if let Some(ref batch) = self.batch {
+            lines.push(format!(
+                "batch: {} ({}/{})",
+                batch.batch_id, batch.batch_index, batch.batch_size
+            ));
+        }
+        if self.auto_result.is_some()
+            || self.discrepancy.is_some()
+            || matches!(
+                self.result_availability.as_deref(),
+                Some("clarification" | "no_output" | "unmatched" | "failed")
+            )
+        {
+            let mut rparts = Vec::new();
+            if let Some(ref src) = self.result_source {
+                rparts.push(format!("result_source: {src}"));
+            }
+            if let Some(ref avail) = self.result_availability {
+                rparts.push(format!("result_availability: {avail}"));
+            }
+            if let Some(ref auto) = self.auto_result {
+                if let Some(ref tsrc) = auto.source {
+                    rparts.push(format!("transcript_source: {tsrc}"));
+                }
+                if let Some(dur) = auto.duration_ms {
+                    rparts.push(format!("turn_duration_ms: {dur}"));
+                }
+            }
+            if let Some(elapsed) = self.elapsed_ms {
+                rparts.push(format!("elapsed_ms: {elapsed}"));
+            }
+            if !rparts.is_empty() {
+                lines.push(rparts.join("  "));
+            }
+        }
         if let Some(reply) = &self.reply {
             lines.push(format!("reply ({}, by {}):", reply.kind, reply.by_address));
             lines.push(reply.body.clone());
+            if let Some(ref disc) = self.discrepancy {
+                if disc.detected {
+                    lines.push(format!(
+                        "discrepancy: explicit reply superseded earlier auto_result (revisions={})",
+                        disc.revisions.len()
+                    ));
+                }
+            }
+        } else if let Some(auto) = &self.auto_result {
+            lines.push(format!("auto_result ({}):", auto.kind));
+            if let Some(ref body) = auto.body {
+                if !body.is_empty() {
+                    lines.push(body.clone());
+                }
+            }
         }
         lines.join("\n")
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonStopParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<DaemonStopReason>,
+}
+
+/// Strictly read-only live active-work inventory returned by `daemon_work_inventory` (#46 AC3/AC4;
+/// FIX-05 × FIX-10; FIX-23).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonWorkInventoryResult {
+    pub work: UninstallWorkSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_queue_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_notification_seq: Option<i64>,
+    #[serde(default)]
+    pub pending_notification_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_resume_gate: Option<QueueResumeGateRecord>,
+}
+
+/// Parameters for `daemon_prepare_uninstall` (#46 AC3/AC4): atomically re-verifies live active
+/// work under the daemon's queue-gate lock before uninstall proceeds, and arms
+/// `queue-resume-gate.json` when proceeding without `--purge-data`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonPrepareUninstallParams {
+    #[serde(default)]
+    pub continue_with_active_work: bool,
+    #[serde(default)]
+    pub purge_data: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonPrepareUninstallResult {
+    pub allowed: bool,
+    pub work: UninstallWorkSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_queue_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_notification_seq: Option<i64>,
+    #[serde(default)]
+    pub pending_notification_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_resume_gate: Option<QueueResumeGateRecord>,
+}
+
+/// Parameters for `daemon_resume_queue` (#46 AC3/AC4; ADR 0009, Q31).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonResumeQueueParams {
+    #[serde(default)]
+    pub confirm: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_by: Option<String>,
+}
+
+/// Outcome of inspecting or explicitly confirming resumption of the pre-reinstall queue pause gate.
+/// Invariant: `unknown_deliveries_remain_isolated` is ALWAYS `true`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonResumeQueueResult {
+    pub confirmed: bool,
+    pub already_resumed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resumed_targets: Vec<String>,
+    pub resumed_queued_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resumed_queued_ids: Vec<String>,
+    pub excluded_revoked_count: usize,
+    pub excluded_ended_count: usize,
+    pub isolated_delivery_unknown_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub isolated_delivery_unknown_ids: Vec<String>,
+    pub unknown_deliveries_remain_isolated: bool,
+    #[serde(default)]
+    pub resumed_notification_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resumed_notification_seqs: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resumed_notification_targets: Vec<String>,
+    #[serde(default)]
+    pub excluded_ended_notification_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_ended_notification_seqs: Vec<i64>,
+    #[serde(default)]
+    pub paused_target_notification_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paused_target_notification_seqs: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_resume_gate: Option<QueueResumeGateRecord>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1152,6 +1765,30 @@ pub struct DaemonStatusResult {
     pub active_waiters: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uptime_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_mode: Option<DaemonStartMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_by_manual_stop: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_hosts: Vec<PassiveHostSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<LastDaemonError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_paused_pending_confirm: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserved_exec_handles: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reattach_decisions: Vec<patmat_core::reattach::ReattachDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relay_allowed_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loopback_listen_addr: Option<String>,
 }
 
 /// Arguments for the `spawn` RPC method (rulings Q24, Q25 & Phase 2 #23, #27).
@@ -1528,6 +2165,10 @@ pub struct PeekBlockingPrompt {
     pub requires_human: bool,
     pub parent_answerable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub management_answerable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_start: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_end: Option<usize>,
@@ -1891,6 +2532,20 @@ pub struct DoctorDaemonResult {
     pub identity_checks: Vec<patmat_core::doctor::DoctorCheck>,
     pub delivery_summary: DoctorDeliverySummary,
     pub management_clients: Vec<DoctorManagementClientInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uptime_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_mode: Option<DaemonStartMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<LastDaemonError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_paused_pending_confirm: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserved_exec_handles: Option<usize>,
 }
 
 /// Management authorization payload attached to management IPC requests (rulings Q21, Q22, Q23).
@@ -1899,6 +2554,19 @@ pub struct DoctorDaemonResult {
 pub enum ManagementAuth {
     /// Short-lived single-operation grant issued by `manage_authorize` on the SAME IPC connection.
     Cli { grant_id: String },
+    /// Kernel-bound continuous management session opened explicitly in an existing CLI instance
+    /// (Issue #35; ADR 0005 / Q22 / Q28). NEVER accepted for `pair`, `upgrade`, or `revoke`.
+    CliSession {
+        session_id: String,
+        /// True for background polling / passive status checks that MUST NOT extend the 15-minute
+        /// idle expiration timer.
+        #[serde(default, skip_serializing_if = "is_false")]
+        passive: bool,
+        /// Optional host environment hints checked strictly to detect sub-agents and verify live
+        /// Main Agent incarnation (never used to grant privileges).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller: Option<CallerClaims>,
+    },
     /// Per-desktop paired credential verified on EVERY call against `management_clients` + kernel origin.
     Desktop {
         client_id: String,
@@ -1912,6 +2580,178 @@ pub enum ManagementAuth {
     },
 }
 
+/// Authorization capability scope for a paired desktop management client (Issue #35; ADR 0005 Q5/Q29).
+///
+/// Legacy Phase 1/2 pairings default strictly to [`ManagementScope::LegacyBasic`]. Upgrading a
+/// desktop client to [`ManagementScope::Full`] requires explicit per-client user confirmation and
+/// never upgrades other paired clients automatically.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagementScope {
+    /// Original 3-tool Phase 1/2 scope (`list_agents`, `ask_agent` to Main Agents only, `get_result`).
+    #[default]
+    LegacyBasic,
+    /// Full Phase 3 management scope unlocked per client after explicit confirmation.
+    Full,
+}
+
+impl ManagementScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ManagementScope::LegacyBasic => "legacy_basic",
+            ManagementScope::Full => "full",
+        }
+    }
+
+    pub fn is_legacy_basic(self) -> bool {
+        matches!(self, ManagementScope::LegacyBasic)
+    }
+
+    pub fn allows(self, required: ManagementScope) -> bool {
+        match (self, required) {
+            (ManagementScope::Full, _) => true,
+            (ManagementScope::LegacyBasic, ManagementScope::LegacyBasic) => true,
+            (ManagementScope::LegacyBasic, ManagementScope::Full) => false,
+        }
+    }
+}
+
+fn is_legacy_basic_scope(scope: &ManagementScope) -> bool {
+    scope.is_legacy_basic()
+}
+
+/// Shared catalog of all Phase 3 management operations checked by the daemon's centralized
+/// management authorization layer (Issue #35; ADR 0005).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagementOperation {
+    // Original 3-tool baseline (allowed on LegacyBasic and Full):
+    ListAgents,
+    AskAgent,
+    GetResult,
+    // Newly added Phase 3 operations (require Full scope; implemented by #36-#38, #40, #42, #43):
+    PeekAgent,
+    SendMessage,
+    StartAgent,
+    InterruptAgent,
+    AnswerDialog,
+    RenameAgent,
+    CloseAgent,
+    ListTasks,
+    CancelTask,
+    ResolveDelivery,
+    // CLI-only management administration operations:
+    Connections,
+    Pair,
+    Upgrade,
+    Revoke,
+}
+
+impl ManagementOperation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ManagementOperation::ListAgents => "list_agents",
+            ManagementOperation::AskAgent => "ask_agent",
+            ManagementOperation::GetResult => "get_result",
+            ManagementOperation::PeekAgent => "peek_agent",
+            ManagementOperation::SendMessage => "send_message",
+            ManagementOperation::StartAgent => "start_agent",
+            ManagementOperation::InterruptAgent => "interrupt_agent",
+            ManagementOperation::AnswerDialog => "answer_dialog",
+            ManagementOperation::RenameAgent => "rename_agent",
+            ManagementOperation::CloseAgent => "close_agent",
+            ManagementOperation::ListTasks => "list_tasks",
+            ManagementOperation::CancelTask => "cancel_task",
+            ManagementOperation::ResolveDelivery => "resolve_delivery",
+            ManagementOperation::Connections => "connections",
+            ManagementOperation::Pair => "pair",
+            ManagementOperation::Upgrade => "upgrade",
+            ManagementOperation::Revoke => "revoke",
+        }
+    }
+
+    pub fn from_tool_name(name: &str) -> Option<Self> {
+        match name {
+            "list_agents" => Some(ManagementOperation::ListAgents),
+            "ask_agent" => Some(ManagementOperation::AskAgent),
+            "get_result" => Some(ManagementOperation::GetResult),
+            "peek_agent" => Some(ManagementOperation::PeekAgent),
+            "send_message" => Some(ManagementOperation::SendMessage),
+            "start_agent" => Some(ManagementOperation::StartAgent),
+            "interrupt_agent" => Some(ManagementOperation::InterruptAgent),
+            "answer_dialog" => Some(ManagementOperation::AnswerDialog),
+            "rename_agent" => Some(ManagementOperation::RenameAgent),
+            "close_agent" => Some(ManagementOperation::CloseAgent),
+            "list_tasks" => Some(ManagementOperation::ListTasks),
+            "cancel_task" => Some(ManagementOperation::CancelTask),
+            "resolve_delivery" => Some(ManagementOperation::ResolveDelivery),
+            _ => None,
+        }
+    }
+
+    /// Minimum desktop pairing scope required to execute this operation.
+    pub fn required_scope(self) -> ManagementScope {
+        match self {
+            ManagementOperation::ListAgents
+            | ManagementOperation::AskAgent
+            | ManagementOperation::GetResult => ManagementScope::LegacyBasic,
+            ManagementOperation::PeekAgent
+            | ManagementOperation::SendMessage
+            | ManagementOperation::StartAgent
+            | ManagementOperation::InterruptAgent
+            | ManagementOperation::AnswerDialog
+            | ManagementOperation::RenameAgent
+            | ManagementOperation::CloseAgent
+            | ManagementOperation::ListTasks
+            | ManagementOperation::CancelTask
+            | ManagementOperation::ResolveDelivery
+            | ManagementOperation::Connections
+            | ManagementOperation::Pair
+            | ManagementOperation::Upgrade
+            | ManagementOperation::Revoke => ManagementScope::Full,
+        }
+    }
+
+    /// True when this operation is strictly restricted to explicit CLI callers (never desktop MCP).
+    pub fn is_cli_only(self) -> bool {
+        matches!(
+            self,
+            ManagementOperation::Connections
+                | ManagementOperation::Pair
+                | ManagementOperation::Upgrade
+                | ManagementOperation::Revoke
+        )
+    }
+
+    /// True when this CLI administration operation MUST always perform fresh per-operation local
+    /// user authentication and MUST NEVER be satisfied by a continuous CLI management session
+    /// (ADR 0005 / Q22 / Q28).
+    pub fn requires_independent_cli_auth(self) -> bool {
+        matches!(
+            self,
+            ManagementOperation::Pair | ManagementOperation::Upgrade | ManagementOperation::Revoke
+        )
+    }
+
+    /// True when this newly added Phase 3 operation is sensitive and requires independent local
+    /// user confirmation whenever a paired desktop origin passes a legal-but-ambiguous launch
+    /// chain (ADR 0005 / Q5 / Q29).
+    pub fn is_sensitive_phase3_operation(self) -> bool {
+        matches!(
+            self,
+            ManagementOperation::PeekAgent
+                | ManagementOperation::SendMessage
+                | ManagementOperation::StartAgent
+                | ManagementOperation::InterruptAgent
+                | ManagementOperation::AnswerDialog
+                | ManagementOperation::RenameAgent
+                | ManagementOperation::CloseAgent
+                | ManagementOperation::CancelTask
+                | ManagementOperation::ResolveDelivery
+        )
+    }
+}
+
 /// Canonical structured operation authorized by `manage_authorize` for explicit management CLI
 /// calls (rulings Q21). The daemon derives BOTH `args_sha256` and the sanitized LocalAuthentication
 /// prompt summary directly from this payload so a caller can never spoof the displayed target.
@@ -1921,18 +2761,212 @@ pub enum ManageCliOperation {
     Who,
     Connections,
     Ask { args: AskArgs },
+    SendMessage { args: SendMessageArgs },
+    StartAgent { args: StartAgentArgs },
+    RenameAgent { args: RenameAgentArgs },
+    CloseAgent { args: CloseAgentArgs },
+    ListTasks { args: ListTasksArgs },
+    PeekAgent { args: PeekAgentArgs },
+    InterruptAgent { args: InterruptAgentArgs },
+    AnswerDialog { args: AnswerDialogArgs },
     Result { args: GetResultArgs },
     Pair { args: ManagePairArgs },
+    Upgrade { args: ManageUpgradeArgs },
     Revoke { args: ManageRevokeArgs },
+    CancelTask { args: CancelTaskArgs },
+    ResolveDelivery { args: ResolveDeliveryArgs },
 }
 
-/// Parameters for `manage_authorize` (rulings Q21, Q22).
+/// Arguments for full-management `resolve_delivery` (Phase 3 Issue #42; ADR 0008).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolveDeliveryArgs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    pub action: ResolveDeliveryAction,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub confirm_not_received: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub user_confirmed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Parameters for management `resolve_delivery` RPC (`ManageCli` / `ManageMcp`, Phase 3 Issue #42).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManageResolveDeliveryParams {
+    pub operation_id: String,
+    pub auth: ManagementAuth,
+    pub args: ResolveDeliveryArgs,
+}
+
+/// Structured result returned by `resolve_delivery` (Phase 3 Issue #42; ADR 0008).
+///
+/// Explicitly preserves original `delivery = "unknown"` and `host_receipt_recorded = false`
+/// separately from the human decision, any linked new ID, and observed actual outcome.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolveDeliveryResult {
+    pub id: String,
+    pub operation_id: String,
+    pub message_kind: String,
+    pub origin_class: String,
+    pub target_host: HostKind,
+    pub target_session_id: String,
+    pub target_instance_id: String,
+    pub target_address: String,
+    /// Original `deliveries.state` (remains `"unknown"` — human decision NEVER forges a host receipt).
+    pub delivery: String,
+    /// Always `false`: confirms human decision was NOT recorded as a host receipt.
+    pub host_receipt_recorded: bool,
+    pub execution: String,
+    pub acceptance: String,
+    pub queue_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_host_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_evidence: Option<Value>,
+    pub resolution: DeliveryResolutionInfo,
+    pub target_unpaused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_paused_item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<DeliveryBatchInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+impl ResolveDeliveryResult {
+    pub fn cli_line(&self) -> String {
+        let queue_note = if self.target_unpaused {
+            "target queue resumed".to_string()
+        } else if let Some(rem) = self.remaining_paused_item_id.as_deref() {
+            format!("target queue still paused on {rem}")
+        } else {
+            "target queue unchanged".to_string()
+        };
+        match self.resolution.resolution_state {
+            ResolutionState::AutoConfirmedReceived => format!(
+                "Auto-verified delivery {} → {} as received ({}); original delivery stays unknown; {queue_note}.",
+                self.id,
+                self.target_address,
+                self.resolution
+                    .auto_verification
+                    .as_ref()
+                    .map(|a| a.basis.as_str())
+                    .unwrap_or("verified")
+            ),
+            ResolutionState::HumanConfirmReceived => format!(
+                "Resolved unknown delivery {} → {} as confirmed received (human decision, not a host receipt; tracking original task); {queue_note}.",
+                self.id, self.target_address
+            ),
+            ResolutionState::HumanAbandoned => format!(
+                "Abandoned unknown delivery {} → {}; original unknown record preserved; {queue_note}.",
+                self.id, self.target_address
+            ),
+            ResolutionState::HumanRedispatched => {
+                let new_id = self
+                    .resolution
+                    .redispatched_id
+                    .as_deref()
+                    .unwrap_or("(unknown)");
+                format!(
+                    "Redispatched unknown delivery {} → {} as linked new ID {} (original unknown record preserved); {queue_note}.",
+                    self.id, self.target_address, new_id
+                )
+            }
+            ResolutionState::Pending => format!(
+                "Unknown delivery {} → {} remains pending; {queue_note}.",
+                self.id, self.target_address
+            ),
+        }
+    }
+}
+
+/// Arguments for `cancel_task` (ordinary senders may cancel ONLY their own unstarted items;
+/// full management callers may cancel ANY unstarted item; Phase 3 Issue #40).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancelTaskArgs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+}
+
+/// Parameters for management `cancel_task` RPC (`ManageCli` / `ManageMcp`, Phase 3 Issue #40).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManageCancelTaskParams {
+    pub operation_id: String,
+    pub auth: ManagementAuth,
+    pub args: CancelTaskArgs,
+}
+
+/// Result returned by `cancel_task` when an unstarted queued task was atomically cancelled.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelTaskResult {
+    pub id: String,
+    pub operation_id: String,
+    pub message_kind: String,
+    pub origin_class: String,
+    pub from_type: String,
+    pub from_id: String,
+    pub target_host: HostKind,
+    pub target_session_id: String,
+    pub target_instance_id: String,
+    pub target_address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    pub delivery: String,
+    pub queue_state: String,
+    pub claim_state: String,
+    pub cancelled_at: i64,
+    pub cancelled_by: String,
+    pub reason: String,
+}
+
+impl CancelTaskResult {
+    pub fn cli_line(&self) -> String {
+        format!(
+            "Cancelled queued {} {} → {} (confirmed not delivered).",
+            self.message_kind, self.id, self.target_address
+        )
+    }
+}
+
+/// Parameters for `manage_authorize` (rulings Q21, Q22, Phase 3 #35).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ManageAuthorizeParams {
     /// Interactive local user authentication for one explicit `patmat manage <verb>` CLI operation.
     Cli {
         operation: ManageCliOperation,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tty_path: Option<String>,
+    },
+    /// Authenticate locally and open a continuous CLI management session bound strictly to the
+    /// invoking verifiable CLI instance (Issue #35; 15-minute idle timeout, non-inheritable).
+    CliSessionStart {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tty_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller: Option<CallerClaims>,
+    },
+    /// Strictly passive, read-only status check for an active bound CLI management session.
+    /// NEVER extends the idle expiration timer and NEVER triggers interactive local auth.
+    CliSessionStatus {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tty_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller: Option<CallerClaims>,
+    },
+    /// Explicitly terminate (logout) the invoking CLI instance's continuous management session.
+    CliSessionStop {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tty_path: Option<String>,
     },
@@ -1944,12 +2978,56 @@ pub enum ManageAuthorizeParams {
     },
     /// Side-effect-free daemon-side re-verification for an already-open desktop MCP session
     /// (used by `tools/list`, P0-B): re-verifies credential, non-revoked state, active connection
-    /// row, and desktop launch-chain provenance without creating a new connection or waking hosts.
+    /// row, desktop launch-chain provenance, and current granted [`ManagementScope`] without
+    /// creating a new connection or waking hosts.
     DesktopCheck {
         client_id: String,
         credential: String,
         connection_id: String,
     },
+    /// Shared management authorization & sensitive-confirmation gate check exercising the exact
+    /// same provenance, scope, revocation, replay, and ambiguous-origin confirmation pipeline
+    /// reused by all management handlers (Issue #35). Zero host or DB side effects.
+    OperationCheck {
+        auth: ManagementAuth,
+        operation: ManagementOperation,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_summary: Option<String>,
+        #[serde(default)]
+        targets_subagent: bool,
+    },
+}
+
+/// Snapshot of a bound CLI continuous management session (Issue #35).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliManagementSessionInfo {
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_executable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_tty: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_host_instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+    #[serde(default)]
+    pub idle_timeout_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_remaining_ms: Option<i64>,
+    #[serde(default)]
+    pub binding_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_reason: Option<String>,
 }
 
 /// Result returned by `manage_authorize`.
@@ -1960,14 +3038,27 @@ pub struct ManageAuthorizeResult {
     pub principal_id: String,
     pub connection_id: String,
     pub conversation_id: String,
+    #[serde(default)]
+    pub management_scope: ManagementScope,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub provenance_ambiguous: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ambiguity_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_session: Option<CliManagementSessionInfo>,
 }
 
-/// Arguments for `manage_pair` (rulings Q22).
+/// Arguments for `manage_pair` (rulings Q22, Phase 3 #35).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManagePairArgs {
     pub client_id: String,
     pub app_path: String,
+    /// Optional explicit scope requested during pairing. Defaults to [`ManagementScope::LegacyBasic`]
+    /// so Phase 1/2 invocations never silently escalate; explicit `--scope full` or
+    /// `patmat manage upgrade <client_id>` is required per client for Phase 3 full scope.
+    #[serde(default, skip_serializing_if = "is_legacy_basic_scope")]
+    pub scope: ManagementScope,
 }
 
 /// Parameters for `manage_pair`.
@@ -1991,6 +3082,36 @@ pub struct ManagePairResult {
     pub paired_at: i64,
     pub registration_snippet: String,
     pub restart_instructions: String,
+    #[serde(default)]
+    pub management_scope: ManagementScope,
+}
+
+/// Arguments for `manage_upgrade` (Issue #35: explicit per-client legacy -> full upgrade).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManageUpgradeArgs {
+    pub client_id: String,
+}
+
+/// Parameters for `manage_upgrade`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManageUpgradeParams {
+    pub operation_id: String,
+    pub auth: ManagementAuth,
+    pub args: ManageUpgradeArgs,
+}
+
+/// Result returned by `manage_upgrade`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManageUpgradeResult {
+    pub operation_id: String,
+    pub client_id: String,
+    pub display_name: String,
+    pub previous_scope: ManagementScope,
+    pub management_scope: ManagementScope,
+    pub upgraded_at: i64,
+    pub disconnected_connections: usize,
 }
 
 /// Parameters for `manage_connections` (rulings Q22).
@@ -2011,6 +3132,10 @@ pub struct ManageConnectionInfo {
     pub revoked_at: Option<i64>,
     pub last_used_at: Option<i64>,
     pub active_connections: usize,
+    #[serde(default)]
+    pub management_scope: ManagementScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_upgraded_at: Option<i64>,
 }
 
 /// Result returned by `manage_connections`.
@@ -2043,6 +3168,12 @@ pub struct ManageRevokeResult {
     pub revoked_at: i64,
     pub disconnected_connections: usize,
     pub credential_removed: bool,
+    /// Number of unstarted `queued` tasks belonging to this pairing cancelled atomically (#40).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub cancelled_tasks: usize,
+    /// IDs of unstarted `queued` tasks cancelled atomically during revocation (#40).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cancelled_task_ids: Vec<String>,
 }
 
 /// Parameters for `list_agents` (rulings Q23).
@@ -2052,7 +3183,59 @@ pub struct ListAgentsParams {
     pub auth: ManagementAuth,
 }
 
-/// One live agent in the cross-session management discovery response (rulings Q23).
+/// Observed reachability state of an agent instance across discovery & reconnect (Issue #35).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentReachability {
+    #[default]
+    Live,
+    Unreachable,
+    Exited,
+    Undiscovered,
+}
+
+impl AgentReachability {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AgentReachability::Live => "live",
+            AgentReachability::Unreachable => "unreachable",
+            AgentReachability::Exited => "exited",
+            AgentReachability::Undiscovered => "undiscovered",
+        }
+    }
+}
+
+/// Observed discovery state of a workspace session (Issue #35).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionDiscoveryStatus {
+    #[default]
+    Live,
+    Unreachable,
+    Exited,
+    Undiscovered,
+}
+
+impl SessionDiscoveryStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SessionDiscoveryStatus::Live => "live",
+            SessionDiscoveryStatus::Unreachable => "unreachable",
+            SessionDiscoveryStatus::Exited => "exited",
+            SessionDiscoveryStatus::Undiscovered => "undiscovered",
+        }
+    }
+}
+
+fn default_agent_role() -> String {
+    "main".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// One agent in the cross-session management discovery response (rulings Q23, Phase 3 #35).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagementAgentEntry {
     pub host: HostKind,
@@ -2071,6 +3254,61 @@ pub struct ManagementAgentEntry {
     pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doing: Option<String>,
+    /// `"main"` or `"sub_agent"` (derived authoritatively from `spawn_relations` / reservations).
+    #[serde(default = "default_agent_role")]
+    pub agent_role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_pane_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub child_instance_ids: Vec<String>,
+    /// Current task summary (open managed turn ask subject, active pending ask subject, or `doing`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_task: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_state: Option<ManagedTurnState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_outcome: Option<ManagedTurnOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_on: Option<WaitingOn>,
+    #[serde(default = "default_true")]
+    pub delivery_eligible: bool,
+    #[serde(default)]
+    pub reachability: AgentReachability,
+}
+
+/// Per-workspace-session grouped discovery snapshot (Issue #35: live vs unreachable vs exited).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagementSessionEntry {
+    pub host: HostKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub session_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    pub status: SessionDiscoveryStatus,
+    #[serde(default)]
+    pub agents: Vec<ManagementAgentEntry>,
+    /// Previously discovered live agents preserved while this session is temporarily `unreachable`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_known_agents: Vec<ManagementAgentEntry>,
+    /// Confirmed exited agents known in this session so reconnect callers distinguish `exited`
+    /// from `unreachable` and `undiscovered`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exited_agents: Vec<ManagementAgentEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_message: Option<String>,
 }
 
 /// An unreachable workspace session reported alongside reachable agents (Spec L100, rulings Q23).
@@ -2083,11 +3321,17 @@ pub struct UnavailableSessionInfo {
     pub message: String,
 }
 
-/// Cross-session management discovery response (rulings Q23).
+/// Cross-session management discovery response (rulings Q23, Phase 3 #35).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListAgentsResult {
     pub agents: Vec<ManagementAgentEntry>,
     pub unavailable_sessions: Vec<UnavailableSessionInfo>,
+    /// Per-session grouped view covering live, temporarily unreachable, and confirmed exited
+    /// sessions without wiping healthy sessions during partial outages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<ManagementSessionEntry>,
+    #[serde(default)]
+    pub discovery_complete: bool,
 }
 
 /// Parameters for `ask_agent` (rulings Q23).
@@ -2099,12 +3343,1051 @@ pub struct AskAgentParams {
     pub args: AskArgs,
 }
 
+/// Arguments for management `send_message` (Phase 3 #43; ADR 0007).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SendMessageArgs {
+    pub to: String,
+    #[serde(default)]
+    pub subject: Option<String>,
+    pub body: String,
+}
+
+/// Parameters for `send_message` (Phase 3 #43).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SendMessageParams {
+    pub operation_id: String,
+    pub auth: ManagementAuth,
+    pub args: SendMessageArgs,
+}
+
+/// Arguments for full-management independent Main Agent launch (`start_agent`, Phase 3 #36).
+///
+/// Launches a standalone Main Agent (NOT a parent's sub-agent) on the selected host, workspace
+/// session, directory, CLI or Main Agent preset, name, and optional first prompt.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartAgentArgs {
+    /// Target host (`herdr` or `hc`; `dsh` returns `client_unsupported` exit 12 — belongs to #45).
+    pub host: String,
+    /// Optional workspace session name or `session_id` on `host`.
+    /// Required when multiple running sessions exist on `host`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// Working directory (absolute existing directory) for the new Main Agent.
+    /// Optional only when a Main Agent preset supplies `cwd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Explicit CLI kind (`claude`, `codex`, `kimi`, `agy`); optional when `preset` supplies `kind`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Optional Main Agent preset (`PresetScope::Main`: built-in `main` or `[main.presets.<name>]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    /// Optional short display label (`<= 12` display cols).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional Main Agent full name / address name (validated against target host rules).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_name: Option<String>,
+    /// Optional card role ("what it owns").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Optional extra CLI flags (merged after preset flags and checked against preset safety baseline).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Optional self-contained first prompt dispatched with input protection after startup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    /// Optional single-line subject for the first prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    /// Explicit opt-out of first prompt (`--no-prompt`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_prompt: bool,
+}
+
+/// Parameters for `start_agent` (Phase 3 #36).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartAgentParams {
+    pub operation_id: String,
+    pub auth: ManagementAuth,
+    pub args: StartAgentArgs,
+}
+
+/// Separate lifecycle stage of an independent Main Agent `start_agent` operation (Phase 3 #36).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartAgentStage {
+    Admitted,
+    Started,
+    FirstPromptQueued,
+    FirstPromptDelivered,
+    FirstPromptFailed,
+    FirstPromptUnknown,
+}
+
+impl StartAgentStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StartAgentStage::Admitted => "admitted",
+            StartAgentStage::Started => "started",
+            StartAgentStage::FirstPromptQueued => "first_prompt_queued",
+            StartAgentStage::FirstPromptDelivered => "first_prompt_delivered",
+            StartAgentStage::FirstPromptFailed => "first_prompt_failed",
+            StartAgentStage::FirstPromptUnknown => "first_prompt_unknown",
+        }
+    }
+}
+
+/// Result returned by `start_agent` (Phase 3 #36).
+///
+/// Clearly separates operation ID, independent Main Agent instance identity, and first-prompt
+/// progress or failure stage so a launched Main Agent remains recoverable even if post-start or
+/// first-prompt dispatch fails or ends with uncertain delivery.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartAgentResult {
+    pub operation_id: String,
+    pub host: HostKind,
+    pub session_id: String,
+    pub session_name: String,
+    pub instance_id: String,
+    pub address: String,
+    pub full_name: String,
+    pub display_name: String,
+    pub pane_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_id: Option<String>,
+    pub kind: String,
+    pub cwd: String,
+    /// Always `"main"` (independent Main Agent, never a sub-agent).
+    pub agent_role: String,
+    /// Always `None` (independent Main Agent has no parent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_instance_id: Option<String>,
+    pub readiness: SpawnReadiness,
+    pub stage: StartAgentStage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_ask_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_delivery: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_queue_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_defer_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_ask: Option<RequestRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_prompt_error: Option<PatmatError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effective_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_stage: Option<StartupIdentityStage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_state: Option<InputState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking_prompt: Option<ScreenPromptKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_working: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_dialog_skipped: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_start: Option<AfterStartSummary>,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Arguments for Main-Agent-only safe rename (`rename_agent`, Phase 3 #36).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenameAgentArgs {
+    /// Target Main Agent selector (`instance:<instance_id>`, `herdr/<session>/<target>`,
+    /// `hc/app/<target>`, or globally unique name/label).
+    pub to: String,
+    /// New full name for the Main Agent (validated against target host rules).
+    pub full_name: String,
+    /// Optional new short display label (`<= 12` display cols). Defaults to display-width-safe
+    /// truncation of `full_name` when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// Parameters for `rename_agent` (Phase 3 #36).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenameAgentParams {
+    pub operation_id: String,
+    pub auth: ManagementAuth,
+    pub args: RenameAgentArgs,
+}
+
+/// Result returned by `rename_agent` (Phase 3 #36).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameAgentResult {
+    pub operation_id: String,
+    pub instance_id: String,
+    pub host: HostKind,
+    pub session_id: String,
+    pub session_name: String,
+    pub pane_id: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_name: Option<String>,
+    pub previous_address: String,
+    pub full_name: String,
+    pub short: String,
+    pub address: String,
+    pub role: String,
+    pub doing: String,
+    pub preserved_child_count: usize,
+    pub preserved_pending_queue_count: usize,
+    pub preserved_open_ask_count: usize,
+    /// Always `false`: `rename_agent` never mutates `long_term_cards` (requires explicit `card --remember`).
+    pub long_term_card_modified: bool,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Arguments for `list_tasks` cross-entry task history query (Phase 3 #43 AC5).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListTasksArgs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+/// Parameters for `list_tasks` (Phase 3 #43 AC5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListTasksParams {
+    pub auth: ManagementAuth,
+    #[serde(default)]
+    pub args: ListTasksArgs,
+}
+
+/// Summary-by-default task history item returned by `list_tasks` (Phase 3 #43 AC5).
+/// Deliberately omits full prompt and reply bodies; callers read bodies on demand via `get_result`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskSummary {
+    pub id: String,
+    pub operation_id: String,
+    pub task_kind: String,
+    pub result_mode: String,
+    pub origin_type: String,
+    pub origin_id: String,
+    pub origin_address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_instance_id: Option<String>,
+    pub target_instance_id: String,
+    pub target_host: HostKind,
+    pub target_session_id: String,
+    pub target_pane_id: String,
+    pub target_address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    pub subject: String,
+    pub status: String,
+    pub delivery: String,
+    pub execution: String,
+    pub answer: String,
+    pub acceptance: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_state: Option<ManagedTurnState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_outcome: Option<ManagedTurnOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_availability: Option<String>,
+    #[serde(default)]
+    pub discrepancy_detected: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<i64>,
+    pub elapsed_ms: i64,
+}
+
+/// Result returned by `list_tasks` (Phase 3 #43 AC5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListTasksResult {
+    pub tasks: Vec<TaskSummary>,
+    pub total_matched: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unavailable_sessions: Vec<UnavailableSessionInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
 /// Parameters for management `get_result` (rulings Q5, Q16, Q23).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManageGetResultParams {
     pub auth: ManagementAuth,
     pub args: GetResultArgs,
+}
+
+/// Arguments for management `peek_agent` (Phase 3 #37).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeekAgentArgs {
+    /// Target address (`instance:<instance_id>`, `herdr/<session>/<target>`, `hc/app/<target>`,
+    /// or a globally unique name/label when discovery is complete).
+    pub to: String,
+    /// Optional trailing screen line count (default 30, bounded to 1..=200).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<usize>,
+}
+
+/// Parameters for management `peek_agent` (Phase 3 #37).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeekAgentParams {
+    pub auth: ManagementAuth,
+    pub args: PeekAgentArgs,
+}
+
+/// Ephemeral in-memory response returned by management `peek_agent` (Phase 3 #37).
+/// NEVER persisted to SQLite (`operations`, `card_projections`), WAL, logs, or backups.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeekAgentResult {
+    pub host: HostKind,
+    pub session: SessionSummary,
+    pub session_id: String,
+    pub instance_id: String,
+    /// `"main"` or `"sub_agent"` (derived authoritatively from `spawn_relations`).
+    pub agent_role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_instance_id: Option<String>,
+    pub pane_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short: Option<String>,
+    pub address: String,
+    pub kind: String,
+    pub host_status: String,
+    pub supports_screen_ansi: bool,
+    /// Current turn number: managed turn number for sub-agents, or host monotonic sequence
+    /// (`state_change_seq` / `turn`) for Main Agents when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_state: Option<ManagedTurnState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_outcome: Option<ManagedTurnOutcome>,
+    /// Origin class of the current open/latest turn (`"management"` or `"agent"`), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<i64>,
+    pub waiting_on: WaitingOn,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ProgressProjectionInfo>,
+    pub screen: ScreenAssessment,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking: Option<PeekBlockingPrompt>,
+    pub summary: String,
+    pub requested_lines: usize,
+    pub returned_lines: usize,
+    pub total_lines: usize,
+    pub truncated: bool,
+    pub lines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+impl PeekAgentResult {
+    /// Human-readable bounded preview summary for explicit management CLI and Desktop MCP `peek_agent`.
+    pub fn render_text(&self) -> String {
+        let short_part = match self.short.as_deref().filter(|s| !s.is_empty()) {
+            Some(s) => format!(" \"{s}\""),
+            None => String::new(),
+        };
+        let turn_part = match self.turn {
+            Some(t) => {
+                let st = self
+                    .turn_state
+                    .map(ManagedTurnState::as_str)
+                    .unwrap_or(self.host_status.as_str());
+                match self.elapsed_ms {
+                    Some(ms) => format!("turn {t} ({st}, {})", format_elapsed_compact(ms)),
+                    None => format!("turn {t} ({st})"),
+                }
+            }
+            None => "no active turn".to_string(),
+        };
+        let ansi = if self.supports_screen_ansi {
+            "yes"
+        } else {
+            "no"
+        };
+        let trunc = if self.truncated { " (truncated)" } else { "" };
+        let mut out = vec![
+            format!(
+                "peek_agent: {}{} [{}, {}] ({}, {})  |  {}  |  waiting_on: {}",
+                self.address,
+                short_part,
+                self.agent_role,
+                self.instance_id,
+                self.kind,
+                self.host_status,
+                turn_part,
+                self.waiting_on.as_str()
+            ),
+            format!("summary: {}", self.summary),
+            format!(
+                "screen: input={}  prompt={}  ansi={}  lines={}/{}{}",
+                self.screen.input_state.as_str(),
+                self.screen.prompt_kind.as_str(),
+                ansi,
+                self.returned_lines,
+                self.total_lines,
+                trunc
+            ),
+        ];
+        if let Some(ref reason) = self.block_reason {
+            out.push(format!("block_reason: {reason}"));
+        }
+        if let Some(blk) = &self.blocking {
+            let range = match (blk.line_start, blk.line_end) {
+                (Some(s), Some(e)) if s == e => format!(" (line {s})"),
+                (Some(s), Some(e)) => format!(" (lines {s}-{e})"),
+                _ => String::new(),
+            };
+            let mgmt_ans = blk.management_answerable.unwrap_or(false);
+            out.push(format!(
+                "blocking: {} at {}{}  |  requires_human={}  management_answerable={}  parent_answerable={}",
+                blk.kind.as_str(),
+                blk.location,
+                range,
+                if blk.requires_human { "yes" } else { "no" },
+                if mgmt_ans { "yes" } else { "no" },
+                if blk.parent_answerable { "yes" } else { "no" }
+            ));
+            if let Some(ref pid) = blk.prompt_id {
+                let actions = if blk.allowed_actions.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    blk.allowed_actions.join(", ")
+                };
+                let exp = blk
+                    .expires_at
+                    .map(|ts| format!("  |  expires_at={ts}"))
+                    .unwrap_or_default();
+                out.push(format!(
+                    "prompt_id: {pid}  |  allowed_actions: [{actions}]{exp}"
+                ));
+            }
+            if let Some(ref hh) = blk.human_handoff {
+                out.push(format!("human_handoff: {}", hh.summary));
+            }
+        }
+        out.push("---".to_string());
+        if self.lines.is_empty() {
+            out.push("(screen empty)".to_string());
+        } else {
+            out.extend(self.lines.iter().cloned());
+        }
+        out.join("\n")
+    }
+}
+
+/// Arguments for management `interrupt_agent` (Phase 3 #37).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InterruptAgentArgs {
+    /// Target address (`instance:<instance_id>`, `herdr/<session>/<target>`, `hc/app/<target>`,
+    /// or a globally unique name/label when discovery is complete).
+    pub to: String,
+    /// Optional expected turn number (managed turn for sub-agents; host monotonic sequence/turn
+    /// for Main Agents). Refuses to interrupt if the target moved to another turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<i64>,
+    /// Optional expected ask/task ID to guard against interrupting a different or newer turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_id: Option<String>,
+    /// Explicitly close a turn stuck in `stopping` or `awaiting_reply` as `abandoned` without
+    /// faking `interrupted` (requires `turn` or `ask_id`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub abandon: bool,
+    /// Optional stop confirmation timeout in seconds (`1..=60`, default 10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+}
+
+/// Parameters for management `interrupt_agent` (Phase 3 #37).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InterruptAgentParams {
+    pub operation_id: String,
+    pub auth: ManagementAuth,
+    pub args: InterruptAgentArgs,
+}
+
+/// Result returned by management `interrupt_agent` (Phase 3 #37; ADR 0005 / ADR 0007).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterruptAgentResult {
+    pub operation_id: String,
+    pub host: HostKind,
+    pub session_id: String,
+    pub instance_id: String,
+    pub agent_role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_instance_id: Option<String>,
+    pub address: String,
+    pub pane_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_state: Option<ManagedTurnState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_outcome: Option<ManagedTurnOutcome>,
+    pub stop_status: StopStatus,
+    pub session_preserved: bool,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<PatmatError>,
+}
+
+impl InterruptAgentResult {
+    pub fn render_text(&self) -> String {
+        let mut out = vec![self.message.clone()];
+        let turn_str = self.turn.map(|t| format!("  turn={t}")).unwrap_or_default();
+        let ask_str = self
+            .ask_id
+            .as_deref()
+            .map(|a| format!("  ask_id={a}"))
+            .unwrap_or_default();
+        out.push(format!(
+            "target={} [{}]  status={}  session_preserved={}{}{}",
+            self.address,
+            self.instance_id,
+            self.stop_status.as_str(),
+            self.session_preserved,
+            turn_str,
+            ask_str
+        ));
+        for w in &self.warnings {
+            out.push(format!("warning: {w}"));
+        }
+        out.join("\n")
+    }
+}
+
+/// Arguments for management `answer_dialog` (Phase 3 #37).
+/// Strictly accepts ONLY structured `to` + `prompt_id` + `choice` (forbids arbitrary keys/text).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnswerDialogArgs {
+    /// Target address (`instance:<instance_id>`, `herdr/<session>/<target>`, `hc/app/<target>`,
+    /// or a globally unique name/label when discovery is complete).
+    pub to: String,
+    /// Short-lived one-time prompt credential issued in daemon memory by `peek_agent` or a
+    /// previous `still_blocked` `answer_dialog` response (`prm_<32 hex>`).
+    pub prompt_id: String,
+    /// Structured choice token from the prompt's `allowed_actions` (`1`..=`9`, `yes`, `no`,
+    /// `always`, `cancel`). Arbitrary keys or free-form text are strictly forbidden.
+    pub choice: String,
+}
+
+/// Parameters for management `answer_dialog` (Phase 3 #37).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnswerDialogParams {
+    pub operation_id: String,
+    pub auth: ManagementAuth,
+    pub args: AnswerDialogArgs,
+}
+
+/// Ephemeral response returned by management `answer_dialog` (Phase 3 #37).
+/// Screen lines, choice inputs, option labels, and dialog bodies are NEVER persisted to SQLite,
+/// WAL, logs, or backups.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerDialogResult {
+    pub operation_id: String,
+    pub host: HostKind,
+    pub session: SessionSummary,
+    pub session_id: String,
+    pub instance_id: String,
+    pub agent_role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_instance_id: Option<String>,
+    pub pane_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_name: Option<String>,
+    pub address: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_state: Option<ManagedTurnState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_id: Option<String>,
+    pub prompt_kind: ScreenPromptKind,
+    pub prompt_generation: u64,
+    pub status: AnswerStatus,
+    pub retry_safe: bool,
+    pub host_status: String,
+    pub waiting_on: WaitingOn,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ProgressProjectionInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<ScreenAssessment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking: Option<PeekBlockingPrompt>,
+    pub human_handoff: HumanHandoffPath,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<PatmatError>,
+}
+
+impl AnswerDialogResult {
+    pub fn render_text(&self) -> String {
+        let turn_part = match self.turn {
+            Some(t) => format!("  |  turn {t}"),
+            None => String::new(),
+        };
+        let mut out = vec![
+            format!(
+                "answer_dialog: {} [{}, {}] ({}, {})  |  status={}  |  retry_safe={}{}",
+                self.address,
+                self.agent_role,
+                self.instance_id,
+                self.kind,
+                self.host_status,
+                self.status.as_str(),
+                self.retry_safe,
+                turn_part
+            ),
+            format!("summary: {}", self.summary),
+        ];
+        if self.status == AnswerStatus::Unblocked {
+            if let Some(ref ask_id) = self.ask_id {
+                out.push(format!(
+                    "next: resume waiting with `patmat manage result {ask_id} --wait <seconds>`"
+                ));
+            }
+        }
+        if let Some(ref blk) = self.blocking {
+            let mgmt_ans = blk.management_answerable.unwrap_or(false);
+            out.push(format!(
+                "blocking: {} at {}  |  requires_human={}  management_answerable={}",
+                blk.kind.as_str(),
+                blk.location,
+                if blk.requires_human { "yes" } else { "no" },
+                if mgmt_ans { "yes" } else { "no" }
+            ));
+            if let Some(ref pid) = blk.prompt_id {
+                let actions = if blk.allowed_actions.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    blk.allowed_actions.join(", ")
+                };
+                out.push(format!("prompt_id: {pid}  |  allowed_actions: [{actions}]"));
+            }
+        }
+        if self.status != AnswerStatus::Unblocked {
+            out.push(format!("human_handoff: {}", self.human_handoff.summary));
+        }
+        if !self.lines.is_empty() {
+            out.push("---".to_string());
+            out.extend(self.lines.iter().cloned());
+        }
+        out.join("\n")
+    }
+}
+
+/// Arguments for full-management `close_agent` (Phase 3 Issue #38; ADR 0005 / ADR 0007 / ADR 0008).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloseAgentArgs {
+    /// Target address (`instance:<instance_id>`, `herdr/<session>/<target>`, `hc/app/<target>`,
+    /// or a globally unique name/label when discovery is complete).
+    pub to: String,
+    /// Explicit force flag for closing when impact exists or idle cannot be verified.
+    /// MUST be paired with `confirm_snapshot_id` from a prior impact preview whenever impact
+    /// exists; NEVER bypasses auth, scope, stale-instance, or ownership checks.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub force: bool,
+    /// Short-lived RAM-only snapshot token (`cls_<32 hex>`) returned by a prior `close_agent`
+    /// impact preview for this caller and target instance. Re-verified against live state right
+    /// before force execution; any drift triggers re-verification without closing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_snapshot_id: Option<String>,
+}
+
+/// Parameters for management `close_agent` RPC (Phase 3 Issue #38).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloseAgentParams {
+    pub operation_id: String,
+    pub auth: ManagementAuth,
+    pub args: CloseAgentArgs,
+}
+
+/// Strictly metadata-only summary of one impacted task or queued item (zero draft/screen text).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloseImpactTaskSummary {
+    pub task_id: String,
+    /// `"managed_turn"`, `"open_ask"`, `"queued_ask"`, `"queued_tell"`, `"queued_send_message"`,
+    /// or `"delivery_unknown"`.
+    pub kind: String,
+    pub target_instance_id: String,
+    pub target_address: String,
+    pub origin_type: String,
+    pub origin_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_address: Option<String>,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<i64>,
+}
+
+/// Strictly metadata-only impact summary for one actual owned sub-agent of a Main Agent target.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloseImpactSubAgentSummary {
+    pub instance_id: String,
+    pub pane_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_name: Option<String>,
+    pub address: String,
+    pub kind: String,
+    pub host_status: String,
+    pub idle_verified: bool,
+    pub has_unsent_draft: bool,
+    pub multiline_draft: bool,
+    pub input_state: InputState,
+    pub blocking_prompt: ScreenPromptKind,
+    pub active_work: bool,
+    pub has_impact: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub impact_reasons: Vec<CloseImpactReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_turn_ask_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_turn: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_turn_origin_type: Option<String>,
+    pub pending_queue_count: usize,
+    pub unknown_delivery_count: usize,
+}
+
+/// Verified zero-draft-leak impact scope for `close_agent` (Phase 3 Issue #38).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloseImpactScope {
+    pub has_impact: bool,
+    pub direct_close_allowed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub impact_reasons: Vec<CloseImpactReason>,
+    pub target_host_status: String,
+    pub target_idle_verified: bool,
+    pub target_has_unsent_draft: bool,
+    pub target_multiline_draft: bool,
+    pub target_input_state: InputState,
+    pub target_blocking_prompt: ScreenPromptKind,
+    pub target_active_work: bool,
+    pub target_is_stopping: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_queue_paused_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub running_turns: Vec<CloseImpactTaskSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_queue_items: Vec<CloseImpactTaskSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unknown_delivery_items: Vec<CloseImpactTaskSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owned_subagents: Vec<CloseImpactSubAgentSummary>,
+    pub working_subagent_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_spawn_reservations: Vec<String>,
+    pub snapshot_digest: String,
+}
+
+/// Per-agent actual close outcome (for the primary target and each actual owned sub-agent).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloseAgentItemOutcome {
+    pub instance_id: String,
+    pub role: String,
+    pub pane_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_name: Option<String>,
+    pub address: String,
+    pub outcome: CloseItemOutcomeKind,
+    pub closed_tab: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    pub detail: String,
+}
+
+/// Per-task actual outcome reported to the caller and actual originator after close/exit cleanup.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloseAffectedTaskOutcome {
+    pub task_id: String,
+    pub kind: String,
+    pub target_instance_id: String,
+    pub target_address: String,
+    pub origin_type: String,
+    pub origin_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_address: Option<String>,
+    pub previous_state: String,
+    pub actual_outcome: AffectedTaskOutcomeKind,
+    pub waiter_notified: bool,
+    pub originator_notified: String,
+    pub detail: String,
+}
+
+/// Response returned by management `close_agent` (Phase 3 Issue #38).
+/// Strictly metadata-only: NEVER carries draft text, terminal screen lines, or raw host stderr.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloseAgentResult {
+    pub operation_id: String,
+    pub status: CloseStatus,
+    pub all_succeeded: bool,
+    pub host: HostKind,
+    pub session: SessionSummary,
+    pub session_id: String,
+    pub instance_id: String,
+    pub agent_role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_instance_id: Option<String>,
+    pub pane_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_name: Option<String>,
+    pub address: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_expires_at: Option<i64>,
+    pub impact: CloseImpactScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_outcome: Option<CloseAgentItemOutcome>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagent_outcomes: Vec<CloseAgentItemOutcome>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub affected_tasks: Vec<CloseAffectedTaskOutcome>,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<PatmatError>,
+}
+
+impl CloseAgentResult {
+    pub fn render_text(&self) -> String {
+        let mut out = vec![
+            self.message.clone(),
+            format!(
+                "close_agent: {} [{}, {}] ({})  |  status={}  |  all_succeeded={}",
+                self.address,
+                self.agent_role,
+                self.instance_id,
+                self.kind,
+                self.status.as_str(),
+                self.all_succeeded
+            ),
+        ];
+
+        if matches!(
+            self.status,
+            CloseStatus::ConfirmationRequired | CloseStatus::ImpactChanged
+        ) {
+            let reason_list = if self.impact.impact_reasons.is_empty() {
+                "none".to_string()
+            } else {
+                self.impact
+                    .impact_reasons
+                    .iter()
+                    .map(|r| r.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            out.push(format!(
+                "impact: host_status={}  idle_verified={}  unsent_draft={}  input_state={}  blocking={}  reasons=[{}]",
+                self.impact.target_host_status,
+                self.impact.target_idle_verified,
+                self.impact.target_has_unsent_draft,
+                self.impact.target_input_state.as_str(),
+                self.impact.target_blocking_prompt.as_str(),
+                reason_list
+            ));
+            if !self.impact.running_turns.is_empty() {
+                out.push(format!(
+                    "running_turns ({}):",
+                    self.impact.running_turns.len()
+                ));
+                for t in &self.impact.running_turns {
+                    let turn_part = t.turn.map(|n| format!(" turn={n}")).unwrap_or_default();
+                    out.push(format!(
+                        "  - {} [{}]{} target={} origin={}:{} state={}",
+                        t.task_id,
+                        t.kind,
+                        turn_part,
+                        t.target_address,
+                        t.origin_type,
+                        t.origin_id,
+                        t.state
+                    ));
+                }
+            }
+            if !self.impact.pending_queue_items.is_empty() {
+                out.push(format!(
+                    "pending_queue ({}):",
+                    self.impact.pending_queue_items.len()
+                ));
+                for q in &self.impact.pending_queue_items {
+                    out.push(format!(
+                        "  - {} [{}] target={} origin={}:{} state={}",
+                        q.task_id, q.kind, q.target_address, q.origin_type, q.origin_id, q.state
+                    ));
+                }
+            }
+            if !self.impact.unknown_delivery_items.is_empty() {
+                out.push(format!(
+                    "delivery_unknown ({}):",
+                    self.impact.unknown_delivery_items.len()
+                ));
+                for u in &self.impact.unknown_delivery_items {
+                    out.push(format!(
+                        "  - {} [{}] target={} origin={}:{} state={}",
+                        u.task_id, u.kind, u.target_address, u.origin_type, u.origin_id, u.state
+                    ));
+                }
+            }
+            if !self.impact.owned_subagents.is_empty() {
+                out.push(format!(
+                    "owned_subagents ({}, working/impacted={}):",
+                    self.impact.owned_subagents.len(),
+                    self.impact.working_subagent_count
+                ));
+                for s in &self.impact.owned_subagents {
+                    let s_reasons = if s.impact_reasons.is_empty() {
+                        "idle".to_string()
+                    } else {
+                        s.impact_reasons
+                            .iter()
+                            .map(|r| r.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    };
+                    out.push(format!(
+                        "  - {} [{}] ({}, status={}, idle_verified={}, unsent_draft={}, pending_queue={}, impact=[{}])",
+                        s.address,
+                        s.instance_id,
+                        s.kind,
+                        s.host_status,
+                        s.idle_verified,
+                        s.has_unsent_draft,
+                        s.pending_queue_count,
+                        s_reasons
+                    ));
+                }
+            }
+            if !self.impact.active_spawn_reservations.is_empty() {
+                out.push(format!(
+                    "active_spawn_reservations: [{}]",
+                    self.impact.active_spawn_reservations.join(", ")
+                ));
+            }
+            if let Some(ref snap_id) = self.confirm_snapshot_id {
+                out.push(format!("confirm_snapshot_id: {snap_id}"));
+                out.push(format!(
+                    "next: review the impact scope above, then confirm with `patmat manage close instance:{} --force --confirm-snapshot {snap_id}`",
+                    self.instance_id
+                ));
+            }
+        } else {
+            if let Some(ref to) = self.target_outcome {
+                out.push(format!(
+                    "target_outcome: {} [{}] -> {} ({})",
+                    to.address,
+                    to.instance_id,
+                    to.outcome.as_str(),
+                    to.detail
+                ));
+            }
+            if !self.subagent_outcomes.is_empty() {
+                out.push(format!(
+                    "subagent_outcomes ({}):",
+                    self.subagent_outcomes.len()
+                ));
+                for so in &self.subagent_outcomes {
+                    out.push(format!(
+                        "  - {} [{}] -> {} ({})",
+                        so.address,
+                        so.instance_id,
+                        so.outcome.as_str(),
+                        so.detail
+                    ));
+                }
+            }
+            if !self.affected_tasks.is_empty() {
+                out.push(format!("affected_tasks ({}):", self.affected_tasks.len()));
+                for at in &self.affected_tasks {
+                    out.push(format!(
+                        "  - {} [{}] origin={}:{} outcome={} waiter_notified={} originator_notified={}",
+                        at.task_id,
+                        at.kind,
+                        at.origin_type,
+                        at.origin_id,
+                        at.actual_outcome.as_str(),
+                        at.waiter_notified,
+                        at.originator_notified
+                    ));
+                }
+            }
+        }
+        for w in &self.warnings {
+            out.push(format!("warning: {w}"));
+        }
+        out.join("\n")
+    }
 }
 
 #[cfg(test)]
@@ -2468,6 +4751,8 @@ mod tests {
                 kind: ScreenPromptKind::Approval,
                 requires_human: false,
                 parent_answerable: true,
+                management_answerable: None,
+                reason: None,
                 line_start: Some(1),
                 line_end: Some(2),
                 location: "bottom_modal".into(),
@@ -2553,6 +4838,8 @@ mod tests {
                 kind: ScreenPromptKind::Approval,
                 requires_human: false,
                 parent_answerable: true,
+                management_answerable: None,
+                reason: None,
                 line_start: Some(1),
                 line_end: Some(2),
                 location: "bottom_modal".into(),
@@ -2582,5 +4869,385 @@ mod tests {
         assert!(text.contains("status=still_blocked"));
         assert!(text.contains("prm_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
         assert!(text.contains("human_handoff:"));
+    }
+
+    #[test]
+    fn start_agent_and_rename_agent_protocol_types_round_trip() {
+        assert!(DAEMON_CAPABILITIES.contains(&capability::MANAGEMENT_START_RENAME_V1));
+        assert_eq!(Method::parse("start_agent"), Some(Method::StartAgent));
+        assert_eq!(Method::parse("rename_agent"), Some(Method::RenameAgent));
+
+        assert!(
+            serde_json::from_str::<StartAgentArgs>(r#"{"host":"herdr","cwd":"/tmp","unknown":1}"#)
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<RenameAgentArgs>(
+                r#"{"to":"instance:i_1","full_name":"alpha","extra":true}"#
+            )
+            .is_err()
+        );
+
+        let start_args = StartAgentArgs {
+            host: "herdr".into(),
+            session: Some("default".into()),
+            cwd: Some("/tmp/repo".into()),
+            kind: Some("codex".into()),
+            preset: Some("main".into()),
+            name: Some("Alpha".into()),
+            full_name: Some("alpha".into()),
+            role: Some("lead".into()),
+            args: vec!["--search".into()],
+            prompt: Some("Check status".into()),
+            subject: Some("Status".into()),
+            no_prompt: false,
+        };
+        let enc = serde_json::to_string(&start_args).unwrap();
+        assert_eq!(
+            serde_json::from_str::<StartAgentArgs>(&enc).unwrap(),
+            start_args
+        );
+
+        let rename_args = RenameAgentArgs {
+            to: "instance:i_0123456789abcdef0123456789abcdef".into(),
+            full_name: "alpha-v2".into(),
+            name: Some("Alpha2".into()),
+        };
+        let enc_r = serde_json::to_string(&rename_args).unwrap();
+        assert_eq!(
+            serde_json::from_str::<RenameAgentArgs>(&enc_r).unwrap(),
+            rename_args
+        );
+    }
+
+    #[test]
+    fn close_agent_protocol_types_round_trip_and_advertise_capability() {
+        assert!(DAEMON_CAPABILITIES.contains(&capability::MANAGEMENT_CLOSE_AGENT_V1));
+        assert_eq!(Method::parse("close_agent"), Some(Method::CloseAgent));
+        assert!(
+            serde_json::from_str::<CloseAgentArgs>(r#"{"to":"instance:i_1","yes":true}"#).is_err(),
+            "CloseAgentArgs must reject unknown fields such as yes"
+        );
+        let args = CloseAgentArgs {
+            to: "instance:i_0123456789abcdef0123456789abcdef".into(),
+            force: true,
+            confirm_snapshot_id: Some("cls_0123456789abcdef0123456789abcdef".into()),
+        };
+        let enc = serde_json::to_string(&args).unwrap();
+        assert_eq!(serde_json::from_str::<CloseAgentArgs>(&enc).unwrap(), args);
+
+        let res = CloseAgentResult {
+            operation_id: "op_0123456789abcdef0123456789abcdef".into(),
+            status: CloseStatus::ConfirmationRequired,
+            all_succeeded: false,
+            host: HostKind::Herdr,
+            session: SessionSummary {
+                host: HostKind::Herdr,
+                name: Some("s1".into()),
+                endpoint: Some("/tmp/s1.sock".into()),
+            },
+            session_id: "ws_0123456789abcdef0123456789abcdef".into(),
+            instance_id: "i_0123456789abcdef0123456789abcdef".into(),
+            agent_role: "main".into(),
+            parent_instance_id: None,
+            pane_id: "w1:p1".into(),
+            full_name: Some("lead".into()),
+            address: "herdr/s1/lead@w1:p1".into(),
+            kind: "codex".into(),
+            confirm_snapshot_id: Some("cls_0123456789abcdef0123456789abcdef".into()),
+            snapshot_expires_at: Some(1_700_000_120_000),
+            impact: CloseImpactScope {
+                has_impact: true,
+                direct_close_allowed: false,
+                impact_reasons: vec![CloseImpactReason::UnsentDraft],
+                target_host_status: "idle".into(),
+                target_idle_verified: false,
+                target_has_unsent_draft: true,
+                target_multiline_draft: false,
+                target_input_state: InputState::NonEmpty,
+                target_blocking_prompt: ScreenPromptKind::None,
+                target_active_work: false,
+                target_is_stopping: false,
+                target_queue_paused_reason: None,
+                running_turns: Vec::new(),
+                pending_queue_items: Vec::new(),
+                unknown_delivery_items: Vec::new(),
+                owned_subagents: Vec::new(),
+                working_subagent_count: 0,
+                active_spawn_reservations: Vec::new(),
+                snapshot_digest: "abc123".into(),
+            },
+            target_outcome: None,
+            subagent_outcomes: Vec::new(),
+            affected_tasks: Vec::new(),
+            message: "Close requires explicit force confirmation.".into(),
+            warnings: Vec::new(),
+            error: None,
+        };
+        let enc_res = serde_json::to_string(&res).unwrap();
+        assert!(
+            patmat_core::error::validate_persisted_outcome_json(&enc_res).is_ok(),
+            "CloseAgentResult MUST stay free of forbidden screen/draft persistence keys"
+        );
+        assert_eq!(
+            serde_json::from_str::<CloseAgentResult>(&enc_res).unwrap(),
+            res
+        );
+        let text = res.render_text();
+        assert!(text.contains("unsent_draft=true"));
+        assert!(text.contains("cls_0123456789abcdef0123456789abcdef"));
+    }
+
+    #[test]
+    fn daemon_work_inventory_and_prepare_uninstall_result_legacy_and_typed_round_trip() {
+        use patmat_core::service::QueuePauseReason;
+
+        // 1. Legacy responses omitting `max_notification_seq` and `pending_notification_count`
+        //    must deserialize cleanly with fail-closed `None` and count `0`.
+        let legacy_inv_json = r#"{
+            "work": {
+                "running_count": 0,
+                "queued_count": 1,
+                "delivery_unknown_count": 0,
+                "source": "sqlite"
+            },
+            "max_queue_seq": 7
+        }"#;
+        let legacy_inv: DaemonWorkInventoryResult = serde_json::from_str(legacy_inv_json).unwrap();
+        assert_eq!(legacy_inv.work.queued_count, 1);
+        assert_eq!(legacy_inv.max_queue_seq, Some(7));
+        assert_eq!(legacy_inv.max_notification_seq, None);
+        assert_eq!(legacy_inv.pending_notification_count, 0);
+        assert_eq!(legacy_inv.queue_resume_gate, None);
+
+        let legacy_prep_json = r#"{
+            "allowed": false,
+            "work": {
+                "running_count": 1,
+                "queued_count": 0,
+                "delivery_unknown_count": 0,
+                "source": "sqlite"
+            },
+            "max_queue_seq": 3
+        }"#;
+        let legacy_prep: DaemonPrepareUninstallResult =
+            serde_json::from_str(legacy_prep_json).unwrap();
+        assert!(!legacy_prep.allowed);
+        assert_eq!(legacy_prep.work.running_count, 1);
+        assert_eq!(legacy_prep.max_queue_seq, Some(3));
+        assert_eq!(legacy_prep.max_notification_seq, None);
+        assert_eq!(legacy_prep.pending_notification_count, 0);
+        assert_eq!(legacy_prep.queue_resume_gate, None);
+
+        // 2. Zero values serialize explicitly (`max_notification_seq: 0`,
+        //    `pending_notification_count: 0`) and round-trip cleanly.
+        let zero_inv = DaemonWorkInventoryResult {
+            work: UninstallWorkSummary::default(),
+            max_queue_seq: Some(0),
+            max_notification_seq: Some(0),
+            pending_notification_count: 0,
+            queue_resume_gate: None,
+        };
+        let zero_inv_val = serde_json::to_value(&zero_inv).unwrap();
+        assert_eq!(zero_inv_val["max_queue_seq"], 0);
+        assert_eq!(zero_inv_val["max_notification_seq"], 0);
+        assert_eq!(zero_inv_val["pending_notification_count"], 0);
+        assert_eq!(
+            serde_json::from_value::<DaemonWorkInventoryResult>(zero_inv_val).unwrap(),
+            zero_inv
+        );
+
+        // 3. `None` `max_notification_seq` is omitted on wire while `pending_notification_count`
+        //    stays explicit.
+        let none_seq_inv = DaemonWorkInventoryResult {
+            work: UninstallWorkSummary::default(),
+            max_queue_seq: None,
+            max_notification_seq: None,
+            pending_notification_count: 0,
+            queue_resume_gate: None,
+        };
+        let none_seq_val = serde_json::to_value(&none_seq_inv).unwrap();
+        assert!(none_seq_val.get("max_queue_seq").is_none());
+        assert!(none_seq_val.get("max_notification_seq").is_none());
+        assert_eq!(none_seq_val["pending_notification_count"], 0);
+        assert_eq!(
+            serde_json::from_value::<DaemonWorkInventoryResult>(none_seq_val).unwrap(),
+            none_seq_inv
+        );
+
+        // 4. Non-zero populated values with armed gate round-trip identically for both structs.
+        let gate = QueueResumeGateRecord::armed_with_cutoffs(
+            QueuePauseReason::UninstallPreservedData,
+            1_700_000_000_000,
+            Some("0.2.0".to_string()),
+            UninstallWorkSummary::default(),
+            Some(9),
+            Some(14),
+            Some(3),
+        );
+        let full_inv = DaemonWorkInventoryResult {
+            work: UninstallWorkSummary::default(),
+            max_queue_seq: Some(9),
+            max_notification_seq: Some(14),
+            pending_notification_count: 3,
+            queue_resume_gate: Some(gate.clone()),
+        };
+        let full_inv_val = serde_json::to_value(&full_inv).unwrap();
+        assert_eq!(full_inv_val["max_notification_seq"], 14);
+        assert_eq!(full_inv_val["pending_notification_count"], 3);
+        assert_eq!(
+            serde_json::from_value::<DaemonWorkInventoryResult>(full_inv_val).unwrap(),
+            full_inv
+        );
+
+        let full_prep = DaemonPrepareUninstallResult {
+            allowed: true,
+            work: UninstallWorkSummary::default(),
+            max_queue_seq: Some(9),
+            max_notification_seq: Some(14),
+            pending_notification_count: 3,
+            queue_resume_gate: Some(gate),
+        };
+        let full_prep_val = serde_json::to_value(&full_prep).unwrap();
+        assert_eq!(full_prep_val["allowed"], true);
+        assert_eq!(full_prep_val["max_notification_seq"], 14);
+        assert_eq!(full_prep_val["pending_notification_count"], 3);
+        assert_eq!(
+            serde_json::from_value::<DaemonPrepareUninstallResult>(full_prep_val).unwrap(),
+            full_prep
+        );
+    }
+
+    #[test]
+    fn daemon_resume_queue_result_legacy_zero_and_populated_round_trip() {
+        use patmat_core::service::QueuePauseReason;
+
+        // 1. Legacy peer response omitting all 7 notification diagnostic fields deserializes
+        //    cleanly with 0 counts and empty vectors.
+        let legacy_json = r#"{
+            "confirmed": false,
+            "already_resumed": false,
+            "resumed_targets": ["i_target_1"],
+            "resumed_queued_count": 1,
+            "resumed_queued_ids": ["q_1"],
+            "excluded_revoked_count": 0,
+            "excluded_ended_count": 1,
+            "isolated_delivery_unknown_count": 1,
+            "isolated_delivery_unknown_ids": ["q_unk_1"],
+            "unknown_deliveries_remain_isolated": true
+        }"#;
+        let legacy: DaemonResumeQueueResult = serde_json::from_str(legacy_json).unwrap();
+        assert!(!legacy.confirmed);
+        assert!(!legacy.already_resumed);
+        assert_eq!(legacy.resumed_targets, vec!["i_target_1"]);
+        assert_eq!(legacy.resumed_queued_count, 1);
+        assert_eq!(legacy.resumed_queued_ids, vec!["q_1"]);
+        assert_eq!(legacy.excluded_ended_count, 1);
+        assert_eq!(legacy.isolated_delivery_unknown_count, 1);
+        assert_eq!(legacy.isolated_delivery_unknown_ids, vec!["q_unk_1"]);
+        assert!(legacy.unknown_deliveries_remain_isolated);
+        assert_eq!(legacy.resumed_notification_count, 0);
+        assert!(legacy.resumed_notification_seqs.is_empty());
+        assert!(legacy.resumed_notification_targets.is_empty());
+        assert_eq!(legacy.excluded_ended_notification_count, 0);
+        assert!(legacy.excluded_ended_notification_seqs.is_empty());
+        assert_eq!(legacy.paused_target_notification_count, 0);
+        assert!(legacy.paused_target_notification_seqs.is_empty());
+
+        // 2. Zero-value / duplicate-confirm response keeps count fields explicit (`0`) while
+        //    omitting empty Vec fields on the wire, and round-trips cleanly.
+        let zero_res = DaemonResumeQueueResult {
+            confirmed: true,
+            already_resumed: true,
+            confirmed_at_ms: Some(1_700_000_000_123),
+            confirmed_by: Some("cli:explicit_user_confirm".to_string()),
+            resumed_targets: Vec::new(),
+            resumed_queued_count: 0,
+            resumed_queued_ids: Vec::new(),
+            excluded_revoked_count: 0,
+            excluded_ended_count: 0,
+            isolated_delivery_unknown_count: 0,
+            isolated_delivery_unknown_ids: Vec::new(),
+            unknown_deliveries_remain_isolated: true,
+            resumed_notification_count: 0,
+            resumed_notification_seqs: Vec::new(),
+            resumed_notification_targets: Vec::new(),
+            excluded_ended_notification_count: 0,
+            excluded_ended_notification_seqs: Vec::new(),
+            paused_target_notification_count: 0,
+            paused_target_notification_seqs: Vec::new(),
+            queue_resume_gate: None,
+        };
+        let zero_val = serde_json::to_value(&zero_res).unwrap();
+        assert_eq!(zero_val["resumed_notification_count"], 0);
+        assert_eq!(zero_val["excluded_ended_notification_count"], 0);
+        assert_eq!(zero_val["paused_target_notification_count"], 0);
+        assert!(zero_val.get("resumed_notification_seqs").is_none());
+        assert!(zero_val.get("resumed_notification_targets").is_none());
+        assert!(zero_val.get("excluded_ended_notification_seqs").is_none());
+        assert!(zero_val.get("paused_target_notification_seqs").is_none());
+        assert_eq!(
+            serde_json::from_value::<DaemonResumeQueueResult>(zero_val).unwrap(),
+            zero_res
+        );
+
+        // 3. Populated non-empty lists for preview and confirm preserve exact wire names and
+        //    round-trip identically.
+        let mut gate = QueueResumeGateRecord::armed_with_cutoffs(
+            QueuePauseReason::UninstallPreservedData,
+            1_700_000_000_000,
+            Some("0.2.0".to_string()),
+            UninstallWorkSummary::default(),
+            Some(5),
+            Some(12),
+            Some(4),
+        );
+        gate.confirm_resume(1_700_000_001_000, "test:confirm".to_string());
+        let populated = DaemonResumeQueueResult {
+            confirmed: true,
+            already_resumed: false,
+            confirmed_at_ms: gate.confirmed_at_ms,
+            confirmed_by: gate.confirmed_by.clone(),
+            resumed_targets: vec!["i_a".to_string(), "i_b".to_string()],
+            resumed_queued_count: 1,
+            resumed_queued_ids: vec!["q_1".to_string()],
+            excluded_revoked_count: 1,
+            excluded_ended_count: 1,
+            isolated_delivery_unknown_count: 1,
+            isolated_delivery_unknown_ids: vec!["q_unk".to_string()],
+            unknown_deliveries_remain_isolated: true,
+            resumed_notification_count: 2,
+            resumed_notification_seqs: vec![10, 11],
+            resumed_notification_targets: vec!["i_b".to_string()],
+            excluded_ended_notification_count: 1,
+            excluded_ended_notification_seqs: vec![9],
+            paused_target_notification_count: 1,
+            paused_target_notification_seqs: vec![12],
+            queue_resume_gate: Some(gate),
+        };
+        let populated_val = serde_json::to_value(&populated).unwrap();
+        assert_eq!(populated_val["resumed_notification_count"], 2);
+        assert_eq!(
+            populated_val["resumed_notification_seqs"],
+            serde_json::json!([10, 11])
+        );
+        assert_eq!(
+            populated_val["resumed_notification_targets"],
+            serde_json::json!(["i_b"])
+        );
+        assert_eq!(populated_val["excluded_ended_notification_count"], 1);
+        assert_eq!(
+            populated_val["excluded_ended_notification_seqs"],
+            serde_json::json!([9])
+        );
+        assert_eq!(populated_val["paused_target_notification_count"], 1);
+        assert_eq!(
+            populated_val["paused_target_notification_seqs"],
+            serde_json::json!([12])
+        );
+        assert_eq!(
+            serde_json::from_value::<DaemonResumeQueueResult>(populated_val).unwrap(),
+            populated
+        );
     }
 }

@@ -1195,3 +1195,123 @@ fn f4_f5_antigravity_peer_identity_and_verified_rust_binary_registration() {
         "mgr-00000000000000000000000000000000",
     );
 }
+
+#[test]
+fn antigravity_unified_platform_isolation_policy_blocks_non_macos_without_writes() {
+    use patmat::desktop::plan::{
+        DesktopIsolationKind, DesktopPairingSnapshot, DesktopPlanContext,
+        DesktopVerificationStatus, IsolationProofResult, build_desktop_plan_for_platform,
+    };
+    use patmat::desktop::registration::{
+        platform_supports_shared_cli_isolation, target_os_supports_shared_cli_isolation,
+    };
+    use patmat_proto::ManagementScope;
+    use std::collections::HashMap;
+
+    assert_eq!(
+        platform_supports_shared_cli_isolation(),
+        target_os_supports_shared_cli_isolation(std::env::consts::OS)
+    );
+
+    let sb = DesktopSandbox::new();
+    let home = sb.home_dir();
+    let shared_dir = home.join(".gemini/config");
+    let desktop_dir = home.join(".gemini/antigravity");
+    fs::create_dir_all(&shared_dir).unwrap();
+    fs::create_dir_all(&desktop_dir).unwrap();
+    let shared_file = shared_dir.join("mcp_config.json");
+    let desktop_link = desktop_dir.join("mcp_config.json");
+    let orig_bytes = r#"{"mcpServers":{"agy-user-tool":{"command":"/usr/bin/true","args":[]}}}"#;
+    fs::write(&shared_file, orig_bytes).unwrap();
+    symlink(&shared_file, &desktop_link).unwrap();
+
+    let mut pairings = HashMap::new();
+    pairings.insert(
+        CLIENT_ID.to_string(),
+        DesktopPairingSnapshot {
+            app_path: None,
+            paired_at: 1_000,
+            revoked_at: None,
+            last_used_at: None,
+            active_connections: 0,
+            management_scope: ManagementScope::Full,
+            scope_upgraded_at: Some(1_000),
+            provenance_ambiguous: false,
+            ambiguity_reason: None,
+        },
+    );
+
+    // Even if an override tries to force Proven, non-macOS platforms MUST remain blocked.
+    let mut attempted_proven = HashMap::new();
+    attempted_proven.insert(
+        CLIENT_ID.to_string(),
+        IsolationProofResult::Proven {
+            detail: "attempted non-macos bypass".to_string(),
+        },
+    );
+    let ctx_with_override = DesktopPlanContext {
+        home_dir: home.to_path_buf(),
+        applications_dirs: vec![sb.home_dir().join("Applications")],
+        trusted_executable: sb.patmat_bin(),
+        pairings: pairings.clone(),
+        isolation_overrides: attempted_proven,
+    };
+
+    for target_os in ["linux", "windows"] {
+        let supported = target_os_supports_shared_cli_isolation(target_os);
+        assert!(!supported);
+        let report =
+            build_desktop_plan_for_platform(&ctx_with_override, target_os, supported, None);
+        let ag = report
+            .clients
+            .iter()
+            .find(|c| c.client_id == CLIENT_ID)
+            .unwrap();
+        assert_eq!(
+            ag.config.isolation_kind,
+            DesktopIsolationKind::SharedWithCli
+        );
+        assert!(ag.config.entry_is_symlink);
+        assert!(!ag.config.isolation_proof.is_proven());
+        assert!(!ag.config.auto_write_allowed);
+        assert_eq!(
+            ag.verification_status,
+            DesktopVerificationStatus::BlockedIsolationFailure
+        );
+        assert!(!ag.complete);
+        assert_eq!(ag.config.preserved_unrelated_entries, vec!["agy-user-tool"]);
+    }
+
+    // macOS static policy allows Antigravity suggestion while keeping unverified clients incomplete.
+    let ctx_default = DesktopPlanContext {
+        isolation_overrides: HashMap::new(),
+        ..ctx_with_override
+    };
+    let mac_report = build_desktop_plan_for_platform(
+        &ctx_default,
+        "macos",
+        target_os_supports_shared_cli_isolation("macos"),
+        None,
+    );
+    let mac_ag = mac_report
+        .clients
+        .iter()
+        .find(|c| c.client_id == CLIENT_ID)
+        .unwrap();
+    assert!(mac_ag.config.isolation_proof.is_proven());
+    assert!(mac_ag.config.auto_write_allowed);
+    assert_eq!(
+        mac_ag.verification_status,
+        DesktopVerificationStatus::PendingConfiguration
+    );
+    assert!(!mac_ag.complete);
+
+    // Zero writes occurred; original shared config bytes and symlink remain intact.
+    assert_eq!(fs::read_to_string(&shared_file).unwrap(), orig_bytes);
+    assert!(
+        fs::symlink_metadata(&desktop_link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}

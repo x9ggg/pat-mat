@@ -5,8 +5,9 @@
 //! symlink & permission analysis, restart impact analysis, and builds an execution plan that
 //! `apply` can execute against the exact captured pre-parse snapshots.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -14,10 +15,19 @@ use std::process::{Command, Stdio};
 use patmat_core::VERSION;
 use patmat_core::config::{CONFIG_FILE_NAME, validate_config_toml};
 use patmat_core::error::{ErrorCode, PatmatError};
-use patmat_store::{SnapshotCompleteness, inspect_personal_data_readonly};
+use patmat_core::service::{
+    DesktopClientInstallPlan, DesktopConfigStrategy, QueueResumeGateRecord, ServiceInstallPlan,
+    TargetPlatform, UninstallImpactPreview, UninstallWorkSummary,
+};
+use patmat_proto::ManagementScope;
+use patmat_store::{
+    SnapshotCompleteness, inspect_active_work_readonly, inspect_personal_data_readonly,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::client::DaemonClient;
+use crate::daemon::handlers::control::merge_surviving_exec_handles_into_summary;
 use crate::install::config::{
     AGY_ALLOW_RULE, AgyInstallPatch, AgyUninstallPatch, CodexMcpInstallPatch, InstallOwnership,
     KNOWN_CLIS, PointerInstallPatch, PointerUninstallPatch, SidebarInstallPatch,
@@ -27,10 +37,19 @@ use crate::install::config::{
     patch_codex_mcp_uninstall, patch_herdr_sidebar_install, patch_herdr_sidebar_uninstall,
     patch_pointer_install, patch_pointer_uninstall, sha256_hex,
 };
+use crate::install::desktop_setup::{
+    build_desktop_client_plans, desktop_config_logical_path, desktop_manifest_id,
+    prevalidate_desktop_config_readonly,
+};
 use crate::install::fs_safe::FileSnapshot;
 use crate::install::manifest::{
-    EntryKind, InstallManifest, LoadedManifest, OwnershipEvidence, logical_paths_match,
+    EntryKind, EntryOwnership, InstallManifest, LoadedManifest, OwnershipEvidence,
+    logical_paths_match,
 };
+use crate::paths::{RuntimePaths, effective_uid};
+use crate::service::{GenericServiceManager, QueueResumeGateStore, ServiceManagerBackend};
+#[cfg(target_os = "macos")]
+use crate::service_macos::MacosLaunchdServiceManager;
 
 /// Resolved install/personal-data directories shared by `InstallEnv::from_process` and `doctor`
 /// (SPEC-SC1).
@@ -67,8 +86,32 @@ where
     F: Fn(&str) -> Option<String>,
 {
     let raw_install_override = env_get("PATMAT_INSTALL_STATE_DIR").filter(|s| !s.is_empty());
-    let default_config_dir = home.join(".config/patmat");
-    let default_state_dir = home.join(".local/state/patmat");
+    #[cfg(windows)]
+    let (default_config_dir, default_state_dir) = {
+        let home_str = home.to_string_lossy().into_owned();
+        let appdata = env_get("APPDATA");
+        let localappdata = env_get("LOCALAPPDATA");
+        patmat::sys_windows::windows_user_dirs_from_env(
+            Some(&home_str),
+            appdata.as_deref(),
+            localappdata.as_deref(),
+        )
+        .map(|d| (d.config_dir, d.state_dir))
+        .unwrap_or_else(|| {
+            (
+                home.join("AppData").join("Roaming").join("patmat"),
+                home.join("AppData")
+                    .join("Local")
+                    .join("patmat")
+                    .join("state"),
+            )
+        })
+    };
+    #[cfg(not(windows))]
+    let (default_config_dir, default_state_dir) = (
+        home.join(".config/patmat"),
+        home.join(".local/state/patmat"),
+    );
 
     #[cfg(feature = "test-support")]
     {
@@ -144,7 +187,7 @@ fn validate_isolated_test_install_path(label: &str, cand: &Path) -> Result<(), P
     Ok(())
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(all(feature = "test-support", unix))]
 fn is_real_user_home_or_ancestor(norm: &Path) -> bool {
     let uid = crate::paths::effective_uid();
     let Some(real_home) = real_user_home_from_passwd(uid) else {
@@ -165,22 +208,37 @@ fn is_real_user_home_or_ancestor(norm: &Path) -> bool {
         || canon_state.starts_with(&canon_norm)
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(all(feature = "test-support", not(unix)))]
+fn is_real_user_home_or_ancestor(norm: &Path) -> bool {
+    let userprofile = std::env::var("USERPROFILE").ok().filter(|s| !s.is_empty());
+    let appdata = std::env::var("APPDATA").ok().filter(|s| !s.is_empty());
+    let localappdata = std::env::var("LOCALAPPDATA").ok().filter(|s| !s.is_empty());
+    let Some(ref home_str) = userprofile else {
+        return false;
+    };
+    let real_home = PathBuf::from(home_str);
+    let Some(dirs) = patmat::sys_windows::windows_user_dirs_from_env(
+        userprofile.as_deref(),
+        appdata.as_deref(),
+        localappdata.as_deref(),
+    ) else {
+        return true;
+    };
+    let canon_norm = fs::canonicalize(norm).unwrap_or_else(|_| norm.to_path_buf());
+    let canon_home = fs::canonicalize(&real_home).unwrap_or_else(|_| real_home.clone());
+    let canon_cfg = fs::canonicalize(&dirs.config_dir).unwrap_or_else(|_| dirs.config_dir.clone());
+    let canon_state = fs::canonicalize(&dirs.state_dir).unwrap_or_else(|_| dirs.state_dir.clone());
+    norm == real_home
+        || canon_norm == canon_home
+        || dirs.config_dir.starts_with(norm)
+        || canon_cfg.starts_with(&canon_norm)
+        || dirs.state_dir.starts_with(norm)
+        || canon_state.starts_with(&canon_norm)
+}
+
+#[cfg(all(feature = "test-support", unix))]
 fn real_user_home_from_passwd(uid: u32) -> Option<PathBuf> {
-    use std::ffi::OsStr;
-    use std::os::unix::ffi::OsStrExt;
-    unsafe {
-        let pw = libc::getpwuid(uid as libc::uid_t);
-        if pw.is_null() || (*pw).pw_dir.is_null() {
-            return None;
-        }
-        let cstr = std::ffi::CStr::from_ptr((*pw).pw_dir);
-        let bytes = cstr.to_bytes();
-        if bytes.is_empty() {
-            return None;
-        }
-        Some(PathBuf::from(OsStr::from_bytes(bytes)))
-    }
+    crate::paths::passwd_home_dir_for_uid(uid)
 }
 
 /// Resolved environment snapshot for install/uninstall planning & execution.
@@ -207,19 +265,114 @@ pub struct InstallEnv {
     pub herdr_app_cli: bool,
 }
 
+/// Resolve the effective user home directory from process environment variables.
+/// On Windows, `USERPROFILE` takes precedence over `HOME` so isolated profiles and CI runs never
+/// inherit an unrelated Git Bash/MSYS `HOME`.
+pub(crate) fn resolve_home_dir_from_env<F>(is_windows: bool, env_get: F) -> Option<PathBuf>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let non_empty = |key: &str| {
+        env_get(key)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    if is_windows {
+        non_empty("USERPROFILE").or_else(|| non_empty("HOME"))
+    } else {
+        non_empty("HOME")
+    }
+    .map(PathBuf::from)
+}
+
+/// Candidate prebuilt release-bundle `patmat-rs` binary paths inside `repo_root`.
+pub fn bundle_binary_candidates_for_platform(repo_root: &Path, is_windows: bool) -> Vec<PathBuf> {
+    if is_windows {
+        vec![
+            repo_root.join("bin/patmat-rs.exe"),
+            repo_root.join("bin/patmat-rs"),
+        ]
+    } else {
+        vec![repo_root.join("bin/patmat-rs")]
+    }
+}
+
+/// Candidate local Cargo release `patmat-rs` binary paths inside `repo_root`.
+pub fn release_binary_candidates_for_platform(repo_root: &Path, is_windows: bool) -> Vec<PathBuf> {
+    if is_windows {
+        vec![
+            repo_root.join("target/release/patmat-rs.exe"),
+            repo_root.join("target/release/patmat-rs"),
+        ]
+    } else {
+        vec![repo_root.join("target/release/patmat-rs")]
+    }
+}
+
+/// All candidate `patmat-rs` binary paths inside `repo_root`, ordered from prebuilt bundle to
+/// local Cargo release output.
+pub fn repo_binary_candidates_for_platform(repo_root: &Path, is_windows: bool) -> Vec<PathBuf> {
+    let mut out = bundle_binary_candidates_for_platform(repo_root, is_windows);
+    out.extend(release_binary_candidates_for_platform(
+        repo_root, is_windows,
+    ));
+    out
+}
+
+/// Locate the best available executable `patmat-rs` binary inside `repo_root`.
+pub fn find_repo_binary_for_platform(repo_root: &Path, is_windows: bool) -> Option<PathBuf> {
+    repo_binary_candidates_for_platform(repo_root, is_windows)
+        .into_iter()
+        .find(|p| is_executable_file(p))
+}
+
+/// Candidate CLI launcher shim paths inside `repo_root` (`bin/patmat.cmd` on Windows,
+/// `scripts/patmat` on Unix).
+pub fn launcher_candidates_for_platform(repo_root: &Path, is_windows: bool) -> Vec<PathBuf> {
+    if is_windows {
+        vec![
+            repo_root.join("bin/patmat.cmd"),
+            repo_root.join("scripts/patmat.cmd"),
+            repo_root.join("scripts/patmat"),
+        ]
+    } else {
+        vec![
+            repo_root.join("scripts/patmat"),
+            repo_root.join("bin/patmat.cmd"),
+        ]
+    }
+}
+
+/// Locate the launcher shim inside `repo_root` for the target OS.
+pub fn find_launcher_for_platform(repo_root: &Path, is_windows: bool) -> Option<PathBuf> {
+    launcher_candidates_for_platform(repo_root, is_windows)
+        .into_iter()
+        .find(|p| p.is_file())
+}
+
+/// Return `"error"` vs `"warn"` severity for missing hosts (`herdr`/`hc`).
+/// On Windows, base installation proceeds with a warning while collaboration remains unavailable
+/// until a host is installed.
+pub(crate) fn host_missing_severity(dry_run: bool, is_windows: bool) -> &'static str {
+    let host_missing_is_error = !dry_run && !is_windows;
+    if host_missing_is_error {
+        "error"
+    } else {
+        "warn"
+    }
+}
+
 impl InstallEnv {
     pub fn from_process() -> Result<Self, PatmatError> {
-        let home_raw = std::env::var("HOME")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
+        let home = resolve_home_dir_from_env(cfg!(windows), |k| std::env::var(k).ok()).ok_or_else(
+            || {
                 PatmatError::new(
                     ErrorCode::InstallFailed,
-                    "HOME environment variable is not set; cannot determine target config paths.",
+                    "HOME (or USERPROFILE on Windows) environment variable is not set; cannot determine target config paths.",
                 )
                 .with_stage("install")
-            })?;
-        let home = PathBuf::from(home_raw);
+            },
+        )?;
         let path_env = std::env::var("PATH").unwrap_or_default();
 
         let (shim_path, repo_root) = resolve_shim_and_repo_root().ok_or_else(|| {
@@ -236,14 +389,8 @@ impl InstallEnv {
             .map(PathBuf::from);
         let binary_path = match &binary_override {
             Some(p) => Some(p.clone()),
-            None => {
-                let release_bin = repo_root.join("target/release/patmat-rs");
-                if is_executable_file(&release_bin) {
-                    Some(release_bin)
-                } else {
-                    std::env::current_exe().ok()
-                }
-            }
+            None => find_repo_binary_for_platform(&repo_root, cfg!(windows))
+                .or_else(|| std::env::current_exe().ok()),
         };
 
         let herdr_config_path = std::env::var("HERDR_CONFIG_PATH")
@@ -387,6 +534,18 @@ pub struct OperationPlan {
     pub incomplete_checks: Vec<IncompleteCheck>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_in_place: Vec<LeftInPlaceEntry>,
+    /// Per-user resident service & login auto-start plan (Issue #47 AC4; default included).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_plan: Option<ServiceInstallPlan>,
+    /// 4-desktop-client selection, isolation strategy, and auth/verification steps (Issue #47 AC4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub desktop_clients: Vec<DesktopClientInstallPlan>,
+    /// Uninstall work-impact preview & default pause guard (Issue #47 AC4; live task status via #46).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uninstall_impact: Option<UninstallImpactPreview>,
+    /// Persisted pre-reinstall queue pause gate status (Issue #47 AC4; ADR 0009, Q31).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_resume_gate: Option<QueueResumeGateRecord>,
 }
 
 impl OperationPlan {
@@ -572,6 +731,104 @@ impl OperationPlan {
             ));
         }
 
+        if let Some(ref sp) = self.service_plan {
+            lines.push(String::new());
+            lines.push("Per-user service & login auto-start plan:".to_string());
+            lines.push(format!(
+                "  platform    : {} ({})",
+                sp.platform.as_str(),
+                sp.service_manager.as_str()
+            ));
+            lines.push(format!(
+                "  autostart   : {} (unit: {}; manual `daemon stop` does not auto-relaunch)",
+                if sp.login_autostart_enabled {
+                    "enabled (default)"
+                } else {
+                    "disabled (--no-login-autostart; on-demand start remains active)"
+                },
+                sp.unit_path
+            ));
+            lines.push(format!("  owner       : {}", sp.registration_owner));
+        }
+
+        if !self.desktop_clients.is_empty() {
+            lines.push(String::new());
+            lines.push("Desktop management clients (4-client plan; credentials are NEVER written to config):".to_string());
+            for dc in &self.desktop_clients {
+                let strat = match dc.config_strategy {
+                    DesktopConfigStrategy::BackupAndMergeIndependent => "independent_backup_merge",
+                    DesktopConfigStrategy::RequireCliIsolationProofBeforeMerge => {
+                        "shared_cli_isolation_proof_required"
+                    }
+                    DesktopConfigStrategy::InAppSettingsGuidanceOnly => "in_app_settings_guidance",
+                };
+                lines.push(format!(
+                    "  {:<20} detected={:<5} selected={:<5} strategy={} status={:?}",
+                    dc.client_id, dc.detected, dc.selected, strat, dc.status
+                ));
+            }
+        }
+
+        if let Some(ref ui) = self.uninstall_impact {
+            lines.push(String::new());
+            lines.push("Uninstall impact preview:".to_string());
+            lines.push(format!(
+                "  active work : running={}, queued={}, delivery_unknown={} (source: {})",
+                ui.work.running_count,
+                ui.work.queued_count,
+                ui.work.delivery_unknown_count,
+                ui.work.source
+            ));
+            for item in &ui.work.items {
+                let target_txt = item.target.as_deref().unwrap_or("-");
+                lines.push(format!(
+                    "    - [{:?}] {} ({}): {}",
+                    item.category, item.task_id, target_txt, item.summary
+                ));
+            }
+            lines.push(format!(
+                "  pause guard : pause_by_default={}, pause_enforced={}, continue_flag={}",
+                ui.pause_by_default, ui.pause_enforced, ui.continue_flag
+            ));
+            if ui.pre_reinstall_queue_pause_planned {
+                lines.push(
+                    "  queue hook  : will arm queue-resume-gate.json so old queued items stay paused until explicit user confirmation after reinstall"
+                        .to_string(),
+                );
+            }
+            if !ui.service_items.is_empty() {
+                lines.push(format!("  service     : {}", ui.service_items.join("; ")));
+            }
+        }
+
+        if let Some(ref gate) = self.queue_resume_gate {
+            lines.push(String::new());
+            let mut details = format!(
+                "Pre-reinstall queue resume gate: paused={} reason={} (unknown_deliveries_remain_isolated={})",
+                gate.paused,
+                gate.reason.as_str(),
+                gate.unknown_deliveries_remain_isolated
+            );
+            if gate.max_paused_queue_seq.is_some()
+                || gate.max_paused_notification_seq.is_some()
+                || gate.pending_notification_count.is_some()
+            {
+                details.push_str(&format!(
+                    " [queue_cutoff={}, notification_cutoff={}, pending_notifications={}]",
+                    gate.max_paused_queue_seq
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "fail_closed".to_string()),
+                    gate.max_paused_notification_seq
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "fail_closed".to_string()),
+                    gate.pending_notification_count
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "unknown".to_string()),
+                ));
+            }
+            lines.push(details);
+        }
+
         lines.join("\n")
     }
 }
@@ -666,11 +923,109 @@ pub enum PlannedOp {
         cli_header: Option<String>,
         message: String,
     },
+    InstallMacosLaunchdService {
+        id: String,
+        unit_path: PathBuf,
+        enable_login_autostart: bool,
+        snapshot: FileSnapshot,
+        new_bytes: Vec<u8>,
+        changed: bool,
+        preserve_user_modified: bool,
+        preserve_reason: Option<String>,
+        adopt_legacy_ownership: bool,
+    },
+    UninstallMacosLaunchdService {
+        id: String,
+        unit_path: PathBuf,
+        snapshot: Option<FileSnapshot>,
+        remove_file: bool,
+        preserve_reason: Option<String>,
+    },
+    SetupDesktopClient {
+        client_id: String,
+        display_name: String,
+        detected_app_path: Option<PathBuf>,
+        requested_scope: Option<ManagementScope>,
+        executable_path: PathBuf,
+        strategy: DesktopConfigStrategy,
+    },
+    RemoveDesktopConfig {
+        client_id: String,
+        expected_section_sha: Option<String>,
+    },
     PurgePersonalData {
         config_dir: PathBuf,
         state_dir: PathBuf,
         install_state_dir: PathBuf,
     },
+    #[cfg_attr(not(windows), allow(dead_code))]
+    CopySkillFile {
+        id: String,
+        cli_header: Option<String>,
+        skill_dir: PathBuf,
+        src_path: PathBuf,
+        snapshot: FileSnapshot,
+        new_bytes: Vec<u8>,
+        changed: bool,
+        preserve_user_modified: bool,
+        preserve_reason: Option<String>,
+        track_in_manifest: bool,
+        shared_skill_dir: bool,
+    },
+    RemoveSkillFile {
+        id: String,
+        cli_header: Option<String>,
+        skill_dir: PathBuf,
+        snapshot: FileSnapshot,
+        owned_and_unmodified: bool,
+        preserve_reason: Option<String>,
+    },
+    InstallWindowsLoginItem {
+        id: String,
+        unit_path: PathBuf,
+        install_root: PathBuf,
+        executable_path: String,
+        action: WindowsLoginItemInstallOp,
+    },
+    UninstallWindowsLoginItem {
+        id: String,
+        unit_path: PathBuf,
+        install_root: PathBuf,
+        expected_executable: PathBuf,
+        recorded_sha256: Option<String>,
+        remove_file: bool,
+        preserve_reason: Option<String>,
+    },
+    #[cfg(target_os = "linux")]
+    InstallLinuxSystemdUnit {
+        unit_path: PathBuf,
+        executable_path: String,
+        enable_login_autostart: bool,
+        preserve_user_modified: bool,
+    },
+    #[cfg(target_os = "linux")]
+    RemoveLinuxSystemdUnit {
+        unit_path: PathBuf,
+        owned_and_unmodified: bool,
+    },
+}
+
+/// Concrete Windows per-user login startup item action scheduled inside `apply_execution_plan`
+/// BEFORE `install-manifest.json` is persisted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WindowsLoginItemInstallOp {
+    WriteEnabled {
+        expected_prev_sha256: Option<String>,
+        adopted_legacy: bool,
+    },
+    RemoveOwnedDisabled {
+        recorded_sha256: Option<String>,
+        expected_executable: PathBuf,
+    },
+    Preserve {
+        reason: String,
+    },
+    NoopDisabled,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -761,11 +1116,369 @@ fn run_git_readonly(repo_root: &Path, args: &[&str]) -> Option<String> {
     if text.is_empty() { None } else { Some(text) }
 }
 
+/// Options for generic multi-platform installation planning (Issue #47 AC4; extended by #49).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallPlanOptions {
+    /// Include login auto-start by default (`--no-login-autostart` sets `false`).
+    pub include_login_autostart: bool,
+    /// Optional explicit subset of the 4 desktop management clients (`--desktop <client_id>`).
+    pub selected_desktop_clients: Vec<String>,
+    /// Optional explicit `.app` bundle path overrides (`--desktop-app <client_id>=<abs_path>`).
+    pub desktop_app_overrides: HashMap<String, PathBuf>,
+    /// Optional explicit scope requested for selected desktop clients (`--desktop-scope`).
+    pub desktop_scope: Option<ManagementScope>,
+    /// Arm the pre-reinstall old-queue pause hook (`--pause-old-queue`).
+    pub pause_old_queue: bool,
+}
+
+impl Default for InstallPlanOptions {
+    fn default() -> Self {
+        Self {
+            include_login_autostart: true,
+            selected_desktop_clients: Vec::new(),
+            desktop_app_overrides: HashMap::new(),
+            desktop_scope: None,
+            pause_old_queue: false,
+        }
+    }
+}
+
+/// Options for uninstall impact preview and active-work pause guard (Issue #46, #47 AC4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UninstallPlanOptions {
+    pub purge_data: bool,
+    pub continue_with_active_work: bool,
+    /// Enforce pause-by-default when running, queued, or `delivery_unknown` work is detected (#46 AC3).
+    pub enforce_active_work_pause: bool,
+}
+
+impl Default for UninstallPlanOptions {
+    fn default() -> Self {
+        Self {
+            purge_data: false,
+            continue_with_active_work: false,
+            enforce_active_work_pause: true,
+        }
+    }
+}
+
+/// Explicit active-work & independent queue/notification cutoff completeness (FIX-05.4 × FIX-10.8):
+/// distinguishes a verified complete DB/WAL snapshot (`Complete { work, cutoff,
+/// max_notification_seq, pending_notification_count }`), confirmed absent database (`Absent`),
+/// and an incomplete/degraded snapshot (`Incomplete { work, reason }`) that may only be used for
+/// degraded display and NEVER as a precise allow cutoff.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum QueueInventory {
+    Complete {
+        work: UninstallWorkSummary,
+        cutoff: i64,
+        max_notification_seq: Option<i64>,
+        pending_notification_count: usize,
+    },
+    Absent {
+        work: UninstallWorkSummary,
+    },
+    Incomplete {
+        work: UninstallWorkSummary,
+        reason: String,
+    },
+}
+
+/// Wire shape for `daemon_work_inventory` that reads additive FIX-10 notification cutoff fields
+/// while remaining backward-compatible with older daemons that omit them (`None` -> fail-closed).
+#[derive(Deserialize)]
+struct LiveDaemonWorkInventoryWire {
+    work: UninstallWorkSummary,
+    #[serde(default)]
+    max_queue_seq: Option<i64>,
+    #[serde(default)]
+    max_notification_seq: Option<i64>,
+    #[serde(default)]
+    pending_notification_count: usize,
+}
+
+impl QueueInventory {
+    pub(crate) fn into_work(self) -> UninstallWorkSummary {
+        match self {
+            Self::Complete { work, .. } | Self::Absent { work } | Self::Incomplete { work, .. } => {
+                work
+            }
+        }
+    }
+}
+
+/// Pluggable read-only work-impact provider for uninstall preview (Issue #47 AC4; #46 wires live
+/// durable-queue and in-flight task inventory).
+pub trait UninstallWorkImpactProvider {
+    fn inspect_active_work(&self, env: &InstallEnv) -> UninstallWorkSummary;
+
+    /// Returns active-work summary together with an optional incompleteness reason when the
+    /// underlying SQLite/WAL snapshot could not be verified completely.
+    fn inspect_active_work_with_completeness(
+        &self,
+        env: &InstallEnv,
+    ) -> (UninstallWorkSummary, Option<String>) {
+        (self.inspect_active_work(env), None)
+    }
+}
+
+/// Resolve process `RuntimePaths` ONLY when its `state_dir` matches `env.patmat_state_dir`,
+/// ensuring isolated unit tests with custom `InstallEnv` never talk to an unrelated daemon.
+pub(crate) fn resolve_matching_live_daemon_paths(env: &InstallEnv) -> Option<RuntimePaths> {
+    let rt = RuntimePaths::resolve().ok()?;
+    let norm_rt = crate::paths::normalize_tmp_path(&rt.state_dir);
+    let norm_env = crate::paths::normalize_tmp_path(&env.patmat_state_dir);
+    if norm_rt == norm_env { Some(rt) } else { None }
+}
+
+/// Strictly zero-write, zero-wake inspection of running, queued, and `delivery_unknown` work
+/// plus the monotonic `delivery_queue.seq` upper bound and snapshot completeness (#46 AC3/AC4;
+/// FIX-05.4):
+/// - If a live daemon matching `env.patmat_state_dir` is already accepting connections, queries
+///   `daemon_work_inventory` (zero-wake, sees 100% of live committed WAL state).
+/// - Otherwise reads `state.sqlite3` via zero-mutation `inspect_active_work_readonly` (preserving
+///   DB/-wal/-shm bytes and mtimes even when WAL is uncheckpointed) and merges surviving active
+///   `exec-handles/*.json` without double-counting, preserving snapshot completeness/warnings so
+///   degraded main-DB fallbacks are NEVER treated as a safe allow cutoff.
+pub(crate) fn inspect_queue_inventory(env: &InstallEnv) -> QueueInventory {
+    let uid = effective_uid();
+    if let Some(rt_paths) = resolve_matching_live_daemon_paths(env) {
+        if rt_paths.socket_path.exists() {
+            if let Ok(mut client) =
+                DaemonClient::connect_existing(&rt_paths, patmat_proto::ClientKind::Doctor)
+            {
+                match client.call::<_, LiveDaemonWorkInventoryWire>(
+                    "daemon_work_inventory",
+                    &serde_json::json!({}),
+                ) {
+                    Ok(inv) => {
+                        return match inv.max_queue_seq {
+                            Some(cutoff) => QueueInventory::Complete {
+                                work: inv.work,
+                                cutoff,
+                                max_notification_seq: inv.max_notification_seq,
+                                pending_notification_count: inv.pending_notification_count,
+                            },
+                            None => QueueInventory::Incomplete {
+                                work: inv.work,
+                                reason: "live daemon work inventory did not report a monotonic queue cutoff"
+                                    .to_string(),
+                            },
+                        };
+                    }
+                    Err(err) if err.code == ErrorCode::IpcError => {
+                        if let Ok(inv) = client.daemon_work_inventory() {
+                            return match inv.max_queue_seq {
+                                Some(cutoff) => QueueInventory::Complete {
+                                    work: inv.work,
+                                    cutoff,
+                                    max_notification_seq: None,
+                                    pending_notification_count: 0,
+                                },
+                                None => QueueInventory::Incomplete {
+                                    work: inv.work,
+                                    reason: "live daemon work inventory did not report a monotonic queue cutoff"
+                                        .to_string(),
+                                },
+                            };
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+
+    let probe_paths = RuntimePaths {
+        daemon_lock: env.patmat_state_dir.join("daemon.lock"),
+        spawn_lock: env.patmat_state_dir.join("spawn.lock"),
+        log_dir: env.patmat_state_dir.join("logs"),
+        backups_dir: env.patmat_state_dir.join("backups"),
+        credentials_dir: env.patmat_state_dir.join("credentials"),
+        config_dir: env.patmat_config_dir.clone(),
+        socket_path: env.patmat_state_dir.join("d.sock"),
+        state_dir: env.patmat_state_dir.clone(),
+        runtime_dir: env.patmat_state_dir.clone(),
+        test_mode: cfg!(feature = "test-support")
+            && std::env::var("PATMAT_TEST_MODE").as_deref() == Ok("1"),
+        uid,
+    };
+
+    let active = inspect_active_work_readonly(&env.patmat_state_dir);
+    let mut summary = active.summary;
+    merge_surviving_exec_handles_into_summary(&probe_paths, &mut summary);
+
+    if !active.db_exists {
+        summary.source = format!("{}+exec_handles", summary.source);
+        return QueueInventory::Absent { work: summary };
+    }
+
+    if active.db_readable && active.warning.is_none() {
+        if let (Some(cutoff), Some(max_notification_seq)) =
+            (active.max_queue_seq, active.max_notification_seq)
+        {
+            summary.source = format!("{}+exec_handles", summary.source);
+            return QueueInventory::Complete {
+                work: summary,
+                cutoff,
+                max_notification_seq: Some(max_notification_seq),
+                pending_notification_count: active.pending_notification_count,
+            };
+        }
+    }
+
+    // Incomplete/degraded snapshot: preserve any best-effort display counts (merging persisted
+    // gate snapshot ONLY when SQLite itself was unreadable), NEVER synthesize an allow cutoff.
+    if !active.db_readable {
+        if let Ok(Some(gate)) = QueueResumeGateStore::load_readonly(&env.patmat_state_dir, uid) {
+            if gate.paused {
+                summary.queued_count = summary
+                    .queued_count
+                    .saturating_add(gate.pending_snapshot.queued_count);
+                summary.delivery_unknown_count = summary
+                    .delivery_unknown_count
+                    .saturating_add(gate.pending_snapshot.delivery_unknown_count);
+                summary.items.extend(gate.pending_snapshot.items);
+            }
+        }
+        summary.source = "passive_state_and_exec_handles".to_string();
+    } else {
+        summary.source = format!("{}+exec_handles", summary.source);
+    }
+
+    let reason = active.warning.unwrap_or_else(|| {
+        "state.sqlite3 active-work snapshot is incomplete and cannot provide a safe queue cutoff"
+            .to_string()
+    });
+    QueueInventory::Incomplete {
+        work: summary,
+        reason,
+    }
+}
+
+/// Default strictly zero-write, zero-wake work-impact provider (#46 AC3): inspects live daemon
+/// inventory (when already running) or read-only SQLite + surviving `exec-handles/*.json`
+/// without ever waking a stopped daemon or mutating `state_dir`.
+pub struct DefaultUninstallWorkImpactProvider;
+
+impl UninstallWorkImpactProvider for DefaultUninstallWorkImpactProvider {
+    fn inspect_active_work(&self, env: &InstallEnv) -> UninstallWorkSummary {
+        inspect_queue_inventory(env).into_work()
+    }
+
+    fn inspect_active_work_with_completeness(
+        &self,
+        env: &InstallEnv,
+    ) -> (UninstallWorkSummary, Option<String>) {
+        match inspect_queue_inventory(env) {
+            QueueInventory::Complete { work, .. } | QueueInventory::Absent { work } => (work, None),
+            QueueInventory::Incomplete { work, reason } => (work, Some(reason)),
+        }
+    }
+}
+
+fn isolated_service_dir_override(env: &InstallEnv) -> Option<PathBuf> {
+    #[cfg(feature = "test-support")]
+    if std::env::var("PATMAT_TEST_MODE").as_deref() == Ok("1") {
+        if let Ok(raw) = std::env::var("PATMAT_SERVICE_DIR") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(crate::paths::normalize_tmp_path(Path::new(trimmed)));
+            }
+        }
+        return Some(env.patmat_state_dir.join("service"));
+    }
+    let _ = env;
+    None
+}
+
+fn build_service_install_plan(
+    env: &InstallEnv,
+    include_login_autostart: bool,
+) -> ServiceInstallPlan {
+    let exe = env
+        .binary_path
+        .as_ref()
+        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| env.shim_path.to_string_lossy().into_owned());
+    let dir_override = isolated_service_dir_override(env);
+    #[cfg(target_os = "linux")]
+    {
+        let mgr = crate::service_linux::SystemdUserServiceManager::current();
+        mgr.plan_install(
+            &exe,
+            &env.home,
+            dir_override.as_deref(),
+            include_login_autostart,
+        )
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if TargetPlatform::current() == Some(TargetPlatform::MacosArm64) {
+            let mgr = MacosLaunchdServiceManager::planner();
+            return mgr.plan_install(
+                &exe,
+                &env.home,
+                dir_override.as_deref(),
+                include_login_autostart,
+            );
+        }
+        let mgr = GenericServiceManager::current();
+        mgr.plan_install(
+            &exe,
+            &env.home,
+            dir_override.as_deref(),
+            include_login_autostart,
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        if TargetPlatform::current() == Some(TargetPlatform::WindowsX64) {
+            return patmat::service_windows::build_windows_service_install_plan(
+                &env.repo_root,
+                &exe,
+                &env.home,
+                dir_override.as_deref(),
+                include_login_autostart,
+            );
+        }
+        let mgr = GenericServiceManager::current();
+        mgr.plan_install(
+            &exe,
+            &env.home,
+            dir_override.as_deref(),
+            include_login_autostart,
+        )
+    }
+}
+
 /// Build a complete, strictly zero-write plan for `patmat install [--dry-run]`.
+#[allow(dead_code)]
 pub fn plan_install(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
+    plan_install_with_options(env, dry_run, &InstallPlanOptions::default())
+}
+
+/// Build a complete, strictly zero-write plan for `patmat install` with service/desktop/queue options.
+pub fn plan_install_with_options(
+    env: &InstallEnv,
+    dry_run: bool,
+    opts: &InstallPlanOptions,
+) -> ExecutionPlan {
     let git = read_git_state_readonly(&env.repo_root);
     let manifest_path = InstallManifest::manifest_path(&env.install_state_dir);
     let backup_root = env.install_state_dir.join("backups/install");
+    let service_plan = build_service_install_plan(env, opts.include_login_autostart);
+    let desktop_clients = build_desktop_client_plans(
+        env,
+        &opts.selected_desktop_clients,
+        &opts.desktop_app_overrides,
+    );
+    let (existing_queue_gate, existing_gate_warning) =
+        match QueueResumeGateStore::load_readonly(&env.patmat_state_dir, effective_uid()) {
+            Ok(gate) => (gate, None),
+            Err(reason) => (None, Some(reason)),
+        };
 
     let mut plan = OperationPlan {
         mode: "install".to_string(),
@@ -786,7 +1499,43 @@ pub fn plan_install(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
         parse_errors: Vec::new(),
         incomplete_checks: Vec::new(),
         left_in_place: Vec::new(),
+        service_plan: Some(service_plan.clone()),
+        desktop_clients,
+        uninstall_impact: None,
+        queue_resume_gate: existing_queue_gate,
     };
+    if let Some(reason) = existing_gate_warning {
+        plan.incomplete_checks.push(IncompleteCheck {
+            check: "queue_resume_gate".to_string(),
+            reason,
+        });
+    }
+    plan.items.push(PlanItem {
+        id: "service:login_autostart".to_string(),
+        kind: "service".to_string(),
+        component: "service".to_string(),
+        action: service_plan.action.clone(),
+        path: service_plan.unit_path.clone(),
+        target: env
+            .binary_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+        preserves_symlink: false,
+        permissions: Some("0644".to_string()),
+        backup_planned: false,
+        summary: if service_plan.login_autostart_enabled {
+            format!(
+                "per-user {} service with login auto-start enabled (manual stop pauses scheduling; OS registration via {})",
+                service_plan.service_manager.as_str(),
+                service_plan.registration_owner
+            )
+        } else {
+            format!(
+                "per-user {} service in on-demand mode (--no-login-autostart)",
+                service_plan.service_manager.as_str()
+            )
+        },
+    });
     let mut ops = Vec::new();
 
     // 0. Repository & host prerequisite checks
@@ -814,17 +1563,26 @@ pub fn plan_install(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
     }
 
     if !env.has_herdr && !env.has_hc {
+        let severity = host_missing_severity(dry_run, cfg!(windows));
+        let message = if cfg!(windows) {
+            "neither herdr nor the Herdr app (hc) found on PATH; base installation will proceed, but agent collaboration is not ready until a host is installed: https://herdr.dev".to_string()
+        } else {
+            "neither herdr nor the Herdr app (hc) found on PATH; install one first: https://herdr.dev".to_string()
+        };
         plan.conflicts.push(ConflictItem {
             component: "host".to_string(),
             kind: "host_missing".to_string(),
-            severity: if dry_run { "warn" } else { "error" }.to_string(),
+            severity: severity.to_string(),
             path: None,
             actual_source: None,
             actual_version: None,
             expected_source: None,
             expected_version: None,
-            message: "neither herdr nor the Herdr app (hc) found on PATH; install one first: https://herdr.dev".to_string(),
-            next_step: Some("Install herdr or the Herdr app from https://herdr.dev, then rerun patmat install.".to_string()),
+            message,
+            next_step: Some(
+                "Install herdr or the Herdr app from https://herdr.dev, then rerun patmat install."
+                    .to_string(),
+            ),
         });
     }
 
@@ -857,8 +1615,18 @@ pub fn plan_install(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
     // Detect PATH, shim/binary version, and PATMAT_REF conflicts (strictly read-only).
     detect_global_conflicts(env, &git, loaded_manifest.as_manifest(), &mut plan, dry_run);
 
-    // 1. Binary item
-    let release_bin = env.repo_root.join("target/release/patmat-rs");
+    // 1. Binary item (unified platform candidate lookup: `.exe` on Windows, native on Unix)
+    let bundle_bin = bundle_binary_candidates_for_platform(&env.repo_root, cfg!(windows))
+        .into_iter()
+        .find(|p| is_executable_file(p));
+    let release_bin_found = release_binary_candidates_for_platform(&env.repo_root, cfg!(windows))
+        .into_iter()
+        .find(|p| is_executable_file(p));
+    let default_release_bin = if cfg!(windows) {
+        env.repo_root.join("target/release/patmat-rs.exe")
+    } else {
+        env.repo_root.join("target/release/patmat-rs")
+    };
     if let Some(ref ov) = env.binary_override {
         let valid = ov.is_absolute() && is_executable_file(ov);
         plan.items.push(PlanItem {
@@ -885,7 +1653,7 @@ pub fn plan_install(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
                 path: Some(ov.to_string_lossy().into_owned()),
                 actual_source: None,
                 actual_version: None,
-                expected_source: Some(release_bin.to_string_lossy().into_owned()),
+                expected_source: Some(default_release_bin.to_string_lossy().into_owned()),
                 expected_version: Some(VERSION.to_string()),
                 message: format!(
                     "PATMAT_BIN ({}) must be an absolute executable path.",
@@ -896,13 +1664,26 @@ pub fn plan_install(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
                 ),
             });
         }
-    } else if is_executable_file(&release_bin) {
+    } else if let Some(ref bbin) = bundle_bin {
+        plan.items.push(PlanItem {
+            id: "binary:patmat-rs".to_string(),
+            kind: "release_bundle".to_string(),
+            component: "binary".to_string(),
+            action: "keep".to_string(),
+            path: bbin.to_string_lossy().into_owned(),
+            target: None,
+            preserves_symlink: false,
+            permissions: Some("0755".to_string()),
+            backup_planned: false,
+            summary: "prebuilt release bundle binary ready".to_string(),
+        });
+    } else if let Some(ref rbin) = release_bin_found {
         plan.items.push(PlanItem {
             id: "binary:patmat-rs".to_string(),
             kind: "binary_build".to_string(),
             component: "binary".to_string(),
             action: "update".to_string(),
-            path: release_bin.to_string_lossy().into_owned(),
+            path: rbin.to_string_lossy().into_owned(),
             target: None,
             preserves_symlink: false,
             permissions: Some("0755".to_string()),
@@ -915,61 +1696,103 @@ pub fn plan_install(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
             kind: "binary_build".to_string(),
             component: "binary".to_string(),
             action: "create".to_string(),
-            path: release_bin.to_string_lossy().into_owned(),
+            path: default_release_bin.to_string_lossy().into_owned(),
             target: None,
             preserves_symlink: false,
             permissions: Some("0755".to_string()),
             backup_planned: false,
-            summary: "would build target/release/patmat-rs via cargo build --locked --release"
-                .to_string(),
+            summary: format!(
+                "would build {} via cargo build --locked --release",
+                default_release_bin.display()
+            ),
         });
     }
 
-    // 2. `~/.local/bin/patmat` symlink
-    let bin_link = env.home.join(".local/bin/patmat");
-    let adopt_legacy_links = matches!(loaded_manifest, LoadedManifest::Absent);
-    plan_symlink_install(
-        "bin:patmat",
-        "path",
-        None,
-        &bin_link,
-        &env.shim_path,
-        adopt_legacy_links,
-        &mut plan,
-        &mut ops,
-    );
+    // 2. PATH launcher entrypoint (Unix: `~/.local/bin/patmat` symlink; Windows: native `bin\patmat.cmd`)
+    #[cfg(not(windows))]
+    let (bin_link, codex_cmd_path, adopt_legacy_links) = {
+        let bin_link = env.home.join(".local/bin/patmat");
+        let adopt_legacy_links = matches!(loaded_manifest, LoadedManifest::Absent);
+        plan_symlink_install(
+            "bin:patmat",
+            "path",
+            None,
+            &bin_link,
+            &env.shim_path,
+            adopt_legacy_links,
+            &mut plan,
+            &mut ops,
+        );
 
-    let bin_on_path = env
-        .path_env
-        .split(':')
-        .any(|p| Path::new(p) == env.home.join(".local/bin"));
-    if !bin_on_path {
-        ops.push(PlannedOp::PrintNote {
-            cli_header: None,
-            message: "  note       ~/.local/bin is not on PATH; add it in your shell config"
-                .to_string(),
-        });
-    }
-
-    // Determine command path for Codex MCP config (same rule as Phase 1).
-    let bin_link_will_point_to_self = match fs::symlink_metadata(&bin_link) {
-        Ok(m) if m.file_type().is_symlink() => {
-            fs::read_link(&bin_link).ok().as_deref() == Some(env.shim_path.as_path())
+        let local_bin_dir = env.home.join(".local/bin");
+        let bin_on_path = std::env::split_paths(&env.path_env).any(|p| p == local_bin_dir);
+        if !bin_on_path {
+            ops.push(PlannedOp::PrintNote {
+                cli_header: None,
+                message: "  note       ~/.local/bin is not on PATH; add it in your shell config"
+                    .to_string(),
+            });
         }
-        Ok(_) => false,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-        Err(_) => false,
+
+        // Determine command path for Codex MCP config (same rule as Phase 1).
+        let bin_link_will_point_to_self = match fs::symlink_metadata(&bin_link) {
+            Ok(m) if m.file_type().is_symlink() => {
+                fs::read_link(&bin_link).ok().as_deref() == Some(env.shim_path.as_path())
+            }
+            Ok(_) => false,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        };
+        let codex_cmd_path = if bin_link_will_point_to_self {
+            bin_link.clone()
+        } else {
+            env.shim_path.clone()
+        };
+        (bin_link, codex_cmd_path, adopt_legacy_links)
     };
-    let codex_cmd_path = if bin_link_will_point_to_self {
-        bin_link.clone()
-    } else {
-        env.shim_path.clone()
+    #[cfg(windows)]
+    let (bin_link, codex_cmd_path) = {
+        let launcher_path = env.shim_path.clone();
+        plan.items.push(PlanItem {
+            id: "bin:patmat".to_string(),
+            kind: "launcher".to_string(),
+            component: "path".to_string(),
+            action: "keep".to_string(),
+            path: launcher_path.to_string_lossy().into_owned(),
+            target: env
+                .binary_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            preserves_symlink: false,
+            permissions: None,
+            backup_planned: false,
+            summary:
+                "Windows native launcher ready (no symlink required; install.ps1 adds bin to PATH)"
+                    .to_string(),
+        });
+        if let Some(bin_dir) = launcher_path.parent() {
+            let expected_norm = patmat::sys_windows::normalize_windows_key_path(bin_dir);
+            let bin_on_path = std::env::split_paths(&env.path_env)
+                .any(|p| patmat::sys_windows::normalize_windows_key_path(&p) == expected_norm);
+            if !bin_on_path {
+                ops.push(PlannedOp::PrintNote {
+                    cli_header: None,
+                    message: format!(
+                        "  note       {} is not on PATH; add it to user PATH (or run install.ps1 without -SkipPathUpdate)",
+                        bin_dir.display()
+                    ),
+                });
+            }
+        }
+        (launcher_path.clone(), launcher_path)
     };
 
-    // 3. Per-CLI skill symlink, card pointer, herdr integration, Codex MCP, Agy allow rule
+    // 3. Per-CLI skill install, card pointer, herdr integration, Codex MCP, Agy allow rule
     let mut found_any_cli = false;
     let mut seen_skill_links: HashSet<PathBuf> = HashSet::new();
     let mut affected_clis: Vec<&'static str> = Vec::new();
+    #[cfg(windows)]
+    let shared_agents_skill_dir = env.home.join(".agents/skills/pat-mat");
 
     for cli in KNOWN_CLIS {
         if find_on_path(&env.path_env, cli.bin).is_none() {
@@ -979,12 +1802,13 @@ pub fn plan_install(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
         let cli_header = Some(cli.bin.to_string());
         let mut cli_changed = false;
 
-        // Skill symlink (note: codex & agy share ~/.agents/skills/pat-mat; plan both visibly,
-        // execute idempotently).
+        // Skill install (Unix: symlink to repo root; Windows: copy managed SKILL.md without
+        // requiring symlink privileges or copying the whole repo).
         let skill_link = env.home.join(cli.skills_rel).join("pat-mat");
         let skill_id = format!("skill:{}", cli.bin);
         let first_for_path = seen_skill_links.insert(skill_link.clone());
-        let link_changed = plan_symlink_install(
+        #[cfg(not(windows))]
+        let skill_changed = plan_symlink_install(
             &skill_id,
             "skill",
             cli_header.clone(),
@@ -994,7 +1818,18 @@ pub fn plan_install(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
             &mut plan,
             &mut ops,
         );
-        if link_changed && first_for_path {
+        #[cfg(windows)]
+        let skill_changed = plan_skill_copy_install(
+            &skill_id,
+            cli_header.clone(),
+            &skill_link,
+            &env.repo_root,
+            skill_link == shared_agents_skill_dir,
+            loaded_manifest,
+            &mut plan,
+            &mut ops,
+        );
+        if skill_changed && first_for_path {
             cli_changed = true;
         }
 
@@ -2076,6 +2911,212 @@ pub fn plan_install(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
         });
     }
 
+    // 5b. macOS launchd per-user LaunchAgent service installation (Issue #49 AC1).
+    if service_plan.platform == TargetPlatform::MacosArm64 {
+        let unit_path = PathBuf::from(&service_plan.unit_path);
+        let new_bytes = service_plan.unit_preview.as_bytes().to_vec();
+        if let Ok(meta) = fs::symlink_metadata(&unit_path) {
+            if meta.file_type().is_symlink() {
+                plan.parse_errors.push(ParseErrorItem {
+                    path: unit_path.to_string_lossy().into_owned(),
+                    format: "plist".to_string(),
+                    reason: "launchd unit path is a symlink; refusing to overwrite symlinked LaunchAgent plist".to_string(),
+                    next_step: format!(
+                        "Remove or replace the symlink at {} with a regular plist file, then rerun `patmat install`.",
+                        unit_path.display()
+                    ),
+                });
+            }
+        }
+        if !plan
+            .parse_errors
+            .iter()
+            .any(|pe| pe.path == service_plan.unit_path)
+        {
+            match FileSnapshot::capture(&unit_path) {
+                Ok(snap) => {
+                    let svc_ev = loaded_manifest.classify(
+                        &["service:login_autostart"],
+                        EntryKind::ServiceUnit,
+                        &unit_path,
+                    );
+                    let mut preserve_user_modified = false;
+                    let mut preserve_reason = None;
+                    let mut adopt_legacy_ownership = false;
+                    if snap.existed {
+                        let cur_sha = snap.orig_sha256.as_deref();
+                        match svc_ev {
+                            OwnershipEvidence::Managed(entry) => {
+                                if let Some(exp_sha) = entry.content_sha256.as_deref() {
+                                    if cur_sha != Some(exp_sha) && snap.orig_bytes != new_bytes {
+                                        preserve_user_modified = true;
+                                        preserve_reason = Some(format!(
+                                            "launchd plist {} was modified by user since install; preserved",
+                                            unit_path.display()
+                                        ));
+                                    }
+                                }
+                            }
+                            OwnershipEvidence::LegacyWithoutManifest => {
+                                if crate::service_macos::validate_launchd_plist(&snap.orig_bytes)
+                                    .is_ok()
+                                {
+                                    adopt_legacy_ownership = true;
+                                } else {
+                                    preserve_user_modified = true;
+                                    preserve_reason = Some(format!(
+                                        "pre-existing launchd plist {} is not a standard patmat plist; preserved",
+                                        unit_path.display()
+                                    ));
+                                }
+                            }
+                            OwnershipEvidence::Preexisting | OwnershipEvidence::Untracked => {
+                                if snap.orig_bytes != new_bytes {
+                                    preserve_user_modified = true;
+                                    preserve_reason = Some(format!(
+                                        "pre-existing launchd plist {} is not owned by patmat install; preserved",
+                                        unit_path.display()
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    let changed =
+                        !preserve_user_modified && (!snap.existed || snap.orig_bytes != new_bytes);
+                    if let Some(svc_item) = plan
+                        .items
+                        .iter_mut()
+                        .find(|i| i.id == "service:login_autostart")
+                    {
+                        svc_item.backup_planned = snap.existed && changed;
+                    }
+                    ops.push(PlannedOp::InstallMacosLaunchdService {
+                        id: "service:login_autostart".to_string(),
+                        unit_path,
+                        enable_login_autostart: service_plan.login_autostart_enabled,
+                        snapshot: snap,
+                        new_bytes,
+                        changed,
+                        preserve_user_modified,
+                        preserve_reason,
+                        adopt_legacy_ownership,
+                    });
+                }
+                Err(e) => {
+                    plan.parse_errors.push(ParseErrorItem {
+                        path: unit_path.to_string_lossy().into_owned(),
+                        format: "filesystem".to_string(),
+                        reason: e.to_string(),
+                        next_step: format!(
+                            "Fix {} before rerunning patmat install.",
+                            unit_path.display()
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    // 5b-win. Windows per-user login startup item (`patmat-daemon.cmd`) planned into `PlannedOp`
+    //         so installation, upgrade, `--no-login-autostart` removal, digest preservation, and
+    //         manifest persistence execute atomically before `install-manifest.json` is saved.
+    if service_plan.platform == TargetPlatform::WindowsX64 {
+        let unit_path = PathBuf::from(&service_plan.unit_path);
+        let exe_path = env
+            .binary_path
+            .as_ref()
+            .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+            .unwrap_or_else(|| env.shim_path.clone());
+        plan_windows_login_item_install(
+            &unit_path,
+            &env.repo_root,
+            &exe_path,
+            service_plan.login_autostart_enabled,
+            loaded_manifest,
+            &mut plan,
+            &mut ops,
+        );
+    }
+
+    // 5c. Selected desktop management client setup (Issue #49 AC2).
+    if !opts.selected_desktop_clients.is_empty() {
+        let desktop_exe = env
+            .binary_path
+            .clone()
+            .unwrap_or_else(|| env.shim_path.clone());
+        for selected_id in &opts.selected_desktop_clients {
+            let Some(dc) = plan
+                .desktop_clients
+                .iter()
+                .find(|d| d.client_id == *selected_id)
+                .cloned()
+            else {
+                continue;
+            };
+            match prevalidate_desktop_config_readonly(&dc.client_id, &env.home) {
+                Ok(cfg_opt) => {
+                    let (cfg_str, is_sym, existed) = if let Some(ref cp) = cfg_opt {
+                        let snap = FileSnapshot::capture(cp).ok();
+                        (
+                            cp.to_string_lossy().into_owned(),
+                            snap.as_ref().is_some_and(|s| s.is_symlink),
+                            snap.as_ref().is_some_and(|s| s.existed),
+                        )
+                    } else {
+                        ("in-app-connectors-ui".to_string(), false, false)
+                    };
+                    let backup_planned = existed
+                        && dc.config_strategy != DesktopConfigStrategy::InAppSettingsGuidanceOnly;
+                    plan.items.push(PlanItem {
+                        id: desktop_manifest_id(&dc.client_id),
+                        kind: "desktop_mcp".to_string(),
+                        component: "desktop".to_string(),
+                        action: match dc.config_strategy {
+                            DesktopConfigStrategy::InAppSettingsGuidanceOnly => {
+                                "guide_in_app".to_string()
+                            }
+                            DesktopConfigStrategy::BackupAndMergeIndependent => {
+                                "backup_and_merge".to_string()
+                            }
+                            DesktopConfigStrategy::RequireCliIsolationProofBeforeMerge => {
+                                "prove_isolation_and_merge".to_string()
+                            }
+                        },
+                        path: cfg_str,
+                        target: dc.detected_app_path.clone(),
+                        preserves_symlink: is_sym,
+                        permissions: None,
+                        backup_planned,
+                        summary: format!(
+                            "selective desktop management setup for {} (zero credentials in client config; pending until verified connected)",
+                            dc.display_name
+                        ),
+                    });
+                    ops.push(PlannedOp::SetupDesktopClient {
+                        client_id: dc.client_id.clone(),
+                        display_name: dc.display_name.clone(),
+                        detected_app_path: dc.detected_app_path.as_deref().map(PathBuf::from),
+                        requested_scope: opts.desktop_scope,
+                        executable_path: desktop_exe.clone(),
+                        strategy: dc.config_strategy,
+                    });
+                }
+                Err((bad_path, fmt, reason)) => {
+                    plan.parse_errors.push(ParseErrorItem {
+                        path: bad_path.to_string_lossy().into_owned(),
+                        format: fmt.to_string(),
+                        reason,
+                        next_step: format!(
+                            "Fix malformed desktop config at {} before rerunning `patmat install --desktop {}` (original preserved untouched).",
+                            bad_path.display(),
+                            dc.client_id
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
     // 6. Manifest item
     plan.items.push(PlanItem {
         id: "manifest:install".to_string(),
@@ -2127,6 +3168,40 @@ pub fn plan_install(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
         });
     }
 
+    // 7b. Linux `systemd --user` service unit (`patmatd.service`) install/update op (Issue #50).
+    #[cfg(target_os = "linux")]
+    {
+        let unit_path = PathBuf::from(&service_plan.unit_path);
+        let exe = env
+            .binary_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| env.shim_path.to_string_lossy().into_owned());
+        let preserve_user_modified = match fs::symlink_metadata(&unit_path) {
+            Ok(meta) if meta.file_type().is_file() => {
+                let ev = loaded_manifest.classify(
+                    &["service:systemd_user"],
+                    EntryKind::CopiedFile,
+                    &unit_path,
+                );
+                match ev {
+                    OwnershipEvidence::Managed(entry) => {
+                        let cur_sha = fs::read(&unit_path).ok().map(|b| sha256_hex(&b));
+                        cur_sha.is_some() && entry.content_sha256 != cur_sha
+                    }
+                    _ => true,
+                }
+            }
+            _ => false,
+        };
+        ops.push(PlannedOp::InstallLinuxSystemdUnit {
+            unit_path,
+            executable_path: exe,
+            enable_login_autostart: opts.include_login_autostart,
+            preserve_user_modified,
+        });
+    }
+
     // 8. Incomplete checks in --dry-run (never wake herdr or daemon!)
     if dry_run {
         if env.has_herdr {
@@ -2174,11 +3249,26 @@ pub fn plan_uninstall_with_options(
     dry_run: bool,
     purge_data: bool,
 ) -> ExecutionPlan {
-    let git = read_git_state_readonly(&env.repo_root);
-    let manifest_path = InstallManifest::manifest_path(&env.install_state_dir);
-    let backup_root = env.install_state_dir.join("backups/install");
+    plan_uninstall_with_provider(
+        env,
+        dry_run,
+        &UninstallPlanOptions {
+            purge_data,
+            ..UninstallPlanOptions::default()
+        },
+        &DefaultUninstallWorkImpactProvider,
+    )
+}
 
-    let mut plan = OperationPlan {
+fn new_uninstall_operation_plan(
+    env: &InstallEnv,
+    dry_run: bool,
+    purge_data: bool,
+    git: &GitState,
+    manifest_path: &Path,
+    backup_root: &Path,
+) -> OperationPlan {
+    OperationPlan {
         mode: "uninstall".to_string(),
         dry_run,
         purge_data,
@@ -2197,7 +3287,215 @@ pub fn plan_uninstall_with_options(
         parse_errors: Vec::new(),
         incomplete_checks: Vec::new(),
         left_in_place: Vec::new(),
+        service_plan: None,
+        desktop_clients: Vec::new(),
+        uninstall_impact: None,
+        queue_resume_gate: None,
+    }
+}
+
+fn blocked_unsafe_state_dir_uninstall_plan_with_meta(
+    env: &InstallEnv,
+    dry_run: bool,
+    git: &GitState,
+    manifest_path: &Path,
+    backup_root: &Path,
+    err: super::PurgePreconditionError,
+) -> ExecutionPlan {
+    let (_step, failed_path, reason) = err;
+    let mut plan =
+        new_uninstall_operation_plan(env, dry_run, true, git, manifest_path, backup_root);
+    plan.conflicts.push(ConflictItem {
+        component: "personal:daemon_lock".to_string(),
+        kind: "unsafe_state_directory".to_string(),
+        severity: "error".to_string(),
+        path: Some(
+            failed_path
+                .unwrap_or_else(|| env.patmat_state_dir.clone())
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        actual_source: None,
+        actual_version: None,
+        expected_source: None,
+        expected_version: None,
+        message: reason,
+        next_step: Some(
+            "Restore the patmat state directory and its ancestors to regular trusted directories (without symlinks, junctions, mount points, or other reparse points) and stop the daemon before rerunning `patmat uninstall --purge-data`."
+                .to_string(),
+        ),
+    });
+    ExecutionPlan {
+        plan,
+        existing_manifest: None,
+        ops: Vec::new(),
+        found_any_cli: false,
+        sidebar_changed: false,
+    }
+}
+
+/// Build a blocked, empty `--purge-data` uninstall plan when Windows `state_dir` (or any ancestor)
+/// fails read-only safety validation. Never fabricates zero active work/pairings and never enters
+/// `build_purged_left_in_place`.
+pub(crate) fn blocked_unsafe_state_dir_uninstall_plan(
+    env: &InstallEnv,
+    dry_run: bool,
+    err: super::PurgePreconditionError,
+) -> ExecutionPlan {
+    let git = read_git_state_readonly(&env.repo_root);
+    let manifest_path = InstallManifest::manifest_path(&env.install_state_dir);
+    let backup_root = env.install_state_dir.join("backups/install");
+    blocked_unsafe_state_dir_uninstall_plan_with_meta(
+        env,
+        dry_run,
+        &git,
+        &manifest_path,
+        &backup_root,
+        err,
+    )
+}
+
+/// Build a strictly zero-write uninstall plan with a pluggable [`UninstallWorkImpactProvider`]
+/// (seam for #46 live task & queue status) and active-work pause guard.
+pub fn plan_uninstall_with_provider(
+    env: &InstallEnv,
+    dry_run: bool,
+    opts: &UninstallPlanOptions,
+    work_provider: &dyn UninstallWorkImpactProvider,
+) -> ExecutionPlan {
+    plan_uninstall_with_provider_and_purge_state_dir_check(
+        env,
+        dry_run,
+        opts,
+        work_provider,
+        super::verify_windows_purge_state_dir_for_platform,
+    )
+}
+
+fn plan_uninstall_with_provider_and_purge_state_dir_check<CheckStateDir>(
+    env: &InstallEnv,
+    dry_run: bool,
+    opts: &UninstallPlanOptions,
+    work_provider: &dyn UninstallWorkImpactProvider,
+    check_windows_purge_state_dir: CheckStateDir,
+) -> ExecutionPlan
+where
+    CheckStateDir: FnOnce(&Path) -> Result<(), super::PurgePreconditionError>,
+{
+    let purge_data = opts.purge_data;
+    let git = read_git_state_readonly(&env.repo_root);
+    let manifest_path = InstallManifest::manifest_path(&env.install_state_dir);
+    let backup_root = env.install_state_dir.join("backups/install");
+    if purge_data {
+        if let Err(err) = check_windows_purge_state_dir(&env.patmat_state_dir) {
+            return blocked_unsafe_state_dir_uninstall_plan_with_meta(
+                env,
+                dry_run,
+                &git,
+                &manifest_path,
+                &backup_root,
+                err,
+            );
+        }
+    }
+    let (existing_queue_gate, existing_gate_warning) =
+        match QueueResumeGateStore::load_readonly(&env.patmat_state_dir, effective_uid()) {
+            Ok(gate) => (gate, None),
+            Err(reason) => (None, Some(reason)),
+        };
+
+    let (work, inventory_incomplete_reason) =
+        work_provider.inspect_active_work_with_completeness(env);
+    let pause_by_default = (work.has_blocking_work() || inventory_incomplete_reason.is_some())
+        && !opts.continue_with_active_work;
+    let pause_enforced = opts.enforce_active_work_pause && pause_by_default;
+    let state_dir_regular = fs::symlink_metadata(&env.patmat_state_dir)
+        .map(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+        .unwrap_or(false);
+    let db_regular = state_dir_regular
+        && fs::symlink_metadata(env.patmat_state_dir.join("state.sqlite3"))
+            .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+            .unwrap_or(false);
+    let platform = TargetPlatform::current().unwrap_or(TargetPlatform::MacosArm64);
+    let svc_mgr = GenericServiceManager::current();
+    let unit_path = svc_mgr.unit_path(&env.home, isolated_service_dir_override(env).as_deref());
+    let uninstall_impact = UninstallImpactPreview {
+        work: work.clone(),
+        pause_by_default,
+        pause_enforced,
+        continue_explicitly: opts.continue_with_active_work,
+        wait_guidance: "Wait for active tasks with `patmat uninstall --wait` (or `--wait-timeout <seconds>`) or inspect `patmat doctor --no-start`; resolve any `delivery_unknown` tasks via `patmat manage resolve-delivery`. Independent agents are not killed by stopping the daemon.".to_string(),
+        continue_flag: "--continue-with-active-work".to_string(),
+        personal_data_preserved: !purge_data,
+        pre_reinstall_queue_pause_planned: !purge_data
+            && (db_regular || inventory_incomplete_reason.is_some()),
+        service_items: vec![
+            "patmat daemon stop (graceful drain; preserves independent execution side)".to_string(),
+            format!(
+                "remove/disable {} login auto-start unit ({})",
+                platform.service_manager_kind().as_str(),
+                unit_path.display()
+            ),
+        ],
     };
+
+    let mut plan =
+        new_uninstall_operation_plan(env, dry_run, purge_data, &git, &manifest_path, &backup_root);
+    plan.uninstall_impact = Some(uninstall_impact);
+    plan.queue_resume_gate = existing_queue_gate;
+    if let Some(reason) = existing_gate_warning {
+        plan.incomplete_checks.push(IncompleteCheck {
+            check: "queue_resume_gate".to_string(),
+            reason,
+        });
+    }
+    if let Some(ref reason) = inventory_incomplete_reason {
+        plan.incomplete_checks.push(IncompleteCheck {
+            check: "active_work_inventory".to_string(),
+            reason: reason.clone(),
+        });
+    }
+    if pause_enforced {
+        if let Some(ref reason) = inventory_incomplete_reason {
+            plan.conflicts.push(ConflictItem {
+                component: "uninstall_work_guard".to_string(),
+                kind: "incomplete_active_work_inventory".to_string(),
+                severity: "error".to_string(),
+                path: Some(env.patmat_state_dir.to_string_lossy().into_owned()),
+                actual_source: None,
+                actual_version: None,
+                expected_source: None,
+                expected_version: None,
+                message: format!(
+                    "uninstall paused by default: active-work inventory is incomplete ({reason}); cannot verify whether queued or running tasks exist in state.sqlite3/WAL."
+                ),
+                next_step: Some(
+                    "Start the daemon cleanly or inspect state.sqlite3/state.sqlite3-wal before uninstalling, or pass `patmat uninstall --continue-with-active-work` to proceed with a conservative full-pause gate (cutoff=null) requiring explicit confirmation after reinstall."
+                        .to_string(),
+                ),
+            });
+        }
+        if work.has_blocking_work() {
+            plan.conflicts.push(ConflictItem {
+                component: "uninstall_work_guard".to_string(),
+                kind: "active_work_pause_guard".to_string(),
+                severity: "error".to_string(),
+                path: Some(env.patmat_state_dir.to_string_lossy().into_owned()),
+                actual_source: None,
+                actual_version: None,
+                expected_source: None,
+                expected_version: None,
+                message: format!(
+                    "uninstall paused by default: detected active/pending work (running={}, queued={}, delivery_unknown={}); wait with `patmat uninstall --wait` or rerun with --continue-with-active-work.",
+                    work.running_count, work.queued_count, work.delivery_unknown_count
+                ),
+                next_step: Some(
+                    "Wait for tasks to complete (`patmat uninstall --wait`), resolve any `delivery_unknown` items via `patmat manage resolve-delivery`, or pass `patmat uninstall --continue-with-active-work` to proceed while keeping old queued items paused for reinstall."
+                        .to_string(),
+                ),
+            });
+        }
+    }
     let mut ops = Vec::new();
 
     let (existing_manifest, manifest_corrupt) =
@@ -2251,21 +3549,25 @@ pub fn plan_uninstall_with_options(
 
     detect_global_conflicts(env, &git, loaded_manifest.as_manifest(), &mut plan, dry_run);
 
-    // 1. `~/.local/bin/patmat` symlink
+    // 1. `~/.local/bin/patmat` symlink (Unix default; on Windows only clean up if a legacy symlink exists)
     let bin_link = env.home.join(".local/bin/patmat");
-    let bin_ev = loaded_manifest.classify(&["bin:patmat"], EntryKind::Symlink, &bin_link);
-    plan_symlink_uninstall(
-        "bin:patmat",
-        "path",
-        None,
-        &bin_link,
-        &env.shim_path,
-        bin_ev,
-        &mut plan,
-        &mut ops,
-    );
+    let should_check_bin_symlink =
+        !cfg!(windows) || fs::symlink_metadata(&bin_link).is_ok_and(|m| m.file_type().is_symlink());
+    if should_check_bin_symlink {
+        let bin_ev = loaded_manifest.classify(&["bin:patmat"], EntryKind::Symlink, &bin_link);
+        plan_symlink_uninstall(
+            "bin:patmat",
+            "path",
+            None,
+            &bin_link,
+            &env.shim_path,
+            bin_ev,
+            &mut plan,
+            &mut ops,
+        );
+    }
 
-    // 2. Per-CLI skill symlinks, pointers, Codex MCP, Agy allow rule
+    // 2. Per-CLI skill links/copies, pointers, Codex MCP, Agy allow rule
     let mut affected_clis: Vec<&'static str> = Vec::new();
     let mut seen_skill_links: HashSet<PathBuf> = HashSet::new();
     let shared_agents_skill_link = env.home.join(".agents/skills/pat-mat");
@@ -2277,31 +3579,68 @@ pub fn plan_uninstall_with_options(
         let cli_header = Some(cli.bin.to_string());
         let mut cli_changed = false;
 
-        // Skill symlink (check regardless of PATH, matching Phase 1 uninstall)
+        // Skill symlink (Unix) or managed copied `SKILL.md` directory (Windows / CopiedFile manifest entry)
         let skill_link = env.home.join(cli.skills_rel).join("pat-mat");
         let skill_id = format!("skill:{}", cli.bin);
-        if seen_skill_links.insert(skill_link.clone()) && fs::symlink_metadata(&skill_link).is_ok()
-        {
-            let skill_ev = if skill_link == shared_agents_skill_link {
-                loaded_manifest.classify(
-                    &["skill:codex", "skill:agy"],
-                    EntryKind::Symlink,
-                    &skill_link,
-                )
-            } else {
-                loaded_manifest.classify(&[skill_id.as_str()], EntryKind::Symlink, &skill_link)
-            };
-            if plan_symlink_uninstall(
-                &skill_id,
-                "skill",
-                cli_header.clone(),
-                &skill_link,
-                &env.repo_root,
-                skill_ev,
-                &mut plan,
-                &mut ops,
-            ) {
-                cli_changed = true;
+        if seen_skill_links.insert(skill_link.clone()) {
+            if let Ok(meta) = fs::symlink_metadata(&skill_link) {
+                let is_shared = skill_link == shared_agents_skill_link;
+                let skill_file = skill_link.join("SKILL.md");
+                let has_copied_skill_manifest = {
+                    let ids: &[&str] = if is_shared {
+                        &["skill:codex", "skill:agy"]
+                    } else {
+                        &[skill_id.as_str()]
+                    };
+                    matches!(
+                        loaded_manifest.classify(ids, EntryKind::CopiedFile, &skill_file),
+                        OwnershipEvidence::Managed(_)
+                    )
+                };
+                if !meta.file_type().is_symlink()
+                    && meta.file_type().is_dir()
+                    && !is_reparse_point_meta(&meta)
+                    && (cfg!(windows) || has_copied_skill_manifest)
+                    && fs::symlink_metadata(&skill_file).is_ok()
+                {
+                    if plan_skill_copy_uninstall(
+                        &skill_id,
+                        cli_header.clone(),
+                        &skill_link,
+                        is_shared,
+                        loaded_manifest,
+                        &mut plan,
+                        &mut ops,
+                    ) {
+                        cli_changed = true;
+                    }
+                } else {
+                    let skill_ev = if is_shared {
+                        loaded_manifest.classify(
+                            &["skill:codex", "skill:agy"],
+                            EntryKind::Symlink,
+                            &skill_link,
+                        )
+                    } else {
+                        loaded_manifest.classify(
+                            &[skill_id.as_str()],
+                            EntryKind::Symlink,
+                            &skill_link,
+                        )
+                    };
+                    if plan_symlink_uninstall(
+                        &skill_id,
+                        "skill",
+                        cli_header.clone(),
+                        &skill_link,
+                        &env.repo_root,
+                        skill_ev,
+                        &mut plan,
+                        &mut ops,
+                    ) {
+                        cli_changed = true;
+                    }
+                }
             }
         }
 
@@ -3203,6 +4542,152 @@ pub fn plan_uninstall_with_options(
         }
     }
 
+    // 4b. macOS launchd per-user LaunchAgent uninstall (unload + remove owned plist, preserving
+    //     any user-modified plist; Issue #49 AC1).
+    if platform == TargetPlatform::MacosArm64 {
+        let plist_exists = fs::symlink_metadata(&unit_path).is_ok();
+        let plist_is_symlink =
+            fs::symlink_metadata(&unit_path).is_ok_and(|m| m.file_type().is_symlink());
+        if plist_exists && !plist_is_symlink {
+            match FileSnapshot::capture(&unit_path) {
+                Ok(snap) => {
+                    let svc_ev = loaded_manifest.classify(
+                        &["service:login_autostart"],
+                        EntryKind::ServiceUnit,
+                        &unit_path,
+                    );
+                    let mut remove_file = false;
+                    let mut preserve_reason = None;
+                    match svc_ev {
+                        OwnershipEvidence::Managed(entry) => {
+                            if entry.content_sha256.as_deref() == snap.orig_sha256.as_deref() {
+                                remove_file = true;
+                            } else {
+                                preserve_reason = Some(format!(
+                                    "launchd plist {} was modified by user since install; preserved on disk",
+                                    unit_path.display()
+                                ));
+                            }
+                        }
+                        OwnershipEvidence::LegacyWithoutManifest => {
+                            if crate::service_macos::validate_launchd_plist(&snap.orig_bytes)
+                                .is_ok()
+                            {
+                                remove_file = true;
+                            } else {
+                                preserve_reason = Some(format!(
+                                    "launchd plist {} is not a standard patmat plist; preserved",
+                                    unit_path.display()
+                                ));
+                            }
+                        }
+                        OwnershipEvidence::Preexisting | OwnershipEvidence::Untracked => {
+                            preserve_reason = Some(format!(
+                                "launchd plist {} is not owned by patmat install; preserved",
+                                unit_path.display()
+                            ));
+                        }
+                    }
+                    plan.items.push(PlanItem {
+                        id: "service:login_autostart".to_string(),
+                        kind: "service".to_string(),
+                        component: "service".to_string(),
+                        action: if remove_file { "remove" } else { "skip" }.to_string(),
+                        path: unit_path.to_string_lossy().into_owned(),
+                        target: None,
+                        preserves_symlink: false,
+                        permissions: None,
+                        backup_planned: remove_file,
+                        summary: if remove_file {
+                            "unload launchd LaunchAgent and remove installer-owned plist"
+                                .to_string()
+                        } else {
+                            preserve_reason.clone().unwrap_or_else(|| {
+                                "unload launchd LaunchAgent and preserve user-owned plist"
+                                    .to_string()
+                            })
+                        },
+                    });
+                    ops.push(PlannedOp::UninstallMacosLaunchdService {
+                        id: "service:login_autostart".to_string(),
+                        unit_path: unit_path.clone(),
+                        snapshot: Some(snap),
+                        remove_file,
+                        preserve_reason,
+                    });
+                }
+                Err(e) => {
+                    plan.parse_errors.push(ParseErrorItem {
+                        path: unit_path.to_string_lossy().into_owned(),
+                        format: "filesystem".to_string(),
+                        reason: e.to_string(),
+                        next_step: format!(
+                            "Fix {} before rerunning patmat uninstall.",
+                            unit_path.display()
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    // 4c. Installer-owned desktop MCP config cleanup (only `patmat-manage`, preserving symlinks,
+    //     unrelated servers/keys, and user edits; never touches DeepSeek internal files).
+    if let Some(m) = loaded_manifest.as_manifest() {
+        for client_id in ["claude-desktop", "antigravity-desktop", "codex-desktop"] {
+            let entry_id = desktop_manifest_id(client_id);
+            let Some(entry) = m.find_entry(&entry_id) else {
+                continue;
+            };
+            if !matches!(
+                entry.ownership,
+                EntryOwnership::Created | EntryOwnership::Modified
+            ) {
+                continue;
+            }
+            match desktop_config_logical_path(client_id, &env.home) {
+                Ok(Some(cfg_path)) if fs::symlink_metadata(&cfg_path).is_ok() => {
+                    match prevalidate_desktop_config_readonly(client_id, &env.home) {
+                        Ok(_) => {
+                            let is_sym = fs::symlink_metadata(&cfg_path)
+                                .is_ok_and(|meta| meta.file_type().is_symlink());
+                            plan.items.push(PlanItem {
+                                id: entry_id,
+                                kind: "desktop_mcp".to_string(),
+                                component: "desktop".to_string(),
+                                action: "clean".to_string(),
+                                path: cfg_path.to_string_lossy().into_owned(),
+                                target: None,
+                                preserves_symlink: is_sym,
+                                permissions: None,
+                                backup_planned: true,
+                                summary: format!(
+                                    "remove installer-owned `patmat-manage` from {client_id} config (preserving symlinks and unrelated entries)"
+                                ),
+                            });
+                            ops.push(PlannedOp::RemoveDesktopConfig {
+                                client_id: client_id.to_string(),
+                                expected_section_sha: entry.section_sha256.clone(),
+                            });
+                        }
+                        Err((bad_path, fmt, reason)) => {
+                            plan.parse_errors.push(ParseErrorItem {
+                                path: bad_path.to_string_lossy().into_owned(),
+                                format: fmt.to_string(),
+                                reason,
+                                next_step: format!(
+                                    "Fix malformed desktop config at {} before rerunning `patmat uninstall` (original preserved untouched).",
+                                    bad_path.display()
+                                ),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     // 5. Personal data inventory (`Left in place:` by default; explicit purge with `--purge-data`)
     let inventory = inspect_personal_data_for_uninstall(env);
     if purge_data {
@@ -3239,9 +4724,10 @@ pub fn plan_uninstall_with_options(
         }
 
         let state_meta = fs::symlink_metadata(&env.patmat_state_dir).ok();
-        let state_is_symlink = state_meta
-            .as_ref()
-            .is_some_and(|m| m.file_type().is_symlink());
+        let state_is_symlink = !cfg!(windows)
+            && state_meta
+                .as_ref()
+                .is_some_and(|m| m.file_type().is_symlink());
         let cred_is_symlink = !state_is_symlink
             && fs::symlink_metadata(env.patmat_state_dir.join("credentials"))
                 .is_ok_and(|m| m.file_type().is_symlink());
@@ -3373,6 +4859,69 @@ pub fn plan_uninstall_with_options(
         );
     } else {
         plan.left_in_place = inventory.entries;
+    }
+
+    // 5b. Linux `systemd --user` service unit (`patmatd.service`) selective uninstall (Issue #50).
+    #[cfg(target_os = "linux")]
+    {
+        let unit_path = PathBuf::from(&unit_path);
+        if fs::symlink_metadata(&unit_path).is_ok() {
+            let ev = loaded_manifest.classify(
+                &["service:systemd_user"],
+                EntryKind::CopiedFile,
+                &unit_path,
+            );
+            let owned_and_unmodified = match ev {
+                OwnershipEvidence::Managed(entry) => {
+                    let cur_sha = fs::read(&unit_path).ok().map(|b| sha256_hex(&b));
+                    cur_sha.is_some() && entry.content_sha256 == cur_sha
+                }
+                _ => false,
+            };
+            plan.items.push(PlanItem {
+                id: "service:systemd_user".to_string(),
+                kind: "service".to_string(),
+                component: "service".to_string(),
+                action: if owned_and_unmodified {
+                    "remove_systemd_user_unit".to_string()
+                } else {
+                    "preserve_user_modified".to_string()
+                },
+                path: unit_path.to_string_lossy().into_owned(),
+                target: None,
+                preserves_symlink: false,
+                permissions: None,
+                backup_planned: false,
+                summary: if owned_and_unmodified {
+                    "disable and remove installer-owned patmatd.service under systemd --user"
+                        .to_string()
+                } else {
+                    "systemd unit was customized by user; leave untouched".to_string()
+                },
+            });
+            ops.push(PlannedOp::RemoveLinuxSystemdUnit {
+                unit_path,
+                owned_and_unmodified,
+            });
+        }
+    }
+
+    // 5c. Windows per-user login startup item selective uninstall (appended AFTER `plan.left_in_place`
+    //     is populated so preserved modified `.cmd` entries are never overwritten).
+    if platform == TargetPlatform::WindowsX64 {
+        let exe_path = env
+            .binary_path
+            .as_ref()
+            .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+            .unwrap_or_else(|| env.shim_path.clone());
+        plan_windows_login_item_uninstall(
+            &unit_path,
+            &env.repo_root,
+            &exe_path,
+            loaded_manifest,
+            &mut plan,
+            &mut ops,
+        );
     }
 
     // 6. Restart impacts
@@ -3594,9 +5143,45 @@ where
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StateDirPurgePolicy {
+    Normal,
+    #[cfg_attr(windows, allow(dead_code))]
+    UnixSymlinkUnlink,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    WindowsRefuseUnsafe,
+}
+
+fn classify_state_dir_purge_policy(state_dir: &Path) -> StateDirPurgePolicy {
+    #[cfg(windows)]
+    {
+        if super::verify_windows_purge_state_dir_readonly(state_dir).is_err() {
+            StateDirPurgePolicy::WindowsRefuseUnsafe
+        } else {
+            StateDirPurgePolicy::Normal
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if fs::symlink_metadata(state_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+            StateDirPurgePolicy::UnixSymlinkUnlink
+        } else {
+            StateDirPurgePolicy::Normal
+        }
+    }
+}
+
 /// Inspect `~/.config/patmat`, `long_term_cards`, `~/.local/state/patmat`, and active management
 /// pairings strictly read-only without creating files, `-wal`/`-shm`, or contacting the daemon.
 pub(crate) fn inspect_personal_data_for_uninstall(env: &InstallEnv) -> PersonalDataInventory {
+    let state_policy = classify_state_dir_purge_policy(&env.patmat_state_dir);
+    inspect_personal_data_for_uninstall_with_policy(env, state_policy)
+}
+
+fn inspect_personal_data_for_uninstall_with_policy(
+    env: &InstallEnv,
+    state_policy: StateDirPurgePolicy,
+) -> PersonalDataInventory {
     // 1. Config & presets (`~/.config/patmat/`)
     let cfg_dir = &env.patmat_config_dir;
     let cfg_file = cfg_dir.join(CONFIG_FILE_NAME);
@@ -3919,16 +5504,21 @@ pub(crate) fn inspect_personal_data_for_uninstall(env: &InstallEnv) -> PersonalD
         }
     }
 
-    let state_is_symlink =
-        fs::symlink_metadata(&env.patmat_state_dir).is_ok_and(|m| m.file_type().is_symlink());
-    let cred_is_symlink = !state_is_symlink
+    let cred_is_symlink = state_policy == StateDirPurgePolicy::Normal
         && fs::symlink_metadata(&cred_dir).is_ok_and(|m| m.file_type().is_symlink());
-    let purge_clause = if state_is_symlink {
-        "(note: `patmat uninstall --purge-data` only unlinks the state directory symlink and leaves any external target directory intact)"
-    } else if cred_is_symlink {
-        "(note: `patmat uninstall --purge-data` removes local state and unlinks the `credentials` symlink, preserving any external target outside the state directory)"
-    } else {
-        "(or `patmat uninstall --purge-data` after stopping the daemon)"
+    let purge_clause = match state_policy {
+        StateDirPurgePolicy::UnixSymlinkUnlink => {
+            "(note: `patmat uninstall --purge-data` only unlinks the state directory symlink and leaves any external target directory intact)"
+        }
+        StateDirPurgePolicy::WindowsRefuseUnsafe => {
+            "(note: on Windows, `patmat uninstall --purge-data` refuses an unsafe state directory or reparse-point ancestor fail-closed and preserves both the link and external target; restore the state directory to a regular trusted directory and stop the daemon before retrying)"
+        }
+        StateDirPurgePolicy::Normal if cred_is_symlink => {
+            "(note: `patmat uninstall --purge-data` removes local state and unlinks the `credentials` symlink, preserving any external target outside the state directory)"
+        }
+        StateDirPurgePolicy::Normal => {
+            "(or `patmat uninstall --purge-data` after stopping the daemon)"
+        }
     };
 
     let pairings_present = !pairing_items.is_empty();
@@ -4038,32 +5628,48 @@ pub(crate) fn inspect_personal_data_for_uninstall(env: &InstallEnv) -> PersonalD
                     )
                 } else if !reasons.is_empty() {
                     let reason = reasons.join("; ");
-                    let next = if state_is_symlink {
-                        if db_incomplete {
-                            format!(
-                                "Inspect the external state target directory (state.sqlite3 and credentials/) manually {purge_clause}."
-                            )
-                        } else {
-                            format!(
-                                "Inspect the external state target directory (credentials/) manually {purge_clause}."
-                            )
+                    let next = match state_policy {
+                        StateDirPurgePolicy::UnixSymlinkUnlink => {
+                            if db_incomplete {
+                                format!(
+                                    "Inspect the external state target directory (state.sqlite3 and credentials/) manually {purge_clause}."
+                                )
+                            } else {
+                                format!(
+                                    "Inspect the external state target directory (credentials/) manually {purge_clause}."
+                                )
+                            }
                         }
-                    } else if cred_is_symlink {
-                        if db_incomplete {
-                            format!(
-                                "Inspect state.sqlite3 and any external credentials target directory manually {purge_clause}."
-                            )
-                        } else {
-                            format!(
-                                "Inspect any external credentials target directory manually {purge_clause}."
-                            )
+                        StateDirPurgePolicy::WindowsRefuseUnsafe => {
+                            if db_incomplete {
+                                format!(
+                                    "Inspect the state directory (state.sqlite3 and credentials/) manually {purge_clause}."
+                                )
+                            } else {
+                                format!(
+                                    "Inspect the state directory (credentials/) manually {purge_clause}."
+                                )
+                            }
                         }
-                    } else if db_incomplete {
-                        "Inspect state.sqlite3 and credentials/ manually, or run `patmat uninstall --purge-data` after stopping the daemon."
-                            .to_string()
-                    } else {
-                        "Inspect credentials/ manually, or run `patmat uninstall --purge-data` after stopping the daemon."
-                            .to_string()
+                        StateDirPurgePolicy::Normal if cred_is_symlink => {
+                            if db_incomplete {
+                                format!(
+                                    "Inspect state.sqlite3 and any external credentials target directory manually {purge_clause}."
+                                )
+                            } else {
+                                format!(
+                                    "Inspect any external credentials target directory manually {purge_clause}."
+                                )
+                            }
+                        }
+                        StateDirPurgePolicy::Normal if db_incomplete => {
+                            "Inspect state.sqlite3 and credentials/ manually, or run `patmat uninstall --purge-data` after stopping the daemon."
+                                .to_string()
+                        }
+                        StateDirPurgePolicy::Normal => {
+                            "Inspect credentials/ manually, or run `patmat uninstall --purge-data` after stopping the daemon."
+                                .to_string()
+                        }
                     };
                     (
                         None,
@@ -4130,49 +5736,82 @@ pub(crate) fn build_purged_left_in_place(
     active_pairings: &[String],
     pairings_completeness: SnapshotCompleteness,
 ) -> Vec<LeftInPlaceEntry> {
+    let state_policy = classify_state_dir_purge_policy(&env.patmat_state_dir);
+    build_purged_left_in_place_with_policy(
+        env,
+        active_pairings,
+        pairings_completeness,
+        state_policy,
+    )
+}
+
+fn build_purged_left_in_place_with_policy(
+    env: &InstallEnv,
+    active_pairings: &[String],
+    pairings_completeness: SnapshotCompleteness,
+    state_policy: StateDirPurgePolicy,
+) -> Vec<LeftInPlaceEntry> {
     let mut entries = Vec::new();
     let pairings_verified = pairings_completeness == SnapshotCompleteness::Complete;
     if !active_pairings.is_empty() || !pairings_verified {
-        let state_is_symlink =
-            fs::symlink_metadata(&env.patmat_state_dir).is_ok_and(|m| m.file_type().is_symlink());
-        let cred_is_symlink = !state_is_symlink
+        let cred_is_symlink = state_policy == StateDirPurgePolicy::Normal
             && fs::symlink_metadata(env.patmat_state_dir.join("credentials"))
                 .is_ok_and(|m| m.file_type().is_symlink());
-        let summary = match (state_is_symlink, cred_is_symlink, pairings_completeness) {
-            (true, _, SnapshotCompleteness::Complete) => {
+        let summary = match (state_policy, cred_is_symlink, pairings_completeness) {
+            (StateDirPurgePolicy::UnixSymlinkUnlink, _, SnapshotCompleteness::Complete) => {
                 "only the state directory symlink is unlinked (external target directory and its pairing credentials are preserved), and external Desktop app MCP entries are not edited by patmat"
             }
-            (true, _, SnapshotCompleteness::MainDatabaseOnly) => {
+            (StateDirPurgePolicy::UnixSymlinkUnlink, _, SnapshotCompleteness::MainDatabaseOnly) => {
                 "only the state directory symlink is unlinked (external target directory and its pairing credentials are preserved; authorization state could not be fully verified offline because uncheckpointed WAL exists), and external Desktop app MCP entries are not edited by patmat"
             }
-            (true, _, SnapshotCompleteness::Unavailable) => {
+            (StateDirPurgePolicy::UnixSymlinkUnlink, _, SnapshotCompleteness::Unavailable) => {
                 "only the state directory symlink is unlinked (external target directory and its pairing credentials are preserved; authorization state could not be fully verified offline), and external Desktop app MCP entries are not edited by patmat"
             }
-            (false, true, SnapshotCompleteness::Complete) => {
+            (StateDirPurgePolicy::WindowsRefuseUnsafe, _, SnapshotCompleteness::Complete) => {
+                "state directory purge is refused fail-closed on Windows for symlinks, junctions, or reparse points (both the link and external target are preserved), and external Desktop app MCP entries are not edited by patmat"
+            }
+            (
+                StateDirPurgePolicy::WindowsRefuseUnsafe,
+                _,
+                SnapshotCompleteness::MainDatabaseOnly,
+            ) => {
+                "state directory purge is refused fail-closed on Windows for symlinks, junctions, or reparse points (both the link and external target are preserved; authorization state could not be fully verified offline because uncheckpointed WAL exists), and external Desktop app MCP entries are not edited by patmat"
+            }
+            (StateDirPurgePolicy::WindowsRefuseUnsafe, _, SnapshotCompleteness::Unavailable) => {
+                "state directory purge is refused fail-closed on Windows for symlinks, junctions, or reparse points (both the link and external target are preserved; authorization state could not be fully verified offline), and external Desktop app MCP entries are not edited by patmat"
+            }
+            (StateDirPurgePolicy::Normal, true, SnapshotCompleteness::Complete) => {
                 "local state directory will be purged while the credentials symlink is unlinked only (any external target outside the state directory is preserved), and external Desktop app MCP entries are not edited by patmat"
             }
-            (false, true, SnapshotCompleteness::MainDatabaseOnly) => {
+            (StateDirPurgePolicy::Normal, true, SnapshotCompleteness::MainDatabaseOnly) => {
                 "local state directory will be purged while the credentials symlink is unlinked only (any external target outside the state directory is preserved; authorization state could not be fully verified offline because uncheckpointed WAL exists), and external Desktop app MCP entries are not edited by patmat"
             }
-            (false, true, SnapshotCompleteness::Unavailable) => {
+            (StateDirPurgePolicy::Normal, true, SnapshotCompleteness::Unavailable) => {
                 "local state directory will be purged while the credentials symlink is unlinked only (any external target outside the state directory is preserved; authorization state could not be fully verified offline), and external Desktop app MCP entries are not edited by patmat"
             }
-            (false, false, SnapshotCompleteness::Complete) => {
+            (StateDirPurgePolicy::Normal, false, SnapshotCompleteness::Complete) => {
                 "pairing credentials will be purged, but external Desktop app MCP entries are not edited by patmat"
             }
-            (false, false, SnapshotCompleteness::MainDatabaseOnly) => {
+            (StateDirPurgePolicy::Normal, false, SnapshotCompleteness::MainDatabaseOnly) => {
                 "pairing credentials will be purged (authorization state could not be fully verified offline; excludes uncheckpointed WAL), and external Desktop app MCP entries are not edited by patmat"
             }
-            (false, false, SnapshotCompleteness::Unavailable) => {
+            (StateDirPurgePolicy::Normal, false, SnapshotCompleteness::Unavailable) => {
                 "pairing credentials will be purged (authorization state could not be fully verified offline), and external Desktop app MCP entries are not edited by patmat"
             }
         };
-        let next_step = if state_is_symlink {
-            "Inspect or remove preserved credentials in the external state target directory and remove any manual `patmat-manage` entries from your Desktop app MCP settings if desired."
-        } else if cred_is_symlink {
-            "Inspect or remove any preserved credentials in an external credentials target directory (if outside the state directory) and remove any manual `patmat-manage` entries from your Desktop app MCP settings if desired."
-        } else {
-            "Remove any manual `patmat-manage` entries from your Desktop app MCP settings if desired."
+        let next_step = match state_policy {
+            StateDirPurgePolicy::UnixSymlinkUnlink => {
+                "Inspect or remove preserved credentials in the external state target directory and remove any manual `patmat-manage` entries from your Desktop app MCP settings if desired."
+            }
+            StateDirPurgePolicy::WindowsRefuseUnsafe => {
+                "Restore the patmat state directory and its ancestors to regular trusted directories, stop the daemon before retrying `patmat uninstall --purge-data`, and remove any manual `patmat-manage` entries from your Desktop app MCP settings if desired."
+            }
+            StateDirPurgePolicy::Normal if cred_is_symlink => {
+                "Inspect or remove any preserved credentials in an external credentials target directory (if outside the state directory) and remove any manual `patmat-manage` entries from your Desktop app MCP settings if desired."
+            }
+            StateDirPurgePolicy::Normal => {
+                "Remove any manual `patmat-manage` entries from your Desktop app MCP settings if desired."
+            }
         };
         entries.push(LeftInPlaceEntry {
             category: "desktop_app_configs".to_string(),
@@ -4207,6 +5846,771 @@ fn count_dir_entries_ro(dir: &Path) -> usize {
     rd.flatten().count()
 }
 
+fn is_reparse_point_meta(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+/// Construct a structured `LeftInPlaceEntry` for a preserved Windows login startup item.
+pub(crate) fn windows_login_item_left_in_place(
+    unit_path: &Path,
+    reason: String,
+) -> LeftInPlaceEntry {
+    let path_str = unit_path.to_string_lossy().into_owned();
+    LeftInPlaceEntry {
+        category: "service_login_item".to_string(),
+        label: "Windows login startup item (preserved)".to_string(),
+        path: path_str.clone(),
+        present: true,
+        completeness: None,
+        count: Some(1),
+        summary: reason,
+        items: vec![path_str],
+        next_step: Some(format!(
+            "Inspect {} manually or remove it and rerun `patmat install` if you want patmat to manage login auto-start.",
+            unit_path.display()
+        )),
+    }
+}
+
+/// Plan installation, upgrade, or `--no-login-autostart` disable/removal of the Windows per-user
+/// login startup item (`patmat-daemon.cmd`), enforcing ownership + SHA-256 preservation and
+/// refusing symlinks/reparse points.
+pub(crate) fn plan_windows_login_item_install(
+    unit_path: &Path,
+    install_root: &Path,
+    exe_path: &Path,
+    enable_login_autostart: bool,
+    loaded_manifest: LoadedManifest<'_>,
+    plan: &mut OperationPlan,
+    ops: &mut Vec<PlannedOp>,
+) {
+    let exe_str = exe_path.to_string_lossy().into_owned();
+    if let Err(msg) = patmat::service_windows::validate_windows_cmd_path(&exe_str).and_then(|()| {
+        patmat::service_windows::validate_windows_cmd_path(&install_root.to_string_lossy())
+    }) {
+        plan.parse_errors.push(ParseErrorItem {
+            path: unit_path.to_string_lossy().into_owned(),
+            format: "windows_cmd".to_string(),
+            reason: msg,
+            next_step: "Install patmat into a directory path without cmd.exe metacharacters."
+                .to_string(),
+        });
+        return;
+    }
+
+    let svc_ev = loaded_manifest.classify(
+        &["service:windows_login_item"],
+        EntryKind::ServiceUnit,
+        unit_path,
+    );
+    let (recorded_target, recorded_sha, allow_legacy, is_preexisting_or_corrupt) = match svc_ev {
+        OwnershipEvidence::Managed(entry) => (
+            entry.target.as_deref().map(PathBuf::from),
+            entry.content_sha256.clone(),
+            entry.content_sha256.is_none(),
+            false,
+        ),
+        OwnershipEvidence::LegacyWithoutManifest => (None, None, true, false),
+        OwnershipEvidence::Untracked => {
+            if matches!(loaded_manifest, LoadedManifest::Corrupt) {
+                (None, None, false, true)
+            } else {
+                // Allow exact canonical template adoption for historical installs that had a
+                // manifest predating `service:windows_login_item` tracking.
+                (None, None, true, false)
+            }
+        }
+        OwnershipEvidence::Preexisting => (None, None, false, true),
+    };
+
+    let decision = patmat::service_windows::evaluate_windows_login_item_install(
+        unit_path,
+        install_root,
+        exe_path,
+        recorded_target.as_deref(),
+        recorded_sha.as_deref(),
+        allow_legacy,
+        is_preexisting_or_corrupt,
+        enable_login_autostart,
+    );
+
+    let (item_action, item_summary, op_action) = match decision {
+        patmat::service_windows::WindowsLoginItemInstallDecision::CreateNew => (
+            "create",
+            "create owned Windows per-user login startup item".to_string(),
+            WindowsLoginItemInstallOp::WriteEnabled {
+                expected_prev_sha256: None,
+                adopted_legacy: false,
+            },
+        ),
+        patmat::service_windows::WindowsLoginItemInstallDecision::NoopAbsentDisabled => (
+            "keep",
+            "Windows login auto-start disabled (--no-login-autostart); no startup item present"
+                .to_string(),
+            WindowsLoginItemInstallOp::NoopDisabled,
+        ),
+        patmat::service_windows::WindowsLoginItemInstallDecision::UpdateOrDisableOwned {
+            current_sha256,
+            adopted_legacy,
+            ..
+        } => {
+            if enable_login_autostart {
+                (
+                    "update",
+                    "update owned Windows per-user login startup item".to_string(),
+                    WindowsLoginItemInstallOp::WriteEnabled {
+                        expected_prev_sha256: Some(current_sha256),
+                        adopted_legacy,
+                    },
+                )
+            } else {
+                let target_exe = recorded_target.unwrap_or_else(|| exe_path.to_path_buf());
+                (
+                    "remove",
+                    "remove unmodified owned Windows login startup item (--no-login-autostart)"
+                        .to_string(),
+                    WindowsLoginItemInstallOp::RemoveOwnedDisabled {
+                        recorded_sha256: Some(current_sha256),
+                        expected_executable: target_exe,
+                    },
+                )
+            }
+        }
+        patmat::service_windows::WindowsLoginItemInstallDecision::Preserve { reason } => {
+            plan.conflicts.push(ConflictItem {
+                component: "service".to_string(),
+                kind: "user_modified_login_item".to_string(),
+                severity: "warn".to_string(),
+                path: Some(unit_path.to_string_lossy().into_owned()),
+                actual_source: Some(unit_path.to_string_lossy().into_owned()),
+                actual_version: None,
+                expected_source: Some(exe_str.clone()),
+                expected_version: Some(VERSION.to_string()),
+                message: reason.clone(),
+                next_step: Some(format!(
+                    "Review local edits in {} or remove it and rerun `patmat install`.",
+                    unit_path.display()
+                )),
+            });
+            plan.left_in_place
+                .push(windows_login_item_left_in_place(unit_path, reason.clone()));
+            (
+                "skip",
+                reason.clone(),
+                WindowsLoginItemInstallOp::Preserve { reason },
+            )
+        }
+        patmat::service_windows::WindowsLoginItemInstallDecision::RefuseUnsafe { reason } => {
+            plan.parse_errors.push(ParseErrorItem {
+                path: unit_path.to_string_lossy().into_owned(),
+                format: "filesystem".to_string(),
+                reason,
+                next_step: format!(
+                    "Replace symlink/reparse point at {} with a regular startup file or remove it before rerunning `patmat install`.",
+                    unit_path.display()
+                ),
+            });
+            return;
+        }
+    };
+
+    if let Some(svc_item) = plan
+        .items
+        .iter_mut()
+        .find(|i| i.id == "service:login_autostart" || i.id == "service:windows_login_item")
+    {
+        svc_item.action = item_action.to_string();
+        svc_item.summary = item_summary;
+        svc_item.path = unit_path.to_string_lossy().into_owned();
+        svc_item.target = Some(exe_str.clone());
+    } else {
+        plan.items.push(PlanItem {
+            id: "service:windows_login_item".to_string(),
+            kind: "service".to_string(),
+            component: "service".to_string(),
+            action: item_action.to_string(),
+            path: unit_path.to_string_lossy().into_owned(),
+            target: Some(exe_str.clone()),
+            preserves_symlink: false,
+            permissions: None,
+            backup_planned: false,
+            summary: item_summary,
+        });
+    }
+
+    ops.push(PlannedOp::InstallWindowsLoginItem {
+        id: "service:windows_login_item".to_string(),
+        unit_path: unit_path.to_path_buf(),
+        install_root: install_root.to_path_buf(),
+        executable_path: exe_str,
+        action: op_action,
+    });
+}
+
+/// Plan selective uninstall of the Windows per-user login startup item (`patmat-daemon.cmd`),
+/// preserving user-edited, foreign-owned, or reparse-point entries and recording them in
+/// `plan.left_in_place`.
+pub(crate) fn plan_windows_login_item_uninstall(
+    unit_path: &Path,
+    install_root: &Path,
+    exe_path: &Path,
+    loaded_manifest: LoadedManifest<'_>,
+    plan: &mut OperationPlan,
+    ops: &mut Vec<PlannedOp>,
+) {
+    let svc_ev = loaded_manifest.classify(
+        &["service:windows_login_item"],
+        EntryKind::ServiceUnit,
+        unit_path,
+    );
+    let (expected_exe, recorded_sha, force_preserve_reason) = match svc_ev {
+        OwnershipEvidence::Managed(entry) => (
+            entry
+                .target
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| exe_path.to_path_buf()),
+            entry.content_sha256.clone(),
+            None,
+        ),
+        OwnershipEvidence::LegacyWithoutManifest => (exe_path.to_path_buf(), None, None),
+        OwnershipEvidence::Untracked => {
+            if matches!(loaded_manifest, LoadedManifest::Corrupt) {
+                (
+                    exe_path.to_path_buf(),
+                    None,
+                    Some(format!(
+                        "{} cannot be verified because install-manifest.json is corrupted; preserved unchanged",
+                        unit_path.display()
+                    )),
+                )
+            } else {
+                // Historical install without manifest entry: `evaluate_windows_login_item_removal`
+                // with `recorded_sha256 = None` ONLY removes exact canonical template matches.
+                (exe_path.to_path_buf(), None, None)
+            }
+        }
+        OwnershipEvidence::Preexisting => (
+            exe_path.to_path_buf(),
+            None,
+            Some(format!(
+                "{} existed before patmat install; preserved unchanged",
+                unit_path.display()
+            )),
+        ),
+    };
+
+    if let Some(reason) = force_preserve_reason {
+        if fs::symlink_metadata(unit_path).is_ok() {
+            plan.items.push(PlanItem {
+                id: "service:windows_login_item".to_string(),
+                kind: "service".to_string(),
+                component: "service".to_string(),
+                action: "skip".to_string(),
+                path: unit_path.to_string_lossy().into_owned(),
+                target: None,
+                preserves_symlink: false,
+                permissions: None,
+                backup_planned: false,
+                summary: reason.clone(),
+            });
+            plan.left_in_place
+                .push(windows_login_item_left_in_place(unit_path, reason.clone()));
+            ops.push(PlannedOp::UninstallWindowsLoginItem {
+                id: "service:windows_login_item".to_string(),
+                unit_path: unit_path.to_path_buf(),
+                install_root: install_root.to_path_buf(),
+                expected_executable: expected_exe,
+                recorded_sha256: None,
+                remove_file: false,
+                preserve_reason: Some(reason),
+            });
+        }
+        return;
+    }
+
+    match patmat::service_windows::evaluate_windows_login_item_removal(
+        unit_path,
+        install_root,
+        &expected_exe,
+        recorded_sha.as_deref(),
+    ) {
+        patmat::service_windows::WindowsLoginItemRemovalDecision::NotPresent => {
+            // Still schedule HKCU cleanup check (no-op if absent or in test mode).
+            ops.push(PlannedOp::UninstallWindowsLoginItem {
+                id: "service:windows_login_item".to_string(),
+                unit_path: unit_path.to_path_buf(),
+                install_root: install_root.to_path_buf(),
+                expected_executable: expected_exe,
+                recorded_sha256: recorded_sha,
+                remove_file: false,
+                preserve_reason: None,
+            });
+        }
+        patmat::service_windows::WindowsLoginItemRemovalDecision::RemoveOwned {
+            sha256, ..
+        } => {
+            plan.items.push(PlanItem {
+                id: "service:windows_login_item".to_string(),
+                kind: "service".to_string(),
+                component: "service".to_string(),
+                action: "remove".to_string(),
+                path: unit_path.to_string_lossy().into_owned(),
+                target: Some(expected_exe.to_string_lossy().into_owned()),
+                preserves_symlink: false,
+                permissions: None,
+                backup_planned: false,
+                summary: "remove installer-owned Windows login startup item".to_string(),
+            });
+            ops.push(PlannedOp::UninstallWindowsLoginItem {
+                id: "service:windows_login_item".to_string(),
+                unit_path: unit_path.to_path_buf(),
+                install_root: install_root.to_path_buf(),
+                expected_executable: expected_exe,
+                recorded_sha256: Some(recorded_sha.unwrap_or(sha256)),
+                remove_file: true,
+                preserve_reason: None,
+            });
+        }
+        patmat::service_windows::WindowsLoginItemRemovalDecision::PreserveForeignOrModified {
+            reason,
+        } => {
+            plan.items.push(PlanItem {
+                id: "service:windows_login_item".to_string(),
+                kind: "service".to_string(),
+                component: "service".to_string(),
+                action: "skip".to_string(),
+                path: unit_path.to_string_lossy().into_owned(),
+                target: None,
+                preserves_symlink: false,
+                permissions: None,
+                backup_planned: false,
+                summary: reason.clone(),
+            });
+            plan.left_in_place
+                .push(windows_login_item_left_in_place(unit_path, reason.clone()));
+            ops.push(PlannedOp::UninstallWindowsLoginItem {
+                id: "service:windows_login_item".to_string(),
+                unit_path: unit_path.to_path_buf(),
+                install_root: install_root.to_path_buf(),
+                expected_executable: expected_exe,
+                recorded_sha256: recorded_sha,
+                remove_file: false,
+                preserve_reason: Some(reason),
+            });
+        }
+    }
+}
+
+/// Plan symlink-free managed skill file copy (`SKILL.md` only, recorded with `EntryKind::CopiedFile`)
+/// for Windows installs without requiring `SeCreateSymbolicLinkPrivilege` or copying the repository.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_skill_copy_install(
+    id: &str,
+    cli_header: Option<String>,
+    skill_dir: &Path,
+    repo_root: &Path,
+    shared_skill_dir: bool,
+    loaded_manifest: LoadedManifest<'_>,
+    plan: &mut OperationPlan,
+    ops: &mut Vec<PlannedOp>,
+) -> bool {
+    let src_path = repo_root.join("SKILL.md");
+    let dst_file = skill_dir.join("SKILL.md");
+    let new_bytes = match fs::read(&src_path) {
+        Ok(b) => b,
+        Err(e) => {
+            plan.parse_errors.push(ParseErrorItem {
+                path: src_path.to_string_lossy().into_owned(),
+                format: "filesystem".to_string(),
+                reason: format!("missing repository SKILL.md: {e}"),
+                next_step:
+                    "Run patmat install from a complete pat-mat repository or release bundle."
+                        .to_string(),
+            });
+            return false;
+        }
+    };
+
+    // Never overwrite or traverse a symlink, reparse point, or regular file occupying `skill_dir`.
+    if let Ok(dir_meta) = fs::symlink_metadata(skill_dir) {
+        if is_reparse_point_meta(&dir_meta) || !dir_meta.file_type().is_dir() {
+            let msg = format!(
+                "{} already exists as a symlink, reparse point, or non-directory; preserved untouched",
+                skill_dir.display()
+            );
+            plan.conflicts.push(ConflictItem {
+                component: "skill".to_string(),
+                kind: "existing_skill_path".to_string(),
+                severity: "warn".to_string(),
+                path: Some(skill_dir.to_string_lossy().into_owned()),
+                actual_source: Some(skill_dir.to_string_lossy().into_owned()),
+                actual_version: None,
+                expected_source: Some(src_path.to_string_lossy().into_owned()),
+                expected_version: Some(VERSION.to_string()),
+                message: msg.clone(),
+                next_step: Some(format!(
+                    "Manual setup: move {} aside and rerun `patmat install`, or copy {} manually.",
+                    skill_dir.display(),
+                    src_path.display()
+                )),
+            });
+            plan.items.push(PlanItem {
+                id: id.to_string(),
+                kind: "copied_file".to_string(),
+                component: "skill".to_string(),
+                action: "skip".to_string(),
+                path: dst_file.to_string_lossy().into_owned(),
+                target: Some(src_path.to_string_lossy().into_owned()),
+                preserves_symlink: dir_meta.file_type().is_symlink(),
+                permissions: None,
+                backup_planned: false,
+                summary: msg.clone(),
+            });
+            ops.push(PlannedOp::PrintNote {
+                cli_header,
+                message: format!(
+                    "  skipped    {msg} (manual setup: copy {} into {})",
+                    src_path.display(),
+                    dst_file.display()
+                ),
+            });
+            return false;
+        }
+    }
+
+    // Refuse symlinks/reparse points at `dst_file`.
+    if let Ok(file_meta) = fs::symlink_metadata(&dst_file) {
+        if is_reparse_point_meta(&file_meta) || !file_meta.file_type().is_file() {
+            let msg = format!(
+                "{} is a symlink, reparse point, or non-regular file; preserved untouched",
+                dst_file.display()
+            );
+            plan.conflicts.push(ConflictItem {
+                component: "skill".to_string(),
+                kind: "existing_skill_path".to_string(),
+                severity: "warn".to_string(),
+                path: Some(dst_file.to_string_lossy().into_owned()),
+                actual_source: Some(dst_file.to_string_lossy().into_owned()),
+                actual_version: None,
+                expected_source: Some(src_path.to_string_lossy().into_owned()),
+                expected_version: Some(VERSION.to_string()),
+                message: msg.clone(),
+                next_step: Some(format!(
+                    "Manual setup: replace {} with a regular file copied from {}.",
+                    dst_file.display(),
+                    src_path.display()
+                )),
+            });
+            plan.items.push(PlanItem {
+                id: id.to_string(),
+                kind: "copied_file".to_string(),
+                component: "skill".to_string(),
+                action: "skip".to_string(),
+                path: dst_file.to_string_lossy().into_owned(),
+                target: Some(src_path.to_string_lossy().into_owned()),
+                preserves_symlink: file_meta.file_type().is_symlink(),
+                permissions: None,
+                backup_planned: false,
+                summary: msg.clone(),
+            });
+            ops.push(PlannedOp::PrintNote {
+                cli_header,
+                message: format!("  skipped    {msg}"),
+            });
+            return false;
+        }
+    }
+
+    let snap = match FileSnapshot::capture(&dst_file) {
+        Ok(s) => s,
+        Err(e) => {
+            plan.parse_errors.push(ParseErrorItem {
+                path: dst_file.to_string_lossy().into_owned(),
+                format: "filesystem".to_string(),
+                reason: e.to_string(),
+                next_step: format!(
+                    "Fix {} before rerunning patmat install.",
+                    dst_file.display()
+                ),
+            });
+            return false;
+        }
+    };
+
+    let candidate_ids: &[&str] = if shared_skill_dir {
+        &["skill:codex", "skill:agy"]
+    } else {
+        &[id]
+    };
+    let skill_ev = loaded_manifest.classify(candidate_ids, EntryKind::CopiedFile, &dst_file);
+    let bytes_differ = !snap.existed || snap.orig_bytes != new_bytes;
+
+    // If `skill_dir` already exists without `SKILL.md` and isn't owned by us, check whether it has
+    // unrelated user files: never claim or overwrite existing user files.
+    let (can_write, preserve_reason, track_in_manifest) = if !snap.existed {
+        let dir_has_existing_user_files = skill_dir.is_dir()
+            && fs::read_dir(skill_dir)
+                .map(|mut rd| rd.next().is_some())
+                .unwrap_or(true);
+        if dir_has_existing_user_files {
+            (
+                false,
+                Some(format!(
+                    "{} already exists with user files; left unchanged (manual setup: copy {} into {})",
+                    skill_dir.display(),
+                    src_path.display(),
+                    dst_file.display()
+                )),
+                false,
+            )
+        } else {
+            (true, None, true)
+        }
+    } else {
+        match skill_ev {
+            OwnershipEvidence::Managed(e) => match e.content_sha256.as_deref() {
+                None => (
+                    false,
+                    Some(format!(
+                        "{} manifest entry lacks content digest; preserved untouched",
+                        dst_file.display()
+                    )),
+                    false,
+                ),
+                Some(prev) if snap.orig_sha256.as_deref() != Some(prev) => (
+                    false,
+                    Some(format!(
+                        "{} was modified by user since install; preserved untouched",
+                        dst_file.display()
+                    )),
+                    false,
+                ),
+                Some(_) => (true, None, true),
+            },
+            OwnershipEvidence::Preexisting => (
+                false,
+                Some(format!(
+                    "{} existed before patmat install; preserved untouched",
+                    dst_file.display()
+                )),
+                true,
+            ),
+            OwnershipEvidence::Untracked | OwnershipEvidence::LegacyWithoutManifest => (
+                false,
+                Some(format!(
+                    "{} already exists and ownership cannot be confirmed; preserved untouched",
+                    dst_file.display()
+                )),
+                false,
+            ),
+        }
+    };
+
+    let preserve_user_modified = !can_write;
+    if preserve_user_modified {
+        let msg = preserve_reason.clone().unwrap_or_else(|| {
+            format!(
+                "{} cannot be safely overwritten; preserved untouched",
+                dst_file.display()
+            )
+        });
+        plan.conflicts.push(ConflictItem {
+            component: "skill".to_string(),
+            kind: "user_modified_skill".to_string(),
+            severity: "warn".to_string(),
+            path: Some(dst_file.to_string_lossy().into_owned()),
+            actual_source: Some(dst_file.to_string_lossy().into_owned()),
+            actual_version: None,
+            expected_source: Some(src_path.to_string_lossy().into_owned()),
+            expected_version: Some(VERSION.to_string()),
+            message: msg.clone(),
+            next_step: Some(format!(
+                "Manual setup: review {} or move it aside and rerun `patmat install`, or copy {} manually.",
+                dst_file.display(),
+                src_path.display()
+            )),
+        });
+    }
+
+    let will_write = bytes_differ && !preserve_user_modified;
+    let action = if preserve_user_modified {
+        "skip"
+    } else if !bytes_differ {
+        "keep"
+    } else if snap.existed {
+        "update"
+    } else {
+        "create"
+    };
+
+    plan.items.push(PlanItem {
+        id: id.to_string(),
+        kind: "copied_file".to_string(),
+        component: "skill".to_string(),
+        action: action.to_string(),
+        path: dst_file.to_string_lossy().into_owned(),
+        target: Some(src_path.to_string_lossy().into_owned()),
+        preserves_symlink: false,
+        permissions: Some("0644".to_string()),
+        backup_planned: snap.existed && will_write,
+        summary: if preserve_user_modified {
+            preserve_reason
+                .clone()
+                .unwrap_or_else(|| "existing user skill preserved".to_string())
+        } else if will_write {
+            format!("copy managed SKILL.md -> {}", dst_file.display())
+        } else {
+            "managed SKILL.md already up to date".to_string()
+        },
+    });
+
+    ops.push(PlannedOp::CopySkillFile {
+        id: id.to_string(),
+        cli_header,
+        skill_dir: skill_dir.to_path_buf(),
+        src_path,
+        snapshot: snap,
+        new_bytes,
+        changed: will_write,
+        preserve_user_modified,
+        preserve_reason,
+        track_in_manifest,
+        shared_skill_dir,
+    });
+    will_write
+}
+
+/// Plan selective uninstall of a managed copied `SKILL.md` file (and empty `pat-mat` directory).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_skill_copy_uninstall(
+    id: &str,
+    cli_header: Option<String>,
+    skill_dir: &Path,
+    shared_skill_dir: bool,
+    loaded_manifest: LoadedManifest<'_>,
+    plan: &mut OperationPlan,
+    ops: &mut Vec<PlannedOp>,
+) -> bool {
+    let dst_file = skill_dir.join("SKILL.md");
+    if let Ok(meta) = fs::symlink_metadata(&dst_file) {
+        if is_reparse_point_meta(&meta) || !meta.file_type().is_file() {
+            let reason = format!(
+                "{} is a symlink, reparse point, or non-regular file; preserved unchanged",
+                dst_file.display()
+            );
+            plan.items.push(PlanItem {
+                id: id.to_string(),
+                kind: "copied_file".to_string(),
+                component: "skill".to_string(),
+                action: "skip".to_string(),
+                path: dst_file.to_string_lossy().into_owned(),
+                target: None,
+                preserves_symlink: meta.file_type().is_symlink(),
+                permissions: None,
+                backup_planned: false,
+                summary: reason.clone(),
+            });
+            ops.push(PlannedOp::PrintNote {
+                cli_header,
+                message: format!("  skipped    {reason}"),
+            });
+            return false;
+        }
+    }
+
+    let snap = match FileSnapshot::capture(&dst_file) {
+        Ok(s) if s.existed => s,
+        Ok(_) => return false,
+        Err(e) => {
+            plan.parse_errors.push(ParseErrorItem {
+                path: dst_file.to_string_lossy().into_owned(),
+                format: "filesystem".to_string(),
+                reason: e.to_string(),
+                next_step: format!(
+                    "Fix {} before rerunning patmat uninstall.",
+                    dst_file.display()
+                ),
+            });
+            return false;
+        }
+    };
+
+    let candidate_ids: &[&str] = if shared_skill_dir {
+        &["skill:codex", "skill:agy"]
+    } else {
+        &[id]
+    };
+    let skill_ev = loaded_manifest.classify(candidate_ids, EntryKind::CopiedFile, &dst_file);
+    let (owned_and_unmodified, preserve_reason) = match skill_ev {
+        OwnershipEvidence::Managed(e) => match e.content_sha256.as_deref() {
+            None => (
+                false,
+                Some("manifest entry lacks content digest; left unchanged".to_string()),
+            ),
+            Some(exp) if snap.orig_sha256.as_deref() == Some(exp) => (true, None),
+            Some(_) => (
+                false,
+                Some("was modified by user since install; left unchanged".to_string()),
+            ),
+        },
+        OwnershipEvidence::Preexisting => (
+            false,
+            Some("existed before patmat install; left unchanged".to_string()),
+        ),
+        OwnershipEvidence::Untracked | OwnershipEvidence::LegacyWithoutManifest => (
+            false,
+            Some("is not tracked as a managed skill copy; left unchanged".to_string()),
+        ),
+    };
+
+    plan.items.push(PlanItem {
+        id: id.to_string(),
+        kind: "copied_file".to_string(),
+        component: "skill".to_string(),
+        action: if owned_and_unmodified {
+            "remove"
+        } else {
+            "skip"
+        }
+        .to_string(),
+        path: dst_file.to_string_lossy().into_owned(),
+        target: None,
+        preserves_symlink: false,
+        permissions: snap.mode.map(fmt_mode),
+        backup_planned: owned_and_unmodified,
+        summary: if owned_and_unmodified {
+            "remove managed SKILL.md copy".to_string()
+        } else {
+            preserve_reason
+                .clone()
+                .unwrap_or_else(|| "modified or untracked SKILL.md; preserved".to_string())
+        },
+    });
+
+    ops.push(PlannedOp::RemoveSkillFile {
+        id: id.to_string(),
+        cli_header,
+        skill_dir: skill_dir.to_path_buf(),
+        snapshot: snap,
+        owned_and_unmodified,
+        preserve_reason,
+    });
+    owned_and_unmodified
+}
+
+#[cfg_attr(windows, allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn plan_symlink_install(
     id: &str,
@@ -4683,9 +7087,16 @@ pub fn fmt_mode(mode: u32) -> String {
 }
 
 pub fn is_executable_file(path: &Path) -> bool {
-    fs::metadata(path)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-        .unwrap_or(false)
+    #[cfg(unix)]
+    {
+        fs::metadata(path)
+            .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::metadata(path).map(|m| m.is_file()).unwrap_or(false)
+    }
 }
 
 pub fn find_on_path(path_env: &str, name: &str) -> Option<PathBuf> {
@@ -4694,10 +7105,26 @@ pub fn find_on_path(path_env: &str, name: &str) -> Option<PathBuf> {
 
 pub fn find_all_on_path(path_env: &str, name: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    for dir in path_env.split(':').filter(|s| !s.is_empty()) {
-        let cand = Path::new(dir).join(name);
-        if is_executable_file(&cand) {
-            out.push(cand);
+    for dir in std::env::split_paths(path_env) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        #[cfg(windows)]
+        {
+            for ext in ["", ".exe", ".cmd", ".bat"] {
+                let cand = dir.join(format!("{name}{ext}"));
+                if is_executable_file(&cand) {
+                    out.push(cand);
+                    break;
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let cand = dir.join(name);
+            if is_executable_file(&cand) {
+                out.push(cand);
+            }
         }
     }
     out
@@ -4714,8 +7141,10 @@ pub fn resolve_shim_and_repo_root() -> Option<(PathBuf, PathBuf)> {
     if let Ok(exe) = std::env::current_exe() {
         let mut cur = exe.parent();
         while let Some(dir) = cur {
-            if dir.join("SKILL.md").is_file() && dir.join("scripts/patmat").is_file() {
-                return Some((dir.join("scripts/patmat"), dir.to_path_buf()));
+            if dir.join("SKILL.md").is_file() {
+                if let Some(launcher) = find_launcher_for_platform(dir, cfg!(windows)) {
+                    return Some((launcher, dir.to_path_buf()));
+                }
             }
             cur = dir.parent();
         }
@@ -4725,8 +7154,26 @@ pub fn resolve_shim_and_repo_root() -> Option<(PathBuf, PathBuf)> {
 
 pub fn read_shim_version_from_file(shim: &Path) -> Option<String> {
     let content = fs::read_to_string(shim).ok()?;
-    for line in content.lines().take(30) {
-        if let Some(rest) = line.strip_prefix("VERSION=") {
+    for line in content.lines().take(40) {
+        let trimmed = line.trim();
+        let rest_opt = trimmed
+            .strip_prefix("VERSION=")
+            .or_else(|| trimmed.strip_prefix("PATMAT_VERSION="))
+            .or_else(|| {
+                let lower = trimmed.to_ascii_lowercase();
+                if lower.starts_with("set \"version=") {
+                    Some(&trimmed["set \"version=".len()..])
+                } else if lower.starts_with("set \"patmat_version=") {
+                    Some(&trimmed["set \"patmat_version=".len()..])
+                } else if lower.starts_with("set version=") {
+                    Some(&trimmed["set version=".len()..])
+                } else if lower.starts_with("set patmat_version=") {
+                    Some(&trimmed["set patmat_version=".len()..])
+                } else {
+                    None
+                }
+            });
+        if let Some(rest) = rest_opt {
             let v = rest
                 .split('#')
                 .next()
@@ -4743,11 +7190,19 @@ pub fn read_shim_version_from_file(shim: &Path) -> Option<String> {
 }
 
 /// Infer a patmat version (plus optional short git commit) from either a shim path
-/// (`<repo>/scripts/patmat`) or a repo root directory (`<repo>`).
+/// (`<repo>/scripts/patmat` or `<repo>/bin/patmat.cmd`) or a repo root directory (`<repo>`).
 pub fn read_version_for_source_path(path: &Path) -> Option<String> {
     let (shim, root) = if path.is_dir() {
-        (path.join("scripts/patmat"), path.to_path_buf())
-    } else if path.file_name().and_then(|n| n.to_str()) == Some("patmat") {
+        let cand = if path.join("scripts/patmat").is_file() {
+            path.join("scripts/patmat")
+        } else {
+            path.join("bin/patmat.cmd")
+        };
+        (cand, path.to_path_buf())
+    } else if matches!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("patmat" | "patmat.cmd")
+    ) {
         let r = path
             .parent()
             .and_then(Path::parent)
@@ -4765,7 +7220,7 @@ pub fn read_version_for_source_path(path: &Path) -> Option<String> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
@@ -5399,5 +7854,744 @@ mod tests {
                 "nested credentials symlink next_step must mention external credentials target & patmat-manage: {next}"
             );
         }
+    }
+
+    #[test]
+    fn windows_home_binary_launcher_and_host_missing_policy_helpers_behave_consistently() {
+        // 1. Windows prefers USERPROFILE over inherited Git Bash HOME; Unix uses HOME.
+        let win_home = resolve_home_dir_from_env(true, |k| match k {
+            "HOME" => Some("/c/Users/runneradmin".to_string()),
+            "USERPROFILE" => Some(r"C:\Temp\iso-user".to_string()),
+            _ => None,
+        });
+        assert_eq!(win_home, Some(PathBuf::from(r"C:\Temp\iso-user")));
+
+        let win_fallback = resolve_home_dir_from_env(true, |k| match k {
+            "HOME" => Some(r"C:\Fallback".to_string()),
+            _ => None,
+        });
+        assert_eq!(win_fallback, Some(PathBuf::from(r"C:\Fallback")));
+
+        let unix_home = resolve_home_dir_from_env(false, |k| match k {
+            "HOME" => Some("/home/alice".to_string()),
+            "USERPROFILE" => Some("/wrong".to_string()),
+            _ => None,
+        });
+        assert_eq!(unix_home, Some(PathBuf::from("/home/alice")));
+
+        // 2. Host missing severity: Windows warns on real install & dry-run; Unix errors on real install.
+        assert_eq!(host_missing_severity(false, true), "warn");
+        assert_eq!(host_missing_severity(true, true), "warn");
+        assert_eq!(host_missing_severity(true, false), "warn");
+        assert_eq!(host_missing_severity(false, false), "error");
+
+        // 3. Unified binary & launcher candidate lookup for Windows bundle vs Unix checkout.
+        let dir = TempDir::new().unwrap();
+        let win_repo = dir.path().join("win-bundle");
+        fs::create_dir_all(win_repo.join("bin")).unwrap();
+        fs::write(win_repo.join("SKILL.md"), "# skill\n").unwrap();
+        let win_exe = win_repo.join("bin/patmat-rs.exe");
+        let win_cmd = win_repo.join("bin/patmat.cmd");
+        fs::write(&win_exe, b"MZ").unwrap();
+        fs::set_permissions(&win_exe, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&win_cmd, "@echo off\r\nset \"VERSION=0.1.0\"\r\n").unwrap();
+
+        assert_eq!(
+            find_repo_binary_for_platform(&win_repo, true),
+            Some(win_exe.clone())
+        );
+        assert_eq!(
+            find_launcher_for_platform(&win_repo, true),
+            Some(win_cmd.clone())
+        );
+        assert_eq!(
+            read_shim_version_from_file(&win_cmd).as_deref(),
+            Some("0.1.0")
+        );
+
+        let unix_repo = dir.path().join("unix-repo");
+        fs::create_dir_all(unix_repo.join("bin")).unwrap();
+        fs::create_dir_all(unix_repo.join("scripts")).unwrap();
+        let unix_bin = unix_repo.join("bin/patmat-rs");
+        let unix_shim = unix_repo.join("scripts/patmat");
+        fs::write(&unix_bin, b"ELF").unwrap();
+        fs::set_permissions(&unix_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&unix_shim, "#!/usr/bin/env bash\nVERSION=0.1.0\n").unwrap();
+        assert_eq!(
+            find_repo_binary_for_platform(&unix_repo, false),
+            Some(unix_bin)
+        );
+        assert_eq!(
+            find_launcher_for_platform(&unix_repo, false),
+            Some(unix_shim)
+        );
+    }
+
+    #[test]
+    fn inspect_queue_inventory_captures_independent_notification_cutoff_and_fails_closed_on_incomplete()
+     {
+        use patmat_core::identity::{HostKind, Incarnation};
+        use patmat_store::{
+            EnqueueNotificationJobParams, NotificationJobCasKey, NotificationJobEnqueueOutcome,
+            NotificationJobState, NotificationKind, NotificationTaskKind, Store,
+        };
+
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let repo = dir.path().join("repo");
+        let state_dir = home.join(".local/state/patmat");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let env = InstallEnv {
+            home: home.clone(),
+            path_env: "/usr/bin:/bin".to_string(),
+            shim_path: repo.join("scripts/patmat"),
+            repo_root: repo.clone(),
+            binary_path: None,
+            binary_override: None,
+            herdr_config_path: home.join(".config/herdr/config.toml"),
+            herdr_app_home: home.join(".config/herdr-app"),
+            install_state_dir: state_dir.clone(),
+            patmat_config_dir: home.join(".config/patmat"),
+            patmat_state_dir: state_dir.clone(),
+            ignored_install_state_dir_env: None,
+            pinned_ref: None,
+            has_herdr: false,
+            has_hc: false,
+            herdr_app_cli: false,
+        };
+
+        // 1. Absent DB -> QueueInventory::Absent.
+        assert!(matches!(
+            inspect_queue_inventory(&env),
+            QueueInventory::Absent { .. }
+        ));
+
+        // 2. Clean empty v6 DB -> Complete { cutoff: 0, max_notification_seq: Some(0), pending: 0 }.
+        let now = 1_700_000_000_000i64;
+        {
+            let store = Store::open(&state_dir, now).unwrap();
+            store
+                .connection()
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        match inspect_queue_inventory(&env) {
+            QueueInventory::Complete {
+                cutoff,
+                max_notification_seq,
+                pending_notification_count,
+                ..
+            } => {
+                assert_eq!(cutoff, 0);
+                assert_eq!(max_notification_seq, Some(0));
+                assert_eq!(pending_notification_count, 0);
+            }
+            other => panic!("expected Complete for empty DB, got {other:?}"),
+        }
+
+        // 3. Empty delivery_queue + 2 notification_jobs (1 pending, 1 skipped) -> Complete with
+        //    independent `cutoff == 0`, `max_notification_seq == Some(2)`, `pending == 1`.
+        {
+            let mut store = Store::open(&state_dir, now).unwrap();
+            let sess = store
+                .upsert_workspace_session(
+                    HostKind::Herdr,
+                    "plan-ws",
+                    "/tmp/plan.sock",
+                    "g-plan",
+                    now,
+                    || [0x31; 16],
+                )
+                .unwrap();
+            let inst = store
+                .reconcile_instance(
+                    &sess.session_id,
+                    "w1:p1",
+                    "claude",
+                    &Incarnation {
+                        kind: "host_session".into(),
+                        value: "sess-plan-notif".into(),
+                        source: "herdr".into(),
+                    },
+                    Some("worker"),
+                    now,
+                    || [0x32; 16],
+                )
+                .unwrap();
+            let first = match store
+                .enqueue_notification_job(&EnqueueNotificationJobParams {
+                    task_id: "ask_plan_1",
+                    task_kind: NotificationTaskKind::Ask,
+                    notification_kind: NotificationKind::Success,
+                    revision_seq: 1,
+                    target_instance_id: &inst.instance_id,
+                    close_reason: None,
+                    payload_json: None,
+                    now_ms: now + 1,
+                })
+                .unwrap()
+            {
+                NotificationJobEnqueueOutcome::Enqueued(r)
+                | NotificationJobEnqueueOutcome::AlreadyExists(r) => r,
+            };
+            let second = match store
+                .enqueue_notification_job(&EnqueueNotificationJobParams {
+                    task_id: "ask_plan_2",
+                    task_kind: NotificationTaskKind::Ask,
+                    notification_kind: NotificationKind::Correction,
+                    revision_seq: 2,
+                    target_instance_id: &inst.instance_id,
+                    close_reason: None,
+                    payload_json: None,
+                    now_ms: now + 2,
+                })
+                .unwrap()
+            {
+                NotificationJobEnqueueOutcome::Enqueued(r)
+                | NotificationJobEnqueueOutcome::AlreadyExists(r) => r,
+            };
+            assert!(
+                store
+                    .skip_pending_notification_job(
+                        &NotificationJobCasKey::new(
+                            first.task_id,
+                            NotificationKind::Success,
+                            first.revision_seq
+                        ),
+                        "superseded_by_correction",
+                        now + 3,
+                    )
+                    .unwrap()
+            );
+            assert_eq!(
+                store
+                    .get_notification_job_by_seq(second.seq)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                NotificationJobState::Pending
+            );
+            store
+                .connection()
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        match inspect_queue_inventory(&env) {
+            QueueInventory::Complete {
+                cutoff,
+                max_notification_seq,
+                pending_notification_count,
+                ..
+            } => {
+                assert_eq!(cutoff, 0);
+                assert_eq!(max_notification_seq, Some(2));
+                assert_eq!(pending_notification_count, 1);
+            }
+            other => panic!("expected Complete for populated notification_jobs, got {other:?}"),
+        }
+
+        // 4. Truncated WAL sidecar -> QueueInventory::Incomplete (NEVER returns stale Complete!).
+        let wal_path = state_dir.join("state.sqlite3-wal");
+        fs::write(&wal_path, b"short-wal").unwrap();
+        assert!(
+            matches!(
+                inspect_queue_inventory(&env),
+                QueueInventory::Incomplete { .. }
+            ),
+            "truncated WAL MUST produce QueueInventory::Incomplete so both cutoffs fail closed"
+        );
+    }
+
+    #[test]
+    fn fix25_unix_symlink_state_dir_purge_plan_preserves_unlink_contract() {
+        use crate::install::apply_execution_plan;
+
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let (repo, shim) = make_fake_repo(dir.path());
+        let ext_target = dir.path().join("dotfiles-state");
+        fs::create_dir_all(&ext_target).unwrap();
+        let sentinel = ext_target.join("KEEP_ME.txt");
+        fs::write(&sentinel, "unix-dotfiles-intact").unwrap();
+
+        let state_link = home.join(".local/state/patmat");
+        fs::create_dir_all(state_link.parent().unwrap()).unwrap();
+        symlink(&ext_target, &state_link).unwrap();
+
+        let env = InstallEnv {
+            home: home.clone(),
+            path_env: "/usr/bin:/bin".to_string(),
+            shim_path: shim,
+            repo_root: repo,
+            binary_path: None,
+            binary_override: None,
+            herdr_config_path: home.join(".config/herdr/config.toml"),
+            herdr_app_home: home.join(".config/herdr-app"),
+            install_state_dir: state_link.clone(),
+            patmat_config_dir: home.join(".config/patmat"),
+            patmat_state_dir: state_link.clone(),
+            ignored_install_state_dir_env: None,
+            pinned_ref: None,
+            has_herdr: false,
+            has_hc: false,
+            herdr_app_cli: false,
+        };
+
+        let dry = plan_uninstall_with_options(&env, true, true);
+        assert!(
+            !dry.plan.has_blocking_errors(),
+            "Unix symlinked state_dir must remain allowed for --purge-data --dry-run: {:?}",
+            dry.plan.conflicts
+        );
+        let state_item = dry
+            .plan
+            .items
+            .iter()
+            .find(|i| i.id == "personal:state")
+            .expect("expected personal:state plan item");
+        assert!(state_item.preserves_symlink);
+        assert!(
+            state_item
+                .summary
+                .contains("unlink symlinked patmat state directory (symlink target preserved)")
+        );
+
+        let real_plan = plan_uninstall_with_options(&env, false, true);
+        assert!(!real_plan.plan.has_blocking_errors());
+        let applied = apply_execution_plan(&env, real_plan, None)
+            .expect("Unix symlinked state_dir purge should unlink only symlink");
+        assert!(
+            applied
+                .applied_steps
+                .iter()
+                .any(|s| s.step == "personal:state" && s.action == "unlink_personal_symlink")
+        );
+        assert!(
+            fs::symlink_metadata(&state_link).is_err(),
+            "symlink itself should be removed"
+        );
+        assert_eq!(
+            fs::read_to_string(&sentinel).unwrap(),
+            "unix-dotfiles-intact",
+            "external dotfiles target must remain untouched"
+        );
+    }
+}
+
+#[cfg(test)]
+mod fix25_windows_purge_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    struct PanicOnCallWorkProvider;
+
+    impl UninstallWorkImpactProvider for PanicOnCallWorkProvider {
+        fn inspect_active_work(&self, _env: &InstallEnv) -> UninstallWorkSummary {
+            panic!(
+                "UninstallWorkImpactProvider::inspect_active_work must NOT be called when state_dir is unsafe"
+            );
+        }
+
+        fn inspect_active_work_with_completeness(
+            &self,
+            _env: &InstallEnv,
+        ) -> (UninstallWorkSummary, Option<String>) {
+            panic!(
+                "UninstallWorkImpactProvider::inspect_active_work_with_completeness must NOT be called when state_dir is unsafe"
+            );
+        }
+    }
+
+    fn make_isolated_plan_env(dir: &Path, state_dir: PathBuf) -> InstallEnv {
+        let home = dir.join("home");
+        let repo = dir.join("repo");
+        fs::create_dir_all(repo.join("scripts")).unwrap();
+        InstallEnv {
+            home: home.clone(),
+            path_env: String::new(),
+            shim_path: repo.join("scripts/patmat"),
+            repo_root: repo,
+            binary_path: None,
+            binary_override: None,
+            herdr_config_path: home.join(".config/herdr/config.toml"),
+            herdr_app_home: home.join(".config/herdr-app"),
+            install_state_dir: state_dir.clone(),
+            patmat_config_dir: home.join(".config/patmat"),
+            patmat_state_dir: state_dir,
+            ignored_install_state_dir_env: None,
+            pinned_ref: None,
+            has_herdr: false,
+            has_hc: false,
+            herdr_app_cli: false,
+        }
+    }
+
+    #[test]
+    fn fix25_purge_plan_short_circuits_unsafe_state_dir_before_manifest_and_work_provider() {
+        let dir = TempDir::new().unwrap();
+        let state_dir = dir.path().join("external-state");
+        fs::create_dir_all(&state_dir).unwrap();
+        // Place deliberately corrupted files in state_dir to prove NONE of them are read.
+        fs::write(
+            InstallManifest::manifest_path(&state_dir),
+            "{not-valid-manifest-json",
+        )
+        .unwrap();
+        fs::write(
+            QueueResumeGateStore::path_in(&state_dir),
+            "{not-valid-gate-json",
+        )
+        .unwrap();
+        fs::write(state_dir.join("state.sqlite3"), b"corrupt-sqlite-bytes").unwrap();
+
+        let env = make_isolated_plan_env(dir.path(), state_dir.clone());
+        let opts = UninstallPlanOptions {
+            purge_data: true,
+            continue_with_active_work: false,
+            enforce_active_work_pause: true,
+        };
+
+        for dry_run in [true, false] {
+            let exec_plan = plan_uninstall_with_provider_and_purge_state_dir_check(
+                &env,
+                dry_run,
+                &opts,
+                &PanicOnCallWorkProvider,
+                |p| {
+                    assert_eq!(p, state_dir.as_path());
+                    Err((
+                        "personal:daemon_lock",
+                        Some(p.to_path_buf()),
+                        "patmat state directory or ancestor is a symlink, junction, or reparse point; refusing `patmat uninstall --purge-data` fail-closed"
+                            .to_string(),
+                    ))
+                },
+            );
+
+            assert_eq!(exec_plan.plan.mode, "uninstall");
+            assert_eq!(exec_plan.plan.dry_run, dry_run);
+            assert!(exec_plan.plan.purge_data);
+            assert!(exec_plan.plan.has_blocking_errors());
+            assert_eq!(exec_plan.plan.exit_code(), 1);
+            assert!(exec_plan.plan.items.is_empty());
+            assert!(exec_plan.ops.is_empty());
+            assert!(exec_plan.existing_manifest.is_none());
+            assert!(exec_plan.plan.queue_resume_gate.is_none());
+            assert!(exec_plan.plan.uninstall_impact.is_none());
+            assert!(exec_plan.plan.left_in_place.is_empty());
+            assert!(
+                exec_plan.plan.parse_errors.is_empty(),
+                "corrupt install-manifest.json must NEVER be read when state_dir is unsafe: {:?}",
+                exec_plan.plan.parse_errors
+            );
+            assert!(
+                exec_plan.plan.incomplete_checks.is_empty(),
+                "corrupt queue-resume-gate.json / DB must NEVER be read when state_dir is unsafe: {:?}",
+                exec_plan.plan.incomplete_checks
+            );
+
+            assert_eq!(exec_plan.plan.conflicts.len(), 1);
+            let conflict = &exec_plan.plan.conflicts[0];
+            assert_eq!(conflict.severity, "error");
+            assert_eq!(conflict.component, "personal:daemon_lock");
+            assert_eq!(conflict.kind, "unsafe_state_directory");
+            assert_eq!(
+                conflict.path.as_deref(),
+                Some(state_dir.to_string_lossy().as_ref())
+            );
+            assert!(conflict.next_step.is_some());
+
+            let envelope = exec_plan.plan.to_json_envelope();
+            assert_eq!(envelope["ok"], false);
+            assert_eq!(envelope["error"]["code"], "install_failed");
+            assert_eq!(envelope["data"]["mode"], "uninstall");
+            assert_eq!(envelope["data"]["purge_data"], true);
+            assert_eq!(envelope["data"]["items"], json!([]));
+            assert_eq!(envelope["data"]["parse_errors"], json!([]));
+            assert_eq!(
+                envelope["data"]["conflicts"][0]["component"],
+                "personal:daemon_lock"
+            );
+            assert_eq!(
+                envelope["data"]["conflicts"][0]["kind"],
+                "unsafe_state_directory"
+            );
+            assert!(envelope["data"].get("uninstall_impact").is_none());
+            assert!(envelope["data"].get("queue_resume_gate").is_none());
+            assert!(envelope["data"].get("left_in_place").is_none());
+
+            let preview = exec_plan.plan.render_preview_text();
+            assert!(preview.contains("personal:daemon_lock/unsafe_state_directory"));
+            assert!(!preview.contains("Left in place:"));
+            assert!(!preview.contains("unlink"));
+        }
+
+        // Non-purge uninstall (`purge_data = false`) MUST NOT invoke the Windows purge state_dir check.
+        let non_purge_opts = UninstallPlanOptions {
+            purge_data: false,
+            continue_with_active_work: true,
+            enforce_active_work_pause: false,
+        };
+        let non_purge = plan_uninstall_with_provider_and_purge_state_dir_check(
+            &env,
+            true,
+            &non_purge_opts,
+            &DefaultUninstallWorkImpactProvider,
+            |_| panic!("Windows purge state_dir check must NOT run when purge_data=false"),
+        );
+        assert!(
+            !non_purge
+                .plan
+                .conflicts
+                .iter()
+                .any(|c| c.kind == "unsafe_state_directory")
+        );
+    }
+
+    #[test]
+    fn fix25_windows_unsafe_state_dir_guidance_never_promises_symlink_unlink() {
+        let dir = TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        fs::create_dir_all(state_dir.join("credentials")).unwrap();
+        fs::write(
+            state_dir.join("credentials").join("claude-desktop.token"),
+            "stub",
+        )
+        .unwrap();
+        let env = make_isolated_plan_env(dir.path(), state_dir.clone());
+
+        // 1. Non-purge guidance with pairing candidates under WindowsRefuseUnsafe.
+        let inv_candidates = inspect_personal_data_for_uninstall_with_policy(
+            &env,
+            StateDirPurgePolicy::WindowsRefuseUnsafe,
+        );
+        let p_cand = inv_candidates
+            .entries
+            .iter()
+            .find(|e| e.category == "active_management_pairings")
+            .unwrap();
+        let next_cand = p_cand.next_step.as_deref().unwrap_or_default();
+        assert!(
+            !next_cand.contains("only unlinks")
+                && !next_cand.contains("unlinks the state directory symlink"),
+            "Windows unsafe state_dir guidance must NOT promise symlink-only unlink: {next_cand}"
+        );
+        assert!(
+            next_cand.contains("refuses") && next_cand.contains("fail-closed"),
+            "Windows unsafe state_dir guidance should explain fail-closed refusal: {next_cand}"
+        );
+
+        // 2. Non-purge guidance when DB is unavailable and no pairing candidates found.
+        let state_db_err = dir.path().join("state-db-err");
+        fs::create_dir_all(&state_db_err).unwrap();
+        fs::write(state_db_err.join("state.sqlite3"), b"not-a-sqlite-db").unwrap();
+        let env_db_err = make_isolated_plan_env(dir.path(), state_db_err);
+        let inv_unavail = inspect_personal_data_for_uninstall_with_policy(
+            &env_db_err,
+            StateDirPurgePolicy::WindowsRefuseUnsafe,
+        );
+        let p_unavail = inv_unavail
+            .entries
+            .iter()
+            .find(|e| e.category == "active_management_pairings")
+            .unwrap();
+        let next_unavail = p_unavail.next_step.as_deref().unwrap_or_default();
+        assert!(
+            !next_unavail.contains("only unlinks")
+                && !next_unavail.contains("unlinks the state directory symlink")
+                && !next_unavail.contains("or run `patmat uninstall --purge-data`"),
+            "Windows unsafe state_dir unavailable guidance must NOT promise unlink or direct purge: {next_unavail}"
+        );
+        assert!(
+            next_unavail.contains("refuses") && next_unavail.contains("regular trusted directory"),
+            "Windows unsafe state_dir unavailable guidance must instruct restoring regular dir: {next_unavail}"
+        );
+
+        // 3. `build_purged_left_in_place_with_policy` under WindowsRefuseUnsafe across all completeness modes.
+        for (pairings, comp) in [
+            (
+                vec!["claude-desktop".to_string()],
+                SnapshotCompleteness::Complete,
+            ),
+            (
+                vec!["wal-app".to_string()],
+                SnapshotCompleteness::MainDatabaseOnly,
+            ),
+            (vec![], SnapshotCompleteness::Unavailable),
+        ] {
+            let entries = build_purged_left_in_place_with_policy(
+                &env,
+                &pairings,
+                comp,
+                StateDirPurgePolicy::WindowsRefuseUnsafe,
+            );
+            let d = entries
+                .iter()
+                .find(|e| e.category == "desktop_app_configs")
+                .expect("expected desktop_app_configs entry");
+            assert!(
+                !d.summary
+                    .contains("only the state directory symlink is unlinked")
+                    && !d.summary.contains("will be purged"),
+                "WindowsRefuseUnsafe left_in_place must NOT promise unlink or purge: {}",
+                d.summary
+            );
+            assert!(
+                d.summary.contains("refused fail-closed on Windows")
+                    && d.summary
+                        .contains("both the link and external target are preserved"),
+                "WindowsRefuseUnsafe left_in_place must state fail-closed preservation: {}",
+                d.summary
+            );
+            let next = d.next_step.as_deref().unwrap_or_default();
+            assert!(
+                next.contains("regular trusted directories") && next.contains("patmat-manage"),
+                "WindowsRefuseUnsafe next_step must guide recovery + desktop MCP cleanup: {next}"
+            );
+        }
+
+        // 4. UnixSymlinkUnlink keeps the Unix dotfiles symlink-unlink wording intact.
+        let unix_entries = build_purged_left_in_place_with_policy(
+            &env,
+            &["claude-desktop".to_string()],
+            SnapshotCompleteness::Complete,
+            StateDirPurgePolicy::UnixSymlinkUnlink,
+        );
+        let d_unix = unix_entries
+            .iter()
+            .find(|e| e.category == "desktop_app_configs")
+            .unwrap();
+        assert!(
+            d_unix
+                .summary
+                .contains("only the state directory symlink is unlinked")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fix25_windows_native_plan_rejects_unsafe_state_dir_and_allows_absent_or_normal() {
+        let dir = TempDir::new().unwrap();
+        let purge_opts = UninstallPlanOptions {
+            purge_data: true,
+            continue_with_active_work: false,
+            enforce_active_work_pause: true,
+        };
+
+        // 1. Real NTFS junction state_dir pointing to external target with corrupted install-manifest.json
+        //    MUST return blocked empty plan BEFORE reading manifest or invoking work_provider.
+        let ext_junc_target = dir.path().join("ext-junc-target");
+        fs::create_dir_all(&ext_junc_target).unwrap();
+        fs::write(
+            InstallManifest::manifest_path(&ext_junc_target),
+            "{corrupt-external-manifest",
+        )
+        .unwrap();
+        fs::write(ext_junc_target.join("SENTINEL.txt"), "keep-junc").unwrap();
+        let state_junc = dir.path().join("state-junc");
+        let mk_junc = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                state_junc.to_str().unwrap(),
+                ext_junc_target.to_str().unwrap(),
+            ])
+            .status()
+            .expect("invoke mklink /J");
+        assert!(mk_junc.success(), "mklink /J failed");
+
+        let env_junc = make_isolated_plan_env(dir.path(), state_junc.clone());
+        let plan_junc =
+            plan_uninstall_with_provider(&env_junc, true, &purge_opts, &PanicOnCallWorkProvider);
+        assert!(plan_junc.plan.has_blocking_errors());
+        assert!(plan_junc.plan.parse_errors.is_empty());
+        assert!(plan_junc.plan.items.is_empty());
+        assert!(plan_junc.ops.is_empty());
+        assert!(plan_junc.plan.uninstall_impact.is_none());
+        assert!(plan_junc.plan.queue_resume_gate.is_none());
+        assert!(plan_junc.plan.left_in_place.is_empty());
+        assert_eq!(
+            plan_junc.plan.conflicts[0].component,
+            "personal:daemon_lock"
+        );
+        assert_eq!(plan_junc.plan.conflicts[0].kind, "unsafe_state_directory");
+        assert_eq!(
+            fs::read_to_string(ext_junc_target.join("SENTINEL.txt")).unwrap(),
+            "keep-junc"
+        );
+
+        // 2. Dangling NTFS junction (target deleted) -> still rejected fail-closed.
+        fs::remove_dir_all(&ext_junc_target).unwrap();
+        let plan_dangling =
+            plan_uninstall_with_provider(&env_junc, true, &purge_opts, &PanicOnCallWorkProvider);
+        assert!(plan_dangling.plan.has_blocking_errors());
+        assert_eq!(
+            plan_dangling.plan.conflicts[0].kind,
+            "unsafe_state_directory"
+        );
+        let _ = fs::remove_dir(&state_junc);
+
+        // 3. Ancestor NTFS junction -> rejected fail-closed before reading nested manifest or work provider.
+        let ext_anc = dir.path().join("ext-anc");
+        fs::create_dir_all(ext_anc.join("state")).unwrap();
+        fs::write(
+            InstallManifest::manifest_path(&ext_anc.join("state")),
+            "{corrupt-ancestor-manifest",
+        )
+        .unwrap();
+        let anc_junc = dir.path().join("anc-junc");
+        let mk_anc = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                anc_junc.to_str().unwrap(),
+                ext_anc.to_str().unwrap(),
+            ])
+            .status()
+            .expect("invoke mklink /J for ancestor");
+        assert!(mk_anc.success(), "mklink /J for ancestor failed");
+        let env_anc = make_isolated_plan_env(dir.path(), anc_junc.join("state"));
+        let plan_anc =
+            plan_uninstall_with_provider(&env_anc, true, &purge_opts, &PanicOnCallWorkProvider);
+        assert!(plan_anc.plan.has_blocking_errors());
+        assert!(plan_anc.plan.parse_errors.is_empty());
+        assert_eq!(plan_anc.plan.conflicts[0].kind, "unsafe_state_directory");
+        let _ = fs::remove_dir(&anc_junc);
+
+        // 4. Non-existent state_dir -> allowed, zero files/locks created.
+        let missing_state = dir.path().join("missing").join("state");
+        let env_missing = make_isolated_plan_env(dir.path(), missing_state.clone());
+        let plan_missing = plan_uninstall_with_provider(
+            &env_missing,
+            true,
+            &purge_opts,
+            &DefaultUninstallWorkImpactProvider,
+        );
+        assert!(!plan_missing.plan.has_blocking_errors());
+        assert!(!missing_state.exists());
+        assert!(!missing_state.join("daemon.lock").exists());
+
+        // 5. Normal state_dir -> allowed and plans personal:state purge cleanly.
+        let normal_state = dir.path().join("normal-state");
+        fs::create_dir_all(&normal_state).unwrap();
+        let env_normal = make_isolated_plan_env(dir.path(), normal_state);
+        let plan_normal = plan_uninstall_with_provider(
+            &env_normal,
+            true,
+            &purge_opts,
+            &DefaultUninstallWorkImpactProvider,
+        );
+        assert!(!plan_normal.plan.has_blocking_errors());
+        assert!(
+            plan_normal
+                .plan
+                .items
+                .iter()
+                .any(|i| i.id == "personal:state" && i.action == "purge")
+        );
     }
 }

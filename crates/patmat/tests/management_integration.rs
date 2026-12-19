@@ -28,6 +28,8 @@
 
 #[path = "common/desktop.rs"]
 mod desktop_common;
+#[path = "common/relay_http.rs"]
+mod relay_http;
 
 use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -62,7 +64,13 @@ impl Sandbox {
         let root = TempDir::new().unwrap();
         let sock_dir = tempfile::Builder::new()
             .prefix("pmint11-")
-            .tempdir_in("/private/tmp")
+            .tempdir_in(if cfg!(target_os = "macos") {
+                std::path::PathBuf::from("/private/tmp")
+            } else if cfg!(unix) {
+                std::path::PathBuf::from("/tmp")
+            } else {
+                std::env::temp_dir()
+            })
             .unwrap();
         fs::set_permissions(sock_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -308,6 +316,16 @@ case "${1:-}" in
           rejected) printf '{"error":{"code":"pane_closed","message":"pane closed"}}\n' >&2; exit 1 ;;
           unknown) printf 'transport dropped after send\n' >&2; exit 1 ;;
         esac
+        ;;
+      read)
+        target=$1
+        if [ -f "$state/screen_${target}" ]; then
+          cat "$state/screen_${target}"
+        elif [ -f "$state/screen" ]; then
+          cat "$state/screen"
+        else
+          printf '\033[1m›\033[0m \033[2mAsk to do anything\033[0m\n  ? for shortcuts\n'
+        fi
         ;;
     esac
     ;;
@@ -1362,7 +1380,7 @@ fn auth_denials_grant_tampering_origin_mismatch_and_zero_ambient_escalation() {
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(names.len(), 15);
+        assert_eq!(names.len(), 16);
         assert!(!names.contains(&"list_agents".to_string()));
         assert!(!names.contains(&"ask_agent".to_string()));
         host_mcp.close_and_wait();
@@ -2469,13 +2487,15 @@ fn mf09_mf15_ask_agent_idempotent_replay_conflict_and_tx_c_store_failure() {
 
     // Case B: Host delivery returns an error (`rejected`), Tx C ALSO fails -> MUST NOT swallow
     // Tx C error; MUST return `store_failure` (exit 10) with `request_id` and `operation_id`.
+    // Target a separate unblocked peer (`herdr/beta/qa@w1:p3`) because Case A left an uncommitted
+    // `sending` claim at the head of `herdr/alpha/db@w1:p2`'s queue (#39 AC1 FIFO).
     fs::write(sb.mock_state.join("prompt_mode"), "rejected").unwrap();
     let tx_c_err_host = rpc2.call(
         "ask_agent",
         json!({
             "operation_id": "op_cccccccccccccccccccccccccccccccc",
             "auth": desktop_auth2,
-            "args": { "to": "herdr/alpha/db@w1:p2", "body": "tx c fail after host err" }
+            "args": { "to": "herdr/beta/qa@w1:p3", "body": "tx c fail after host err" }
         }),
     );
     let err_b = tx_c_err_host.error.unwrap().data.unwrap();
@@ -3818,7 +3838,7 @@ fn f9_manage_cli_ask_attaches_durable_data_on_exit_6_7_and_wait_ipc_drop() {
     let sb = Sandbox::new();
     sb.install_mock_herdr();
     sb.install_mock_hc();
-    let (sock_a, _sock_b) = sb.seed_multi_session_roster();
+    let (_sock_a, sock_b) = sb.seed_multi_session_roster();
     sb.set_auth_policy(json!({ "mode": "approve" }));
 
     // 1. Post-admission exit 6 (`delivery_failed` via `rejected` prompt_mode) -> attaches durable `"data"`.
@@ -3871,33 +3891,47 @@ fn f9_manage_cli_ask_attaches_durable_data_on_exit_6_7_and_wait_ipc_drop() {
         "post-admission exit 7 must attach matching durable RequestRecord in data: {unk_doc}"
     );
 
-    // 3. Pre-admission `blocked` (target agent_status == "blocked" before Tx A) -> exit 6 with NO `"data"`.
+    // 3. Pre-admission rejection (`target_not_found`, exit 5 with NO `"data"`) AND Phase 3 #39
+    //    `blocked` queueing (`delivery = queued`, `defer_reason = target_blocked`) on an unpaused
+    //    target (`herdr/beta/qa@w1:p3`, while `herdr/alpha/db@w1:p2` stays paused from step 2).
     fs::write(sb.mock_state.join("prompt_mode"), "ok").unwrap();
+    let pre_err_out = sb.run_with_stdin(
+        &["manage", "ask", "nonexistent-target-f9", "--json"],
+        &[],
+        "pre-admission missing target body",
+    );
+    assert_eq!(pre_err_out.status.code(), Some(5));
+    let pre_err_doc: Value = serde_json::from_slice(&pre_err_out.stdout).unwrap();
+    assert_eq!(pre_err_doc["ok"], false);
+    assert_eq!(pre_err_doc["error"]["code"], "target_not_found");
+    assert!(
+        pre_err_doc.get("data").is_none(),
+        "pre-admission rejection MUST NOT fabricate data: {pre_err_doc}"
+    );
+
     let session_agents_path = sb.mock_state.join("session_agents.json");
     let orig_agents = fs::read_to_string(&session_agents_path).unwrap();
     let mut blocked_agents: Value = serde_json::from_str(&orig_agents).unwrap();
-    blocked_agents[&sock_a]["result"]["agents"][1]["agent_status"] = json!("blocked");
+    blocked_agents[&sock_b]["result"]["agents"][1]["agent_status"] = json!("blocked");
     fs::write(
         &session_agents_path,
         serde_json::to_string_pretty(&blocked_agents).unwrap(),
     )
     .unwrap();
     let pre_blk_out = sb.run_with_stdin(
-        &["manage", "ask", "herdr/alpha/db@w1:p2", "--json"],
+        &["manage", "ask", "herdr/beta/qa@w1:p3", "--json"],
         &[],
-        "pre-admission blocked body",
+        "blocked queued body",
     );
     fs::write(&session_agents_path, &orig_agents).unwrap();
-    assert_eq!(pre_blk_out.status.code(), Some(6));
+    assert_eq!(pre_blk_out.status.code(), Some(0));
     let pre_blk_doc: Value = serde_json::from_slice(&pre_blk_out.stdout).unwrap();
-    assert_eq!(pre_blk_doc["ok"], false);
-    assert_eq!(pre_blk_doc["error"]["code"], "blocked");
-    assert!(
-        pre_blk_doc.get("data").is_none(),
-        "pre-admission blocked MUST NOT fabricate data: {pre_blk_doc}"
-    );
+    assert_eq!(pre_blk_doc["ok"], true);
+    assert_eq!(pre_blk_doc["data"]["delivery"], "queued");
+    assert_eq!(pre_blk_doc["data"]["defer_reason"], "target_blocked");
 
     // 4. `--wait` IPC drop (daemon stops while waiting) -> attaches durable `"data"` + enriched error!
+    //    Use unpaused `herdr/beta/db@w1:p2` (`herdr/alpha/db@w1:p2` is paused from step 2 `delivery_unknown`).
     let deliveries_before = sb.deliveries().len();
     let wait_handle = {
         let bin = sb.patmat_bin();
@@ -3911,7 +3945,7 @@ fn f9_manage_cli_ask_attaches_durable_data_on_exit_6_7_and_wait_ipc_drop() {
                 .args([
                     "manage",
                     "ask",
-                    "herdr/alpha/db@w1:p2",
+                    "herdr/beta/db@w1:p2",
                     "--wait",
                     "10",
                     "--json",
@@ -3938,12 +3972,20 @@ fn f9_manage_cli_ask_attaches_durable_data_on_exit_6_7_and_wait_ipc_drop() {
         })
     };
 
+    let _ = deliveries_before;
     let deadline = Instant::now() + Duration::from_secs(5);
-    while sb.deliveries().len() <= deliveries_before && Instant::now() < deadline {
+    let saw_wait_drop_delivery = || {
+        sb.deliveries().iter().any(|d| {
+            d["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("F9_MANAGE_WAIT_DROP_BODY"))
+        })
+    };
+    while !saw_wait_drop_delivery() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
     }
     assert!(
-        sb.deliveries().len() > deliveries_before,
+        saw_wait_drop_delivery(),
         "manage ask did not deliver before stopping daemon"
     );
     thread::sleep(Duration::from_millis(120));
@@ -4211,5 +4253,4545 @@ fn s1_credentials_dir_symlink_revoke_refusal_and_0644_recovery_regressions() {
         cred_path.exists(),
         "second restart must continue retaining 0644 .token"
     );
+    sb.stop_daemon();
+}
+
+// ===========================================================================
+// Phase 3 Issue #35 (`[32] 跨 session 发现、重连与管理授权`) End-to-End Integration Tests
+// ===========================================================================
+
+fn install_phase3_mock_herdr(sb: &Sandbox) {
+    let script = r#"#!/usr/bin/env bash
+set -euo pipefail
+state=${MOCK_STATE:?}
+printf '%s\n' "$*" >>"$state/herdr.log"
+printf 'HERDR_ENV=%s|HERDR_PANE_ID=%s|HC_TERMINAL_ID=%s|CODEX_THREAD_ID=%s|CLAUDECODE=%s|PATMAT_MANAGE=%s\n' \
+  "${HERDR_ENV:-}" "${HERDR_PANE_ID:-}" "${HC_TERMINAL_ID:-}" "${CODEX_THREAD_ID:-}" "${CLAUDECODE:-}" "${PATMAT_MANAGE:-}" \
+  >>"$state/herdr_env.log"
+sock="${HERDR_SOCKET_PATH:-default}"
+if [ -f "$state/fail_socket" ]; then
+  fail_sock=$(cat "$state/fail_socket")
+  if [ "$sock" = "$fail_sock" ] && [ "${1:-}" = "agent" ]; then
+    printf '{"error":{"code":"connection_refused","message":"session %s temporarily unreachable"}}\n' "$sock" >&2
+    exit 1
+  fi
+fi
+agents_file="$state/agents.json"
+if [ -f "$state/session_agents.json" ]; then
+  if jq -e --arg s "$sock" 'has($s)' "$state/session_agents.json" >/dev/null 2>&1; then
+    agents_file="$state/tmp_agents_$$.json"
+    jq -c --arg s "$sock" '.[$s]' "$state/session_agents.json" >"$agents_file"
+    trap 'rm -f "$agents_file"' EXIT
+  fi
+fi
+case "${1:-}" in
+  session)
+    if [ "${2:-}" = list ]; then
+      if [ -f "$state/sessions_non_authoritative" ]; then
+        exit 0
+      fi
+      if [ -f "$state/sessions.json" ]; then
+        cat "$state/sessions.json"
+      fi
+    fi
+    ;;
+  agent)
+    sub=${2:-}; shift 2
+    case "$sub" in
+      list)
+        cat "$agents_file"
+        ;;
+      get)
+        target=$1
+        out=$(jq -c --arg t "$target" '[.result.agents[] | select(.pane_id == $t or .name == $t)][0] // empty | {result:{agent:.}}' "$agents_file")
+        if [ -z "$out" ]; then
+          printf '{"error":{"code":"not_found","message":"no agent %s"}}\n' "$target" >&2
+          exit 1
+        fi
+        printf '%s\n' "$out"
+        ;;
+      read)
+        target=$1
+        if [ -f "$state/screen_${target}" ]; then
+          cat "$state/screen_${target}"
+        elif [ -f "$state/screen" ]; then
+          cat "$state/screen"
+        else
+          printf '\033[1m›\033[0m \033[2mAsk to do anything\033[0m\n  ? for shortcuts\n'
+        fi
+        ;;
+      prompt)
+        target=$1 text=$2
+        mode=$(cat "$state/prompt_mode" 2>/dev/null || echo ok)
+        if [ "$mode" != blocked ] && [ "$mode" != rejected ]; then
+          jq -cn --arg s "$sock" --arg p "$target" --arg t "$text" '{host:"herdr", socket:$s, pane:$p, text:$t}' >>"$state/deliveries"
+        fi
+        case "$mode" in
+          ok) printf '{"result":{"ok":true}}\n' ;;
+          blocked) printf '{"error":{"code":"agent_blocked","message":"blocked"}}\n' >&2; exit 1 ;;
+          rejected) printf '{"error":{"code":"pane_closed","message":"pane closed"}}\n' >&2; exit 1 ;;
+          unknown) printf 'transport dropped after send\n' >&2; exit 1 ;;
+        esac
+        ;;
+    esac
+    ;;
+esac
+"#;
+    write_exec(&sb.bin_dir.join("herdr"), script);
+}
+
+fn seed_spawn_relation_in_store(
+    state_dir: &Path,
+    session_id: &str,
+    parent_instance_id: &str,
+    child_instance_id: &str,
+    now_ms: i64,
+) {
+    let store = patmat_store::Store::open(state_dir, now_ms).expect("open store");
+    let op_id = format!(
+        "op_seed_{}",
+        &child_instance_id[2..child_instance_id.len().min(18)]
+    );
+    store
+        .connection()
+        .execute(
+            "INSERT INTO operations(operation_id, principal_id, method, args_sha256, state, request_id, outcome_json, created_at, updated_at) \
+             VALUES(?1, ?2, 'spawn', '00', 'completed', NULL, NULL, ?3, ?3)",
+            (op_id.as_str(), parent_instance_id, now_ms),
+        )
+        .expect("insert seed spawn operation");
+    store
+        .connection()
+        .execute(
+            "INSERT INTO spawn_relations(child_instance_id, parent_instance_id, session_id, operation_id, created_tab_id, created_at, ended_at) \
+             VALUES(?1, ?2, ?3, ?4, NULL, ?5, NULL)",
+            (
+                child_instance_id,
+                parent_instance_id,
+                session_id,
+                op_id.as_str(),
+                now_ms,
+            ),
+        )
+        .expect("insert seed spawn_relations row");
+}
+
+fn set_test_clock(state_dir: &Path, now_ms: i64) {
+    fs::write(state_dir.join("test_clock_ms.txt"), now_ms.to_string()).unwrap();
+}
+
+/// Real macOS PTY shell driver for testing kernel-verified CLI session binding (AC3).
+struct PtyPair {
+    master_fd: libc::c_int,
+    slave_fd: libc::c_int,
+    tty_name: String,
+}
+
+impl PtyPair {
+    fn open() -> Self {
+        let mut master: libc::c_int = -1;
+        let mut slave: libc::c_int = -1;
+        let rc = unsafe {
+            libc::openpty(
+                &raw mut master,
+                &raw mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0, "openpty failed: {}", std::io::Error::last_os_error());
+
+        // Disable echo so written shell commands do not pollute the PTY master stream.
+        unsafe {
+            let mut term: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(slave, &raw mut term) == 0 {
+                term.c_lflag &= !libc::ECHO;
+                let _ = libc::tcsetattr(slave, libc::TCSANOW, &raw const term);
+            }
+            let _ = libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
+            let _ = libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+
+        let tty_name = unsafe {
+            let ptr = libc::ttyname(slave);
+            assert!(!ptr.is_null(), "ttyname(slave) returned null");
+            std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned()
+        };
+
+        PtyPair {
+            master_fd: master,
+            slave_fd: slave,
+            tty_name,
+        }
+    }
+
+    fn spawn_shell(&self, sb: &Sandbox, extra_envs: &[(&str, &str)]) -> PtyShell {
+        let c_tty = std::ffi::CString::new(self.tty_name.as_str()).unwrap();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.env_clear();
+        cmd.env("PATH", sb.path_env());
+        cmd.env("HOME", &sb.home_dir);
+        cmd.env("MOCK_STATE", &sb.mock_state);
+        cmd.env("PATMAT_TEST_MODE", "1");
+        cmd.env("PATMAT_STATE_DIR", &sb.state_dir);
+        cmd.env("PATMAT_SOCKET", &sb.socket_path);
+        cmd.env("PATMAT_BIN", sb.patmat_bin());
+        for &(k, v) in extra_envs {
+            cmd.env(k, v);
+        }
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let fd = libc::open(c_tty.as_ptr(), libc::O_RDWR);
+                if fd < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::ioctl(fd, libc::TIOCSCTTY as libc::c_ulong, 1 as libc::c_int) < 0 {
+                    let err = std::io::Error::last_os_error();
+                    libc::close(fd);
+                    return Err(err);
+                }
+                if libc::dup2(fd, 0) < 0 || libc::dup2(fd, 1) < 0 || libc::dup2(fd, 2) < 0 {
+                    let err = std::io::Error::last_os_error();
+                    libc::close(fd);
+                    return Err(err);
+                }
+                if fd > 2 {
+                    libc::close(fd);
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.spawn().expect("spawn /bin/sh on PTY");
+        let seq_dir = tempfile::Builder::new()
+            .prefix("pmpty-")
+            .tempdir_in(if cfg!(target_os = "macos") {
+                std::path::PathBuf::from("/private/tmp")
+            } else if cfg!(unix) {
+                std::path::PathBuf::from("/tmp")
+            } else {
+                std::env::temp_dir()
+            })
+            .unwrap();
+        PtyShell {
+            master_fd: self.master_fd,
+            child,
+            seq_dir,
+            seq: 0,
+        }
+    }
+}
+
+impl Drop for PtyPair {
+    fn drop(&mut self) {
+        unsafe {
+            if self.slave_fd >= 0 {
+                libc::close(self.slave_fd);
+            }
+            if self.master_fd >= 0 {
+                libc::close(self.master_fd);
+            }
+        }
+    }
+}
+
+struct PtyShell {
+    master_fd: libc::c_int,
+    child: Child,
+    seq_dir: TempDir,
+    seq: u64,
+}
+
+impl PtyShell {
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn run_sh(&mut self, script: &str) -> (i32, String, String) {
+        self.seq += 1;
+        let cmd_file = self.seq_dir.path().join(format!("c{}.sh", self.seq));
+        let out_file = self.seq_dir.path().join(format!("o{}.txt", self.seq));
+        let err_file = self.seq_dir.path().join(format!("e{}.txt", self.seq));
+        let rc_file = self.seq_dir.path().join(format!("r{}.txt", self.seq));
+        let done_file = self.seq_dir.path().join(format!("d{}.flag", self.seq));
+        let body = format!(
+            "{script} >'{}' 2>'{}'\nprintf '%d' \"$?\" >'{}'\n: >'{}'\n",
+            out_file.display(),
+            err_file.display(),
+            rc_file.display(),
+            done_file.display(),
+        );
+        fs::write(&cmd_file, body).unwrap();
+        // Keep the line sent over the canonical PTY strictly short (< 64 bytes, well under
+        // macOS MAX_CANON) while sourcing directly in the shell so `ppid` stays `self.pid()`.
+        let line = format!(". '{}'\n", cmd_file.display());
+        let bytes = line.as_bytes();
+        let mut written = 0;
+        while written < bytes.len() {
+            let n = unsafe {
+                libc::write(
+                    self.master_fd,
+                    bytes[written..].as_ptr().cast::<libc::c_void>(),
+                    bytes.len() - written,
+                )
+            };
+            assert!(n > 0, "write to PTY master failed");
+            written += n as usize;
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done_file.exists() {
+            // Drain PTY master non-blockingly so output buffers never stall.
+            let mut pfd = libc::pollfd {
+                fd: self.master_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&raw mut pfd, 1, 20) };
+            if ready > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                let mut trash = [0u8; 1024];
+                let _ = unsafe {
+                    libc::read(
+                        self.master_fd,
+                        trash.as_mut_ptr().cast::<libc::c_void>(),
+                        trash.len(),
+                    )
+                };
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for PTY command: {script}"
+            );
+        }
+
+        let rc = fs::read_to_string(&rc_file)
+            .unwrap_or_default()
+            .trim()
+            .parse::<i32>()
+            .unwrap_or(-1);
+        let stdout = fs::read_to_string(&out_file).unwrap_or_default();
+        let stderr = fs::read_to_string(&err_file).unwrap_or_default();
+        (rc, stdout, stderr)
+    }
+
+    fn drain_master(&self) {
+        let mut pfd = libc::pollfd {
+            fd: self.master_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&raw mut pfd, 1, 20) };
+        if ready > 0 && (pfd.revents & libc::POLLIN) != 0 {
+            let mut trash = [0u8; 4096];
+            let _ = unsafe {
+                libc::read(
+                    self.master_fd,
+                    trash.as_mut_ptr().cast::<libc::c_void>(),
+                    trash.len(),
+                )
+            };
+        }
+    }
+
+    fn exit_and_wait(mut self) {
+        let cmd = b"exit 0\n";
+        let _ = unsafe {
+            libc::write(
+                self.master_fd,
+                cmd.as_ptr().cast::<libc::c_void>(),
+                cmd.len(),
+            )
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            self.drain_master();
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+        }
+        unsafe {
+            let _ = libc::tcflush(self.master_fd, libc::TCIOFLUSH);
+        }
+        let _ = self.child.kill();
+        for _ in 0..50 {
+            self.drain_master();
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+        }
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for PtyShell {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::tcflush(self.master_fd, libc::TCIOFLUSH);
+        }
+        let _ = self.child.kill();
+        for _ in 0..25 {
+            self.drain_master();
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+        }
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn phase3_issue35_ac1_cross_session_discovery_reconnect_outage_and_peer_isolation() {
+    let sb = Sandbox::new();
+    install_phase3_mock_herdr(&sb);
+    sb.install_mock_hc();
+    sb.set_auth_policy(json!({ "mode": "approve" }));
+
+    let sock_alpha = sb.mock_state.join("alpha.sock");
+    let sock_beta = sb.mock_state.join("beta.sock");
+    fs::write(&sock_alpha, "").unwrap();
+    fs::write(&sock_beta, "").unwrap();
+    let sock_a = sock_alpha.to_string_lossy().into_owned();
+    let sock_b = sock_beta.to_string_lossy().into_owned();
+
+    let now_clock: i64 = 2_000_000_000;
+    set_test_clock(&sb.state_dir, now_clock);
+
+    fs::write(
+        sb.mock_state.join("sessions.json"),
+        serde_json::to_string(&json!({
+            "sessions": [
+                { "name": "alpha", "socket_path": sock_a, "running": true, "generation": "gen-alpha-1" },
+                { "name": "beta", "socket_path": sock_b, "running": true, "generation": "gen-beta-1" }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    fs::write(
+        sb.mock_state.join("session_agents.json"),
+        serde_json::to_string(&json!({
+            sock_a.clone(): {
+                "result": {
+                    "agents": [
+                        {
+                            "pane_id": "w1:p1", "name": "web", "agent": "claude",
+                            "agent_status": "idle", "cwd": "/tmp/alpha-web", "tab_id": "t1",
+                            "state_change_seq": 1, "agent_session": { "value": "alpha-web-1" },
+                            "tokens": { "name": "web", "short": "前端", "role": "Alpha Web", "doing": "orchestrating" }
+                        },
+                        {
+                            "pane_id": "w1:p2", "name": "db", "agent": "codex",
+                            "agent_status": "idle", "cwd": "/tmp/alpha-db", "tab_id": "t2",
+                            "state_change_seq": 1, "agent_session": { "value": "alpha-db-1" },
+                            "tokens": { "name": "db", "short": "数据库", "role": "Alpha DB", "doing": "schema" }
+                        },
+                        {
+                            "pane_id": "w1:p4", "name": "worker", "agent": "codex",
+                            "agent_status": "working", "cwd": "/tmp/alpha-worker", "tab_id": "t4",
+                            "state_change_seq": 1, "agent_session": { "value": "alpha-worker-1" },
+                            "tokens": { "name": "worker", "short": "子工", "role": "Sub Worker", "doing": "indexing" }
+                        }
+                    ]
+                }
+            },
+            sock_b.clone(): {
+                "result": {
+                    "agents": [
+                        {
+                            "pane_id": "w1:p2", "name": "db", "agent": "codex",
+                            "agent_status": "idle", "cwd": "/tmp/beta-db", "tab_id": "t2",
+                            "state_change_seq": 1, "agent_session": { "value": "beta-db-1" },
+                            "tokens": { "name": "db", "short": "数据库", "role": "Beta DB", "doing": "perf" }
+                        },
+                        {
+                            "pane_id": "w1:p3", "name": "qa", "agent": "claude",
+                            "agent_status": "idle", "cwd": "/tmp/beta-qa", "tab_id": "t3",
+                            "state_change_seq": 1, "agent_session": { "value": "beta-qa-1" },
+                            "tokens": { "name": "qa", "short": "测试", "role": "Beta QA", "doing": "regression" }
+                        },
+                        {
+                            "pane_id": "w1:p5", "name": "gone", "agent": "claude",
+                            "agent_status": "idle", "cwd": "/tmp/beta-gone", "tab_id": "t5",
+                            "state_change_seq": 1, "agent_session": { "value": "beta-gone-1" },
+                            "tokens": { "name": "gone", "short": "临时", "role": "Ephemeral", "doing": "cleanup" }
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let hc_doing_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    fs::write(
+        sb.mock_state.join("terminals.json"),
+        serde_json::to_string(&json!({
+            "result": {
+                "terminals": [
+                    {
+                        "address": "t1",
+                        "state": "live",
+                        "reported": true,
+                        "cwd": "/tmp/hc-ops",
+                        "created_ms": 1797118200000_u64,
+                        "terminal_id": "hc-term-ops-1",
+                        "foreground": { "name": "claude", "pid": 4001 },
+                        "program": { "name": "claude", "pid": 4001 },
+                        "status": { "app": "claude", "state": "idle" },
+                        "labels": {
+                            "patmat.name": "ops",
+                            "patmat.short": "运维",
+                            "patmat.role": "Infra",
+                            "patmat.doing": "oncall",
+                            "patmat.doing_at": hc_doing_at.to_string()
+                        }
+                    }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 0. Item 85: Start daemon directly with polluted terminal/agent/management env vars and verify
+    //    `run_foreground` scrubs them before spawning any host probes.
+    let mut daemon_cmd = sb.cmd(&["daemon", "run"]);
+    daemon_cmd
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w9:p9")
+        .env("HERDR_SOCKET_PATH", "/nonexistent/polluted.sock")
+        .env("HC_TERMINAL_ID", "polluted-hc-terminal")
+        .env("CODEX_THREAD_ID", "polluted-codex-thread")
+        .env("CLAUDECODE", "1")
+        .env("PATMAT_MANAGE", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut daemon_child = daemon_cmd.spawn().expect("spawn foreground daemon");
+    let sock_deadline = Instant::now() + Duration::from_secs(5);
+    while !sb.socket_path.exists() && Instant::now() < sock_deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(sb.socket_path.exists(), "daemon failed to bind socket");
+
+    // 1. Initial discovery across 2 herdr sessions + hc/app.
+    let who1_out = sb.run_no_stdin(&["manage", "who", "--json"], &[]);
+    assert!(
+        who1_out.status.success(),
+        "initial manage who failed: {}",
+        String::from_utf8_lossy(&who1_out.stderr)
+    );
+    let who1: Value = serde_json::from_slice(&who1_out.stdout).unwrap();
+    assert_eq!(who1["data"]["discovery_complete"], true);
+    assert_eq!(who1["data"]["unavailable_sessions"], json!([]));
+
+    // Confirm daemon scrubbed all inherited terminal identity env vars before invoking `herdr`.
+    let env_log = fs::read_to_string(sb.mock_state.join("herdr_env.log")).unwrap_or_default();
+    assert!(!env_log.is_empty(), "expected herdr invocations logged");
+    for line in env_log.lines() {
+        assert_eq!(
+            line,
+            "HERDR_ENV=|HERDR_PANE_ID=|HC_TERMINAL_ID=|CODEX_THREAD_ID=|CLAUDECODE=|PATMAT_MANAGE=",
+            "daemon leaked inherited env var into host subprocess: {line}"
+        );
+    }
+
+    let agents1 = who1["data"]["agents"].as_array().unwrap();
+    let find_agent = |arr: &[Value], addr: &str| -> Value {
+        arr.iter()
+            .find(|a| a["address"] == addr)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing agent {addr} in {arr:?}"))
+    };
+    let alpha_web = find_agent(agents1, "herdr/alpha/web@w1:p1");
+    let alpha_db = find_agent(agents1, "herdr/alpha/db@w1:p2");
+    let alpha_worker = find_agent(agents1, "herdr/alpha/worker@w1:p4");
+    let beta_db = find_agent(agents1, "herdr/beta/db@w1:p2");
+    let beta_qa = find_agent(agents1, "herdr/beta/qa@w1:p3");
+    let hc_ops = find_agent(agents1, "hc/app/ops@t1");
+
+    let alpha_session_id = alpha_web["session_id"].as_str().unwrap().to_string();
+    let alpha_web_id = alpha_web["instance_id"].as_str().unwrap().to_string();
+    let alpha_db_id = alpha_db["instance_id"].as_str().unwrap().to_string();
+    let alpha_worker_id = alpha_worker["instance_id"].as_str().unwrap().to_string();
+    let beta_db_id = beta_db["instance_id"].as_str().unwrap().to_string();
+    let beta_qa_id = beta_qa["instance_id"].as_str().unwrap().to_string();
+    let beta_session_id = beta_db["session_id"].as_str().unwrap().to_string();
+    assert_ne!(alpha_db_id, beta_db_id);
+    assert_eq!(hc_ops["role"], "Infra");
+    assert_eq!(hc_ops["current_task"], "oncall");
+    assert_eq!(hc_ops["reachability"], "live");
+
+    // Seed parent-child spawn relation (`web` -> `worker`) and dispatch a real parent `patmat ask`
+    // so `managed_turns` (`turn=1, state=active`) + `asks` populate cleanly through the daemon.
+    seed_spawn_relation_in_store(
+        &sb.state_dir,
+        &alpha_session_id,
+        &alpha_web_id,
+        &alpha_worker_id,
+        now_clock,
+    );
+    let parent_ask = sb.run_with_stdin(
+        &["ask", "worker", "-s", "Build search index", "--json"],
+        &[
+            ("HERDR_ENV", "1"),
+            ("HERDR_PANE_ID", "w1:p1"),
+            ("HERDR_SOCKET_PATH", sock_a.as_str()),
+        ],
+        "Index all docs in alpha workspace.",
+    );
+    assert!(
+        parent_ask.status.success(),
+        "parent ask to sub-agent failed: {}",
+        String::from_utf8_lossy(&parent_ask.stderr)
+    );
+    let parent_ask_doc: Value = serde_json::from_slice(&parent_ask.stdout).unwrap();
+    let worker_ask_id = parent_ask_doc["data"]["id"].as_str().unwrap().to_string();
+
+    // Advance clock +30s and re-run `manage who --json`: verify per-session grouping, parent-child,
+    // role, current_task, turn, turn_state, elapsed_ms, and unique addresses.
+    set_test_clock(&sb.state_dir, now_clock + 30_000);
+    let who2_out = sb.run_no_stdin(&["manage", "who", "--json"], &[]);
+    assert!(who2_out.status.success());
+    let who2: Value = serde_json::from_slice(&who2_out.stdout).unwrap();
+    let sessions2 = who2["data"]["sessions"].as_array().unwrap();
+    assert_eq!(sessions2.len(), 3, "expected 3 sessions: {sessions2:?}");
+    let alpha_sess = sessions2
+        .iter()
+        .find(|s| s["host"] == "herdr" && s["session_name"] == "alpha")
+        .unwrap();
+    assert_eq!(alpha_sess["status"], "live");
+    let alpha_agents = alpha_sess["agents"].as_array().unwrap();
+    let web_entry = find_agent(alpha_agents, "herdr/alpha/web@w1:p1");
+    let worker_entry = find_agent(alpha_agents, "herdr/alpha/worker@w1:p4");
+    assert_eq!(web_entry["agent_role"], "main");
+    assert!(
+        web_entry["child_instance_ids"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(alpha_worker_id))
+    );
+    assert_eq!(worker_entry["agent_role"], "sub_agent");
+    assert_eq!(worker_entry["parent_instance_id"], alpha_web_id);
+    assert_eq!(worker_entry["parent_pane_id"], "w1:p1");
+    assert_eq!(worker_entry["parent_address"], "herdr/alpha/web@w1:p1");
+    assert_eq!(worker_entry["role"], "Sub Worker");
+    assert_eq!(worker_entry["current_task"], "Build search index");
+    assert_eq!(worker_entry["ask_id"], worker_ask_id);
+    assert_eq!(worker_entry["turn"], 1);
+    assert_eq!(worker_entry["turn_state"], "active");
+    assert!(worker_entry["elapsed_ms"].as_i64().unwrap() >= 0);
+
+    // 2. Collision protection: unqualified `db@w1:p2` MUST fail `ambiguous_target` with 0 new
+    //    deliveries; qualified `herdr/beta/db@w1:p2` and `instance:<alpha_db_id>` deliver strictly
+    //    to the intended session.
+    let deliv_before = sb.deliveries().len();
+    let ambig = sb.run_with_stdin(&["manage", "ask", "db@w1:p2", "--json"], &[], "ping");
+    assert!(!ambig.status.success());
+    let ambig_doc: Value = serde_json::from_slice(&ambig.stdout).unwrap();
+    assert_eq!(ambig_doc["error"]["code"], "ambiguous_target");
+    assert_eq!(sb.deliveries().len(), deliv_before);
+
+    let to_beta = sb.run_with_stdin(
+        &["manage", "ask", "herdr/beta/db@w1:p2", "--json"],
+        &[],
+        "beta only",
+    );
+    assert!(to_beta.status.success());
+    assert_eq!(sb.deliveries().last().unwrap()["socket"], sock_b);
+
+    let to_alpha_inst = sb.run_with_stdin(
+        &[
+            "manage",
+            "ask",
+            &format!("instance:{alpha_db_id}"),
+            "--json",
+        ],
+        &[],
+        "alpha instance only",
+    );
+    assert!(to_alpha_inst.status.success());
+    assert_eq!(sb.deliveries().last().unwrap()["socket"], sock_a);
+
+    // 3. Same-session peer chat works, while cross-session ordinary peer `ask` is rejected.
+    let same_sess_peer = sb.run_with_stdin(
+        &["ask", "db", "--json"],
+        &[
+            ("HERDR_ENV", "1"),
+            ("HERDR_PANE_ID", "w1:p1"),
+            ("HERDR_SOCKET_PATH", sock_a.as_str()),
+        ],
+        "same session peer check",
+    );
+    assert!(same_sess_peer.status.success());
+    assert_eq!(sb.deliveries().last().unwrap()["socket"], sock_a);
+
+    for cross_target in ["qa", "ops"] {
+        let cross_peer = sb.run_with_stdin(
+            &["ask", cross_target, "--json"],
+            &[
+                ("HERDR_ENV", "1"),
+                ("HERDR_PANE_ID", "w1:p1"),
+                ("HERDR_SOCKET_PATH", sock_a.as_str()),
+            ],
+            "must not cross session",
+        );
+        assert!(
+            !cross_peer.status.success(),
+            "ordinary peer ask to {cross_target} must not cross sessions"
+        );
+        let doc: Value = serde_json::from_slice(&cross_peer.stdout).unwrap();
+        assert_eq!(doc["error"]["code"], "target_not_found");
+    }
+
+    // 4. Partial outage on `herdr/beta` ONLY: alpha and hc/app remain live, beta becomes
+    //    `unreachable` with preserved `last_known_agents`, and SQLite instances are NOT ended!
+    fs::write(sb.mock_state.join("fail_socket"), &sock_b).unwrap();
+    let outage_out = sb.run_no_stdin(&["manage", "who", "--json"], &[]);
+    assert!(outage_out.status.success());
+    let outage: Value = serde_json::from_slice(&outage_out.stdout).unwrap();
+    assert_eq!(outage["data"]["discovery_complete"], false);
+    assert_eq!(
+        outage["data"]["unavailable_sessions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        outage["data"]["unavailable_sessions"][0]["session_name"],
+        "beta"
+    );
+
+    let outage_sessions = outage["data"]["sessions"].as_array().unwrap();
+    let out_alpha = outage_sessions
+        .iter()
+        .find(|s| s["session_name"] == "alpha")
+        .unwrap();
+    let out_beta = outage_sessions
+        .iter()
+        .find(|s| s["session_name"] == "beta")
+        .unwrap();
+    let out_hc = outage_sessions.iter().find(|s| s["host"] == "hc").unwrap();
+    assert_eq!(out_alpha["status"], "live");
+    assert_eq!(out_alpha["agents"].as_array().unwrap().len(), 3);
+    assert_eq!(out_hc["status"], "live");
+    assert_eq!(out_hc["agents"].as_array().unwrap().len(), 1);
+    assert_eq!(out_beta["status"], "unreachable");
+    assert_eq!(out_beta["agents"].as_array().unwrap().len(), 0);
+    let last_known = out_beta["last_known_agents"].as_array().unwrap();
+    assert_eq!(last_known.len(), 3);
+    assert!(
+        last_known
+            .iter()
+            .all(|a| a["reachability"] == "unreachable")
+    );
+
+    // Verify directly in SQLite that none of beta's instances were marked ended during outage!
+    {
+        let store = patmat_store::Store::open_readonly(&sb.state_dir).unwrap();
+        let beta_insts = store.list_instances_in_session(&beta_session_id).unwrap();
+        assert_eq!(beta_insts.len(), 3);
+        assert!(
+            beta_insts.iter().all(|i| i.ended_at.is_none()),
+            "partial outage must NEVER mark unreachable session instances as ended: {beta_insts:?}"
+        );
+    }
+
+    // Asking an unreachable session target or instance returns `host_unavailable` (not exited!).
+    let ask_unreach_addr = sb.run_with_stdin(
+        &["manage", "ask", "herdr/beta/qa@w1:p3", "--json"],
+        &[],
+        "check unreachable",
+    );
+    assert!(!ask_unreach_addr.status.success());
+    let ask_unreach_doc: Value = serde_json::from_slice(&ask_unreach_addr.stdout).unwrap();
+    assert_eq!(ask_unreach_doc["error"]["code"], "host_unavailable");
+
+    let ask_unreach_inst = sb.run_with_stdin(
+        &["manage", "ask", &format!("instance:{beta_qa_id}"), "--json"],
+        &[],
+        "check unreachable instance",
+    );
+    assert!(!ask_unreach_inst.status.success());
+    let ask_unreach_inst_doc: Value = serde_json::from_slice(&ask_unreach_inst.stdout).unwrap();
+    assert_eq!(ask_unreach_inst_doc["error"]["code"], "host_unavailable");
+
+    // 5. Missed events while unreachable + Reconnect on `herdr/beta`:
+    //    - `db` renamed to `db-renamed` (SAME incarnation -> MUST keep same instance_id!)
+    //    - `qa` recreated on same pane with NEW incarnation (`beta-qa-2` -> MUST get new instance_id!)
+    //    - `gone` exited
+    //    - `newcomer` newly created
+    fs::write(
+        sb.mock_state.join("session_agents.json"),
+        serde_json::to_string(&json!({
+            sock_a.clone(): {
+                "result": {
+                    "agents": [
+                        {
+                            "pane_id": "w1:p1", "name": "web", "agent": "claude",
+                            "agent_status": "idle", "cwd": "/tmp/alpha-web", "tab_id": "t1",
+                            "state_change_seq": 1, "agent_session": { "value": "alpha-web-1" },
+                            "tokens": { "name": "web", "short": "前端", "role": "Alpha Web", "doing": "orchestrating" }
+                        },
+                        {
+                            "pane_id": "w1:p2", "name": "db", "agent": "codex",
+                            "agent_status": "idle", "cwd": "/tmp/alpha-db", "tab_id": "t2",
+                            "state_change_seq": 1, "agent_session": { "value": "alpha-db-1" },
+                            "tokens": { "name": "db", "short": "数据库", "role": "Alpha DB", "doing": "schema" }
+                        },
+                        {
+                            "pane_id": "w1:p4", "name": "worker", "agent": "codex",
+                            "agent_status": "working", "cwd": "/tmp/alpha-worker", "tab_id": "t4",
+                            "state_change_seq": 1, "agent_session": { "value": "alpha-worker-1" },
+                            "tokens": { "name": "worker", "short": "子工", "role": "Sub Worker", "doing": "indexing" }
+                        }
+                    ]
+                }
+            },
+            sock_b.clone(): {
+                "result": {
+                    "agents": [
+                        {
+                            "pane_id": "w1:p2", "name": "db-renamed", "agent": "codex",
+                            "agent_status": "idle", "cwd": "/tmp/beta-db", "tab_id": "t2",
+                            "state_change_seq": 2, "agent_session": { "value": "beta-db-1" },
+                            "tokens": { "name": "db-renamed", "short": "数据库", "role": "Beta DB", "doing": "perf" }
+                        },
+                        {
+                            "pane_id": "w1:p3", "name": "qa", "agent": "claude",
+                            "agent_status": "idle", "cwd": "/tmp/beta-qa", "tab_id": "t3",
+                            "state_change_seq": 2, "agent_session": { "value": "beta-qa-2" },
+                            "tokens": { "name": "qa", "short": "测试", "role": "Beta QA v2", "doing": "fresh" }
+                        },
+                        {
+                            "pane_id": "w1:p6", "name": "newcomer", "agent": "claude",
+                            "agent_status": "idle", "cwd": "/tmp/beta-new", "tab_id": "t6",
+                            "state_change_seq": 1, "agent_session": { "value": "beta-newcomer-1" },
+                            "tokens": { "name": "newcomer", "short": "新工", "role": "Newcomer", "doing": "boot" }
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::remove_file(sb.mock_state.join("fail_socket")).unwrap();
+
+    let reconn_out = sb.run_no_stdin(&["manage", "who", "--json"], &[]);
+    assert!(reconn_out.status.success());
+    let reconn: Value = serde_json::from_slice(&reconn_out.stdout).unwrap();
+    assert_eq!(reconn["data"]["discovery_complete"], true);
+    let reconn_beta = reconn["data"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["session_name"] == "beta")
+        .unwrap();
+    assert_eq!(reconn_beta["status"], "live");
+    let reconn_beta_live = reconn_beta["agents"].as_array().unwrap();
+    let db_renamed = find_agent(reconn_beta_live, "herdr/beta/db-renamed@w1:p2");
+    let qa_v2 = find_agent(reconn_beta_live, "herdr/beta/qa@w1:p3");
+    let newcomer = find_agent(reconn_beta_live, "herdr/beta/newcomer@w1:p6");
+    assert_eq!(
+        db_renamed["instance_id"].as_str().unwrap(),
+        beta_db_id,
+        "renamed surviving agent with same incarnation must keep same instance_id across reconnect"
+    );
+    assert_ne!(
+        qa_v2["instance_id"].as_str().unwrap(),
+        beta_qa_id,
+        "same-name reopened pane with new incarnation must receive a fresh instance_id"
+    );
+    assert!(newcomer["instance_id"].as_str().unwrap().starts_with("i_"));
+
+    let reconn_beta_exited = reconn_beta["exited_agents"].as_array().unwrap();
+    assert!(
+        reconn_beta_exited
+            .iter()
+            .any(|a| a["instance_id"] == beta_qa_id && a["reachability"] == "exited"),
+        "replaced qa incarnation must be reported as exited: {reconn_beta_exited:?}"
+    );
+    assert!(
+        reconn_beta_exited
+            .iter()
+            .any(|a| a["name"] == "gone" && a["reachability"] == "exited"),
+        "gone agent must be reported as exited: {reconn_beta_exited:?}"
+    );
+
+    // Asking the old exited qa instance returns `stale_instance` mentioning exited!
+    let ask_old_qa = sb.run_with_stdin(
+        &["manage", "ask", &format!("instance:{beta_qa_id}"), "--json"],
+        &[],
+        "old incarnation",
+    );
+    assert!(!ask_old_qa.status.success());
+    let ask_old_qa_doc: Value = serde_json::from_slice(&ask_old_qa.stdout).unwrap();
+    assert_eq!(ask_old_qa_doc["error"]["code"], "stale_instance");
+
+    // 6. Non-authoritative session listing (`undiscovered`) vs authoritative stop (`exited`).
+    fs::write(sb.mock_state.join("sessions_non_authoritative"), "1").unwrap();
+    let undisc_out = sb.run_no_stdin(&["manage", "who", "--json"], &[]);
+    assert!(undisc_out.status.success());
+    let undisc: Value = serde_json::from_slice(&undisc_out.stdout).unwrap();
+    let undisc_beta = undisc["data"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["session_name"] == "beta")
+        .unwrap();
+    assert_eq!(undisc_beta["status"], "undiscovered");
+    assert!(
+        undisc_beta["last_known_agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["reachability"] == "undiscovered")
+    );
+    fs::remove_file(sb.mock_state.join("sessions_non_authoritative")).unwrap();
+
+    // Now stop `beta` authoritatively (`running: false`): beta transitions to `exited` and its
+    // instances are ended, while alpha and hc/app remain `live`.
+    fs::write(
+        sb.mock_state.join("sessions.json"),
+        serde_json::to_string(&json!({
+            "sessions": [
+                { "name": "alpha", "socket_path": sock_a, "running": true, "generation": "gen-alpha-1" },
+                { "name": "beta", "socket_path": sock_b, "running": false, "generation": "gen-beta-1" }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let stopped_out = sb.run_no_stdin(&["manage", "who", "--json"], &[]);
+    assert!(stopped_out.status.success());
+    let stopped: Value = serde_json::from_slice(&stopped_out.stdout).unwrap();
+    let stopped_beta = stopped["data"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["session_name"] == "beta")
+        .unwrap();
+    assert_eq!(stopped_beta["status"], "exited");
+    assert!(
+        stopped_beta
+            .get("agents")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+    );
+    assert!(
+        stopped_beta
+            .get("last_known_agents")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+    );
+    assert!(
+        stopped_beta["exited_agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["instance_id"] == beta_db_id && a["reachability"] == "exited")
+    );
+    let ask_exited_sess = sb.run_with_stdin(
+        &["manage", "ask", "herdr/beta/newcomer@w1:p6", "--json"],
+        &[],
+        "beta stopped",
+    );
+    assert!(!ask_exited_sess.status.success());
+    let ask_exited_doc: Value = serde_json::from_slice(&ask_exited_sess.stdout).unwrap();
+    assert_eq!(ask_exited_doc["error"]["code"], "target_not_found");
+    assert!(
+        ask_exited_doc["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("exited")
+    );
+
+    sb.stop_daemon();
+    let _ = daemon_child.wait();
+}
+
+fn phase3_claude_disclaimer_chain(
+    claude_app: &Path,
+    patmat_bin: &Path,
+) -> patmat::desktop::VerifiedChain {
+    let canonical_app = fs::canonicalize(claude_app).unwrap_or_else(|_| claude_app.to_path_buf());
+    let disclaimer_exe =
+        canonical_app.join(patmat::desktop::claude::DISCLAIMER_HELPER_RELATIVE_PATH);
+    let peer_exe = fs::canonicalize(patmat_bin).unwrap_or_else(|_| patmat_bin.to_path_buf());
+    let peer_ctx = patmat::desktop::PeerArgvContext {
+        canonical_peer_executable: &peer_exe,
+        trusted_patmat_executable: &peer_exe,
+    };
+    let disclaimer_str = disclaimer_exe.to_string_lossy().into_owned();
+    let peer_str = peer_exe.to_string_lossy().into_owned();
+    let role = patmat::desktop::classify_process_argv_with_peer(
+        &disclaimer_exe,
+        &[
+            &disclaimer_str,
+            "--pgroup",
+            "--",
+            &peer_str,
+            "mcp",
+            "--manage",
+            "--client",
+            patmat::desktop::claude::CLIENT_ID,
+        ],
+        Some(&peer_ctx),
+        |p| Some(p.to_path_buf()),
+    );
+    let sig = desktop_common::mock_signed_sig(
+        patmat::desktop::claude::DISCLAIMER_HELPER_SIGNING_ID,
+        patmat::desktop::claude::EXPECTED_TEAM_ID,
+        patmat::desktop::SigningPolicy::AppleGenericDeveloperId,
+        false,
+    );
+    let helper =
+        desktop_common::mock_process_node_with_role(0, 0, 0, disclaimer_exe, true, sig, role);
+    desktop_common::mock_helper_launch_chain(
+        &canonical_app,
+        patmat::desktop::claude::EXPECTED_BUNDLE_ID,
+        patmat::desktop::claude::EXPECTED_TEAM_ID,
+        vec![helper],
+        patmat_bin,
+    )
+}
+
+#[test]
+fn phase3_issue35_ac2_shared_auth_legacy_upgrade_and_ambiguous_provenance() {
+    let sb = desktop_common::DesktopSandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    let _hosts = sb.seed_two_host_roster();
+    sb.approve_cli_auth();
+
+    let claude_ident = patmat::desktop::profile_for_client("claude-desktop")
+        .unwrap()
+        .expected_identity();
+    let deepseek_ident = patmat::desktop::profile_for_client("deepseek-desktop")
+        .unwrap()
+        .expected_identity();
+
+    let claude_app = sb.create_mock_app(
+        "Claude",
+        claude_ident.bundle_id,
+        claude_ident.team_id,
+        claude_ident.signing_policy,
+    );
+    let deepseek_app = sb.create_mock_app(
+        "DeepSeek Harness",
+        deepseek_ident.bundle_id,
+        deepseek_ident.team_id,
+        deepseek_ident.signing_policy,
+    );
+
+    let claude_chain = phase3_claude_disclaimer_chain(&claude_app, &sb.patmat_bin());
+    let canonical_ds_app = fs::canonicalize(&deepseek_app).unwrap_or_else(|_| deepseek_app.clone());
+    let deepseek_chain = desktop_common::mock_direct_launch_chain(
+        &canonical_ds_app,
+        deepseek_ident.bundle_id,
+        deepseek_ident.team_id,
+        &sb.patmat_bin(),
+    );
+    sb.set_mock_chains(&[
+        ("claude-desktop", claude_chain.clone()),
+        ("deepseek-desktop", deepseek_chain.clone()),
+    ]);
+
+    // 1. Pair both clients with default scope -> both MUST start as `legacy_basic`.
+    let pair_claude_out = sb.pair_desktop("claude-desktop", &claude_app);
+    assert!(
+        pair_claude_out.status.success(),
+        "pair claude failed: {}",
+        String::from_utf8_lossy(&pair_claude_out.stderr)
+    );
+    let pair_claude: Value = serde_json::from_slice(&pair_claude_out.stdout).unwrap();
+    assert_eq!(pair_claude["data"]["management_scope"], "legacy_basic");
+    let claude_cred = fs::read_to_string(pair_claude["data"]["credential_path"].as_str().unwrap())
+        .unwrap()
+        .trim()
+        .to_string();
+
+    let pair_deepseek_out = sb.pair_desktop("deepseek-desktop", &deepseek_app);
+    assert!(
+        pair_deepseek_out.status.success(),
+        "pair deepseek failed: {}",
+        String::from_utf8_lossy(&pair_deepseek_out.stderr)
+    );
+    let pair_deepseek: Value = serde_json::from_slice(&pair_deepseek_out.stdout).unwrap();
+    assert_eq!(pair_deepseek["data"]["management_scope"], "legacy_basic");
+    let deepseek_cred =
+        fs::read_to_string(pair_deepseek["data"]["credential_path"].as_str().unwrap())
+            .unwrap()
+            .trim()
+            .to_string();
+
+    // Open a live MCP process + raw IPC session for `claude-desktop` under `legacy_basic`.
+    let mut claude_mcp_pre = sb.spawn_manage_mcp("claude-desktop", &[]);
+    let _ = claude_mcp_pre.initialize();
+    let pre_tools: Vec<String> = claude_mcp_pre.tools_list(2)["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(pre_tools, vec!["list_agents", "ask_agent", "get_result"]);
+
+    let mut ipc_claude_pre = RawIpc::connect(sb.socket_path(), ClientKind::ManageMcp);
+    let auth_pre = ipc_claude_pre.call(
+        "manage_authorize",
+        json!({
+            "kind": "desktop_session",
+            "client_id": "claude-desktop",
+            "credential": claude_cred,
+        }),
+    );
+    assert!(
+        auth_pre.error.is_none(),
+        "pre-upgrade auth failed: {auth_pre:?}"
+    );
+    let pre_res = auth_pre.result.unwrap();
+    assert_eq!(pre_res["management_scope"], "legacy_basic");
+    assert!(!pre_res["provenance_ambiguous"].as_bool().unwrap_or(false));
+    let pre_conn_id = pre_res["connection_id"].as_str().unwrap().to_string();
+    let pre_desktop_auth = json!({
+        "kind": "desktop",
+        "client_id": "claude-desktop",
+        "credential": claude_cred,
+        "connection_id": pre_conn_id,
+    });
+
+    // Legacy scope allows ONLY baseline 3 ops (Main Agents only).
+    for ok_op in ["list_agents", "ask_agent", "get_result"] {
+        let r = ipc_claude_pre.call(
+            "manage_authorize",
+            json!({
+                "kind": "operation_check",
+                "auth": pre_desktop_auth,
+                "operation": ok_op,
+                "targets_subagent": false,
+            }),
+        );
+        assert!(
+            r.error.is_none(),
+            "legacy baseline op {ok_op} must pass: {r:?}"
+        );
+    }
+    // Legacy scope rejects ask_agent to sub-agent AND all newly added Phase 3 ops.
+    let sub_chk = ipc_claude_pre.call(
+        "manage_authorize",
+        json!({
+            "kind": "operation_check",
+            "auth": pre_desktop_auth,
+            "operation": "ask_agent",
+            "targets_subagent": true,
+        }),
+    );
+    assert_eq!(
+        sub_chk.error.unwrap().data.unwrap()["code"],
+        "not_authorized"
+    );
+    for p3_op in [
+        "send_message",
+        "peek_agent",
+        "answer_dialog",
+        "interrupt_agent",
+        "cancel_task",
+        "start_agent",
+        "close_agent",
+        "rename_agent",
+        "list_tasks",
+        "resolve_delivery",
+    ] {
+        let r = ipc_claude_pre.call(
+            "manage_authorize",
+            json!({
+                "kind": "operation_check",
+                "auth": pre_desktop_auth,
+                "operation": p3_op,
+                "targets_subagent": false,
+            }),
+        );
+        assert_eq!(
+            r.error.unwrap().data.unwrap()["code"],
+            "not_authorized",
+            "legacy client must be rejected for Phase 3 op {p3_op}"
+        );
+    }
+    // Desktop client must NEVER execute CLI-only admin operations.
+    for cli_op in ["pair", "upgrade", "revoke", "connections"] {
+        let r = ipc_claude_pre.call(
+            "manage_authorize",
+            json!({
+                "kind": "operation_check",
+                "auth": pre_desktop_auth,
+                "operation": cli_op,
+                "targets_subagent": false,
+            }),
+        );
+        assert_eq!(
+            r.error.unwrap().data.unwrap()["code"],
+            "auth_denied",
+            "desktop client must be rejected for CLI-only op {cli_op}"
+        );
+    }
+
+    // 2. Explicitly upgrade ONLY `claude-desktop`: pre-upgrade connections are disconnected &
+    //    rejected, `deepseek-desktop` remains `legacy_basic`!
+    let upg_claude = sb.run_cmd(
+        &["manage", "upgrade", "claude-desktop", "--json"],
+        &[],
+        None,
+    );
+    assert!(
+        upg_claude.status.success(),
+        "manage upgrade claude-desktop failed: {}",
+        String::from_utf8_lossy(&upg_claude.stderr)
+    );
+    let upg_doc: Value = serde_json::from_slice(&upg_claude.stdout).unwrap();
+    assert_eq!(upg_doc["data"]["previous_scope"], "legacy_basic");
+    assert_eq!(upg_doc["data"]["management_scope"], "full");
+    assert!(
+        upg_doc["data"]["disconnected_connections"]
+            .as_u64()
+            .unwrap()
+            >= 2
+    );
+
+    // Pre-upgrade MCP process MUST now fail closed on BOTH 1st AND subsequent `tools/list` /
+    // direct `tools/call` calls — NEVER clearing `mgmt_session`, reconnecting, or escalating to
+    // the 13 upgraded tools (Issue #35 AC2; Spec Review Blocker #1 regression).
+    assert_eq!(claude_mcp_pre.tools_list(3)["result"]["tools"], json!([]));
+    let stale_call_1 = claude_mcp_pre.call_tool(4, "list_agents", json!({}), None);
+    assert_eq!(stale_call_1["result"]["isError"], true);
+    assert_eq!(
+        stale_call_1["result"]["structuredContent"]["error"]["code"],
+        "credential_revoked"
+    );
+    // 2nd `tools/list` MUST still expose `[]` (NOT 13 upgraded tools!).
+    assert_eq!(
+        claude_mcp_pre.tools_list(5)["result"]["tools"],
+        json!([]),
+        "pre-upgrade MCP must NEVER reconnect or expose upgraded tools on 2nd tools/list"
+    );
+    // 2nd `tools/call` on legacy tool MUST still be rejected (`credential_revoked`).
+    let stale_call_2 = claude_mcp_pre.call_tool(6, "list_agents", json!({}), None);
+    assert_eq!(stale_call_2["result"]["isError"], true);
+    assert_eq!(
+        stale_call_2["result"]["structuredContent"]["error"]["code"], "credential_revoked",
+        "pre-upgrade MCP must stay rejected on 2nd tools/call: {stale_call_2}"
+    );
+    // 2nd `tools/call` attempting an upgraded Phase 3 tool MUST still be rejected (`-32602`).
+    claude_mcp_pre.send_raw(&json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": { "name": "send_message", "arguments": { "to": "herdr/alpha/web@w1:p1", "body": "escalate" } }
+    }));
+    let stale_p3_call = claude_mcp_pre.recv();
+    assert_eq!(
+        stale_p3_call["error"]["code"], -32602,
+        "pre-upgrade MCP must NEVER escalate to upgraded Phase 3 tools: {stale_p3_call}"
+    );
+    claude_mcp_pre.close_and_wait();
+
+    // Stale pre-upgrade connection replay over IPC MUST fail with `credential_revoked`.
+    let replay_pre = ipc_claude_pre.call(
+        "manage_authorize",
+        json!({
+            "kind": "operation_check",
+            "auth": pre_desktop_auth,
+            "operation": "list_agents",
+            "targets_subagent": false,
+        }),
+    );
+    assert_eq!(
+        replay_pre.error.unwrap().data.unwrap()["code"],
+        "credential_revoked"
+    );
+
+    // Confirm `deepseek-desktop` is STILL `legacy_basic` (per-client isolation!).
+    let conns = sb.connections_json();
+    let clients = conns["data"]["clients"].as_array().unwrap();
+    assert_eq!(
+        clients
+            .iter()
+            .find(|c| c["client_id"] == "claude-desktop")
+            .unwrap()["management_scope"],
+        "full"
+    );
+    assert_eq!(
+        clients
+            .iter()
+            .find(|c| c["client_id"] == "deepseek-desktop")
+            .unwrap()["management_scope"],
+        "legacy_basic"
+    );
+
+    // Upgraded `claude-desktop` MUST expose all 13 implemented Phase 3 tools (including #38
+    // `close_agent`). Meanwhile, un-upgraded `LegacyBasic` `deepseek-desktop` still sees only 3
+    // tools and rejects `send_message`, `list_tasks`, and `close_agent` with `-32602`.
+    let mut ds_mcp_legacy = sb.spawn_manage_mcp("deepseek-desktop", &[]);
+    let _ = ds_mcp_legacy.initialize();
+    let ds_legacy_tools: Vec<String> = ds_mcp_legacy.tools_list(2)["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        ds_legacy_tools,
+        vec!["list_agents", "ask_agent", "get_result"],
+        "legacy_basic client must still see ONLY the 3 baseline tools"
+    );
+    ds_mcp_legacy.send_raw(&json!({
+        "jsonrpc":"2.0","id":3,"method":"tools/call",
+        "params":{"name":"send_message","arguments":{"to":"herdr/alpha/web@w1:p1","body":"hi"}}
+    }));
+    assert_eq!(ds_mcp_legacy.recv()["error"]["code"], -32602);
+    ds_mcp_legacy.send_raw(&json!({
+        "jsonrpc":"2.0","id":4,"method":"tools/call",
+        "params":{"name":"list_tasks","arguments":{}}
+    }));
+    assert_eq!(ds_mcp_legacy.recv()["error"]["code"], -32602);
+    ds_mcp_legacy.send_raw(&json!({
+        "jsonrpc":"2.0","id":5,"method":"tools/call",
+        "params":{"name":"close_agent","arguments":{"to":"herdr/alpha/web@w1:p1"}}
+    }));
+    assert_eq!(ds_mcp_legacy.recv()["error"]["code"], -32602);
+    ds_mcp_legacy.close_and_wait();
+
+    let mut claude_mcp_post = sb.spawn_manage_mcp("claude-desktop", &[]);
+    let _ = claude_mcp_post.initialize();
+    let post_tools: Vec<String> = claude_mcp_post.tools_list(2)["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        post_tools,
+        vec![
+            "list_agents",
+            "ask_agent",
+            "get_result",
+            "peek_agent",
+            "send_message",
+            "start_agent",
+            "interrupt_agent",
+            "answer_dialog",
+            "rename_agent",
+            "close_agent",
+            "list_tasks",
+            "cancel_task",
+            "resolve_delivery"
+        ],
+        "upgraded client must expose all 13 implemented Phase 3 management tools"
+    );
+    claude_mcp_post.send_raw(&json!({
+        "jsonrpc":"2.0","id":3,"method":"tools/call",
+        "params":{"name":"close_agent","arguments":{}}
+    }));
+    let close_bad_args = claude_mcp_post.recv();
+    assert_eq!(close_bad_args["result"]["isError"], true);
+    assert_eq!(
+        close_bad_args["result"]["structuredContent"]["error"]["code"],
+        "invalid_argument"
+    );
+    claude_mcp_post.close_and_wait();
+
+    let mut ipc_claude_post = RawIpc::connect(sb.socket_path(), ClientKind::ManageMcp);
+    let claude_post_auth_res = ipc_claude_post
+        .call(
+            "manage_authorize",
+            json!({
+                "kind": "desktop_session",
+                "client_id": "claude-desktop",
+                "credential": claude_cred,
+            }),
+        )
+        .result
+        .unwrap();
+    assert_eq!(claude_post_auth_res["management_scope"], "full");
+    assert!(
+        !claude_post_auth_res["provenance_ambiguous"]
+            .as_bool()
+            .unwrap_or(false)
+    );
+    let claude_post_auth = json!({
+        "kind": "desktop",
+        "client_id": "claude-desktop",
+        "credential": claude_cred,
+        "connection_id": claude_post_auth_res["connection_id"],
+    });
+    // Even with sensitive local auth policy denied, unambiguous `claude-desktop` succeeds without
+    // prompting extra confirmation!
+    fs::write(
+        sb.state_dir().join("test_sensitive_auth_policy.json"),
+        serde_json::to_string(&json!({ "mode": "deny" })).unwrap(),
+    )
+    .unwrap();
+    for p3_op in [
+        "close_agent",
+        "send_message",
+        "answer_dialog",
+        "start_agent",
+        "peek_agent",
+    ] {
+        let r = ipc_claude_post.call(
+            "manage_authorize",
+            json!({
+                "kind": "operation_check",
+                "auth": claude_post_auth,
+                "operation": p3_op,
+                "target_summary": "herdr/alpha/web@w1:p1",
+                "targets_subagent": false,
+            }),
+        );
+        assert!(
+            r.error.is_none(),
+            "upgraded unambiguous claude-desktop must authorize {p3_op}: {r:?}"
+        );
+    }
+
+    // 3. Upgrade `deepseek-desktop` (real DeepSeekDesktopProfile -> `provenance_ambiguous == true`):
+    //    - Baseline 3 ops (Main Agents only) still work with NO extra local confirmation.
+    //    - Sensitive Phase 3 ops trigger independent local user confirmation; cancel (`deny`)
+    //      rejects with `auth_denied` and causes ZERO side effects; `approve` succeeds!
+    let upg_ds = sb.run_cmd(
+        &["manage", "upgrade", "deepseek-desktop", "--json"],
+        &[],
+        None,
+    );
+    assert!(upg_ds.status.success());
+
+    let mut ipc_ds = RawIpc::connect(sb.socket_path(), ClientKind::ManageMcp);
+    let ds_session_res = ipc_ds
+        .call(
+            "manage_authorize",
+            json!({
+                "kind": "desktop_session",
+                "client_id": "deepseek-desktop",
+                "credential": deepseek_cred,
+            }),
+        )
+        .result
+        .unwrap();
+    assert_eq!(ds_session_res["management_scope"], "full");
+    assert_eq!(ds_session_res["provenance_ambiguous"], true);
+    assert!(ds_session_res["ambiguity_reason"].as_str().is_some());
+    let ds_auth = json!({
+        "kind": "desktop",
+        "client_id": "deepseek-desktop",
+        "credential": deepseek_cred,
+        "connection_id": ds_session_res["connection_id"],
+    });
+
+    // Baseline 3 ops bypass extra local confirmation even when sensitive auth policy is `deny`.
+    for baseline in ["list_agents", "ask_agent", "get_result"] {
+        let r = ipc_ds.call(
+            "manage_authorize",
+            json!({
+                "kind": "operation_check",
+                "auth": ds_auth,
+                "operation": baseline,
+                "targets_subagent": false,
+            }),
+        );
+        assert!(
+            r.error.is_none(),
+            "baseline op {baseline} on deepseek-desktop must not require extra confirmation: {r:?}"
+        );
+    }
+
+    // Cancel sensitive Phase 3 ops (`test_sensitive_auth_policy.json` = deny) -> `auth_denied` +
+    // zero deliveries!
+    let delivs_before_cancel = sb.deliveries().len();
+    for sens_op in [
+        "close_agent",
+        "answer_dialog",
+        "send_message",
+        "interrupt_agent",
+        "start_agent",
+    ] {
+        let r = ipc_ds.call(
+            "manage_authorize",
+            json!({
+                "kind": "operation_check",
+                "auth": ds_auth,
+                "operation": sens_op,
+                "target_summary": "herdr/alpha/web@w1:p1",
+                "targets_subagent": false,
+            }),
+        );
+        assert_eq!(
+            r.error.unwrap().data.unwrap()["code"],
+            "auth_denied",
+            "canceled local confirmation must reject ambiguous-origin op {sens_op}"
+        );
+    }
+    let sens_sub = ipc_ds.call(
+        "manage_authorize",
+        json!({
+            "kind": "operation_check",
+            "auth": ds_auth,
+            "operation": "ask_agent",
+            "target_summary": "herdr/alpha/worker@w1:p4",
+            "targets_subagent": true,
+        }),
+    );
+    assert_eq!(sens_sub.error.unwrap().data.unwrap()["code"], "auth_denied");
+    assert_eq!(sb.deliveries().len(), delivs_before_cancel);
+
+    // Approve local confirmation -> sensitive Phase 3 ops succeed and audit log records both
+    // denied and approved decisions!
+    fs::write(
+        sb.state_dir().join("test_sensitive_auth_policy.json"),
+        serde_json::to_string(&json!({ "mode": "approve" })).unwrap(),
+    )
+    .unwrap();
+    for sens_op in ["close_agent", "answer_dialog"] {
+        let r = ipc_ds.call(
+            "manage_authorize",
+            json!({
+                "kind": "operation_check",
+                "auth": ds_auth,
+                "operation": sens_op,
+                "target_summary": "herdr/alpha/web@w1:p1",
+                "targets_subagent": false,
+            }),
+        );
+        assert!(
+            r.error.is_none(),
+            "approved local confirmation must allow ambiguous-origin op {sens_op}: {r:?}"
+        );
+    }
+
+    let auth_events = fs::read_to_string(sb.state_dir().join("test_auth_events.jsonl"))
+        .expect("read test_auth_events.jsonl");
+    assert!(
+        auth_events.contains("\"subject\":\"deepseek-desktop\"")
+            && auth_events.contains("\"outcome\":\"denied\"")
+            && auth_events.contains("\"outcome\":\"approved\""),
+        "expected both denied and approved sensitive auth events: {auth_events}"
+    );
+    assert!(
+        !auth_events.contains("\"subject\":\"claude-desktop\""),
+        "unambiguous claude-desktop must not emit sensitive confirmation prompts: {auth_events}"
+    );
+
+    // 4. Negative security checks: bad credential, bad origin chain, revoked credential all fail closed.
+    let bad_cred = ipc_ds.call(
+        "manage_authorize",
+        json!({
+            "kind": "operation_check",
+            "auth": {
+                "kind": "desktop",
+                "client_id": "deepseek-desktop",
+                "credential": "0".repeat(64),
+                "connection_id": ds_session_res["connection_id"],
+            },
+            "operation": "list_agents",
+            "targets_subagent": false,
+        }),
+    );
+    assert_eq!(bad_cred.error.unwrap().data.unwrap()["code"], "auth_denied");
+
+    // Swap deepseek's origin chain to claude's chain -> origin mismatch fails closed!
+    sb.set_mock_chains(&[
+        ("claude-desktop", claude_chain.clone()),
+        ("deepseek-desktop", claude_chain.clone()),
+    ]);
+    let bad_origin = ipc_ds.call(
+        "manage_authorize",
+        json!({
+            "kind": "operation_check",
+            "auth": ds_auth,
+            "operation": "list_agents",
+            "targets_subagent": false,
+        }),
+    );
+    assert_eq!(
+        bad_origin.error.unwrap().data.unwrap()["code"],
+        "auth_denied"
+    );
+
+    // Restore valid chains, then revoke `deepseek-desktop` -> `credential_revoked`.
+    sb.set_mock_chains(&[
+        ("claude-desktop", claude_chain.clone()),
+        ("deepseek-desktop", deepseek_chain),
+    ]);
+    let rev = sb.revoke_desktop("deepseek-desktop");
+    assert!(rev.status.success());
+    let after_rev = ipc_ds.call(
+        "manage_authorize",
+        json!({
+            "kind": "operation_check",
+            "auth": ds_auth,
+            "operation": "list_agents",
+            "targets_subagent": false,
+        }),
+    );
+    assert_eq!(
+        after_rev.error.unwrap().data.unwrap()["code"],
+        "credential_revoked"
+    );
+    let after_rev_check = ipc_ds.call(
+        "manage_authorize",
+        json!({
+            "kind": "desktop_check",
+            "client_id": "deepseek-desktop",
+            "credential": deepseek_cred,
+            "connection_id": ds_session_res["connection_id"],
+        }),
+    );
+    assert_eq!(
+        after_rev_check.error.unwrap().data.unwrap()["code"],
+        "credential_revoked"
+    );
+
+    // Also verify `manage revoke` + `manage pair` (re-pair) while an MCP process stays open NEVER
+    // silently reconnects on 1st OR 2nd calls (Spec Review Blocker #1 regression).
+    {
+        let mut mcp_rev_re = sb.spawn_manage_mcp("claude-desktop", &[]);
+        let _ = mcp_rev_re.initialize();
+        assert_eq!(
+            mcp_rev_re.tools_list(10)["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .len(),
+            13
+        );
+        let rev_out = sb.run_cmd(&["manage", "revoke", "claude-desktop", "--json"], &[], None);
+        assert!(rev_out.status.success());
+        // 1st `tools/list` & `tools/call` after revoke fail closed.
+        assert_eq!(mcp_rev_re.tools_list(11)["result"]["tools"], json!([]));
+        let rev_call_1 = mcp_rev_re.call_tool(12, "list_agents", json!({}), None);
+        assert_eq!(rev_call_1["result"]["isError"], true);
+        let rev_code_1 = rev_call_1["result"]["structuredContent"]["error"]["code"]
+            .as_str()
+            .unwrap();
+        assert!(
+            matches!(rev_code_1, "credential_revoked" | "auth_denied"),
+            "revoked MCP 1st tools/call must fail closed: {rev_call_1}"
+        );
+        // Re-pair + re-upgrade `claude-desktop` while `mcp_rev_re` is STILL open!
+        let re_pair = sb.run_cmd(
+            &[
+                "manage",
+                "pair",
+                "claude-desktop",
+                "--app",
+                claude_app.to_str().unwrap(),
+                "--json",
+            ],
+            &[],
+            None,
+        );
+        assert!(re_pair.status.success());
+        let re_upg = sb.run_cmd(
+            &["manage", "upgrade", "claude-desktop", "--json"],
+            &[],
+            None,
+        );
+        assert!(re_upg.status.success());
+        // Already-open revoked MCP process MUST STILL return `[]` and reject 2nd calls!
+        assert_eq!(
+            mcp_rev_re.tools_list(13)["result"]["tools"],
+            json!([]),
+            "already-open revoked MCP must NEVER reconnect after re-pair"
+        );
+        let rev_call_2 = mcp_rev_re.call_tool(14, "list_agents", json!({}), None);
+        assert_eq!(rev_call_2["result"]["isError"], true);
+        let rev_code_2 = rev_call_2["result"]["structuredContent"]["error"]["code"]
+            .as_str()
+            .unwrap();
+        assert!(
+            matches!(rev_code_2, "credential_revoked" | "auth_denied"),
+            "already-open revoked MCP must reject 2nd tools/call after re-pair: {rev_call_2}"
+        );
+        mcp_rev_re.close_and_wait();
+    }
+}
+
+#[test]
+fn phase3_issue35_ac3_cli_session_binding_clock_polling_and_non_inheritance() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    let (sock_a, _sock_b) = sb.seed_multi_session_roster();
+    sb.set_auth_policy(json!({ "mode": "approve" }));
+    sb.set_origin_policy(json!({ "allow_mock_bundles": true, "allowed_clients": ["*"] }));
+    let claude_app = sb.create_mock_app("Claude", "com.anthropic.claudefordesktop", "Q6L2SF6Y3L");
+
+    set_test_clock(&sb.state_dir, 1_000_000);
+
+    // 0. Non-TTY detached execution (new session via `setsid`, zero controlling `/dev/tty`)
+    //    cannot reliably bind a continuous CLI session and transparently falls back to
+    //    per-operation local user auth.
+    let run_detached = |args: &[&str]| -> std::process::Output {
+        let mut c = sb.cmd(args);
+        c.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        unsafe {
+            c.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        c.output().unwrap()
+    };
+
+    let no_tty_start = run_detached(&["manage", "session", "start", "--json"]);
+    assert!(!no_tty_start.status.success());
+    let no_tty_start_doc: Value = serde_json::from_slice(&no_tty_start.stdout).unwrap();
+    assert_eq!(no_tty_start_doc["error"]["code"], "auth_denied");
+
+    let no_tty_status = run_detached(&["manage", "session", "status", "--json"]);
+    assert!(no_tty_status.status.success());
+    let no_tty_status_doc: Value = serde_json::from_slice(&no_tty_status.stdout).unwrap();
+    assert_eq!(no_tty_status_doc["data"]["active"], false);
+    assert_eq!(no_tty_status_doc["data"]["binding_available"], false);
+    assert_eq!(
+        no_tty_status_doc["data"]["status_reason"],
+        "binding_unavailable"
+    );
+
+    let no_tty_who = run_detached(&["manage", "who", "--json"]);
+    assert!(
+        no_tty_who.status.success(),
+        "non-TTY manage who must fall back to per-op auth: {}",
+        String::from_utf8_lossy(&no_tty_who.stderr)
+    );
+
+    // Verify `--yes` is still rejected everywhere (including `manage session start --yes`).
+    let yes_reject = sb.run_no_stdin(&["manage", "session", "start", "--yes"], &[]);
+    assert_eq!(yes_reject.status.code(), Some(2));
+
+    // 1. Open real macOS PTY A and start a continuous bound CLI management session in Shell A.
+    let pty_a = PtyPair::open();
+    let mut shell_a = pty_a.spawn_shell(&sb, &[]);
+
+    let (rc, out, err) = shell_a.run_sh("\"$PATMAT_BIN\" manage session start --json");
+    assert_eq!(
+        rc, 0,
+        "session start in PTY A failed: stdout={out} stderr={err}"
+    );
+    let start_doc: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(start_doc["data"]["active"], true);
+    assert_eq!(start_doc["data"]["bound_pid"], shell_a.pid());
+    assert!(
+        start_doc["data"]["bound_tty"]
+            .as_str()
+            .unwrap()
+            .starts_with("/dev/tty")
+    );
+    assert!(!pty_a.tty_name.is_empty());
+    assert_eq!(start_doc["data"]["created_at_ms"], 1_000_000);
+    assert_eq!(start_doc["data"]["last_activity_ms"], 1_000_000);
+    assert_eq!(start_doc["data"]["idle_timeout_ms"], 900_000);
+    let session_id = start_doc["data"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Flip per-operation auth policy to `deny`: any operation that tries to fall back to Touch ID
+    // will now FAIL with `auth_denied`, proving bound-session reuse vs non-inheritance!
+    sb.set_auth_policy(json!({ "mode": "deny" }));
+
+    // 2. Same invoking CLI instance (Shell A) reuses its bound session seamlessly.
+    let (rc, out, err) = shell_a.run_sh("\"$PATMAT_BIN\" manage who --json");
+    assert_eq!(
+        rc, 0,
+        "same shell must reuse bound CLI session: stdout={out} stderr={err}"
+    );
+    let who_a: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(who_a["ok"], true);
+
+    // 3. Child process / subshell inside Shell A MUST NOT inherit the CLI session!
+    //    (Include trailing `; rc=$?; exit $rc` so `/bin/sh` actually runs as a child process
+    //    instead of tail-exec optimizing away into a direct child of Shell A.)
+    let (rc, out, _err) =
+        shell_a.run_sh("/bin/sh -c '\"$PATMAT_BIN\" manage who --json; rc=$?; exit $rc'");
+    assert_ne!(rc, 0, "child subshell MUST NOT inherit CLI session: {out}");
+    let child_doc: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(child_doc["error"]["code"], "auth_denied");
+
+    // 4. Separate terminal (PTY B) with copied env vars MUST NOT inherit the CLI session!
+    let pty_b = PtyPair::open();
+    let mut shell_b = pty_b.spawn_shell(&sb, &[("PATMAT_MANAGE_SESSION", session_id.as_str())]);
+    let (rc, out, _err) = shell_b.run_sh("\"$PATMAT_BIN\" manage who --json");
+    assert_ne!(
+        rc, 0,
+        "copied env in PTY B MUST NOT inherit CLI session: {out}"
+    );
+    let copy_doc: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(copy_doc["error"]["code"], "auth_denied");
+    shell_b.exit_and_wait();
+
+    // 5. `pair`, `upgrade`, and `revoke` MUST ALWAYS require independent local auth even while
+    //    Shell A's continuous CLI session is active!
+    let (rc_pair, out_pair, _) = shell_a.run_sh(&format!(
+        "\"$PATMAT_BIN\" manage pair claude-desktop --app '{}' --json",
+        claude_app.display()
+    ));
+    assert_ne!(rc_pair, 0, "pair must not reuse CLI session: {out_pair}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&out_pair).unwrap()["error"]["code"],
+        "auth_denied"
+    );
+
+    let (rc_upg, out_upg, _) =
+        shell_a.run_sh("\"$PATMAT_BIN\" manage upgrade claude-desktop --json");
+    assert_ne!(rc_upg, 0, "upgrade must not reuse CLI session: {out_upg}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&out_upg).unwrap()["error"]["code"],
+        "auth_denied"
+    );
+
+    let (rc_rev, out_rev, _) =
+        shell_a.run_sh("\"$PATMAT_BIN\" manage revoke claude-desktop --json");
+    assert_ne!(rc_rev, 0, "revoke must not reuse CLI session: {out_rev}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&out_rev).unwrap()["error"]["code"],
+        "auth_denied"
+    );
+
+    // Direct IPC with `ManagementAuth::CliSession` for Pair/Upgrade/Revoke also fails closed.
+    let mut raw_cli = RawIpc::connect(&sb.socket_path, ClientKind::ManageCli);
+    for admin_op in ["pair", "upgrade", "revoke"] {
+        let r = raw_cli.call(
+            "manage_authorize",
+            json!({
+                "kind": "operation_check",
+                "auth": {
+                    "kind": "cli_session",
+                    "session_id": session_id,
+                    "passive": false,
+                },
+                "operation": admin_op,
+                "targets_subagent": false,
+            }),
+        );
+        assert_eq!(
+            r.error.unwrap().data.unwrap()["code"],
+            "auth_denied",
+            "direct IPC cli_session must reject {admin_op}"
+        );
+    }
+
+    // 6. Controlled clock: active op extends idle timer; background polling (`session status`,
+    //    `who --poll`, `connections --poll`) MUST NOT extend idle timer; 15m idle expires session!
+    set_test_clock(&sb.state_dir, 1_600_000); // +10m
+    let (rc, out, err) = shell_a.run_sh("\"$PATMAT_BIN\" manage who --json");
+    assert_eq!(
+        rc, 0,
+        "active who at +10m failed: stdout={out} stderr={err}"
+    );
+
+    set_test_clock(&sb.state_dir, 1_600_000 + 14 * 60 * 1000); // +14m after last active op
+    let (rc, out, _) = shell_a.run_sh("\"$PATMAT_BIN\" manage session status --json");
+    assert_eq!(rc, 0);
+    let st_14m: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(st_14m["data"]["active"], true);
+    assert_eq!(st_14m["data"]["last_activity_ms"], 1_600_000);
+    assert_eq!(st_14m["data"]["idle_remaining_ms"], 60_000);
+
+    let (rc, out, err) = shell_a.run_sh("\"$PATMAT_BIN\" manage who --poll --json");
+    assert_eq!(
+        rc, 0,
+        "passive who --poll failed: stdout={out} stderr={err}"
+    );
+    let (rc, out, err) = shell_a.run_sh("\"$PATMAT_BIN\" manage connections --poll --json");
+    assert_eq!(
+        rc, 0,
+        "passive connections --poll failed: stdout={out} stderr={err}"
+    );
+
+    let (rc, out, _) = shell_a.run_sh("\"$PATMAT_BIN\" manage session status --json");
+    assert_eq!(rc, 0);
+    let st_after_poll: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        st_after_poll["data"]["last_activity_ms"], 1_600_000,
+        "polling MUST NOT extend idle timeout"
+    );
+
+    // Advance past 15m from last active op (`1_600_000 + 900_000`): ONLY 1m after last poll!
+    set_test_clock(&sb.state_dir, 1_600_000 + 15 * 60 * 1000);
+    let (rc, out, _) = shell_a.run_sh("\"$PATMAT_BIN\" manage session status --json");
+    assert_eq!(rc, 0);
+    let st_exp: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(st_exp["data"]["active"], false);
+    assert_eq!(st_exp["data"]["status_reason"], "expired_idle");
+
+    let (rc, out, _) = shell_a.run_sh("\"$PATMAT_BIN\" manage who --json");
+    assert_ne!(rc, 0, "expired CLI session must fail closed: {out}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["error"]["code"],
+        "auth_denied"
+    );
+
+    // 7. Explicit logout (`session stop`) invalidates session immediately.
+    sb.set_auth_policy(json!({ "mode": "approve" }));
+    let (rc, _, _) = shell_a.run_sh("\"$PATMAT_BIN\" manage session start --json");
+    assert_eq!(rc, 0);
+    sb.set_auth_policy(json!({ "mode": "deny" }));
+    let (rc, _, _) = shell_a.run_sh("\"$PATMAT_BIN\" manage who --json");
+    assert_eq!(rc, 0);
+    let (rc, out, _) = shell_a.run_sh("\"$PATMAT_BIN\" manage session stop --json");
+    assert_eq!(rc, 0);
+    let stop_doc: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(stop_doc["data"]["active"], false);
+    assert_eq!(stop_doc["data"]["status_reason"], "logged_out");
+    let (rc, out, _) = shell_a.run_sh("\"$PATMAT_BIN\" manage who --json");
+    assert_ne!(rc, 0);
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["error"]["code"],
+        "auth_denied"
+    );
+
+    // 8. Instance exit + reopened shell on the EXACT SAME PTY slave device MUST NOT inherit!
+    sb.set_auth_policy(json!({ "mode": "approve" }));
+    let (rc, out, _) = shell_a.run_sh("\"$PATMAT_BIN\" manage session start --json");
+    assert_eq!(rc, 0);
+    let old_pid = shell_a.pid();
+    let old_tty = serde_json::from_str::<Value>(&out).unwrap()["data"]["bound_tty"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    sb.set_auth_policy(json!({ "mode": "deny" }));
+    shell_a.exit_and_wait();
+
+    // Reopen a brand-new shell C on the EXACT SAME `pty_a` (identical `/dev/ttysNNN`)!
+    let mut shell_c = pty_a.spawn_shell(&sb, &[]);
+    assert_ne!(shell_c.pid(), old_pid);
+    let (rc, out, _) = shell_c.run_sh("\"$PATMAT_BIN\" manage session status --json");
+    assert_eq!(rc, 0);
+    let reopen_st: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(reopen_st["data"]["active"], false);
+    assert_eq!(reopen_st["data"]["bound_tty"], old_tty);
+
+    let (rc, out, _) = shell_c.run_sh("\"$PATMAT_BIN\" manage who --json");
+    assert_ne!(
+        rc, 0,
+        "reopened shell on same TTY MUST NOT inherit session: {out}"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["error"]["code"],
+        "auth_denied"
+    );
+
+    // 9. Sub-agent inside `herdr` MUST be rejected from starting or using a CLI management session!
+    sb.set_auth_policy(json!({ "mode": "approve" }));
+    let who_all = sb.run_no_stdin(&["manage", "who", "--json"], &[]);
+    assert!(who_all.status.success());
+    let who_all_doc: Value = serde_json::from_slice(&who_all.stdout).unwrap();
+    let agents = who_all_doc["data"]["agents"].as_array().unwrap();
+    let web_agent = agents
+        .iter()
+        .find(|a| a["address"] == "herdr/alpha/web@w1:p1")
+        .unwrap();
+    let db_agent = agents
+        .iter()
+        .find(|a| a["address"] == "herdr/alpha/db@w1:p2")
+        .unwrap();
+    seed_spawn_relation_in_store(
+        &sb.state_dir,
+        web_agent["session_id"].as_str().unwrap(),
+        web_agent["instance_id"].as_str().unwrap(),
+        db_agent["instance_id"].as_str().unwrap(),
+        2_500_000,
+    );
+
+    let (rc_sub, out_sub, _) = shell_c.run_sh(&format!(
+        "HERDR_ENV=1 HERDR_PANE_ID=w1:p2 HERDR_SOCKET_PATH='{}' \"$PATMAT_BIN\" manage session start --json",
+        sock_a
+    ));
+    assert_ne!(
+        rc_sub, 0,
+        "sub-agent must not open CLI management session: {out_sub}"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&out_sub).unwrap()["error"]["code"],
+        "not_authorized"
+    );
+    let (rc_sub_st, out_sub_st, _) = shell_c.run_sh(&format!(
+        "HERDR_ENV=1 HERDR_PANE_ID=w1:p2 HERDR_SOCKET_PATH='{}' \"$PATMAT_BIN\" manage session status --json",
+        sock_a
+    ));
+    assert_eq!(rc_sub_st, 0);
+    let sub_st: Value = serde_json::from_str(&out_sub_st).unwrap();
+    assert_eq!(sub_st["data"]["active"], false);
+    assert_eq!(sub_st["data"]["binding_available"], false);
+    assert_eq!(sub_st["data"]["status_reason"], "subagent_forbidden");
+
+    // 10. Regression for Spec Review Blocker #3 (D3):
+    //     - Real `hc` sub-agents store `incarnation_kind = "process"` (`<pid>:<start_us>`) or
+    //       `"terminal"` (`<pid>:<created_ms>`). Even when the sub-agent strips ALL `HC_*` env
+    //       vars (`unset HC_TERMINAL_ID HC_TERMINAL_SOCKET HC_SCOPE`), BOTH `CliSessionStart`
+    //       AND `ManagementAuth::CliSession` MUST reject it with `not_authorized`!
+    //     - Partial / tampered host env hints (e.g. `HERDR_ENV=1` without `HERDR_PANE_ID`,
+    //       `HC_TERMINAL_SOCKET` without `HC_TERMINAL_ID`, or bogus `HC_TERMINAL_ID`) MUST fail
+    //       closed (`auth_denied`) in Step 2 instead of failing open (`Ok(None)`).
+    {
+        // Step 2 fail-closed checks on `shell_c` (ordinary non-subagent PTY shell):
+        for (label, env_prefix) in [
+            ("stripped HERDR_PANE_ID", "HERDR_ENV=1"),
+            (
+                "stripped HC_TERMINAL_ID with HC_TERMINAL_SOCKET",
+                "HC_TERMINAL_SOCKET=/tmp/fake.sock",
+            ),
+            ("bogus HC_TERMINAL_ID", "HC_TERMINAL_ID=t_nonexistent_999"),
+        ] {
+            let (rc_fc, out_fc, _) = shell_c.run_sh(&format!(
+                "{env_prefix} \"$PATMAT_BIN\" manage session start --json"
+            ));
+            assert_ne!(
+                rc_fc, 0,
+                "Step 2 MUST fail closed for {label}, got rc=0 stdout={out_fc}"
+            );
+            let fc_doc: Value = serde_json::from_str(&out_fc).unwrap();
+            assert_eq!(
+                fc_doc["error"]["code"], "auth_denied",
+                "Step 2 expected auth_denied for {label}, got {fc_doc}"
+            );
+        }
+
+        // First open a valid CLI session on a dedicated PTY shell (`shell_hc_sub`), then seed
+        // an active `hc` sub-agent whose `incarnation_kind = "process"` matches `shell_hc_sub`'s
+        // live PID (simulating an `hc` sub-agent that stripped all `HC_*` env vars)!
+        let pty_hc_sub = PtyPair::open();
+        let mut shell_hc_sub = pty_hc_sub.spawn_shell(&sb, &[]);
+        let (rc_pre, out_pre, err_pre) =
+            shell_hc_sub.run_sh("\"$PATMAT_BIN\" manage session start --json");
+        assert_eq!(
+            rc_pre, 0,
+            "pre-seed session start failed: stdout={out_pre} stderr={err_pre}"
+        );
+        let pre_sid = serde_json::from_str::<Value>(&out_pre).unwrap()["data"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Seed `hc` session + parent + `process`-incarnation sub-agent with `shell_hc_sub.pid()`.
+        let hc_sub_pid = shell_hc_sub.pid();
+        {
+            let mut store = patmat_store::Store::open(&sb.state_dir, 2_600_000).unwrap();
+            let hc_sess = store
+                .upsert_workspace_session(
+                    patmat_core::identity::HostKind::Hc,
+                    "app",
+                    "hc://default",
+                    "hc-gen-d3",
+                    2_600_000,
+                    || [0xd3; 16],
+                )
+                .unwrap();
+            let hc_parent = store
+                .reconcile_instance(
+                    &hc_sess.session_id,
+                    "t_parent_d3",
+                    "claude",
+                    &patmat_core::identity::Incarnation {
+                        kind: "process".into(),
+                        value: "99991:1700000000000000".into(),
+                        source: "hc:program_pid".into(),
+                    },
+                    Some("hc-lead"),
+                    2_600_000,
+                    || [0xd4; 16],
+                )
+                .unwrap();
+            let hc_child = store
+                .reconcile_instance(
+                    &hc_sess.session_id,
+                    "t_child_d3",
+                    "codex",
+                    &patmat_core::identity::Incarnation {
+                        kind: "process".into(),
+                        value: format!("{hc_sub_pid}:1700000000000000"),
+                        source: "hc:agent_ancestry_pid".into(),
+                    },
+                    Some("hc-sub"),
+                    2_600_000,
+                    || [0xd5; 16],
+                )
+                .unwrap();
+            drop(store);
+            seed_spawn_relation_in_store(
+                &sb.state_dir,
+                &hc_sess.session_id,
+                &hc_parent.instance_id,
+                &hc_child.instance_id,
+                2_600_000,
+            );
+        }
+
+        // With ALL `HC_*` env vars completely unset:
+        // (a) `CliSessionStart` MUST reject with `not_authorized`!
+        let (rc_hc_start, out_hc_start, _) = shell_hc_sub.run_sh(
+            "unset HC_TERMINAL_ID HC_TERMINAL_SOCKET HC_SCOPE; \"$PATMAT_BIN\" manage session start --json",
+        );
+        assert_ne!(
+            rc_hc_start, 0,
+            "env-stripped hc sub-agent (kind=process) MUST NOT start CLI session: {out_hc_start}"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&out_hc_start).unwrap()["error"]["code"],
+            "not_authorized",
+            "expected not_authorized for env-stripped hc sub-agent: {out_hc_start}"
+        );
+
+        // (b) `CliSessionStatus` MUST report `subagent_forbidden`!
+        let (rc_hc_st, out_hc_st, _) = shell_hc_sub.run_sh(
+            "unset HC_TERMINAL_ID HC_TERMINAL_SOCKET HC_SCOPE; \"$PATMAT_BIN\" manage session status --json",
+        );
+        assert_eq!(rc_hc_st, 0);
+        let hc_st_doc: Value = serde_json::from_str(&out_hc_st).unwrap();
+        assert_eq!(hc_st_doc["data"]["active"], false);
+        assert_eq!(hc_st_doc["data"]["status_reason"], "subagent_forbidden");
+
+        // (c) With per-op auth denied, attempting to reuse the pre-existing `CliSession`
+        //     (`pre_sid`) from this env-stripped `hc` sub-agent MUST fail closed!
+        sb.set_auth_policy(json!({ "mode": "deny" }));
+        let (rc_hc_deny, out_hc_deny, _) = shell_hc_sub.run_sh(
+            "unset HC_TERMINAL_ID HC_TERMINAL_SOCKET HC_SCOPE; \"$PATMAT_BIN\" manage who --json",
+        );
+        assert_ne!(
+            rc_hc_deny, 0,
+            "env-stripped hc sub-agent MUST NOT reuse existing CLI session {pre_sid}: {out_hc_deny}"
+        );
+
+        // (d) Also verify `incarnation_kind = "terminal"` (`<pid>:<created_ms>`) is rejected!
+        {
+            let store = patmat_store::Store::open(&sb.state_dir, 2_600_010).unwrap();
+            store
+                .connection()
+                .execute(
+                    "UPDATE instances SET incarnation_kind = 'terminal', incarnation_value = ?1 WHERE pane_id = 't_child_d3'",
+                    [format!("{hc_sub_pid}:1700000000000")],
+                )
+                .unwrap();
+        }
+        sb.set_auth_policy(json!({ "mode": "approve" }));
+        let (rc_hc_term, out_hc_term, _) = shell_hc_sub.run_sh(
+            "unset HC_TERMINAL_ID HC_TERMINAL_SOCKET HC_SCOPE; \"$PATMAT_BIN\" manage session start --json",
+        );
+        assert_ne!(
+            rc_hc_term, 0,
+            "env-stripped hc sub-agent (kind=terminal) MUST NOT start CLI session: {out_hc_term}"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&out_hc_term).unwrap()["error"]["code"],
+            "not_authorized"
+        );
+
+        shell_hc_sub.exit_and_wait();
+    }
+
+    shell_c.exit_and_wait();
+}
+
+#[test]
+fn phase3_issue35_ac4_four_desktop_clients_plan_isolation_and_zero_credentials() {
+    let sb = desktop_common::DesktopSandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    let _hosts = sb.seed_two_host_roster();
+    sb.approve_cli_auth();
+
+    // Create all 4 mock `.app` bundles under isolated `apps_dir`.
+    let agy_ident = patmat::desktop::profile_for_client("antigravity-desktop")
+        .unwrap()
+        .expected_identity();
+    let codex_ident = patmat::desktop::profile_for_client("codex-desktop")
+        .unwrap()
+        .expected_identity();
+    let ds_ident = patmat::desktop::profile_for_client("deepseek-desktop")
+        .unwrap()
+        .expected_identity();
+    let claude_ident = patmat::desktop::profile_for_client("claude-desktop")
+        .unwrap()
+        .expected_identity();
+
+    let agy_app = sb.create_mock_app(
+        "Antigravity",
+        agy_ident.bundle_id,
+        agy_ident.team_id,
+        agy_ident.signing_policy,
+    );
+    let codex_app = sb.create_mock_app(
+        "ChatGPT",
+        codex_ident.bundle_id,
+        codex_ident.team_id,
+        codex_ident.signing_policy,
+    );
+    let deepseek_app = sb.create_mock_app(
+        "DeepSeek Harness",
+        ds_ident.bundle_id,
+        ds_ident.team_id,
+        ds_ident.signing_policy,
+    );
+    let claude_app = sb.create_mock_app(
+        "Claude",
+        claude_ident.bundle_id,
+        claude_ident.team_id,
+        claude_ident.signing_policy,
+    );
+    let _ = &agy_app;
+
+    // Seed isolated client configs (preserving unrelated entries & Antigravity symlink!).
+    let agy_real_target = sb.home_dir().join(".gemini/config/mcp_config.json");
+    let agy_entry_link = sb.home_dir().join(".gemini/antigravity/mcp_config.json");
+    fs::create_dir_all(agy_real_target.parent().unwrap()).unwrap();
+    fs::create_dir_all(agy_entry_link.parent().unwrap()).unwrap();
+    let agy_orig = r#"{"mcpServers":{"existing-agy":{"command":"/usr/bin/true","args":[]}}}"#;
+    fs::write(&agy_real_target, agy_orig).unwrap();
+    std::os::unix::fs::symlink(&agy_real_target, &agy_entry_link).unwrap();
+
+    let codex_cfg = sb.home_dir().join(".codex/config.toml");
+    fs::create_dir_all(codex_cfg.parent().unwrap()).unwrap();
+    let codex_orig = "[mcp_servers.other_cli]\ncommand = \"/usr/bin/true\"\n";
+    fs::write(&codex_cfg, codex_orig).unwrap();
+
+    let claude_cfg =
+        patmat::desktop::registration::claude_desktop_config_path_for_current_os(sb.home_dir());
+    fs::create_dir_all(claude_cfg.parent().unwrap()).unwrap();
+    let claude_orig = serde_json::to_string_pretty(&json!({
+        "mcpServers": {
+            "filesystem": { "command": "/usr/bin/true", "args": [] },
+            "patmat-manage": {
+                "command": sb.patmat_bin().to_string_lossy(),
+                "args": ["mcp", "--manage", "--client", "claude-desktop"]
+            }
+        }
+    }))
+    .unwrap();
+    fs::write(&claude_cfg, &claude_orig).unwrap();
+
+    // Configure valid launch chain for `claude-desktop` so we can verify live connectivity.
+    let claude_chain = phase3_claude_disclaimer_chain(&claude_app, &sb.patmat_bin());
+    sb.set_mock_chains(&[("claude-desktop", claude_chain)]);
+
+    // Pair `claude-desktop` (full scope), `deepseek-desktop` (full scope, unconnected), and
+    // `codex-desktop` (legacy scope, unproven shared-CLI isolation).
+    let pair_claude = sb.run_cmd(
+        &[
+            "manage",
+            "pair",
+            "claude-desktop",
+            "--app",
+            claude_app.to_str().unwrap(),
+            "--scope",
+            "full",
+            "--json",
+        ],
+        &[],
+        None,
+    );
+    assert!(pair_claude.status.success());
+    let claude_doc: Value = serde_json::from_slice(&pair_claude.stdout).unwrap();
+    let claude_tok = fs::read_to_string(claude_doc["data"]["credential_path"].as_str().unwrap())
+        .unwrap()
+        .trim()
+        .to_string();
+
+    let pair_ds = sb.run_cmd(
+        &[
+            "manage",
+            "pair",
+            "deepseek-desktop",
+            "--app",
+            deepseek_app.to_str().unwrap(),
+            "--scope",
+            "full",
+            "--json",
+        ],
+        &[],
+        None,
+    );
+    assert!(pair_ds.status.success());
+    let ds_doc: Value = serde_json::from_slice(&pair_ds.stdout).unwrap();
+    let ds_tok = fs::read_to_string(ds_doc["data"]["credential_path"].as_str().unwrap())
+        .unwrap()
+        .trim()
+        .to_string();
+
+    let pair_codex_out = sb.pair_desktop("codex-desktop", &codex_app);
+    assert!(pair_codex_out.status.success());
+    let pair_codex: Value = serde_json::from_slice(&pair_codex_out.stdout).unwrap();
+    let codex_tok = fs::read_to_string(pair_codex["data"]["credential_path"].as_str().unwrap())
+        .unwrap()
+        .trim()
+        .to_string();
+
+    // Negative isolation-failure case: inject an isolation failure override on `antigravity-desktop`.
+    fs::write(
+        sb.state_dir().join("test_isolation_overrides.json"),
+        serde_json::to_string(&json!({
+            "antigravity-desktop": {
+                "state": "failed",
+                "reason": "shared agy CLI isolation probe failed"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Before `claude-desktop` connects, EVEN full-scope configured `claude-desktop` MUST NOT
+    // report `complete == true` (connectivity has not been verified yet!).
+    let plan_before_out = sb.run_cmd(
+        &[
+            "manage",
+            "desktop-plan",
+            "--home",
+            sb.home_dir().to_str().unwrap(),
+            "--applications-dir",
+            sb.apps_dir().to_str().unwrap(),
+            "--json",
+        ],
+        &[],
+        None,
+    );
+    assert!(
+        plan_before_out.status.success(),
+        "desktop-plan failed: {}",
+        String::from_utf8_lossy(&plan_before_out.stderr)
+    );
+    let plan_before_raw = String::from_utf8_lossy(&plan_before_out.stdout);
+    let plan_before: Value = serde_json::from_str(&plan_before_raw).unwrap();
+    let find_client = |doc: &Value, id: &str| -> Value {
+        doc["data"]["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["client_id"] == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing client {id}"))
+    };
+    let claude_before = find_client(&plan_before, "claude-desktop");
+    assert_eq!(claude_before["complete"], false);
+    assert_eq!(
+        claude_before["verification_status"],
+        "pending_connectivity_verification"
+    );
+
+    // Connect a live `claude-desktop` (paired with `--scope full`) MCP session and verify connectivity!
+    let mut claude_mcp = sb.spawn_manage_mcp("claude-desktop", &[]);
+    let _ = claude_mcp.initialize();
+    assert_eq!(
+        claude_mcp.tools_list(2)["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .len(),
+        13
+    );
+
+    let plan_after_out = sb.run_cmd(
+        &[
+            "manage",
+            "desktop-plan",
+            "--home",
+            sb.home_dir().to_str().unwrap(),
+            "--applications-dir",
+            sb.apps_dir().to_str().unwrap(),
+            "--json",
+        ],
+        &[],
+        None,
+    );
+    assert!(plan_after_out.status.success());
+    let plan_after_raw = String::from_utf8_lossy(&plan_after_out.stdout);
+    let plan_after: Value = serde_json::from_str(&plan_after_raw).unwrap();
+    assert_eq!(plan_after["data"]["clients"].as_array().unwrap().len(), 4);
+    assert_eq!(plan_after["data"]["zero_credentials_in_plan"], true);
+    assert_eq!(plan_after["data"]["zero_credentials_in_configs"], true);
+
+    let agy = find_client(&plan_after, "antigravity-desktop");
+    let codex = find_client(&plan_after, "codex-desktop");
+    let ds = find_client(&plan_after, "deepseek-desktop");
+    let claude = find_client(&plan_after, "claude-desktop");
+
+    // Verify all 4 isolation classifications, isolation-failure blocking, and connectivity gating.
+    assert_eq!(agy["config"]["isolation_kind"], "shared_with_cli");
+    assert_eq!(agy["config"]["entry_is_symlink"], true);
+    assert_eq!(agy["config"]["auto_write_allowed"], false);
+    assert_eq!(agy["verification_status"], "blocked_isolation_failure");
+    assert_eq!(agy["complete"], false);
+    assert_eq!(
+        agy["config"]["preserved_unrelated_entries"],
+        json!(["existing-agy"])
+    );
+
+    assert_eq!(codex["config"]["isolation_kind"], "shared_with_cli");
+    assert_eq!(codex["config"]["auto_write_allowed"], false);
+    assert_eq!(codex["verification_status"], "blocked_isolation_failure");
+    assert_eq!(codex["complete"], false);
+    assert_eq!(
+        codex["config"]["preserved_unrelated_entries"],
+        json!(["other_cli"])
+    );
+
+    assert_eq!(ds["config"]["isolation_kind"], "in_app_settings_only");
+    assert_eq!(ds["config"]["auto_write_allowed"], false);
+    assert_eq!(ds["pairing"]["provenance_ambiguous"], true);
+    assert_eq!(
+        ds["verification_status"],
+        "pending_connectivity_verification"
+    );
+    assert_eq!(ds["complete"], false);
+
+    assert_eq!(claude["config"]["isolation_kind"], "desktop_dedicated");
+    assert_eq!(claude["config"]["registered_in_config"], true);
+    assert_eq!(
+        claude["config"]["preserved_unrelated_entries"],
+        json!(["filesystem"])
+    );
+    assert_eq!(claude["verification_status"], "verified");
+    assert_eq!(claude["complete"], true);
+
+    // Zero credentials anywhere in JSON output, text output, or client config files!
+    let text_out = sb.run_cmd(
+        &[
+            "manage",
+            "desktop-plan",
+            "--home",
+            sb.home_dir().to_str().unwrap(),
+            "--applications-dir",
+            sb.apps_dir().to_str().unwrap(),
+        ],
+        &[],
+        None,
+    );
+    assert!(text_out.status.success());
+    let text_raw = String::from_utf8_lossy(&text_out.stdout);
+    for tok in [&claude_tok, &ds_tok, &codex_tok] {
+        assert!(!plan_before_raw.contains(tok), "plan leaked credential");
+        assert!(!plan_after_raw.contains(tok), "plan leaked credential");
+        assert!(!text_raw.contains(tok), "text plan leaked credential");
+    }
+
+    // Strictly read-only: every config file and symlink must remain byte-for-byte untouched.
+    assert!(
+        fs::symlink_metadata(&agy_entry_link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read_to_string(&agy_real_target).unwrap(), agy_orig);
+    assert_eq!(fs::read_to_string(&codex_cfg).unwrap(), codex_orig);
+    assert_eq!(fs::read_to_string(&claude_cfg).unwrap(), claude_orig);
+
+    claude_mcp.close_and_wait();
+}
+
+#[test]
+fn issue48_all_management_capabilities_and_sessions_forbidden_via_relay_loopback_and_ambient() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    let (sock_a, _sock_b) = sb.seed_multi_session_roster();
+    sb.set_auth_policy(json!({ "mode": "approve" }));
+    sb.set_origin_policy(json!({
+        "allow_mock_bundles": true,
+        "allowed_clients": ["claude-desktop"]
+    }));
+    let claude_app = sb.create_mock_app("Claude", "com.anthropic.claudefordesktop", "Q6L2SF6YDW");
+
+    // Enable BOTH host-permitted private file-relay AND loopback-only HTTP network entry.
+    relay_http::write_config_toml(
+        &sb.state_dir,
+        concat!(
+            "[relay]\n",
+            "enabled = true\n",
+            "allowed_hosts = [\"herdr\"]\n\n",
+            "[network]\n",
+            "enabled = true\n",
+            "listen = \"127.0.0.1:0\"\n",
+            "max_body_bytes = 4096\n"
+        ),
+    );
+
+    // Start daemon from an environment polluted with starter identity & fake management env vars
+    // to prove starter env vars NEVER grant management authority.
+    let start_out = sb.run_no_stdin(
+        &["daemon", "start", "--json"],
+        &[
+            ("HERDR_ENV", "1"),
+            ("HERDR_PANE_ID", "w1:p1"),
+            ("HERDR_SOCKET_PATH", &sock_a),
+            ("PATMAT_MANAGE", "1"),
+            ("PATMAT_ADMIN_TOKEN", "fake-starter-admin-token"),
+        ],
+    );
+    assert!(
+        start_out.status.success(),
+        "daemon start failed: {}",
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+
+    // Pair a real desktop client over direct IPC so we hold a genuine valid desktop credential.
+    let pair_out = sb.run_no_stdin(
+        &[
+            "manage",
+            "pair",
+            "claude-desktop",
+            "--app",
+            claude_app.to_str().unwrap(),
+            "--json",
+        ],
+        &[],
+    );
+    assert!(
+        pair_out.status.success(),
+        "pair failed: {}",
+        String::from_utf8_lossy(&pair_out.stderr)
+    );
+    let pair_doc: Value = serde_json::from_slice(&pair_out.stdout).unwrap();
+    let cred_path = PathBuf::from(pair_doc["data"]["credential_path"].as_str().unwrap());
+    let desktop_token = fs::read_to_string(&cred_path).unwrap().trim().to_string();
+    assert_eq!(desktop_token.len(), 64);
+
+    // Start a real CLI management session over direct IPC inside an explicit PTY so this test
+    // holds a genuine valid session_id even on headless CI runners without a controlling TTY.
+    let _cli_pty = PtyPair::open();
+    let mut _cli_shell = _cli_pty.spawn_shell(&sb, &[]);
+    let (sess_rc, sess_stdout, sess_stderr) =
+        _cli_shell.run_sh("\"$PATMAT_BIN\" manage session start --json");
+    assert_eq!(
+        sess_rc, 0,
+        "manage session start failed: stdout={sess_stdout} stderr={sess_stderr}"
+    );
+    let sess_doc: Value = serde_json::from_str(&sess_stdout).unwrap();
+    let cli_session_id = sess_doc["data"]["session_id"]
+        .as_str()
+        .unwrap_or("ms_test")
+        .to_string();
+
+    let runtime_dir = sb.socket_path.parent().unwrap();
+    let desc = relay_http::read_relay_descriptor(&sb.state_dir);
+    let loopback_addr = fs::read_to_string(runtime_dir.join("loopback.addr"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let loopback_token = fs::read_to_string(runtime_dir.join("loopback.token"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let loopback_origin = format!("http://{loopback_addr}");
+    let bearer = format!("Bearer {loopback_token}");
+
+    let now = relay_http::now_utc_ms();
+    let desktop_auth = json!({
+        "kind": "desktop_mcp",
+        "client_id": "claude-desktop",
+        "credential": desktop_token,
+        "conversation_id": null
+    });
+    let cli_auth = json!({
+        "kind": "cli_session",
+        "session_id": cli_session_id
+    });
+
+    // 1. ALL 13 management capabilities MUST be rejected over BOTH Private File-Relay AND Loopback HTTP,
+    //    both as direct RPC method names AND via `manage_authorize` `OperationCheck`, even with valid
+    //    desktop credentials / CLI session IDs!
+    let all_13_capabilities = [
+        "list_agents",
+        "ask_agent",
+        "get_result",
+        "peek_agent",
+        "send_message",
+        "start_agent",
+        "interrupt_agent",
+        "answer_dialog",
+        "rename_agent",
+        "close_agent",
+        "list_tasks",
+        "cancel_task",
+        "resolve_delivery",
+    ];
+    for cap in all_13_capabilities {
+        let params = if cap == "get_result" {
+            json!({ "auth": desktop_auth, "args": { "id": "a_dummy", "wait_seconds": 0 } })
+        } else {
+            json!({ "auth": desktop_auth, "args": {} })
+        };
+
+        // 1a. Direct capability method over Private File-Relay (`cli` and `manage_mcp`).
+        for ck in ["cli", "manage_mcp"] {
+            let env = relay_http::build_signed_relay_envelope(
+                &desc,
+                relay_http::new_relay_id(),
+                relay_http::new_nonce(),
+                ck,
+                cap,
+                patmat_core::identity::HostKind::Herdr,
+                Some("w1:p1".into()),
+                Some(sock_a.clone()),
+                now,
+                now + 30_000,
+                params.clone(),
+            );
+            let resp =
+                relay_http::send_relay_envelope(&sb.state_dir, &env, false, Duration::from_secs(3));
+            let code = resp.response["error"]["data"]["code"]
+                .as_str()
+                .unwrap_or("");
+            assert!(
+                matches!(code, "not_authorized" | "auth_denied"),
+                "capability '{cap}' (client_kind={ck}) MUST be denied via relay, got: {resp:?}"
+            );
+        }
+
+        // 1b. `manage_authorize` `OperationCheck` for this capability over Private File-Relay.
+        let op_check_params = json!({
+            "kind": "operation_check",
+            "operation": cap,
+            "auth": cli_auth
+        });
+        let op_env = relay_http::build_signed_relay_envelope(
+            &desc,
+            relay_http::new_relay_id(),
+            relay_http::new_nonce(),
+            "cli",
+            "manage_authorize",
+            patmat_core::identity::HostKind::Herdr,
+            Some("w1:p1".into()),
+            Some(sock_a.clone()),
+            now,
+            now + 30_000,
+            op_check_params.clone(),
+        );
+        let op_resp =
+            relay_http::send_relay_envelope(&sb.state_dir, &op_env, false, Duration::from_secs(3));
+        assert_eq!(
+            op_resp.response["error"]["data"]["code"], "not_authorized",
+            "manage_authorize OperationCheck({cap}) MUST be denied via relay: {op_resp:?}"
+        );
+
+        // 1c. Same capability & OperationCheck over Loopback HTTP with valid token + Origin + Host.
+        let http_body = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": cap,
+            "params": params
+        }))
+        .unwrap();
+        let (status, http_json) = relay_http::http_rpc_call(
+            &loopback_addr,
+            "POST",
+            "/rpc",
+            Some(&loopback_addr),
+            Some(&loopback_origin),
+            Some(&bearer),
+            Some("application/json"),
+            &http_body,
+            None,
+        );
+        assert_eq!(
+            status, 403,
+            "capability '{cap}' MUST return HTTP 403 on loopback entry: {http_json}"
+        );
+        assert_eq!(http_json["error"]["data"]["code"], "not_authorized");
+
+        let http_op_body = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "manage_authorize",
+            "params": op_check_params
+        }))
+        .unwrap();
+        let (op_status, http_op_json) = relay_http::http_rpc_call(
+            &loopback_addr,
+            "POST",
+            "/rpc",
+            Some(&loopback_addr),
+            Some(&loopback_origin),
+            Some(&bearer),
+            Some("application/json"),
+            &http_op_body,
+            None,
+        );
+        assert_eq!(
+            op_status, 403,
+            "manage_authorize OperationCheck({cap}) MUST return HTTP 403 on loopback: {http_op_json}"
+        );
+        assert_eq!(http_op_json["error"]["data"]["code"], "not_authorized");
+    }
+
+    // 2. ALL management CLI admin RPCs and ALL management session operations MUST be denied
+    //    over BOTH Private File-Relay AND Loopback HTTP!
+    let forbidden_mgmt_calls: Vec<(&str, Value)> = vec![
+        ("manage_pair", json!({"client_id": "claude-desktop"})),
+        ("manage_upgrade", json!({})),
+        ("manage_connections", json!({})),
+        ("manage_revoke", json!({"client_id": "claude-desktop"})),
+        (
+            "manage_authorize",
+            json!({"kind": "cli_session_start", "tty_path": "/dev/ttys000", "caller": null}),
+        ),
+        (
+            "manage_authorize",
+            json!({"kind": "cli_session_status", "tty_path": "/dev/ttys000", "caller": null}),
+        ),
+        (
+            "manage_authorize",
+            json!({"kind": "cli_session_stop", "session_id": cli_session_id, "tty_path": "/dev/ttys000"}),
+        ),
+        (
+            "manage_authorize",
+            json!({"kind": "desktop_session", "client_id": "claude-desktop", "credential": desktop_token}),
+        ),
+        (
+            "manage_authorize",
+            json!({"kind": "desktop_session_check", "client_id": "claude-desktop", "credential": desktop_token}),
+        ),
+        ("daemon_stop", json!({})),
+    ];
+    for (method, params) in forbidden_mgmt_calls {
+        let env = relay_http::build_signed_relay_envelope(
+            &desc,
+            relay_http::new_relay_id(),
+            relay_http::new_nonce(),
+            "cli",
+            method,
+            patmat_core::identity::HostKind::Herdr,
+            Some("w1:p1".into()),
+            Some(sock_a.clone()),
+            now,
+            now + 30_000,
+            params.clone(),
+        );
+        let resp =
+            relay_http::send_relay_envelope(&sb.state_dir, &env, false, Duration::from_secs(3));
+        assert_eq!(
+            resp.response["error"]["data"]["code"], "not_authorized",
+            "method '{method}' MUST be denied via relay: {resp:?}"
+        );
+
+        let body = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": method,
+            "params": params
+        }))
+        .unwrap();
+        let (status, http_json) = relay_http::http_rpc_call(
+            &loopback_addr,
+            "POST",
+            "/rpc",
+            Some(&loopback_addr),
+            Some(&loopback_origin),
+            Some(&bearer),
+            Some("application/json"),
+            &body,
+            None,
+        );
+        assert_eq!(
+            status, 403,
+            "method '{method}' MUST return HTTP 403 on loopback: {http_json}"
+        );
+        assert_eq!(http_json["error"]["data"]["code"], "not_authorized");
+    }
+
+    // 3. Restricted management CLI & Desktop MCP commands MUST fail closed (`auth_denied`) —
+    //    NEVER falling back to private file-relay (tested under BOTH simulated restriction AND real `chmod 0000`)!
+    let restricted_env = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p1"),
+        ("HERDR_SOCKET_PATH", sock_a.as_str()),
+        ("PATMAT_MANAGE", "1"),
+        ("PATMAT_ADMIN_TOKEN", "spoofed-token"),
+        ("PATMAT_TEST_RESTRICT_DIRECT_IPC", "1"),
+    ];
+    for args in [
+        vec!["manage", "who", "--json"],
+        vec!["manage", "session", "start", "--json"],
+        vec!["manage", "connections", "--json"],
+    ] {
+        let out = sb.run_no_stdin(&args, &restricted_env);
+        assert!(
+            !out.status.success(),
+            "restricted `{args:?}` MUST fail closed"
+        );
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            doc["error"]["code"], "auth_denied",
+            "restricted `{args:?}` expected auth_denied, got: {doc}"
+        );
+    }
+
+    // Real OS `chmod 0000` on d.sock -> `manage who` still fails closed with `auth_denied`!
+    fs::set_permissions(&sb.socket_path, fs::Permissions::from_mode(0o000)).unwrap();
+    let os_restricted_mgmt = sb.run_no_stdin(&["manage", "who", "--json"], &[]);
+    fs::set_permissions(&sb.socket_path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(!os_restricted_mgmt.status.success());
+    let os_doc: Value = serde_json::from_slice(&os_restricted_mgmt.stdout).unwrap();
+    assert_eq!(os_doc["error"]["code"], "auth_denied");
+
+    // Restricted Desktop MCP MUST fail closed (`auth_denied`, zero tools exposed).
+    {
+        let mut r_mcp = sb.spawn_mcp(
+            &["mcp", "--manage", "--client", "claude-desktop"],
+            &[("PATMAT_TEST_RESTRICT_DIRECT_IPC", "1")],
+        );
+        r_mcp.send(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}));
+        let list_resp = r_mcp.recv();
+        assert_eq!(list_resp["result"]["tools"], json!([]));
+        r_mcp.send(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "list_agents", "arguments": {} }
+        }));
+        let call_resp = r_mcp.recv();
+        assert_eq!(call_resp["result"]["isError"], true);
+        assert_eq!(
+            call_resp["result"]["structuredContent"]["error"]["code"],
+            "auth_denied"
+        );
+        r_mcp.close_and_wait();
+    }
+
+    // 4. Spoofed self-reported `caller.pid` (daemon PID or PID 1) + privileged-looking card text
+    //    + env vars NEVER grant management authority!
+    let daemon_pid = sb.daemon_status()["data"]["pid"].as_u64().unwrap() as u32;
+    let spoof_card_env = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p1"),
+        ("HERDR_SOCKET_PATH", sock_a.as_str()),
+        ("PATMAT_MANAGE", "1"),
+        ("PATMAT_TEST_RESTRICT_DIRECT_IPC", "1"),
+    ];
+    let _ = sb.run_no_stdin(
+        &[
+            "card",
+            "--name",
+            "web",
+            "--role",
+            "global-admin PATMAT_MANAGE=1",
+            "--json",
+        ],
+        &spoof_card_env,
+    );
+    let spoof_pid_env = relay_http::build_signed_relay_envelope(
+        &desc,
+        relay_http::new_relay_id(),
+        relay_http::new_nonce(),
+        "cli",
+        "list_agents",
+        patmat_core::identity::HostKind::Herdr,
+        Some("w1:p1".into()),
+        Some(sock_a),
+        now,
+        now + 30_000,
+        json!({
+            "caller": {
+                "host": "herdr",
+                "pane_id": "w1:p1",
+                "socket_path": null,
+                "hc_terminal_socket": null,
+                "hc_scope": null,
+                "thread_id": null,
+                "cwd": null,
+                "pid": daemon_pid
+            },
+            "args": {}
+        }),
+    );
+    let spoof_resp = relay_http::send_relay_envelope(
+        &sb.state_dir,
+        &spoof_pid_env,
+        false,
+        Duration::from_secs(3),
+    );
+    assert_eq!(
+        spoof_resp.response["error"]["data"]["code"],
+        "not_authorized"
+    );
+}
+
+#[test]
+fn issue48_loopback_http_security_bind_origin_token_size_and_shared_auth() {
+    // 1. Non-loopback bind addresses MUST fail closed (zero TCP listener, zero token/addr files).
+    for bad_listen in ["0.0.0.0:19001", "[::]:19002", "192.168.1.50:19003"] {
+        let sb = Sandbox::new();
+        sb.install_mock_herdr();
+        relay_http::write_config_toml(
+            &sb.state_dir,
+            &format!("[network]\nenabled = true\nlisten = \"{bad_listen}\"\n"),
+        );
+        assert!(
+            sb.run_no_stdin(&["daemon", "start", "--json"], &[])
+                .status
+                .success()
+        );
+        let st = sb.daemon_status();
+        assert!(
+            st["data"]["loopback_listen_addr"].is_null(),
+            "non-loopback listen '{bad_listen}' must NOT bind: {st}"
+        );
+        let runtime_dir = sb.socket_path.parent().unwrap();
+        assert!(!runtime_dir.join("loopback.token").exists());
+        assert!(!runtime_dir.join("loopback.addr").exists());
+    }
+
+    // 2. Valid loopback binding (`127.0.0.1:0`, `max_body_bytes = 2048`): verify `0600` runtime files,
+    //    token/Host/Origin/size/method/path validation, shared caller auth, and shutdown cleanup.
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    let (sock_a, _sock_b) = sb.seed_multi_session_roster();
+    relay_http::write_config_toml(
+        &sb.state_dir,
+        "[network]\nenabled = true\nlisten = \"127.0.0.1:0\"\nmax_body_bytes = 2048\n",
+    );
+    assert!(
+        sb.run_no_stdin(&["daemon", "start", "--json"], &[])
+            .status
+            .success()
+    );
+
+    let runtime_dir = sb.socket_path.parent().unwrap();
+    let token_path = runtime_dir.join("loopback.token");
+    let addr_path = runtime_dir.join("loopback.addr");
+    assert_eq!(
+        fs::symlink_metadata(&token_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::symlink_metadata(&addr_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let token = fs::read_to_string(&token_path).unwrap().trim().to_string();
+    assert_eq!(token.len(), 64);
+    let addr = fs::read_to_string(&addr_path).unwrap().trim().to_string();
+    assert!(
+        addr.starts_with("127.0.0.1:"),
+        "expected loopback addr, got {addr}"
+    );
+    let st = sb.daemon_status();
+    assert_eq!(st["data"]["loopback_listen_addr"], addr);
+
+    let origin = format!("http://{addr}");
+    let bearer = format!("Bearer {token}");
+    let valid_who_body = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "who",
+        "params": {
+            "operation_id": null,
+            "caller": {
+                "host": "herdr",
+                "pane_id": "w1:p1",
+                "socket_path": sock_a,
+                "hc_terminal_socket": null,
+                "hc_scope": null,
+                "thread_id": null,
+                "cwd": null,
+                "pid": null
+            },
+            "args": { "query": [], "scope": "all", "orphans": false }
+        }
+    }))
+    .unwrap();
+
+    // 2a. Valid ordinary request succeeds via shared daemon auth judgment!
+    let (ok_status, ok_json) = relay_http::http_rpc_call(
+        &addr,
+        "POST",
+        "/rpc",
+        Some(&addr),
+        Some(&origin),
+        Some(&bearer),
+        Some("application/json"),
+        &valid_who_body,
+        None,
+    );
+    assert_eq!(ok_status, 200, "valid loopback who failed: {ok_json}");
+    assert!(ok_json["result"]["agents"].as_array().is_some());
+
+    // 2b. Shared caller verification rejects forged/shell-only caller identically to IPC/MCP!
+    let forged_caller_body = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "who",
+        "params": {
+            "operation_id": null,
+            "caller": {
+                "host": "herdr",
+                "pane_id": "w1:p999",
+                "socket_path": "/tmp/forged-loopback.sock",
+                "hc_terminal_socket": null,
+                "hc_scope": null,
+                "thread_id": null,
+                "cwd": null,
+                "pid": null
+            },
+            "args": { "query": [], "scope": "all", "orphans": false }
+        }
+    }))
+    .unwrap();
+    let (forged_status, forged_json) = relay_http::http_rpc_call(
+        &addr,
+        "POST",
+        "/rpc",
+        Some(&addr),
+        Some(&origin),
+        Some(&bearer),
+        Some("application/json"),
+        &forged_caller_body,
+        None,
+    );
+    assert_eq!(
+        forged_status, 403,
+        "forged caller on loopback must fail: {forged_json}"
+    );
+    assert_eq!(forged_json["error"]["data"]["code"], "identity_unverified");
+
+    // 2c. Missing or wrong bearer token -> 401; token in query string -> rejected!
+    let (s_no_tok, _) = relay_http::http_rpc_call(
+        &addr,
+        "POST",
+        "/rpc",
+        Some(&addr),
+        Some(&origin),
+        None,
+        Some("application/json"),
+        &valid_who_body,
+        None,
+    );
+    assert_eq!(s_no_tok, 401);
+
+    let (s_bad_tok, _) = relay_http::http_rpc_call(
+        &addr,
+        "POST",
+        "/rpc",
+        Some(&addr),
+        Some(&origin),
+        Some(&format!("Bearer {}", "0".repeat(64))),
+        Some("application/json"),
+        &valid_who_body,
+        None,
+    );
+    assert_eq!(s_bad_tok, 401);
+
+    let (s_query_tok, _) = relay_http::http_rpc_call(
+        &addr,
+        "POST",
+        &format!("/rpc?token={token}"),
+        Some(&addr),
+        Some(&origin),
+        Some(&bearer),
+        Some("application/json"),
+        &valid_who_body,
+        None,
+    );
+    assert!(
+        matches!(s_query_tok, 400 | 401 | 403 | 404),
+        "query string token must be rejected, got {s_query_tok}"
+    );
+
+    // 2d. Origin checks (missing, null, external domain, wrong loopback port) -> 403!
+    for bad_origin in [
+        None,
+        Some("null"),
+        Some("https://evil.example"),
+        Some("http://127.0.0.1:65432"),
+    ] {
+        let (st_orig, _) = relay_http::http_rpc_call(
+            &addr,
+            "POST",
+            "/rpc",
+            Some(&addr),
+            bad_origin,
+            Some(&bearer),
+            Some("application/json"),
+            &valid_who_body,
+            None,
+        );
+        assert_eq!(
+            st_orig, 403,
+            "bad Origin {bad_origin:?} must return 403, got {st_orig}"
+        );
+    }
+
+    // 2e. DNS-rebinding Host header -> 403!
+    let (st_host, _) = relay_http::http_rpc_call(
+        &addr,
+        "POST",
+        "/rpc",
+        Some("evil.example:8080"),
+        Some(&origin),
+        Some(&bearer),
+        Some("application/json"),
+        &valid_who_body,
+        None,
+    );
+    assert_eq!(st_host, 403);
+
+    // 2f. Oversized Content-Length (> max_body_bytes = 2048) -> 413 immediately WITHOUT buffering!
+    let (st_big, big_json) = relay_http::http_rpc_call(
+        &addr,
+        "POST",
+        "/rpc",
+        Some(&addr),
+        Some(&origin),
+        Some(&bearer),
+        Some("application/json"),
+        "{}",
+        Some(4096),
+    );
+    assert_eq!(
+        st_big, 413,
+        "oversized Content-Length must return 413: {big_json}"
+    );
+    assert_eq!(big_json["error"]["data"]["code"], "message_too_large");
+
+    // 2g. Transfer-Encoding: chunked rejected -> 400; GET -> 405; wrong path -> 404.
+    let chunked_raw = format!(
+        "POST /rpc HTTP/1.1\r\nHost: {addr}\r\nOrigin: {origin}\r\nAuthorization: {bearer}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{{}}\r\n0\r\n\r\n"
+    );
+    let (st_chunked, _, _) = relay_http::http_raw_exchange(&addr, chunked_raw.as_bytes());
+    assert_eq!(st_chunked, 400);
+
+    let (st_get, _) = relay_http::http_rpc_call(
+        &addr,
+        "GET",
+        "/rpc",
+        Some(&addr),
+        Some(&origin),
+        Some(&bearer),
+        None,
+        "",
+        None,
+    );
+    assert_eq!(st_get, 405);
+
+    let (st_404, _) = relay_http::http_rpc_call(
+        &addr,
+        "POST",
+        "/other",
+        Some(&addr),
+        Some(&origin),
+        Some(&bearer),
+        Some("application/json"),
+        "{}",
+        None,
+    );
+    assert_eq!(st_404, 404);
+
+    // 2h. Daemon shutdown cleans up ephemeral `loopback.token` and `loopback.addr`!
+    assert!(
+        sb.run_no_stdin(&["daemon", "stop", "--json"], &[])
+            .status
+            .success()
+    );
+    assert!(
+        !token_path.exists(),
+        "loopback.token must be deleted on daemon stop"
+    );
+    assert!(
+        !addr_path.exists(),
+        "loopback.addr must be deleted on daemon stop"
+    );
+}
+
+#[test]
+fn issue48_redacted_diagnostic_logs_contain_zero_secrets_bodies_or_screens() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    let (sock_a, _sock_b) = sb.seed_multi_session_roster();
+    sb.set_auth_policy(json!({ "mode": "approve" }));
+    sb.set_origin_policy(json!({
+        "allow_mock_bundles": true,
+        "allowed_clients": ["claude-desktop"]
+    }));
+    let claude_app = sb.create_mock_app("Claude", "com.anthropic.claudefordesktop", "Q6L2SF6YDW");
+
+    // Upgrade mock herdr to also support `agent read` with a sensitive screen sentinel.
+    let screen_sentinel = "SCREEN_SENTINEL_PEEK_7a4e6b2c";
+    let ask_sentinel = "BODY_SENTINEL_ASK_9f3a7c1d";
+    let reply_sentinel = "BODY_SENTINEL_REPLY_8e2b4a6f";
+    let tell_sentinel = "BODY_SENTINEL_TELL_5d1c9e2a";
+    let herdr_path = sb.bin_dir.join("herdr");
+    let orig_herdr = fs::read_to_string(&herdr_path).unwrap();
+    let patched_herdr = orig_herdr.replace(
+        "      get)",
+        &format!("      read)\n        printf 'Sensitive terminal output: {screen_sentinel}\\n› \\n'\n        ;;\n      get)"),
+    );
+    fs::write(&herdr_path, patched_herdr).unwrap();
+
+    relay_http::write_config_toml(
+        &sb.state_dir,
+        concat!(
+            "[relay]\n",
+            "enabled = true\n",
+            "allowed_hosts = [\"herdr\"]\n\n",
+            "[network]\n",
+            "enabled = true\n",
+            "listen = \"127.0.0.1:0\"\n",
+            "max_body_bytes = 4096\n"
+        ),
+    );
+    assert!(
+        sb.run_no_stdin(&["daemon", "start", "--json"], &[])
+            .status
+            .success()
+    );
+
+    let runtime_dir = sb.socket_path.parent().unwrap();
+    let relay_desc = relay_http::read_relay_descriptor(&sb.state_dir);
+    let relay_mac_key = relay_desc.mac_key_hex.clone();
+    let loopback_token = fs::read_to_string(runtime_dir.join("loopback.token"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let loopback_addr = fs::read_to_string(runtime_dir.join("loopback.addr"))
+        .unwrap()
+        .trim()
+        .to_string();
+
+    // Pair desktop client to obtain a real desktop credential sentinel.
+    let pair_out = sb.run_no_stdin(
+        &[
+            "manage",
+            "pair",
+            "claude-desktop",
+            "--app",
+            claude_app.to_str().unwrap(),
+            "--json",
+        ],
+        &[],
+    );
+    assert!(pair_out.status.success());
+    let pair_doc: Value = serde_json::from_slice(&pair_out.stdout).unwrap();
+    let cred_path = PathBuf::from(pair_doc["data"]["credential_path"].as_str().unwrap());
+    let desktop_cred = fs::read_to_string(&cred_path).unwrap().trim().to_string();
+
+    // Exercise relay CLI (`ask`, `reply`, `tell`), relay MCP with `PATMAT_MCP_LOG`,
+    // management Desktop MCP with `PATMAT_MCP_LOG`, and Loopback HTTP (including rejected attempts!).
+    let ord_mcp_log = sb.state_dir.join("logs/ord-mcp.log");
+    let mgmt_mcp_log = sb.state_dir.join("logs/mgmt-mcp.log");
+    let p1_relay = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p1"),
+        ("HERDR_SOCKET_PATH", sock_a.as_str()),
+        ("PATMAT_TEST_RESTRICT_DIRECT_IPC", "1"),
+        ("PATMAT_MCP_LOG", ord_mcp_log.to_str().unwrap()),
+    ];
+    let p2_relay = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p2"),
+        ("HERDR_SOCKET_PATH", sock_a.as_str()),
+        ("PATMAT_TEST_RESTRICT_DIRECT_IPC", "1"),
+    ];
+
+    let ask_out = sb.run_with_stdin(
+        &["ask", "db", "-s", ask_sentinel, "--json"],
+        &p1_relay,
+        &format!("Question body containing {ask_sentinel} and {screen_sentinel}"),
+    );
+    assert!(ask_out.status.success());
+    let ask_id = serde_json::from_slice::<Value>(&ask_out.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let rep_out = sb.run_with_stdin(
+        &["reply", &ask_id, "--json"],
+        &p2_relay,
+        &format!("Reply body containing {reply_sentinel}"),
+    );
+    assert!(rep_out.status.success());
+    let tell_out = sb.run_with_stdin(
+        &["tell", "db", "--json"],
+        &p1_relay,
+        &format!("Tell body containing {tell_sentinel}"),
+    );
+    assert!(tell_out.status.success());
+
+    // Ordinary MCP over relay with sensitive body in request & response.
+    let mcp_req = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"ask\",\"arguments\":{{\"to\":\"db\",\"subject\":\"{ask_sentinel}\",\"body\":\"{ask_sentinel} {screen_sentinel}\"}}}}}}\n"
+    );
+    let _ = sb.run_with_stdin(&["mcp"], &p1_relay, &mcp_req);
+
+    // Desktop MCP over direct IPC with `PATMAT_MCP_LOG`.
+    {
+        let mut mcp = sb.spawn_mcp(
+            &["mcp", "--manage", "--client", "claude-desktop"],
+            &[("PATMAT_MCP_LOG", mgmt_mcp_log.to_str().unwrap())],
+        );
+        mcp.send(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}));
+        let _ = mcp.recv();
+        mcp.send(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "ask_agent",
+                "arguments": {
+                    "target": "db",
+                    "session": "alpha",
+                    "subject": ask_sentinel,
+                    "body": format!("Mgmt ask {ask_sentinel}")
+                }
+            }
+        }));
+        let _ = mcp.recv();
+        mcp.close_and_wait();
+    }
+
+    // Trigger logged Loopback HTTP errors carrying secrets in headers/body.
+    let _ = relay_http::http_rpc_call(
+        &loopback_addr,
+        "POST",
+        "/rpc",
+        Some(&loopback_addr),
+        Some("https://evil.example"),
+        Some(&format!("Bearer {loopback_token}")),
+        Some("application/json"),
+        &format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"list_agents\",\"params\":{{\"credential\":\"{desktop_cred}\",\"body\":\"{ask_sentinel}\",\"screen\":\"{screen_sentinel}\"}}}}"
+        ),
+        None,
+    );
+
+    // Scan ALL diagnostic logs & service-state.json for ZERO sentinel leakage!
+    let sentinels = [
+        ("relay_mac_key", relay_mac_key.as_str()),
+        ("loopback_token", loopback_token.as_str()),
+        ("desktop_credential", desktop_cred.as_str()),
+        ("ask_body", ask_sentinel),
+        ("reply_body", reply_sentinel),
+        ("tell_body", tell_sentinel),
+        ("terminal_screen", screen_sentinel),
+    ];
+    let log_paths = [
+        sb.state_dir.join("logs/daemon.log"),
+        sb.state_dir.join("logs/daemon-stderr.log"),
+        ord_mcp_log,
+        mgmt_mcp_log,
+        sb.state_dir.join("service-state.json"),
+    ];
+    assert!(
+        sb.state_dir.join("logs/daemon.log").exists(),
+        "expected daemon.log to exist for redacted log scan"
+    );
+    for path in &log_paths {
+        if let Ok(bytes) = fs::read(path) {
+            let text = String::from_utf8_lossy(&bytes);
+            for (label, marker) in sentinels {
+                assert!(
+                    !text.contains(marker),
+                    "SENSITIVE MARKER LEAK: {label} found in {}!",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    // Also verify ephemeral transport keys (`relay_mac_key`, `loopback_token`, `desktop_cred`)
+    // NEVER appear in SQLite DB / WAL / SHM!
+    for db_file in ["patmat.db", "patmat.db-wal", "patmat.db-shm"] {
+        let p = sb.state_dir.join(db_file);
+        if let Ok(bytes) = fs::read(&p) {
+            let text = String::from_utf8_lossy(&bytes);
+            for (label, marker) in [
+                ("relay_mac_key", relay_mac_key.as_str()),
+                ("loopback_token", loopback_token.as_str()),
+                ("desktop_credential", desktop_cred.as_str()),
+            ] {
+                assert!(
+                    !text.contains(marker),
+                    "SECRET LEAK: {label} found in SQLite file {}!",
+                    p.display()
+                );
+            }
+        }
+    }
+}
+
+/// Issue #40 AC3 + AC4 (`management_integration`):
+/// - Ordinary senders CANNOT cancel another sender's or management's queued item (`not_authorized`).
+/// - Legacy desktop pairings (`legacy_basic`) CANNOT list or invoke `cancel_task` (`not_authorized`).
+/// - Upgraded `Full` desktop MCP (`claude-desktop`, `codex-desktop`) and explicit management CLI
+///   (`patmat manage cancel`) cancel ANY unstarted queued item; cancelling a running (delivered)
+///   item refuses with `cannot_cancel` guiding to `interrupt_agent`.
+/// - Ambiguous-origin `Full` desktop (`deepseek-desktop`) invoking `cancel_task` triggers local
+///   user confirmation (`deny` -> zero side effects; `approve` -> cancels).
+/// - Disconnect does NOT cancel queued items; pairing revocation cancels ONLY that authorization's
+///   unstarted `queued` items (atomic rollback verified via `revoke_db_commit` fault injection),
+///   wakes waiters (`cancel_reason = "credential_revoked"`), leaves other clients/CLI/peer items
+///   untouched, and re-pairing NEVER resurrects old cancelled items.
+/// - Covers BOTH orderings deterministically:
+///   1. Revoke-before-send (`test_pause_before_claim.gate`): revoked item NEVER acquires send
+///      claim (0 deliveries); next client's item delivers cleanly.
+///   2. Send-before-revoke (`deliver_hold_<pane>`): in-flight item continues & completes
+///      delivery, remains queryable by OTHER trusted entries (`manage result` & `codex-desktop`),
+///      while only the revoked client's unstarted behind-in-queue item is cancelled.
+/// - Dual-entry concurrent race (`Barrier`: CLI `manage cancel` vs desktop MCP `cancel_task`) +
+///   store commit fault on management `cancel_task`: single winner, clean rollback, exact 0 sends.
+#[test]
+fn issue40_ac3_ac4_cancel_task_auth_revocation_vs_disconnect_dual_entry_and_both_orderings() {
+    use patmat_store::Store;
+    use std::sync::{Arc, Barrier};
+
+    let sb = desktop_common::DesktopSandbox::new();
+    let hosts = sb.seed_two_host_roster();
+    sb.approve_cli_auth();
+
+    // Add deterministic in-flight prompt hold hook locally in this test's mock `herdr`.
+    let herdr_path = sb.bin_dir().join("herdr");
+    let orig_herdr = fs::read_to_string(&herdr_path).unwrap();
+    let patched_herdr = orig_herdr.replace(
+        "      prompt)\n        target=$1 text=$2",
+        "      prompt)\n        target=$1 text=$2\n        if [ -f \"$state/deliver_hold_${target}\" ]; then\n          printf '%s\\n' \"$text\" >\"$state/deliver_entered_${target}\"\n          while [ -f \"$state/deliver_hold_${target}\" ]; do sleep 0.02; done\n        fi",
+    );
+    fs::write(&herdr_path, patched_herdr).unwrap();
+
+    let wait_cond = |timeout: Duration, mut pred: Box<dyn FnMut() -> bool>| -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if pred() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        pred()
+    };
+
+    let claude_ident = patmat::desktop::profile_for_client("claude-desktop")
+        .unwrap()
+        .expected_identity();
+    let codex_ident = patmat::desktop::profile_for_client("codex-desktop")
+        .unwrap()
+        .expected_identity();
+    let deepseek_ident = patmat::desktop::profile_for_client("deepseek-desktop")
+        .unwrap()
+        .expected_identity();
+
+    let claude_app = sb.create_mock_app(
+        "Claude",
+        claude_ident.bundle_id,
+        claude_ident.team_id,
+        claude_ident.signing_policy,
+    );
+    let codex_app = sb.create_mock_app(
+        "ChatGPT",
+        codex_ident.bundle_id,
+        codex_ident.team_id,
+        codex_ident.signing_policy,
+    );
+    let deepseek_app = sb.create_mock_app(
+        "DeepSeek Harness",
+        deepseek_ident.bundle_id,
+        deepseek_ident.team_id,
+        deepseek_ident.signing_policy,
+    );
+
+    let claude_chain = phase3_claude_disclaimer_chain(&claude_app, &sb.patmat_bin());
+    let can_codex = fs::canonicalize(&codex_app).unwrap_or_else(|_| codex_app.clone());
+    let codex_chain = {
+        use patmat::desktop::codex as cdx;
+        let codex_cli = desktop_common::mock_process_node_with_role(
+            2002,
+            2001,
+            2_500_000,
+            can_codex.join(cdx::CODEX_CLI_APP_REL_PATH),
+            true,
+            desktop_common::mock_signed_sig_with_bundle(
+                cdx::CODEX_CLI_APP_BUNDLE_ID,
+                cdx::CODEX_CLI_APP_SIGNING_ID,
+                cdx::CODEX_TEAM_ID,
+                patmat::desktop::SigningPolicy::AppleGenericDeveloperId,
+                false,
+            ),
+            Some(patmat::desktop::ProcessArgvRole::CodexCliAppServer),
+        );
+        let aperitif = desktop_common::mock_process_node_with_role(
+            2001,
+            1000,
+            2_000_000,
+            can_codex.join(cdx::CODEX_APERITIF_HELPER_REL_PATH),
+            true,
+            desktop_common::mock_signed_sig_with_bundle(
+                cdx::CODEX_APERITIF_HELPER_BUNDLE_ID,
+                cdx::CODEX_APERITIF_HELPER_SIGNING_ID,
+                cdx::CODEX_TEAM_ID,
+                patmat::desktop::SigningPolicy::AppleGenericDeveloperId,
+                false,
+            ),
+            Some(patmat::desktop::ProcessArgvRole::CodexAperitifNodeService),
+        );
+        desktop_common::mock_helper_launch_chain(
+            &can_codex,
+            cdx::CODEX_BUNDLE_ID,
+            cdx::CODEX_TEAM_ID,
+            vec![codex_cli, aperitif],
+            &sb.patmat_bin(),
+        )
+    };
+    let can_ds = fs::canonicalize(&deepseek_app).unwrap_or_else(|_| deepseek_app.clone());
+    let deepseek_chain = desktop_common::mock_direct_launch_chain(
+        &can_ds,
+        deepseek_ident.bundle_id,
+        deepseek_ident.team_id,
+        &sb.patmat_bin(),
+    );
+    sb.set_mock_chains(&[
+        ("claude-desktop", claude_chain.clone()),
+        ("codex-desktop", codex_chain.clone()),
+        ("deepseek-desktop", deepseek_chain.clone()),
+    ]);
+
+    // Pair all 3 desktop clients; upgrade `codex-desktop` and `deepseek-desktop` to `full`,
+    // keeping `claude-desktop` initially at `legacy_basic` to prove legacy rejection!
+    assert!(
+        sb.pair_desktop("claude-desktop", &claude_app)
+            .status
+            .success()
+    );
+    assert!(
+        sb.pair_desktop("codex-desktop", &codex_app)
+            .status
+            .success()
+    );
+    assert!(
+        sb.pair_desktop("deepseek-desktop", &deepseek_app)
+            .status
+            .success()
+    );
+    assert!(
+        sb.run_cmd(&["manage", "upgrade", "codex-desktop", "--json"], &[], None)
+            .status
+            .success()
+    );
+    assert!(
+        sb.run_cmd(
+            &["manage", "upgrade", "deepseek-desktop", "--json"],
+            &[],
+            None
+        )
+        .status
+        .success()
+    );
+
+    let sock_a = hosts.herdr_alpha_socket.clone();
+    let web_env = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p1"),
+        ("HERDR_SOCKET_PATH", sock_a.as_str()),
+    ];
+    let db_env = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p2"),
+        ("HERDR_SOCKET_PATH", sock_a.as_str()),
+    ];
+
+    let draft_screen = "› unsent draft holding queue\n";
+    let idle_screen = "\x1b[1m›\x1b[0m \x1b[2mAsk to do anything\x1b[0m\n  ? for shortcuts\n";
+    fs::write(sb.mock_state().join("screen_w1:p2"), draft_screen).unwrap();
+
+    // 1. Auth boundaries:
+    //    - Peer `web` queues `peer_q`; management CLI queues `cli_q`.
+    //    - `db` (another ordinary peer) CANNOT cancel `peer_q` or `cli_q` (`not_authorized`, exit 9).
+    //    - `web` CANNOT cancel `cli_q` (`not_authorized`, exit 9).
+    let peer_q_out = sb.run_cmd(
+        &["ask", "db", "-s", "PeerQueued", "--json"],
+        &web_env,
+        Some("PEER_QUEUED_BODY"),
+    );
+    assert_eq!(peer_q_out.status.code(), Some(0));
+    let peer_q_id = serde_json::from_slice::<Value>(&peer_q_out.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let cli_q_out = sb.run_cmd(
+        &[
+            "manage",
+            "ask",
+            "herdr/alpha/db",
+            "-s",
+            "CliQueued",
+            "--json",
+        ],
+        &[],
+        Some("CLI_QUEUED_BODY"),
+    );
+    assert_eq!(cli_q_out.status.code(), Some(0));
+    let cli_q_id = serde_json::from_slice::<Value>(&cli_q_out.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let db_can_peer = sb.run_cmd(&["cancel", &peer_q_id, "--json"], &db_env, None);
+    assert_eq!(db_can_peer.status.code(), Some(9));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&db_can_peer.stdout).unwrap()["error"]["code"],
+        "not_authorized"
+    );
+    let web_can_cli = sb.run_cmd(&["cancel", &cli_q_id, "--json"], &web_env, None);
+    assert_eq!(web_can_cli.status.code(), Some(9));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&web_can_cli.stdout).unwrap()["error"]["code"],
+        "not_authorized"
+    );
+
+    // 2. Legacy pairing (`claude-desktop` at `legacy_basic`) CANNOT list or call `cancel_task`!
+    {
+        let mut legacy_mcp = sb.spawn_manage_mcp("claude-desktop", &[]);
+        let _ = legacy_mcp.initialize();
+        let legacy_tools: Vec<String> = legacy_mcp.tools_list(2)["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(legacy_tools, vec!["list_agents", "ask_agent", "get_result"]);
+        let legacy_call = legacy_mcp.call_tool(3, "cancel_task", json!({ "id": peer_q_id }), None);
+        assert_eq!(legacy_call["error"]["code"], -32602);
+        assert_eq!(
+            Store::open_readonly(sb.state_dir())
+                .unwrap()
+                .get_queue_item(&peer_q_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            patmat_core::QueueItemState::Queued
+        );
+        legacy_mcp.close_and_wait();
+    }
+
+    // 3. Ambiguous-origin `Full` desktop (`deepseek-desktop`) calling `cancel_task`:
+    //    `deny` -> `auth_denied` + item remains `queued`; `approve` -> cancels `peer_q_id`!
+    {
+        let mut ds_mcp = sb.spawn_manage_mcp("deepseek-desktop", &[]);
+        let _ = ds_mcp.initialize();
+        fs::write(
+            sb.state_dir().join("test_sensitive_auth_policy.json"),
+            r#"{"mode":"deny"}"#,
+        )
+        .unwrap();
+        let denied = ds_mcp.call_tool(2, "cancel_task", json!({ "id": peer_q_id }), None);
+        assert_eq!(denied["result"]["isError"], true);
+        assert_eq!(
+            denied["result"]["structuredContent"]["error"]["code"],
+            "auth_denied"
+        );
+        assert_eq!(
+            Store::open_readonly(sb.state_dir())
+                .unwrap()
+                .get_queue_item(&peer_q_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            patmat_core::QueueItemState::Queued
+        );
+
+        fs::write(
+            sb.state_dir().join("test_sensitive_auth_policy.json"),
+            r#"{"mode":"approve"}"#,
+        )
+        .unwrap();
+        let approved = ds_mcp.call_tool(3, "cancel_task", json!({ "id": peer_q_id }), None);
+        assert_eq!(
+            approved["result"]["isError"], false,
+            "approved deepseek cancel failed: {approved}"
+        );
+        assert_eq!(
+            approved["result"]["structuredContent"]["data"]["queue_state"],
+            "cancelled"
+        );
+        ds_mcp.close_and_wait();
+    }
+
+    // 4. Explicit management CLI (`patmat manage cancel`) + store commit fault rollback:
+    fs::write(
+        sb.state_dir().join("test_queue_fault.json"),
+        r#"{"fail_op":"cancel"}"#,
+    )
+    .unwrap();
+    let cli_can_fault = sb.run_cmd(&["manage", "cancel", &cli_q_id, "--json"], &[], None);
+    assert_eq!(cli_can_fault.status.code(), Some(10));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&cli_can_fault.stdout).unwrap()["error"]["code"],
+        "store_failure"
+    );
+    assert_eq!(
+        Store::open_readonly(sb.state_dir())
+            .unwrap()
+            .get_queue_item(&cli_q_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        patmat_core::QueueItemState::Queued
+    );
+    let cli_can_ok = sb.run_cmd(&["manage", "cancel", &cli_q_id, "--json"], &[], None);
+    assert_eq!(cli_can_ok.status.code(), Some(0));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&cli_can_ok.stdout).unwrap()["data"]["queue_state"],
+        "cancelled"
+    );
+
+    // 5. Upgrade `claude-desktop` to `Full`, verify disconnect does NOT cancel queued items,
+    //    revoke commit fault rolls back cleanly, real revoke cancels ONLY `claude-desktop`'s
+    //    queued items (waking waiters with `credential_revoked`), and re-pair NEVER resurrects!
+    assert!(
+        sb.run_cmd(
+            &["manage", "upgrade", "claude-desktop", "--json"],
+            &[],
+            None
+        )
+        .status
+        .success()
+    );
+
+    let cd_q1_id = {
+        let mut cd_mcp = sb.spawn_manage_mcp("claude-desktop", &[]);
+        let _ = cd_mcp.initialize();
+        let r = cd_mcp.call_tool(
+            2,
+            "ask_agent",
+            json!({
+                "to": "herdr/alpha/db",
+                "subject": "ClaudeQueued1",
+                "body": "CLAUDE_QUEUED_TO_REVOKE"
+            }),
+            None,
+        );
+        assert_eq!(
+            r["result"]["isError"], false,
+            "claude ask_agent failed: {r}"
+        );
+        let id = r["result"]["structuredContent"]["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            r["result"]["structuredContent"]["data"]["delivery"],
+            "queued"
+        );
+        // Disconnect `claude-desktop` MCP cleanly -> MUST NOT cancel `cd_q1_id`!
+        cd_mcp.close_and_wait();
+        id
+    };
+    assert_eq!(
+        Store::open_readonly(sb.state_dir())
+            .unwrap()
+            .get_queue_item(&cd_q1_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        patmat_core::QueueItemState::Queued,
+        "disconnect MUST NOT cancel queued management item"
+    );
+
+    // Also queue a `claude-desktop` item on `herdr/beta/qa` (which is held by draft, then
+    // cleared while `claude-desktop` is DISCONNECTED -> proves disconnect allows delivery!).
+    fs::write(sb.mock_state().join("screen_w1:p3"), draft_screen).unwrap();
+    let cd_disc_id = {
+        let mut cd_mcp = sb.spawn_manage_mcp("claude-desktop", &[]);
+        let _ = cd_mcp.initialize();
+        let r = cd_mcp.call_tool(
+            2,
+            "ask_agent",
+            json!({
+                "to": "herdr/beta/qa",
+                "subject": "DisconnectDelivers",
+                "body": "DISCONNECT_STILL_DELIVERS"
+            }),
+            None,
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let id = r["result"]["structuredContent"]["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        cd_mcp.close_and_wait();
+        id
+    };
+    fs::write(sb.mock_state().join("screen_w1:p3"), idle_screen).unwrap();
+    assert!(
+        wait_cond(
+            Duration::from_secs(6),
+            Box::new(|| {
+                sb.deliveries().iter().any(|d| {
+                    d["text"]
+                        .as_str()
+                        .is_some_and(|t| t.contains("DISCONNECT_STILL_DELIVERS"))
+                })
+            }),
+        ),
+        "disconnected client's queued item MUST still deliver when target becomes idle"
+    );
+    let _ = cd_disc_id;
+
+    // Queue `codex-desktop`'s item `cx_q1` and peer `web`'s item `peer_keep` on `db` alongside `cd_q1_id`.
+    let cx_q1_id = {
+        let mut cx_mcp = sb.spawn_manage_mcp("codex-desktop", &[]);
+        let _ = cx_mcp.initialize();
+        let r = cx_mcp.call_tool(
+            2,
+            "ask_agent",
+            json!({
+                "to": "herdr/alpha/db",
+                "subject": "CodexUntouched",
+                "body": "CODEX_UNTOUCHED_BY_CLAUDE_REVOKE"
+            }),
+            None,
+        );
+        assert_eq!(r["result"]["isError"], false, "codex ask_agent failed: {r}");
+        let id = r["result"]["structuredContent"]["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        cx_mcp.close_and_wait();
+        id
+    };
+    let peer_keep_id = {
+        let out = sb.run_cmd(
+            &["ask", "db", "-s", "PeerKeep", "--json"],
+            &web_env,
+            Some("PEER_UNTOUCHED_BY_REVOKE"),
+        );
+        assert_eq!(out.status.code(), Some(0));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    // 5a. Revoke commit fault injection (`revoke_db_commit`) -> exit 10 + full rollback!
+    fs::write(
+        sb.state_dir().join("test_pair_fault.json"),
+        r#"{"fail_stage":"revoke_db_commit"}"#,
+    )
+    .unwrap();
+    let rev_fault = sb.revoke_desktop("claude-desktop");
+    assert_eq!(rev_fault.status.code(), Some(10));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&rev_fault.stdout).unwrap()["error"]["code"],
+        "store_failure"
+    );
+    assert_eq!(
+        Store::open_readonly(sb.state_dir())
+            .unwrap()
+            .get_queue_item(&cd_q1_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        patmat_core::QueueItemState::Queued,
+        "failed revoke commit MUST roll back queued item cancellation"
+    );
+
+    // 5b. Arm `patmat manage result <cd_q1_id> --wait 10` waiter, then run real revoke!
+    let wait_rev = {
+        let bin = sb.patmat_bin();
+        let path_env = sb.path_env();
+        let home = sb.home_dir().to_path_buf();
+        let mock_state = sb.mock_state().to_path_buf();
+        let state_dir = sb.state_dir().to_path_buf();
+        let sock_path = sb.socket_path().to_path_buf();
+        let id_c = cd_q1_id.clone();
+        thread::spawn(move || {
+            let t0 = Instant::now();
+            let out = Command::new(bin)
+                .args(["manage", "result", &id_c, "--wait", "10", "--json"])
+                .env_clear()
+                .env("PATH", path_env)
+                .env("HOME", home)
+                .env("MOCK_STATE", mock_state)
+                .env("PATMAT_TEST_MODE", "1")
+                .env("PATMAT_STATE_DIR", state_dir)
+                .env("PATMAT_SOCKET", sock_path)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            (out, t0.elapsed())
+        })
+    };
+    assert!(sb.wait_for_waiters(1, Duration::from_secs(6)));
+
+    let rev_ok = sb.revoke_desktop("claude-desktop");
+    assert_eq!(rev_ok.status.code(), Some(0));
+    let rev_j: Value = serde_json::from_slice(&rev_ok.stdout).unwrap();
+    assert_eq!(rev_j["data"]["cancelled_tasks"], 1);
+    assert_eq!(rev_j["data"]["cancelled_task_ids"], json!([cd_q1_id]));
+
+    let (wait_rev_out, wait_rev_elapsed) = wait_rev.join().unwrap();
+    assert!(
+        wait_rev_elapsed < Duration::from_secs(5),
+        "manage result --wait must wake promptly on pairing revocation"
+    );
+    assert_eq!(wait_rev_out.status.code(), Some(14));
+    let wr_j: Value = serde_json::from_slice(&wait_rev_out.stdout).unwrap();
+    assert_eq!(wr_j["error"]["code"], "cancelled");
+    assert_eq!(wr_j["data"]["queue_state"], "cancelled");
+    assert_eq!(wr_j["data"]["cancel_reason"], "credential_revoked");
+
+    // `cx_q1_id` and `peer_keep_id` remain `queued` untouched!
+    {
+        let st = Store::open_readonly(sb.state_dir()).unwrap();
+        assert_eq!(
+            st.get_queue_item(&cx_q1_id).unwrap().unwrap().state,
+            patmat_core::QueueItemState::Queued
+        );
+        assert_eq!(
+            st.get_queue_item(&peer_keep_id).unwrap().unwrap().state,
+            patmat_core::QueueItemState::Queued
+        );
+    }
+
+    // Re-pair + upgrade `claude-desktop` -> MUST NEVER resurrect `cd_q1_id`!
+    assert!(
+        sb.pair_desktop("claude-desktop", &claude_app)
+            .status
+            .success()
+    );
+    assert!(
+        sb.run_cmd(
+            &["manage", "upgrade", "claude-desktop", "--json"],
+            &[],
+            None
+        )
+        .status
+        .success()
+    );
+    assert_eq!(
+        Store::open_readonly(sb.state_dir())
+            .unwrap()
+            .get_queue_item(&cd_q1_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        patmat_core::QueueItemState::Cancelled
+    );
+
+    // Cancel `cx_q1_id` and `peer_keep_id` via `codex-desktop` MCP `cancel_task` to keep queue
+    // clean for the two ordering tests.
+    {
+        let mut cx_mcp = sb.spawn_manage_mcp("codex-desktop", &[]);
+        let _ = cx_mcp.initialize();
+        let c1 = cx_mcp.call_tool(2, "cancel_task", json!({ "id": cx_q1_id }), None);
+        assert_eq!(c1["result"]["isError"], false);
+        let c2 = cx_mcp.call_tool(3, "cancel_task", json!({ "id": peer_keep_id }), None);
+        assert_eq!(c2["result"]["isError"], false);
+        cx_mcp.close_and_wait();
+    }
+
+    // 6. ORDERING 1 — Revoke-before-send (`test_pause_before_claim.gate`):
+    //    Enqueue `cd_rbs` (from `claude-desktop`) ahead of `cx_after` (from `codex-desktop`).
+    //    Pause worker strictly BEFORE send claim of `cd_rbs`, run `manage revoke claude-desktop`,
+    //    release gate -> `cd_rbs` NEVER acquires send claim (ZERO delivery!), `cx_after` delivers!
+    let cd_rbs_id = {
+        let mut cd_mcp = sb.spawn_manage_mcp("claude-desktop", &[]);
+        let _ = cd_mcp.initialize();
+        let r = cd_mcp.call_tool(
+            2,
+            "ask_agent",
+            json!({
+                "to": "herdr/alpha/db",
+                "subject": "RevokeBeforeSend",
+                "body": "NEVER_DELIVER_REVOKE_BEFORE_SEND"
+            }),
+            None,
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let id = r["result"]["structuredContent"]["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        cd_mcp.close_and_wait();
+        id
+    };
+    let cx_after_id = {
+        let mut cx_mcp = sb.spawn_manage_mcp("codex-desktop", &[]);
+        let _ = cx_mcp.initialize();
+        let r = cx_mcp.call_tool(
+            2,
+            "ask_agent",
+            json!({
+                "to": "herdr/alpha/db",
+                "subject": "AfterRevokedHead",
+                "body": "DELIVER_AFTER_REVOKED_HEAD"
+            }),
+            None,
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let id = r["result"]["structuredContent"]["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        cx_mcp.close_and_wait();
+        id
+    };
+
+    let gate_path = sb.state_dir().join("test_pause_before_claim.gate");
+    let marker_path = sb.state_dir().join("test_paused_before_claim.marker");
+    let _ = fs::remove_file(&marker_path);
+    fs::write(&gate_path, &cd_rbs_id).unwrap();
+    let delivs_before_rbs = sb.deliveries().len();
+    fs::write(sb.mock_state().join("screen_w1:p2"), idle_screen).unwrap();
+    assert!(
+        wait_cond(
+            Duration::from_secs(6),
+            Box::new(|| {
+                fs::read_to_string(&marker_path)
+                    .ok()
+                    .is_some_and(|s| s.trim() == cd_rbs_id)
+            }),
+        ),
+        "worker must pause at pre-claim gate for {cd_rbs_id}"
+    );
+    let rev_rbs = sb.revoke_desktop("claude-desktop");
+    assert_eq!(rev_rbs.status.code(), Some(0));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&rev_rbs.stdout).unwrap()["data"]["cancelled_task_ids"],
+        json!([cd_rbs_id])
+    );
+    let _ = fs::remove_file(&gate_path);
+
+    assert!(
+        wait_cond(
+            Duration::from_secs(6),
+            Box::new(|| sb.deliveries().len() == delivs_before_rbs + 1),
+        ),
+        "only cx_after must deliver after revoked head is cancelled"
+    );
+    thread::sleep(Duration::from_millis(150));
+    let rbs_delivs = sb.deliveries();
+    assert_eq!(rbs_delivs.len(), delivs_before_rbs + 1);
+    let rbs_txt = rbs_delivs.last().unwrap()["text"].as_str().unwrap();
+    assert!(rbs_txt.contains("DELIVER_AFTER_REVOKED_HEAD") && rbs_txt.contains(&cx_after_id));
+    assert!(!rbs_txt.contains("NEVER_DELIVER_REVOKE_BEFORE_SEND"));
+    assert!(!rbs_txt.contains("CLAUDE_QUEUED_TO_REVOKE"));
+
+    // 7. ORDERING 2 — Send-before-revoke (`deliver_hold_w1:p2`):
+    //    Re-pair `claude-desktop` (Full), hold `db` prompt in-flight (`state = 'sending'`),
+    //    enqueue a second `claude-desktop` item `cd_behind` (`state = 'queued'`), then revoke!
+    //    - `cd_behind` MUST be cancelled (`cancelled_task_ids == [cd_behind]`).
+    //    - `cd_inflight` MUST NOT be cancelled; once released it finishes `delivered`, `db`
+    //      replies, and OTHER trusted entries (`patmat manage result` AND `codex-desktop`) query
+    //      the completed reply!
+    //    - Also verify `patmat manage cancel <running_id>` refuses with `cannot_cancel` guiding to
+    //      `interrupt_agent`!
+    assert!(
+        sb.pair_desktop("claude-desktop", &claude_app)
+            .status
+            .success()
+    );
+    assert!(
+        sb.run_cmd(
+            &["manage", "upgrade", "claude-desktop", "--json"],
+            &[],
+            None
+        )
+        .status
+        .success()
+    );
+    let hold_path = sb.mock_state().join("deliver_hold_w1:p2");
+    let entered_path = sb.mock_state().join("deliver_entered_w1:p2");
+    let _ = fs::remove_file(&entered_path);
+    fs::write(&hold_path, "1").unwrap();
+    let delivs_before_sbr = sb.deliveries().len();
+
+    let mut cd_mcp_sbr = sb.spawn_manage_mcp("claude-desktop", &[]);
+    let _ = cd_mcp_sbr.initialize();
+    cd_mcp_sbr.send_tool_call(
+        2,
+        "ask_agent",
+        json!({
+            "to": "herdr/alpha/db",
+            "subject": "SendBeforeRevokeInflight",
+            "body": "INFLIGHT_CONTINUES_AFTER_REVOKE"
+        }),
+        None,
+    );
+    assert!(
+        wait_cond(Duration::from_secs(6), Box::new(|| entered_path.exists())),
+        "in-flight send must enter mock herdr prompt hold"
+    );
+    let cd_inflight_id: String = Store::open_readonly(sb.state_dir())
+        .unwrap()
+        .connection()
+        .query_row(
+            "SELECT message_id FROM delivery_queue WHERE state = 'sending' ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .expect("sending row must exist during hold");
+
+    // Enqueue a second unstarted `claude-desktop` item directly via another MCP session while
+    // `cd_inflight_id` is `sending` (it stays `queued` behind `cd_inflight_id`? Wait: `ask_agent`
+    // acquires `target_lock`, so enqueue `cd_behind` on `herdr/beta/qa` held by draft!).
+    fs::write(sb.mock_state().join("screen_w1:p3"), draft_screen).unwrap();
+    let cd_behind_id = {
+        let mut cd_mcp_2 = sb.spawn_manage_mcp("claude-desktop", &[]);
+        let _ = cd_mcp_2.initialize();
+        let r = cd_mcp_2.call_tool(
+            2,
+            "ask_agent",
+            json!({
+                "to": "herdr/beta/qa",
+                "subject": "UnstartedBehindRevoke",
+                "body": "NEVER_DELIVER_UNSTARTED_ON_REVOKE"
+            }),
+            None,
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let id = r["result"]["structuredContent"]["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        cd_mcp_2.close_and_wait();
+        id
+    };
+
+    // Revoke `claude-desktop` WHILE `cd_inflight_id` is `sending` and `cd_behind_id` is `queued`!
+    let rev_sbr = sb.revoke_desktop("claude-desktop");
+    assert_eq!(rev_sbr.status.code(), Some(0));
+    let rev_sbr_j: Value = serde_json::from_slice(&rev_sbr.stdout).unwrap();
+    assert_eq!(rev_sbr_j["data"]["cancelled_tasks"], 1);
+    assert_eq!(
+        rev_sbr_j["data"]["cancelled_task_ids"],
+        json!([cd_behind_id])
+    );
+
+    // Release in-flight hold + `qa` draft: ONLY `cd_inflight_id` completes delivery!
+    let _ = fs::remove_file(&hold_path);
+    fs::write(sb.mock_state().join("screen_w1:p3"), idle_screen).unwrap();
+    let _ = cd_mcp_sbr.recv();
+    cd_mcp_sbr.close_and_wait();
+
+    assert!(
+        wait_cond(
+            Duration::from_secs(6),
+            Box::new(|| {
+                Store::open_readonly(sb.state_dir())
+                    .ok()
+                    .and_then(|s| s.get_queue_item(&cd_inflight_id).ok().flatten())
+                    .is_some_and(|q| q.state == patmat_core::QueueItemState::Delivered)
+            }),
+        ),
+        "in-flight task must finish delivered after send-before-revoke"
+    );
+    thread::sleep(Duration::from_millis(150));
+    let sbr_delivs = sb.deliveries();
+    assert_eq!(
+        sbr_delivs.len(),
+        delivs_before_sbr + 1,
+        "only in-flight item delivers; cancelled unstarted item MUST NOT deliver"
+    );
+    assert!(
+        sbr_delivs.last().unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .contains("INFLIGHT_CONTINUES_AFTER_REVOKE")
+    );
+
+    // Management CLI cancelling the running (delivered, unanswered) task -> `cannot_cancel`
+    // guiding to `interrupt_agent`!
+    let can_running = sb.run_cmd(&["manage", "cancel", &cd_inflight_id, "--json"], &[], None);
+    assert_eq!(can_running.status.code(), Some(11));
+    let cr_j: Value = serde_json::from_slice(&can_running.stdout).unwrap();
+    assert_eq!(cr_j["error"]["code"], "cannot_cancel");
+    assert_eq!(cr_j["error"]["delivery"], "delivered");
+    assert!(
+        cr_j["error"]["next_step"]
+            .as_str()
+            .unwrap_or("")
+            .contains("interrupt_agent"),
+        "management cancel of running task must guide to `interrupt_agent`: {cr_j}"
+    );
+
+    // `db` replies to `cd_inflight_id`, and OTHER trusted entries (`manage result` AND
+    // `codex-desktop` MCP `get_result`) query the completed work seamlessly!
+    let rep_inf = sb.run_cmd(
+        &["reply", &cd_inflight_id, "--json"],
+        &db_env,
+        Some("INFLIGHT_WORK_COMPLETED_OK"),
+    );
+    assert_eq!(rep_inf.status.code(), Some(0));
+
+    let cli_res = sb.run_cmd(&["manage", "result", &cd_inflight_id, "--json"], &[], None);
+    assert_eq!(cli_res.status.code(), Some(0));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&cli_res.stdout).unwrap()["data"]["reply"]["body"],
+        "INFLIGHT_WORK_COMPLETED_OK"
+    );
+    {
+        let mut cx_mcp = sb.spawn_manage_mcp("codex-desktop", &[]);
+        let _ = cx_mcp.initialize();
+        let cx_res = cx_mcp.call_tool(
+            2,
+            "get_result",
+            json!({ "id": cd_inflight_id, "wait_seconds": 0 }),
+            None,
+        );
+        assert_eq!(
+            cx_res["result"]["isError"], false,
+            "codex get_result failed: {cx_res}"
+        );
+        assert_eq!(
+            cx_res["result"]["structuredContent"]["data"]["reply"]["body"],
+            "INFLIGHT_WORK_COMPLETED_OK"
+        );
+        cx_mcp.close_and_wait();
+    }
+
+    // 8. Dual-entry concurrent race (`Barrier`: CLI `manage cancel` vs `codex-desktop` MCP
+    //    `cancel_task`) on the same queued item -> EXACTLY ONE succeeds, zero deliveries!
+    fs::write(sb.mock_state().join("screen_w1:p2"), draft_screen).unwrap();
+    let dual_id = {
+        let mut cx_mcp = sb.spawn_manage_mcp("codex-desktop", &[]);
+        let _ = cx_mcp.initialize();
+        let r = cx_mcp.call_tool(
+            2,
+            "ask_agent",
+            json!({
+                "to": "herdr/alpha/db",
+                "subject": "DualEntryCancel",
+                "body": "NEVER_DELIVER_DUAL_CANCELLED"
+            }),
+            None,
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let id = r["result"]["structuredContent"]["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        cx_mcp.close_and_wait();
+        id
+    };
+
+    let dual_barrier = Arc::new(Barrier::new(2));
+    let t_cli = {
+        let b = Arc::clone(&dual_barrier);
+        let bin = sb.patmat_bin();
+        let path_env = sb.path_env();
+        let home = sb.home_dir().to_path_buf();
+        let mock_state = sb.mock_state().to_path_buf();
+        let state_dir = sb.state_dir().to_path_buf();
+        let sock_path = sb.socket_path().to_path_buf();
+        let id_c = dual_id.clone();
+        thread::spawn(move || {
+            b.wait();
+            Command::new(bin)
+                .args(["manage", "cancel", &id_c, "--json"])
+                .env_clear()
+                .env("PATH", path_env)
+                .env("HOME", home)
+                .env("MOCK_STATE", mock_state)
+                .env("PATMAT_TEST_MODE", "1")
+                .env("PATMAT_STATE_DIR", state_dir)
+                .env("PATMAT_SOCKET", sock_path)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap()
+        })
+    };
+    let mut cx_race = sb.spawn_manage_mcp("codex-desktop", &[]);
+    let _ = cx_race.initialize();
+    let t_mcp = {
+        let b = Arc::clone(&dual_barrier);
+        let id_c = dual_id.clone();
+        thread::spawn(move || {
+            b.wait();
+            let res = cx_race.call_tool(2, "cancel_task", json!({ "id": id_c }), None);
+            cx_race.close_and_wait();
+            res
+        })
+    };
+
+    let cli_race_out = t_cli.join().unwrap();
+    let mcp_race_res = t_mcp.join().unwrap();
+    let cli_ok = cli_race_out.status.code() == Some(0);
+    let mcp_ok = mcp_race_res["result"]["isError"] == false;
+    assert_eq!(
+        (cli_ok as u8) + (mcp_ok as u8),
+        1,
+        "EXACTLY ONE entry must win dual-entry cancel race! cli={:?} mcp={mcp_race_res}",
+        String::from_utf8_lossy(&cli_race_out.stdout)
+    );
+    if !cli_ok {
+        assert_eq!(cli_race_out.status.code(), Some(11));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&cli_race_out.stdout).unwrap()["error"]["code"],
+            "cannot_cancel"
+        );
+    }
+    if !mcp_ok {
+        assert_eq!(
+            mcp_race_res["result"]["structuredContent"]["error"]["code"],
+            "cannot_cancel"
+        );
+    }
+
+    let delivs_before_clear = sb.deliveries().len();
+    fs::write(sb.mock_state().join("screen_w1:p2"), idle_screen).unwrap();
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        sb.deliveries().len(),
+        delivs_before_clear,
+        "dual-entry cancelled item MUST produce zero deliveries"
+    );
+
+    sb.stop_daemon();
+}
+
+#[test]
+fn fix12_4_management_initiator_attribution_matches_conversation_across_reconnect_without_tightening_reads()
+ {
+    use patmat::desktop::codex as cdx;
+    use patmat_store::Store;
+
+    let sb = desktop_common::DesktopSandbox::new();
+    let hosts = sb.seed_two_host_roster();
+    sb.approve_cli_auth();
+    let sock_a = hosts.herdr_alpha_socket.clone();
+
+    let codex_ident = patmat::desktop::profile_for_client("codex-desktop")
+        .unwrap()
+        .expected_identity();
+    let codex_app = sb.create_mock_app(
+        "ChatGPT",
+        codex_ident.bundle_id,
+        codex_ident.team_id,
+        codex_ident.signing_policy,
+    );
+    let can_codex = fs::canonicalize(&codex_app).unwrap_or_else(|_| codex_app.clone());
+    let codex_cli = desktop_common::mock_process_node_with_role(
+        2002,
+        2001,
+        2_500_000,
+        can_codex.join(cdx::CODEX_CLI_APP_REL_PATH),
+        true,
+        desktop_common::mock_signed_sig_with_bundle(
+            cdx::CODEX_CLI_APP_BUNDLE_ID,
+            cdx::CODEX_CLI_APP_SIGNING_ID,
+            cdx::CODEX_TEAM_ID,
+            patmat::desktop::SigningPolicy::AppleGenericDeveloperId,
+            false,
+        ),
+        Some(patmat::desktop::ProcessArgvRole::CodexCliAppServer),
+    );
+    let aperitif = desktop_common::mock_process_node_with_role(
+        2001,
+        1000,
+        2_000_000,
+        can_codex.join(cdx::CODEX_APERITIF_HELPER_REL_PATH),
+        true,
+        desktop_common::mock_signed_sig_with_bundle(
+            cdx::CODEX_APERITIF_HELPER_BUNDLE_ID,
+            cdx::CODEX_APERITIF_HELPER_SIGNING_ID,
+            cdx::CODEX_TEAM_ID,
+            patmat::desktop::SigningPolicy::AppleGenericDeveloperId,
+            false,
+        ),
+        Some(patmat::desktop::ProcessArgvRole::CodexAperitifNodeService),
+    );
+    let codex_chain = desktop_common::mock_helper_launch_chain(
+        &can_codex,
+        cdx::CODEX_BUNDLE_ID,
+        cdx::CODEX_TEAM_ID,
+        vec![codex_cli, aperitif],
+        &sb.patmat_bin(),
+    );
+    sb.set_mock_chains(&[("codex-desktop", codex_chain)]);
+    assert!(
+        sb.pair_desktop("codex-desktop", &codex_app)
+            .status
+            .success()
+    );
+    assert!(
+        sb.run_cmd(&["manage", "upgrade", "codex-desktop", "--json"], &[], None)
+            .status
+            .success()
+    );
+
+    // 1. Connection 1 initiates `ask_agent` in conversation `thread-alpha`.
+    let mut mcp1 = sb.spawn_manage_mcp("codex-desktop", &[]);
+    let _ = mcp1.initialize();
+    let ask_resp = mcp1.call_tool(
+        10,
+        "ask_agent",
+        json!({
+            "to": "herdr/alpha/db@w1:p2",
+            "subject": "Fix12-4",
+            "body": "Check initiator attribution"
+        }),
+        Some(json!({ "x-codex-turn-metadata": { "thread_id": "thread-alpha" } })),
+    );
+    assert_eq!(
+        ask_resp["result"]["isError"], false,
+        "ask failed: {ask_resp}"
+    );
+    let ask_data = &ask_resp["result"]["structuredContent"]["data"];
+    let ask_id = ask_data["id"].as_str().unwrap().to_string();
+    let orig_conn_id = ask_data["from"]["connection_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let orig_conv_id = ask_data["from"]["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Target `db` commits a positive explicit answer.
+    let db_env = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p2"),
+        ("HERDR_SOCKET_PATH", sock_a.as_str()),
+    ];
+    let rep = sb.run_cmd(
+        &["reply", &ask_id, "--json"],
+        &db_env,
+        Some("FIX12_4_POSITIVE_ANSWER"),
+    );
+    assert!(
+        rep.status.success(),
+        "reply failed: {}",
+        String::from_utf8_lossy(&rep.stderr)
+    );
+
+    // 2. Bystander 1: SAME `codex-desktop` principal & connection, DIFFERENT conversation
+    //    `thread-beta` -> read succeeds (permissions NOT tightened), `initiator_pulled_at` stays None!
+    let other_conv_res = mcp1.call_tool(
+        11,
+        "get_result",
+        json!({ "id": ask_id, "wait_seconds": 0 }),
+        Some(json!({ "x-codex-turn-metadata": { "thread_id": "thread-beta" } })),
+    );
+    assert_eq!(
+        other_conv_res["result"]["isError"], false,
+        "got {other_conv_res}"
+    );
+    assert_eq!(
+        other_conv_res["result"]["structuredContent"]["data"]["reply"]["body"],
+        "FIX12_4_POSITIVE_ANSWER"
+    );
+    {
+        let store = Store::open_readonly(sb.state_dir()).unwrap();
+        let meta = store
+            .get_ask_record(&ask_id)
+            .unwrap()
+            .unwrap()
+            .task_meta
+            .unwrap();
+        assert_eq!(
+            meta.initiator_pulled_at, None,
+            "bystander conversation in same desktop app MUST NOT record initiator_pulled_at"
+        );
+    }
+
+    // 3. Bystander 2: Explicit CLI `manage result` -> read succeeds, `initiator_pulled_at` stays None!
+    let cli_res = sb.run_cmd(&["manage", "result", &ask_id, "--json"], &[], None);
+    assert!(cli_res.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&cli_res.stdout).unwrap()["data"]["reply"]["body"],
+        "FIX12_4_POSITIVE_ANSWER"
+    );
+    {
+        let store = Store::open_readonly(sb.state_dir()).unwrap();
+        let meta = store
+            .get_ask_record(&ask_id)
+            .unwrap()
+            .unwrap()
+            .task_meta
+            .unwrap();
+        assert_eq!(
+            meta.initiator_pulled_at, None,
+            "bystander CLI query MUST NOT record initiator_pulled_at"
+        );
+    }
+
+    // 4. Close Connection 1 & open brand-new Connection 2 (NEW `connection_id`!) in the SAME
+    //    conversation `thread-alpha` -> MUST recognize original initiator across reconnect and
+    //    record `initiator_pulled_at`!
+    mcp1.close_and_wait();
+    let mut mcp2 = sb.spawn_manage_mcp("codex-desktop", &[]);
+    let _ = mcp2.initialize();
+    let reconnect_probe = mcp2.call_tool(
+        19,
+        "ask_agent",
+        json!({
+            "to": "herdr/alpha/db@w1:p2",
+            "subject": "ConnCheck",
+            "body": "verify new connection id"
+        }),
+        Some(json!({ "x-codex-turn-metadata": { "thread_id": "thread-alpha" } })),
+    );
+    assert_eq!(reconnect_probe["result"]["isError"], false);
+    let new_conn_id =
+        reconnect_probe["result"]["structuredContent"]["data"]["from"]["connection_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let new_conv_id =
+        reconnect_probe["result"]["structuredContent"]["data"]["from"]["conversation_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    assert_ne!(
+        new_conn_id, orig_conn_id,
+        "reconnect must have a new connection_id"
+    );
+    assert_eq!(
+        new_conv_id, orig_conv_id,
+        "same thread_id must preserve conversation_id across reconnect"
+    );
+
+    let reconnect_pull = mcp2.call_tool(
+        20,
+        "get_result",
+        json!({ "id": ask_id, "wait_seconds": 0 }),
+        Some(json!({ "x-codex-turn-metadata": { "thread_id": "thread-alpha" } })),
+    );
+    assert_eq!(
+        reconnect_pull["result"]["isError"], false,
+        "got {reconnect_pull}"
+    );
+    assert_eq!(
+        reconnect_pull["result"]["structuredContent"]["data"]["reply"]["body"],
+        "FIX12_4_POSITIVE_ANSWER"
+    );
+    {
+        let store = Store::open_readonly(sb.state_dir()).unwrap();
+        let meta = store
+            .get_ask_record(&ask_id)
+            .unwrap()
+            .unwrap()
+            .task_meta
+            .unwrap();
+        assert!(
+            meta.initiator_pulled_at.is_some(),
+            "reconnected original initiator in SAME conversation MUST record initiator_pulled_at"
+        );
+    }
+
+    mcp2.close_and_wait();
     sb.stop_daemon();
 }

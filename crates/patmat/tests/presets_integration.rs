@@ -46,7 +46,13 @@ impl PresetSandbox {
         let root = TempDir::new().unwrap();
         let sock_dir = tempfile::Builder::new()
             .prefix("pm23-")
-            .tempdir_in("/private/tmp")
+            .tempdir_in(if cfg!(target_os = "macos") {
+                std::path::PathBuf::from("/private/tmp")
+            } else if cfg!(unix) {
+                std::path::PathBuf::from("/tmp")
+            } else {
+                std::env::temp_dir()
+            })
             .unwrap();
         fs::set_permissions(sock_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -395,7 +401,7 @@ fn presets_cli_and_mcp_scopes_defaults_allowed_installed_verified() {
     assert_eq!(find_client("kimi")["allowed"], true);
     assert_eq!(find_client("kimi")["installed"], false);
     assert_eq!(find_client("kimi")["verified"], false);
-    assert_eq!(find_client("dsh")["allowed"], false);
+    assert_eq!(find_client("dsh")["allowed"], true);
     assert_eq!(find_client("dsh")["installed"], true);
     assert_eq!(find_client("dsh")["verified"], false);
 
@@ -445,7 +451,7 @@ fn presets_cli_and_mcp_scopes_defaults_allowed_installed_verified() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(lines[0]["result"]["tools"].as_array().unwrap().len(), 15);
+    assert_eq!(lines[0]["result"]["tools"].as_array().unwrap().len(), 16);
     assert_eq!(lines[1]["result"]["isError"], false);
     assert_eq!(lines[1]["result"]["structuredContent"]["ok"], true);
     assert_eq!(
@@ -519,18 +525,27 @@ fn config_validation_rejects_duplicates_bad_types_safety_conflicts_and_preserves
     assert_eq!(doc["data"]["issues"][0]["kind"], "safety_baseline_conflict");
     assert_eq!(fs::read_to_string(&cfg_path).unwrap(), bad_safety);
 
-    // Case 4: `dsh` in preset -> exit 12 (`client_unsupported`), file preserved.
-    let dsh_cfg = "[presets.blocked-dsh]\nkind = \"dsh\"\n";
+    // Case 4: `dsh` in preset validates cleanly after Issue #45 (ACP execution), while unknown
+    //         shell kinds still fail closed with exit 2 and preserve the config file untouched.
+    let dsh_cfg = "[presets.acp-dsh]\nkind = \"dsh\"\n";
     fs::write(&cfg_path, dsh_cfg).unwrap();
     let out = sb
         .cmd(&["presets", "--validate", "--json"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(12));
+    assert_eq!(out.status.code(), Some(0));
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(doc["error"]["code"], "client_unsupported");
-    assert_eq!(doc["data"]["issues"][0]["kind"], "client_unsupported");
+    assert_eq!(doc["data"]["valid"], true);
     assert_eq!(fs::read_to_string(&cfg_path).unwrap(), dsh_cfg);
+
+    let bad_kind_cfg = "[presets.blocked-sh]\nkind = \"bash\"\n";
+    fs::write(&cfg_path, bad_kind_cfg).unwrap();
+    let out = sb
+        .cmd(&["presets", "--validate", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), bad_kind_cfg);
 
     // Case 5: Valid config with all Phase 2 reserved sections (`[naming]`, `[card]`, `[concurrency]`, `[retention]`).
     let reserved_ok = r#"
@@ -724,7 +739,7 @@ args = ["--bare"]
             "override {bad_flag:?} must fail with exit 2"
         );
     }
-    // 4. `main` scope preset rejected for `spawn`; `dsh` override rejected with exit 12.
+    // 4. `main` scope preset and unsupported shell override rejected with exit 2 before host calls.
     let main_bad = sb
         .cmd(&["spawn", "--preset", "main", "--json"])
         .env("HERDR_ENV", "1")
@@ -733,15 +748,15 @@ args = ["--bare"]
         .unwrap();
     assert_eq!(main_bad.status.code(), Some(2));
 
-    let dsh_bad = sb
-        .cmd(&["spawn", "dsh", "--preset", "review", "--json"])
+    let shell_bad = sb
+        .cmd(&["spawn", "bash", "--preset", "review", "--json"])
         .env("HERDR_ENV", "1")
         .env("HERDR_PANE_ID", "w1:p1")
         .output()
         .unwrap();
-    assert_eq!(dsh_bad.status.code(), Some(12));
-    let dsh_doc: Value = serde_json::from_slice(&dsh_bad.stdout).unwrap();
-    assert_eq!(dsh_doc["error"]["code"], "client_unsupported");
+    assert_eq!(shell_bad.status.code(), Some(2));
+    let shell_doc: Value = serde_json::from_slice(&shell_bad.stdout).unwrap();
+    assert_eq!(shell_doc["error"]["code"], "unsupported_kind");
 
     let hlog_after = fs::read_to_string(sb.mock_state.join("herdr.log")).unwrap();
     assert!(

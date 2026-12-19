@@ -196,6 +196,16 @@ impl DesktopProfile for DeepSeekDesktopProfile {
         evaluate_against_allowed_chain(chain, &self.allowed_launch_chain())
     }
 
+    fn provenance_ambiguity(&self, _chain: &VerifiedChain, verified_role: &str) -> Option<String> {
+        // ADR 0005 / Q5 / Q29: DeepSeek Harness Desktop shares its Electron main process /
+        // generic utility helper across desktop execution contexts without an MCP-only argv
+        // contract, so newly added sensitive Phase 3 management operations require independent
+        // local user confirmation (cancel = zero side effects).
+        Some(format!(
+            "deepseek-desktop verified launch chain ({verified_role}) cannot cryptographically isolate all in-app execution contexts; independent local user confirmation is required for sensitive Phase 3 management operations"
+        ))
+    }
+
     fn conversation_key(&self, _meta: &Value) -> ConversationKey {
         // P0-C: DeepSeek Harness Desktop has no verified product-specific conversation metadata
         // contract. Generic `_meta.{conversation_id,session_id,thread_id}` and other products'
@@ -215,7 +225,7 @@ mod tests {
     use crate::desktop::registration::validate_registration_plan;
 
     fn app_path() -> PathBuf {
-        PathBuf::from("/Applications/DeepSeek Harness.app")
+        crate::desktop::test_abs_path("/Applications/DeepSeek Harness.app")
     }
 
     fn dev_id_sig(signing_id: &str, team_id: &str, matches_req: bool) -> VerifiedCodeSignature {
@@ -235,7 +245,7 @@ mod tests {
             pid: 3000,
             ppid,
             start_time_us: 3_000_000,
-            canonical_executable: PathBuf::from("/Users/test/.local/bin/patmat-rs"),
+            canonical_executable: crate::desktop::test_abs_path("/Users/test/.local/bin/patmat-rs"),
             in_paired_bundle: false,
             signature: VerifiedCodeSignature {
                 valid: true,
@@ -303,8 +313,8 @@ mod tests {
         assert!(req.contains("identifier \"com.deepseek.dsh\""));
         assert!(req.contains("subject.OU] = \"NAN929V4UM\""));
 
-        let plan =
-            PROFILE.registration(Path::new("/Users/example/pat-mat/target/release/patmat-rs"));
+        let exe = crate::desktop::test_abs_path("/Users/example/pat-mat/target/release/patmat-rs");
+        let plan = PROFILE.registration(&exe);
         validate_registration_plan(&plan).expect("valid registration plan");
         assert_eq!(plan.format, RegistrationFormat::SettingsUi);
         assert!(matches!(
@@ -318,7 +328,7 @@ mod tests {
         assert!(plan.snippet.contains("Server name: patmat-manage"));
         assert!(
             plan.snippet
-                .contains("Command: /Users/example/pat-mat/target/release/patmat-rs")
+                .contains(&format!("Command: {}", exe.to_string_lossy()))
         );
         assert!(
             plan.snippet
@@ -389,7 +399,7 @@ mod tests {
             pid: 2001,
             ppid: 1000,
             start_time_us: 2_000_000,
-            canonical_executable: PathBuf::from("/opt/homebrew/bin/dsh"),
+            canonical_executable: crate::desktop::test_abs_path("/opt/homebrew/bin/dsh"),
             in_paired_bundle: false,
             signature: dev_id_sig("dsh", EXPECTED_TEAM_ID, false),
             argv_role: None,
@@ -415,7 +425,7 @@ mod tests {
 
         // 2. External raw `node` and bundled `runtime/bin/node` (even if signed with Team ID!).
         for node_path in [
-            PathBuf::from("/opt/homebrew/bin/node"),
+            crate::desktop::test_abs_path("/opt/homebrew/bin/node"),
             app.join("Contents/Resources/runtime/bin/node"),
         ] {
             let in_bundle = path_within_bundle(&node_path, &app);

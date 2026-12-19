@@ -53,7 +53,13 @@ impl Sandbox {
         let root = TempDir::new().unwrap();
         let sock_dir = tempfile::Builder::new()
             .prefix("pmint9-")
-            .tempdir_in("/private/tmp")
+            .tempdir_in(if cfg!(target_os = "macos") {
+                std::path::PathBuf::from("/private/tmp")
+            } else if cfg!(unix) {
+                std::path::PathBuf::from("/tmp")
+            } else {
+                std::env::temp_dir()
+            })
             .unwrap();
         fs::set_permissions(sock_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -249,6 +255,16 @@ case "${1:-}" in
             ;;
         esac
         ;;
+      read)
+        target=$1
+        if [ -f "$state/screen_${target}" ]; then
+          cat "$state/screen_${target}"
+        elif [ -f "$state/screen" ]; then
+          cat "$state/screen"
+        else
+          printf '\033[1m›\033[0m \033[2mAsk to do anything\033[0m\n  ? for shortcuts\n'
+        fi
+        ;;
       start)
         name=$1; kind=""; pane=""; shift
         while [ $# -gt 0 ]; do
@@ -432,11 +448,27 @@ fn seed_three_herdr_agents(sb: &Sandbox) {
     .unwrap();
 }
 
+fn set_herdr_agent_status(sb: &Sandbox, pane_id: &str, status: &str) {
+    let p = sb.mock_state.join("agents.json");
+    let mut doc: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+    for a in doc["result"]["agents"].as_array_mut().unwrap() {
+        if a["pane_id"] == pane_id {
+            a["agent_status"] = json!(status);
+        }
+    }
+    fs::write(&p, doc.to_string()).unwrap();
+}
+
 #[test]
 fn reply_before_wait_after_timeout_reconnect_notification_failure_and_refusal() {
     let sb = Sandbox::new();
     sb.install_mock_herdr();
     seed_three_herdr_agents(&sb);
+    assert!(
+        sb.run_no_stdin(&["daemon", "start", "--json"], &[])
+            .status
+            .success()
+    );
     let web_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
     let db_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")];
 
@@ -461,6 +493,9 @@ fn reply_before_wait_after_timeout_reconnect_notification_failure_and_refusal() 
     assert!(pend_json["data"]["reply"].is_null());
 
     // Recipient replies BEFORE requester waits.
+    // FIX-10.7: requester `web@w1:p1` is idle with empty input so synchronous notification delivers
+    // immediately (and step 2 `prompt_mode=blocked` exercises host rejection -> `failed`).
+    set_herdr_agent_status(&sb, "w1:p1", "idle");
     assert!(
         sb.run_with_stdin(&["reply", &id1], &db_env, "Schema verified.")
             .status
@@ -711,6 +746,8 @@ fn daemon_restart_preserves_state_without_duplicate_notifications_or_redispatch(
     }
     let (id1, id2, id3, id4) = (&ids[0], &ids[1], &ids[2], &ids[3]);
 
+    // FIX-10.7: transition requester `w1:p1` to `idle` with empty input before replies arrive.
+    set_herdr_agent_status(&sb, "w1:p1", "idle");
     assert!(
         sb.run_with_stdin(&["reply", id1], &db_env, "Answer 1")
             .status
@@ -745,6 +782,13 @@ fn daemon_restart_preserves_state_without_duplicate_notifications_or_redispatch(
             .connection()
             .execute(
                 "UPDATE notifications SET state = 'claimed', finished_at = NULL WHERE ask_id = ?1",
+                [id2],
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE notification_jobs SET state = 'claimed', claimed_at = 4000, finished_at = NULL WHERE task_id = ?1",
                 [id2],
             )
             .unwrap();
@@ -1135,7 +1179,7 @@ fn rust_mcp_stdio_nonblocking_wait_cancel_disconnect_and_redacted_log() {
         json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
     );
     let list_resp = read_json(&mut mcp_out);
-    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 15);
+    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 16);
 
     // 2. Non-blocking wait: start `get_result{id: id_a, wait_seconds: 20}` (id=10), then
     //    IMMEDIATELY send `ping` (id=11) and `who` (id=12). Both MUST answer BEFORE id=10!
@@ -1354,6 +1398,11 @@ fn mf08_result_by_operation_returns_request_expired_during_7_day_tombstone_windo
     let sb = Sandbox::new();
     sb.install_mock_herdr();
     seed_three_herdr_agents(&sb);
+    assert!(
+        sb.run_no_stdin(&["daemon", "start", "--json"], &[])
+            .status
+            .success()
+    );
     let web_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
 
     let ask_out = sb.run_with_stdin(
@@ -1829,6 +1878,7 @@ fn f13_formal_mcp_nine_tools_codex_thread_switch_ask_cancel_and_legacy_subcomman
         vec![
             "answer",
             "ask",
+            "cancel_task",
             "card",
             "dismiss",
             "doctor",
@@ -1900,33 +1950,6 @@ fn f13_formal_mcp_nine_tools_codex_thread_switch_ask_cancel_and_legacy_subcomman
         who_none["result"]["structuredContent"]["data"]["me"],
         "w1:p1"
     );
-
-    // F9 + Q12: Durable zero-wait recovery on `delivery_unknown` preserves per-call `thread_override`
-    // (thread-B on w1:p2) instead of misidentifying as process pane w1:p1 (`not_authorized`).
-    fs::write(sb.mock_state.join("prompt_mode"), "stalled_advance\n").unwrap();
-    let deliv_before_tb_unk = sb.deliveries().len();
-    send_line(
-        &mut mcp_in,
-        json!({"jsonrpc":"2.0","id":70,"method":"tools/call","params":{"name":"ask","arguments":{"to":"db","subject":"Thread-B uncertain","body":"check thread override lookup"},"_meta":{"x-codex-turn-metadata":{"thread_id":"thread-B"}}}}),
-    );
-    let tb_unk = read_json(&mut mcp_out);
-    assert_eq!(tb_unk["id"], 70);
-    assert_eq!(tb_unk["result"]["isError"], true);
-    assert_eq!(
-        tb_unk["result"]["structuredContent"]["error"]["code"],
-        "delivery_unknown"
-    );
-    assert_eq!(
-        tb_unk["result"]["structuredContent"]["data"]["id"],
-        tb_unk["result"]["structuredContent"]["error"]["request_id"],
-        "thread-B durable recovery must succeed with thread_override: {tb_unk}"
-    );
-    assert_eq!(
-        tb_unk["result"]["structuredContent"]["data"]["from"]["pane_id"],
-        "w1:p2"
-    );
-    assert_eq!(sb.deliveries().len(), deliv_before_tb_unk + 1);
-    fs::write(sb.mock_state.join("prompt_mode"), "ok\n").unwrap();
 
     // 4. Exercise remaining ordinary tools (`card`, `doctor`, `spawn`, `dismiss`, `ask`, `reply`,
     //    `get_result`) AND structured error responses!
@@ -2107,6 +2130,432 @@ fn f13_formal_mcp_nine_tools_codex_thread_switch_ask_cancel_and_legacy_subcomman
         "Late reply after ask cancel!"
     );
 
+    // 6. F9 + Q12: Durable zero-wait recovery on `delivery_unknown` preserves per-call `thread_override`
+    //    (thread-B on w1:p2) instead of misidentifying as process pane w1:p1 (`not_authorized`).
+    //    (Run after Step 5 because Phase 3 #39 AC4 pauses `db` after `delivery_unknown`.)
+    fs::write(sb.mock_state.join("prompt_mode"), "stalled_advance\n").unwrap();
+    let deliv_before_tb_unk = sb.deliveries().len();
+    send_line(
+        &mut mcp_in,
+        json!({"jsonrpc":"2.0","id":70,"method":"tools/call","params":{"name":"ask","arguments":{"to":"db","subject":"Thread-B uncertain","body":"check thread override lookup"},"_meta":{"x-codex-turn-metadata":{"thread_id":"thread-B"}}}}),
+    );
+    let tb_unk = read_json(&mut mcp_out);
+    assert_eq!(tb_unk["id"], 70);
+    assert_eq!(tb_unk["result"]["isError"], true);
+    assert_eq!(
+        tb_unk["result"]["structuredContent"]["error"]["code"],
+        "delivery_unknown"
+    );
+    assert_eq!(
+        tb_unk["result"]["structuredContent"]["data"]["id"],
+        tb_unk["result"]["structuredContent"]["error"]["request_id"],
+        "thread-B durable recovery must succeed with thread_override: {tb_unk}"
+    );
+    assert_eq!(
+        tb_unk["result"]["structuredContent"]["data"]["from"]["pane_id"],
+        "w1:p2"
+    );
+    assert_eq!(sb.deliveries().len(), deliv_before_tb_unk + 1);
+    fs::write(sb.mock_state.join("prompt_mode"), "ok\n").unwrap();
+
     drop(mcp_in);
     assert!(mcp.wait().unwrap().success());
+}
+
+/// Issue #40 AC1 + AC2 (`wait_result_integration`):
+/// - Inline `patmat ask --wait 10` on a queued ask wakes IMMEDIATELY (never stalling to timeout)
+///   when replaced via `--replace` (exit 14, `replaced`, `replaced_by == new_id`) or cancelled via
+///   `patmat cancel` (exit 14, `cancelled`), releasing daemon waiters (`active_waiters == 0`).
+/// - Ordinary MCP `get_result(wait_seconds=10)` and CLI `patmat result <tell_id> --wait 10` on
+///   queued `ask` / `tell` items wake immediately on cancel/replace with clear terminal state.
+#[test]
+fn issue40_wait_wakes_immediately_on_cancel_replace_and_tell_wait() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    seed_three_herdr_agents(&sb);
+    assert!(
+        sb.run_no_stdin(&["daemon", "start", "--json"], &[])
+            .status
+            .success()
+    );
+
+    let web_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+    let draft_screen = "› unsent user draft line\n";
+    let idle_screen = "\x1b[1m›\x1b[0m \x1b[2mAsk to do anything\x1b[0m\n  ? for shortcuts\n";
+    fs::write(sb.mock_state.join("screen_w1:p2"), draft_screen).unwrap();
+
+    // 1. `patmat ask db --wait 10 --json` queues behind `db`'s draft and enters wait;
+    //    concurrent `patmat ask db --replace --json` wakes the original waiter immediately!
+    let ask_wait_t = {
+        let bin = sb.patmat_bin();
+        let path_env = sb.path_env();
+        let home = sb.home_dir.clone();
+        let mock_state = sb.mock_state.clone();
+        let state_dir = sb.state_dir.clone();
+        let sock_path = sb.socket_path.clone();
+        thread::spawn(move || {
+            let t0 = Instant::now();
+            let mut child = Command::new(bin)
+                .args(["ask", "db", "-s", "WaitReplace", "--wait", "10", "--json"])
+                .env_clear()
+                .env("PATH", path_env)
+                .env("HOME", home)
+                .env("MOCK_STATE", mock_state)
+                .env("PATMAT_TEST_MODE", "1")
+                .env("PATMAT_STATE_DIR", state_dir)
+                .env("PATMAT_SOCKET", sock_path)
+                .env("HERDR_ENV", "1")
+                .env("HERDR_PANE_ID", "w1:p1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(b"ORIGINAL_AWAITED_ASK")
+                .unwrap();
+            drop(child.stdin.take());
+            (child.wait_with_output().unwrap(), t0.elapsed())
+        })
+    };
+    assert!(
+        sb.wait_for_waiters(1, Duration::from_secs(6)),
+        "ask --wait on queued item must register daemon waiter"
+    );
+
+    let rep = sb.run_with_stdin(
+        &["ask", "db", "-s", "Replacement", "--replace", "--json"],
+        &web_env,
+        "REPLACEMENT_ASK_BODY",
+    );
+    assert_eq!(rep.status.code(), Some(0));
+    let rep_j: Value = serde_json::from_slice(&rep.stdout).unwrap();
+    let new_id = rep_j["data"]["id"].as_str().unwrap().to_string();
+    let old_id = rep_j["data"]["replaced_id"].as_str().unwrap().to_string();
+
+    let (ask_wait_out, elapsed_rep) = ask_wait_t.join().unwrap();
+    assert!(
+        elapsed_rep < Duration::from_secs(5),
+        "ask --wait must wake promptly on replace, took {elapsed_rep:?}"
+    );
+    assert_eq!(ask_wait_out.status.code(), Some(14));
+    let aw_j: Value = serde_json::from_slice(&ask_wait_out.stdout).unwrap();
+    assert_eq!(aw_j["error"]["code"], "replaced");
+    assert_eq!(aw_j["data"]["id"], old_id);
+    assert_eq!(aw_j["data"]["queue_state"], "replaced");
+    assert_eq!(aw_j["data"]["replaced_by"], new_id);
+    assert!(
+        sb.wait_for_waiters(0, Duration::from_secs(4)),
+        "waiter count must return to 0 after replace wakeup"
+    );
+
+    // 2. Ordinary MCP `get_result(wait_seconds=10)` on `new_id` wakes immediately when cancelled
+    //    via `patmat cancel <new_id>`!
+    let mut mcp = sb
+        .cmd(&["mcp"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut mcp_in = mcp.stdin.take().unwrap();
+    let mut mcp_out = BufReader::new(mcp.stdout.take().unwrap());
+    let send_line = |w: &mut std::process::ChildStdin, v: Value| {
+        writeln!(w, "{v}").unwrap();
+        w.flush().unwrap();
+    };
+    let read_json = |r: &mut BufReader<std::process::ChildStdout>| -> Value {
+        let mut line = String::new();
+        r.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    send_line(
+        &mut mcp_in,
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+    );
+    let _ = read_json(&mut mcp_out);
+
+    let t_cancel_start = Instant::now();
+    send_line(
+        &mut mcp_in,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_result","arguments":{"id":new_id,"wait_seconds":10}}}),
+    );
+    assert!(
+        sb.wait_for_waiters(1, Duration::from_secs(6)),
+        "MCP get_result(wait_seconds=10) must register waiter"
+    );
+    let can_out = sb.run_no_stdin(&["cancel", &new_id, "--json"], &web_env);
+    assert_eq!(can_out.status.code(), Some(0));
+
+    let mcp_cancel_res = read_json(&mut mcp_out);
+    assert!(
+        t_cancel_start.elapsed() < Duration::from_secs(5),
+        "MCP waiter must wake promptly on cancel"
+    );
+    assert_eq!(mcp_cancel_res["result"]["isError"], true);
+    assert_eq!(
+        mcp_cancel_res["result"]["structuredContent"]["error"]["code"],
+        "cancelled"
+    );
+    assert_eq!(
+        mcp_cancel_res["result"]["structuredContent"]["data"]["queue_state"],
+        "cancelled"
+    );
+
+    // 3. Queued `tell` awaited via `patmat result <tell_id> --wait 10` wakes immediately on
+    //    MCP `cancel_task`!
+    let tell_out = sb.run_with_stdin(&["tell", "db", "--json"], &web_env, "QUEUED_TELL_WAIT");
+    assert_eq!(tell_out.status.code(), Some(0));
+    let tell_id = serde_json::from_slice::<Value>(&tell_out.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let tell_wait_t = {
+        let bin = sb.patmat_bin();
+        let path_env = sb.path_env();
+        let home = sb.home_dir.clone();
+        let mock_state = sb.mock_state.clone();
+        let state_dir = sb.state_dir.clone();
+        let sock_path = sb.socket_path.clone();
+        let tid = tell_id.clone();
+        thread::spawn(move || {
+            let t0 = Instant::now();
+            let out = Command::new(bin)
+                .args(["result", &tid, "--wait", "10", "--json"])
+                .env_clear()
+                .env("PATH", path_env)
+                .env("HOME", home)
+                .env("MOCK_STATE", mock_state)
+                .env("PATMAT_TEST_MODE", "1")
+                .env("PATMAT_STATE_DIR", state_dir)
+                .env("PATMAT_SOCKET", sock_path)
+                .env("HERDR_ENV", "1")
+                .env("HERDR_PANE_ID", "w1:p1")
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            (out, t0.elapsed())
+        })
+    };
+    assert!(
+        sb.wait_for_waiters(1, Duration::from_secs(6)),
+        "result --wait on queued tell must register waiter"
+    );
+
+    send_line(
+        &mut mcp_in,
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"cancel_task","arguments":{"id":tell_id}}}),
+    );
+    let mcp_ct = read_json(&mut mcp_out);
+    assert_eq!(
+        mcp_ct["result"]["isError"], false,
+        "ordinary MCP cancel_task failed: {mcp_ct}"
+    );
+    assert_eq!(
+        mcp_ct["result"]["structuredContent"]["data"]["queue_state"],
+        "cancelled"
+    );
+
+    let (tw_out, tw_elapsed) = tell_wait_t.join().unwrap();
+    assert!(
+        tw_elapsed < Duration::from_secs(5),
+        "tell waiter must wake promptly on cancel, took {tw_elapsed:?}"
+    );
+    assert_eq!(tw_out.status.code(), Some(14));
+    let tw_j: Value = serde_json::from_slice(&tw_out.stdout).unwrap();
+    assert_eq!(tw_j["error"]["code"], "cancelled");
+    assert_eq!(tw_j["data"]["queue_state"], "cancelled");
+
+    drop(mcp_in);
+    assert!(mcp.wait().unwrap().success());
+    assert!(sb.wait_for_waiters(0, Duration::from_secs(4)));
+
+    // Clear draft and verify ZERO cancelled/replaced messages ever reached host!
+    fs::write(sb.mock_state.join("screen_w1:p2"), idle_screen).unwrap();
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(sb.deliveries().len(), 0);
+}
+
+#[test]
+fn fix16_mcp_stdout_close_cancels_inflight_wait_while_stdin_eof_open_stdout_drains() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    seed_three_herdr_agents(&sb);
+    assert!(
+        sb.run_no_stdin(&["daemon", "start", "--json"], &[])
+            .status
+            .success()
+    );
+    let web_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+    let db_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")];
+
+    let ask1_out = sb.run_with_stdin(
+        &["ask", "db", "-s", "Fix16StdinEofDrain", "--json"],
+        &web_env,
+        "Drain with open stdout",
+    );
+    assert!(ask1_out.status.success());
+    let ask1_id = serde_json::from_slice::<Value>(&ask1_out.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let ask2_out = sb.run_with_stdin(
+        &["ask", "db", "-s", "Fix16StdoutClose", "--json"],
+        &web_env,
+        "Cancel waiter on broken stdout sink",
+    );
+    assert!(ask2_out.status.success());
+    let ask2_id = serde_json::from_slice::<Value>(&ask2_out.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Clean stdin EOF with stdout STILL open (like `printf '...' | patmat mcp`) MUST preserve
+    //    the in-flight wait and emit the answer once the reply arrives.
+    {
+        let mut mcp = sb
+            .cmd(&["mcp"])
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w1:p1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let mut stdin = mcp.stdin.take().unwrap();
+            writeln!(
+                stdin,
+                "{}",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "get_result",
+                        "arguments": { "id": ask1_id, "wait_seconds": 10 }
+                    }
+                })
+            )
+            .unwrap();
+            stdin.flush().unwrap();
+            // Drop stdin immediately (EOF) while keeping stdout open!
+        }
+
+        assert!(
+            sb.wait_for_waiters(1, Duration::from_secs(6)),
+            "piped stdin-EOF wait with open stdout must register waiter"
+        );
+        thread::sleep(Duration::from_millis(150));
+        assert!(
+            mcp.try_wait().unwrap().is_none(),
+            "MCP process must NOT exit before draining in-flight wait while stdout is still open"
+        );
+
+        assert!(
+            sb.run_with_stdin(
+                &["reply", &ask1_id],
+                &db_env,
+                "Drained reply over open stdout"
+            )
+            .status
+            .success()
+        );
+        let out = mcp.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let resp: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(resp["id"], 1);
+        assert_eq!(resp["result"]["isError"], false);
+        assert_eq!(
+            resp["result"]["structuredContent"]["data"]["reply"]["body"],
+            "Drained reply over open stdout"
+        );
+        assert!(sb.wait_for_waiters(0, Duration::from_secs(4)));
+    }
+
+    // 2. Closed stdout pipe + real sink write failure MUST cancel in-flight waits immediately
+    //    without cancelling the underlying ask.
+    {
+        let mut mcp = sb
+            .cmd(&["mcp"])
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w1:p1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = mcp.stdin.take().unwrap();
+        let stdout = mcp.stdout.take().unwrap();
+
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_result",
+                    "arguments": { "id": ask2_id, "wait_seconds": 30 }
+                }
+            })
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        assert!(
+            sb.wait_for_waiters(1, Duration::from_secs(6)),
+            "expected active waiter before closing stdout"
+        );
+
+        // Close client's stdout read-end and send a `ping` to trigger a real `StdoutSink` write
+        // failure (BrokenPipe), which must cancel all in-flight waits immediately.
+        let t_close = Instant::now();
+        drop(stdout);
+        let _ = writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc": "2.0", "id": 11, "method": "ping"})
+        );
+        let _ = stdin.flush();
+        drop(stdin);
+
+        assert!(
+            sb.wait_for_waiters(0, Duration::from_secs(5)),
+            "broken MCP stdout sink must cancel in-flight wait and release daemon waiter promptly"
+        );
+        let status = mcp.wait().unwrap();
+        assert!(status.success());
+        assert!(
+            t_close.elapsed() < Duration::from_secs(6),
+            "MCP must exit promptly after stdout sink failure instead of waiting 30s, took {:?}",
+            t_close.elapsed()
+        );
+    }
+
+    // Underlying ask2 MUST remain open and accept a late reply cleanly!
+    assert!(
+        sb.run_with_stdin(
+            &["reply", &ask2_id],
+            &db_env,
+            "Late reply after MCP stdout close"
+        )
+        .status
+        .success()
+    );
+    let q2 = sb.run_no_stdin(&["result", &ask2_id, "--json"], &web_env);
+    assert_eq!(q2.status.code(), Some(0));
+    let q2j: Value = serde_json::from_slice(&q2.stdout).unwrap();
+    assert_eq!(q2j["data"]["answer"], "answered");
+    assert_eq!(
+        q2j["data"]["reply"]["body"],
+        "Late reply after MCP stdout close"
+    );
 }
