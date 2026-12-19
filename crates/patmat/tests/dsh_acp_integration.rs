@@ -5798,6 +5798,11 @@ process.stdout.write("{{}}\n");
         .unwrap()
         .to_string();
 
+    // Allocate a replacement file BEFORE unlinking `hc_sock` so ext4/tmpfs on Linux cannot
+    // immediately recycle `hc_sock`'s freed inode into the replacement file.
+    let repl_sock_staging = hc_sock.with_extension("sock.repl");
+    fs::write(&repl_sock_staging, "replaced-sock").unwrap();
+
     // Unlink socket while core status and PID STILL match -> MUST fail closed (`identity_unverified`)!
     fs::remove_file(&hc_sock).unwrap();
     let close_sock_gone = sb.rpc_raw(
@@ -5819,8 +5824,14 @@ process.stdout.write("{{}}\n");
         "missing socket MUST NOT downgrade to PID-only close: {close_sock_gone}"
     );
 
-    // Recreate socket with a NEW inode -> MUST fail closed (`stale_instance`)!
-    fs::write(&hc_sock, "replaced-sock").unwrap();
+    // Move the pre-allocated replacement into place (strictly distinct inode) -> MUST fail closed (`stale_instance`)!
+    fs::rename(&repl_sock_staging, &hc_sock).unwrap();
+    let repl_meta = fs::metadata(&hc_sock).unwrap();
+    assert_ne!(
+        (repl_meta.dev(), repl_meta.ino()),
+        (hc_meta.dev(), hc_meta.ino()),
+        "replacement socket fixture must have a distinct inode"
+    );
     let close_sock_repl = sb.rpc_raw(
         "selftest",
         "selftest",

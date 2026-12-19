@@ -468,6 +468,7 @@ mod native {
             b_initial_state: i32,
             lp_name: *const u16,
         ) -> *mut c_void;
+        fn ResetEvent(h_event: *mut c_void) -> i32;
         fn ReadFile(
             h_file: *mut c_void,
             lp_buffer: *mut c_void,
@@ -1009,6 +1010,47 @@ mod native {
             let _ = unsafe { GetOverlappedResult(self.handle.0, ov_ptr, &raw mut transferred, 1) };
             self.already_connected = true;
         }
+
+        /// Re-arm `ConnectNamedPipe` on the EXISTING pipe handle from the current thread after
+        /// the kernel aborted a prior thread's pending overlapped connect (`ERROR_OPERATION_ABORTED`).
+        ///
+        /// Keeping the same handle is essential: if a client already connected to this handle
+        /// before we noticed the prior thread exit, Win32 immediately reports
+        /// `ERROR_PIPE_CONNECTED (535)` so we accept that client instead of dropping it and
+        /// deadlocking waiting for a second client.
+        fn rearm_connect_on_current_thread(&mut self) -> io::Result<()> {
+            unsafe {
+                if ResetEvent(self.connect_event.0) == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            *self.overlapped = Overlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: 0,
+                h_event: self.connect_event.0,
+            };
+            let connected_now = unsafe {
+                ConnectNamedPipe(self.handle.0, self.overlapped.as_mut() as *mut Overlapped)
+            };
+            if connected_now != 0 {
+                self.already_connected = true;
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(ERROR_PIPE_CONNECTED) => {
+                    self.already_connected = true;
+                    Ok(())
+                }
+                Some(ERROR_IO_PENDING) => {
+                    self.already_connected = false;
+                    Ok(())
+                }
+                _ => Err(err),
+            }
+        }
     }
 
     fn write_private_socket_marker(socket_marker_path: &Path, pipe_name: &str) -> io::Result<()> {
@@ -1204,8 +1246,23 @@ mod native {
                     if ov_ok == 0 {
                         let err = io::Error::last_os_error();
                         let raw_code = err.raw_os_error();
-                        // Arm the replacement pipe instance BEFORE dropping the aborted/broken
-                        // one so concurrent clients never hit spurious ERROR_FILE_NOT_FOUND.
+                        // When a previous thread that armed `ConnectNamedPipe` exits, Windows
+                        // cancels its pending I/O with `ERROR_OPERATION_ABORTED (995)` while
+                        // keeping the pipe handle itself valid (a client may even have already
+                        // connected to it!). Re-arm on the SAME handle first so we never drop an
+                        // already-connected client.
+                        if raw_code == Some(WIN32_ERROR_OPERATION_ABORTED) && attempt < 2 {
+                            let rearm_ok = guard
+                                .as_mut()
+                                .expect("pending armed above")
+                                .rearm_connect_on_current_thread()
+                                .is_ok();
+                            if rearm_ok {
+                                continue;
+                            }
+                        }
+                        // Otherwise replace the broken instance (arming the new one first so the
+                        // pipe name never transiently drops to zero instances).
                         let next_res = create_pending_pipe_instance(&self.config, false);
                         if let Some(mut broken) = guard.take() {
                             broken.cancel_and_wait();
@@ -1214,9 +1271,7 @@ mod native {
                             *guard = Some(next_pending);
                             let retryable = matches!(
                                 raw_code,
-                                Some(WIN32_ERROR_OPERATION_ABORTED)
-                                    | Some(WIN32_ERROR_NO_DATA)
-                                    | Some(WIN32_ERROR_PIPE_NOT_CONNECTED)
+                                Some(WIN32_ERROR_NO_DATA) | Some(WIN32_ERROR_PIPE_NOT_CONNECTED)
                             );
                             if retryable && attempt < 2 {
                                 continue;
