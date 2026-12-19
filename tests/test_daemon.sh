@@ -325,7 +325,11 @@ test_passive_daemon_status_and_stop_zero_writes_and_rejects_unsafe_runtime_dir()
     "$PATMAT" daemon status --json 2>/dev/null) || rc=$?
   assert_eq 9 "$rc" "daemon status must reject 0755 runtime dir with exit 9"
   assert_eq "auth_denied" "$(jq -r '.error.code' <<<"$out")"
-  bad_mode=$(stat -f '%Lp' "$bad_rt" 2>/dev/null || stat -c '%a' "$bad_rt")
+  if [ "$(uname -s)" = "Darwin" ]; then
+    bad_mode=$(stat -f '%Lp' "$bad_rt")
+  else
+    bad_mode=$(stat -c '%a' "$bad_rt")
+  fi
   assert_eq "755" "$bad_mode" "daemon status must not chmod runtime dir"
 
   rc=0

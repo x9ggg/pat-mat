@@ -2042,10 +2042,13 @@ fn ac3_uninstall_impact_pause_wait_proceed_reinstall_autostart_and_explicit_resu
 
     // Clear the empty gate from that clean uninstall and reinstall for the full 3-category test!
     let _ = fs::remove_file(sb.state_dir.join("queue-resume-gate.json"));
+    let restart_out = sb.run_cli(&["daemon", "restart", "--json"], None);
     assert!(
-        sb.run_cli(&["daemon", "restart", "--json"], None)
-            .status
-            .success()
+        restart_out.status.success(),
+        "daemon restart after uninstall --wait failed: code={:?} stdout={} stderr={}",
+        restart_out.status.code(),
+        String::from_utf8_lossy(&restart_out.stdout),
+        String::from_utf8_lossy(&restart_out.stderr)
     );
     assert!(sb.run_cli(&["install", "--json"], None).status.success());
 

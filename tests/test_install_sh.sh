@@ -487,6 +487,7 @@ test_linux_x64_and_arm64_packaging_and_install_sh_guards() {
   local target dry_json
   for target in linux-x64 linux-arm64; do
     dry_json=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+      XDG_CONFIG_HOME="" XDG_STATE_HOME="" \
       PATMAT_HOME="$dest" PATMAT_TARGET="$target" \
       "$REPO_ROOT/install.sh" --dry-run --json)
     assert_eq "true" "$(jq -r '.ok' <<<"$dry_json")" "$target dry-run must succeed"

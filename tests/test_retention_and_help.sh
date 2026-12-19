@@ -153,11 +153,13 @@ setup_no_jq_bin() {
   rm -rf "$dir" || return 1
   mkdir -p "$dir" || return 1
   local cmd target
-  for cmd in env bash dirname basename readlink git cat; do
-    target=$(command -v "$cmd") || return 1
-    ln -s "$target" "$dir/$cmd" || return 1
+  for cmd in env sh bash dirname basename readlink git cat rm mkdir sed tr grep awk pwd ls head tail wc cut chmod stat; do
+    target=$(command -v "$cmd" 2>/dev/null || true)
+    if [ -n "$target" ]; then
+      ln -sf "$target" "$dir/$cmd" || return 1
+    fi
   done
-  if PATH="$dir:/bin" command -v jq >/dev/null 2>&1; then
+  if PATH="$dir" command -v jq >/dev/null 2>&1; then
     fail "no-jq-bin PATH unexpectedly still resolves jq"
     return 1
   fi
@@ -197,7 +199,7 @@ run_unbuilt_purge_trio() {
   out_jq=$(PATH="$(mock_path)" HOME="$home_dir" PATMAT_BIN="" PATMAT_TEST_MODE=1 \
     PATMAT_CONFIG_DIR="$cfg_dir" PATMAT_STATE_DIR="$state_dir" \
     "$checkout/scripts/patmat" uninstall --purge-data --dry-run --json) || return $?
-  out_nojq=$(PATH="$no_jq_bin:/bin" HOME="$home_dir" PATMAT_BIN="" PATMAT_TEST_MODE=1 \
+  out_nojq=$(PATH="$no_jq_bin" HOME="$home_dir" PATMAT_BIN="" PATMAT_TEST_MODE=1 \
     PATMAT_CONFIG_DIR="$cfg_dir" PATMAT_STATE_DIR="$state_dir" \
     "$checkout/scripts/patmat" uninstall --purge-data --dry-run --json) || return $?
   out_txt=$(PATH="$(mock_path)" HOME="$home_dir" PATMAT_BIN="" PATMAT_TEST_MODE=1 \
@@ -283,7 +285,7 @@ test_unbuilt_purge_preview_matrix_jq_no_jq_and_text() {
     "$checkout/scripts/patmat" uninstall --dry-run --json) || rc=$?
   assert_eq "0" "$rc" "wal-only non-purge jq exits 0"
   rc=0
-  wal_nonpurge_nojq=$(PATH="$no_jq_bin:/bin" HOME="$h_wal" PATMAT_BIN="" PATMAT_TEST_MODE=1 \
+  wal_nonpurge_nojq=$(PATH="$no_jq_bin" HOME="$h_wal" PATMAT_BIN="" PATMAT_TEST_MODE=1 \
     PATMAT_CONFIG_DIR="$h_wal/.config/patmat" PATMAT_STATE_DIR="$h_wal/.local/state/patmat" \
     "$checkout/scripts/patmat" uninstall --dry-run --json) || rc=$?
   assert_eq "0" "$rc" "wal-only non-purge no-jq exits 0"
@@ -391,7 +393,7 @@ test_unbuilt_purge_preview_matrix_jq_no_jq_and_text() {
     "$checkout/scripts/patmat" uninstall --dry-run --json) || rc=$?
   assert_eq "0" "$rc" "dangling-state non-purge jq exits 0"
   rc=0
-  ds_np_nojq=$(PATH="$no_jq_bin:/bin" HOME="$h_dangling_state" PATMAT_BIN="" PATMAT_TEST_MODE=1 \
+  ds_np_nojq=$(PATH="$no_jq_bin" HOME="$h_dangling_state" PATMAT_BIN="" PATMAT_TEST_MODE=1 \
     PATMAT_CONFIG_DIR="$h_dangling_state/.config/patmat" PATMAT_STATE_DIR="$h_dangling_state/.local/state/patmat" \
     "$checkout/scripts/patmat" uninstall --dry-run --json) || rc=$?
   assert_eq "0" "$rc" "dangling-state non-purge no-jq exits 0"
@@ -433,7 +435,7 @@ test_unbuilt_purge_preview_matrix_jq_no_jq_and_text() {
     "$checkout/scripts/patmat" uninstall --dry-run --json) || rc=$?
   assert_eq "0" "$rc" "nondir-state non-purge jq exits 0"
   rc=0
-  nd_np_nojq=$(PATH="$no_jq_bin:/bin" HOME="$h_nondir" PATMAT_BIN="" PATMAT_TEST_MODE=1 \
+  nd_np_nojq=$(PATH="$no_jq_bin" HOME="$h_nondir" PATMAT_BIN="" PATMAT_TEST_MODE=1 \
     PATMAT_CONFIG_DIR="$h_nondir/.config/patmat" PATMAT_STATE_DIR="$h_nondir/.local/state/patmat" \
     "$checkout/scripts/patmat" uninstall --dry-run --json) || rc=$?
   assert_eq "0" "$rc" "nondir-state non-purge no-jq exits 0"
@@ -516,7 +518,7 @@ test_unbuilt_purge_preview_matrix_jq_no_jq_and_text() {
         "$checkout/scripts/patmat" uninstall --dry-run --json) || ur_rc=$?
     fi
     if [ "$ur_rc" -eq 0 ]; then
-      ur_np_nojq=$(PATH="$no_jq_bin:/bin" HOME="$h_unreadable" PATMAT_BIN="" PATMAT_TEST_MODE=1 \
+      ur_np_nojq=$(PATH="$no_jq_bin" HOME="$h_unreadable" PATMAT_BIN="" PATMAT_TEST_MODE=1 \
         PATMAT_CONFIG_DIR="$h_unreadable/.config/patmat" PATMAT_STATE_DIR="$h_unreadable/.local/state/patmat" \
         "$checkout/scripts/patmat" uninstall --dry-run --json) || ur_rc=$?
     fi

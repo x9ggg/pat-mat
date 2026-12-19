@@ -1022,12 +1022,15 @@ impl DaemonClient {
                     stopped_id = Some(old.hello().daemon_id.clone());
                     old.daemon_stop_with_reason(DaemonStopReason::RestartHandoff)?;
                     drop(old);
-                    wait_for_daemon_lock_release(paths, stop_timeout)?;
                 }
             }
+        }
+        // Always ensure any stopping daemon has released `daemon.lock` before respawning, even
+        // when `socket_path` still existed mid-shutdown and connect/handshake failed.
+        if stopped_id.is_some() {
+            wait_for_daemon_lock_release(paths, stop_timeout)?;
         } else {
-            // Ensure any exiting daemon releasing daemon.lock finishes before respawn.
-            let _ = wait_for_daemon_lock_release(paths, Duration::from_secs(2));
+            let _ = wait_for_daemon_lock_release(paths, stop_timeout.min(Duration::from_secs(5)));
         }
 
         spawn_detached_daemon(paths, DaemonStartMode::Restart)?;
