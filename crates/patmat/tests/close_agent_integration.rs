@@ -694,6 +694,201 @@ esac
         run_cmd_with_stdin(self.cmd(args), stdin_opt)
     }
 
+    /// Run `manage session start --json` followed by `manage session stop --json` inside an
+    /// explicit controlling PTY shell so continuous CLI management session binding works
+    /// deterministically even on headless CI runners without an inherited controlling TTY.
+    fn run_manage_session_start_and_stop_in_pty(&self) {
+        use std::os::unix::process::CommandExt;
+
+        let mut master: libc::c_int = -1;
+        let mut slave: libc::c_int = -1;
+        let rc = unsafe {
+            libc::openpty(
+                &raw mut master,
+                &raw mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0, "openpty failed: {}", std::io::Error::last_os_error());
+
+        struct FdGuard(libc::c_int);
+        impl Drop for FdGuard {
+            fn drop(&mut self) {
+                if self.0 >= 0 {
+                    unsafe {
+                        libc::close(self.0);
+                    }
+                }
+            }
+        }
+        let master_guard = FdGuard(master);
+        let _slave_guard = FdGuard(slave);
+
+        unsafe {
+            let mut term: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(slave, &raw mut term) == 0 {
+                term.c_lflag &= !libc::ECHO;
+                let _ = libc::tcsetattr(slave, libc::TCSANOW, &raw const term);
+            }
+            let _ = libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
+            let _ = libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+
+        let tty_name = unsafe {
+            let ptr = libc::ttyname(slave);
+            assert!(!ptr.is_null(), "ttyname(slave) returned null");
+            std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned()
+        };
+        let c_tty = std::ffi::CString::new(tty_name).unwrap();
+
+        let seq_dir = tempfile::Builder::new()
+            .prefix("pm38pty-")
+            .tempdir_in(if cfg!(target_os = "macos") {
+                std::path::PathBuf::from("/private/tmp")
+            } else {
+                std::path::PathBuf::from("/tmp")
+            })
+            .unwrap();
+        let script_path = seq_dir.path().join("run.sh");
+        let start_out = seq_dir.path().join("start.out");
+        let start_err = seq_dir.path().join("start.err");
+        let start_rc = seq_dir.path().join("start.rc");
+        let stop_out = seq_dir.path().join("stop.out");
+        let stop_err = seq_dir.path().join("stop.err");
+        let stop_rc = seq_dir.path().join("stop.rc");
+        let done_flag = seq_dir.path().join("done.flag");
+        let body = format!(
+            "\"$PATMAT_BIN\" manage session start --json >'{}' 2>'{}'\n\
+             printf '%d' \"$?\" >'{}'\n\
+             \"$PATMAT_BIN\" manage session stop --json >'{}' 2>'{}'\n\
+             printf '%d' \"$?\" >'{}'\n\
+             : >'{}'\n",
+            start_out.display(),
+            start_err.display(),
+            start_rc.display(),
+            stop_out.display(),
+            stop_err.display(),
+            stop_rc.display(),
+            done_flag.display(),
+        );
+        fs::write(&script_path, body).unwrap();
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.env_clear();
+        cmd.env("PATH", self.path_env());
+        cmd.env("HOME", &self.home_dir);
+        cmd.env("MOCK_STATE", &self.mock_state);
+        cmd.env("PATMAT_TEST_MODE", "1");
+        cmd.env("PATMAT_STATE_DIR", &self.state_dir);
+        cmd.env("PATMAT_CONFIG_DIR", &self.config_dir);
+        cmd.env("PATMAT_SOCKET", &self.socket_path);
+        cmd.env("PATMAT_MCP_LOG", &self.mcp_log);
+        cmd.env("PATMAT_BIN", self.patmat_bin());
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let fd = libc::open(c_tty.as_ptr(), libc::O_RDWR);
+                if fd < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::ioctl(fd, libc::TIOCSCTTY as libc::c_ulong, 1 as libc::c_int) < 0 {
+                    let err = std::io::Error::last_os_error();
+                    libc::close(fd);
+                    return Err(err);
+                }
+                if libc::dup2(fd, 0) < 0 || libc::dup2(fd, 1) < 0 || libc::dup2(fd, 2) < 0 {
+                    let err = std::io::Error::last_os_error();
+                    libc::close(fd);
+                    return Err(err);
+                }
+                if fd > 2 {
+                    libc::close(fd);
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().expect("spawn /bin/sh on PTY");
+
+        let line = format!(". '{}'\n", script_path.display());
+        let bytes = line.as_bytes();
+        let mut written = 0;
+        while written < bytes.len() {
+            let n = unsafe {
+                libc::write(
+                    master_guard.0,
+                    bytes[written..].as_ptr().cast::<libc::c_void>(),
+                    bytes.len() - written,
+                )
+            };
+            assert!(n > 0, "write to PTY master failed");
+            written += n as usize;
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !done_flag.exists() {
+            let mut pfd = libc::pollfd {
+                fd: master_guard.0,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&raw mut pfd, 1, 20) };
+            if ready > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                let mut trash = [0u8; 1024];
+                let _ = unsafe {
+                    libc::read(
+                        master_guard.0,
+                        trash.as_mut_ptr().cast::<libc::c_void>(),
+                        trash.len(),
+                    )
+                };
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("timed out waiting for PTY manage session start/stop");
+            }
+        }
+        let _ = unsafe {
+            let exit_cmd = b"exit\n";
+            libc::write(
+                master_guard.0,
+                exit_cmd.as_ptr().cast::<libc::c_void>(),
+                exit_cmd.len(),
+            )
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let s_rc = fs::read_to_string(&start_rc)
+            .unwrap_or_default()
+            .trim()
+            .parse::<i32>()
+            .unwrap_or(-1);
+        assert_eq!(
+            s_rc,
+            0,
+            "PTY manage session start failed: stdout={} stderr={}",
+            fs::read_to_string(&start_out).unwrap_or_default(),
+            fs::read_to_string(&start_err).unwrap_or_default(),
+        );
+        let e_rc = fs::read_to_string(&stop_rc)
+            .unwrap_or_default()
+            .trim()
+            .parse::<i32>()
+            .unwrap_or(-1);
+        assert_eq!(
+            e_rc,
+            0,
+            "PTY manage session stop failed: stdout={} stderr={}",
+            fs::read_to_string(&stop_out).unwrap_or_default(),
+            fs::read_to_string(&stop_err).unwrap_or_default(),
+        );
+    }
+
     fn set_herdr_status(&self, pane: &str, status: &str) {
         let p = self.mock_state.join("agents.json");
         let mut doc: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
@@ -2363,10 +2558,7 @@ fn ac4_disconnect_unreachable_rebuild_and_concurrent_close_send_cancel_races() {
     let _ = claude.call_tool(2, "list_agents", json!({}));
     claude.close(); // abrupt MCP disconnect
 
-    let sess_start = sb.run_manage(&["manage", "session", "start", "--json"], None);
-    assert!(sess_start.status.success());
-    let sess_stop = sb.run_manage(&["manage", "session", "stop", "--json"], None);
-    assert!(sess_stop.status.success());
+    sb.run_manage_session_start_and_stop_in_pty();
 
     thread::sleep(Duration::from_millis(280));
     assert_eq!(sb.log_lines("herdr_closes.log").len(), 0);

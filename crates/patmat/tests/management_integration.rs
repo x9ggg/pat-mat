@@ -6764,15 +6764,17 @@ fn issue48_all_management_capabilities_and_sessions_forbidden_via_relay_loopback
     let desktop_token = fs::read_to_string(&cred_path).unwrap().trim().to_string();
     assert_eq!(desktop_token.len(), 64);
 
-    // Start a real CLI management session over direct IPC so we hold a genuine valid session_id.
-    let sess_out = sb.run_no_stdin(&["manage", "session", "start", "--json"], &[]);
-    assert!(
-        sess_out.status.success(),
-        "manage session start failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&sess_out.stdout),
-        String::from_utf8_lossy(&sess_out.stderr)
+    // Start a real CLI management session over direct IPC inside an explicit PTY so this test
+    // holds a genuine valid session_id even on headless CI runners without a controlling TTY.
+    let _cli_pty = PtyPair::open();
+    let mut _cli_shell = _cli_pty.spawn_shell(&sb, &[]);
+    let (sess_rc, sess_stdout, sess_stderr) =
+        _cli_shell.run_sh("\"$PATMAT_BIN\" manage session start --json");
+    assert_eq!(
+        sess_rc, 0,
+        "manage session start failed: stdout={sess_stdout} stderr={sess_stderr}"
     );
-    let sess_doc: Value = serde_json::from_slice(&sess_out.stdout).unwrap();
+    let sess_doc: Value = serde_json::from_str(&sess_stdout).unwrap();
     let cli_session_id = sess_doc["data"]["session_id"]
         .as_str()
         .unwrap_or("ms_test")

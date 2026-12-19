@@ -3963,6 +3963,7 @@ printf '{{"result":{{"ok":true}}}}\n'
         assert!(lines[1].contains("--clear-token progress_rev"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn herdr_send_dialog_keys_enforces_allowlist_and_distinguishes_sent_rejected_unknown() {
         let dir = tempfile::TempDir::new().unwrap();

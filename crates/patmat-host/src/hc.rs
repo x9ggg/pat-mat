@@ -2844,6 +2844,7 @@ mod tests {
         assert_eq!(a_kp.kind, "kimi");
     }
 
+    #[cfg(unix)]
     #[test]
     fn hc_resolve_session_unifies_default_socket_and_rotates_on_recreate() {
         let dir = tempfile::tempdir().unwrap();
@@ -3944,6 +3945,7 @@ printf '{{}}\n'
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn hc_project_progress_and_normalize_ttl_enforce_compact_allowlist() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -4073,6 +4075,7 @@ printf '{{}}\n'
         assert!(norm_exp.raw["tokens"].get("turn").is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn hc_send_dialog_keys_enforces_allowlist_and_distinguishes_sent_rejected_unknown() {
         let dir = tempfile::TempDir::new().unwrap();

@@ -9586,10 +9586,14 @@ mod tests {
         assert!(!backup_path.exists());
 
         // 2. Restore rejects changed backup inode and records last_error via restore().
+        //    Create the replacement file BEFORE unlinking/renaming over `backup_path` so
+        //    filesystems with immediate inode reuse (e.g. Linux ext4/tmpfs) cannot recycle the
+        //    original backup inode onto the replacement file.
         let mut rem_inode = PreparedCredentialRemoval::prepare(&paths, "claude-desktop").unwrap();
         assert!(rem_inode.stage_remove().unwrap());
-        fs::remove_file(&backup_path).unwrap();
-        fs::write(&backup_path, "different-inode\n").unwrap();
+        let replacement_backup = tmp.path().join("replacement-backup.tok");
+        fs::write(&replacement_backup, "different-inode\n").unwrap();
+        fs::rename(&replacement_backup, &backup_path).unwrap();
         let inode_err = rem_inode
             .try_restore()
             .expect_err("try_restore must reject replaced backup inode");

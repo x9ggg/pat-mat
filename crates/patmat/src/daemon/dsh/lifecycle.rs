@@ -11322,6 +11322,12 @@ def run_bridge(pane_id, attach_sock, token_file, mode):
         sock.connect(attach_sock)
         if mode == "fail_attach":
             sock.sendall((json.dumps({{"token": "bad-token", "wrapper_pid": os.getpid()}}) + "\n").encode())
+            # Keep the mock bridge process alive until the daemon reads the bad token and closes
+            # the socket; exiting immediately races `/proc/<pid>/stat` inspection on Linux.
+            try:
+                sock.recv(1)
+            except Exception:
+                pass
             return
         child = subprocess.Popen(
             ["/bin/sleep", "30"],
