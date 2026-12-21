@@ -13,7 +13,7 @@
     irm https://raw.githubusercontent.com/x9ggg/pat-mat/main/install.ps1 | iex
   Or with flags:
     pwsh -NoProfile -File install.ps1 -DryRun -Json
-    pwsh -NoProfile -File install.ps1 -FromSource -Ref v0.1.0
+    pwsh -NoProfile -File install.ps1 -FromSource -Ref v0.2.0
 #>
 [CmdletBinding()]
 param(
@@ -38,7 +38,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $DefaultRepo = "https://github.com/x9ggg/pat-mat"
-$DefaultReleaseVersion = "0.1.0"
+$DefaultReleaseVersion = "0.2.0"
 
 if ($Help) {
     Write-Host "usage: install.ps1 [-DryRun] [-Json] [-FromSource | -Release] [-NoLoginAutostart] [-PauseOldQueue] [-Desktop <client-id,...>] [-InstallDir <dir>] [-ReleaseBaseUrl <url|dir>] [-ReleaseVersion <ver>] [-Ref <ref>] [-Repo <url>] [-Target <target>] [-SkipPathUpdate] [-Help]"

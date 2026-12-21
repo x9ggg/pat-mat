@@ -1,8 +1,8 @@
 @echo off
 REM patmat-capability: zero-write-dry-run-v1
 setlocal EnableExtensions
-set "PATMAT_VERSION=0.1.0"
-set "VERSION=0.1.0"
+set "PATMAT_VERSION=0.2.0"
+set "VERSION=0.2.0"
 
 set "SCRIPT_DIR=%~dp0"
 set "PATMAT_RS="

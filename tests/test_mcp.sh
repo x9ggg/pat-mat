@@ -197,7 +197,9 @@ test_mcp_log_file_and_version() {
       | PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 PATMAT_MCP_LOG="$logfile" "$PATMAT" mcp
   )
   # stdout must remain valid JSON-RPC only, with real serverInfo.version
-  assert_eq "0.1.0" "$(printf '%s\n' "$out" | sed -n '1p' | jq -r '.result.serverInfo.version')"
+  local repo_ver
+  repo_ver=$(awk -F= '/^VERSION=/{print $2; exit}' "$REPO_ROOT/scripts/patmat")
+  assert_eq "$repo_ver" "$(printf '%s\n' "$out" | sed -n '1p' | jq -r '.result.serverInfo.version')"
   assert_eq "2" "$(printf '%s\n' "$out" | sed -n '2p' | jq -r '.id')"
   assert_eq "false" "$(printf '%s\n' "$out" | sed -n '3p' | jq -r '.result.isError')"
   # Q10 & board #25 Q2: log file must record redacted direction/method metadata and NEVER leak raw frames or bodies

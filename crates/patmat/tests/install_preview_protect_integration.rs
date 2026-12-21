@@ -1413,18 +1413,19 @@ fn spec_m2_doctor_flags_manifest_version_mismatch_and_separates_cards_mod_conten
     assert_eq!(mf_chk["code"], "source_conflict");
     assert_eq!(mf_chk["reason"], "manifest_version_mismatch");
     assert_eq!(mf_chk["version"], "0.0.9");
+    let pkg_ver = env!("CARGO_PKG_VERSION");
     let mf_msg = mf_chk["message"].as_str().unwrap();
-    assert!(mf_msg.contains("0.0.9") && mf_msg.contains("0.1.0"));
+    assert!(mf_msg.contains("0.0.9") && mf_msg.contains(pkg_ver));
     assert!(
         !mf_msg.to_ascii_lowercase().contains("downgrade"),
         "manifest version mismatch must not falsely claim downgrade: {mf_msg}"
     );
 
-    // 2. cards_mod files on disk STILL match checkout 0.1.0 -> Pass with version=0.1.0,
+    // 2. cards_mod files on disk STILL match current checkout -> Pass with version=pkg_ver,
     //    explicitly distinguishing actual content match vs manifest recorded version 0.0.9.
     let mod_chk = find("cards_mod");
     assert_eq!(mod_chk["status"], "pass");
-    assert_eq!(mod_chk["version"], "0.1.0");
+    assert_eq!(mod_chk["version"], pkg_ver);
     assert!(
         mod_chk["message"]
             .as_str()

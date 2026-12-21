@@ -8,7 +8,7 @@
 #     --target <linux-x64|linux-arm64> \
 #     --binary <path/to/patmat-rs> \
 #     --out-dir <dist-dir> \
-#     [--version <0.1.0>] \
+#     [--version <0.2.0>] \
 #     [--git-commit <sha>] \
 #     [--verifier-bin <path/to/patmat-rs>] \
 #     [--append-checksums]

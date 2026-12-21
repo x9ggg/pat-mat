@@ -669,6 +669,8 @@ fn linux_x64_and_arm64_release_packaging_six_point_verification_and_ci_matrix() 
     let pkg_script = repo_root().join("scripts/package-linux-release.sh");
     let patmat_bin = PathBuf::from(env!("CARGO_BIN_EXE_patmat-rs"));
 
+    let pkg_ver = env!("CARGO_PKG_VERSION");
+
     // 1. Package linux-x64 and linux-arm64 strictly separately into one dist directory.
     let out_x64 = Command::new("/bin/bash")
         .arg(&pkg_script)
@@ -676,7 +678,7 @@ fn linux_x64_and_arm64_release_packaging_six_point_verification_and_ci_matrix() 
             "--target",
             "linux-x64",
             "--version",
-            "0.1.0",
+            pkg_ver,
             "--binary",
             fake_x64.to_str().unwrap(),
             "--out-dir",
@@ -698,7 +700,7 @@ fn linux_x64_and_arm64_release_packaging_six_point_verification_and_ci_matrix() 
             "--target",
             "linux-arm64",
             "--version",
-            "0.1.0",
+            pkg_ver,
             "--binary",
             fake_arm64.to_str().unwrap(),
             "--out-dir",
@@ -716,14 +718,14 @@ fn linux_x64_and_arm64_release_packaging_six_point_verification_and_ci_matrix() 
     );
 
     let sums = fs::read_to_string(dist_dir.join("SHA256SUMS")).unwrap();
-    assert!(sums.contains("patmat-0.1.0-linux-x64.tar.gz"));
-    assert!(sums.contains("patmat-0.1.0-linux-arm64.tar.gz"));
+    assert!(sums.contains(&format!("patmat-{pkg_ver}-linux-x64.tar.gz")));
+    assert!(sums.contains(&format!("patmat-{pkg_ver}-linux-arm64.tar.gz")));
 
     // 2. Unpack each target separately and verify ALL 6 bundle dimensions + Polkit policy XML.
     for (target, opposite) in [("linux-x64", "linux-arm64"), ("linux-arm64", "linux-x64")] {
         let unpack = tmp.path().join(format!("unpack-{target}"));
         fs::create_dir_all(&unpack).unwrap();
-        let archive = dist_dir.join(format!("patmat-0.1.0-{target}.tar.gz"));
+        let archive = dist_dir.join(format!("patmat-{pkg_ver}-{target}.tar.gz"));
         let tar_out = Command::new("tar")
             .args([
                 "-xzf",
@@ -743,7 +745,7 @@ fn linux_x64_and_arm64_release_packaging_six_point_verification_and_ci_matrix() 
                 "--target",
                 target,
                 "--expected-version",
-                "0.1.0",
+                pkg_ver,
                 "--archive",
                 archive.to_str().unwrap(),
                 "--checksums",
@@ -799,7 +801,7 @@ fn linux_x64_and_arm64_release_packaging_six_point_verification_and_ci_matrix() 
                 "--target",
                 opposite,
                 "--expected-version",
-                "0.1.0",
+                pkg_ver,
                 "--json",
             ])
             .output()

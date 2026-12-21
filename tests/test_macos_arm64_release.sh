@@ -54,18 +54,19 @@ test_package_macos_arm64_bundle_layout_checksum_and_verify() {
   [ -n "${PATMAT_BIN:-}" ] && [ -x "$PATMAT_BIN" ] || fail "PATMAT_BIN must point to built patmat-rs"
 
   local dist_dir="$TEST_SANDBOX/dist-arm64"
-  local pkg_json
+  local rel_ver pkg_json
+  rel_ver=$(awk -F= '/^VERSION=/{print $2; exit}' "$REPO_ROOT/scripts/patmat")
   pkg_json=$("$REPO_ROOT/scripts/package-macos-arm64.sh" \
     --binary "$PATMAT_BIN" \
     --output-dir "$dist_dir" \
-    --version "0.1.0" \
+    --version "$rel_ver" \
     --git-commit "abc1234" \
     --json)
 
-  jq -e '.ok == true and .data.target == "macos-arm64" and .data.patmat_version == "0.1.0" and .data.git_commit == "abc1234" and .data.verified == true' <<<"$pkg_json" >/dev/null \
+  jq -e --arg v "$rel_ver" '.ok == true and .data.target == "macos-arm64" and .data.patmat_version == $v and .data.git_commit == "abc1234" and .data.verified == true' <<<"$pkg_json" >/dev/null \
     || fail "unexpected package-macos-arm64 JSON output: $pkg_json"
 
-  local archive="$dist_dir/patmat-0.1.0-macos-arm64.tar.gz"
+  local archive="$dist_dir/patmat-${rel_ver}-macos-arm64.tar.gz"
   local sums="$dist_dir/SHA256SUMS"
   [ -f "$archive" ] || fail "missing archive $archive"
   [ -f "$sums" ] || fail "missing SHA256SUMS $sums"
@@ -103,7 +104,7 @@ test_package_macos_arm64_bundle_layout_checksum_and_verify() {
 
   local verify_json
   verify_json=$("$unpacked/bin/patmat-rs" install --verify-bundle "$unpacked" \
-    --target macos-arm64 --expected-version 0.1.0 \
+    --target macos-arm64 --expected-version "$rel_ver" \
     --archive "$archive" --checksums "$sums" --json)
   jq -e '.ok == true and .data.ok == true and (.data.checks | length) == 6 and ([.data.checks[].ok] | all)' <<<"$verify_json" >/dev/null \
     || fail "6-point bundle verification did not report all 6 checks passed: $verify_json"
@@ -111,7 +112,7 @@ test_package_macos_arm64_bundle_layout_checksum_and_verify() {
   # Run unpacked launcher directly with PATMAT_BIN unset -> must dispatch to unpacked bin/patmat-rs
   local ver_out dry_json dp_json
   ver_out=$(PATMAT_BIN="" "$unpacked/scripts/patmat" --version)
-  assert_eq "patmat 0.1.0" "$ver_out" "unpacked launcher --version failed"
+  assert_eq "patmat $rel_ver" "$ver_out" "unpacked launcher --version failed"
 
   local st_dir="$PATMAT_STATE_DIR"
   dry_json=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
@@ -146,11 +147,13 @@ EOF
   launchctl_state="$TEST_SANDBOX/launchctl.loaded"
 
   # 1. Package real local bundle v1 using scripts/package-macos-arm64.sh
+  local rel_ver
+  rel_ver=$(awk -F= '/^VERSION=/{print $2; exit}' "$REPO_ROOT/scripts/patmat")
   local dist_v1="$TEST_SANDBOX/dist-v1"
   "$REPO_ROOT/scripts/package-macos-arm64.sh" \
     --binary "$PATMAT_BIN" \
     --output-dir "$dist_v1" \
-    --version "0.1.0" \
+    --version "$rel_ver" \
     --git-commit "rel-v1" >/dev/null
 
   # 2. Install via install.sh default prebuilt release flow with PATMAT_BIN="" (no cargo on PATH!)
@@ -162,7 +165,7 @@ EOF
     HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
     PATMAT_HOME="$dest" \
     PATMAT_RELEASE_BASE_URL="file://$dist_v1" \
-    PATMAT_RELEASE_VERSION="0.1.0" \
+    PATMAT_RELEASE_VERSION="$rel_ver" \
     PATMAT_TEST_MODE=1 \
     PATMAT_STATE_DIR="$st_dir" \
     PATMAT_INSTALL_STATE_DIR="$st_dir" \
@@ -235,11 +238,11 @@ EOF
   "$REPO_ROOT/scripts/package-macos-arm64.sh" \
     --binary "$PATMAT_BIN" \
     --output-dir "$dist_v2" \
-    --version "0.1.0" \
+    --version "$rel_ver" \
     --git-commit "rel-v2" >/dev/null
 
   out=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
-    PATMAT_HOME="$dest" PATMAT_RELEASE_BASE_URL="file://$dist_v2" PATMAT_RELEASE_VERSION="0.1.0" \
+    PATMAT_HOME="$dest" PATMAT_RELEASE_BASE_URL="file://$dist_v2" PATMAT_RELEASE_VERSION="$rel_ver" \
     PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="$st_dir" PATMAT_INSTALL_STATE_DIR="$st_dir" \
     PATMAT_CONFIG_DIR="$PATMAT_CONFIG_DIR" PATMAT_SERVICE_DIR="$svc_dir" PATMAT_SOCKET="$PATMAT_SOCKET" \
     PATMAT_LAUNCHCTL_BIN="$launchctl_bin" SANDBOX_LAUNCHCTL_LOG="$launchctl_log" \
@@ -252,10 +255,10 @@ EOF
   # 6b. Tampered SHA256SUMS MUST fail BEFORE touching existing v2 installation!
   local dist_bad="$TEST_SANDBOX/dist-bad"
   cp -R "$dist_v2" "$dist_bad"
-  printf '0000000000000000000000000000000000000000000000000000000000000000  patmat-0.1.0-macos-arm64.tar.gz\n' >"$dist_bad/SHA256SUMS"
+  printf '0000000000000000000000000000000000000000000000000000000000000000  patmat-%s-macos-arm64.tar.gz\n' "$rel_ver" >"$dist_bad/SHA256SUMS"
   local bad_rc=0
   out=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
-    PATMAT_HOME="$dest" PATMAT_RELEASE_BASE_URL="file://$dist_bad" PATMAT_RELEASE_VERSION="0.1.0" \
+    PATMAT_HOME="$dest" PATMAT_RELEASE_BASE_URL="file://$dist_bad" PATMAT_RELEASE_VERSION="$rel_ver" \
     PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="$st_dir" PATMAT_INSTALL_STATE_DIR="$st_dir" \
     PATMAT_CONFIG_DIR="$PATMAT_CONFIG_DIR" PATMAT_SERVICE_DIR="$svc_dir" PATMAT_SOCKET="$PATMAT_SOCKET" \
     PATMAT_LAUNCHCTL_BIN="$launchctl_bin" SANDBOX_LAUNCHCTL_LOG="$launchctl_log" \

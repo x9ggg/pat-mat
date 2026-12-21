@@ -98,7 +98,8 @@ test_install_sh_upgrade_preflight_preserves_existing_install() {
 claude: current (/mock)
 EOF
 
-  local remote dest v1_head out ver_out rc=0
+  local remote dest v1_head out ver_out repo_ver rc=0
+  repo_ver=$(awk -F= '/^VERSION=/{print $2; exit}' "$REPO_ROOT/scripts/patmat")
   remote=$(make_local_remote_repo)
   dest="$TEST_SANDBOX/pat-mat-upgrade"
 
@@ -111,7 +112,7 @@ EOF
   assert_not_contains "$(cat "$dest/SKILL.md")" "# v2 marker" "v0.1.0 checkout must not contain v2 marker"
   ver_out=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
     "$MOCK_HOME/.local/bin/patmat" --version 2>&1)
-  assert_contains "$ver_out" "patmat 0.1.0" "initial v0.1.0 install must be runnable"
+  assert_contains "$ver_out" "patmat $repo_ver" "initial v0.1.0 install must be runnable"
 
   # Helper assertion: checkout HEAD, SKILL.md, and existing symlink stay intact & runnable.
   assert_existing_install_intact() {
@@ -122,7 +123,7 @@ EOF
     [ -L "$MOCK_HOME/.local/bin/patmat" ] || fail "$ctx: ~/.local/bin/patmat symlink must remain intact"
     cur_ver=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
       "$MOCK_HOME/.local/bin/patmat" --version 2>&1)
-    assert_contains "$cur_ver" "patmat 0.1.0" "$ctx: existing patmat installation must remain runnable"
+    assert_contains "$cur_ver" "patmat $repo_ver" "$ctx: existing patmat installation must remain runnable"
   }
 
   # 2. Missing cargo during source-build upgrade (PATMAT_BIN="") must abort BEFORE git fetch/checkout.
@@ -424,13 +425,15 @@ EOF
   rm -f "$MOCK_BIN/curl" "$MOCK_BIN/git" "$MOCK_BIN/cargo"
 
   # 2. Verified prebuilt release bundle install against local `file://` release fixture!
+  local rel_ver
+  rel_ver=$(awk -F= '/^VERSION=/{print $2; exit}' "$REPO_ROOT/scripts/patmat")
   local rel_v1="$TEST_SANDBOX/rel-v1"
-  make_release_bundle_dir "$rel_v1" "$host_target" "0.1.0" "bundle-v1" 0
+  make_release_bundle_dir "$rel_v1" "$host_target" "$rel_ver" "bundle-v1" 0
 
   local out
   out=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
     PATMAT_HOME="$dest" PATMAT_TARGET="$host_target" \
-    PATMAT_RELEASE_BASE_URL="file://$rel_v1" PATMAT_RELEASE_VERSION="0.1.0" \
+    PATMAT_RELEASE_BASE_URL="file://$rel_v1" PATMAT_RELEASE_VERSION="$rel_ver" \
     "$REPO_ROOT/install.sh" 2>&1)
   assert_contains "$out" "Done."
   [ -x "$dest/bin/patmat-rs" ] || fail "prebuilt release install must place executable bin/patmat-rs"
@@ -443,29 +446,29 @@ EOF
   mkdir -p "$empty_rel"
   out=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
     PATMAT_HOME="$dest" PATMAT_TARGET="$host_target" \
-    PATMAT_RELEASE_BASE_URL="file://$empty_rel" PATMAT_RELEASE_VERSION="0.1.0" \
+    PATMAT_RELEASE_BASE_URL="file://$empty_rel" PATMAT_RELEASE_VERSION="$rel_ver" \
     "$REPO_ROOT/install.sh" 2>&1) || rc=$?
   assert_eq 1 "$rc" "download failure must exit 1"
   assert_contains "$(cat "$dest/SKILL.md")" "bundle-v1" "download failure must leave existing install untouched"
 
   local rel_bad_sum="$TEST_SANDBOX/rel-bad-sum"
-  make_release_bundle_dir "$rel_bad_sum" "$host_target" "0.1.0" "bundle-badsum" 0
-  printf '0000000000000000000000000000000000000000000000000000000000000000  patmat-0.1.0-%s.tar.gz\n' "$host_target" >"$rel_bad_sum/SHA256SUMS"
+  make_release_bundle_dir "$rel_bad_sum" "$host_target" "$rel_ver" "bundle-badsum" 0
+  printf '0000000000000000000000000000000000000000000000000000000000000000  patmat-%s-%s.tar.gz\n' "$rel_ver" "$host_target" >"$rel_bad_sum/SHA256SUMS"
   rc=0
   out=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
     PATMAT_HOME="$dest" PATMAT_TARGET="$host_target" \
-    PATMAT_RELEASE_BASE_URL="file://$rel_bad_sum" PATMAT_RELEASE_VERSION="0.1.0" \
+    PATMAT_RELEASE_BASE_URL="file://$rel_bad_sum" PATMAT_RELEASE_VERSION="$rel_ver" \
     "$REPO_ROOT/install.sh" 2>&1) || rc=$?
   assert_eq 1 "$rc" "bad SHA256SUMS must exit 1"
   assert_contains "$out" "SHA-256 mismatch"
   assert_contains "$(cat "$dest/SKILL.md")" "bundle-v1" "checksum failure must leave existing install untouched"
 
   local rel_tampered="$TEST_SANDBOX/rel-tampered"
-  make_release_bundle_dir "$rel_tampered" "$host_target" "0.1.0" "bundle-tampered" 1
+  make_release_bundle_dir "$rel_tampered" "$host_target" "$rel_ver" "bundle-tampered" 1
   rc=0
   out=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
     PATMAT_HOME="$dest" PATMAT_TARGET="$host_target" \
-    PATMAT_RELEASE_BASE_URL="file://$rel_tampered" PATMAT_RELEASE_VERSION="0.1.0" \
+    PATMAT_RELEASE_BASE_URL="file://$rel_tampered" PATMAT_RELEASE_VERSION="$rel_ver" \
     "$REPO_ROOT/install.sh" 2>&1) || rc=$?
   assert_eq 1 "$rc" "tampered inner bundle file must fail 6-point verification"
   assert_contains "$(cat "$dest/SKILL.md")" "bundle-v1" "6-point verification failure must leave existing install untouched"
@@ -484,6 +487,8 @@ write_minimal_elf64() {
 
 test_linux_x64_and_arm64_packaging_and_install_sh_guards() {
   local dest="$TEST_SANDBOX/pat-mat-linux-dry"
+  local rel_ver
+  rel_ver=$(awk -F= '/^VERSION=/{print $2; exit}' "$REPO_ROOT/scripts/patmat")
   local target dry_json
   for target in linux-x64 linux-arm64; do
     dry_json=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
@@ -492,7 +497,7 @@ test_linux_x64_and_arm64_packaging_and_install_sh_guards() {
       "$REPO_ROOT/install.sh" --dry-run --json)
     assert_eq "true" "$(jq -r '.ok' <<<"$dry_json")" "$target dry-run must succeed"
     assert_eq "$target" "$(jq -r '.data.target' <<<"$dry_json")" "target must stay strictly separate for $target"
-    assert_contains "$(jq -r '.data.release_url' <<<"$dry_json")" "patmat-0.1.0-${target}.tar.gz" "$target dry-run release_url must target $target"
+    assert_contains "$(jq -r '.data.release_url' <<<"$dry_json")" "patmat-${rel_ver}-${target}.tar.gz" "$target dry-run release_url must target $target"
     assert_eq "systemd_user" "$(jq -r '.data.service_plan.service_manager' <<<"$dry_json")" "$target must select systemd_user"
     assert_eq "$MOCK_HOME/.config/systemd/user/patmatd.service" "$(jq -r '.data.service_plan.unit_path' <<<"$dry_json")"
     [ ! -e "$dest" ] || fail "$target --dry-run must NOT create PATMAT_HOME"
@@ -506,27 +511,27 @@ test_linux_x64_and_arm64_packaging_and_install_sh_guards() {
 
   local dist_dir="$TEST_SANDBOX/linux-dist"
   "$REPO_ROOT/scripts/package-linux-release.sh" \
-    --target linux-x64 --version 0.1.0 --binary "$fake_x64" --out-dir "$dist_dir" \
+    --target linux-x64 --version "$rel_ver" --binary "$fake_x64" --out-dir "$dist_dir" \
     --verifier-bin "$PATMAT_BIN" >/dev/null
   "$REPO_ROOT/scripts/package-linux-release.sh" \
-    --target linux-arm64 --version 0.1.0 --binary "$fake_arm64" --out-dir "$dist_dir" \
+    --target linux-arm64 --version "$rel_ver" --binary "$fake_arm64" --out-dir "$dist_dir" \
     --append-checksums --verifier-bin "$PATMAT_BIN" >/dev/null
 
-  [ -f "$dist_dir/patmat-0.1.0-linux-x64.tar.gz" ] || fail "missing linux-x64 tarball"
-  [ -f "$dist_dir/patmat-0.1.0-linux-arm64.tar.gz" ] || fail "missing linux-arm64 tarball"
-  assert_contains "$(cat "$dist_dir/SHA256SUMS")" "patmat-0.1.0-linux-x64.tar.gz" "SHA256SUMS must record linux-x64"
-  assert_contains "$(cat "$dist_dir/SHA256SUMS")" "patmat-0.1.0-linux-arm64.tar.gz" "SHA256SUMS must record linux-arm64"
+  [ -f "$dist_dir/patmat-${rel_ver}-linux-x64.tar.gz" ] || fail "missing linux-x64 tarball"
+  [ -f "$dist_dir/patmat-${rel_ver}-linux-arm64.tar.gz" ] || fail "missing linux-arm64 tarball"
+  assert_contains "$(cat "$dist_dir/SHA256SUMS")" "patmat-${rel_ver}-linux-x64.tar.gz" "SHA256SUMS must record linux-x64"
+  assert_contains "$(cat "$dist_dir/SHA256SUMS")" "patmat-${rel_ver}-linux-arm64.tar.gz" "SHA256SUMS must record linux-arm64"
 
   # Cross-arch substitution MUST fail closed during packaging!
   local rc=0 err_out=""
   err_out=$("$REPO_ROOT/scripts/package-linux-release.sh" \
-    --target linux-arm64 --version 0.1.0 --binary "$fake_x64" --out-dir "$TEST_SANDBOX/bad-arm64" 2>&1) || rc=$?
+    --target linux-arm64 --version "$rel_ver" --binary "$fake_x64" --out-dir "$TEST_SANDBOX/bad-arm64" 2>&1) || rc=$?
   [ "$rc" -ne 0 ] || fail "packaging x64 ELF as linux-arm64 must fail"
   assert_contains "$err_out" "expected b7 00"
 
   rc=0
   err_out=$("$REPO_ROOT/scripts/package-linux-release.sh" \
-    --target linux-x64 --version 0.1.0 --binary "$fake_arm64" --out-dir "$TEST_SANDBOX/bad-x64" 2>&1) || rc=$?
+    --target linux-x64 --version "$rel_ver" --binary "$fake_arm64" --out-dir "$TEST_SANDBOX/bad-x64" 2>&1) || rc=$?
   [ "$rc" -ne 0 ] || fail "packaging arm64 ELF as linux-x64 must fail"
   assert_contains "$err_out" "expected 3e 00"
 
@@ -536,19 +541,19 @@ test_linux_x64_and_arm64_packaging_and_install_sh_guards() {
   printf '# untouched existing install\n' >"$existing_dest/SKILL.md"
   local swapped_rel="$TEST_SANDBOX/swapped-rel"
   mkdir -p "$swapped_rel"
-  cp "$dist_dir/patmat-0.1.0-linux-x64.tar.gz" "$swapped_rel/patmat-0.1.0-linux-arm64.tar.gz"
+  cp "$dist_dir/patmat-${rel_ver}-linux-x64.tar.gz" "$swapped_rel/patmat-${rel_ver}-linux-arm64.tar.gz"
   local sha_cmd="sha256sum"
   if command -v shasum >/dev/null 2>&1; then
     sha_cmd="shasum -a 256"
   fi
   local swapped_sha
-  swapped_sha=$($sha_cmd "$swapped_rel/patmat-0.1.0-linux-arm64.tar.gz" | awk '{print tolower($1)}')
-  printf '%s  %s\n' "$swapped_sha" "patmat-0.1.0-linux-arm64.tar.gz" >"$swapped_rel/SHA256SUMS"
+  swapped_sha=$($sha_cmd "$swapped_rel/patmat-${rel_ver}-linux-arm64.tar.gz" | awk '{print tolower($1)}')
+  printf '%s  %s\n' "$swapped_sha" "patmat-${rel_ver}-linux-arm64.tar.gz" >"$swapped_rel/SHA256SUMS"
 
   rc=0
   err_out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
     PATMAT_HOME="$existing_dest" PATMAT_TARGET="linux-arm64" \
-    PATMAT_RELEASE_BASE_URL="file://$swapped_rel" PATMAT_RELEASE_VERSION="0.1.0" \
+    PATMAT_RELEASE_BASE_URL="file://$swapped_rel" PATMAT_RELEASE_VERSION="$rel_ver" \
     "$REPO_ROOT/install.sh" 2>&1) || rc=$?
   assert_eq 1 "$rc" "mismatched ELF architecture must fail install.sh before exec"
   assert_contains "$err_out" "expected b7 00"
@@ -708,18 +713,20 @@ EOF
   assert_eq "install_failed" "$(jq -r '.error.code' <<<"$out")"
 
   # 2. Symlink PATMAT_HOME must be rejected without mutating target.
+  local rel_ver
+  rel_ver=$(awk -F= '/^VERSION=/{print $2; exit}' "$REPO_ROOT/scripts/patmat")
   local real_dir="$TEST_SANDBOX/real-symlink-target"
   local link_dir="$TEST_SANDBOX/link-pat-mat"
   mkdir -p "$real_dir"
   printf '# keep real target\n' >"$real_dir/SKILL.md"
   ln -s "$real_dir" "$link_dir"
   local rel_v1="$TEST_SANDBOX/rel-norm-v1"
-  make_release_bundle_dir "$rel_v1" "$host_target" "0.1.0" "norm-v1" 0
+  make_release_bundle_dir "$rel_v1" "$host_target" "$rel_ver" "norm-v1" 0
 
   rc=0
   out=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
     PATMAT_HOME="$link_dir/" PATMAT_TARGET="$host_target" \
-    PATMAT_RELEASE_BASE_URL="file://$rel_v1" PATMAT_RELEASE_VERSION="0.1.0" \
+    PATMAT_RELEASE_BASE_URL="file://$rel_v1" PATMAT_RELEASE_VERSION="$rel_ver" \
     "$REPO_ROOT/install.sh" 2>&1) || rc=$?
   assert_eq 1 "$rc" "symlink PATMAT_HOME must be rejected"
   assert_contains "$out" "refusing symlink PATMAT_HOME"
@@ -736,16 +743,16 @@ EOF
 
   out=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
     PATMAT_HOME="${dest}///" PATMAT_TARGET="$host_target" \
-    PATMAT_RELEASE_BASE_URL="file://$rel_v1" PATMAT_RELEASE_VERSION="0.1.0" \
+    PATMAT_RELEASE_BASE_URL="file://$rel_v1" PATMAT_RELEASE_VERSION="$rel_ver" \
     "$REPO_ROOT/install.sh" 2>&1)
   assert_contains "$out" "Done."
   assert_contains "$(cat "$dest/SKILL.md")" "norm-v1"
 
   local rel_v2="$TEST_SANDBOX/rel-norm-v2"
-  make_release_bundle_dir "$rel_v2" "$host_target" "0.1.0" "norm-v2" 0
+  make_release_bundle_dir "$rel_v2" "$host_target" "$rel_ver" "norm-v2" 0
   out=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
     PATMAT_HOME="${dest}///" PATMAT_TARGET="$host_target" \
-    PATMAT_RELEASE_BASE_URL="file://$rel_v2" PATMAT_RELEASE_VERSION="0.1.0" \
+    PATMAT_RELEASE_BASE_URL="file://$rel_v2" PATMAT_RELEASE_VERSION="$rel_ver" \
     "$REPO_ROOT/install.sh" 2>&1)
   assert_contains "$out" "Done."
   assert_contains "$(cat "$dest/SKILL.md")" "norm-v2"
@@ -769,17 +776,19 @@ EOF
     Linux:aarch64 | Linux:arm64) host_target="linux-arm64" ;;
   esac
 
+  local rel_ver
+  rel_ver=$(awk -F= '/^VERSION=/{print $2; exit}' "$REPO_ROOT/scripts/patmat")
   local dest="$TEST_SANDBOX/pat-mat-rollback"
   local rel_v1="$TEST_SANDBOX/rel-rb-v1"
   local rel_v2="$TEST_SANDBOX/rel-rb-v2"
-  make_release_bundle_dir "$rel_v1" "$host_target" "0.1.0" "rollback-v1" 0
-  make_release_bundle_dir "$rel_v2" "$host_target" "0.1.0" "rollback-v2" 0
+  make_release_bundle_dir "$rel_v1" "$host_target" "$rel_ver" "rollback-v1" 0
+  make_release_bundle_dir "$rel_v2" "$host_target" "$rel_ver" "rollback-v2" 0
 
   # 1. Establish working v1 install.
   local out
   out=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
     PATMAT_HOME="$dest" PATMAT_TARGET="$host_target" \
-    PATMAT_RELEASE_BASE_URL="file://$rel_v1" PATMAT_RELEASE_VERSION="0.1.0" \
+    PATMAT_RELEASE_BASE_URL="file://$rel_v1" PATMAT_RELEASE_VERSION="$rel_ver" \
     "$REPO_ROOT/install.sh" 2>&1)
   assert_contains "$out" "Done."
   assert_contains "$(cat "$dest/SKILL.md")" "rollback-v1"
@@ -812,7 +821,7 @@ EOF
   local rc=0
   out=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
     PATMAT_HOME="${dest}//" PATMAT_TARGET="$host_target" \
-    PATMAT_RELEASE_BASE_URL="file://$rel_v2" PATMAT_RELEASE_VERSION="0.1.0" \
+    PATMAT_RELEASE_BASE_URL="file://$rel_v2" PATMAT_RELEASE_VERSION="$rel_ver" \
     "$REPO_ROOT/install.sh" 2>&1) || rc=$?
   rm -f "$MOCK_BIN/mv"
 
@@ -832,7 +841,7 @@ EOF
   # 4. Subsequent normal upgrade succeeds and preserves unrelated sibling sentinel.
   out=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
     PATMAT_HOME="${dest}/" PATMAT_TARGET="$host_target" \
-    PATMAT_RELEASE_BASE_URL="file://$rel_v2" PATMAT_RELEASE_VERSION="0.1.0" \
+    PATMAT_RELEASE_BASE_URL="file://$rel_v2" PATMAT_RELEASE_VERSION="$rel_ver" \
     "$REPO_ROOT/install.sh" 2>&1)
   assert_contains "$out" "Done."
   assert_contains "$(cat "$dest/SKILL.md")" "rollback-v2"
@@ -927,12 +936,14 @@ test_install_sh_windows_zip_verifier_and_smoke_script_contracts() {
   mkdir -p "$existing_dest"
   printf '# untouched non-windows install\n' >"$existing_dest/SKILL.md"
 
+  local rel_ver
+  rel_ver=$(awk -F= '/^VERSION=/{print $2; exit}' "$REPO_ROOT/scripts/patmat")
   local win_valid="$TEST_SANDBOX/win-rel-valid"
-  make_windows_zip_bundle_dir "$win_valid" "0.1.0" 1 1
+  make_windows_zip_bundle_dir "$win_valid" "$rel_ver" 1 1
   local rc=0 err_out=""
   err_out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
     PATMAT_BIN="$PATMAT_BIN" PATMAT_HOME="$existing_dest" PATMAT_TARGET="windows-x64" \
-    PATMAT_RELEASE_BASE_URL="file://$win_valid" PATMAT_RELEASE_VERSION="0.1.0" \
+    PATMAT_RELEASE_BASE_URL="file://$win_valid" PATMAT_RELEASE_VERSION="$rel_ver" \
     "$REPO_ROOT/install.sh" 2>&1) || rc=$?
   assert_eq 1 "$rc" "installing windows-x64 bundle on non-Windows host must fail cleanly after verification"
   assert_contains "$err_out" "verified windows-x64 bundle cannot be installed"
@@ -941,22 +952,22 @@ test_install_sh_windows_zip_verifier_and_smoke_script_contracts() {
 
   # 3. Windows ZIP missing bin/patmat.cmd fails closed BEFORE touching existing install.
   local win_no_cmd="$TEST_SANDBOX/win-rel-nocmd"
-  make_windows_zip_bundle_dir "$win_no_cmd" "0.1.0" 0 1
+  make_windows_zip_bundle_dir "$win_no_cmd" "$rel_ver" 0 1
   rc=0
   err_out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
     PATMAT_BIN="$PATMAT_BIN" PATMAT_HOME="$existing_dest" PATMAT_TARGET="windows-x64" \
-    PATMAT_RELEASE_BASE_URL="file://$win_no_cmd" PATMAT_RELEASE_VERSION="0.1.0" \
+    PATMAT_RELEASE_BASE_URL="file://$win_no_cmd" PATMAT_RELEASE_VERSION="$rel_ver" \
     "$REPO_ROOT/install.sh" 2>&1) || rc=$?
   assert_eq 1 "$rc" "windows ZIP missing bin/patmat.cmd must fail closed"
   assert_contains "$err_out" "bin/patmat.cmd"
 
   # 4. Windows ZIP with non-PE bin/patmat-rs.exe fails closed BEFORE exec/verification.
   local win_bad_pe="$TEST_SANDBOX/win-rel-badpe"
-  make_windows_zip_bundle_dir "$win_bad_pe" "0.1.0" 1 0
+  make_windows_zip_bundle_dir "$win_bad_pe" "$rel_ver" 1 0
   rc=0
   err_out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
     PATMAT_BIN="$PATMAT_BIN" PATMAT_HOME="$existing_dest" PATMAT_TARGET="windows-x64" \
-    PATMAT_RELEASE_BASE_URL="file://$win_bad_pe" PATMAT_RELEASE_VERSION="0.1.0" \
+    PATMAT_RELEASE_BASE_URL="file://$win_bad_pe" PATMAT_RELEASE_VERSION="$rel_ver" \
     "$REPO_ROOT/install.sh" 2>&1) || rc=$?
   assert_eq 1 "$rc" "windows ZIP with non-PE binary must fail closed"
   assert_contains "$err_out" "not a valid PE executable"

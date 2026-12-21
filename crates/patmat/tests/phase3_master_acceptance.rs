@@ -1051,7 +1051,7 @@ process.stdout.write("{}\n");
                 "--output-dir",
                 dist_dir.to_str().unwrap(),
                 "--version",
-                "0.1.0",
+                env!("CARGO_PKG_VERSION"),
                 "--git-commit",
                 git_commit,
                 "--json",
@@ -1082,7 +1082,7 @@ process.stdout.write("{}\n");
             "PATMAT_RELEASE_BASE_URL",
             format!("file://{}", dist_dir.display()),
         );
-        cmd.env("PATMAT_RELEASE_VERSION", "0.1.0");
+        cmd.env("PATMAT_RELEASE_VERSION", env!("CARGO_PKG_VERSION"));
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

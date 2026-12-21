@@ -3,7 +3,7 @@
 set -euo pipefail
 # patmat-capability: zero-write-dry-run-v1
 
-VERSION=0.1.0
+VERSION=0.2.0
 
 die() {
   printf 'patmat: %s\n' "$*" >&2

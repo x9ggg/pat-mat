@@ -200,11 +200,12 @@ test_mods_main_js_logic() {
 test_version_and_codex_mcp_upgrade() {
   setup_install_env
 
-  local out
+  local out repo_ver
+  repo_ver=$(awk -F= '/^VERSION=/{print $2; exit}' "$REPO_ROOT/scripts/patmat")
   out=$("$PATMAT" --version)
-  assert_contains "$out" "patmat 0.1.0"
+  assert_contains "$out" "patmat $repo_ver"
   out=$("$PATMAT" version)
-  assert_contains "$out" "patmat 0.1.0"
+  assert_contains "$out" "patmat $repo_ver"
 
   # Seed an older Codex config with custom key and surrounding TOML tables
   mkdir -p "$MOCK_HOME/.codex"
@@ -234,7 +235,7 @@ EOF
 
   # Doctor should now pass cleanly and print version
   out=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 "$PATMAT" doctor)
-  assert_contains "$out" "ok  patmat 0.1.0"
+  assert_contains "$out" "ok  patmat $repo_ver"
   assert_contains "$out" "All set."
 }
 

@@ -17,7 +17,7 @@
 #   PATMAT_HOME             install directory (default ~/pat-mat)
 #   PATMAT_INSTALL_METHOD   auto (default) | release | source
 #   PATMAT_RELEASE_BASE_URL base URL or local dir/file:// path for release bundles and SHA256SUMS
-#   PATMAT_RELEASE_VERSION  release version to install (default 0.1.0, or derived from PATMAT_REF)
+#   PATMAT_RELEASE_VERSION  release version to install (default 0.2.0, or derived from PATMAT_REF)
 #   PATMAT_TARGET           optional target override (macos-arm64|linux-x64|linux-arm64|windows-x64)
 #   PATMAT_REPO             git repository URL (default https://github.com/x9ggg/pat-mat)
 #   PATMAT_REF              tag, branch, or commit to pin (source install) or release version tag
@@ -25,7 +25,7 @@
 set -euo pipefail
 
 DEFAULT_REPO="https://github.com/x9ggg/pat-mat"
-DEFAULT_RELEASE_VERSION="0.1.0"
+DEFAULT_RELEASE_VERSION="0.2.0"
 
 repo=${PATMAT_REPO:-$DEFAULT_REPO}
 ref=${PATMAT_REF:-}

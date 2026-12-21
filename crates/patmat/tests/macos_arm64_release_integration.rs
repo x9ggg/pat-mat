@@ -995,7 +995,7 @@ esac
                 "--output-dir",
                 dist_dir.to_str().unwrap(),
                 "--version",
-                "0.1.0",
+                env!("CARGO_PKG_VERSION"),
                 "--git-commit",
                 git_commit,
                 "--json",
@@ -1027,7 +1027,7 @@ esac
             "PATMAT_RELEASE_BASE_URL",
             format!("file://{}", dist_dir.display()),
         );
-        cmd.env("PATMAT_RELEASE_VERSION", "0.1.0");
+        cmd.env("PATMAT_RELEASE_VERSION", env!("CARGO_PKG_VERSION"));
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1171,7 +1171,7 @@ fn ac1_macos_arm64_bundle_launchd_login_autostart_manual_stop_single_instance_an
     assert!(ver_out.status.success());
     assert_eq!(
         String::from_utf8_lossy(&ver_out.stdout).trim(),
-        "patmat 0.1.0"
+        format!("patmat {}", env!("CARGO_PKG_VERSION"))
     );
 
     // 2. Verify real macOS LaunchAgent plist via `/usr/bin/plutil -lint` & sandbox `launchctl` log

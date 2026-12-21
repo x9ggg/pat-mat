@@ -1172,7 +1172,10 @@ fn rust_mcp_stdio_nonblocking_wait_cancel_disconnect_and_redacted_log() {
     );
     let init_resp = read_json(&mut mcp_out);
     assert_eq!(init_resp["id"], 1);
-    assert_eq!(init_resp["result"]["serverInfo"]["version"], "0.1.0");
+    assert_eq!(
+        init_resp["result"]["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
 
     send_line(
         &mut mcp_in,
