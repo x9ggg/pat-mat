@@ -9,29 +9,35 @@
 //! `delivery_unknown`, and unregisters waiters cleanly on completion, timeout, client disconnect,
 //! or daemon shutdown.
 
-use std::os::unix::io::RawFd;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use patmat_core::error::{DeliveryCertainty, ErrorCode, ErrorRecovery, PatmatError};
 use patmat_core::evidence::{
-    GUIDANCE_FAILED, GUIDANCE_UNKNOWN, ManagedTurnOutcome, ManagedTurnState,
+    GUIDANCE_FAILED, GUIDANCE_UNKNOWN, ManagedTurnOutcome, ManagedTurnState, NotificationState,
+    ReplyKind,
 };
 use patmat_core::identity::HostKind;
 use patmat_core::ids::{IdKind, is_id, is_legacy_ask_id, validate_opaque_id};
+use patmat_core::queue::{QueueItemState, QueueMessageKind};
+use patmat_core::results::{
+    AutoResultKind, ResultMode, SuppressionCheck, should_suppress_success_notification,
+};
 use patmat_host::herdr::{HERDR_SPAWN_TERMINAL_KIND, herdr_codex_spawn_terminal_incarnation};
 use patmat_host::{HostAdapter, HostAddress, WorkspaceSession};
 use patmat_proto::{
     ClientKind, GetResultArgs, GetResultResult, MAX_WAIT_SECONDS, OrdinaryParams, RpcError,
     SpawnResult, rpc_code,
 };
-use patmat_store::{PersistedAskRecord, PersistedReplyRecord};
+use patmat_store::{DeliveryQueueItem, PersistedAskRecord, PersistedReplyRecord};
 use serde_json::Value;
 
+use crate::daemon::auto_result;
 use crate::daemon::dsh;
-use crate::daemon::handlers::reply::persisted_to_request_record;
+use crate::daemon::handlers::reply::{persisted_to_request_record, queue_item_to_request_record};
 use crate::daemon::handlers::who::collect_preserved_live_panes;
 use crate::daemon::state::DaemonState;
-use crate::sys::{PeerCreds, is_peer_disconnected, now_utc_ms, random_16};
+use crate::sys::{PeerCreds, PeerDisconnectProbe, now_utc_ms, random_16};
 
 const WAIT_POLL_SLICE: Duration = Duration::from_millis(50);
 const MANAGED_TURN_LIVE_PROBE_INTERVAL: Duration = Duration::from_millis(250);
@@ -47,14 +53,15 @@ enum LookupMode<'a> {
 
 enum ResolvedInitial {
     Ask(Box<PersistedAskRecord>),
+    QueueTell(Box<DeliveryQueueItem>),
     PendingSpawnOp(String),
 }
 
 pub fn handle_get_result(
-    state: &DaemonState,
+    state: &Arc<DaemonState>,
     client_kind: ClientKind,
     peer: PeerCreds,
-    peer_fd: RawFd,
+    disconnect: &PeerDisconnectProbe,
     params: Value,
 ) -> Result<Value, RpcError> {
     let parsed: OrdinaryParams<GetResultArgs> = serde_json::from_value(params).map_err(|e| {
@@ -266,13 +273,27 @@ pub fn handle_get_result(
                 .map_err(|e| RpcError::application(&e))?
             {
                 Some(rec) => ResolvedInitial::Ask(Box::new(rec)),
-                None => {
-                    return Err(RpcError::application(&classify_missing_id(
-                        &store,
-                        id,
-                        host_kind.as_str(),
-                    )));
-                }
+                None => match store
+                    .get_queue_item(id)
+                    .map_err(|e| RpcError::application(&e))?
+                {
+                    // #40 AC2: queued/sending/replaced/cancelled/failed/ended tell IDs resolve
+                    // clearly with their exact outcome; delivered one-way tells keep returning
+                    // `UnknownId` so Phase 1 contract ("tell creates no queryable ask") holds.
+                    Some(item)
+                        if item.message_kind == QueueMessageKind::Tell
+                            && item.state != QueueItemState::Delivered =>
+                    {
+                        ResolvedInitial::QueueTell(Box::new(item))
+                    }
+                    _ => {
+                        return Err(RpcError::application(&classify_missing_id(
+                            &store,
+                            id,
+                            host_kind.as_str(),
+                        )));
+                    }
+                },
             },
             LookupMode::OperationId(op_id) => resolve_by_operation(
                 &store,
@@ -302,23 +323,63 @@ pub fn handle_get_result(
 
     // 2b. If querying an in-flight `spawn` operation (`state == 'pending'`) with `--wait > 0`,
     //     wait until the spawn finishes or creates Turn 1 before switching to the ask wait loop.
+    //     If querying a queued/replaced/cancelled `tell` notice (#40 AC2), authorize and resolve it.
     let mut initial_ask = match resolved_initial {
         ResolvedInitial::Ask(rec) => *rec,
+        ResolvedInitial::QueueTell(item) => {
+            let is_requester = item.from_type == "agent" && item.from_id == caller_instance_id;
+            let is_recipient = item.target_instance_id == caller_instance_id;
+            if !is_requester && !is_recipient {
+                return Err(RpcError::application(
+                    &PatmatError::new(
+                        ErrorCode::NotAuthorized,
+                        format!(
+                            "caller is not authorized to query notice {}.",
+                            item.message_id
+                        ),
+                    )
+                    .with_stage("auth")
+                    .with_host(host_kind.as_str())
+                    .with_request_id(&item.message_id),
+                ));
+            }
+            return handle_queue_tell_result(
+                state,
+                *item,
+                args.wait_seconds,
+                disconnect,
+                deadline,
+                host_kind.as_str(),
+            );
+        }
         ResolvedInitial::PendingSpawnOp(spawn_op_id) => wait_for_pending_spawn_op(
             state,
             &spawn_op_id,
             &caller_instance_id,
             host_kind.as_str(),
-            peer_fd,
+            disconnect,
             deadline,
         )?,
     };
 
-    // 3. Enforce Q16 caller visibility/access control (never leak subject/body/reply on failure).
+    // 3. Enforce Q16 + #43 AC1 caller visibility/access control (never leak subject/body/reply on
+    //    failure). Parent agents may also inspect results of management-initiated turns targeting
+    //    their own sub-agent as a read-only bystander (NEVER suppressing initiator notifications!).
     let is_requester =
         initial_ask.from_type == "agent" && initial_ask.from_id == caller_instance_id;
     let is_recipient = initial_ask.to_instance_id == caller_instance_id;
-    if !is_requester && !is_recipient {
+    let is_parent_observer = if !is_requester && !is_recipient {
+        let store = state.store();
+        store
+            .get_subagent_parent_for_ask(&initial_ask.id)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(caller_instance_id.as_str())
+    } else {
+        false
+    };
+    if !is_requester && !is_recipient && !is_parent_observer {
         return Err(RpcError::application(
             &PatmatError::new(
                 ErrorCode::NotAuthorized,
@@ -333,11 +394,34 @@ pub fn handle_get_result(
         ));
     }
 
+    // Only the actual original initiator agent calling `get_result` via `Cli` / `Mcp` counts as
+    // actively pulling or waiting for its own result (#43 AC4). Read-only diagnostic harnesses
+    // (`ClientKind::Selftest` / `ClientKind::Doctor`) observe without suppressing the real agent's
+    // pending reply notification!
+    let is_active_initiator =
+        is_requester && matches!(client_kind, ClientKind::Cli | ClientKind::Mcp);
+
+    // 3a. On-demand Codex auto-result observation before immediate evaluation (#43 AC2).
+    if should_observe_auto_result(&initial_ask) {
+        if let Ok(Some(updated)) = auto_result::observe_auto_result_for_ask_for_caller(
+            state,
+            &initial_ask.id,
+            is_active_initiator,
+        ) {
+            initial_ask = updated;
+        }
+    }
+
     // 3b. For open managed turns without a committed reply, probe live child status once so we
     //     promptly detect child exit/replacement (`closed(exited)` -> `no_reply`), `turn_ended`
     //     idle (`awaiting_reply` -> `no_reply`), or host read failure (`read_failed`, exit 6).
     if should_probe_open_managed_turn(&initial_ask) {
-        match observe_open_managed_turn(state, adapter, &initial_ask) {
+        match observe_open_managed_turn_for_caller(
+            state,
+            adapter,
+            &initial_ask,
+            is_active_initiator,
+        ) {
             Ok(Some(updated)) => initial_ask = updated,
             Ok(None) => {}
             Err(read_err) => {
@@ -351,8 +435,10 @@ pub fn handle_get_result(
         }
     }
 
-    // 4. Evaluate immediate completion.
-    if let Some(ready) = evaluate_immediate(&initial_ask, args.wait_seconds) {
+    // 4. Evaluate immediate completion (and suppress unstarted success notification iff caller
+    //    is the original initiator receiving a positive success result, #43 AC4).
+    if let Some(mut ready) = evaluate_immediate(&initial_ask, args.wait_seconds) {
+        maybe_suppress_for_agent_initiator(state, &initial_ask, is_active_initiator, &mut ready);
         return serialize_result(ready);
     }
 
@@ -360,10 +446,15 @@ pub fn handle_get_result(
     //    late explicit replies after e.g. `agent_prompt_stalled` are observed without resending!).
     //    Release all DB/host locks; acquire a waiter slot leaving RESERVED_CONTROL_SLOTS free (Q1).
     let ask_id = initial_ask.id.clone();
-    let sub = state
-        .enter_ask_wait(&ask_id)
-        .map_err(|e| RpcError::application(&e))?;
+    let sub = if is_active_initiator {
+        state.enter_ask_wait_as_initiator(&ask_id)
+    } else {
+        state.enter_ask_wait(&ask_id)
+    }
+    .map_err(|e| RpcError::application(&e))?;
     let mut last_live_probe = Instant::now();
+    let mut last_auto_probe = Instant::now();
+    let auto_probe_interval = Duration::from_millis(if state.paths.test_mode { 50 } else { 200 });
 
     loop {
         if state.is_stopping() {
@@ -403,18 +494,46 @@ pub fn handle_get_result(
             }
         };
 
-        if let Some(ready) = evaluate_terminal(&latest, true) {
+        if let Some(mut ready) = evaluate_terminal(&latest, true) {
+            maybe_suppress_for_agent_initiator(state, &latest, is_active_initiator, &mut ready);
             return serialize_result(ready);
+        }
+
+        if should_observe_auto_result(&latest) && last_auto_probe.elapsed() >= auto_probe_interval {
+            last_auto_probe = Instant::now();
+            if let Ok(Some(updated)) = auto_result::observe_auto_result_for_ask_for_caller(
+                state,
+                &latest.id,
+                is_active_initiator,
+            ) {
+                latest = updated;
+                if let Some(mut ready) = evaluate_terminal(&latest, true) {
+                    maybe_suppress_for_agent_initiator(
+                        state,
+                        &latest,
+                        is_active_initiator,
+                        &mut ready,
+                    );
+                    return serialize_result(ready);
+                }
+            }
         }
 
         if should_probe_open_managed_turn(&latest)
             && last_live_probe.elapsed() >= MANAGED_TURN_LIVE_PROBE_INTERVAL
         {
             last_live_probe = Instant::now();
-            match observe_open_managed_turn(state, adapter, &latest) {
+            match observe_open_managed_turn_for_caller(state, adapter, &latest, is_active_initiator)
+            {
                 Ok(Some(updated)) => {
                     latest = updated;
-                    if let Some(ready) = evaluate_terminal(&latest, true) {
+                    if let Some(mut ready) = evaluate_terminal(&latest, true) {
+                        maybe_suppress_for_agent_initiator(
+                            state,
+                            &latest,
+                            is_active_initiator,
+                            &mut ready,
+                        );
                         return serialize_result(ready);
                     }
                 }
@@ -430,7 +549,7 @@ pub fn handle_get_result(
             }
         }
 
-        if is_peer_disconnected(peer_fd) {
+        if disconnect.is_disconnected(&state.paths) {
             // Client disconnected/cancelled: release waiter cleanly WITHOUT cancelling the ask.
             return Err(RpcError::application(
                 &PatmatError::new(ErrorCode::IpcError, "client disconnected while waiting")
@@ -571,7 +690,14 @@ fn resolve_by_operation(
             }
         }
     }
-    if op.method == "ask" {
+    if op.method == "tell" {
+        if let Some(item) = store.get_queue_item_by_operation_id(op_id)? {
+            if item.state != QueueItemState::Delivered {
+                return Ok(ResolvedInitial::QueueTell(Box::new(item)));
+            }
+        }
+    }
+    if op.method == "ask" || op.method == "send_message" {
         if let Some(rid) = op.request_id.as_deref() {
             if store.has_expired_tombstone(rid).unwrap_or(false) {
                 return Err(PatmatError::new(
@@ -604,7 +730,7 @@ fn wait_for_pending_spawn_op(
     spawn_op_id: &str,
     caller_instance_id: &str,
     host: &str,
-    peer_fd: RawFd,
+    disconnect: &PeerDisconnectProbe,
     deadline: Instant,
 ) -> Result<PersistedAskRecord, RpcError> {
     let sub = state
@@ -628,10 +754,11 @@ fn wait_for_pending_spawn_op(
             match resolve_by_operation(&store, spawn_op_id, caller_instance_id, host, 1) {
                 Ok(ResolvedInitial::Ask(rec)) => return Ok(*rec),
                 Ok(ResolvedInitial::PendingSpawnOp(_)) => {}
+                Ok(ResolvedInitial::QueueTell(_)) => {}
                 Err(e) => return Err(RpcError::application(&e)),
             }
         }
-        if is_peer_disconnected(peer_fd) {
+        if disconnect.is_disconnected(&state.paths) {
             return Err(RpcError::application(
                 &PatmatError::new(ErrorCode::IpcError, "client disconnected while waiting")
                     .with_stage("wait")
@@ -746,7 +873,17 @@ fn resolve_by_child_turn(
     }
 }
 
-fn should_probe_open_managed_turn(ask: &PersistedAskRecord) -> bool {
+pub(crate) fn should_observe_auto_result(ask: &PersistedAskRecord) -> bool {
+    let Some(ref meta) = ask.task_meta else {
+        return false;
+    };
+    meta.result_mode == ResultMode::AutoResult
+        && meta.auto_result_saved_at.is_none()
+        && !matches!(ask.delivery.as_str(), "failed" | "queued" | "sending")
+        && (ask.reply.is_some() || ask.turn_state != Some(ManagedTurnState::Closed))
+}
+
+pub(crate) fn should_probe_open_managed_turn(ask: &PersistedAskRecord) -> bool {
     ask.turn.is_some()
         && ask.reply.is_none()
         && ask.delivery != "failed"
@@ -757,13 +894,23 @@ fn should_probe_open_managed_turn(ask: &PersistedAskRecord) -> bool {
 /// - If child ended/disappeared/was replaced, archives open turns as `closed(exited)` and wakes
 ///   waiters, returning `Ok(Some(reloaded_ask))`.
 /// - If child finished executing (`execution` in `started|turn_ended`) and host now reports
-///   `idle`/`done` without a reply, transitions the turn to `awaiting_reply` and reloads.
+///   `idle`/`done` without a reply, first tries Codex auto-result matching (when eligible), and
+///   otherwise transitions the turn to `awaiting_reply` so idle is NEVER treated as an answer.
 /// - If live host inspection fails with a non-`TargetNotFound` error, surfaces `Err(ReadFailed)`
 ///   WITHOUT mutating or closing the durable turn.
-fn observe_open_managed_turn(
-    state: &DaemonState,
+pub(crate) fn observe_open_managed_turn(
+    state: &Arc<DaemonState>,
     adapter: &dyn HostAdapter,
     ask: &PersistedAskRecord,
+) -> Result<Option<PersistedAskRecord>, PatmatError> {
+    observe_open_managed_turn_for_caller(state, adapter, ask, false)
+}
+
+pub(crate) fn observe_open_managed_turn_for_caller(
+    state: &Arc<DaemonState>,
+    adapter: &dyn HostAdapter,
+    ask: &PersistedAskRecord,
+    caller_is_original_initiator: bool,
 ) -> Result<Option<PersistedAskRecord>, PatmatError> {
     let (child_inst, child_sess) = {
         let store = state.store();
@@ -794,7 +941,9 @@ fn observe_open_managed_turn(
         },
         pane_id: ask.to_pane_id.clone(),
     };
-    match adapter.inspect(&addr, now_utc_ms()) {
+    match crate::daemon::dsh::inspect_if_dsh(state, &addr)
+        .unwrap_or_else(|| adapter.inspect(&addr, now_utc_ms()))
+    {
         Ok(live) => {
             let same_inc = if !live.listed || live.kind != child_inst.kind {
                 false
@@ -851,7 +1000,9 @@ fn observe_open_managed_turn(
                             ))
                             .normalized()
                         })?;
-                    let recovered_live = snap.agents.iter().any(|a| {
+                    let snap_agents =
+                        crate::daemon::dsh::augment_roster(state, &addr.session, snap.agents);
+                    let recovered_live = snap_agents.iter().any(|a| {
                         a.pane_id == ask.to_pane_id
                             && a.listed
                             && a.identity_verified
@@ -870,7 +1021,7 @@ fn observe_open_managed_turn(
                             &store,
                             HostKind::Hc,
                             &ask.to_session_id,
-                            &snap.agents,
+                            &snap_agents,
                             &snap.transient_live,
                         )?
                     };
@@ -940,6 +1091,21 @@ fn observe_open_managed_turn(
                 && (ask.execution == "turn_ended" || ask.execution == "started")
                 && ask.turn_state == Some(ManagedTurnState::Active)
             {
+                // #43 AC2: On an eligible `auto_result` turn, check Codex transcript FIRST when
+                // the child becomes idle/done; if unmatchable, mark `unmatched` and transition to
+                // `awaiting_reply` (NEVER treat idle as an answer or acceptance!).
+                if should_observe_auto_result(ask) {
+                    if let Ok(Some(auto_updated)) = auto_result::observe_auto_result_for_ask_opts(
+                        state,
+                        &ask.id,
+                        true,
+                        caller_is_original_initiator,
+                    ) {
+                        if auto_updated.turn_state != Some(ManagedTurnState::Active) {
+                            return Ok(Some(auto_updated));
+                        }
+                    }
+                }
                 let updated_opt = {
                     let mut store = state.store();
                     if store.mark_turn_awaiting_reply(&ask.id, now_utc_ms())? {
@@ -1010,9 +1176,85 @@ fn observe_open_managed_turn(
     }
 }
 
-/// Evaluate states that complete a wait (final answer/refusal/empty_reply, definite failure,
-/// closed managed turn `interrupted`/`exited`/`abandoned`, or `delivery_unknown` when NOT waiting).
-/// Final answers ALWAYS take precedence over earlier failed/unknown delivery evidence (Q16 L1519).
+fn maybe_suppress_for_agent_initiator(
+    state: &DaemonState,
+    ask: &PersistedAskRecord,
+    is_requester: bool,
+    res: &mut GetResultResult,
+) {
+    if !is_requester {
+        return;
+    }
+    let is_success_result = if res.error.is_some() {
+        false
+    } else if let Some(ref reply) = ask.reply {
+        reply.kind == ReplyKind::Answer && !reply.body.trim().is_empty()
+    } else {
+        ask.task_meta.as_ref().and_then(|m| m.auto_result_kind) == Some(AutoResultKind::FinalAnswer)
+    };
+    let has_pending_correction = ask
+        .task_meta
+        .as_ref()
+        .is_some_and(|m| m.discrepancy_detected && m.discrepancy_notified_at.is_none());
+    let notif_state = match ask.notification_state.as_deref() {
+        Some("pending") => Some(NotificationState::Pending),
+        Some("claimed") => Some(NotificationState::Claimed),
+        Some("delivered") => Some(NotificationState::Delivered),
+        Some("failed") => Some(NotificationState::Failed),
+        Some("unknown") => Some(NotificationState::Unknown),
+        Some("skipped") => Some(NotificationState::Skipped),
+        _ => None,
+    };
+
+    let suppress = should_suppress_success_notification(SuppressionCheck {
+        is_original_initiator: true,
+        is_result_retrieval: true,
+        is_success_result,
+        has_pending_correction,
+        notification_state: notif_state,
+    });
+    if suppress {
+        let max_revision_seq = ask
+            .result_revisions
+            .last()
+            .map(|r| r.revision_seq)
+            .unwrap_or(0);
+        let suppressed_now = {
+            let mut store = state.store();
+            store
+                .suppress_pending_success_notification_for_revision(
+                    &ask.id,
+                    true,
+                    max_revision_seq,
+                    now_utc_ms(),
+                )
+                .unwrap_or(false)
+        };
+        state.waiters.notify_suppression_done(&ask.id);
+        if suppressed_now {
+            let store = state.store();
+            if let Ok(Some(updated)) = store.get_ask_record(&ask.id) {
+                res.record = persisted_to_request_record(&updated);
+            }
+        }
+    } else if res.error.is_some()
+        || ask.reply.is_some()
+        || ask
+            .task_meta
+            .as_ref()
+            .and_then(|m| m.auto_result_saved_at)
+            .is_some()
+    {
+        // Let any waiting producer proceed immediately when the outcome is NOT suppressible
+        // (e.g. refusal, clarification, failure, or discrepancy correction).
+        state.waiters.notify_suppression_done(&ask.id);
+    }
+}
+
+/// Evaluate states that complete a wait (final answer/refusal/empty_reply, matched Codex
+/// auto-result, definite failure, closed managed turn `interrupted`/`exited`/`abandoned`, or
+/// `delivery_unknown` when NOT waiting).
+/// Final explicit replies ALWAYS take precedence over earlier auto-result or delivery evidence.
 fn evaluate_terminal(
     ask: &PersistedAskRecord,
     allow_unknown_wait: bool,
@@ -1030,6 +1272,26 @@ fn evaluate_terminal(
             record: persisted_to_request_record(ask),
             error: None,
         });
+    }
+    if let Some(auto_kind) = ask.task_meta.as_ref().and_then(|m| m.auto_result_kind) {
+        return match auto_kind {
+            AutoResultKind::FinalAnswer | AutoResultKind::Clarification => Some(GetResultResult {
+                record: persisted_to_request_record(ask),
+                error: None,
+            }),
+            AutoResultKind::NoOutput => Some(GetResultResult {
+                record: persisted_to_request_record(ask),
+                error: Some(auto_no_output_error(ask)),
+            }),
+            AutoResultKind::Interrupted => Some(GetResultResult {
+                record: persisted_to_request_record(ask),
+                error: Some(interrupted_turn_error(ask)),
+            }),
+            AutoResultKind::Failed => Some(GetResultResult {
+                record: persisted_to_request_record(ask),
+                error: Some(auto_failed_error(ask)),
+            }),
+        };
     }
     if ask.delivery == "failed" {
         return Some(GetResultResult {
@@ -1049,16 +1311,125 @@ fn evaluate_terminal(
             }),
         };
     }
-    // Phase 1 ruling #221: ordinary peer asks (`turn.is_none()`) return immediately on
-    // `delivery == "unknown"` without arming a waiter; Phase 2 #27 managed sub-agent turns
-    // (`turn.is_some()`) allow `--wait > 0` to keep observing late explicit replies without resending.
-    if ask.delivery == "unknown" && !(allow_unknown_wait && ask.turn.is_some()) {
+    if ask
+        .task_meta
+        .as_ref()
+        .is_some_and(|m| m.result_availability == patmat_core::ResultAvailability::Exited)
+    {
+        let err = PatmatError::new(
+            ErrorCode::NoReply,
+            format!(
+                "Target {} exited or was closed before replying to {}.",
+                ask.to_address, ask.id
+            ),
+        )
+        .with_stage("result")
+        .with_host(ask.to_host.as_str())
+        .with_target(&ask.to_address)
+        .with_request_id(&ask.id)
+        .with_operation_id(&ask.operation_id)
+        .with_recovery(ErrorRecovery::Terminal)
+        .with_retry_safe(false)
+        .normalized();
         return Some(GetResultResult {
             record: persisted_to_request_record(ask),
-            error: Some(unknown_delivery_error(ask)),
+            error: Some(err),
         });
     }
+    // Phase 1 ruling #221: ordinary peer asks (`turn.is_none()`) return immediately on
+    // UNRESOLVED `delivery == "unknown"` without arming a waiter; Phase 2 #27 managed sub-agent
+    // turns (`turn.is_some()`) allow `--wait > 0` to keep observing late explicit replies without
+    // resending (and wait timeout NEVER unpauses the target, #42 AC2).
+    // Once resolved via #42:
+    // - `AutoConfirmedReceived` / `HumanConfirmReceived`: continues tracking original ask!
+    // - `HumanAbandoned` / `HumanRedispatched`: terminal resolution returned cleanly with linked ID!
+    if ask.delivery == "unknown" {
+        match ask.delivery_resolution.as_ref().map(|r| r.resolution_state) {
+            Some(
+                patmat_core::queue::ResolutionState::AutoConfirmedReceived
+                | patmat_core::queue::ResolutionState::HumanConfirmReceived,
+            ) => {}
+            Some(
+                patmat_core::queue::ResolutionState::HumanAbandoned
+                | patmat_core::queue::ResolutionState::HumanRedispatched,
+            ) => {
+                return Some(GetResultResult {
+                    record: persisted_to_request_record(ask),
+                    error: None,
+                });
+            }
+            None | Some(patmat_core::queue::ResolutionState::Pending) => {
+                if !(allow_unknown_wait && ask.turn.is_some()) {
+                    return Some(GetResultResult {
+                        record: persisted_to_request_record(ask),
+                        error: Some(unknown_delivery_error(ask)),
+                    });
+                }
+            }
+        }
+    }
     None
+}
+
+fn auto_no_output_error(ask: &PersistedAskRecord) -> PatmatError {
+    let turn_str = ask.turn.map(|t| format!(" (turn {t})")).unwrap_or_default();
+    let cli_label = match ask
+        .task_meta
+        .as_ref()
+        .and_then(|m| m.target_kind.as_deref())
+    {
+        Some("codex") => "Codex",
+        Some("agy") => "AGY",
+        Some("claude") => "Claude",
+        Some("grok") => "Grok",
+        Some("dsh") => "dsh",
+        _ => "Task",
+    };
+    PatmatError::new(
+        ErrorCode::NoReply,
+        format!(
+            "{cli_label} turn for {}{} on {} finished with no new assistant output (no_output); explicit `patmat reply {}` remains open.",
+            ask.id, turn_str, ask.to_address, ask.id
+        ),
+    )
+    .with_stage("result")
+    .with_host(ask.to_host.as_str())
+    .with_target(&ask.to_address)
+    .with_request_id(&ask.id)
+    .with_operation_id(&ask.operation_id)
+    .with_recovery(ErrorRecovery::Waitable)
+    .with_retry_safe(true)
+    .with_next_step(format!(
+        "Inspect {} or wait for an explicit `patmat reply {}`.",
+        ask.to_address, ask.id
+    ))
+    .normalized()
+}
+
+fn auto_failed_error(ask: &PersistedAskRecord) -> PatmatError {
+    let turn_str = ask.turn.map(|t| format!(" (turn {t})")).unwrap_or_default();
+    let detail = ask
+        .task_meta
+        .as_ref()
+        .and_then(|m| m.auto_result_body.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| format!(": {s}"))
+        .unwrap_or_default();
+    PatmatError::new(
+        ErrorCode::NoReply,
+        format!(
+            "Task turn for {}{} on {} ended in failure without a final answer{detail}.",
+            ask.id, turn_str, ask.to_address
+        ),
+    )
+    .with_stage("result")
+    .with_host(ask.to_host.as_str())
+    .with_target(&ask.to_address)
+    .with_request_id(&ask.id)
+    .with_operation_id(&ask.operation_id)
+    .with_recovery(ErrorRecovery::Terminal)
+    .with_retry_safe(false)
+    .normalized()
 }
 
 /// Evaluate immediate return before entering a wait: terminal states OR `wait_seconds == 0`.
@@ -1170,23 +1541,91 @@ fn no_reply_error(ask: &PersistedAskRecord, closed: bool) -> PatmatError {
 }
 
 fn failed_delivery_error(ask: &PersistedAskRecord) -> PatmatError {
-    let code = match ask.delivery_host_code.as_deref() {
-        Some("agent_blocked" | "blocked") => ErrorCode::Blocked,
-        _ => ErrorCode::DeliveryFailed,
+    if ask.queue_state.as_deref() == Some("replaced") {
+        let by_suffix = ask
+            .replaced_by
+            .as_deref()
+            .map(|new_id| format!(" by {new_id}"))
+            .unwrap_or_default();
+        let next_step = match ask.replaced_by.as_deref() {
+            Some(new_id) => format!("Track the replacement task with `patmat result {new_id}`."),
+            None => "Track the replacement message id returned by --replace.".to_string(),
+        };
+        return PatmatError::new(
+            ErrorCode::Replaced,
+            format!(
+                "Ask {} to {} was replaced before delivery{by_suffix}; confirmed not delivered.",
+                ask.id, ask.to_address
+            ),
+        )
+        .with_stage("delivery")
+        .with_host(ask.to_host.as_str())
+        .with_target(&ask.to_address)
+        .with_request_id(&ask.id)
+        .with_operation_id(&ask.operation_id)
+        .with_delivery(DeliveryCertainty::Failed)
+        .with_next_step(next_step)
+        .normalized();
+    }
+    if ask.queue_state.as_deref() == Some("cancelled") {
+        let reason_str = ask
+            .cancel_reason
+            .as_deref()
+            .or(ask.delivery_host_code.as_deref())
+            .unwrap_or("cancelled");
+        let detail = if reason_str == "credential_revoked" {
+            format!(
+                "Ask {} to {} was cancelled before delivery because management authorization was revoked; confirmed not delivered.",
+                ask.id, ask.to_address
+            )
+        } else {
+            format!(
+                "Ask {} to {} was cancelled before delivery ({reason_str}); confirmed not delivered.",
+                ask.id, ask.to_address
+            )
+        };
+        return PatmatError::new(ErrorCode::Cancelled, detail)
+            .with_stage("delivery")
+            .with_host(ask.to_host.as_str())
+            .with_target(&ask.to_address)
+            .with_request_id(&ask.id)
+            .with_operation_id(&ask.operation_id)
+            .with_delivery(DeliveryCertainty::Failed)
+            .normalized();
+    }
+    let ended_queued_target_gone = ask.queue_state.as_deref() == Some("ended_target_gone")
+        && matches!(
+            ask.delivery_host_code.as_deref(),
+            Some("target_gone" | "stale_instance")
+        );
+    let code = if ended_queued_target_gone {
+        ErrorCode::TargetGone
+    } else {
+        match ask.delivery_host_code.as_deref() {
+            Some("agent_blocked" | "blocked") => ErrorCode::Blocked,
+            _ => ErrorCode::DeliveryFailed,
+        }
     };
-    let detail = match ask.delivery_host_code.as_deref() {
-        Some("interrupted_before_send") => format!(
-            "Ask {} was interrupted before host delivery began (confirmed not delivered).",
-            ask.id
-        ),
-        Some(hc) => format!(
-            "Delivery of ask {} to {} failed ({hc}); confirmed not delivered.",
-            ask.id, ask.to_address
-        ),
-        None => format!(
-            "Delivery of ask {} to {} failed; confirmed not delivered.",
-            ask.id, ask.to_address
-        ),
+    let detail = if ended_queued_target_gone {
+        format!(
+            "Target {} exited or was replaced before delivery of ask {}; confirmed not delivered.",
+            ask.to_address, ask.id
+        )
+    } else {
+        match ask.delivery_host_code.as_deref() {
+            Some("interrupted_before_send") => format!(
+                "Ask {} was interrupted before host delivery began (confirmed not delivered).",
+                ask.id
+            ),
+            Some(hc) => format!(
+                "Delivery of ask {} to {} failed ({hc}); confirmed not delivered.",
+                ask.id, ask.to_address
+            ),
+            None => format!(
+                "Delivery of ask {} to {} failed; confirmed not delivered.",
+                ask.id, ask.to_address
+            ),
+        }
     };
     PatmatError::new(code, detail)
         .with_stage("delivery")
@@ -1199,6 +1638,265 @@ fn failed_delivery_error(ask: &PersistedAskRecord) -> PatmatError {
             "{GUIDANCE_FAILED} Run `patmat who` to inspect {} before submitting a new ask.",
             ask.to_address
         ))
+}
+
+fn extract_json_str(raw: Option<&str>, key: &str) -> Option<String> {
+    let val: Value = serde_json::from_str(raw?).ok()?;
+    val.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Build a truthful [`GetResultResult`] for a queued, replaced, cancelled, target-gone, or
+/// uncertain `tell` notice from `delivery_queue` so original IDs always resolve clearly (#40 AC2).
+pub(crate) fn build_queue_tell_result(
+    store: &patmat_store::Store,
+    item: &DeliveryQueueItem,
+) -> GetResultResult {
+    let (from_address, from_pane_id, from_session_id) =
+        match store.get_instance(&item.from_id).ok().flatten() {
+            Some(inst) => {
+                let addr = match inst.current_name.as_deref().filter(|s| !s.is_empty()) {
+                    Some(n) => format!("{n}@{}", inst.pane_id),
+                    None => inst.pane_id.clone(),
+                };
+                (addr, Some(inst.pane_id), Some(inst.session_id))
+            }
+            None => (item.from_id.clone(), None, None),
+        };
+    let (delivery_state, host_code, evidence_json) = store
+        .get_delivery_evidence(&item.message_id)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| {
+            (
+                item.state.as_str().to_string(),
+                item.last_error_code.clone(),
+                None,
+            )
+        });
+    let replaced_by = extract_json_str(evidence_json.as_deref(), "replaced_by");
+    let cancel_reason =
+        extract_json_str(evidence_json.as_deref(), "cancel_reason").or_else(|| host_code.clone());
+    let paused_reason = store
+        .get_target_queue_state(&item.target_instance_id)
+        .ok()
+        .flatten()
+        .and_then(|s| s.paused_reason);
+    let mut record = queue_item_to_request_record(
+        item,
+        from_address,
+        from_pane_id,
+        from_session_id,
+        delivery_state,
+        paused_reason,
+        replaced_by.clone(),
+        cancel_reason.clone(),
+    );
+    let resolution = store
+        .get_delivery_resolution(&item.message_id)
+        .ok()
+        .flatten();
+    if let Some(ref res) = resolution {
+        record.delivery_resolution = Some(
+            crate::daemon::handlers::reply::resolution_record_to_info(res),
+        );
+        match res.resolution_state {
+            patmat_core::queue::ResolutionState::HumanAbandoned => {
+                record.result_status = Some("abandoned".to_string());
+            }
+            patmat_core::queue::ResolutionState::HumanRedispatched => {
+                record.result_status = Some("redispatched".to_string());
+            }
+            _ => {}
+        }
+    }
+    let error = match item.state {
+        QueueItemState::Replaced => {
+            let by_suffix = replaced_by
+                .as_deref()
+                .map(|id| format!(" by {id}"))
+                .unwrap_or_default();
+            Some(
+                PatmatError::new(
+                    ErrorCode::Replaced,
+                    format!(
+                        "Notice {} to {} was replaced before delivery{by_suffix}; confirmed not delivered.",
+                        item.message_id, item.target_address
+                    ),
+                )
+                .with_stage("delivery")
+                .with_host(item.target_host.as_str())
+                .with_target(&item.target_address)
+                .with_request_id(&item.message_id)
+                .with_operation_id(&item.operation_id)
+                .with_delivery(DeliveryCertainty::Failed)
+                .normalized(),
+            )
+        }
+        QueueItemState::Cancelled => {
+            let reason = cancel_reason.as_deref().unwrap_or("cancelled");
+            Some(
+                PatmatError::new(
+                    ErrorCode::Cancelled,
+                    format!(
+                        "Notice {} to {} was cancelled before delivery ({reason}); confirmed not delivered.",
+                        item.message_id, item.target_address
+                    ),
+                )
+                .with_stage("delivery")
+                .with_host(item.target_host.as_str())
+                .with_target(&item.target_address)
+                .with_request_id(&item.message_id)
+                .with_operation_id(&item.operation_id)
+                .with_delivery(DeliveryCertainty::Failed)
+                .normalized(),
+            )
+        }
+        QueueItemState::EndedTargetGone => Some(
+            PatmatError::new(
+                ErrorCode::TargetGone,
+                format!(
+                    "Target {} exited or was replaced before delivery of notice {}; confirmed not delivered.",
+                    item.target_address, item.message_id
+                ),
+            )
+            .with_stage("delivery")
+            .with_host(item.target_host.as_str())
+            .with_target(&item.target_address)
+            .with_request_id(&item.message_id)
+            .with_operation_id(&item.operation_id)
+            .with_delivery(DeliveryCertainty::Failed)
+            .normalized(),
+        ),
+        QueueItemState::DeliveryUnknown => {
+            let resolved = resolution
+                .as_ref()
+                .is_some_and(|r| r.resolution_state.is_resolved());
+            if resolved {
+                None
+            } else {
+                Some(
+                    PatmatError::new(
+                        ErrorCode::DeliveryUnknown,
+                        format!(
+                            "Delivery of notice {} to {} could not be confirmed; no automatic retry was performed.",
+                            item.message_id, item.target_address
+                        ),
+                    )
+                    .with_stage("delivery")
+                    .with_host(item.target_host.as_str())
+                    .with_target(&item.target_address)
+                    .with_request_id(&item.message_id)
+                    .with_operation_id(&item.operation_id)
+                    .with_delivery(DeliveryCertainty::Unknown)
+                    .normalized(),
+                )
+            }
+        }
+        QueueItemState::Failed => Some(
+            PatmatError::new(
+                ErrorCode::DeliveryFailed,
+                format!(
+                    "Delivery of notice {} to {} failed; confirmed not delivered.",
+                    item.message_id, item.target_address
+                ),
+            )
+            .with_stage("delivery")
+            .with_host(item.target_host.as_str())
+            .with_target(&item.target_address)
+            .with_request_id(&item.message_id)
+            .with_operation_id(&item.operation_id)
+            .with_delivery(DeliveryCertainty::Failed)
+            .normalized(),
+        ),
+        QueueItemState::Queued | QueueItemState::Sending | QueueItemState::Delivered => None,
+    };
+    GetResultResult { record, error }
+}
+
+fn handle_queue_tell_result(
+    state: &DaemonState,
+    initial: DeliveryQueueItem,
+    wait_seconds: u64,
+    disconnect: &PeerDisconnectProbe,
+    deadline: Instant,
+    host: &str,
+) -> Result<Value, RpcError> {
+    if wait_seconds == 0
+        || !matches!(
+            initial.state,
+            QueueItemState::Queued | QueueItemState::Sending
+        )
+    {
+        let store = state.store();
+        return serialize_result(build_queue_tell_result(&store, &initial));
+    }
+    let msg_id = initial.message_id.clone();
+    let sub = state
+        .enter_ask_wait(&msg_id)
+        .map_err(|e| RpcError::application(&e))?;
+    loop {
+        if state.is_stopping() {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::DaemonStopping,
+                    format!("patmat daemon is shutting down while waiting for notice {msg_id}."),
+                )
+                .with_stage("daemon")
+                .with_host(host)
+                .with_request_id(&msg_id),
+            ));
+        }
+        let seen_epoch = sub.epoch();
+        {
+            let store = state.store();
+            let Some(latest) = store
+                .get_queue_item(&msg_id)
+                .map_err(|e| RpcError::application(&e))?
+            else {
+                return Err(RpcError::application(&classify_missing_id(
+                    &store, &msg_id, host,
+                )));
+            };
+            if !matches!(
+                latest.state,
+                QueueItemState::Queued | QueueItemState::Sending
+            ) {
+                return serialize_result(build_queue_tell_result(&store, &latest));
+            }
+        }
+        if disconnect.is_disconnected(&state.paths) {
+            return Err(RpcError::application(
+                &PatmatError::new(ErrorCode::IpcError, "client disconnected while waiting")
+                    .with_stage("wait")
+                    .with_request_id(&msg_id),
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let store = state.store();
+            let latest = store
+                .get_queue_item(&msg_id)
+                .map_err(|e| RpcError::application(&e))?
+                .unwrap_or(initial);
+            let mut out = build_queue_tell_result(&store, &latest);
+            out.record.timed_out = true;
+            out.error = Some(
+                PatmatError::new(
+                    ErrorCode::WaitTimeout,
+                    format!("Timed out waiting for queued notice {msg_id}."),
+                )
+                .with_stage("wait")
+                .with_host(host)
+                .with_request_id(&msg_id)
+                .normalized(),
+            );
+            return serialize_result(out);
+        }
+        let _ = sub.wait_timeout(seen_epoch, remaining.min(WAIT_POLL_SLICE));
+    }
 }
 
 fn unknown_delivery_error(ask: &PersistedAskRecord) -> PatmatError {
@@ -1269,4 +1967,109 @@ fn parse_delivery_certainty(s: &str) -> Option<DeliveryCertainty> {
 
 fn serialize_result(res: GetResultResult) -> Result<Value, RpcError> {
     serde_json::to_value(res).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use patmat_core::envelope::SubjectSource;
+    use patmat_core::results::{ResultAvailability, ResultMode, ResultSource, TaskKind};
+    use patmat_store::TaskResultMetaRecord;
+
+    fn sample_ask_with_target_kind(target_kind: Option<&str>) -> PersistedAskRecord {
+        PersistedAskRecord {
+            id: "ask_no_out_1".into(),
+            operation_id: "op_no_out_1".into(),
+            from_type: "agent".into(),
+            from_id: "inst_parent".into(),
+            from_connection_id: None,
+            from_conversation_id: None,
+            from_address: "parent@w1:p1".into(),
+            from_session_id: Some("sess_1".into()),
+            from_pane_id: Some("w1:p1".into()),
+            to_instance_id: "inst_child".into(),
+            to_host: HostKind::Herdr,
+            to_session_id: "sess_1".into(),
+            to_pane_id: "w1:p2".into(),
+            to_address: "worker@w1:p2".into(),
+            subject: "Silent task".into(),
+            subject_source: SubjectSource::Explicit,
+            body: "Run silently".into(),
+            created_at: 1_700_000_000_000,
+            expires_at: 1_700_086_400_000,
+            delivery: "delivered".into(),
+            delivery_host_code: None,
+            execution: "turn_ended".into(),
+            acceptance: "unverified".into(),
+            reply: None,
+            notification_state: None,
+            notification_error: None,
+            turn: Some(1),
+            turn_state: Some(ManagedTurnState::AwaitingReply),
+            terminal_outcome: None,
+            queue_state: Some("delivered".into()),
+            defer_reason: None,
+            last_attempt_at: None,
+            target_paused_reason: None,
+            replaced_by: None,
+            cancel_reason: None,
+            task_meta: Some(TaskResultMetaRecord {
+                ask_id: "ask_no_out_1".into(),
+                task_kind: TaskKind::ParentChildAsk,
+                result_mode: ResultMode::AutoResult,
+                parent_instance_id: Some("inst_parent".into()),
+                target_cwd: Some("/work/repo".into()),
+                target_kind: target_kind.map(str::to_string),
+                target_name: Some("worker".into()),
+                codex_session_id: Some("sid-1".into()),
+                input_marker: Some("[pat&mat ask ask_no_out_1]".into()),
+                transcript_path: None,
+                transcript_baseline_offset: Some(0),
+                result_source: ResultSource::AutoTranscript,
+                result_availability: ResultAvailability::NoOutput,
+                auto_result_kind: Some(AutoResultKind::NoOutput),
+                auto_result_body: None,
+                auto_result_evidence_json: Some(r#"{"source":"test"}"#.into()),
+                auto_result_saved_at: Some(1_700_000_001_000),
+                discrepancy_detected: false,
+                discrepancy_notified_at: None,
+                completed_at: None,
+                initiator_pulled_at: None,
+                notification_suppressed_at: None,
+                updated_at: 1_700_000_001_000,
+            }),
+            result_revisions: Vec::new(),
+            last_reply_reconcile: None,
+            delivery_resolution: None,
+            batch: None,
+            retry_of_id: None,
+        }
+    }
+
+    #[test]
+    fn auto_no_output_error_uses_real_cli_names_for_all_five_kinds_and_preserves_no_reply() {
+        for (target_kind, expected_prefix) in [
+            (Some("codex"), "Codex turn for ask_no_out_1 (turn 1)"),
+            (Some("agy"), "AGY turn for ask_no_out_1 (turn 1)"),
+            (Some("claude"), "Claude turn for ask_no_out_1 (turn 1)"),
+            (Some("grok"), "Grok turn for ask_no_out_1 (turn 1)"),
+            (Some("dsh"), "dsh turn for ask_no_out_1 (turn 1)"),
+            (Some("other"), "Task turn for ask_no_out_1 (turn 1)"),
+            (None, "Task turn for ask_no_out_1 (turn 1)"),
+        ] {
+            let ask = sample_ask_with_target_kind(target_kind);
+            let err = auto_no_output_error(&ask);
+            assert_eq!(err.code, ErrorCode::NoReply);
+            assert!(
+                err.message.starts_with(expected_prefix),
+                "target_kind={target_kind:?} message={:?} did not start with {:?}",
+                err.message,
+                expected_prefix
+            );
+            assert!(
+                err.message
+                    .contains("explicit `patmat reply ask_no_out_1` remains open")
+            );
+        }
+    }
 }

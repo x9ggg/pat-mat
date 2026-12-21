@@ -53,7 +53,13 @@ impl PeekSandbox {
         let root = TempDir::new().unwrap();
         let sock_dir = tempfile::Builder::new()
             .prefix("pm28-")
-            .tempdir_in("/private/tmp")
+            .tempdir_in(if cfg!(target_os = "macos") {
+                std::path::PathBuf::from("/private/tmp")
+            } else if cfg!(unix) {
+                std::path::PathBuf::from("/tmp")
+            } else {
+                std::env::temp_dir()
+            })
             .unwrap();
         fs::set_permissions(sock_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -745,6 +751,23 @@ fn ac1_dual_host_progress_projection_parity_who_mine_tokens_and_main_js() {
         who2_json["data"]["matches"][0]["progress"]["waiting_on"],
         "none"
     );
+
+    // Child finishes Turn 1 and returns to idle prompt before Turn 2 ask.
+    {
+        let mut doc: Value =
+            serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
+                .unwrap();
+        for a in doc["result"]["agents"].as_array_mut().unwrap() {
+            if a["pane_id"] == child_h_pane {
+                a["agent_status"] = json!("idle");
+            }
+        }
+        fs::write(
+            sb.mock_state.join("agents.json"),
+            serde_json::to_string_pretty(&doc).unwrap(),
+        )
+        .unwrap();
+    }
 
     // Turn 2 via `ask` immediately advances projection to turn 2, `rev3 > rev2`!
     let ask2 = sb.run_with_stdin(

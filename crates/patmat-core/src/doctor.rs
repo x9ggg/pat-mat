@@ -866,7 +866,7 @@ impl DoctorCheck {
 /// Relative repository path to the on-demand troubleshooting reference document (Issue #33).
 pub const TROUBLESHOOTING_DOC_REL: &str = "docs/troubleshooting.md";
 
-/// Complete layered `doctor` diagnostic report (rulings Q26).
+/// Complete layered `doctor` diagnostic report (rulings Q26, Issue #47 AC2).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoctorReport {
     pub may_start_daemon: bool,
@@ -876,6 +876,12 @@ pub struct DoctorReport {
     /// checks failed, warned, or reported unknown (Issue #33).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub troubleshooting_doc: Option<String>,
+    /// Operations that will wake/start the per-user daemon (Issue #47 AC2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wake_operations: Vec<String>,
+    /// Passive zero-wake diagnostic operations (Issue #47 AC2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passive_operations: Vec<String>,
 }
 
 impl DoctorReport {
@@ -963,6 +969,13 @@ impl DoctorReport {
             lines.push(
                 "Mode: passive check (--no-start; will not start the patmat daemon or wake host services).".to_string(),
             );
+        }
+        if !self.wake_operations.is_empty() || !self.passive_operations.is_empty() {
+            lines.push(format!(
+                "Wake operations: {} | Zero-wake: {}",
+                self.wake_operations.join(", "),
+                self.passive_operations.join(", ")
+            ));
         }
 
         for &layer in DoctorLayer::ALL {
@@ -1062,6 +1075,8 @@ mod tests {
                 ),
             ],
             troubleshooting_doc: Some(TROUBLESHOOTING_DOC_REL.to_string()),
+            wake_operations: Vec::new(),
+            passive_operations: Vec::new(),
         };
         assert!(!report.has_failures());
         assert_eq!(report.exit_code(), 0);
@@ -1092,6 +1107,8 @@ mod tests {
                 .with_next_step("Start inside a herdr pane."),
             ],
             troubleshooting_doc: Some(TROUBLESHOOTING_DOC_REL.to_string()),
+            wake_operations: Vec::new(),
+            passive_operations: Vec::new(),
         };
         assert!(report.has_failures());
         assert_eq!(report.exit_code(), 1);
@@ -1121,6 +1138,8 @@ mod tests {
                 "patmat 0.1.0",
             )],
             troubleshooting_doc: None,
+            wake_operations: Vec::new(),
+            passive_operations: Vec::new(),
         };
         let env = report.to_json_envelope();
         assert!(env["data"].get("troubleshooting_doc").is_none());
@@ -1355,6 +1374,8 @@ mod tests {
                 dsh_ordinary,
             ],
             troubleshooting_doc: None,
+            wake_operations: Vec::new(),
+            passive_operations: Vec::new(),
         };
         assert!(!report.has_failures());
         assert_eq!(report.exit_code(), 0);

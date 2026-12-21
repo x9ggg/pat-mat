@@ -7,6 +7,7 @@
 //! - Product profiles (`antigravity.rs`, `codex.rs`, `deepseek.rs`, `claude.rs`): exclusively
 //!   owned by Issues `#16`, `#17`, `#18`, and `#19` respectively.
 
+pub mod plan;
 pub mod profile;
 pub mod provenance;
 pub mod registration;
@@ -16,6 +17,12 @@ pub mod claude;
 pub mod codex;
 pub mod deepseek;
 
+pub use plan::{
+    DesktopAppDiscovery, DesktopClientPlanReport, DesktopConfigInspection, DesktopIsolationKind,
+    DesktopPairingSnapshot, DesktopPairingState, DesktopPairingStatus, DesktopPlanContext,
+    DesktopPlanReport, DesktopPlanSummary, DesktopVerificationStatus, IsolationProofResult,
+    build_desktop_plan, format_desktop_plan_text,
+};
 pub use profile::{
     AllowedChainHopRule, AllowedHelperRule, AllowedIntermediateChain, AllowedLaunchChain,
     ConversationKey, DesktopProfile, ExpectedIdentity, OriginDecision, ProcessArgvRole,
@@ -24,14 +31,14 @@ pub use profile::{
 pub use provenance::{
     FORBIDDEN_ORIGIN_BASENAMES, InspectedBundle, ORIGIN_RECORD_VERSION, OriginRequirementRecord,
     PeerArgvContext, TrustedPatmatIdentity, VerifiedChain, VerifiedCodeSignature,
-    VerifiedProcessNode, classify_process_argv, classify_process_argv_with_context,
-    classify_process_argv_with_peer, evaluate_against_allowed_chain,
-    evaluate_origin_with_invariants, inspect_static_executable_cdhash,
-    is_claude_disclaimer_mcp_argv_with_resolver, is_codex_aperitif_node_service_argv,
-    is_codex_cli_app_server_argv, is_forbidden_origin_basename,
-    is_single_numeric_version_component, is_valid_cdhash_hex, parse_codex_cli_subcommand,
-    path_within_bundle, relative_path_matches, validate_chain_invariants, verify_inspected_bundle,
-    verify_stored_origin_record,
+    VerifiedOriginOutcome, VerifiedProcessNode, classify_process_argv,
+    classify_process_argv_with_context, classify_process_argv_with_peer,
+    evaluate_against_allowed_chain, evaluate_origin_detailed, evaluate_origin_with_invariants,
+    inspect_static_executable_cdhash, is_claude_disclaimer_mcp_argv_with_resolver,
+    is_codex_aperitif_node_service_argv, is_codex_cli_app_server_argv,
+    is_forbidden_origin_basename, is_single_numeric_version_component, is_valid_cdhash_hex,
+    parse_codex_cli_subcommand, path_within_bundle, relative_path_matches,
+    validate_chain_invariants, verify_inspected_bundle, verify_stored_origin_record,
 };
 pub use registration::{
     ConfigIsolation, MANAGEMENT_SERVER_NAME, RegistrationFormat, RegistrationPlan, management_args,
@@ -60,9 +67,25 @@ pub fn profile_for_client(client_id: &str) -> Option<&'static dyn DesktopProfile
 }
 
 #[cfg(test)]
+pub(crate) fn test_abs_path(unix_path: &str) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        if unix_path.starts_with('/') {
+            return std::path::PathBuf::from(format!("C:{unix_path}"));
+        }
+    }
+    std::path::PathBuf::from(unix_path)
+}
+
+#[cfg(test)]
+pub(crate) fn test_abs_str(unix_path: &str) -> String {
+    test_abs_path(unix_path).to_string_lossy().into_owned()
+}
+
+#[cfg(test)]
 mod tests {
     use std::collections::HashSet;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     use serde_json::json;
 
@@ -70,7 +93,7 @@ mod tests {
 
     #[test]
     fn registry_covers_all_phase1_desktop_clients_with_unique_identities_and_valid_plans() {
-        let exe = Path::new("/Users/example/pat-mat/target/release/patmat-rs");
+        let exe = test_abs_path("/Users/example/pat-mat/target/release/patmat-rs");
         let mut seen_bundles = HashSet::new();
         let mut seen_teams = HashSet::new();
 
@@ -85,7 +108,7 @@ mod tests {
             assert!(seen_bundles.insert(ident.bundle_id));
             assert!(seen_teams.insert(ident.team_id));
 
-            let plan = profile.registration(exe);
+            let plan = profile.registration(&exe);
             validate_registration_plan(&plan).unwrap();
         }
         assert!(profile_for_client("unknown-desktop").is_none());
@@ -142,7 +165,7 @@ mod tests {
                 pid: 300,
                 ppid: peer_ppid,
                 start_time_us: 3_000,
-                canonical_executable: PathBuf::from("/Users/test/.local/bin/patmat-rs"),
+                canonical_executable: test_abs_path("/Users/test/.local/bin/patmat-rs"),
                 in_paired_bundle: false,
                 signature: VerifiedCodeSignature {
                     valid: true,
@@ -181,13 +204,13 @@ mod tests {
     fn deny_all_stub_and_profile_invariants_reject_invalid_intermediates() {
         let deny_stub = AllowedLaunchChain::deny_all_stub();
         let trusted_peer = TrustedPatmatIdentity {
-            canonical_executable: PathBuf::from("/Users/test/.local/bin/patmat-rs"),
+            canonical_executable: test_abs_path("/Users/test/.local/bin/patmat-rs"),
             code_cdhash: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
         };
 
         for profile in all_profiles() {
             let ident = profile.expected_identity();
-            let app = PathBuf::from(format!("/Applications/{}.app", profile.display_name()));
+            let app = test_abs_path(&format!("/Applications/{}.app", profile.display_name()));
 
             // (a) `AllowedLaunchChain::deny_all_stub()` itself always denies direct launch.
             let direct_chain = make_chain(&app, &ident, Vec::new());

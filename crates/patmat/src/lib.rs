@@ -8,3 +8,7 @@
 //! adapters.
 
 pub mod desktop;
+pub mod service_windows;
+pub mod sys_windows;
+pub mod transport_windows;
+pub mod windows_auth;

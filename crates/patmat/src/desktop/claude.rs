@@ -295,7 +295,7 @@ mod tests {
 
     fn test_trusted_peer() -> TrustedPatmatIdentity {
         TrustedPatmatIdentity {
-            canonical_executable: PathBuf::from("/Users/test/.local/bin/patmat-rs"),
+            canonical_executable: crate::desktop::test_abs_path("/Users/test/.local/bin/patmat-rs"),
             code_cdhash: Some(TEST_PEER_CDHASH.to_string()),
         }
     }
@@ -305,7 +305,7 @@ mod tests {
             pid: 3000,
             ppid,
             start_time_us: 3_000_000,
-            canonical_executable: PathBuf::from("/Users/test/.local/bin/patmat-rs"),
+            canonical_executable: crate::desktop::test_abs_path("/Users/test/.local/bin/patmat-rs"),
             in_paired_bundle: false,
             signature: VerifiedCodeSignature {
                 valid: true,
@@ -430,7 +430,8 @@ mod tests {
 
     #[test]
     fn registration_plan_is_dedicated_and_credential_free() {
-        let plan = PROFILE.registration(Path::new("/Users/test/.local/bin/patmat-rs"));
+        let exe = crate::desktop::test_abs_path("/Users/test/.local/bin/patmat-rs");
+        let plan = PROFILE.registration(&exe);
         validate_registration_plan(&plan).expect("valid registration plan");
         assert_eq!(plan.format, RegistrationFormat::JsonMcpServers);
         assert_eq!(
@@ -442,7 +443,7 @@ mod tests {
         let parsed: Value = serde_json::from_str(&plan.snippet).expect("valid JSON snippet");
         assert_eq!(
             parsed["mcpServers"]["patmat-manage"]["command"],
-            "/Users/test/.local/bin/patmat-rs"
+            exe.to_string_lossy().as_ref()
         );
         assert_eq!(
             parsed["mcpServers"]["patmat-manage"]["args"],
@@ -462,7 +463,7 @@ mod tests {
 
     #[test]
     fn evaluate_origin_allows_unique_verified_one_hop_disclaimer_chain() {
-        let app = PathBuf::from("/Applications/Claude.app");
+        let app = crate::desktop::test_abs_path("/Applications/Claude.app");
         let rec = verify_inspected_bundle(&PROFILE, &valid_claude_bundle(app.clone()))
             .expect("valid Claude.app bundle");
         assert_eq!(rec.version, ORIGIN_RECORD_VERSION);
@@ -486,7 +487,7 @@ mod tests {
 
     #[test]
     fn stale_v1_policy_record_is_rejected_and_requires_repair() {
-        let app = PathBuf::from("/Applications/Claude.app");
+        let app = crate::desktop::test_abs_path("/Applications/Claude.app");
         let v1_record = OriginRequirementRecord {
             version: ORIGIN_RECORD_VERSION,
             client_id: CLIENT_ID.to_string(),
@@ -499,6 +500,8 @@ mod tests {
             allowed_launch_chain: AllowedLaunchChain::direct_only(1),
             cdhash: None,
             test_mode_mock: false,
+            management_scope: patmat_proto::ManagementScope::LegacyBasic,
+            scope_upgraded_at: None,
         };
         let raw = serde_json::to_string(&v1_record).unwrap();
         let err = verify_stored_origin_record(&PROFILE, &raw).unwrap_err();
@@ -509,7 +512,7 @@ mod tests {
 
     #[test]
     fn evaluate_origin_rejects_direct_duplicate_shell_bad_argv_claude_code_and_wrong_anchor() {
-        let app = PathBuf::from("/Applications/Claude.app");
+        let app = crate::desktop::test_abs_path("/Applications/Claude.app");
         let rec = verify_inspected_bundle(&PROFILE, &valid_claude_bundle(app.clone()))
             .expect("valid Claude.app bundle");
         let trusted = test_trusted_peer();
@@ -550,7 +553,7 @@ mod tests {
             1500,
             1000,
             1_500_000,
-            PathBuf::from("/bin/zsh"),
+            crate::desktop::test_abs_path("/bin/zsh"),
             false,
             None,
             "com.apple.zsh",
@@ -596,7 +599,8 @@ mod tests {
         assert!(evaluate_origin_with_invariants(&PROFILE, &rec, &wrong_sid, &trusted).is_err());
 
         let mut outside_disclaimer = valid_disclaimer_claude_chain(&app);
-        outside_disclaimer.intermediates[0].canonical_executable = PathBuf::from("/tmp/disclaimer");
+        outside_disclaimer.intermediates[0].canonical_executable =
+            crate::desktop::test_abs_path("/tmp/disclaimer");
         outside_disclaimer.intermediates[0].in_paired_bundle = false;
         assert!(
             evaluate_origin_with_invariants(&PROFILE, &rec, &outside_disclaimer, &trusted).is_err()
@@ -609,7 +613,7 @@ mod tests {
             2000,
             1000,
             2_000_000,
-            PathBuf::from("/Users/test/.local/share/claude/versions/2.1.339"),
+            crate::desktop::test_abs_path("/Users/test/.local/share/claude/versions/2.1.339"),
             false,
             None,
             CLAUDE_CODE_SIGNING_ID,
@@ -629,7 +633,7 @@ mod tests {
             1000,
             1,
             1_000_000,
-            PathBuf::from(
+            crate::desktop::test_abs_path(
                 "/Users/test/Applications/Claude Code URL Handler.app/Contents/MacOS/claude",
             ),
             false,
@@ -748,7 +752,7 @@ mod tests {
 
         // 13. F4: Valid disclaimer v2 ancestor chain with wrong peer or swapped CDHash fails.
         let mut wrong_peer = valid_disclaimer_claude_chain(&app);
-        wrong_peer.peer.canonical_executable = PathBuf::from("/bin/zsh");
+        wrong_peer.peer.canonical_executable = crate::desktop::test_abs_path("/bin/zsh");
         assert!(evaluate_origin_with_invariants(&PROFILE, &rec, &wrong_peer, &trusted).is_err());
 
         let mut swapped_cdhash = valid_disclaimer_claude_chain(&app);

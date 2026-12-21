@@ -91,7 +91,7 @@ EOF
 
   # 3. Unreachable daemon (unsafe 0755 runtime dir blocks daemon startup/connect) -> CLI & MCP fail explicitly, ZERO host calls (who, card, tell)
   local bad_sock_dir
-  bad_sock_dir=$(mktemp -d /private/tmp/pmbad-XXXXXX)
+  bad_sock_dir=$(mktemp -d "$(short_tmp_base)/pmbad-XXXXXX")
   chmod 755 "$bad_sock_dir"
   local bad_sock="$bad_sock_dir/d.sock"
 
@@ -283,7 +283,7 @@ test_cross_session_card_and_tell_isolation() {
 
 test_passive_daemon_status_and_stop_zero_writes_and_rejects_unsafe_runtime_dir() {
   local probe_root
-  probe_root=$(mktemp -d /private/tmp/patmat-t4-sh-XXXXXX)
+  probe_root=$(mktemp -d "$(short_tmp_base)/patmat-t4-sh-XXXXXX")
   local absent_state="$TEST_SANDBOX/absent-state"
   local absent_rt="$probe_root/absent-parent/rt"
   local absent_sock="$absent_rt/d.sock"
@@ -325,7 +325,11 @@ test_passive_daemon_status_and_stop_zero_writes_and_rejects_unsafe_runtime_dir()
     "$PATMAT" daemon status --json 2>/dev/null) || rc=$?
   assert_eq 9 "$rc" "daemon status must reject 0755 runtime dir with exit 9"
   assert_eq "auth_denied" "$(jq -r '.error.code' <<<"$out")"
-  bad_mode=$(stat -f '%Lp' "$bad_rt" 2>/dev/null || stat -c '%a' "$bad_rt")
+  if [ "$(uname -s)" = "Darwin" ]; then
+    bad_mode=$(stat -f '%Lp' "$bad_rt")
+  else
+    bad_mode=$(stat -c '%a' "$bad_rt")
+  fi
   assert_eq "755" "$bad_mode" "daemon status must not chmod runtime dir"
 
   rc=0

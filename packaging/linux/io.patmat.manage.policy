@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>pat&amp;mat</vendor>
+  <vendor_url>https://github.com/x9ggg/pat-mat</vendor_url>
+
+  <action id="io.patmat.manage.authorize">
+    <description>Authorize pat&amp;mat local management operation</description>
+    <message>Authentication is required to authorize a pat&amp;mat management operation.</message>
+    <defaults>
+      <!-- Strictly require fresh local user authentication (never cached / never silent). -->
+      <allow_any>no</allow_any>
+      <allow_inactive>auth_self</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

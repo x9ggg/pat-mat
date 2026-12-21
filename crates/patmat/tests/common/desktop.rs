@@ -61,7 +61,13 @@ impl DesktopSandbox {
         let root = TempDir::new().expect("create temp root");
         let sock_dir = tempfile::Builder::new()
             .prefix("pmdesk-")
-            .tempdir_in("/private/tmp")
+            .tempdir_in(if cfg!(target_os = "macos") {
+                std::path::PathBuf::from("/private/tmp")
+            } else if cfg!(unix) {
+                std::path::PathBuf::from("/tmp")
+            } else {
+                std::env::temp_dir()
+            })
             .expect("create short socket dir in /private/tmp");
         fs::set_permissions(sock_dir.path(), fs::Permissions::from_mode(0o700))
             .expect("chmod 0700 sock_dir");
@@ -437,6 +443,16 @@ case "${1:-}" in
           blocked) printf '{"error":{"code":"agent_blocked","message":"blocked"}}\n' >&2; exit 1 ;;
           rejected) printf '{"error":{"code":"pane_closed","message":"pane closed"}}\n' >&2; exit 1 ;;
         esac
+        ;;
+      read)
+        target=$1
+        if [ -f "$state/screen_${target}" ]; then
+          cat "$state/screen_${target}"
+        elif [ -f "$state/screen" ]; then
+          cat "$state/screen"
+        else
+          printf '\033[1m›\033[0m \033[2mAsk to do anything\033[0m\n  ? for shortcuts\n'
+        fi
         ;;
     esac
     ;;
@@ -914,15 +930,15 @@ pub fn f4_wrong_peer_chains(valid_chain: &VerifiedChain) -> Vec<(&'static str, V
         cases.push((label, c));
     }
 
-    // Swapped code identity at the EXACT trusted canonical path (CDHash mismatch).
-    let mut swapped_cdhash = valid_chain.clone();
-    swapped_cdhash.peer.signature.cdhash =
-        Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string());
-    cases.push(("peer_swapped_cdhash", swapped_cdhash));
-
-    // Missing CDHash at the exact trusted canonical path (must fail on macOS where CDHash is bound).
+    // Swapped / missing CDHash and invalid code signature at the EXACT trusted canonical path
+    // (must fail on macOS where Mach-O CDHash is bound).
     #[cfg(target_os = "macos")]
     {
+        let mut swapped_cdhash = valid_chain.clone();
+        swapped_cdhash.peer.signature.cdhash =
+            Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string());
+        cases.push(("peer_swapped_cdhash", swapped_cdhash));
+
         let mut missing_cdhash = valid_chain.clone();
         missing_cdhash.peer.signature.cdhash = None;
         cases.push(("peer_missing_cdhash", missing_cdhash));
@@ -1079,24 +1095,47 @@ pub fn assert_f4_wrong_peers_rejected(
         "F4 {client_id}: valid peer + chain must expose 3 tools"
     );
 
-    let mut swapped_cdhash = valid_chain.clone();
-    swapped_cdhash.peer.signature.cdhash =
-        Some("ffffffffffffffffffffffffffffffffffffffff".to_string());
-    sb.set_mock_chain(client_id, &swapped_cdhash);
+    #[cfg(target_os = "macos")]
+    {
+        let mut swapped_cdhash = valid_chain.clone();
+        swapped_cdhash.peer.signature.cdhash =
+            Some("ffffffffffffffffffffffffffffffffffffffff".to_string());
+        sb.set_mock_chain(client_id, &swapped_cdhash);
+        assert_eq!(
+            open_mcp.tools_list(11)["result"]["tools"],
+            json!([]),
+            "F4 {client_id}: live peer CDHash swap must immediately drop tools/list to []"
+        );
+        let live_denied = open_mcp.call_tool(
+            12,
+            "ask_agent",
+            json!({ "to": "herdr/beta/qa@w1:p3", "body": "F4 live peer drift (cdhash)" }),
+            None,
+        );
+        assert_eq!(live_denied["result"]["isError"], true);
+        assert_eq!(
+            live_denied["result"]["structuredContent"]["error"]["code"],
+            "auth_denied"
+        );
+    }
+
+    let mut shell_peer = valid_chain.clone();
+    shell_peer.peer.canonical_executable = PathBuf::from("/bin/sh");
+    sb.set_mock_chain(client_id, &shell_peer);
     assert_eq!(
-        open_mcp.tools_list(11)["result"]["tools"],
+        open_mcp.tools_list(13)["result"]["tools"],
         json!([]),
-        "F4 {client_id}: live peer CDHash swap must immediately drop tools/list to []"
+        "F4 {client_id}: live peer drift to /bin/sh must immediately drop tools/list to []"
     );
-    let live_denied = open_mcp.call_tool(
-        12,
+    let live_shell_denied = open_mcp.call_tool(
+        14,
         "ask_agent",
-        json!({ "to": "herdr/beta/qa@w1:p3", "body": "F4 live peer drift" }),
+        json!({ "to": "herdr/beta/qa@w1:p3", "body": "F4 live peer drift (shell)" }),
         None,
     );
-    assert_eq!(live_denied["result"]["isError"], true);
+    assert_eq!(live_shell_denied["result"]["isError"], true);
     assert_eq!(
-        live_denied["result"]["structuredContent"]["error"]["code"],
+        live_shell_denied["result"]["structuredContent"]["error"]["code"],
         "auth_denied"
     );
     open_mcp.close_and_wait();

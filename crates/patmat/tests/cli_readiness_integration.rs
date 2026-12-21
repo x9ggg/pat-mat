@@ -33,7 +33,13 @@ impl ReadinessSandbox {
         let root = TempDir::new().unwrap();
         let sock_dir = tempfile::Builder::new()
             .prefix("pm24-")
-            .tempdir_in("/private/tmp")
+            .tempdir_in(if cfg!(target_os = "macos") {
+                std::path::PathBuf::from("/private/tmp")
+            } else if cfg!(unix) {
+                std::path::PathBuf::from("/tmp")
+            } else {
+                std::env::temp_dir()
+            })
             .unwrap();
         fs::set_permissions(sock_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -571,12 +577,20 @@ fn q14_first_session_init_stages_post_start_upgrade_and_ordinary_ask_still_fail_
     assert!(who.status.success());
     let st_out = sb.cmd(&["daemon", "status", "--json"]).output().unwrap();
     let st_doc: Value = serde_json::from_slice(&st_out.stdout).unwrap();
-    assert_eq!(st_doc["data"]["schema_version"], 2);
+    assert_eq!(
+        st_doc["data"]["schema_version"],
+        patmat_store::SCHEMA_VERSION
+    );
     let caps = st_doc["data"]["capabilities"].as_array().unwrap();
     assert!(
         caps.iter().any(|c| c == capability::SPAWN_READINESS_V1),
         "daemon must advertise {}: {caps:?}",
         capability::SPAWN_READINESS_V1
+    );
+    assert!(
+        caps.iter().any(|c| c == capability::DELIVERY_QUEUE_V1),
+        "daemon must advertise {}: {caps:?}",
+        capability::DELIVERY_QUEUE_V1
     );
 
     // 1. Bare pre-turn-1 `herdr` `codex` -> `created_identity_pending` + `identity_pending`,

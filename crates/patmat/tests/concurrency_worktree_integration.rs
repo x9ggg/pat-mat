@@ -53,7 +53,13 @@ impl ConcurrencySandbox {
         let root = TempDir::new().unwrap();
         let sock_dir = tempfile::Builder::new()
             .prefix("pm31-")
-            .tempdir_in("/private/tmp")
+            .tempdir_in(if cfg!(target_os = "macos") {
+                std::path::PathBuf::from("/private/tmp")
+            } else if cfg!(unix) {
+                std::path::PathBuf::from("/tmp")
+            } else {
+                std::env::temp_dir()
+            })
             .unwrap();
         fs::set_permissions(sock_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -336,6 +342,10 @@ case "${1:-}" in
         ;;
       prompt)
         printf '{"result":{"ok":true,"agent_status":"working"}}\n'
+        exit 0
+        ;;
+      read)
+        printf '\033[1m›\033[0m \033[2mAsk to do anything\033[0m\n  ? for shortcuts\n'
         exit 0
         ;;
       start)

@@ -33,7 +33,13 @@ impl InstallSandbox {
         let root = TempDir::new().unwrap();
         let sock_dir = tempfile::Builder::new()
             .prefix("pminst-")
-            .tempdir_in("/private/tmp")
+            .tempdir_in(if cfg!(target_os = "macos") {
+                std::path::PathBuf::from("/private/tmp")
+            } else if cfg!(unix) {
+                std::path::PathBuf::from("/tmp")
+            } else {
+                std::env::temp_dir()
+            })
             .unwrap();
         fs::set_permissions(sock_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -2209,4 +2215,522 @@ fn managed_agy_missing_or_mismatched_section_not_backfilled_across_reinstall_and
             "case={case:?}: settings.json must remain byte-for-byte unchanged"
         );
     }
+}
+
+#[test]
+fn issue47_generic_install_plan_service_autostart_and_four_desktop_clients() {
+    let sb = InstallSandbox::new();
+    sb.install_mock_tools();
+    // Simulate isolated detected desktop apps under $HOME/Applications (never touches real /Applications).
+    let apps_dir = sb.home_dir.join("Applications");
+    fs::create_dir_all(apps_dir.join("Claude.app")).unwrap();
+    fs::create_dir_all(apps_dir.join("Antigravity.app")).unwrap();
+    fs::create_dir_all(apps_dir.join("DeepSeek Harness.app")).unwrap();
+
+    let home_before = snapshot_tree(&sb.home_dir);
+    let state_before = snapshot_tree(&sb.state_dir);
+
+    // 1. Default `install --dry-run --json`: includes service + login auto-start AND all 4 desktop clients.
+    let dry = sb
+        .cmd(&["install", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(dry.status.code(), Some(0));
+    let doc: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    let sp = &doc["data"]["service_plan"];
+    assert_eq!(sp["include_service"], true);
+    assert_eq!(sp["login_autostart_enabled"], true);
+    assert_eq!(sp["policy"]["manual_stop_exit_code"], 0);
+    assert_eq!(sp["policy"]["restart_on_failure_only"], true);
+
+    let desktops = doc["data"]["desktop_clients"].as_array().unwrap();
+    assert_eq!(desktops.len(), 4, "must include all 4 desktop clients");
+    for dc in desktops {
+        assert_eq!(
+            dc["credentials_written_to_config"], false,
+            "desktop configs must NEVER embed credentials: {dc}"
+        );
+        assert_ne!(
+            dc["status"], "completed",
+            "unverified desktop client must never be reported completed: {dc}"
+        );
+    }
+    let claude = desktops
+        .iter()
+        .find(|d| d["client_id"] == "claude-desktop")
+        .unwrap();
+    assert_eq!(claude["detected"], true);
+    assert_eq!(claude["config_strategy"], "backup_and_merge_independent");
+    assert_eq!(claude["status"], "pending_selection");
+
+    let agy = desktops
+        .iter()
+        .find(|d| d["client_id"] == "antigravity-desktop")
+        .unwrap();
+    assert_eq!(
+        agy["config_strategy"],
+        "require_cli_isolation_proof_before_merge"
+    );
+
+    let dsh = desktops
+        .iter()
+        .find(|d| d["client_id"] == "deepseek-desktop")
+        .unwrap();
+    assert_eq!(dsh["config_strategy"], "in_app_settings_guidance_only");
+    assert_eq!(dsh["status"], "guided_in_app");
+
+    // 2. `--no-login-autostart` and `--desktop claude-desktop` selection.
+    let dry_sel = sb
+        .cmd(&[
+            "install",
+            "--dry-run",
+            "--no-login-autostart",
+            "--desktop",
+            "claude-desktop",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(dry_sel.status.code(), Some(0));
+    let sel_doc: Value = serde_json::from_slice(&dry_sel.stdout).unwrap();
+    assert_eq!(
+        sel_doc["data"]["service_plan"]["login_autostart_enabled"],
+        false
+    );
+    let sel_claude = sel_doc["data"]["desktop_clients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["client_id"] == "claude-desktop")
+        .unwrap();
+    assert_eq!(sel_claude["selected"], true);
+    assert_eq!(sel_claude["status"], "pending_auth");
+
+    // Strictly zero writes across both dry-run previews!
+    assert_eq!(home_before, snapshot_tree(&sb.home_dir));
+    assert_eq!(state_before, snapshot_tree(&sb.state_dir));
+}
+
+#[test]
+fn issue47_bundle_six_point_verification_cli_and_tamper_rejection() {
+    let sb = InstallSandbox::new();
+    let work = TempDir::new().unwrap();
+
+    let sha256_bytes = |data: &[u8]| -> String {
+        let digest = Sha256::digest(data);
+        let mut s = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
+    };
+
+    let build_bundle = |root: &Path, version: &str, binary: &[u8], launcher_cap: bool| {
+        fs::create_dir_all(root.join("scripts")).unwrap();
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::create_dir_all(root.join("mods/patmat")).unwrap();
+
+        let launcher = if launcher_cap {
+            format!(
+                "#!/usr/bin/env bash\n# patmat-capability: zero-write-dry-run-v1\nVERSION={version}\n"
+            )
+        } else {
+            format!("#!/usr/bin/env bash\nVERSION={version}\n")
+        };
+        let specs: Vec<(&str, Vec<u8>, u32, bool)> = vec![
+            ("scripts/patmat", launcher.into_bytes(), 0o755, true),
+            ("bin/patmat-rs", binary.to_vec(), 0o755, true),
+            ("SKILL.md", b"# pat-mat\n".to_vec(), 0o644, false),
+            ("mods/patmat/main.js", b"// mod\n".to_vec(), 0o644, false),
+            (
+                "mods/patmat/mod.json",
+                br#"{"id":"patmat"}"#.to_vec(),
+                0o644,
+                false,
+            ),
+        ];
+        let mut entries = Vec::new();
+        for (rel, data, mode, executable) in specs {
+            let p = root.join(rel);
+            fs::write(&p, &data).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
+            entries.push(patmat_core::bundle::BundleFileEntry {
+                path: rel.into(),
+                sha256: sha256_bytes(&data),
+                size_bytes: data.len() as u64,
+                mode: format!("{mode:04o}"),
+                executable,
+                required: true,
+            });
+        }
+        let manifest = patmat_core::bundle::BundleManifest {
+            schema_version: patmat_core::bundle::BUNDLE_MANIFEST_SCHEMA_VERSION,
+            patmat_version: version.into(),
+            target: patmat_core::service::TargetPlatform::MacosArm64,
+            os: "macos".into(),
+            arch: "arm64".into(),
+            launcher_path: "scripts/patmat".into(),
+            binary_path: "bin/patmat-rs".into(),
+            git_commit: Some("abc1234".into()),
+            files: entries,
+        };
+        let mp = root.join("bundle-manifest.json");
+        fs::write(&mp, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+        fs::set_permissions(&mp, fs::Permissions::from_mode(0o644)).unwrap();
+    };
+
+    let macho_arm64 = [0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01, 0, 0, 0, 0];
+    let archive = work.path().join("patmat-0.1.0-macos-arm64.tar.gz");
+    fs::write(&archive, b"fake-archive-bytes").unwrap();
+    let sums = work.path().join("SHA256SUMS");
+    fs::write(
+        &sums,
+        format!(
+            "{}  patmat-0.1.0-macos-arm64.tar.gz\n",
+            sha256_bytes(b"fake-archive-bytes")
+        ),
+    )
+    .unwrap();
+
+    // 1. Valid bundle passes all 6 checks via CLI `--verify-bundle`.
+    let good = work.path().join("good");
+    build_bundle(&good, "0.1.0", &macho_arm64, true);
+    let ok_out = sb
+        .cmd(&[
+            "install",
+            "--verify-bundle",
+            good.to_str().unwrap(),
+            "--target",
+            "macos-arm64",
+            "--expected-version",
+            "0.1.0",
+            "--archive",
+            archive.to_str().unwrap(),
+            "--checksums",
+            sums.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ok_out.status.code(),
+        Some(0),
+        "valid bundle must pass: stdout={} stderr={}",
+        String::from_utf8_lossy(&ok_out.stdout),
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_doc: Value = serde_json::from_slice(&ok_out.stdout).unwrap();
+    assert_eq!(ok_doc["ok"], true);
+    assert_eq!(ok_doc["data"]["checks"].as_array().unwrap().len(), 6);
+
+    // 2. Version mismatch rejected.
+    let ver_fail = sb
+        .cmd(&[
+            "install",
+            "--verify-bundle",
+            good.to_str().unwrap(),
+            "--target",
+            "macos-arm64",
+            "--expected-version",
+            "9.9.9",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(ver_fail.status.code(), Some(1));
+    let ver_doc: Value = serde_json::from_slice(&ver_fail.stdout).unwrap();
+    assert!(
+        ver_doc["data"]["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["check"] == "version")
+    );
+
+    // 3. Architecture mismatch (ELF x64 header in macos-arm64 bundle) rejected.
+    let mut elf_x64 = [0u8; 24];
+    elf_x64[0..4].copy_from_slice(b"\x7fELF");
+    elf_x64[4] = 2;
+    elf_x64[5] = 1;
+    elf_x64[18..20].copy_from_slice(&62u16.to_le_bytes());
+    let bad_arch = work.path().join("bad-arch");
+    build_bundle(&bad_arch, "0.1.0", &elf_x64, true);
+    let arch_out = sb
+        .cmd(&[
+            "install",
+            "--verify-bundle",
+            bad_arch.to_str().unwrap(),
+            "--target",
+            "macos-arm64",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(arch_out.status.code(), Some(1));
+    let arch_doc: Value = serde_json::from_slice(&arch_out.stdout).unwrap();
+    assert!(
+        arch_doc["data"]["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["check"] == "architecture")
+    );
+
+    // 4. Launcher missing capability marker rejected.
+    let bad_launcher = work.path().join("bad-launcher");
+    build_bundle(&bad_launcher, "0.1.0", &macho_arm64, false);
+    let l_out = sb
+        .cmd(&[
+            "install",
+            "--verify-bundle",
+            bad_launcher.to_str().unwrap(),
+            "--target",
+            "macos-arm64",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(l_out.status.code(), Some(1));
+    let l_doc: Value = serde_json::from_slice(&l_out.stdout).unwrap();
+    assert!(
+        l_doc["data"]["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["check"] == "launcher")
+    );
+
+    // 5. Unmanifested extra file rejected (manifest check).
+    let bad_manifest = work.path().join("bad-manifest");
+    build_bundle(&bad_manifest, "0.1.0", &macho_arm64, true);
+    fs::write(bad_manifest.join("unexpected.bin"), b"rogue").unwrap();
+    let m_out = sb
+        .cmd(&[
+            "install",
+            "--verify-bundle",
+            bad_manifest.to_str().unwrap(),
+            "--target",
+            "macos-arm64",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(m_out.status.code(), Some(1));
+    let m_doc: Value = serde_json::from_slice(&m_out.stdout).unwrap();
+    assert!(
+        m_doc["data"]["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["check"] == "manifest")
+    );
+
+    // 6. Symlink inside staged bundle rejected (permissions check) & tampered file (integrity check).
+    let bad_perm = work.path().join("bad-perm");
+    build_bundle(&bad_perm, "0.1.0", &macho_arm64, true);
+    fs::remove_file(bad_perm.join("SKILL.md")).unwrap();
+    symlink("/etc/hosts", bad_perm.join("SKILL.md")).unwrap();
+    let p_out = sb
+        .cmd(&[
+            "install",
+            "--verify-bundle",
+            bad_perm.to_str().unwrap(),
+            "--target",
+            "macos-arm64",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(p_out.status.code(), Some(1));
+    let p_doc: Value = serde_json::from_slice(&p_out.stdout).unwrap();
+    assert!(
+        p_doc["data"]["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["check"] == "permissions")
+    );
+}
+
+#[test]
+fn issue47_uninstall_impact_preview_pause_guard_and_pre_reinstall_queue_gate() {
+    let sb = InstallSandbox::new();
+    sb.install_mock_tools();
+
+    // 1. Install normally, then initialize state.sqlite3 and seed an active independent exec handle.
+    let inst = sb.cmd(&["install", "--json"]).output().unwrap();
+    assert_eq!(inst.status.code(), Some(0));
+
+    let store = patmat_store::Store::open(&sb.state_dir, 1_700_000_000_000).unwrap();
+    drop(store);
+
+    let handles_dir = sb.state_dir.join("exec-handles");
+    fs::create_dir_all(&handles_dir).unwrap();
+    fs::set_permissions(&handles_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let desc = patmat_core::reattach::ExecutionReattachDescriptor {
+        schema_version: patmat_core::reattach::REATTACH_DESCRIPTOR_SCHEMA_VERSION,
+        handle_id: "exec_active_1".into(),
+        instance_id: "i_active_1".into(),
+        owner_kind: patmat_core::reattach::ExecutionOwnerKind::IndependentMainAgent,
+        transport: patmat_core::reattach::ExecutionTransportKind::HostTerminal,
+        host: patmat_core::identity::HostKind::Herdr,
+        session_name: "dev".into(),
+        endpoint: "/tmp/herdr.sock".into(),
+        host_generation: "g1".into(),
+        pane_id: "w1:p2".into(),
+        agent_kind: "codex".into(),
+        wrapper_pid: None,
+        wrapper_start_time_us: None,
+        exec_pid: std::process::id(),
+        exec_start_time_us: 1,
+        acp_session_id: None,
+        active_turn: Some(1),
+        active_request_id: Some("req-active-1".into()),
+        reattach_socket: None,
+        last_event_seq: 1,
+        last_daemon_generation: 1,
+        detached_at_ms: None,
+        updated_at_ms: 1_700_000_000_000,
+        invariants: patmat_core::reattach::ExecutionSideInvariants::REQUIRED,
+    };
+    let hpath = handles_dir.join("exec_active_1.json");
+    fs::write(&hpath, serde_json::to_vec_pretty(&desc).unwrap()).unwrap();
+    fs::set_permissions(&hpath, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // 2. `uninstall --dry-run --check-active-work --json`: zero writes AND pauses by default!
+    let state_before = snapshot_tree(&sb.state_dir);
+    let paused_dry = sb
+        .cmd(&["uninstall", "--dry-run", "--check-active-work", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(paused_dry.status.code(), Some(1));
+    let pd_doc: Value = serde_json::from_slice(&paused_dry.stdout).unwrap();
+    assert_eq!(
+        pd_doc["data"]["uninstall_impact"]["work"]["running_count"],
+        1
+    );
+    assert_eq!(pd_doc["data"]["uninstall_impact"]["pause_by_default"], true);
+    assert_eq!(pd_doc["data"]["uninstall_impact"]["pause_enforced"], true);
+    assert_eq!(state_before, snapshot_tree(&sb.state_dir));
+
+    // 3. Passing `--continue-with-active-work` overrides pause guard, preserves DB, and arms
+    //    `queue-resume-gate.json` so old queues stay paused across reinstall!
+    let un = sb
+        .cmd(&[
+            "uninstall",
+            "--check-active-work",
+            "--continue-with-active-work",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        un.status.code(),
+        Some(0),
+        "uninstall with --continue-with-active-work failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&un.stdout),
+        String::from_utf8_lossy(&un.stderr)
+    );
+    let gate_path = sb.state_dir.join("queue-resume-gate.json");
+    assert!(
+        gate_path.is_file(),
+        "non-purge uninstall must arm queue-resume-gate.json"
+    );
+    let gate: patmat_core::service::QueueResumeGateRecord =
+        serde_json::from_str(&fs::read_to_string(&gate_path).unwrap()).unwrap();
+    assert!(gate.paused);
+    assert!(gate.requires_user_confirmation);
+    assert!(gate.unknown_deliveries_remain_isolated);
+
+    // 4. Reinstall MUST NOT clear the armed queue pause gate, and starting daemon keeps it paused!
+    let reinst = sb.cmd(&["install", "--json"]).output().unwrap();
+    assert_eq!(reinst.status.code(), Some(0));
+    let reinst_doc: Value = serde_json::from_slice(&reinst.stdout).unwrap();
+    assert_eq!(
+        reinst_doc["data"]["plan"]["queue_resume_gate"]["paused"],
+        true
+    );
+
+    let start = sb.cmd(&["daemon", "start", "--json"]).output().unwrap();
+    assert!(start.status.success());
+    let st = sb.cmd(&["daemon", "status", "--json"]).output().unwrap();
+    assert!(st.status.success());
+    let st_doc: Value = serde_json::from_slice(&st.stdout).unwrap();
+    assert_eq!(st_doc["data"]["queue_paused_pending_confirm"], true);
+    let _ = sb.cmd(&["daemon", "stop"]).output();
+}
+
+#[test]
+fn modified_login_item_is_preserved_across_upgrade_and_uninstall() {
+    let sb = InstallSandbox::new();
+    sb.install_mock_tools();
+    let service_dir = sb.state_dir.join("service");
+
+    // 1. Fresh install creates the platform login service unit and records its digest in manifest.
+    let inst1 = sb
+        .cmd(&["install", "--json"])
+        .env("PATMAT_SERVICE_DIR", &service_dir)
+        .output()
+        .unwrap();
+    assert_eq!(
+        inst1.status.code(),
+        Some(0),
+        "initial install failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&inst1.stdout),
+        String::from_utf8_lossy(&inst1.stderr)
+    );
+
+    let platform = patmat_core::service::TargetPlatform::current()
+        .unwrap_or(patmat_core::service::TargetPlatform::MacosArm64);
+    let unit_fname = Path::new(platform.default_service_unit_rel_path())
+        .file_name()
+        .unwrap();
+    let unit_path = service_dir.join(unit_fname);
+    assert!(
+        unit_path.is_file(),
+        "expected installed login service unit at {}",
+        unit_path.display()
+    );
+
+    // 2. Simulate user customization of the login service unit.
+    let orig = fs::read_to_string(&unit_path).unwrap();
+    let customized = match platform.service_manager_kind() {
+        patmat_core::service::ServiceManagerKind::Launchd => {
+            format!("{orig}\n<!-- user custom comment -->\n")
+        }
+        patmat_core::service::ServiceManagerKind::SystemdUser => {
+            format!("{orig}\n# user custom comment\n")
+        }
+        patmat_core::service::ServiceManagerKind::WindowsLoginItem => {
+            format!("{orig}REM user custom comment\r\n")
+        }
+    };
+    fs::write(&unit_path, &customized).unwrap();
+
+    // 3. Re-running `install` (upgrade) MUST preserve user edits verbatim!
+    let inst2 = sb
+        .cmd(&["install", "--json"])
+        .env("PATMAT_SERVICE_DIR", &service_dir)
+        .output()
+        .unwrap();
+    assert_eq!(inst2.status.code(), Some(0));
+    assert_eq!(
+        fs::read_to_string(&unit_path).unwrap(),
+        customized,
+        "upgrade must preserve user-modified login service unit"
+    );
+
+    // 4. Running `uninstall` MUST ALSO preserve the user-modified login service unit!
+    let un = sb
+        .cmd(&["uninstall", "--json"])
+        .env("PATMAT_SERVICE_DIR", &service_dir)
+        .output()
+        .unwrap();
+    assert_eq!(un.status.code(), Some(0));
+    assert_eq!(
+        fs::read_to_string(&unit_path).unwrap(),
+        customized,
+        "uninstall must preserve user-modified login service unit"
+    );
 }

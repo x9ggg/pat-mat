@@ -27,6 +27,7 @@ use patmat_core::readiness::{
 };
 use patmat_core::screen::{ScreenAssessment, ScreenPromptKind};
 use patmat_core::spawn::{build_spawn_cli_args, candidate_spawn_names};
+use patmat_core::transport::HostRelayPolicy;
 use serde_json::{Map, Value, json};
 
 use crate::process::{
@@ -255,6 +256,33 @@ impl HcAdapter {
         })
     }
 
+    fn query_hc_info_relay_policy(
+        &self,
+        bin: &std::path::Path,
+        socket: Option<&str>,
+    ) -> Option<HostRelayPolicy> {
+        let mut extra: Vec<(&str, &str)> = Vec::new();
+        if let Some(sock) = socket {
+            extra.push(("HC_TERMINAL_SOCKET", sock));
+            extra.push(("HC_SOCKET", sock));
+        }
+        let out = run_host_command(
+            bin,
+            &["info", "--json"],
+            &self.exec_env,
+            &extra,
+            None,
+            INSPECT_TIMEOUT,
+            &self.limiter,
+        )
+        .ok()?;
+        if out.status != Some(0) {
+            return None;
+        }
+        let val: Value = serde_json::from_str(out.stdout.trim()).ok()?;
+        Some(parse_hc_info_relay_policy(&val))
+    }
+
     fn parse_hc_read_output(
         pane_id: &str,
         out: CmdOutput,
@@ -309,6 +337,63 @@ impl HcAdapter {
                 None
             };
         (Err(err.with_target(pane_id)), fallback_reason)
+    }
+}
+
+fn parse_hc_relay_policy_object(obj: &Value) -> HostRelayPolicy {
+    let bool_pol = obj
+        .get("allow_private_relay")
+        .and_then(Value::as_bool)
+        .map(|b| {
+            if b {
+                HostRelayPolicy::ExplicitlyPermitted
+            } else {
+                HostRelayPolicy::ExplicitlyForbidden
+            }
+        });
+    let str_pol = obj
+        .get("private_relay")
+        .and_then(Value::as_str)
+        .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+            "allow" | "permit" | "permitted" | "enabled" => {
+                Some(HostRelayPolicy::ExplicitlyPermitted)
+            }
+            "deny" | "forbid" | "forbidden" | "disabled" => {
+                Some(HostRelayPolicy::ExplicitlyForbidden)
+            }
+            _ => None,
+        });
+    if bool_pol == Some(HostRelayPolicy::ExplicitlyForbidden)
+        || str_pol == Some(HostRelayPolicy::ExplicitlyForbidden)
+    {
+        return HostRelayPolicy::ExplicitlyForbidden;
+    }
+    bool_pol.or(str_pol).unwrap_or(HostRelayPolicy::Unspecified)
+}
+
+/// Parse `hc info --json` private file-relay policy across root, `result`, `core`, and
+/// `result.core`; any explicit veto (`ExplicitlyForbidden`) wins over `ExplicitlyPermitted`.
+fn parse_hc_info_relay_policy(val: &Value) -> HostRelayPolicy {
+    let mut permitted = false;
+    for candidate in [
+        Some(val),
+        val.get("result"),
+        val.get("core"),
+        val.get("result").and_then(|r| r.get("core")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        match parse_hc_relay_policy_object(candidate) {
+            HostRelayPolicy::ExplicitlyForbidden => return HostRelayPolicy::ExplicitlyForbidden,
+            HostRelayPolicy::ExplicitlyPermitted => permitted = true,
+            HostRelayPolicy::Unspecified => {}
+        }
+    }
+    if permitted {
+        HostRelayPolicy::ExplicitlyPermitted
+    } else {
+        HostRelayPolicy::Unspecified
     }
 }
 
@@ -525,6 +610,32 @@ impl HostAdapter for HcAdapter {
             pane_id: Some(term_id.to_string()),
             agent: Some(agent),
         })
+    }
+
+    fn private_relay_policy(&self, claims: &CallerClaims) -> HostRelayPolicy {
+        let Ok(bin) = self.bin() else {
+            return HostRelayPolicy::Unspecified;
+        };
+        let claimed_sock = claims
+            .hc_terminal_socket
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "default");
+        if let Some(sock) = claimed_sock {
+            if let Some(policy) = self.query_hc_info_relay_policy(bin, Some(sock)) {
+                return policy;
+            }
+            // Never let a forged/unreachable `hc_terminal_socket` bypass an explicit default-host
+            // veto, and never upgrade a failed socket query to `ExplicitlyPermitted`.
+            if self.query_hc_info_relay_policy(bin, None)
+                == Some(HostRelayPolicy::ExplicitlyForbidden)
+            {
+                return HostRelayPolicy::ExplicitlyForbidden;
+            }
+            return HostRelayPolicy::Unspecified;
+        }
+        self.query_hc_info_relay_policy(bin, None)
+            .unwrap_or(HostRelayPolicy::Unspecified)
     }
 
     fn update_card(&self, target: &VerifiedInstance, card: &CardPatch) -> HostResult<HostAgent> {
@@ -855,435 +966,15 @@ impl HostAdapter for HcAdapter {
     }
 
     fn spawn(&self, parent: &VerifiedInstance, spec: &SpawnSpec) -> HostResult<SpawnEvidence> {
-        let session = &parent.session;
+        self.spawn_internal(&parent.session, Some(parent), spec)
+    }
 
-        if let Some(ref explicit) = spec.explicit_name {
-            if is_hc_reserved_name(explicit) {
-                return Err(PatmatError::new(
-                    ErrorCode::InvalidArgument,
-                    format!(
-                        "The full name {explicit} looks like a terminal address; pick another."
-                    ),
-                )
-                .with_stage("validation")
-                .with_host("hc"));
-            }
-        }
-
-        let now_ms = current_utc_ms();
-        let existing = self.roster(session, now_ms)?;
-        let existing_names: Vec<String> = existing.into_iter().filter_map(|a| a.name).collect();
-
-        let candidates = candidate_spawn_names(&spec.base_name, spec.explicit_name.is_some());
-        let mut launch_args = build_spawn_cli_args(HostKind::Hc, &spec.kind, &spec.args);
-        launch_args.extend(spec.context_injection_args.iter().cloned());
-        if let Some(ref prompt) = spec.initial_prompt {
-            if !prompt.is_empty() {
-                launch_args.push(prompt.clone());
-            }
-        }
-        // For Kimi, resolve the concrete executable path (`~/.kimi-code/bin`, `~/.local/bin`,
-        // `/opt/homebrew/bin`, `PATH`, covering `kimi` / `kimi-code` / `kimi-cli`) so `herdr-core`
-        // finds Kimi outside minimal GUI PATH AND `argv[0]` has enough length to prevent
-        // `setproctitle("Kimi Code")` truncation when no `--model` flag is passed — without ever
-        // hardcoding a paid fallback model (Issue #25).
-        let launch_program: String = if spec.kind == "kimi" {
-            self.exec_env
-                .find_cli_binary("kimi")
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|| spec.kind.clone())
-        } else {
-            spec.kind.clone()
-        };
-
-        let label_short = spec
-            .short
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(|s| format!("patmat.short={s}"));
-        let label_role = spec
-            .role
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(|r| format!("patmat.role={r}"));
-
-        // Inject verified caller context ONLY on the `hc run` child subprocess (rulings Q4, Q24).
-        let mut run_env: Vec<(&str, &str)> = vec![("HC_TERMINAL_ID", &parent.pane_id)];
-        if let Some(ref scope) = spec.hc_scope {
-            if !scope.is_empty() {
-                run_env.push(("HC_SCOPE", scope));
-            }
-        }
-
-        let mut started: Option<(String, String)> = None;
-        let mut last_err: Option<PatmatError> = None;
-
-        for candidate in &candidates {
-            if is_hc_reserved_name(candidate) {
-                continue;
-            }
-            if existing_names.iter().any(|n| n == candidate) {
-                last_err = Some(
-                    PatmatError::new(
-                        ErrorCode::OperationConflict,
-                        format!("another agent is named {candidate}"),
-                    )
-                    .with_stage("spawn")
-                    .with_host("hc"),
-                );
-                if spec.explicit_name.is_some() {
-                    break;
-                }
-                continue;
-            }
-
-            let label_name = format!("patmat.name={candidate}");
-            let mut argv: Vec<&str> = vec![
-                "run",
-                "--bg",
-                "--json",
-                "--name",
-                candidate.as_str(),
-                "--cwd",
-                &spec.cwd,
-                "--label",
-                &label_name,
-            ];
-            if let Some(ref s) = label_short {
-                argv.push("--label");
-                argv.push(s);
-            }
-            if let Some(ref r) = label_role {
-                argv.push("--label");
-                argv.push(r);
-            }
-            argv.push("--");
-            argv.push(&launch_program);
-            for a in &launch_args {
-                argv.push(a.as_str());
-            }
-
-            let out = self.run_hc(session, &argv, &run_env, SPAWN_TIMEOUT)?;
-            if out.status == Some(0) {
-                let parsed: Value = serde_json::from_str(&out.stdout).map_err(|e| {
-                    PatmatError::new(
-                        ErrorCode::HostUnsupported,
-                        format!("hc run returned malformed JSON: {e}"),
-                    )
-                    .with_stage("spawn")
-                    .with_host("hc")
-                })?;
-                let addr = parsed
-                    .get("address")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        PatmatError::new(
-                            ErrorCode::HostUnsupported,
-                            "hc run response missing terminal address",
-                        )
-                        .with_stage("spawn")
-                        .with_host("hc")
-                    })?
-                    .to_string();
-                started = Some((candidate.clone(), addr));
-                break;
-            }
-
-            let (kind, err) = classify_hc_error_with_kind(&out.stderr);
-            last_err = Some(err);
-            if kind.as_deref() == Some("name_taken") && spec.explicit_name.is_none() {
-                continue;
-            }
-            break;
-        }
-
-        let Some((started_name, addr)) = started else {
-            let why = last_err
-                .as_ref()
-                .map(|e| e.message.as_str())
-                .unwrap_or("unknown error");
-            let code = last_err
-                .as_ref()
-                .map(|e| e.code)
-                .unwrap_or(ErrorCode::HostUnavailable);
-            return Err(
-                PatmatError::new(code, format!("Failed to start {}: {why}", spec.kind))
-                    .with_stage("spawn")
-                    .with_host("hc"),
-            );
-        };
-
-        // Preserve baseline 30-second readiness wait + 10-second transient blocked/error
-        // observation window (rulings Q24).
-        let _ = self.run_hc(
-            session,
-            &["wait", &addr, "--timeout", "30"],
-            &[],
-            Duration::from_secs(35),
-        );
-        let obs_sleep = if self.test_mode {
-            Duration::from_millis(20)
-        } else {
-            Duration::from_secs(1)
-        };
-        let mut final_term = Value::Null;
-        for step in 0..=10 {
-            let term = self.call_get(session, &addr).map_err(|e| {
-                PatmatError::new(
-                    e.code,
-                    format!(
-                        "Started {started_name}, but cannot read it back: {}",
-                        e.message
-                    ),
-                )
-                .with_stage("spawn")
-                .with_host("hc")
-                .with_target(&addr)
-            })?;
-            let is_transient = matches!(
-                term.get("status")
-                    .and_then(Value::as_object)
-                    .and_then(|s| s.get("state"))
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-                "blocked" | "error"
-            );
-            final_term = term;
-            if !is_transient {
-                break;
-            }
-            if step < 10 {
-                thread::sleep(obs_sleep);
-            }
-        }
-
-        // Verify native `parent` matches the actual verified caller (rulings Q24).
-        let native_parent = final_term
-            .get("parent")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        if native_parent.as_deref() != Some(parent.pane_id.as_str()) {
-            // Clean up mis-parented terminal so no orphaned child remains.
-            let _ = self.run_hc(session, &["kill", &addr], &[], DISMISS_TIMEOUT);
-            let _ = self.run_hc(session, &["rm", &addr], &[], DISMISS_TIMEOUT);
-            return Err(PatmatError::new(
-                ErrorCode::CapabilityUnverified,
-                format!(
-                    "hc run created terminal {addr} with native parent {:?}, expected verified caller {}",
-                    native_parent, parent.pane_id
-                ),
-            )
-            .with_stage("spawn")
-            .with_host("hc")
-            .with_target(&addr));
-        }
-
-        let term_state = final_term
-            .get("state")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if term_state != "live" {
-            // Security fix (Phase 2 #26): NEVER call `hc read` or include terminal screen lines
-            // in `PatmatError.message` because failed spawn errors are persisted to SQLite
-            // `operations.outcome_json` / WAL.
-            return Err(spawn_exited_immediately_error(
-                HostKind::Hc,
-                &spec.kind,
-                &addr,
-            ));
-        }
-
-        let child_addr = HostAddress {
-            session: session.clone(),
-            pane_id: addr.clone(),
-        };
-
-        // In-memory screen inspection + verified-version Codex update-dialog safe Skip (at most
-        // ONCE, NEVER blind Enter, NEVER skipping login/trust/hook/approval/choice prompts).
-        let mut screen_snap = self.read_screen(&child_addr, 40).ok();
-        let mut update_dialog_skipped = false;
-        let mut launch_blocked = false;
-        if let Some(ref snap) = screen_snap {
-            if let CodexUpdateSkipPlan::SkipWithKeys { keys, .. } =
-                plan_codex_update_skip(&spec.kind, spec.cli_version.as_deref(), &snap.raw_ansi)
-            {
-                if self.send_keys(session, &addr, &keys).is_ok() {
-                    let settle = if self.test_mode {
-                        Duration::from_millis(20)
-                    } else {
-                        Duration::from_millis(350)
-                    };
-                    thread::sleep(settle);
-                    match self.call_get(session, &addr) {
-                        Ok(refreshed) => {
-                            let refreshed_state =
-                                refreshed.get("state").and_then(Value::as_str).unwrap_or("");
-                            if refreshed_state != "live" {
-                                return Err(spawn_exited_immediately_error(
-                                    HostKind::Hc,
-                                    &spec.kind,
-                                    &addr,
-                                ));
-                            }
-                            final_term = refreshed;
-                        }
-                        Err(e) if e.code == ErrorCode::TargetNotFound => {
-                            return Err(spawn_exited_immediately_error(
-                                HostKind::Hc,
-                                &spec.kind,
-                                &addr,
-                            ));
-                        }
-                        Err(_) => {}
-                    }
-                    match self.read_screen(&child_addr, 40) {
-                        Ok(snap_after) => {
-                            if snap_after.assess_for_host().prompt_kind != ScreenPromptKind::Update
-                            {
-                                update_dialog_skipped = true;
-                            }
-                            screen_snap = Some(snap_after);
-                        }
-                        Err(_) => {
-                            // Post-skip screen read failed: cannot prove Update dialog cleared,
-                            // so keep `update_dialog_skipped = false` and stay blocked.
-                            screen_snap = None;
-                            launch_blocked = true;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Assess screen with `supports_screen_ansi = false` (hc 0.1.23 plain-text read) and
-        // confirm brief idle stability ONLY when the input box is strictly verified `Empty`
-        // (`safe_to_submit() == true`). Under frozen SPEC:76, `InputState::Unknown` (including
-        // plain-text placeholders without ANSI dim proof), `NonEmpty`, dialogs, active work, and
-        // unrecognized screens all fail closed so user drafts are never overwritten.
-        let mut screen_assessment = screen_snap.as_ref().map(ScreenSnapshot::assess_for_host);
-        let mut brief_idle_confirmed = false;
-        let initial_reported = final_term
-            .get("reported")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let initial_status_str = normalize_host_agent_status(
-            final_term
-                .get("status")
-                .and_then(Value::as_object)
-                .and_then(|s| s.get("state"))
-                .and_then(Value::as_str),
-        );
-        let initial_idle = initial_status_str == "idle" || initial_status_str == "done";
-        let initial_turn = final_term.get("turn").and_then(Value::as_i64);
-        let hc_spawn_screen_safe = |assess: Option<ScreenAssessment>| -> bool {
-            assess.is_some_and(|s| s.safe_to_submit())
-        };
-        if !launch_blocked
-            && initial_reported
-            && initial_idle
-            && hc_spawn_screen_safe(screen_assessment)
-        {
-            let turn1 = initial_turn;
-            let brief_delay = if self.test_mode {
-                Duration::from_millis(20)
-            } else {
-                Duration::from_millis(250)
-            };
-            thread::sleep(brief_delay);
-
-            match self.call_get(session, &addr) {
-                Ok(term2) => {
-                    let st2 = term2.get("state").and_then(Value::as_str).unwrap_or("");
-                    if st2 != "live" {
-                        return Err(spawn_exited_immediately_error(
-                            HostKind::Hc,
-                            &spec.kind,
-                            &addr,
-                        ));
-                    }
-                    let snap2 = self.read_screen(&child_addr, 40).ok();
-                    let assess2 = snap2.as_ref().map(ScreenSnapshot::assess_for_host);
-                    let rep2 = term2
-                        .get("reported")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let status2 = normalize_host_agent_status(
-                        term2
-                            .get("status")
-                            .and_then(Value::as_object)
-                            .and_then(|s| s.get("state"))
-                            .and_then(Value::as_str),
-                    );
-                    let turn2 = term2.get("turn").and_then(Value::as_i64);
-                    let stable = rep2
-                        && (status2 == "idle" || status2 == "done")
-                        && turn2 == turn1
-                        && hc_spawn_screen_safe(assess2);
-                    final_term = term2;
-                    screen_assessment = assess2;
-                    brief_idle_confirmed = stable;
-                }
-                Err(e) if e.code == ErrorCode::TargetNotFound => {
-                    return Err(spawn_exited_immediately_error(
-                        HostKind::Hc,
-                        &spec.kind,
-                        &addr,
-                    ));
-                }
-                Err(_) => {
-                    brief_idle_confirmed = false;
-                }
-            }
-        }
-
-        let reported = final_term
-            .get("reported")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let host_status = normalize_host_agent_status(
-            final_term
-                .get("status")
-                .and_then(Value::as_object)
-                .and_then(|s| s.get("state"))
-                .and_then(Value::as_str),
-        )
-        .to_string();
-
-        let child_agent = normalize_hc_terminal(&final_term, current_utc_ms());
-        let identity_verified = child_agent
-            .as_ref()
-            .is_some_and(|a| a.listed && a.identity_verified && a.incarnation.is_some());
-
-        let decision = evaluate_startup_readiness(&StartupObservation {
-            identity_verified,
-            clean_pre_turn1_pending: false,
-            host_reported: reported,
-            host_status,
-            host_launch_blocked: launch_blocked,
-            screen: screen_assessment,
-            brief_idle_confirmed,
-            update_dialog_skipped,
-            fresh_hc_placeholder_allowed: false,
-        });
-
-        Ok(SpawnEvidence {
-            pane_id: addr,
-            tab_id: None,
-            name: started_name,
-            readiness: HostSpawnReadiness::from(decision.readiness),
-            identity_stage: decision.identity_stage,
-            input_state: decision.input_state,
-            blocking_prompt: decision.blocking_prompt,
-            background_working: decision.background_working,
-            brief_idle_confirmed: decision.brief_idle_confirmed,
-            update_dialog_skipped: decision.update_dialog_skipped,
-            reported,
-            safe_for_post_start_once: decision.safe_for_post_start_once,
-            child_agent,
-            native_parent,
-        })
+    fn start_main_agent(
+        &self,
+        session: &WorkspaceSession,
+        spec: &SpawnSpec,
+    ) -> HostResult<SpawnEvidence> {
+        self.spawn_internal(session, None, spec)
     }
 
     fn dismiss(&self, child: &VerifiedInstance, _spec: &DismissSpec) -> HostResult<CloseEvidence> {
@@ -1939,6 +1630,473 @@ impl HostAdapter for HcAdapter {
 
         Ok(DeliveryEvidence {
             classification: classify_hc_delivery(target_label, &target.pane_id, &obs),
+        })
+    }
+}
+
+impl HcAdapter {
+    fn spawn_internal(
+        &self,
+        session: &WorkspaceSession,
+        parent: Option<&VerifiedInstance>,
+        spec: &SpawnSpec,
+    ) -> HostResult<SpawnEvidence> {
+        if let Some(ref explicit) = spec.explicit_name {
+            if is_hc_reserved_name(explicit) {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "The full name {explicit} looks like a terminal address; pick another."
+                    ),
+                )
+                .with_stage("validation")
+                .with_host("hc"));
+            }
+        }
+
+        let now_ms = current_utc_ms();
+        let existing = self.roster(session, now_ms)?;
+        let existing_names: Vec<String> = existing.into_iter().filter_map(|a| a.name).collect();
+
+        let candidates = candidate_spawn_names(&spec.base_name, spec.explicit_name.is_some());
+        let mut launch_args = build_spawn_cli_args(HostKind::Hc, &spec.kind, &spec.args);
+        launch_args.extend(spec.context_injection_args.iter().cloned());
+        if let Some(ref prompt) = spec.initial_prompt {
+            if !prompt.is_empty() {
+                launch_args.push(prompt.clone());
+            }
+        }
+        // For Kimi, resolve the concrete executable path (`~/.kimi-code/bin`, `~/.local/bin`,
+        // `/opt/homebrew/bin`, `PATH`, covering `kimi` / `kimi-code` / `kimi-cli`) so `herdr-core`
+        // finds Kimi outside minimal GUI PATH AND `argv[0]` has enough length to prevent
+        // `setproctitle("Kimi Code")` truncation when no `--model` flag is passed — without ever
+        // hardcoding a paid fallback model (Issue #25).
+        let launch_program: String = if spec.kind == "kimi" {
+            self.exec_env
+                .find_cli_binary("kimi")
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| spec.kind.clone())
+        } else {
+            spec.kind.clone()
+        };
+
+        let label_short = spec
+            .short
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("patmat.short={s}"));
+        let label_role = spec
+            .role
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|r| format!("patmat.role={r}"));
+
+        // Inject verified caller context ONLY on sub-agent `hc run` calls; independent Main Agents
+        // pass `--no-parent` and an empty env (NO `HC_TERMINAL_ID`, NO `HC_SCOPE`) per #36.
+        let mut run_env: Vec<(&str, &str)> = Vec::new();
+        if let Some(parent) = parent {
+            run_env.push(("HC_TERMINAL_ID", &parent.pane_id));
+            if let Some(ref scope) = spec.hc_scope {
+                if !scope.is_empty() {
+                    run_env.push(("HC_SCOPE", scope));
+                }
+            }
+        }
+
+        let mut started: Option<(String, String)> = None;
+        let mut last_err: Option<PatmatError> = None;
+
+        for candidate in &candidates {
+            if is_hc_reserved_name(candidate) {
+                continue;
+            }
+            if existing_names.iter().any(|n| n == candidate) {
+                last_err = Some(
+                    PatmatError::new(
+                        ErrorCode::OperationConflict,
+                        format!("another agent is named {candidate}"),
+                    )
+                    .with_stage(if parent.is_some() {
+                        "spawn"
+                    } else {
+                        "start_agent"
+                    })
+                    .with_host("hc"),
+                );
+                if spec.explicit_name.is_some() {
+                    break;
+                }
+                continue;
+            }
+
+            let label_name = format!("patmat.name={candidate}");
+            let mut argv: Vec<&str> = vec!["run", "--bg", "--json"];
+            if parent.is_none() {
+                argv.push("--no-parent");
+            }
+            argv.extend([
+                "--name",
+                candidate.as_str(),
+                "--cwd",
+                &spec.cwd,
+                "--label",
+                &label_name,
+            ]);
+            if let Some(ref s) = label_short {
+                argv.push("--label");
+                argv.push(s);
+            }
+            if let Some(ref r) = label_role {
+                argv.push("--label");
+                argv.push(r);
+            }
+            argv.push("--");
+            argv.push(&launch_program);
+            for a in &launch_args {
+                argv.push(a.as_str());
+            }
+
+            let out = self.run_hc(session, &argv, &run_env, SPAWN_TIMEOUT)?;
+            if out.status == Some(0) {
+                let parsed: Value = serde_json::from_str(&out.stdout).map_err(|e| {
+                    PatmatError::new(
+                        ErrorCode::HostUnsupported,
+                        format!("hc run returned malformed JSON: {e}"),
+                    )
+                    .with_stage("spawn")
+                    .with_host("hc")
+                })?;
+                let addr = parsed
+                    .get("address")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        PatmatError::new(
+                            ErrorCode::HostUnsupported,
+                            "hc run response missing terminal address",
+                        )
+                        .with_stage("spawn")
+                        .with_host("hc")
+                    })?
+                    .to_string();
+                started = Some((candidate.clone(), addr));
+                break;
+            }
+
+            let (kind, err) = classify_hc_error_with_kind(&out.stderr);
+            last_err = Some(err);
+            if kind.as_deref() == Some("name_taken") && spec.explicit_name.is_none() {
+                continue;
+            }
+            break;
+        }
+
+        let Some((started_name, addr)) = started else {
+            let why = last_err
+                .as_ref()
+                .map(|e| e.message.as_str())
+                .unwrap_or("unknown error");
+            let code = last_err
+                .as_ref()
+                .map(|e| e.code)
+                .unwrap_or(ErrorCode::HostUnavailable);
+            return Err(
+                PatmatError::new(code, format!("Failed to start {}: {why}", spec.kind))
+                    .with_stage("spawn")
+                    .with_host("hc"),
+            );
+        };
+
+        // Preserve baseline 30-second readiness wait + 10-second transient blocked/error
+        // observation window (rulings Q24).
+        let _ = self.run_hc(
+            session,
+            &["wait", &addr, "--timeout", "30"],
+            &[],
+            Duration::from_secs(35),
+        );
+        let obs_sleep = if self.test_mode {
+            Duration::from_millis(20)
+        } else {
+            Duration::from_secs(1)
+        };
+        let mut final_term = Value::Null;
+        for step in 0..=10 {
+            let term = self.call_get(session, &addr).map_err(|e| {
+                PatmatError::new(
+                    e.code,
+                    format!(
+                        "Started {started_name}, but cannot read it back: {}",
+                        e.message
+                    ),
+                )
+                .with_stage("spawn")
+                .with_host("hc")
+                .with_target(&addr)
+            })?;
+            let is_transient = matches!(
+                term.get("status")
+                    .and_then(Value::as_object)
+                    .and_then(|s| s.get("state"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                "blocked" | "error"
+            );
+            final_term = term;
+            if !is_transient {
+                break;
+            }
+            if step < 10 {
+                thread::sleep(obs_sleep);
+            }
+        }
+
+        // Verify native `parent`: sub-agents MUST match the verified caller; independent Main
+        // Agents MUST have `native_parent == None` (never secretly bound to any parent).
+        let native_parent = final_term
+            .get("parent")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        match parent {
+            Some(parent) => {
+                if native_parent.as_deref() != Some(parent.pane_id.as_str()) {
+                    // Clean up mis-parented terminal so no orphaned child remains.
+                    let _ = self.run_hc(session, &["kill", &addr], &[], DISMISS_TIMEOUT);
+                    let _ = self.run_hc(session, &["rm", &addr], &[], DISMISS_TIMEOUT);
+                    return Err(PatmatError::new(
+                        ErrorCode::CapabilityUnverified,
+                        format!(
+                            "hc run created terminal {addr} with native parent {:?}, expected verified caller {}",
+                            native_parent, parent.pane_id
+                        ),
+                    )
+                    .with_stage("spawn")
+                    .with_host("hc")
+                    .with_target(&addr));
+                }
+            }
+            None => {
+                if native_parent.is_some() {
+                    let _ = self.run_hc(session, &["kill", &addr], &[], DISMISS_TIMEOUT);
+                    let _ = self.run_hc(session, &["rm", &addr], &[], DISMISS_TIMEOUT);
+                    return Err(PatmatError::new(
+                        ErrorCode::CapabilityUnverified,
+                        format!(
+                            "hc run created independent Main Agent terminal {addr} with unexpected native parent {:?}",
+                            native_parent
+                        ),
+                    )
+                    .with_stage("start_agent")
+                    .with_host("hc")
+                    .with_target(&addr));
+                }
+            }
+        }
+
+        let term_state = final_term
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if term_state != "live" {
+            // Security fix (Phase 2 #26): NEVER call `hc read` or include terminal screen lines
+            // in `PatmatError.message` because failed spawn errors are persisted to SQLite
+            // `operations.outcome_json` / WAL.
+            return Err(spawn_exited_immediately_error(
+                HostKind::Hc,
+                &spec.kind,
+                &addr,
+            ));
+        }
+
+        let child_addr = HostAddress {
+            session: session.clone(),
+            pane_id: addr.clone(),
+        };
+
+        // In-memory screen inspection + verified-version Codex update-dialog safe Skip (at most
+        // ONCE, NEVER blind Enter, NEVER skipping login/trust/hook/approval/choice prompts).
+        let mut screen_snap = self.read_screen(&child_addr, 40).ok();
+        let mut update_dialog_skipped = false;
+        let mut launch_blocked = false;
+        if let Some(ref snap) = screen_snap {
+            if let CodexUpdateSkipPlan::SkipWithKeys { keys, .. } =
+                plan_codex_update_skip(&spec.kind, spec.cli_version.as_deref(), &snap.raw_ansi)
+            {
+                if self.send_keys(session, &addr, &keys).is_ok() {
+                    let settle = if self.test_mode {
+                        Duration::from_millis(20)
+                    } else {
+                        Duration::from_millis(350)
+                    };
+                    thread::sleep(settle);
+                    match self.call_get(session, &addr) {
+                        Ok(refreshed) => {
+                            let refreshed_state =
+                                refreshed.get("state").and_then(Value::as_str).unwrap_or("");
+                            if refreshed_state != "live" {
+                                return Err(spawn_exited_immediately_error(
+                                    HostKind::Hc,
+                                    &spec.kind,
+                                    &addr,
+                                ));
+                            }
+                            final_term = refreshed;
+                        }
+                        Err(e) if e.code == ErrorCode::TargetNotFound => {
+                            return Err(spawn_exited_immediately_error(
+                                HostKind::Hc,
+                                &spec.kind,
+                                &addr,
+                            ));
+                        }
+                        Err(_) => {}
+                    }
+                    match self.read_screen(&child_addr, 40) {
+                        Ok(snap_after) => {
+                            if snap_after.assess_for_host().prompt_kind != ScreenPromptKind::Update
+                            {
+                                update_dialog_skipped = true;
+                            }
+                            screen_snap = Some(snap_after);
+                        }
+                        Err(_) => {
+                            // Post-skip screen read failed: cannot prove Update dialog cleared,
+                            // so keep `update_dialog_skipped = false` and stay blocked.
+                            screen_snap = None;
+                            launch_blocked = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Assess screen with `supports_screen_ansi = false` (hc 0.1.23 plain-text read) and
+        // confirm brief idle stability ONLY when the input box is strictly verified `Empty`
+        // (`safe_to_submit() == true`). Under frozen SPEC:76, `InputState::Unknown` (including
+        // plain-text placeholders without ANSI dim proof), `NonEmpty`, dialogs, active work, and
+        // unrecognized screens all fail closed so user drafts are never overwritten.
+        let mut screen_assessment = screen_snap.as_ref().map(ScreenSnapshot::assess_for_host);
+        let mut brief_idle_confirmed = false;
+        let initial_reported = final_term
+            .get("reported")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let initial_status_str = normalize_host_agent_status(
+            final_term
+                .get("status")
+                .and_then(Value::as_object)
+                .and_then(|s| s.get("state"))
+                .and_then(Value::as_str),
+        );
+        let initial_idle = initial_status_str == "idle" || initial_status_str == "done";
+        let initial_turn = final_term.get("turn").and_then(Value::as_i64);
+        let hc_spawn_screen_safe = |assess: Option<ScreenAssessment>| -> bool {
+            assess.is_some_and(|s| s.safe_to_submit())
+        };
+        if !launch_blocked
+            && initial_reported
+            && initial_idle
+            && hc_spawn_screen_safe(screen_assessment)
+        {
+            let turn1 = initial_turn;
+            let brief_delay = if self.test_mode {
+                Duration::from_millis(20)
+            } else {
+                Duration::from_millis(250)
+            };
+            thread::sleep(brief_delay);
+
+            match self.call_get(session, &addr) {
+                Ok(term2) => {
+                    let st2 = term2.get("state").and_then(Value::as_str).unwrap_or("");
+                    if st2 != "live" {
+                        return Err(spawn_exited_immediately_error(
+                            HostKind::Hc,
+                            &spec.kind,
+                            &addr,
+                        ));
+                    }
+                    let snap2 = self.read_screen(&child_addr, 40).ok();
+                    let assess2 = snap2.as_ref().map(ScreenSnapshot::assess_for_host);
+                    let rep2 = term2
+                        .get("reported")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let status2 = normalize_host_agent_status(
+                        term2
+                            .get("status")
+                            .and_then(Value::as_object)
+                            .and_then(|s| s.get("state"))
+                            .and_then(Value::as_str),
+                    );
+                    let turn2 = term2.get("turn").and_then(Value::as_i64);
+                    let stable = rep2
+                        && (status2 == "idle" || status2 == "done")
+                        && turn2 == turn1
+                        && hc_spawn_screen_safe(assess2);
+                    final_term = term2;
+                    screen_assessment = assess2;
+                    brief_idle_confirmed = stable;
+                }
+                Err(e) if e.code == ErrorCode::TargetNotFound => {
+                    return Err(spawn_exited_immediately_error(
+                        HostKind::Hc,
+                        &spec.kind,
+                        &addr,
+                    ));
+                }
+                Err(_) => {
+                    brief_idle_confirmed = false;
+                }
+            }
+        }
+
+        let reported = final_term
+            .get("reported")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let host_status = normalize_host_agent_status(
+            final_term
+                .get("status")
+                .and_then(Value::as_object)
+                .and_then(|s| s.get("state"))
+                .and_then(Value::as_str),
+        )
+        .to_string();
+
+        let child_agent = normalize_hc_terminal(&final_term, current_utc_ms());
+        let identity_verified = child_agent
+            .as_ref()
+            .is_some_and(|a| a.listed && a.identity_verified && a.incarnation.is_some());
+
+        let decision = evaluate_startup_readiness(&StartupObservation {
+            identity_verified,
+            clean_pre_turn1_pending: false,
+            host_reported: reported,
+            host_status,
+            host_launch_blocked: launch_blocked,
+            screen: screen_assessment,
+            brief_idle_confirmed,
+            update_dialog_skipped,
+            fresh_hc_placeholder_allowed: false,
+        });
+
+        Ok(SpawnEvidence {
+            pane_id: addr,
+            tab_id: None,
+            name: started_name,
+            readiness: HostSpawnReadiness::from(decision.readiness),
+            identity_stage: decision.identity_stage,
+            input_state: decision.input_state,
+            blocking_prompt: decision.blocking_prompt,
+            background_working: decision.background_working,
+            brief_idle_confirmed: decision.brief_idle_confirmed,
+            update_dialog_skipped: decision.update_dialog_skipped,
+            reported,
+            safe_for_post_start_once: decision.safe_for_post_start_once,
+            child_agent,
+            native_parent,
         })
     }
 }
@@ -2686,6 +2844,7 @@ mod tests {
         assert_eq!(a_kp.kind, "kimi");
     }
 
+    #[cfg(unix)]
     #[test]
     fn hc_resolve_session_unifies_default_socket_and_rotates_on_recreate() {
         let dir = tempfile::tempdir().unwrap();
@@ -2723,6 +2882,7 @@ mod tests {
         assert_ne!(after_restart.host_generation, from_discover.host_generation);
     }
 
+    #[cfg(unix)]
     #[test]
     fn hc_identify_caller_rejects_non_agent_and_deliver_handles_malformed_json_and_busy() {
         use std::os::unix::fs::PermissionsExt;
@@ -2805,6 +2965,7 @@ mod tests {
         assert_eq!(spawn_err.delivery, Some(DeliveryCertainty::Failed));
     }
 
+    #[cfg(unix)]
     #[test]
     fn f6_hc_deliver_final_check_rejects_replaced_incarnation_and_kind_with_zero_sends() {
         use std::os::unix::fs::PermissionsExt;
@@ -2922,6 +3083,7 @@ esac
         assert_eq!(sends.lines().count(), 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn p1_hc_stale_reported_and_status_app_rejects_reused_terminal_node_and_dsh() {
         use std::os::unix::fs::PermissionsExt;
@@ -3026,6 +3188,7 @@ esac
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn p1_hc_roster_snapshot_distinguishes_transient_shell_from_confirmed_exit() {
         use std::os::unix::fs::PermissionsExt;
@@ -3119,6 +3282,7 @@ esac
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn hc_spawn_immediate_exit_never_reads_or_leaks_screen_canary() {
         use std::os::unix::fs::PermissionsExt;
@@ -3208,6 +3372,7 @@ printf '{{}}\n'
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn hc_normalizes_error_status_to_blocked_and_supports_read_screen_and_interrupt() {
         use std::os::unix::fs::PermissionsExt;
@@ -3324,6 +3489,7 @@ printf '{{"ok":true,"result":{{}}}}\n'
         assert!(logged.contains("interrupt t_err --timeout 5 --json"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn hc_read_screen_omits_lines_for_visible_window_and_falls_back_on_scrollback_timeout() {
         use std::os::unix::fs::PermissionsExt;
@@ -3548,6 +3714,7 @@ printf '{{}}\n'
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn kimi_hc_aliases_truncated_titles_readonly_boundary_and_resolved_launch_path() {
         use std::os::unix::fs::PermissionsExt;
@@ -3778,6 +3945,7 @@ printf '{{}}\n'
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn hc_project_progress_and_normalize_ttl_enforce_compact_allowlist() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -3907,6 +4075,7 @@ printf '{{}}\n'
         assert!(norm_exp.raw["tokens"].get("turn").is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn hc_send_dialog_keys_enforces_allowlist_and_distinguishes_sent_rejected_unknown() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -4014,6 +4183,7 @@ esac
         assert!(logged.contains("keys t9 esc --json"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn hc_steer_four_states_and_interrupt_turn_outcomes() {
         use std::os::unix::fs::PermissionsExt;
@@ -4139,6 +4309,7 @@ esac
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn x4_hc_error_passthrough_never_leaks_screen_canary_in_steer_deliver_or_classify() {
         use std::os::unix::fs::PermissionsExt;
@@ -4248,5 +4419,99 @@ esac
         assert_eq!(eperm.code, ErrorCode::HostUnavailable);
         assert!(eperm.message.contains("Operation not permitted"));
         assert!(!eperm.message.contains(canary));
+    }
+
+    #[test]
+    fn fix08_parse_hc_info_relay_policy_prefers_veto_across_nested_objects() {
+        assert_eq!(
+            parse_hc_info_relay_policy(&json!({"allow_private_relay": false})),
+            HostRelayPolicy::ExplicitlyForbidden
+        );
+        assert_eq!(
+            parse_hc_info_relay_policy(&json!({"result": {"core": {"private_relay": "forbid"}}})),
+            HostRelayPolicy::ExplicitlyForbidden
+        );
+        assert_eq!(
+            parse_hc_info_relay_policy(&json!({
+                "allow_private_relay": true,
+                "core": {"allow_private_relay": false}
+            })),
+            HostRelayPolicy::ExplicitlyForbidden
+        );
+        assert_eq!(
+            parse_hc_info_relay_policy(&json!({"result": {"allow_private_relay": true}})),
+            HostRelayPolicy::ExplicitlyPermitted
+        );
+        assert_eq!(
+            parse_hc_info_relay_policy(&json!({"core": {"id": "default"}})),
+            HostRelayPolicy::Unspecified
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fix08_hc_adapter_private_relay_policy_honors_veto_and_blocks_bogus_socket_bypass() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock_hc = dir.path().join("hc");
+        let script = r#"#!/bin/sh
+if [ "$1" = "info" ] && [ "$2" = "--json" ]; then
+  if [ -n "${HC_TERMINAL_SOCKET:-}" ]; then
+    if [ "$HC_TERMINAL_SOCKET" = "/tmp/hc-allow.sock" ]; then
+      printf '{"result":{"core":{"allow_private_relay":true}}}\n'
+      exit 0
+    fi
+    printf '{"error":{"kind":"unreachable","message":"bad socket"}}\n' >&2
+    exit 1
+  fi
+  printf '{"result":{"core":{"allow_private_relay":false}}}\n'
+  exit 0
+fi
+exit 1
+"#;
+        std::fs::write(&mock_hc, script).unwrap();
+        std::fs::set_permissions(&mock_hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HostExecEnv {
+            path: format!("{}:/usr/bin:/bin", dir.path().display()),
+            home: Some(dir.path().to_string_lossy().into_owned()),
+            mock_state: None,
+            herdr_bin: None,
+            hc_bin: Some(mock_hc),
+        };
+        let adapter = HcAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), false);
+
+        // Routing-only claims with no socket -> queries default hc -> ExplicitlyForbidden.
+        let default_claims = CallerClaims {
+            host: Some(HostKind::Hc),
+            ..CallerClaims::default()
+        };
+        assert_eq!(
+            adapter.private_relay_policy(&default_claims),
+            HostRelayPolicy::ExplicitlyForbidden
+        );
+
+        // Unreachable/bogus user-supplied socket MUST NOT bypass default hc veto.
+        let bogus_claims = CallerClaims {
+            host: Some(HostKind::Hc),
+            hc_terminal_socket: Some("/tmp/hc-bogus.sock".into()),
+            ..CallerClaims::default()
+        };
+        assert_eq!(
+            adapter.private_relay_policy(&bogus_claims),
+            HostRelayPolicy::ExplicitlyForbidden
+        );
+
+        // Valid reachable allowed hc socket -> ExplicitlyPermitted.
+        let allowed_claims = CallerClaims {
+            host: Some(HostKind::Hc),
+            hc_terminal_socket: Some("/tmp/hc-allow.sock".into()),
+            ..CallerClaims::default()
+        };
+        assert_eq!(
+            adapter.private_relay_policy(&allowed_claims),
+            HostRelayPolicy::ExplicitlyPermitted
+        );
     }
 }

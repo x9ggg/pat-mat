@@ -128,6 +128,10 @@ error_codes! {
     NoReply => ("no_reply", 14),
     EmptyReply => ("empty_reply", 14),
     Interrupted => ("interrupted", 14),
+    Cancelled => ("cancelled", 14),
+    Replaced => ("replaced", 14),
+    PendingSlotOccupied => ("pending_slot_occupied", 11),
+    CannotCancel => ("cannot_cancel", 11),
     ReadFailed => ("read_failed", 6),
     InputNotEmpty => ("input_not_empty", 6),
     InputStateUnknown => ("input_state_unknown", 6),
@@ -232,7 +236,12 @@ impl ErrorCode {
             | ErrorCode::InputNotEmpty
             | ErrorCode::InputStateUnknown => "delivery",
             ErrorCode::ReadFailed => "host",
-            ErrorCode::NoReply | ErrorCode::EmptyReply | ErrorCode::Interrupted => "result",
+            ErrorCode::NoReply
+            | ErrorCode::EmptyReply
+            | ErrorCode::Interrupted
+            | ErrorCode::Cancelled
+            | ErrorCode::Replaced => "result",
+            ErrorCode::PendingSlotOccupied | ErrorCode::CannotCancel => "queue",
             ErrorCode::WaitTimeout => "wait",
             ErrorCode::AuthDenied | ErrorCode::NotAuthorized | ErrorCode::CredentialRevoked => {
                 "auth"
@@ -292,6 +301,7 @@ impl ErrorCode {
             | ErrorCode::DaemonCapabilityUnsupported
             | ErrorCode::InputStateUnknown
             | ErrorCode::CardIncomplete
+            | ErrorCode::PendingSlotOccupied
             | ErrorCode::SelftestIncomplete => ErrorRecovery::NeedsUser,
             ErrorCode::Usage
             | ErrorCode::InvalidArgument
@@ -313,6 +323,9 @@ impl ErrorCode {
             | ErrorCode::OperationConflict
             | ErrorCode::EmptyReply
             | ErrorCode::Interrupted
+            | ErrorCode::Cancelled
+            | ErrorCode::Replaced
+            | ErrorCode::CannotCancel
             | ErrorCode::HostUnsupported
             | ErrorCode::ClientUnsupported
             | ErrorCode::CapabilityUnverified
@@ -342,6 +355,7 @@ impl ErrorCode {
                 | ErrorCode::InputNotEmpty
                 | ErrorCode::ReadFailed
                 | ErrorCode::CardIncomplete
+                | ErrorCode::PendingSlotOccupied
         )
     }
 
@@ -355,7 +369,9 @@ impl ErrorCode {
             | ErrorCode::InputStateUnknown
             | ErrorCode::LegacyUnlinked
             | ErrorCode::UnknownId
-            | ErrorCode::RequestExpired => Some(DeliveryCertainty::Failed),
+            | ErrorCode::RequestExpired
+            | ErrorCode::Cancelled
+            | ErrorCode::Replaced => Some(DeliveryCertainty::Failed),
             ErrorCode::DeliveryUnknown | ErrorCode::OperationUnknown => {
                 Some(DeliveryCertainty::Unknown)
             }
@@ -434,6 +450,18 @@ impl ErrorCode {
             }
             ErrorCode::Interrupted => Some(
                 "The managed turn was interrupted before replying; send a new ask to start the next turn.",
+            ),
+            ErrorCode::Cancelled => {
+                Some("The task was cancelled before host delivery began (confirmed not delivered).")
+            }
+            ErrorCode::Replaced => Some(
+                "The original task was replaced before host delivery began; track the replacement ID instead.",
+            ),
+            ErrorCode::PendingSlotOccupied => Some(
+                "Pass --replace (or MCP replace=true) to replace your queued message, or cancel it first with `patmat cancel <id>`.",
+            ),
+            ErrorCode::CannotCancel => Some(
+                "Delivery has already started or finished; inspect current status with `patmat result <id>` and interrupt if running.",
             ),
             ErrorCode::ReadFailed => {
                 Some("Inspect the target terminal directly or retry reading its state shortly.")
@@ -769,6 +797,50 @@ pub const PERSISTED_EVIDENCE_ALLOWED_KEYS: &[&str] = &[
     "pane_input_writes",
     "forbidden_pane_input_attempts",
     "acp_deliveries",
+    "defer_reason",
+    "queue_state",
+    "claim_state",
+    "paused_reason",
+    "target_gone_reason",
+    "replaced_by",
+    "cancel_reason",
+    "cancelled_by",
+    "revoked_client_id",
+    "batch_size",
+    "batch_index",
+    "batch_id",
+    "batch_marker",
+    // Persistent queue recovery & unknown delivery resolution metadata (Phase 3 #42; scalar only).
+    "retry_of_message_id",
+    "redispatched_message_id",
+    "resolution_state",
+    "resolution_source",
+    "auto_check_verdict",
+    "auto_check_basis",
+    "verdict",
+    "basis",
+    "original_instance_verified",
+    "input_marker_matched",
+    "input_submitted",
+    "marker_only_in_draft",
+    "turn_or_seq_advanced",
+    "codex_session_matched",
+    "codex_turn_id",
+    "reply_committed",
+    "auto_result_committed",
+    // Codex CLI rollout transcript structural match evidence (Phase 3 #43; scalar metadata only).
+    "source",
+    "session_id",
+    "turn_id",
+    "baseline_offset",
+    "matched_user_offset",
+    "end_offset",
+    "duration_ms",
+    "match_kind",
+    "outcome",
+    // Global close & parent-exit cleanup metadata (Phase 3 #38; scalar metadata only).
+    "close_reason",
+    "closed_by",
 ];
 
 /// Strict allowlist of JSON keys permitted in persisted `PatmatError` objects.

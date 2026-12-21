@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ErrorCode, PatmatError};
 use crate::screen::{
-    DIRECTORY_TRUST_STRONG_PHRASES, DIRECTORY_TRUST_WEAK_PHRASES, ScreenAssessment,
-    ScreenPromptKind, strip_ansi_to_indented_lines,
+    DIRECTORY_TRUST_STRONG_PHRASES, DIRECTORY_TRUST_WEAK_PHRASES, HOOK_PROMPT_PHRASES,
+    ScreenAssessment, ScreenPromptKind, strip_ansi_to_indented_lines,
 };
 
 /// Strict allowlist of host key names that daemon-synthesized structured dialog actions may emit
@@ -314,17 +314,7 @@ fn detect_human_only_security_phrase(combined_lower: &str) -> Option<&'static st
         return Some("directory_trust_requires_human");
     }
 
-    let hook_phrases = [
-        "pre-tool hook",
-        "post-tool hook",
-        "hook blocked",
-        "hook failed",
-        "waiting for hook",
-        "hook confirmation",
-        "approve hook",
-        "allow this hook",
-    ];
-    if hook_phrases.iter().any(|p| normalized.contains(p)) {
+    if HOOK_PROMPT_PHRASES.iter().any(|p| normalized.contains(p)) {
         return Some("hook_requires_human");
     }
 

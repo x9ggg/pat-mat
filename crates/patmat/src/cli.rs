@@ -20,22 +20,30 @@ use patmat_core::roster::{
     RosterNoMatchReport, RosterScope, RosterSearchCandidateSummary, RosterSearchEntry,
     render_who_filtered_text, render_who_lines_with_session,
 };
+use patmat_core::service::{
+    DaemonStartMode, DaemonStopReason, LoginItemState, PASSIVE_OPERATIONS, ServiceRunState,
+    WAKE_OPERATIONS, format_uptime_compact,
+};
 use patmat_proto::{
-    AnswerArgs, AnswerResult, AskArgs, AskResult, CardArgs, CardResult, ClientKind,
-    DEFAULT_STOP_TIMEOUT_SECONDS, DismissArgs, DismissResult, GetResultArgs, GetResultResult,
-    MAX_STOP_TIMEOUT_SECONDS, MAX_WAIT_SECONDS, MeArgs, MeResult, OrdinaryParams, PeekArgs,
-    PeekResult, PresetsParams, PresetsResult, ProgressProjectionInfo, ReleaseReservationArgs,
-    ReleaseReservationResult, ReplyArgs, ReplyResult, RequestRecord, SpawnArgs, SpawnResult,
-    SteerArgs, SteerResult, StopArgs, StopResult, TellArgs, TellResult, WhoArgs, WhoResult,
-    capability,
+    AnswerArgs, AnswerResult, AskArgs, AskResult, CancelTaskArgs, CancelTaskResult, CardArgs,
+    CardResult, ClientKind, DEFAULT_STOP_TIMEOUT_SECONDS, DismissArgs, DismissResult,
+    GetResultArgs, GetResultResult, MAX_STOP_TIMEOUT_SECONDS, MAX_WAIT_SECONDS, MeArgs, MeResult,
+    OrdinaryParams, PeekArgs, PeekResult, PendingSlotInfo, PresetsParams, PresetsResult,
+    ProgressProjectionInfo, ReleaseReservationArgs, ReleaseReservationResult, ReplyArgs,
+    ReplyResult, RequestRecord, SpawnArgs, SpawnResult, SteerArgs, SteerResult, StopArgs,
+    StopResult, TellArgs, TellResult, WhoArgs, WhoResult, capability,
 };
 use serde_json::{Value, json};
 
 use crate::client::{CancelToken, CancellableCall, DaemonClient, wait_for_daemon_lock_release};
-use crate::daemon;
+use crate::daemon::{self, DaemonRunOptions, reattach::ExecutionReattachRegistry};
 use crate::doctor::{DoctorOptions, run_doctor};
 use crate::mcp::{McpMode, run_stdio as run_mcp_stdio};
 use crate::paths::RuntimePaths;
+use crate::service::{
+    QueueResumeGateStore, ServiceStateStore, probe_available_hosts_readonly,
+    probe_login_autostart_readonly, read_last_daemon_error_readonly,
+};
 use crate::sys::random_16;
 
 const CARD_IPC_TIMEOUT: Duration = Duration::from_secs(15);
@@ -48,6 +56,7 @@ const STOP_IPC_HEADROOM_SECS: u64 = 15;
 const DISMISS_IPC_TIMEOUT: Duration = Duration::from_secs(20);
 const PEEK_IPC_TIMEOUT: Duration = Duration::from_secs(15);
 const ANSWER_IPC_TIMEOUT: Duration = Duration::from_secs(20);
+const CANCEL_IPC_TIMEOUT: Duration = Duration::from_secs(20);
 const RESULT_IPC_HEADROOM_SECS: u64 = 5;
 /// Q7 / MF-16: Allow the full 60s daemon graceful shutdown drain window plus teardown margin.
 const DAEMON_STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(65);
@@ -102,14 +111,16 @@ impl ResultOutputMode {
 
 static CLI_INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unix)]
 extern "C" fn handle_cli_sigint(_sig: libc::c_int) {
     CLI_INTERRUPTED.store(true, Ordering::SeqCst);
 }
 
-/// Install a `SIGINT` handler WITHOUT `SA_RESTART` so blocking IPC reads wake immediately on
+/// Install a `SIGINT` / Ctrl-C handler so blocking IPC reads wake immediately on
 /// Ctrl-C and exit with code 130 (rulings Q16, Q20).
 fn install_cli_wait_sigint() {
     CLI_INTERRUPTED.store(false, Ordering::SeqCst);
+    #[cfg(unix)]
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
         sa.sa_sigaction = handle_cli_sigint as *const () as usize;
@@ -117,6 +128,8 @@ fn install_cli_wait_sigint() {
         sa.sa_flags = 0; // Explicitly omit SA_RESTART so read() returns EINTR immediately.
         libc::sigaction(libc::SIGINT, &raw const sa, std::ptr::null_mut());
     }
+    #[cfg(windows)]
+    patmat::sys_windows::install_ctrl_c_handler(&CLI_INTERRUPTED);
 }
 
 fn cli_interrupted() -> bool {
@@ -127,7 +140,7 @@ pub fn run(args: &[String]) -> i32 {
     if args.is_empty() {
         let err = PatmatError::new(
             ErrorCode::Usage,
-            "patmat-rs requires a subcommand (me, who, find, card, ask, reply, result, tell, spawn, steer, stop, dismiss, peek, answer, presets, manage, daemon, doctor, selftest, install, uninstall, mcp, version)",
+            "patmat-rs requires a subcommand (me, who, find, card, ask, reply, result, tell, cancel, spawn, steer, stop, dismiss, peek, answer, presets, manage, daemon, doctor, selftest, install, uninstall, mcp, version)",
         )
         .normalized();
         eprintln!("{}", err.cli_text());
@@ -143,6 +156,7 @@ pub fn run(args: &[String]) -> i32 {
         "reply" => run_reply(&args[1..]),
         "result" => run_result(&args[1..]),
         "tell" => run_tell(&args[1..]),
+        "cancel" => run_cancel(&args[1..]),
         "spawn" => run_spawn(&args[1..]),
         "steer" => run_steer(&args[1..]),
         "stop" => run_stop(&args[1..]),
@@ -157,6 +171,10 @@ pub fn run(args: &[String]) -> i32 {
         "install" => crate::install::run_install_cli(&args[1..]),
         "uninstall" => crate::install::run_uninstall_cli(&args[1..]),
         "dsh-bridge" => crate::daemon::dsh::run_dsh_bridge_cli(&args[1..]),
+        #[cfg(windows)]
+        patmat::windows_auth::INTERNAL_WIN_CREDUI_SUBCOMMAND => {
+            patmat::windows_auth::run_native_credui_helper_cli()
+        }
         "mcp" => run_mcp(&args[1..]),
         "version" | "-v" | "-V" | "--version" => {
             if args.len() > 1 {
@@ -220,7 +238,7 @@ pub(crate) fn fetch_me(
 ) -> Result<MeResult, PatmatError> {
     let claims = collect_caller_claims(thread_override)?;
     let paths = RuntimePaths::resolve()?;
-    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    let mut client = DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)?;
     client.require_capability(capability::ME_READONLY, "me")?;
     let params = OrdinaryParams {
         operation_id: None,
@@ -286,7 +304,7 @@ pub(crate) fn fetch_who(
 ) -> Result<WhoResult, PatmatError> {
     let claims = collect_caller_claims(thread_override)?;
     let paths = RuntimePaths::resolve()?;
-    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    let mut client = DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)?;
     if args.has_filters() {
         client.require_capability(capability::WHO_QUERY_V1, "who query/scope filters")?;
     }
@@ -621,7 +639,8 @@ pub(crate) fn call_presets(
 ) -> Result<PresetsResult, PatmatError> {
     let caller = collect_caller_claims(thread_override).ok();
     let paths = RuntimePaths::resolve()?;
-    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    let caller_host = caller.as_ref().and_then(|c| c.host);
+    let mut client = DaemonClient::connect_or_start_ordinary(&paths, client_kind, caller_host)?;
     client.require_capability(capability::PRESETS_V1, "presets")?;
     let params = PresetsParams {
         caller,
@@ -802,7 +821,7 @@ pub(crate) fn call_spawn(
 ) -> Result<SpawnResult, PatmatError> {
     let claims = collect_caller_claims(thread_override)?;
     let paths = RuntimePaths::resolve()?;
-    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    let mut client = DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)?;
     if args.preset.is_some() {
         client.require_capability(capability::PRESETS_V1, "spawn --preset")?;
     }
@@ -844,7 +863,7 @@ pub(crate) fn call_steer(
 ) -> Result<SteerResult, PatmatError> {
     let claims = collect_caller_claims(thread_override)?;
     let paths = RuntimePaths::resolve()?;
-    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    let mut client = DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)?;
     client.require_capability(capability::STEER_V1, "steer")?;
     let op_id = format_id(IdKind::Operation, random_16());
     let params = OrdinaryParams {
@@ -864,7 +883,7 @@ pub(crate) fn call_stop(
 ) -> Result<StopResult, PatmatError> {
     let claims = collect_caller_claims(thread_override)?;
     let paths = RuntimePaths::resolve()?;
-    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    let mut client = DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)?;
     client.require_capability(capability::STOP_V1, "stop")?;
     let op_id = format_id(IdKind::Operation, random_16());
     let timeout_secs = args
@@ -889,7 +908,7 @@ pub(crate) fn call_release_reservation(
 ) -> Result<ReleaseReservationResult, PatmatError> {
     let claims = collect_caller_claims(thread_override)?;
     let paths = RuntimePaths::resolve()?;
-    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    let mut client = DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)?;
     client.require_capability(
         capability::SPAWN_RESERVATIONS_V1,
         "dismiss --reservation (manual orphan cleanup)",
@@ -929,7 +948,7 @@ pub(crate) fn call_dismiss(
 ) -> Result<DismissResult, PatmatError> {
     let claims = collect_caller_claims(thread_override)?;
     let paths = RuntimePaths::resolve()?;
-    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    let mut client = DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)?;
     let op_id = format_id(IdKind::Operation, random_16());
     let params = OrdinaryParams {
         operation_id: Some(op_id.clone()),
@@ -1162,7 +1181,11 @@ fn parse_cli_spawn(
 
 fn read_optional_spawn_stdin() -> Result<Option<String>, PatmatError> {
     // TTY defaults to start-only: never block waiting on interactive terminal stdin (#27 AC2).
-    if unsafe { libc::isatty(libc::STDIN_FILENO) == 1 } {
+    #[cfg(unix)]
+    let is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) == 1 };
+    #[cfg(windows)]
+    let is_tty = patmat::sys_windows::stdin_is_console_tty();
+    if is_tty {
         return Ok(None);
     }
     let mut raw_bytes = Vec::new();
@@ -1289,13 +1312,14 @@ fn run_spawn(args: &[String]) -> i32 {
             return err.exit_code;
         }
     };
-    let mut client = match DaemonClient::connect_or_start(&paths, ClientKind::Cli) {
-        Ok(c) => c,
-        Err(err) => {
-            print_daemon_err(&err, mode.is_json());
-            return err.exit_code;
-        }
-    };
+    let mut client =
+        match DaemonClient::connect_or_start_ordinary(&paths, ClientKind::Cli, claims.host) {
+            Ok(c) => c,
+            Err(err) => {
+                print_daemon_err(&err, mode.is_json());
+                return err.exit_code;
+            }
+        };
     if spec.preset.is_some() {
         if let Err(err) = client.require_capability(capability::PRESETS_V1, "spawn --preset") {
             print_daemon_err(&err, mode.is_json());
@@ -1989,7 +2013,7 @@ pub(crate) fn call_peek(
     validate_peek_lines(args.lines)?;
     let claims = collect_caller_claims(thread_override)?;
     let paths = RuntimePaths::resolve()?;
-    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    let mut client = DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)?;
     client.require_capability(capability::PEEK_AND_PROGRESS_V1, "peek")?;
     let params = OrdinaryParams {
         operation_id: None,
@@ -2145,7 +2169,7 @@ pub(crate) fn call_answer(
     };
     let claims = collect_caller_claims(thread_override)?;
     let paths = RuntimePaths::resolve()?;
-    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    let mut client = DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)?;
     client.require_capability(capability::MANAGED_ANSWER_V1, "answer")?;
     let op_id = format_id(IdKind::Operation, random_16());
     let params = OrdinaryParams {
@@ -2372,7 +2396,7 @@ pub(crate) fn call_card(
     }
     let claims = collect_caller_claims(thread_override)?;
     let paths = RuntimePaths::resolve()?;
-    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    let mut client = DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)?;
     if args.uses_long_term_card() {
         let feature = if args.remember {
             "card --remember"
@@ -2392,14 +2416,25 @@ pub(crate) fn call_card(
         .map_err(|e| attach_uncertain_op_id(e, &op_id))
 }
 
-pub(crate) fn call_ask(
+fn extract_pending_slot_info(data: Option<Value>) -> Option<PendingSlotInfo> {
+    let raw = data?.get("pending_item")?.clone();
+    serde_json::from_value::<PendingSlotInfo>(raw).ok()
+}
+
+pub(crate) fn call_ask_rich(
     client_kind: ClientKind,
     thread_override: Option<String>,
     args: AskArgs,
-) -> Result<AskResult, PatmatError> {
-    let claims = collect_caller_claims(thread_override)?;
-    let paths = RuntimePaths::resolve()?;
-    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+) -> Result<AskResult, Box<(PatmatError, Option<PendingSlotInfo>)>> {
+    let claims = collect_caller_claims(thread_override).map_err(|e| Box::new((e, None)))?;
+    let paths = RuntimePaths::resolve().map_err(|e| Box::new((e, None)))?;
+    let mut client = DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)
+        .map_err(|e| Box::new((e, None)))?;
+    if args.requires_queue_control_cap() {
+        client
+            .require_capability(capability::QUEUE_CONTROL_V1, "ask --replace")
+            .map_err(|e| Box::new((e, None)))?;
+    }
     let op_id = format_id(IdKind::Operation, random_16());
     let params = OrdinaryParams {
         operation_id: Some(op_id.clone()),
@@ -2407,8 +2442,40 @@ pub(crate) fn call_ask(
         args,
     };
     client
-        .call_with_timeout("ask", &params, ASK_IPC_TIMEOUT)
-        .map_err(|e| attach_uncertain_op_id(e, &op_id))
+        .call_with_timeout_rich("ask", &params, ASK_IPC_TIMEOUT)
+        .map_err(|boxed| {
+            let (e, data) = *boxed;
+            Box::new((
+                attach_uncertain_op_id(e, &op_id),
+                extract_pending_slot_info(data),
+            ))
+        })
+}
+
+#[allow(dead_code)]
+pub(crate) fn call_ask(
+    client_kind: ClientKind,
+    thread_override: Option<String>,
+    args: AskArgs,
+) -> Result<AskResult, PatmatError> {
+    call_ask_rich(client_kind, thread_override, args).map_err(|boxed| boxed.0)
+}
+
+pub(crate) fn call_cancel_task(
+    client_kind: ClientKind,
+    thread_override: Option<String>,
+    args: CancelTaskArgs,
+) -> Result<CancelTaskResult, PatmatError> {
+    let claims = collect_caller_claims(thread_override)?;
+    let paths = RuntimePaths::resolve()?;
+    let mut client = DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)?;
+    client.require_capability(capability::QUEUE_CONTROL_V1, "cancel")?;
+    let params = OrdinaryParams {
+        operation_id: None,
+        caller: claims,
+        args,
+    };
+    client.call_with_timeout("cancel_task", &params, CANCEL_IPC_TIMEOUT)
 }
 
 pub(crate) fn call_reply(
@@ -2418,7 +2485,7 @@ pub(crate) fn call_reply(
 ) -> Result<ReplyResult, PatmatError> {
     let claims = collect_caller_claims(thread_override)?;
     let paths = RuntimePaths::resolve()?;
-    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    let mut client = DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)?;
     let op_id = format_id(IdKind::Operation, random_16());
     let params = OrdinaryParams {
         operation_id: Some(op_id.clone()),
@@ -2445,7 +2512,8 @@ pub(crate) fn call_get_result(
         Ok(p) => p,
         Err(e) => return CancellableCall::Err(e),
     };
-    let mut client = match DaemonClient::connect_or_start(&paths, client_kind) {
+    let mut client = match DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)
+    {
         Ok(c) => c,
         Err(e) => return CancellableCall::Err(e),
     };
@@ -2596,7 +2664,11 @@ pub(crate) fn parse_wait_seconds_str(flag: &str, raw: &str) -> Result<u64, Patma
 }
 
 fn read_cli_stdin_body(cmd: &str) -> Result<String, PatmatError> {
-    if unsafe { libc::isatty(libc::STDIN_FILENO) == 1 } {
+    #[cfg(unix)]
+    let is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) == 1 };
+    #[cfg(windows)]
+    let is_tty = patmat::sys_windows::stdin_is_console_tty();
+    if is_tty {
         return Err(PatmatError::new(
             ErrorCode::Usage,
             format!(
@@ -2619,6 +2691,8 @@ fn run_ask(args: &[String]) -> i32 {
     let mut target: Option<String> = None;
     let mut subject: Option<String> = None;
     let mut wait_seconds: Option<u64> = None;
+    let mut replace = false;
+    let mut replace_id: Option<String> = None;
     let mut after_sep = false;
     let mut i = 0;
     while i < args.len() {
@@ -2641,6 +2715,28 @@ fn run_ask(args: &[String]) -> i32 {
                 "--body-only" => {
                     body_only = true;
                     i += 1;
+                    continue;
+                }
+                "--replace" => {
+                    replace = true;
+                    i += 1;
+                    continue;
+                }
+                "--replace-id" => {
+                    if i + 1 >= args.len() || args[i + 1].is_empty() {
+                        let err = PatmatError::new(ErrorCode::Usage, "--replace-id needs a value");
+                        print_daemon_err(&err, want_json);
+                        return err.exit_code;
+                    }
+                    if replace_id.is_some() {
+                        let err =
+                            PatmatError::new(ErrorCode::Usage, "ask: duplicate --replace-id flag");
+                        print_daemon_err(&err, want_json);
+                        return err.exit_code;
+                    }
+                    replace = true;
+                    replace_id = Some(args[i + 1].clone());
+                    i += 2;
                     continue;
                 }
                 "-s" | "--subject" => {
@@ -2744,10 +2840,36 @@ fn run_ask(args: &[String]) -> i32 {
         }
     };
 
-    let ask_res = match call_ask(ClientKind::Cli, None, AskArgs { to, subject, body }) {
+    let ask_res = match call_ask_rich(
+        ClientKind::Cli,
+        None,
+        AskArgs {
+            to,
+            subject,
+            body,
+            replace,
+            replace_id,
+        },
+    ) {
         Ok(res) => res,
-        Err(err) => {
+        Err(boxed) => {
+            let (err, pending_item) = *boxed;
             let err = err.normalized();
+            if let Some(pending) = pending_item {
+                if mode.is_json() {
+                    let doc = json!({
+                        "ok": false,
+                        "data": { "existing": pending },
+                        "error": err,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                    eprintln!("{}", err.cli_text());
+                } else {
+                    eprintln!("{}", pending.render_text());
+                    eprintln!("{}", err.cli_text());
+                }
+                return err.exit_code;
+            }
             // Phase 2 #27 AC2: for managed sub-agent turns (`turn.is_some()`), when `--wait > 0`
             // hits `delivery_unknown` (e.g. `agent_prompt_stalled`), DO NOT resend and DO NOT
             // abort early — continue into `get_result --wait` to observe any late explicit reply!
@@ -2814,7 +2936,13 @@ fn run_ask(args: &[String]) -> i32 {
 
     if wait_secs == 0 {
         if mode.is_json() {
-            let doc = json!({ "ok": true, "data": ask_res.record, "warnings": ask_res.warnings });
+            let mut data_val = serde_json::to_value(&ask_res.record).unwrap_or(Value::Null);
+            if let Some(ref old_id) = ask_res.replaced_id {
+                if let Some(obj) = data_val.as_object_mut() {
+                    obj.insert("replaced_id".to_string(), Value::String(old_id.clone()));
+                }
+            }
+            let doc = json!({ "ok": true, "data": data_val, "warnings": ask_res.warnings });
             println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
         } else {
             println!("{}", ask_res.cli_line());
@@ -3146,50 +3274,63 @@ pub(crate) fn resolve_body_only_result(
     if let Some(err) = &res.error {
         return Err(err.clone().normalized());
     }
-    let Some(reply) = res.record.reply.as_ref() else {
-        let mut err = PatmatError::new(
-            ErrorCode::NoReply,
-            format!(
-                "Request {} has no reply yet (answer={}).",
-                res.record.id, res.record.answer
-            ),
-        )
-        .with_stage("wait")
-        .with_host(res.record.to.host.as_str())
-        .with_target(&res.record.to.address)
-        .with_request_id(&res.record.id)
-        .with_operation_id(&res.record.operation_id);
-        if res.record.answer == "expired" {
-            err = err
-                .with_recovery(ErrorRecovery::Terminal)
-                .with_retry_safe(false)
-                .with_next_step(
-                    "The request expired before a reply was saved; send a new ask if still needed.",
-                );
+    if let Some(reply) = res.record.reply.as_ref() {
+        if reply.body.trim().is_empty() {
+            return Err(PatmatError::new(
+                ErrorCode::EmptyReply,
+                format!("Request {} received an empty reply body.", res.record.id),
+            )
+            .with_stage("result")
+            .with_host(res.record.to.host.as_str())
+            .with_target(&res.record.to.address)
+            .with_request_id(&res.record.id)
+            .with_operation_id(&res.record.operation_id)
+            .normalized());
         }
-        return Err(err.normalized());
-    };
-    if reply.body.trim().is_empty() {
-        return Err(PatmatError::new(
-            ErrorCode::EmptyReply,
-            format!("Request {} received an empty reply body.", res.record.id),
-        )
-        .with_stage("result")
-        .with_host(res.record.to.host.as_str())
-        .with_target(&res.record.to.address)
-        .with_request_id(&res.record.id)
-        .with_operation_id(&res.record.operation_id)
-        .normalized());
+        let notice = if reply.kind == "refusal" {
+            Some(format!(
+                "patmat: notice: request {} received a refusal reply.",
+                res.record.id
+            ))
+        } else {
+            None
+        };
+        return Ok((reply.body.as_str(), notice));
     }
-    let notice = if reply.kind == "refusal" {
-        Some(format!(
-            "patmat: notice: request {} received a refusal reply.",
-            res.record.id
-        ))
-    } else {
-        None
-    };
-    Ok((reply.body.as_str(), notice))
+    if let Some(auto) = res.record.auto_result.as_ref() {
+        if matches!(auto.kind.as_str(), "final_answer" | "clarification") {
+            if let Some(body) = auto.body.as_deref().filter(|b| !b.trim().is_empty()) {
+                let notice = (auto.kind == "clarification").then(|| {
+                    format!(
+                        "patmat: notice: request {} returned a clarification prompt.",
+                        res.record.id
+                    )
+                });
+                return Ok((body, notice));
+            }
+        }
+    }
+    let mut err = PatmatError::new(
+        ErrorCode::NoReply,
+        format!(
+            "Request {} has no reply yet (answer={}).",
+            res.record.id, res.record.answer
+        ),
+    )
+    .with_stage("wait")
+    .with_host(res.record.to.host.as_str())
+    .with_target(&res.record.to.address)
+    .with_request_id(&res.record.id)
+    .with_operation_id(&res.record.operation_id);
+    if res.record.answer == "expired" {
+        err = err
+            .with_recovery(ErrorRecovery::Terminal)
+            .with_retry_safe(false)
+            .with_next_step(
+                "The request expired before a reply was saved; send a new ask if still needed.",
+            );
+    }
+    Err(err.normalized())
 }
 
 pub(crate) fn emit_cli_get_result(res: &GetResultResult, mode: ResultOutputMode) -> i32 {
@@ -3450,14 +3591,20 @@ fn run_reply(args: &[String]) -> i32 {
     }
 }
 
-pub(crate) fn call_tell(
+pub(crate) fn call_tell_rich(
     client_kind: ClientKind,
     thread_override: Option<String>,
     args: TellArgs,
-) -> Result<TellResult, PatmatError> {
-    let claims = collect_caller_claims(thread_override)?;
-    let paths = RuntimePaths::resolve()?;
-    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+) -> Result<TellResult, Box<(PatmatError, Option<PendingSlotInfo>)>> {
+    let claims = collect_caller_claims(thread_override).map_err(|e| Box::new((e, None)))?;
+    let paths = RuntimePaths::resolve().map_err(|e| Box::new((e, None)))?;
+    let mut client = DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)
+        .map_err(|e| Box::new((e, None)))?;
+    if args.requires_queue_control_cap() {
+        client
+            .require_capability(capability::QUEUE_CONTROL_V1, "tell --replace")
+            .map_err(|e| Box::new((e, None)))?;
+    }
     let op_id = format_id(IdKind::Operation, random_16());
     let params = OrdinaryParams {
         operation_id: Some(op_id.clone()),
@@ -3465,8 +3612,23 @@ pub(crate) fn call_tell(
         args,
     };
     client
-        .call_with_timeout("tell", &params, TELL_IPC_TIMEOUT)
-        .map_err(|e| attach_uncertain_op_id(e, &op_id))
+        .call_with_timeout_rich("tell", &params, TELL_IPC_TIMEOUT)
+        .map_err(|boxed| {
+            let (e, data) = *boxed;
+            Box::new((
+                attach_uncertain_op_id(e, &op_id),
+                extract_pending_slot_info(data),
+            ))
+        })
+}
+
+#[allow(dead_code)]
+pub(crate) fn call_tell(
+    client_kind: ClientKind,
+    thread_override: Option<String>,
+    args: TellArgs,
+) -> Result<TellResult, PatmatError> {
+    call_tell_rich(client_kind, thread_override, args).map_err(|boxed| boxed.0)
 }
 
 /// If an IPC transport failure occurred after a mutation may already have been sent to the daemon,
@@ -3606,13 +3768,17 @@ fn run_card(args: &[String]) -> i32 {
 fn run_tell(args: &[String]) -> i32 {
     let want_json = want_json_flag(args);
     let mut as_json = false;
+    let mut replace = false;
+    let mut replace_id: Option<String> = None;
     let mut target: Option<String> = None;
     let mut after_sep = false;
-    for arg in args {
+    let mut i = 0;
+    while i < args.len() {
         if !after_sep {
-            match arg.as_str() {
+            match args[i].as_str() {
                 "--" => {
                     after_sep = true;
+                    i += 1;
                     continue;
                 }
                 "-h" | "--help" => {
@@ -3621,6 +3787,29 @@ fn run_tell(args: &[String]) -> i32 {
                 }
                 "--json" => {
                     as_json = true;
+                    i += 1;
+                    continue;
+                }
+                "--replace" => {
+                    replace = true;
+                    i += 1;
+                    continue;
+                }
+                "--replace-id" => {
+                    if i + 1 >= args.len() || args[i + 1].is_empty() {
+                        let err = PatmatError::new(ErrorCode::Usage, "--replace-id needs a value");
+                        print_daemon_err(&err, want_json);
+                        return err.exit_code;
+                    }
+                    if replace_id.is_some() {
+                        let err =
+                            PatmatError::new(ErrorCode::Usage, "tell: duplicate --replace-id flag");
+                        print_daemon_err(&err, want_json);
+                        return err.exit_code;
+                    }
+                    replace = true;
+                    replace_id = Some(args[i + 1].clone());
+                    i += 2;
                     continue;
                 }
                 other if other.starts_with('-') => {
@@ -3638,17 +3827,18 @@ fn run_tell(args: &[String]) -> i32 {
         if target.is_some() {
             let err = PatmatError::new(
                 ErrorCode::Usage,
-                "usage: patmat tell <target> [--json] <<'EOF' ...",
+                "usage: patmat tell <target> [--replace] [--replace-id ID] [--json] <<'EOF' ...",
             );
             print_daemon_err(&err, want_json);
             return err.exit_code;
         }
-        target = Some(arg.to_string());
+        target = Some(args[i].clone());
+        i += 1;
     }
     let Some(to) = target else {
         let err = PatmatError::new(
             ErrorCode::Usage,
-            "usage: patmat tell <target> [--json] <<'EOF' ...",
+            "usage: patmat tell <target> [--replace] [--replace-id ID] [--json] <<'EOF' ...",
         );
         print_daemon_err(&err, want_json);
         return err.exit_code;
@@ -3662,7 +3852,16 @@ fn run_tell(args: &[String]) -> i32 {
         }
     };
 
-    match call_tell(ClientKind::Cli, None, TellArgs { to, body }) {
+    match call_tell_rich(
+        ClientKind::Cli,
+        None,
+        TellArgs {
+            to,
+            body,
+            replace,
+            replace_id,
+        },
+    ) {
         Ok(res) => {
             if as_json {
                 let doc = json!({ "ok": true, "data": res, "warnings": res.warnings });
@@ -3672,6 +3871,142 @@ fn run_tell(args: &[String]) -> i32 {
                 for w in &res.warnings {
                     eprintln!("patmat: warning: {w}");
                 }
+            }
+            0
+        }
+        Err(boxed) => {
+            let (err, pending_item) = *boxed;
+            let err = err.normalized();
+            if let Some(pending) = pending_item {
+                if as_json {
+                    let doc = json!({
+                        "ok": false,
+                        "data": { "existing": pending },
+                        "error": err,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                    eprintln!("{}", err.cli_text());
+                } else {
+                    eprintln!("{}", pending.render_text());
+                    eprintln!("{}", err.cli_text());
+                }
+                return err.exit_code;
+            }
+            print_daemon_err(&err, as_json);
+            err.exit_code
+        }
+    }
+}
+
+fn run_cancel(args: &[String]) -> i32 {
+    let want_json = want_json_flag(args);
+    let mut as_json = false;
+    let mut id: Option<String> = None;
+    let mut operation_id: Option<String> = None;
+    let mut after_sep = false;
+    let mut i = 0;
+    while i < args.len() {
+        if !after_sep {
+            match args[i].as_str() {
+                "--" => {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    print_subcommand_help("cancel");
+                    return 0;
+                }
+                "--json" => {
+                    as_json = true;
+                    i += 1;
+                    continue;
+                }
+                "--operation" => {
+                    if i + 1 >= args.len() || args[i + 1].is_empty() {
+                        let err = PatmatError::new(ErrorCode::Usage, "--operation needs a value");
+                        print_daemon_err(&err, want_json);
+                        return err.exit_code;
+                    }
+                    if operation_id.is_some() {
+                        let err = PatmatError::new(
+                            ErrorCode::Usage,
+                            "cancel: duplicate --operation flag",
+                        );
+                        print_daemon_err(&err, want_json);
+                        return err.exit_code;
+                    }
+                    operation_id = Some(args[i + 1].clone());
+                    i += 2;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    let err = PatmatError::new(
+                        ErrorCode::Usage,
+                        format!("cancel: unknown argument {other}"),
+                    )
+                    .with_next_step("Run `patmat cancel --help` for usage.");
+                    print_daemon_err(&err, want_json);
+                    return err.exit_code;
+                }
+                _ => {}
+            }
+        }
+        if id.is_some() {
+            let err = PatmatError::new(
+                ErrorCode::Usage,
+                "usage: patmat cancel <id> [--json] | patmat cancel --operation <op_id> [--json]",
+            );
+            print_daemon_err(&err, want_json);
+            return err.exit_code;
+        }
+        id = Some(args[i].clone());
+        i += 1;
+    }
+
+    match (id.as_deref(), operation_id.as_deref()) {
+        (Some(req_id), None) => {
+            if let Err(err) = validate_opaque_id(req_id) {
+                print_daemon_err(&err, as_json);
+                return err.exit_code;
+            }
+        }
+        (None, Some(op_id)) => {
+            if !is_id(IdKind::Operation, op_id) {
+                let err = PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("cancel: invalid operation_id {op_id}"),
+                )
+                .with_stage("input");
+                print_daemon_err(&err, as_json);
+                return err.exit_code;
+            }
+        }
+        (Some(_), Some(_)) => {
+            let err = PatmatError::new(
+                ErrorCode::Usage,
+                "cancel: specify either <id> or --operation <op_id>, not both",
+            );
+            print_daemon_err(&err, as_json);
+            return err.exit_code;
+        }
+        (None, None) => {
+            let err = PatmatError::new(
+                ErrorCode::Usage,
+                "usage: patmat cancel <id> [--json] | patmat cancel --operation <op_id> [--json]",
+            );
+            print_daemon_err(&err, as_json);
+            return err.exit_code;
+        }
+    }
+
+    match call_cancel_task(ClientKind::Cli, None, CancelTaskArgs { id, operation_id }) {
+        Ok(res) => {
+            if as_json {
+                let doc = json!({ "ok": true, "data": res, "warnings": [] });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            } else {
+                println!("{}", res.cli_line());
             }
             0
         }
@@ -3686,7 +4021,7 @@ fn run_daemon(args: &[String]) -> i32 {
     if args.is_empty() {
         let err = PatmatError::new(
             ErrorCode::Usage,
-            "usage: patmat daemon <run|status [--json]|stop|restart>",
+            "usage: patmat daemon <start [--json]|stop [--json]|restart [--json]|status [--json]|run>",
         );
         eprintln!("{}", err.cli_text());
         return err.exit_code;
@@ -3697,18 +4032,56 @@ fn run_daemon(args: &[String]) -> i32 {
             print_subcommand_help("daemon");
             0
         }
+        "start" => run_daemon_start(&args[1..]),
         "run" => {
+            let mut opts = DaemonRunOptions::default();
             let mut after_sep = false;
-            for a in &args[1..] {
+            let mut i = 1usize;
+            while i < args.len() {
+                let a = &args[i];
                 if !after_sep {
                     match a.as_str() {
                         "--" => {
                             after_sep = true;
+                            i += 1;
                             continue;
                         }
                         "-h" | "--help" => {
                             print_subcommand_help("daemon run");
                             return 0;
+                        }
+                        "--login-autostart" => {
+                            opts.start_mode = DaemonStartMode::LoginAutostart;
+                            i += 1;
+                            continue;
+                        }
+                        "--service-restart" => {
+                            opts.service_restart = true;
+                            i += 1;
+                            continue;
+                        }
+                        "--start-mode" => {
+                            let Some(val) = args.get(i + 1) else {
+                                let err = PatmatError::new(
+                                    ErrorCode::Usage,
+                                    "daemon run: --start-mode requires a value",
+                                )
+                                .normalized();
+                                eprintln!("{}", err.cli_text());
+                                return err.exit_code;
+                            };
+                            let Some(mode) = DaemonStartMode::parse(val) else {
+                                let err = PatmatError::new(
+                                    ErrorCode::Usage,
+                                    format!("daemon run: invalid --start-mode '{val}'"),
+                                )
+                                .normalized();
+                                eprintln!("{}", err.cli_text());
+                                return err.exit_code;
+                            };
+                            opts.start_mode = mode;
+                            i += 2;
+                            continue;
                         }
                         _ => {}
                     }
@@ -3721,7 +4094,7 @@ fn run_daemon(args: &[String]) -> i32 {
                 eprintln!("{}", err.cli_text());
                 return err.exit_code;
             }
-            match daemon::run_foreground() {
+            match daemon::run_foreground_with_options(opts) {
                 Ok(()) => 0,
                 Err(err) => {
                     eprintln!("{}", err.cli_text());
@@ -3732,13 +4105,96 @@ fn run_daemon(args: &[String]) -> i32 {
         "status" => run_daemon_status(&args[1..]),
         "stop" => run_daemon_stop(&args[1..]),
         "restart" => run_daemon_restart(&args[1..]),
+        "resume-queue" => run_daemon_resume_queue(&args[1..]),
         other => {
             let err = PatmatError::new(
                 ErrorCode::Usage,
-                format!("daemon: unknown subcommand {other} (expected run, status, stop, restart)"),
+                format!(
+                    "daemon: unknown subcommand {other} (expected start, stop, restart, status, resume-queue, run)"
+                ),
             )
             .with_next_step("Run `patmat daemon --help` for usage.");
             eprintln!("{}", err.cli_text());
+            err.exit_code
+        }
+    }
+}
+
+fn run_daemon_start(args: &[String]) -> i32 {
+    let want_json = want_json_flag(args);
+    let mut as_json = false;
+    let mut after_sep = false;
+    for a in args {
+        if !after_sep {
+            match a.as_str() {
+                "--" => {
+                    after_sep = true;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    print_subcommand_help("daemon start");
+                    return 0;
+                }
+                "--json" => {
+                    as_json = true;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            format!("daemon start: unexpected argument {a}"),
+        );
+        print_daemon_err(&err, want_json);
+        return err.exit_code;
+    }
+
+    let paths = match RuntimePaths::resolve() {
+        Ok(p) => p,
+        Err(err) => {
+            print_daemon_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+
+    match DaemonClient::start_explicit(&paths, ClientKind::Cli) {
+        Ok((mut client, already_running)) => {
+            let status = client.daemon_status().ok();
+            let h = client.hello();
+            if as_json {
+                let doc = json!({
+                    "ok": true,
+                    "data": {
+                        "started": !already_running,
+                        "already_running": already_running,
+                        "daemon_id": h.daemon_id,
+                        "pid": h.pid,
+                        "daemon_version": h.daemon_version,
+                        "proto": h.proto,
+                        "schema_version": h.schema_version,
+                        "generation": status.as_ref().and_then(|s| s.generation),
+                        "start_mode": status.as_ref().and_then(|s| s.start_mode),
+                        "socket": paths.socket_path.to_string_lossy(),
+                    },
+                    "warnings": [],
+                });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            } else if already_running {
+                println!(
+                    "patmat daemon already running: id={} pid={} version={}",
+                    h.daemon_id, h.pid, h.daemon_version
+                );
+            } else {
+                println!(
+                    "Started patmat daemon: id={} pid={} version={}",
+                    h.daemon_id, h.pid, h.daemon_version
+                );
+            }
+            0
+        }
+        Err(err) => {
+            print_daemon_err(&err, as_json);
             err.exit_code
         }
     }
@@ -3782,25 +4238,292 @@ fn run_daemon_status(args: &[String]) -> i32 {
         }
     };
 
-    // `status` never auto-starts (rulings Q7).
+    let login_item = probe_login_autostart_readonly(&paths);
+    let path_env = std::env::var("PATH").unwrap_or_default();
+    let home = std::env::var("HOME").ok();
+
+    // `status` never auto-starts and never creates directories/locks (rulings Q7, Issue #47 AC2).
     let mut client = match DaemonClient::connect_existing(&paths, ClientKind::Doctor) {
         Ok(c) => c,
         Err(err) => {
-            print_daemon_err(&err, as_json);
+            // Preserve strict exit 9 (unsafe perms) and exit 4 (symlink/non-dir) without masking.
+            if err.code != ErrorCode::DaemonUnavailable
+                || err.message.contains("symlink")
+                || err.message.contains("not a directory")
+            {
+                print_daemon_err(&err, as_json);
+                return err.exit_code;
+            }
+            let state_rec = ServiceStateStore::load_readonly(&paths).ok().flatten();
+            let last_error = read_last_daemon_error_readonly(&paths, state_rec.as_ref());
+            let gate_state = QueueGateDiskState::load_readonly(&paths.state_dir, paths.uid);
+            let queue_paused = gate_state.is_paused();
+            let preserved_handles = ExecutionReattachRegistry::count_surviving_readonly(&paths);
+            let hosts =
+                probe_available_hosts_readonly(&path_env, home.as_deref(), !paths.test_mode);
+
+            let paused_by_manual_stop = state_rec.as_ref().is_some_and(|r| r.paused_by_manual_stop);
+            let process_state = if paused_by_manual_stop {
+                "paused_by_manual_stop"
+            } else if state_rec
+                .as_ref()
+                .is_some_and(|r| r.state == ServiceRunState::Running)
+            {
+                "crashed"
+            } else {
+                "stopped"
+            };
+
+            let mut repair_guidance: Vec<String> = Vec::new();
+            if paused_by_manual_stop {
+                repair_guidance.push(
+                    "Scheduling is paused after manual `patmat daemon stop` (service manager will not auto-relaunch). Run `patmat daemon start` or any active `patmat` command to resume."
+                        .to_string(),
+                );
+            } else if process_state == "crashed" {
+                repair_guidance.push(
+                    "Previous daemon exited uncleanly. Run `patmat doctor --no-start` to inspect logs, then `patmat daemon start`."
+                        .to_string(),
+                );
+            } else {
+                repair_guidance.push(
+                    "Daemon is stopped. Run `patmat daemon start` (or any active `patmat` command) to start it."
+                        .to_string(),
+                );
+            }
+            if login_item.state == LoginItemState::Degraded {
+                if let Some(step) = &login_item.next_step {
+                    repair_guidance.push(step.clone());
+                }
+            }
+            if let Some(reason) = gate_state.load_error() {
+                repair_guidance.push(queue_gate_load_failed_remediation(&paths.state_dir, reason));
+            } else if queue_paused {
+                repair_guidance.push(
+                    "Old queued work is paused pending explicit user confirmation after uninstall/reinstall. Inspect with `patmat daemon resume-queue --dry-run`, then confirm with `patmat daemon resume-queue --confirm` (delivery_unknown items still require `patmat manage resolve-delivery`)."
+                        .to_string(),
+                );
+            }
+            if let Some(ref le) = last_error {
+                if let Some(ref step) = le.next_step {
+                    if !repair_guidance.contains(step) {
+                        repair_guidance.push(step.clone());
+                    }
+                }
+            }
+
+            let err = err.normalized();
+            if as_json {
+                let doc = json!({
+                    "ok": false,
+                    "error": err,
+                    "data": {
+                        "state": process_state,
+                        "running": false,
+                        "paused_by_manual_stop": paused_by_manual_stop,
+                        "last_daemon_id": state_rec.as_ref().and_then(|r| r.daemon_id.clone()),
+                        "last_pid": state_rec.as_ref().and_then(|r| r.pid),
+                        "generation": state_rec.as_ref().map(|r| r.generation),
+                        "last_start_mode": state_rec.as_ref().and_then(|r| r.start_mode),
+                        "last_stop_reason": state_rec.as_ref().and_then(|r| r.stop_reason),
+                        "stopped_at_ms": state_rec.as_ref().and_then(|r| r.stopped_at_ms),
+                        "client_version": VERSION,
+                        "daemon_version": state_rec.as_ref().and_then(|r| r.version.clone()),
+                        "uptime_ms": Value::Null,
+                        "socket": paths.socket_path.to_string_lossy(),
+                        "state_dir": paths.state_dir.to_string_lossy(),
+                        "test_mode": paths.test_mode,
+                        "login_item": login_item,
+                        "available_hosts": hosts,
+                        "last_error": last_error,
+                        "queue_paused_pending_confirm": queue_paused,
+                        "queue_resume_gate_state": gate_state.as_str(),
+                        "queue_resume_gate_error": gate_state.load_error(),
+                        "preserved_exec_handles": preserved_handles,
+                        "wake_operations": WAKE_OPERATIONS,
+                        "passive_operations": PASSIVE_OPERATIONS,
+                        "repair_guidance": repair_guidance,
+                    },
+                });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            } else {
+                println!(
+                    "patmat daemon {}: version={} (client={}) uptime=n/a socket={}",
+                    process_state,
+                    state_rec
+                        .as_ref()
+                        .and_then(|r| r.version.as_deref())
+                        .unwrap_or("unknown"),
+                    VERSION,
+                    paths.socket_path.display()
+                );
+                println!(
+                    "  login item: {} ({}) — {}",
+                    login_item.state.as_str(),
+                    login_item.manager.as_str(),
+                    login_item.summary
+                );
+                let hosts_txt: Vec<String> = hosts
+                    .iter()
+                    .map(|h| {
+                        format!(
+                            "{}={}",
+                            h.host,
+                            if h.installed {
+                                "installed"
+                            } else {
+                                "not_installed"
+                            }
+                        )
+                    })
+                    .collect();
+                println!("  hosts (passive): {}", hosts_txt.join(", "));
+                if preserved_handles > 0 {
+                    println!("  preserved execution handles: {preserved_handles}");
+                }
+                if let Some(reason) = gate_state.load_error() {
+                    println!(
+                        "  queue resume gate: paused (fail-closed; queue-resume-gate.json failed to load: {reason})"
+                    );
+                } else if queue_paused {
+                    println!("  queue resume gate: paused (awaiting explicit user confirmation)");
+                }
+                if let Some(ref le) = last_error {
+                    println!("  last error: {} — {}", le.code, le.summary);
+                } else {
+                    println!("  last error: none");
+                }
+                println!("  wake operations: {}", WAKE_OPERATIONS.join(", "));
+                for step in &repair_guidance {
+                    println!("  next: {step}");
+                }
+            }
+            eprintln!("{}", err.cli_text());
             return err.exit_code;
         }
     };
 
     match client.daemon_status() {
         Ok(st) => {
+            let hosts = if st.available_hosts.is_empty() {
+                probe_available_hosts_readonly(&path_env, home.as_deref(), !paths.test_mode)
+            } else {
+                st.available_hosts.clone()
+            };
+            let last_error = st
+                .last_error
+                .clone()
+                .or_else(|| read_last_daemon_error_readonly(&paths, None));
+            let mut repair_guidance: Vec<String> = Vec::new();
+            if login_item.state == LoginItemState::Degraded {
+                if let Some(step) = &login_item.next_step {
+                    repair_guidance.push(step.clone());
+                }
+            }
+            // Passive read-only disk diagnosis so a corrupted gate surfaces its concrete error and
+            // remediation even while the daemon runs fail-closed.
+            let gate_state = QueueGateDiskState::load_readonly(&paths.state_dir, paths.uid);
+            if let Some(reason) = gate_state.load_error() {
+                repair_guidance.push(queue_gate_load_failed_remediation(&paths.state_dir, reason));
+            } else if st.queue_paused_pending_confirm == Some(true) {
+                repair_guidance.push(
+                    "Old queued work is paused pending explicit user confirmation after uninstall/reinstall. Inspect with `patmat daemon resume-queue --dry-run`, then confirm with `patmat daemon resume-queue --confirm` (delivery_unknown items still require `patmat manage resolve-delivery`)."
+                        .to_string(),
+                );
+            }
+            if let Some(ref le) = last_error {
+                if let Some(ref step) = le.next_step {
+                    if !repair_guidance.contains(step) {
+                        repair_guidance.push(step.clone());
+                    }
+                }
+            }
+
             if as_json {
-                let doc = json!({ "ok": true, "data": st, "warnings": [] });
+                let mut data = serde_json::to_value(&st).unwrap_or_else(|_| json!({}));
+                if let Some(obj) = data.as_object_mut() {
+                    obj.insert("state".into(), json!("running"));
+                    obj.insert("running".into(), json!(true));
+                    obj.insert(
+                        "login_item".into(),
+                        serde_json::to_value(&login_item).unwrap_or(Value::Null),
+                    );
+                    obj.insert(
+                        "available_hosts".into(),
+                        serde_json::to_value(&hosts).unwrap_or_else(|_| json!([])),
+                    );
+                    if let Some(ref le) = last_error {
+                        obj.insert(
+                            "last_error".into(),
+                            serde_json::to_value(le).unwrap_or(Value::Null),
+                        );
+                    }
+                    obj.insert("queue_resume_gate_state".into(), json!(gate_state.as_str()));
+                    obj.insert(
+                        "queue_resume_gate_error".into(),
+                        json!(gate_state.load_error()),
+                    );
+                    obj.insert("wake_operations".into(), json!(WAKE_OPERATIONS));
+                    obj.insert("passive_operations".into(), json!(PASSIVE_OPERATIONS));
+                    obj.insert("repair_guidance".into(), json!(repair_guidance));
+                }
+                let doc = json!({ "ok": true, "data": data, "warnings": [] });
                 println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
             } else {
                 println!(
                     "patmat daemon running: id={} pid={} version={} proto={} schema={} socket={}",
                     st.daemon_id, st.pid, st.daemon_version, st.proto, st.schema_version, st.socket
                 );
+                let uptime_txt = st
+                    .uptime_ms
+                    .map(format_uptime_compact)
+                    .unwrap_or_else(|| "0s".to_string());
+                println!(
+                    "  uptime: {} (generation={}, start_mode={})",
+                    uptime_txt,
+                    st.generation.unwrap_or(1),
+                    st.start_mode.map_or("unknown", DaemonStartMode::as_str)
+                );
+                println!(
+                    "  login item: {} ({}) — {}",
+                    login_item.state.as_str(),
+                    login_item.manager.as_str(),
+                    login_item.summary
+                );
+                let hosts_txt: Vec<String> = hosts
+                    .iter()
+                    .map(|h| {
+                        format!(
+                            "{}={}",
+                            h.host,
+                            if h.installed {
+                                "installed"
+                            } else {
+                                "not_installed"
+                            }
+                        )
+                    })
+                    .collect();
+                println!("  hosts (passive): {}", hosts_txt.join(", "));
+                if let Some(n) = st.preserved_exec_handles.filter(|&n| n > 0) {
+                    println!("  preserved execution handles: {n}");
+                }
+                if let Some(reason) = gate_state.load_error() {
+                    println!(
+                        "  queue resume gate: paused (fail-closed; queue-resume-gate.json failed to load: {reason})"
+                    );
+                } else if st.queue_paused_pending_confirm == Some(true) {
+                    println!("  queue resume gate: paused (awaiting explicit user confirmation)");
+                }
+                if let Some(ref le) = last_error {
+                    println!("  last error: {} — {}", le.code, le.summary);
+                } else {
+                    println!("  last error: none");
+                }
+                println!("  wake operations: {}", WAKE_OPERATIONS.join(", "));
+                for step in &repair_guidance {
+                    println!("  next: {step}");
+                }
             }
             0
         }
@@ -3811,34 +4534,96 @@ fn run_daemon_status(args: &[String]) -> i32 {
     }
 }
 
-fn run_daemon_stop(args: &[String]) -> i32 {
+#[derive(Debug, PartialEq, Eq)]
+enum DaemonStopParseOutcome {
+    Help,
+    Run {
+        as_json: bool,
+        reason: DaemonStopReason,
+    },
+}
+
+fn parse_daemon_stop_args(args: &[String]) -> Result<DaemonStopParseOutcome, PatmatError> {
+    let mut as_json = false;
+    let mut reason = DaemonStopReason::ManualStop;
     let mut after_sep = false;
-    for a in args {
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
         if !after_sep {
             match a.as_str() {
                 "--" => {
                     after_sep = true;
+                    i += 1;
                     continue;
                 }
                 "-h" | "--help" => {
-                    print_subcommand_help("daemon stop");
-                    return 0;
+                    return Ok(DaemonStopParseOutcome::Help);
+                }
+                "--json" => {
+                    as_json = true;
+                    i += 1;
+                    continue;
+                }
+                "--reason" => {
+                    i += 1;
+                    let Some(val) = args.get(i) else {
+                        return Err(PatmatError::new(
+                            ErrorCode::Usage,
+                            "daemon stop: --reason requires a value (manual-stop|restart-handoff)",
+                        ));
+                    };
+                    reason = parse_daemon_stop_reason_arg(val)?;
+                    i += 1;
+                    continue;
+                }
+                _ if a.starts_with("--reason=") => {
+                    let val = &a["--reason=".len()..];
+                    reason = parse_daemon_stop_reason_arg(val)?;
+                    i += 1;
+                    continue;
                 }
                 _ => {}
             }
         }
-        let err = PatmatError::new(
+        return Err(PatmatError::new(
             ErrorCode::Usage,
             format!("daemon stop: unexpected argument {a}"),
-        );
-        eprintln!("{}", err.cli_text());
-        return err.exit_code;
+        ));
     }
+    Ok(DaemonStopParseOutcome::Run { as_json, reason })
+}
+
+fn parse_daemon_stop_reason_arg(raw: &str) -> Result<DaemonStopReason, PatmatError> {
+    match DaemonStopReason::parse(raw) {
+        Some(r @ (DaemonStopReason::ManualStop | DaemonStopReason::RestartHandoff)) => Ok(r),
+        _ => Err(PatmatError::new(
+            ErrorCode::Usage,
+            format!(
+                "daemon stop: invalid --reason `{raw}` (expected manual-stop or restart-handoff)"
+            ),
+        )),
+    }
+}
+
+fn run_daemon_stop(args: &[String]) -> i32 {
+    let want_json = want_json_flag(args);
+    let (as_json, stop_reason) = match parse_daemon_stop_args(args) {
+        Ok(DaemonStopParseOutcome::Help) => {
+            print_subcommand_help("daemon stop");
+            return 0;
+        }
+        Ok(DaemonStopParseOutcome::Run { as_json, reason }) => (as_json, reason),
+        Err(err) => {
+            print_daemon_err(&err, want_json);
+            return err.exit_code;
+        }
+    };
 
     let paths = match RuntimePaths::resolve() {
         Ok(p) => p,
         Err(err) => {
-            eprintln!("{}", err.cli_text());
+            print_daemon_err(&err, as_json);
             return err.exit_code;
         }
     };
@@ -3847,30 +4632,59 @@ fn run_daemon_stop(args: &[String]) -> i32 {
     let mut client = match DaemonClient::connect_existing(&paths, ClientKind::Cli) {
         Ok(c) => c,
         Err(err) => {
-            eprintln!("{}", err.cli_text());
+            print_daemon_err(&err, as_json);
             return err.exit_code;
         }
     };
 
-    let info: Value = match client.daemon_stop() {
+    let info: Value = match if stop_reason == DaemonStopReason::ManualStop {
+        client.daemon_stop()
+    } else {
+        client.daemon_stop_with_reason(stop_reason)
+    } {
         Ok(v) => v,
         Err(err) => {
-            eprintln!("{}", err.cli_text());
+            print_daemon_err(&err, as_json);
             return err.exit_code;
         }
     };
     drop(client);
 
     if let Err(err) = wait_for_daemon_lock_release(&paths, DAEMON_STOP_WAIT_TIMEOUT) {
-        eprintln!("{}", err.cli_text());
+        print_daemon_err(&err, as_json);
         return err.exit_code;
     }
     let id = info.get("daemon_id").and_then(Value::as_str).unwrap_or("");
-    println!("Stopped patmat daemon ({id}).");
+    let paused_by_manual_stop = stop_reason == DaemonStopReason::ManualStop;
+    if as_json {
+        let doc = json!({
+            "ok": true,
+            "data": {
+                "stopped": true,
+                "daemon_id": id,
+                "stop_reason": stop_reason.as_str(),
+                "paused_by_manual_stop": paused_by_manual_stop,
+                "preserved_exec_handles": info.get("preserved_exec_handles").and_then(Value::as_u64).unwrap_or(0),
+            },
+            "warnings": [],
+        });
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+    } else if paused_by_manual_stop {
+        println!(
+            "Stopped patmat daemon ({id}); scheduling paused until next active call, `patmat daemon start`, or re-login."
+        );
+    } else {
+        println!(
+            "Stopped patmat daemon ({id}, reason={}).",
+            stop_reason.as_str()
+        );
+    }
     0
 }
 
 fn run_daemon_restart(args: &[String]) -> i32 {
+    let want_json = want_json_flag(args);
+    let mut as_json = false;
     let mut after_sep = false;
     for a in args {
         if !after_sep {
@@ -3883,6 +4697,10 @@ fn run_daemon_restart(args: &[String]) -> i32 {
                     print_subcommand_help("daemon restart");
                     return 0;
                 }
+                "--json" => {
+                    as_json = true;
+                    continue;
+                }
                 _ => {}
             }
         }
@@ -3890,41 +4708,658 @@ fn run_daemon_restart(args: &[String]) -> i32 {
             ErrorCode::Usage,
             format!("daemon restart: unexpected argument {a}"),
         );
-        eprintln!("{}", err.cli_text());
+        print_daemon_err(&err, want_json);
         return err.exit_code;
     }
 
     let paths = match RuntimePaths::resolve() {
         Ok(p) => p,
         Err(err) => {
-            eprintln!("{}", err.cli_text());
+            print_daemon_err(&err, as_json);
             return err.exit_code;
         }
     };
 
-    if let Ok(mut client) = DaemonClient::connect_existing(&paths, ClientKind::Cli) {
-        if let Err(err) = client.daemon_stop() {
-            eprintln!("{}", err.cli_text());
-            return err.exit_code;
-        }
-        drop(client);
-        if let Err(err) = wait_for_daemon_lock_release(&paths, DAEMON_STOP_WAIT_TIMEOUT) {
-            eprintln!("{}", err.cli_text());
-            return err.exit_code;
-        }
-    }
-
-    match DaemonClient::connect_or_start(&paths, ClientKind::Cli) {
-        Ok(client) => {
+    match DaemonClient::restart_handoff(&paths, ClientKind::Cli, DAEMON_STOP_WAIT_TIMEOUT) {
+        Ok((mut client, stopped_id)) => {
+            let status = client.daemon_status().ok();
             let h = client.hello();
-            println!(
-                "Started patmat daemon: id={} pid={} version={}",
-                h.daemon_id, h.pid, h.daemon_version
-            );
+            if as_json {
+                let doc = json!({
+                    "ok": true,
+                    "data": {
+                        "restarted": true,
+                        "previous_daemon_id": stopped_id,
+                        "daemon_id": h.daemon_id,
+                        "pid": h.pid,
+                        "daemon_version": h.daemon_version,
+                        "generation": status.as_ref().and_then(|s| s.generation),
+                        "start_mode": status.as_ref().and_then(|s| s.start_mode),
+                        "preserved_exec_handles": status.as_ref().and_then(|s| s.preserved_exec_handles),
+                    },
+                    "warnings": [],
+                });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            } else {
+                println!(
+                    "Started patmat daemon: id={} pid={} version={}",
+                    h.daemon_id, h.pid, h.daemon_version
+                );
+            }
             0
         }
         Err(err) => {
-            eprintln!("{}", err.cli_text());
+            print_daemon_err(&err, as_json);
+            err.exit_code
+        }
+    }
+}
+
+/// Strictly read-only three-state view of `queue-resume-gate.json` shared by offline
+/// `patmat daemon status`, `patmat daemon resume-queue`, and `patmat doctor` (FIX-29).
+///
+/// - `Missing`: no gate file; old queued work is NOT paused.
+/// - `Loaded`: a valid gate; paused iff [`QueueResumeGateRecord::has_pending_old_work_to_confirm`]
+///   (a confirmed-empty `0/0` gate with zero captured work is NOT paused).
+/// - `LoadFailed`: corrupted / unreadable / wrong-owner / oversized / symlinked / negative-cutoff
+///   gate; reported as paused fail-closed with the concrete error and remediation guidance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum QueueGateDiskState {
+    Missing,
+    Loaded(patmat_core::service::QueueResumeGateRecord),
+    LoadFailed(String),
+}
+
+impl QueueGateDiskState {
+    pub(crate) fn load_readonly(state_dir: &std::path::Path, uid: u32) -> Self {
+        match QueueResumeGateStore::load_readonly(state_dir, uid) {
+            Ok(None) => Self::Missing,
+            Ok(Some(rec)) => Self::Loaded(rec),
+            Err(reason) => Self::LoadFailed(reason),
+        }
+    }
+
+    pub(crate) fn as_str(&self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Loaded(_) => "loaded",
+            Self::LoadFailed(_) => "load_failed",
+        }
+    }
+
+    pub(crate) fn record(&self) -> Option<&patmat_core::service::QueueResumeGateRecord> {
+        match self {
+            Self::Loaded(rec) => Some(rec),
+            Self::Missing | Self::LoadFailed(_) => None,
+        }
+    }
+
+    pub(crate) fn load_error(&self) -> Option<&str> {
+        match self {
+            Self::LoadFailed(reason) => Some(reason.as_str()),
+            Self::Missing | Self::Loaded(_) => None,
+        }
+    }
+
+    /// Effective pause state, matching the resident daemon's
+    /// `DaemonState::is_queue_paused_pending_confirm` (fail-closed on `LoadFailed`).
+    pub(crate) fn is_paused(&self) -> bool {
+        match self {
+            Self::Missing => false,
+            Self::Loaded(rec) => rec.has_pending_old_work_to_confirm(),
+            Self::LoadFailed(_) => true,
+        }
+    }
+
+    /// `(max_paused_queue_seq, paused_notification_cutoff)` used for the resume eligibility
+    /// preview, mirroring `daemon_resume_queue(confirm=false)`. `None` when the gate failed to
+    /// load (eligibility cannot be derived and MUST NOT be fabricated).
+    pub(crate) fn preview_cutoffs(&self) -> Option<(Option<i64>, Option<Option<i64>>)> {
+        match self {
+            Self::Missing => Some((Some(0), None)),
+            Self::Loaded(rec) if rec.has_pending_old_work_to_confirm() => {
+                Some((rec.max_paused_queue_seq, rec.paused_notification_cutoff()))
+            }
+            Self::Loaded(_) => Some((Some(0), None)),
+            Self::LoadFailed(_) => None,
+        }
+    }
+}
+
+/// Human remediation guidance for a `queue-resume-gate.json` that failed to load.
+pub(crate) fn queue_gate_load_failed_remediation(
+    state_dir: &std::path::Path,
+    reason: &str,
+) -> String {
+    let path = QueueResumeGateStore::path_in(state_dir);
+    let p = path.display();
+    let lower = reason.to_ascii_lowercase();
+    let fix = if lower.contains("symlink") || lower.contains("reparse") {
+        format!(
+            "{p} is a symlink/reparse point; replace it with the original regular owner-only (0600) file"
+        )
+    } else if lower.contains("owned by") || lower.contains("owner") {
+        format!("{p} is owned by another user; restore ownership to the current user (0600)")
+    } else if lower.contains("exceeds max size") {
+        format!("{p} exceeds the 256 KiB limit; restore a valid gate file from backup")
+    } else if lower.contains("cutoff") || lower.contains("non-negative") {
+        format!(
+            "{p} contains a negative sequence cutoff; restore a valid gate file (cutoffs must be >= 0) from backup"
+        )
+    } else if lower.contains("invalid json") || lower.contains("invalid utf-8") {
+        format!("{p} is corrupted (invalid JSON); restore a valid gate file from backup")
+    } else if lower.contains("not a regular file") {
+        format!("{p} is not a regular file; replace it with a regular owner-only (0600) file")
+    } else if lower.contains("permission denied")
+        || lower.contains("failed to read")
+        || lower.contains("cannot stat")
+    {
+        format!("{p} is unreadable; restore owner read/write permission (`chmod 600 {p}`)")
+    } else {
+        format!("inspect and repair {p}")
+    };
+    format!(
+        "{fix}. Old queued work and pending notifications stay paused (fail-closed) until the gate loads cleanly; then run `patmat daemon resume-queue --dry-run` and `patmat daemon resume-queue --confirm`. Removing the file instead lets ALL old queued work resume automatically on next daemon start."
+    )
+}
+
+fn queue_gate_load_failed_error(state_dir: &std::path::Path, reason: &str) -> PatmatError {
+    PatmatError::new(
+        ErrorCode::DaemonUnavailable,
+        format!("queue-resume-gate.json failed to load (fail-closed): {reason}"),
+    )
+    .with_stage("daemon")
+    .with_recovery(ErrorRecovery::NeedsUser)
+    .with_next_step(queue_gate_load_failed_remediation(state_dir, reason))
+}
+
+/// Attach gate remediation to a daemon-side `queue-resume-gate.json` error so online and offline
+/// `resume-queue` report the same guidance: load failures get load remediation, while a failed
+/// `--confirm` persist (temp-file create/write/rename) gets persistence remediation.
+fn with_queue_gate_remediation(
+    err: PatmatError,
+    state_dir: &std::path::Path,
+    confirming: bool,
+) -> PatmatError {
+    if err.next_step.is_some() || !err.message.contains("queue-resume-gate.json") {
+        return err;
+    }
+    let reason = err.message.clone();
+    if reason.contains("failed to load") || reason.contains("unreadable or corrupt") {
+        err.with_recovery(ErrorRecovery::NeedsUser)
+            .with_next_step(queue_gate_load_failed_remediation(state_dir, &reason))
+    } else if confirming {
+        err.with_recovery(ErrorRecovery::NeedsUser).with_next_step(format!(
+            "The confirmed queue-resume-gate.json could not be persisted, so the gate stays paused and nothing was resumed. Ensure {} is an owner-writable (0700) directory with free space, then rerun `patmat daemon resume-queue --confirm`.",
+            state_dir.display()
+        ))
+    } else {
+        err
+    }
+}
+
+fn fmt_cutoff(cutoff: Option<i64>) -> String {
+    cutoff.map_or_else(|| "none(fail-closed)".to_string(), |c| c.to_string())
+}
+
+fn fmt_seqs(seqs: &[i64]) -> String {
+    seqs.iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Historical gate snapshot captured when the gate was armed (never live eligibility).
+fn resume_queue_historical_snapshot(
+    gate: Option<&patmat_core::service::QueueResumeGateRecord>,
+) -> Value {
+    match gate {
+        None => json!({ "available": false }),
+        Some(g) => json!({
+            "available": true,
+            "reason": g.reason,
+            "paused_at_ms": g.paused_at_ms,
+            "source_version": g.source_version,
+            "running_count": g.pending_snapshot.running_count,
+            "queued_count": g.pending_snapshot.queued_count,
+            "delivery_unknown_count": g.pending_snapshot.delivery_unknown_count,
+            "pending_notification_count": g.pending_notification_count,
+            "max_paused_queue_seq": g.max_paused_queue_seq,
+            "max_paused_notification_seq": g.max_paused_notification_seq,
+            "snapshot_source": g.pending_snapshot.source,
+        }),
+    }
+}
+
+/// Live eligibility computed for this run (queue + notifications).
+fn resume_queue_live_eligibility(res: &patmat_proto::DaemonResumeQueueResult) -> Value {
+    json!({
+        "resumed_queued_count": res.resumed_queued_count,
+        "resumed_queued_ids": res.resumed_queued_ids,
+        "resumed_targets": res.resumed_targets,
+        "excluded_revoked_count": res.excluded_revoked_count,
+        "excluded_ended_count": res.excluded_ended_count,
+        "resumed_notification_count": res.resumed_notification_count,
+        "resumed_notification_seqs": res.resumed_notification_seqs,
+        "resumed_notification_targets": res.resumed_notification_targets,
+        "excluded_ended_notification_count": res.excluded_ended_notification_count,
+        "excluded_ended_notification_seqs": res.excluded_ended_notification_seqs,
+        "paused_target_notification_count": res.paused_target_notification_count,
+        "paused_target_notification_seqs": res.paused_target_notification_seqs,
+    })
+}
+
+/// Structured `resume-queue` JSON `data`: the typed IPC result (wire-compatible) plus explicit
+/// `historical_snapshot`, `live_eligibility`, and `isolated_delivery_unknown` sections.
+fn resume_queue_report_data(
+    res: &patmat_proto::DaemonResumeQueueResult,
+    source: &str,
+    paused: bool,
+) -> Value {
+    let mut data = serde_json::to_value(res).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = data.as_object_mut() {
+        obj.insert("source".into(), json!(source));
+        obj.insert("paused".into(), json!(paused));
+        obj.insert("eligibility".into(), json!("verified"));
+        obj.insert(
+            "queue_resume_gate_state".into(),
+            json!(if res.queue_resume_gate.is_some() {
+                "loaded"
+            } else {
+                "missing"
+            }),
+        );
+        obj.insert(
+            "historical_snapshot".into(),
+            resume_queue_historical_snapshot(res.queue_resume_gate.as_ref()),
+        );
+        obj.insert(
+            "live_eligibility".into(),
+            resume_queue_live_eligibility(res),
+        );
+        obj.insert(
+            "isolated_delivery_unknown".into(),
+            json!({
+                "count": res.isolated_delivery_unknown_count,
+                "ids": res.isolated_delivery_unknown_ids,
+                "remain_isolated": res.unknown_deliveries_remain_isolated,
+                "next_step": "patmat manage resolve-delivery",
+            }),
+        );
+    }
+    data
+}
+
+/// Human breakdown lines shared by online and offline `resume-queue` output.
+fn resume_queue_breakdown_lines(res: &patmat_proto::DaemonResumeQueueResult) -> Vec<String> {
+    let mut lines = Vec::new();
+    match res.queue_resume_gate.as_ref() {
+        Some(g) => lines.push(format!(
+            "  historical snapshot (captured when gate was armed): queued={} running={} delivery_unknown={} pending_notifications={} (queue_cutoff={}, notification_cutoff={})",
+            g.pending_snapshot.queued_count,
+            g.pending_snapshot.running_count,
+            g.pending_snapshot.delivery_unknown_count,
+            g.pending_notification_count
+                .map_or_else(|| "unknown".to_string(), |n| n.to_string()),
+            fmt_cutoff(g.max_paused_queue_seq),
+            fmt_cutoff(g.max_paused_notification_seq),
+        )),
+        None => lines.push(
+            "  historical snapshot: none (no queue-resume-gate.json)".to_string(),
+        ),
+    }
+    lines.push(format!(
+        "  live eligibility (this run): queued={} notifications={} targets={}",
+        res.resumed_queued_count,
+        res.resumed_notification_count,
+        res.resumed_targets.len()
+    ));
+    if !res.resumed_queued_ids.is_empty() {
+        lines.push(format!(
+            "    queued ids          : {}",
+            res.resumed_queued_ids.join(", ")
+        ));
+    }
+    if !res.resumed_notification_seqs.is_empty() {
+        lines.push(format!(
+            "    notification seqs   : {} (targets: {})",
+            fmt_seqs(&res.resumed_notification_seqs),
+            res.resumed_notification_targets.join(", ")
+        ));
+    }
+    lines.push(format!(
+        "    excluded            : revoked={} ended={} ended_notifications={}",
+        res.excluded_revoked_count, res.excluded_ended_count, res.excluded_ended_notification_count
+    ));
+    if !res.excluded_ended_notification_seqs.is_empty() {
+        lines.push(format!(
+            "    ended notif seqs    : {}",
+            fmt_seqs(&res.excluded_ended_notification_seqs)
+        ));
+    }
+    lines.push(format!(
+        "    paused-target notifications: {}{} (stay pending until the target is resolved)",
+        res.paused_target_notification_count,
+        if res.paused_target_notification_seqs.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", fmt_seqs(&res.paused_target_notification_seqs))
+        }
+    ));
+    lines.push(format!(
+        "  isolated delivery_unknown: {}{} (require `patmat manage resolve-delivery`)",
+        res.isolated_delivery_unknown_count,
+        if res.isolated_delivery_unknown_ids.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", res.isolated_delivery_unknown_ids.join(", "))
+        }
+    ));
+    lines
+}
+
+/// Offline resume preview built strictly read-only from the on-disk gate and a verified
+/// in-memory SQLite snapshot (FIX-22). Never fabricates zero items on an unverified snapshot.
+fn offline_resume_queue_preview(
+    paths: &RuntimePaths,
+    gate_state: &QueueGateDiskState,
+) -> Result<patmat_proto::DaemonResumeQueueResult, PatmatError> {
+    let Some((queue_cutoff, notif_cutoff)) = gate_state.preview_cutoffs() else {
+        return Err(queue_gate_load_failed_error(
+            &paths.state_dir,
+            gate_state.load_error().unwrap_or("unknown error"),
+        ));
+    };
+    let snap = patmat_store::recovery::preview_resume_eligibility_readonly(
+        &paths.state_dir,
+        queue_cutoff,
+        notif_cutoff,
+    )?;
+    let resumed_targets = snap.merged_eligible_target_ids();
+    let gate = gate_state.record().cloned();
+    let q = snap.queue;
+    let n = snap.notifications;
+    Ok(patmat_proto::DaemonResumeQueueResult {
+        confirmed: false,
+        already_resumed: !gate_state.is_paused(),
+        confirmed_at_ms: gate.as_ref().and_then(|g| g.confirmed_at_ms),
+        confirmed_by: gate.as_ref().and_then(|g| g.confirmed_by.clone()),
+        resumed_targets,
+        resumed_queued_count: q.eligible_queued_ids.len(),
+        resumed_queued_ids: q.eligible_queued_ids,
+        excluded_revoked_count: q.excluded_revoked_ids.len(),
+        excluded_ended_count: q.excluded_ended_ids.len(),
+        isolated_delivery_unknown_count: q.isolated_delivery_unknown_ids.len(),
+        isolated_delivery_unknown_ids: q.isolated_delivery_unknown_ids,
+        unknown_deliveries_remain_isolated: true,
+        resumed_notification_count: n.eligible_job_seqs.len(),
+        resumed_notification_seqs: n.eligible_job_seqs,
+        resumed_notification_targets: n.eligible_target_ids,
+        excluded_ended_notification_count: n.excluded_ended_job_seqs.len(),
+        excluded_ended_notification_seqs: n.excluded_ended_job_seqs,
+        paused_target_notification_count: n.paused_target_job_seqs.len(),
+        paused_target_notification_seqs: n.paused_target_job_seqs,
+        queue_resume_gate: gate,
+    })
+}
+
+/// Print a `resume-queue` failure where the gate is paused (or failed to load) but live
+/// eligibility could not be derived: NEVER emits `already_resumed` or fabricated zero counts.
+fn print_resume_queue_unknown_eligibility(
+    err: &PatmatError,
+    gate_state: &QueueGateDiskState,
+    source: &str,
+    as_json: bool,
+) {
+    let err = err.clone().normalized();
+    if as_json {
+        let doc = json!({
+            "ok": false,
+            "error": err,
+            "data": {
+                "source": source,
+                "paused": gate_state.is_paused(),
+                "eligibility": "unknown",
+                "queue_resume_gate_state": gate_state.as_str(),
+                "queue_resume_gate_error": gate_state.load_error(),
+                "historical_snapshot": resume_queue_historical_snapshot(gate_state.record()),
+            },
+            "warnings": [],
+        });
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+    } else {
+        println!(
+            "Queue resume gate: {} (paused={}, eligibility unknown; zero changes performed)",
+            gate_state.as_str(),
+            gate_state.is_paused()
+        );
+    }
+    eprintln!("{}", err.cli_text());
+}
+
+fn run_daemon_resume_queue(args: &[String]) -> i32 {
+    let want_json = want_json_flag(args);
+    let mut as_json = false;
+    let mut confirm = false;
+    let mut dry_run = false;
+    let mut after_sep = false;
+    for a in args {
+        if !after_sep {
+            match a.as_str() {
+                "--" => {
+                    after_sep = true;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    print_subcommand_help("daemon resume-queue");
+                    return 0;
+                }
+                "--json" => {
+                    as_json = true;
+                    continue;
+                }
+                "--confirm" => {
+                    confirm = true;
+                    continue;
+                }
+                "--dry-run" => {
+                    dry_run = true;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            format!("daemon resume-queue: unexpected argument {a}"),
+        )
+        .with_next_step("Run `patmat daemon resume-queue --help` for usage.");
+        print_daemon_err(&err, want_json);
+        return err.exit_code;
+    }
+
+    if confirm && dry_run {
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            "daemon resume-queue: --confirm and --dry-run cannot be used together",
+        )
+        .with_next_step(
+            "Use `--dry-run` to preview without changing state, or `--confirm` to resume eligible queued items.",
+        );
+        print_daemon_err(&err, as_json);
+        return err.exit_code;
+    }
+
+    let paths = match RuntimePaths::resolve() {
+        Ok(p) => p,
+        Err(err) => {
+            print_daemon_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+
+    if !confirm {
+        // Strictly zero-write, zero-wake preview path.
+        let (preview, source) = match DaemonClient::connect_existing(&paths, ClientKind::Doctor) {
+            Ok(mut client) => match client.daemon_resume_queue(false, None) {
+                Ok(res) => (res, "daemon"),
+                Err(err) => {
+                    let err = with_queue_gate_remediation(err, &paths.state_dir, false);
+                    print_daemon_err(&err, as_json);
+                    return err.exit_code;
+                }
+            },
+            Err(err) => {
+                if err.code != ErrorCode::DaemonUnavailable
+                    || err.message.contains("symlink")
+                    || err.message.contains("not a directory")
+                {
+                    print_daemon_err(&err, as_json);
+                    return err.exit_code;
+                }
+                let gate_state = QueueGateDiskState::load_readonly(&paths.state_dir, paths.uid);
+                match offline_resume_queue_preview(&paths, &gate_state) {
+                    Ok(res) => (res, "offline_readonly"),
+                    Err(err) => {
+                        let err = if gate_state.load_error().is_none() && err.next_step.is_none() {
+                            err.with_next_step(
+                                "The offline SQLite snapshot could not be verified, so live eligibility is unknown (no items were counted). Retry when the store is quiescent, or start the daemon with `patmat daemon start` and rerun `patmat daemon resume-queue --dry-run`.",
+                            )
+                        } else {
+                            err
+                        };
+                        print_resume_queue_unknown_eligibility(
+                            &err,
+                            &gate_state,
+                            "offline_readonly",
+                            as_json,
+                        );
+                        return err.exit_code;
+                    }
+                }
+            }
+        };
+
+        let paused = !preview.already_resumed;
+        if dry_run || preview.already_resumed {
+            if as_json {
+                let doc = json!({
+                    "ok": true,
+                    "data": resume_queue_report_data(&preview, source, paused),
+                    "warnings": [],
+                });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            } else {
+                if preview.already_resumed {
+                    println!(
+                        "Queue resume gate is not paused (isolated delivery_unknown={}).",
+                        preview.isolated_delivery_unknown_count
+                    );
+                } else {
+                    println!(
+                        "Queue resume gate preview (paused=true, zero changes performed): eligible_queued={}, eligible_notifications={}, isolated_delivery_unknown={}",
+                        preview.resumed_queued_count,
+                        preview.resumed_notification_count,
+                        preview.isolated_delivery_unknown_count
+                    );
+                }
+                for line in resume_queue_breakdown_lines(&preview) {
+                    println!("{line}");
+                }
+                if !preview.already_resumed {
+                    println!(
+                        "  next: Run `patmat daemon resume-queue --confirm` to resume eligible queued items and notifications."
+                    );
+                }
+            }
+            return 0;
+        }
+
+        let err = PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "old queued work is paused after uninstall/reinstall (eligible_queued={}, eligible_notifications={}, isolated_delivery_unknown={}); explicit `--confirm` is required to resume eligible pending items.",
+                preview.resumed_queued_count,
+                preview.resumed_notification_count,
+                preview.isolated_delivery_unknown_count
+            ),
+        )
+        .with_stage("daemon")
+        .with_recovery(ErrorRecovery::NeedsUser)
+        .with_next_step(
+            "Inspect pending items with `patmat daemon resume-queue --dry-run`, then rerun `patmat daemon resume-queue --confirm` (delivery_unknown items still require `patmat manage resolve-delivery`).",
+        )
+        .normalized();
+        if as_json {
+            let doc = json!({
+                "ok": false,
+                "error": err,
+                "data": resume_queue_report_data(&preview, source, paused),
+                "warnings": [],
+            });
+            println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+        } else {
+            for line in resume_queue_breakdown_lines(&preview) {
+                println!("{line}");
+            }
+        }
+        eprintln!("{}", err.cli_text());
+        return err.exit_code;
+    }
+
+    // Fail closed BEFORE connecting or auto-starting the daemon when the on-disk gate cannot be
+    // loaded: the daemon would refuse to confirm anyway, and starting it gains nothing.
+    let gate_state = QueueGateDiskState::load_readonly(&paths.state_dir, paths.uid);
+    if let Some(reason) = gate_state.load_error() {
+        let err = queue_gate_load_failed_error(&paths.state_dir, reason);
+        print_resume_queue_unknown_eligibility(&err, &gate_state, "offline_readonly", as_json);
+        return err.exit_code;
+    }
+
+    // Explicit user confirmation: connect or start the resident daemon and execute atomic resume.
+    let mut client = match DaemonClient::connect_or_start(&paths, ClientKind::Cli) {
+        Ok(c) => c,
+        Err(err) => {
+            print_daemon_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    match client.daemon_resume_queue(true, Some("cli:explicit_user_confirm".to_string())) {
+        Ok(res) => {
+            if as_json {
+                let doc = json!({
+                    "ok": true,
+                    "data": resume_queue_report_data(&res, "daemon", false),
+                    "warnings": [],
+                });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            } else {
+                if res.already_resumed {
+                    println!(
+                        "Queue resume gate was already confirmed (isolated delivery_unknown={}).",
+                        res.isolated_delivery_unknown_count
+                    );
+                } else {
+                    println!(
+                        "Confirmed queue resume: resumed {} eligible queued item(s) and {} notification(s) across {} target(s) (excluded revoked={}, ended={}, ended_notifications={}; isolated delivery_unknown={} still require `patmat manage resolve-delivery`).",
+                        res.resumed_queued_count,
+                        res.resumed_notification_count,
+                        res.resumed_targets.len(),
+                        res.excluded_revoked_count,
+                        res.excluded_ended_count,
+                        res.excluded_ended_notification_count,
+                        res.isolated_delivery_unknown_count
+                    );
+                }
+                for line in resume_queue_breakdown_lines(&res) {
+                    println!("{line}");
+                }
+            }
+            0
+        }
+        Err(err) => {
+            let err = with_queue_gate_remediation(err, &paths.state_dir, true);
+            print_daemon_err(&err, as_json);
             err.exit_code
         }
     }
@@ -3945,7 +5380,7 @@ fn print_subcommand_help(cmd: &str) {
 usage: patmat <subcommand> [options]
 
 Subcommands:
-  me, who, find, card, ask, reply, result, tell, spawn, steer, stop, dismiss, peek, answer,
+  me, who, find, card, ask, reply, result, tell, cancel, spawn, steer, stop, dismiss, peek, answer,
   presets, manage, daemon, doctor, selftest, install, uninstall, pointer, mcp, version
 
 Run `patmat <subcommand> --help` for options, `--` separator rules, examples, and common failures.
@@ -4024,12 +5459,14 @@ Common failures:
   exit 9 (not_authorized)   Sub-agents cannot read, write, or forget long-term cards",
 
         "ask" => "\
-usage: patmat ask <target> [-s SUBJECT] [--wait SECONDS] [--body-only | --json] [--help] <<'EOF'
+usage: patmat ask <target> [-s SUBJECT] [--replace] [--replace-id ID] [--wait SECONDS] [--body-only | --json] [--help] <<'EOF'
   <UTF-8 message body>
 EOF
 
 Send a question or work delegation to `<target>` and print its persistent request ID.
 Async by default; pass `--wait SECONDS` (0..=3600) to wait for a reply.
+Only one unstarted queued message is kept per sender -> target across `ask` and `tell`;
+duplicates return the existing pending item without overwriting it unless `--replace` is passed.
 
 Stdin body specification:
   The message body MUST be provided on non-TTY stdin as valid UTF-8 (never as a CLI argument).
@@ -4038,6 +5475,8 @@ Stdin body specification:
 
 Options:
   -s, --subject TEXT    Explicit single-line subject (otherwise derived from first line)
+  --replace             Atomically replace your existing unstarted queued `ask`/`tell` to `<target>`
+  --replace-id ID       Replace only if the unstarted queued item has this exact ID (implies --replace)
   --wait, --timeout S   Wait up to S seconds (0..=3600) for a reply
   --body-only           With `--wait S` (S > 0), print ONLY the reply body to stdout (mutually exclusive with --json)
   --json                Emit structured JSON output (mutually exclusive with --body-only)
@@ -4049,6 +5488,9 @@ Examples:
   Goal & context: confirm index (user_id, created_at) on orders_v2.
   Boundary: read-only. Return: index definition and migration path.
   EOF
+  patmat ask db --replace <<'EOF'
+  Updated question replacing my still-queued ask.
+  EOF
   patmat ask db --wait 60 --body-only <<'EOF'
   Return only the schema version number.
   EOF
@@ -4058,7 +5500,8 @@ Common failures:
   exit 5 (ambiguous_target) Multiple peers share the name; disambiguate with `name@pane`
   exit 6 (blocked)          Target is blocked on an interactive prompt (retry_safe=true after unblocking)
   exit 7 (delivery_unknown) Delivery receipt lost (retry_safe=false; check `patmat result <id>` before resending)
-  exit 8 (wait_timeout)     Wait timed out (retry_safe=false; ask stays open — poll `patmat result <id>`)",
+  exit 8 (wait_timeout)     Wait timed out (retry_safe=false; ask stays open — poll `patmat result <id>`)
+  exit 11 (pending_slot_occupied) You already have an unstarted queued message to this target",
 
         "reply" => "\
 usage: patmat reply <id> [--refuse] [--json] [--help] <<'EOF'
@@ -4123,19 +5566,22 @@ Common failures:
   exit 14 (no_reply)        With `--body-only`, ask has not received a reply yet",
 
         "tell" => "\
-usage: patmat tell <target> [--json] [--help] <<'EOF'
+usage: patmat tell <target> [--replace] [--replace-id ID] [--json] [--help] <<'EOF'
   <UTF-8 notice body>
 EOF
 
 Send a one-way notice to `<target>` without expecting a reply.
+Shares one unstarted pending slot with `ask` for the same sender -> target; pass `--replace` to overwrite.
 
 Stdin body specification:
   The notice body MUST be valid UTF-8 on non-TTY stdin (prefer `<<'EOF'`).
 
 Options:
-  --json      Emit structured JSON output
-  --          End option parsing; next argument is `<target>` even if it starts with `-`
-  -h, --help  Show this help message (does not read stdin)
+  --replace         Atomically replace your existing unstarted queued `ask`/`tell` to `<target>`
+  --replace-id ID   Replace only if the unstarted queued item has this exact ID (implies --replace)
+  --json            Emit structured JSON output
+  --                End option parsing; next argument is `<target>` even if it starts with `-`
+  -h, --help        Show this help message (does not read stdin)
 
 Examples:
   patmat tell db <<'EOF'
@@ -4143,9 +5589,29 @@ Examples:
   EOF
 
 Common failures:
-  exit 2 (usage)            Stdin is a TTY or missing `<target>`
-  exit 5 (target_not_found) No live peer matches `<target>`
-  exit 6 (blocked)          Target is blocked on an interactive prompt",
+  exit 2 (usage)                  Stdin is a TTY or missing `<target>`
+  exit 5 (target_not_found)       No live peer matches `<target>`
+  exit 6 (blocked)                Target is blocked on an interactive prompt
+  exit 11 (pending_slot_occupied) You already have an unstarted queued message to this target",
+
+        "cancel" => "\
+usage: patmat cancel <id> [--json] [--help]
+       patmat cancel --operation <operation_id> [--json] [--help]
+
+Cancel your own unstarted queued `ask` or `tell` before delivery begins.
+Once delivery has started (`sending`), outcome is unknown, or the task is running, cancellation
+fails cleanly without falsely reporting cancelled (use `patmat stop` to interrupt a running sub-agent).
+
+Options:
+  --operation OP_ID  Cancel by `op_<hex>` operation ID instead of message `<id>`
+  --json             Emit structured JSON output
+  --                 End option parsing; next argument is `<id>`
+  -h, --help         Show this help message
+
+Common failures:
+  exit 5 (unknown_id)      Task ID not found
+  exit 9 (not_authorized)  Item belongs to another sender or management principal
+  exit 11 (cannot_cancel)  Delivery already started, unknown, running, or already terminal",
 
         "spawn" => "\
 usage: patmat spawn [<kind>] [--preset NAME] [--name NAME] [--full-name N] [--cwd DIR] [--role TEXT] [--prompt TEXT [-s SUBJECT] | --no-prompt] [--wait SECONDS] [--body-only | --json] [-- CLI args...]
@@ -4376,42 +5842,76 @@ Common failures:
   exit 9 (auth_denied) Management client not paired, revoked, or launcher provenance unverified",
 
         "daemon" => "\
-usage: patmat daemon <run | status [--json] | stop | restart> [--help]
+usage: patmat daemon <start [--json] | stop [--json] | restart [--json] | status [--json] | resume-queue [--confirm|--dry-run] [--json] | run> [--help]
 
 Manage the resident per-user pat&mat daemon (`~/.local/state/patmat/`).
 
 Subcommands:
-  run      Run the daemon in the foreground (holds `daemon.lock`, runs startup cleanup)
-  status   Check whether the daemon is running (never auto-starts)
-  stop     Gracefully drain and stop the running daemon (never auto-starts)
-  restart  Stop any running daemon and start a fresh one
+  start         Explicitly start the resident daemon if not already running (idempotent)
+  stop          Gracefully drain and pause scheduling (never auto-starts; preserves independent agents)
+  restart       Serialized single-dispatcher stop + start handoff using the current binary
+  status        Passively inspect daemon, login item, version, uptime, hosts, and errors (zero-wake)
+  resume-queue  Preview or explicitly confirm resuming eligible old queued items after uninstall/reinstall
+  run           Run the daemon in the foreground for debugging or login-service supervision
 
 Common failures:
   exit 4 (daemon_unavailable) Daemon is not running (`status`/`stop`) or lock is already held (`run`)
   exit 10 (schema_too_new)    Database was created by a newer patmat version",
 
-        "daemon run" => "\
-usage: patmat daemon run [--help]
+        "daemon start" => "\
+usage: patmat daemon start [--json] [--help]
 
-Run the patmat daemon in the foreground for debugging or service supervision.
-Fails with exit 4 (`daemon_unavailable`) if another daemon already holds `daemon.lock`.",
+Explicitly start the per-user resident daemon under `spawn.lock` (single-dispatcher invariant).
+Idempotent when a daemon is already running.",
+
+        "daemon run" => "\
+usage: patmat daemon run [--login-autostart] [--service-restart] [--start-mode MODE] [--help]
+
+Run the patmat daemon in the foreground for debugging or OS service supervision.
+Scrubs starter terminal/agent identity before starting and fails with exit 4 (`daemon_unavailable`)
+if another daemon already holds `daemon.lock`.",
 
         "daemon status" => "\
 usage: patmat daemon status [--json] [--help]
 
-Inspect the running patmat daemon without auto-starting it.
+Passively inspect daemon process, login auto-start item, version, uptime, available hosts,
+last error, wake operations, and repair guidance without starting any service (strictly zero-wake).
 Fails with exit 4 (`daemon_unavailable`) if the daemon is stopped.",
 
         "daemon stop" => "\
-usage: patmat daemon stop [--help]
+usage: patmat daemon stop [--json] [--help]
 
 Gracefully drain active mutations and stop the running patmat daemon (never auto-starts).
+Pauses scheduling without triggering service-manager relaunch; preserves independent agents.
 Required before running `patmat uninstall --purge-data`.",
 
         "daemon restart" => "\
-usage: patmat daemon restart [--help]
+usage: patmat daemon restart [--json] [--help]
 
-Gracefully stop any running patmat daemon and start a fresh instance using the current binary.",
+Perform a serialized single-dispatcher stop + start handoff using the current binary.",
+
+        "daemon resume-queue" => "\
+usage: patmat daemon resume-queue [--confirm | --dry-run] [--json] [--help]
+
+Inspect or explicitly confirm resuming eligible confirmed-unsent queued items preserved across
+uninstall/reinstall (`queue-resume-gate.json`).
+
+Options:
+  --dry-run   Zero-write, zero-wake preview of eligible queued items, gated notifications, and isolated
+              delivery_unknown items (works offline from a verified read-only SQLite snapshot)
+  --confirm   Explicitly confirm resuming ONLY eligible confirmed-unsent queued items and notifications
+              (revoked/ended items are excluded; delivery_unknown items STILL remain isolated for
+              `patmat manage resolve-delivery`)
+  --json      Emit structured JSON output
+  -h, --help  Show this help message
+
+Output separates the historical snapshot captured when the gate was armed from the live
+eligibility computed for this run and the isolated delivery_unknown items.
+
+Common failures:
+  exit 4 (daemon_unavailable) queue-resume-gate.json failed to load (corrupted, unreadable, symlinked,
+                              oversized, or negative cutoff); old work stays paused fail-closed
+  exit 10 (store_failure)     Offline SQLite snapshot could not be verified; eligibility is unknown",
 
         "version" => "\
 usage: patmat version [--help]
@@ -4428,7 +5928,192 @@ mod tests {
     use super::*;
     use patmat_core::envelope::SubjectSource;
     use patmat_core::identity::HostKind;
-    use patmat_proto::{AskFromInfo, AskToInfo};
+    use patmat_core::service::{QueuePauseReason, QueueResumeGateRecord, UninstallWorkSummary};
+    use patmat_proto::{AskFromInfo, AskToInfo, DaemonResumeQueueResult};
+
+    fn fix29_gate(
+        queue: Option<i64>,
+        notif: Option<i64>,
+        pending: Option<usize>,
+    ) -> QueueResumeGateRecord {
+        QueueResumeGateRecord::armed_with_cutoffs(
+            QueuePauseReason::UninstallPreservedData,
+            1_700_000_000_000,
+            None,
+            UninstallWorkSummary::default(),
+            queue,
+            notif,
+            pending,
+        )
+    }
+
+    #[test]
+    fn queue_gate_disk_state_three_state_pause_and_preview_cutoffs() {
+        let missing = QueueGateDiskState::Missing;
+        assert!(!missing.is_paused());
+        assert_eq!(missing.as_str(), "missing");
+        assert_eq!(missing.preview_cutoffs(), Some((Some(0), None)));
+
+        // Dual zero with no captured work: NOT paused.
+        let dual_zero = QueueGateDiskState::Loaded(fix29_gate(Some(0), Some(0), Some(0)));
+        assert!(!dual_zero.is_paused());
+        assert_eq!(dual_zero.preview_cutoffs(), Some((Some(0), None)));
+
+        // One-sided non-zero queue cutoff: paused with independent notification cutoff.
+        let queue_only = QueueGateDiskState::Loaded(fix29_gate(Some(7), Some(0), Some(0)));
+        assert!(queue_only.is_paused());
+        assert_eq!(queue_only.preview_cutoffs(), Some((Some(7), Some(Some(0)))));
+
+        // Notification-only pause.
+        let notif_only = QueueGateDiskState::Loaded(fix29_gate(Some(0), Some(5), Some(1)));
+        assert!(notif_only.is_paused());
+        assert_eq!(notif_only.preview_cutoffs(), Some((Some(0), Some(Some(5)))));
+
+        // Legacy gate without notification cutoff fails closed on notifications.
+        let legacy = QueueGateDiskState::Loaded(fix29_gate(Some(0), None, None));
+        assert!(legacy.is_paused());
+        assert_eq!(legacy.preview_cutoffs(), Some((Some(0), Some(None))));
+
+        // Confirmed (unpaused) gate.
+        let mut confirmed = fix29_gate(Some(9), Some(4), Some(2));
+        confirmed.confirm_resume(1, "test");
+        let confirmed = QueueGateDiskState::Loaded(confirmed);
+        assert!(!confirmed.is_paused());
+        assert_eq!(confirmed.preview_cutoffs(), Some((Some(0), None)));
+
+        // Load failure: paused fail-closed, no derivable cutoffs, concrete error kept.
+        let failed = QueueGateDiskState::LoadFailed("invalid JSON in gate".to_string());
+        assert!(failed.is_paused());
+        assert_eq!(failed.as_str(), "load_failed");
+        assert_eq!(failed.preview_cutoffs(), None);
+        assert_eq!(failed.load_error(), Some("invalid JSON in gate"));
+        assert!(failed.record().is_none());
+    }
+
+    #[test]
+    fn queue_gate_disk_state_load_readonly_never_swallows_errors() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        let uid = crate::paths::effective_uid();
+        assert_eq!(
+            QueueGateDiskState::load_readonly(dir, uid),
+            QueueGateDiskState::Missing
+        );
+        let gate = QueueResumeGateStore::path_in(dir);
+        std::fs::write(&gate, "{corrupt").unwrap();
+        #[cfg(windows)]
+        patmat::sys_windows::apply_owner_only_dacl(&gate).unwrap();
+        let st = QueueGateDiskState::load_readonly(dir, uid);
+        assert!(st.is_paused());
+        assert!(st.load_error().unwrap().contains("invalid JSON"));
+        std::fs::write(
+            &gate,
+            serde_json::to_string(&fix29_gate(Some(0), Some(0), Some(0))).unwrap(),
+        )
+        .unwrap();
+        #[cfg(windows)]
+        patmat::sys_windows::apply_owner_only_dacl(&gate).unwrap();
+        let st = QueueGateDiskState::load_readonly(dir, uid);
+        assert_eq!(st.as_str(), "loaded");
+        assert!(!st.is_paused());
+    }
+
+    #[test]
+    fn queue_gate_remediation_classifies_load_and_persist_failures() {
+        let dir = std::path::Path::new("/state");
+        for (reason, needle) in [
+            ("refusing symlinked state file x", "symlink"),
+            ("x is owned by uid 1, expected 2", "ownership"),
+            ("x exceeds max size (262144 bytes)", "256 KiB"),
+            (
+                "invalid JSON in x: sequence cutoff must be non-negative (>= 0), got -1",
+                "negative sequence cutoff",
+            ),
+            ("invalid JSON in x: key must be a string", "corrupted"),
+            ("failed to read x: Permission denied", "chmod 600"),
+        ] {
+            let text = queue_gate_load_failed_remediation(dir, reason);
+            assert!(text.contains(needle), "{reason} -> {text}");
+            assert!(text.contains("fail-closed"));
+        }
+
+        let load_err = PatmatError::new(
+            ErrorCode::DaemonUnavailable,
+            "queue-resume-gate.json failed to load (fail-closed): invalid JSON in x",
+        );
+        let out = with_queue_gate_remediation(load_err, dir, false);
+        assert!(out.next_step.unwrap().contains("corrupted"));
+
+        let persist_err = PatmatError::new(
+            ErrorCode::DaemonUnavailable,
+            "failed to create temp file /state/.queue-resume-gate.json.tmp.1: Permission denied",
+        );
+        let out = with_queue_gate_remediation(persist_err.clone(), dir, true);
+        let next = out.next_step.unwrap();
+        assert!(next.contains("could not be persisted") && !next.contains("unreadable"));
+        assert!(
+            with_queue_gate_remediation(persist_err, dir, false)
+                .next_step
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn resume_queue_report_separates_historical_live_and_isolated_sections() {
+        let res = DaemonResumeQueueResult {
+            confirmed: false,
+            already_resumed: false,
+            confirmed_at_ms: None,
+            confirmed_by: None,
+            resumed_targets: vec!["t1".into()],
+            resumed_queued_count: 1,
+            resumed_queued_ids: vec!["q1".into()],
+            excluded_revoked_count: 0,
+            excluded_ended_count: 0,
+            isolated_delivery_unknown_count: 1,
+            isolated_delivery_unknown_ids: vec!["u1".into()],
+            unknown_deliveries_remain_isolated: true,
+            resumed_notification_count: 2,
+            resumed_notification_seqs: vec![3, 4],
+            resumed_notification_targets: vec!["t1".into()],
+            excluded_ended_notification_count: 1,
+            excluded_ended_notification_seqs: vec![5],
+            paused_target_notification_count: 1,
+            paused_target_notification_seqs: vec![6],
+            queue_resume_gate: Some(fix29_gate(Some(10), Some(6), Some(4))),
+        };
+        let data = resume_queue_report_data(&res, "offline_readonly", true);
+        assert_eq!(data["source"], "offline_readonly");
+        assert_eq!(data["paused"], true);
+        assert_eq!(data["queue_resume_gate_state"], "loaded");
+        assert_eq!(data["historical_snapshot"]["pending_notification_count"], 4);
+        assert_eq!(data["historical_snapshot"]["max_paused_queue_seq"], 10);
+        assert_eq!(data["live_eligibility"]["resumed_notification_count"], 2);
+        assert_eq!(
+            data["live_eligibility"]["resumed_notification_seqs"],
+            json!([3, 4])
+        );
+        assert_eq!(
+            data["live_eligibility"]["excluded_ended_notification_seqs"],
+            json!([5])
+        );
+        assert_eq!(
+            data["live_eligibility"]["paused_target_notification_seqs"],
+            json!([6])
+        );
+        assert_eq!(data["isolated_delivery_unknown"]["ids"], json!(["u1"]));
+        // Wire-compatible typed fields are preserved at the top level.
+        assert_eq!(data["resumed_notification_count"], 2);
+        assert_eq!(data["already_resumed"], false);
+
+        let text = resume_queue_breakdown_lines(&res).join("\n");
+        assert!(text.contains("historical snapshot (captured when gate was armed): queued=0"));
+        assert!(text.contains("pending_notifications=4"));
+        assert!(text.contains("live eligibility (this run): queued=1 notifications=2 targets=1"));
+        assert!(text.contains("notification seqs   : 3, 4"));
+        assert!(text.contains("paused-target notifications: 1 [6]"));
+        assert!(text.contains("isolated delivery_unknown: 1 [u1]"));
+    }
 
     #[test]
     fn daemon_stop_wait_timeout_covers_full_q7_60s_drain_window() {
@@ -4436,6 +6121,36 @@ mod tests {
             DAEMON_STOP_WAIT_TIMEOUT >= Duration::from_secs(65),
             "MF-16 / Q7: daemon stop/restart wait must exceed 60s drain window"
         );
+    }
+
+    #[test]
+    fn daemon_stop_parses_restart_handoff_and_rejects_invalid_reasons() {
+        assert_eq!(
+            parse_daemon_stop_args(&[]),
+            Ok(DaemonStopParseOutcome::Run {
+                as_json: false,
+                reason: DaemonStopReason::ManualStop,
+            })
+        );
+        assert_eq!(
+            parse_daemon_stop_args(
+                &["--reason".into(), "restart-handoff".into(), "--json".into(),]
+            ),
+            Ok(DaemonStopParseOutcome::Run {
+                as_json: true,
+                reason: DaemonStopReason::RestartHandoff,
+            })
+        );
+        assert_eq!(
+            parse_daemon_stop_args(&["--reason=manual-stop".into()]),
+            Ok(DaemonStopParseOutcome::Run {
+                as_json: false,
+                reason: DaemonStopReason::ManualStop,
+            })
+        );
+        assert!(parse_daemon_stop_args(&["--reason".into()]).is_err());
+        assert!(parse_daemon_stop_args(&["--reason".into(), "bogus".into()]).is_err());
+        assert!(parse_daemon_stop_args(&["--reason".into(), "signal".into()]).is_err());
     }
 
     #[test]
@@ -4537,6 +6252,25 @@ mod tests {
             turn_state: None,
             terminal_outcome: None,
             result_status: None,
+            queue_state: None,
+            defer_reason: None,
+            last_attempt_at: None,
+            target_paused_reason: None,
+            replaced_by: None,
+            cancel_reason: None,
+            task_kind: None,
+            result_mode: None,
+            result_source: None,
+            result_availability: None,
+            auto_result: None,
+            discrepancy: None,
+            parent_instance_id: None,
+            elapsed_ms: None,
+            completed_at: None,
+            notification_suppressed: None,
+            delivery_resolution: None,
+            batch: None,
+            retry_of_id: None,
         };
 
         // Raw IPC error gets full correlation, target, host, delivery, and concrete recovery hint.
@@ -4685,6 +6419,25 @@ mod tests {
             turn_state: None,
             terminal_outcome: None,
             result_status: None,
+            queue_state: None,
+            defer_reason: None,
+            last_attempt_at: None,
+            target_paused_reason: None,
+            replaced_by: None,
+            cancel_reason: None,
+            task_kind: None,
+            result_mode: None,
+            result_source: None,
+            result_availability: None,
+            auto_result: None,
+            discrepancy: None,
+            parent_instance_id: None,
+            elapsed_ms: None,
+            completed_at: None,
+            notification_suppressed: None,
+            delivery_resolution: None,
+            batch: None,
+            retry_of_id: None,
         };
 
         // Pending -> no_reply (exit 14, waitable, retry_safe=true)

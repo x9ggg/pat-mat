@@ -33,7 +33,13 @@ impl SpawnSandbox {
         let root = TempDir::new().unwrap();
         let sock_dir = tempfile::Builder::new()
             .prefix("pm10-")
-            .tempdir_in("/private/tmp")
+            .tempdir_in(if cfg!(target_os = "macos") {
+                std::path::PathBuf::from("/private/tmp")
+            } else if cfg!(unix) {
+                std::path::PathBuf::from("/tmp")
+            } else {
+                std::env::temp_dir()
+            })
             .unwrap();
         fs::set_permissions(sock_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -163,6 +169,16 @@ case "${1:-}" in
           mv "$tmp" "$state/agents.json"
         fi
         printf '{"result":{"ok":true,"agent_status":"working"}}\n'
+        ;;
+      read)
+        target=$1
+        if [ -f "$state/screen_${target}" ]; then
+          cat "$state/screen_${target}"
+        elif [ -f "$state/screen" ]; then
+          cat "$state/screen"
+        else
+          printf '\033[1m›\033[0m \033[2mAsk to do anything\033[0m\n  ? for shortcuts\n'
+        fi
         ;;
       start)
         name=$1; kind=""; pane=""; shift
@@ -1182,9 +1198,11 @@ fn f6_barrier_manage_ask_and_reply_notification_share_dismiss_exclusion() {
     )
     .unwrap();
 
-    // Part A: ADR 0006 blocks `manage ask mchild` with exit 9 (`not_authorized`) and 0 deliveries;
-    //         legitimate parent `ask mchild` enters delivery first -> `dismiss` waits on unified
-    //         `instance_id` lock -> sees working -> rejects with `child_working` (exit 11)!
+    // Part A: ADR 0006 still blocks ordinary peer `ask mchild` with exit 9 (`not_authorized`) and
+    //         0 deliveries, while Phase 3 (#43) full management CLI `manage ask mchild` shares the
+    //         unified `instance_id` lock exclusion with `dismiss` -> `dismiss` waits on the lock
+    //         (`tab close == 0`), then rejects with `not_authorized` (exit 9) because Turn 1 is now
+    //         owned by management!
     let sp_m = sb
         .cmd(&[
             "spawn",
@@ -1202,32 +1220,30 @@ fn f6_barrier_manage_ask_and_reply_notification_share_dismiss_exclusion() {
         .unwrap();
     assert!(sp_m.status.success());
 
-    let blocked_mgr =
-        sb.run_with_stdin(&["manage", "ask", "mchild", "--json"], &[], "audit schema");
-    assert_eq!(blocked_mgr.status.code(), Some(9));
-    let blocked_mgr_doc: Value = serde_json::from_slice(&blocked_mgr.stdout).unwrap();
-    assert_eq!(blocked_mgr_doc["error"]["code"], "not_authorized");
+    let blocked_peer = sb.run_with_stdin(
+        &["ask", "mchild", "--json"],
+        &[
+            ("HERDR_ENV", "1"),
+            ("HERDR_PANE_ID", "w1:p2"),
+            ("HERDR_SOCKET_PATH", &canon_sock),
+        ],
+        "audit schema",
+    );
+    assert_eq!(blocked_peer.status.code(), Some(9));
+    let blocked_peer_doc: Value = serde_json::from_slice(&blocked_peer.stdout).unwrap();
+    assert_eq!(blocked_peer_doc["error"]["code"], "not_authorized");
 
     fs::write(sb.mock_state.join("gate_prompt"), "1").unwrap();
     fs::write(sb.mock_state.join("prompt_marks_working"), "1").unwrap();
 
-    let sb_parent = Arc::clone(&sb);
-    let sock_for_ask = canon_sock.clone();
+    let sb_mgr = Arc::clone(&sb);
     let mgr_handle = thread::spawn(move || {
-        sb_parent.run_with_stdin(
-            &["ask", "mchild", "--json"],
-            &[
-                ("HERDR_ENV", "1"),
-                ("HERDR_PANE_ID", "w1:p1"),
-                ("HERDR_SOCKET_PATH", &sock_for_ask),
-            ],
-            "audit schema",
-        )
+        sb_mgr.run_with_stdin(&["manage", "ask", "mchild", "--json"], &[], "audit schema")
     });
     wait_for_file(
         &sb.mock_state.join("entered_prompt"),
         Duration::from_secs(20),
-        "parent ask entering gated prompt",
+        "manage ask entering gated prompt",
     );
 
     let log_path = sb.mock_state.join("herdr.log");
@@ -1265,9 +1281,9 @@ fn f6_barrier_manage_ask_and_reply_notification_share_dismiss_exclusion() {
         "manage ask failed: {}",
         String::from_utf8_lossy(&mgr_out.stdout)
     );
-    assert_eq!(dis_m_out.status.code(), Some(11));
+    assert_eq!(dis_m_out.status.code(), Some(9));
     let dis_m_doc: Value = serde_json::from_slice(&dis_m_out.stdout).unwrap();
-    assert_eq!(dis_m_doc["error"]["code"], "child_working");
+    assert_eq!(dis_m_doc["error"]["code"], "not_authorized");
 
     // Clean prompt gate files before Part B.
     let _ = fs::remove_file(sb.mock_state.join("gate_prompt"));

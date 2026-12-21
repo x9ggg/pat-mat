@@ -24,6 +24,7 @@ use patmat_core::readiness::{
 };
 use patmat_core::screen::ScreenPromptKind;
 use patmat_core::spawn::{build_spawn_cli_args, candidate_spawn_names};
+use patmat_core::transport::HostRelayPolicy;
 use serde_json::Value;
 
 use crate::process::{
@@ -47,6 +48,19 @@ pub struct HerdrAdapter {
     test_mode: bool,
 }
 
+/// Result of querying `herdr session list --json` distinguishing running vs explicitly stopped
+/// sessions (Issue #35: separates `exited` from `unreachable` and `undiscovered`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HerdrSessionListing {
+    /// Sessions currently reported with `running == true`.
+    pub running: Vec<WorkspaceSession>,
+    /// Sessions explicitly reported with `running == false` (confirmed stopped/exited).
+    pub stopped: Vec<WorkspaceSession>,
+    /// True when `herdr session list --json` succeeded with an authoritative JSON `"sessions"`
+    /// listing (false only when isolated test-mode legacy mock fallback returned empty).
+    pub authoritative: bool,
+}
+
 impl HerdrAdapter {
     pub fn new(exec_env: HostExecEnv, limiter: Arc<SubprocessLimiter>, test_mode: bool) -> Self {
         HerdrAdapter {
@@ -54,6 +68,94 @@ impl HerdrAdapter {
             limiter,
             test_mode,
         }
+    }
+
+    /// Query `herdr session list --json` returning both running and explicitly stopped sessions.
+    pub fn list_all_sessions(&self) -> HostResult<HerdrSessionListing> {
+        let bin = self.bin()?;
+        let out = run_host_command(
+            bin,
+            &["session", "list", "--json"],
+            &self.exec_env,
+            &[],
+            None,
+            INSPECT_TIMEOUT,
+            &self.limiter,
+        )?;
+        if out.status != Some(0) {
+            // In test mode, legacy mock `herdr` may not implement `session list`.
+            if self.test_mode {
+                return Ok(HerdrSessionListing {
+                    running: Vec::new(),
+                    stopped: Vec::new(),
+                    authoritative: false,
+                });
+            }
+            return Err(classify_herdr_error(&out.stderr));
+        }
+        let trimmed = out.stdout.trim();
+        if trimmed.is_empty() {
+            if self.test_mode {
+                return Ok(HerdrSessionListing {
+                    running: Vec::new(),
+                    stopped: Vec::new(),
+                    authoritative: false,
+                });
+            }
+            return Err(PatmatError::new(
+                ErrorCode::HostUnsupported,
+                "herdr session list --json returned empty output",
+            )
+            .with_stage("host")
+            .with_host("herdr"));
+        }
+        let val: Value = serde_json::from_str(trimmed).map_err(|e| {
+            PatmatError::new(
+                ErrorCode::HostUnsupported,
+                format!("herdr session list --json returned unrecognized format: {e}"),
+            )
+            .with_stage("host")
+            .with_host("herdr")
+        })?;
+        let Some(sessions) = val.get("sessions").and_then(Value::as_array) else {
+            return Err(PatmatError::new(
+                ErrorCode::HostUnsupported,
+                "herdr session list --json missing \"sessions\" array",
+            )
+            .with_stage("host")
+            .with_host("herdr"));
+        };
+        let mut running = Vec::new();
+        let mut stopped = Vec::new();
+        for s in sessions {
+            let Some(name) = s.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(socket_path) = s.get("socket_path").and_then(Value::as_str) else {
+                continue;
+            };
+            let host_gen = s
+                .get("generation")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| endpoint_generation(socket_path));
+            let ws = WorkspaceSession {
+                host: HostKind::Herdr,
+                session_name: name.to_string(),
+                endpoint: socket_path.to_string(),
+                host_generation: host_gen,
+            };
+            if s.get("running").and_then(Value::as_bool) == Some(true) {
+                running.push(ws);
+            } else {
+                stopped.push(ws);
+            }
+        }
+        Ok(HerdrSessionListing {
+            running,
+            stopped,
+            authoritative: true,
+        })
     }
 
     fn bin(&self) -> HostResult<&PathBuf> {
@@ -216,81 +318,130 @@ impl HerdrAdapter {
     }
 }
 
+fn parse_relay_policy_value(obj: &Value) -> HostRelayPolicy {
+    let bool_pol = obj
+        .get("allow_private_relay")
+        .and_then(Value::as_bool)
+        .map(|b| {
+            if b {
+                HostRelayPolicy::ExplicitlyPermitted
+            } else {
+                HostRelayPolicy::ExplicitlyForbidden
+            }
+        });
+    let str_pol = obj
+        .get("private_relay")
+        .and_then(Value::as_str)
+        .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+            "allow" | "permit" | "permitted" | "enabled" => {
+                Some(HostRelayPolicy::ExplicitlyPermitted)
+            }
+            "deny" | "forbid" | "forbidden" | "disabled" => {
+                Some(HostRelayPolicy::ExplicitlyForbidden)
+            }
+            _ => None,
+        });
+    if bool_pol == Some(HostRelayPolicy::ExplicitlyForbidden)
+        || str_pol == Some(HostRelayPolicy::ExplicitlyForbidden)
+    {
+        return HostRelayPolicy::ExplicitlyForbidden;
+    }
+    bool_pol.or(str_pol).unwrap_or(HostRelayPolicy::Unspecified)
+}
+
+/// Evaluate effective herdr private file-relay policy from `herdr session list --json` output
+/// and optional routing socket path (FIX-08):
+/// - Top-level `ExplicitlyForbidden` always wins.
+/// - When a running session is uniquely matched (by normalized `claimed_socket`, or sole running
+///   session when no socket is supplied), use that session's effective policy (falling back to
+///   top-level when session policy is `Unspecified`).
+/// - When NOT uniquely matched (multiple running sessions without socket, unmatched user-supplied
+///   socket, or duplicate socket entries), if ANY running session explicitly forbids relay, return
+///   `ExplicitlyForbidden` so neither missing nor unmatched sockets can bypass a veto.
+fn evaluate_herdr_session_list_relay_policy(
+    val: &Value,
+    claimed_socket: Option<&str>,
+) -> HostRelayPolicy {
+    let top_root = parse_relay_policy_value(val);
+    let top_result = val
+        .get("result")
+        .map(parse_relay_policy_value)
+        .unwrap_or(HostRelayPolicy::Unspecified);
+    if top_root == HostRelayPolicy::ExplicitlyForbidden
+        || top_result == HostRelayPolicy::ExplicitlyForbidden
+    {
+        return HostRelayPolicy::ExplicitlyForbidden;
+    }
+    let top = if top_root != HostRelayPolicy::Unspecified {
+        top_root
+    } else {
+        top_result
+    };
+
+    let Some(sessions) = val
+        .get("sessions")
+        .or_else(|| val.get("result").and_then(|r| r.get("sessions")))
+        .and_then(Value::as_array)
+    else {
+        return top;
+    };
+    let running: Vec<&Value> = sessions
+        .iter()
+        .filter(|s| s.get("running").and_then(Value::as_bool) == Some(true))
+        .collect();
+    let claimed_sock = claimed_socket
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_path_str);
+
+    let uniquely_matched = if let Some(ref norm_sock) = claimed_sock {
+        let matches: Vec<&Value> = running
+            .iter()
+            .copied()
+            .filter(|s| {
+                s.get("socket_path")
+                    .and_then(Value::as_str)
+                    .map(normalize_path_str)
+                    .as_deref()
+                    == Some(norm_sock.as_str())
+            })
+            .collect();
+        if matches.len() == 1 {
+            Some(matches[0])
+        } else {
+            None
+        }
+    } else if running.len() == 1 {
+        Some(running[0])
+    } else {
+        None
+    };
+
+    if let Some(sess) = uniquely_matched {
+        let sess_pol = parse_relay_policy_value(sess);
+        return if sess_pol != HostRelayPolicy::Unspecified {
+            sess_pol
+        } else {
+            top
+        };
+    }
+
+    if running
+        .iter()
+        .any(|s| parse_relay_policy_value(s) == HostRelayPolicy::ExplicitlyForbidden)
+    {
+        return HostRelayPolicy::ExplicitlyForbidden;
+    }
+    top
+}
+
 impl HostAdapter for HerdrAdapter {
     fn host_kind(&self) -> HostKind {
         HostKind::Herdr
     }
 
     fn discover_sessions(&self) -> HostResult<Vec<WorkspaceSession>> {
-        let bin = self.bin()?;
-        let out = run_host_command(
-            bin,
-            &["session", "list", "--json"],
-            &self.exec_env,
-            &[],
-            None,
-            INSPECT_TIMEOUT,
-            &self.limiter,
-        )?;
-        if out.status != Some(0) {
-            // In test mode, legacy mock `herdr` may not implement `session list`.
-            if self.test_mode {
-                return Ok(Vec::new());
-            }
-            return Err(classify_herdr_error(&out.stderr));
-        }
-        let trimmed = out.stdout.trim();
-        if trimmed.is_empty() {
-            if self.test_mode {
-                return Ok(Vec::new());
-            }
-            return Err(PatmatError::new(
-                ErrorCode::HostUnsupported,
-                "herdr session list --json returned empty output",
-            )
-            .with_stage("host")
-            .with_host("herdr"));
-        }
-        let val: Value = serde_json::from_str(trimmed).map_err(|e| {
-            PatmatError::new(
-                ErrorCode::HostUnsupported,
-                format!("herdr session list --json returned unrecognized format: {e}"),
-            )
-            .with_stage("host")
-            .with_host("herdr")
-        })?;
-        let Some(sessions) = val.get("sessions").and_then(Value::as_array) else {
-            return Err(PatmatError::new(
-                ErrorCode::HostUnsupported,
-                "herdr session list --json missing \"sessions\" array",
-            )
-            .with_stage("host")
-            .with_host("herdr"));
-        };
-        let mut out_sessions = Vec::new();
-        for s in sessions {
-            if s.get("running").and_then(Value::as_bool) != Some(true) {
-                continue;
-            }
-            let Some(name) = s.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(socket_path) = s.get("socket_path").and_then(Value::as_str) else {
-                continue;
-            };
-            let host_gen = s
-                .get("generation")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| endpoint_generation(socket_path));
-            out_sessions.push(WorkspaceSession {
-                host: HostKind::Herdr,
-                session_name: name.to_string(),
-                endpoint: socket_path.to_string(),
-                host_generation: host_gen,
-            });
-        }
-        Ok(out_sessions)
+        self.list_all_sessions().map(|l| l.running)
     }
 
     fn roster(&self, session: &WorkspaceSession, _now_ms: i64) -> HostResult<Vec<HostAgent>> {
@@ -423,6 +574,30 @@ impl HostAdapter for HerdrAdapter {
         Err(PatmatError::new(ErrorCode::IdentityUnverified, msg)
             .with_stage("identity")
             .with_host("herdr"))
+    }
+
+    fn private_relay_policy(&self, claims: &CallerClaims) -> HostRelayPolicy {
+        let Ok(bin) = self.bin() else {
+            return HostRelayPolicy::Unspecified;
+        };
+        let Ok(out) = run_host_command(
+            bin,
+            &["session", "list", "--json"],
+            &self.exec_env,
+            &[],
+            None,
+            INSPECT_TIMEOUT,
+            &self.limiter,
+        ) else {
+            return HostRelayPolicy::Unspecified;
+        };
+        if out.status != Some(0) {
+            return HostRelayPolicy::Unspecified;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(out.stdout.trim()) else {
+            return HostRelayPolicy::Unspecified;
+        };
+        evaluate_herdr_session_list_relay_policy(&val, claims.socket_path.as_deref())
     }
 
     fn update_card(&self, target: &VerifiedInstance, card: &CardPatch) -> HostResult<HostAgent> {
@@ -759,511 +934,15 @@ impl HostAdapter for HerdrAdapter {
     }
 
     fn spawn(&self, parent: &VerifiedInstance, spec: &SpawnSpec) -> HostResult<SpawnEvidence> {
-        let session = &parent.session;
+        self.spawn_internal(&parent.session, Some(parent), spec)
+    }
 
-        // 1. Resolve the verified caller's workspace ID in the same named herdr session.
-        let pane_val = self
-            .call(Some(session), &["pane", "get", &parent.pane_id])
-            .map_err(|e| {
-                PatmatError::new(
-                    e.code,
-                    format!("Failed to look up your pane: {}", e.message),
-                )
-                .with_stage("spawn")
-                .with_host("herdr")
-                .with_target(&parent.pane_id)
-            })?;
-        let ws_id = pane_val
-            .get("result")
-            .and_then(|r| r.get("pane"))
-            .and_then(|p| p.get("workspace_id"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                PatmatError::new(
-                    ErrorCode::HostUnsupported,
-                    format!("herdr pane get {} missing workspace_id", parent.pane_id),
-                )
-                .with_stage("spawn")
-                .with_host("herdr")
-            })?
-            .to_string();
-
-        // 2. Create a new unfocused tab in the caller's workspace with the requested cwd & label.
-        let tab_label = spec
-            .short
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&spec.base_name);
-        let tab_val = self
-            .call(
-                Some(session),
-                &[
-                    "tab",
-                    "create",
-                    "--workspace",
-                    &ws_id,
-                    "--cwd",
-                    &spec.cwd,
-                    "--label",
-                    tab_label,
-                    "--no-focus",
-                ],
-            )
-            .map_err(|e| {
-                PatmatError::new(e.code, format!("Failed to create a new tab: {}", e.message))
-                    .with_stage("spawn")
-                    .with_host("herdr")
-            })?;
-        let tab_id = tab_val
-            .get("result")
-            .and_then(|r| r.get("tab"))
-            .and_then(|t| t.get("tab_id"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                PatmatError::new(
-                    ErrorCode::HostUnsupported,
-                    "herdr tab create response missing result.tab.tab_id",
-                )
-                .with_stage("spawn")
-                .with_host("herdr")
-            })?
-            .to_string();
-        let new_pane = tab_val
-            .get("result")
-            .and_then(|r| r.get("root_pane"))
-            .and_then(|p| p.get("pane_id"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                let _ = self.call(Some(session), &["tab", "close", &tab_id]);
-                PatmatError::new(
-                    ErrorCode::HostUnsupported,
-                    "herdr tab create response missing result.root_pane.pane_id",
-                )
-                .with_stage("spawn")
-                .with_host("herdr")
-            })?
-            .to_string();
-
-        // 3. Start the requested CLI with Codex startup flags, hybrid non-intrusive context
-        //    injection args, optional Q14 Stage 3a positional initial prompt, collision fallback,
-        //    and bounded `agent_pane_busy` retry ONLY when provably not started (rulings Q24, #24).
-        const MAX_PANE_BUSY_RETRIES: usize = 3;
-        let candidates = candidate_spawn_names(&spec.base_name, spec.explicit_name.is_some());
-        let mut launch_args = build_spawn_cli_args(HostKind::Herdr, &spec.kind, &spec.args);
-        launch_args.extend(spec.context_injection_args.iter().cloned());
-        if let Some(ref prompt) = spec.initial_prompt {
-            if !prompt.is_empty() {
-                launch_args.push(prompt.clone());
-            }
-        }
-        let child_addr = HostAddress {
-            session: session.clone(),
-            pane_id: new_pane.clone(),
-        };
-        let mut started: Option<String> = None;
-        let mut launch_blocked = false;
-        let mut last_err: Option<PatmatError> = None;
-        let mut pane_has_unknown_agent = false;
-
-        for candidate in &candidates {
-            let mut argv: Vec<&str> = vec![
-                "agent",
-                "start",
-                candidate.as_str(),
-                "--kind",
-                &spec.kind,
-                "--pane",
-                &new_pane,
-            ];
-            if !launch_args.is_empty() {
-                argv.push("--");
-                for a in &launch_args {
-                    argv.push(a.as_str());
-                }
-            }
-            let mut busy_retries = 0usize;
-            loop {
-                match self.call_with_timeout(Some(session), &argv, SPAWN_TIMEOUT) {
-                    Ok(_) => {
-                        started = Some(candidate.clone());
-                        launch_blocked = false;
-                        break;
-                    }
-                    Err(boxed) => match *boxed {
-                        (Some(code), _) if code == "agent_not_ready" => {
-                            started = Some(candidate.clone());
-                            launch_blocked = true;
-                            break;
-                        }
-                        (Some(code), err) if code == "agent_name_taken" => {
-                            last_err = Some(err);
-                            break;
-                        }
-                        (Some(code), err) if code == "agent_pane_busy" => {
-                            let (agent_not_found, agent_succeeded) =
-                                match self.inspect(&child_addr, 0) {
-                                    Ok(_) => (false, true),
-                                    Err(e) if e.code == ErrorCode::TargetNotFound => (true, false),
-                                    Err(_) => (false, false),
-                                };
-                            let pane_info =
-                                self.call(Some(session), &["pane", "get", &new_pane]).ok();
-                            let process_info = self
-                                .call(
-                                    Some(session),
-                                    &["pane", "process-info", "--pane", &new_pane],
-                                )
-                                .ok();
-                            match verify_herdr_pane_busy_can_retry(
-                                agent_not_found,
-                                agent_succeeded,
-                                pane_info.as_ref(),
-                                process_info.as_ref(),
-                                &spec.kind,
-                            ) {
-                                PaneBusyDecision::RetryAllowed
-                                    if busy_retries < MAX_PANE_BUSY_RETRIES =>
-                                {
-                                    busy_retries += 1;
-                                    let delay = if self.test_mode {
-                                        Duration::from_millis(20)
-                                    } else {
-                                        Duration::from_millis(400 * (busy_retries as u64))
-                                    };
-                                    thread::sleep(delay);
-                                    continue;
-                                }
-                                PaneBusyDecision::RetryAllowed => {
-                                    last_err = Some(err.with_retry_safe(true));
-                                    break;
-                                }
-                                PaneBusyDecision::AgentAlreadyPresent => {
-                                    pane_has_unknown_agent = true;
-                                    last_err = Some(
-                                        PatmatError::new(
-                                            ErrorCode::OperationUnknown,
-                                            format!(
-                                                "herdr reported agent_pane_busy on new pane {new_pane}, and an agent is already present there; not retrying start."
-                                            ),
-                                        )
-                                        .with_stage("spawn")
-                                        .with_host("herdr")
-                                        .with_target(&new_pane)
-                                        .with_retry_safe(false)
-                                        .with_next_step(format!(
-                                            "Inspect pane {new_pane} before taking further action; do not blindly spawn another."
-                                        )),
-                                    );
-                                    break;
-                                }
-                                PaneBusyDecision::CannotVerify => {
-                                    // Fail closed: we could not prove whether an agent already
-                                    // started on `new_pane`, so neither retry nor blindly close tab.
-                                    pane_has_unknown_agent = true;
-                                    last_err = Some(err.with_retry_safe(false));
-                                    break;
-                                }
-                            }
-                        }
-                        (_, err) => {
-                            last_err = Some(err);
-                            break;
-                        }
-                    },
-                }
-            }
-            if started.is_some() {
-                break;
-            }
-            if last_err
-                .as_ref()
-                .is_some_and(|e| e.code == ErrorCode::OperationConflict)
-                && spec.explicit_name.is_none()
-            {
-                continue;
-            }
-            break;
-        }
-
-        let Some(started_name) = started else {
-            if !pane_has_unknown_agent {
-                let _ = self.call(Some(session), &["tab", "close", &tab_id]);
-            }
-            if let Some(err) = last_err {
-                if err.code == ErrorCode::TargetGone {
-                    return Err(spawn_exited_immediately_error(
-                        HostKind::Herdr,
-                        &spec.kind,
-                        &new_pane,
-                    ));
-                }
-                if err.code == ErrorCode::OperationUnknown {
-                    return Err(err);
-                }
-                return Err(PatmatError::new(
-                    err.code,
-                    format!("Failed to start {}: {}", spec.kind, err.message),
-                )
-                .with_stage("spawn")
-                .with_host("herdr")
-                .with_recovery(err.recovery)
-                .with_retry_safe(err.retry_safe));
-            }
-            return Err(PatmatError::new(
-                ErrorCode::HostUnavailable,
-                format!("Failed to start {}: unknown error", spec.kind),
-            )
-            .with_stage("spawn")
-            .with_host("herdr"));
-        };
-
-        // 4. Rename tab if auto-naming picked a suffixed name and no custom --name was supplied.
-        if spec.short.as_deref().unwrap_or("").is_empty() && started_name != spec.base_name {
-            let _ = self.call(Some(session), &["tab", "rename", &tab_id, &started_name]);
-        }
-
-        // 5. Project corroborating metadata onto the new pane (parent token is projection only;
-        //    daemon SQLite `spawn_relations` is authoritative per Q24).
-        let tok_name = format!("name={started_name}");
-        let tok_parent = format!("parent={}", parent.pane_id);
-        let tok_short = spec
-            .short
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(|s| format!("short={s}"));
-        let tok_role = spec
-            .role
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(|r| format!("role={r}"));
-        let mut meta_args: Vec<&str> = vec![
-            "pane",
-            "report-metadata",
-            &new_pane,
-            "--source",
-            "patmat",
-            "--token",
-            &tok_name,
-            "--token",
-            &tok_parent,
-        ];
-        if let Some(ref s) = tok_short {
-            meta_args.push("--token");
-            meta_args.push(s);
-        }
-        if let Some(ref r) = tok_role {
-            meta_args.push("--token");
-            meta_args.push(r);
-        }
-        let _ = self.call(Some(session), &meta_args);
-
-        // 6. Inspect the newly spawned child and detect immediate exit (`TargetGone`, zero screen leak).
-        let mut child_agent = match self.inspect(&child_addr, 0) {
-            Ok(agent) => Some(agent),
-            Err(e) if e.code == ErrorCode::TargetNotFound => {
-                let in_roster = self
-                    .roster(session, 0)
-                    .ok()
-                    .and_then(|agents| agents.into_iter().find(|a| a.pane_id == new_pane));
-                if in_roster.is_none() {
-                    let _ = self.call(Some(session), &["tab", "close", &tab_id]);
-                    return Err(spawn_exited_immediately_error(
-                        HostKind::Herdr,
-                        &spec.kind,
-                        &new_pane,
-                    ));
-                }
-                in_roster
-            }
-            Err(_) => self
-                .roster(session, 0)
-                .ok()
-                .and_then(|agents| agents.into_iter().find(|a| a.pane_id == new_pane)),
-        };
-
-        // 7. In-memory screen inspection + verified-version Codex update-dialog safe Skip (at most
-        //    ONCE, NEVER blind Enter, NEVER skipping login/trust/hook/approval/choice prompts).
-        let mut screen_snap = self.read_screen(&child_addr, 40).ok();
-        let mut update_dialog_skipped = false;
-        if let Some(ref snap) = screen_snap {
-            if let CodexUpdateSkipPlan::SkipWithKeys { keys, .. } =
-                plan_codex_update_skip(&spec.kind, spec.cli_version.as_deref(), &snap.raw_ansi)
-            {
-                if self.send_keys(session, &new_pane, &keys).is_ok() {
-                    let settle = if self.test_mode {
-                        Duration::from_millis(20)
-                    } else {
-                        Duration::from_millis(350)
-                    };
-                    thread::sleep(settle);
-                    match self.inspect(&child_addr, 0) {
-                        Ok(refreshed) => {
-                            child_agent = Some(refreshed);
-                        }
-                        Err(e) if e.code == ErrorCode::TargetNotFound => {
-                            let _ = self.call(Some(session), &["tab", "close", &tab_id]);
-                            return Err(spawn_exited_immediately_error(
-                                HostKind::Herdr,
-                                &spec.kind,
-                                &new_pane,
-                            ));
-                        }
-                        Err(_) => {}
-                    }
-                    match self.read_screen(&child_addr, 40) {
-                        Ok(snap_after) => {
-                            let assess_after = snap_after.assess_for_host();
-                            if assess_after.prompt_kind != ScreenPromptKind::Update {
-                                update_dialog_skipped = true;
-                                if launch_blocked {
-                                    let still_blocked_host =
-                                        child_agent.as_ref().is_some_and(|a| a.status == "blocked");
-                                    if !still_blocked_host
-                                        && assess_after.prompt_kind == ScreenPromptKind::None
-                                    {
-                                        launch_blocked = false;
-                                    }
-                                }
-                            }
-                            screen_snap = Some(snap_after);
-                        }
-                        Err(_) => {
-                            // Post-skip screen read failed: we cannot prove the Update dialog
-                            // cleared, so NEVER report `update_dialog_skipped = true` and NEVER
-                            // clear `launch_blocked`.
-                            screen_snap = None;
-                            launch_blocked = true;
-                        }
-                    }
-                }
-            }
-        }
-
-        // 8. Q14 Stage 3a first-session initialization poll: if `herdr` `codex` was started with a
-        //    positional `initial_prompt` and currently sits at clean pre-turn-1 (`terminal_id` +
-        //    `agent_session: null`), poll briefly for `herdr:codex` `agent_session` materialization.
-        if spec.kind == "codex"
-            && spec
-                .initial_prompt
-                .as_deref()
-                .is_some_and(|p| !p.is_empty())
-        {
-            if let Some(tid) = child_agent
-                .as_ref()
-                .and_then(herdr_codex_spawn_terminal_incarnation)
-                .map(|inc| inc.value)
-            {
-                if let Ok(Some(upgraded)) = self.await_herdr_codex_first_session(&child_addr, &tid)
-                {
-                    child_agent = Some(upgraded);
-                    screen_snap = self.read_screen(&child_addr, 40).ok();
-                }
-            }
-        }
-
-        // 9. Brief idle confirmation (AC3): require two consecutive stable empty/idle observations
-        //    separated by a brief settle window before classifying as input-safe.
-        let mut screen_assessment = screen_snap.as_ref().map(ScreenSnapshot::assess_for_host);
-        let mut brief_idle_confirmed = false;
-        let initial_host_status = child_agent
-            .as_ref()
-            .map(|a| a.status.as_str())
-            .unwrap_or("unknown");
-        let initial_idle = initial_host_status == "idle" || initial_host_status == "done";
-        if !launch_blocked && initial_idle && screen_assessment.is_some_and(|s| s.safe_to_submit())
-        {
-            let seq1 = child_agent
-                .as_ref()
-                .and_then(|a| a.raw.get("state_change_seq").and_then(Value::as_i64));
-            let tid1 = child_agent
-                .as_ref()
-                .and_then(|a| a.raw.get("terminal_id").and_then(Value::as_str))
-                .map(str::to_string);
-            let brief_delay = if self.test_mode {
-                Duration::from_millis(20)
-            } else {
-                Duration::from_millis(250)
-            };
-            thread::sleep(brief_delay);
-
-            match self.inspect(&child_addr, 0) {
-                Ok(agent2) => {
-                    let snap2 = self.read_screen(&child_addr, 40).ok();
-                    let assess2 = snap2.as_ref().map(ScreenSnapshot::assess_for_host);
-                    let seq2 = agent2.raw.get("state_change_seq").and_then(Value::as_i64);
-                    let tid2 = agent2
-                        .raw
-                        .get("terminal_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                    let status2_idle = agent2.status == "idle" || agent2.status == "done";
-                    let stable = status2_idle
-                        && seq2 == seq1
-                        && tid2 == tid1
-                        && assess2.is_some_and(|s| s.safe_to_submit());
-                    child_agent = Some(agent2);
-                    screen_assessment = assess2;
-                    brief_idle_confirmed = stable;
-                }
-                Err(e) if e.code == ErrorCode::TargetNotFound => {
-                    let _ = self.call(Some(session), &["tab", "close", &tab_id]);
-                    return Err(spawn_exited_immediately_error(
-                        HostKind::Herdr,
-                        &spec.kind,
-                        &new_pane,
-                    ));
-                }
-                Err(_) => {
-                    brief_idle_confirmed = false;
-                }
-            }
-        }
-
-        let identity_verified = child_agent
-            .as_ref()
-            .is_some_and(|a| a.listed && a.identity_verified && a.incarnation.is_some());
-        let clean_pre_turn1_pending = !identity_verified
-            && spec.kind == "codex"
-            && child_agent
-                .as_ref()
-                .and_then(herdr_codex_spawn_terminal_incarnation)
-                .is_some();
-        let host_status = child_agent
-            .as_ref()
-            .map(|a| a.status.clone())
-            .unwrap_or_else(|| "unknown".to_string());
-
-        let decision = evaluate_startup_readiness(&StartupObservation {
-            identity_verified,
-            clean_pre_turn1_pending,
-            host_reported: true,
-            host_status,
-            host_launch_blocked: launch_blocked,
-            screen: screen_assessment,
-            brief_idle_confirmed,
-            update_dialog_skipped,
-            fresh_hc_placeholder_allowed: false,
-        });
-
-        Ok(SpawnEvidence {
-            pane_id: new_pane,
-            tab_id: Some(tab_id),
-            name: started_name,
-            readiness: HostSpawnReadiness::from(decision.readiness),
-            identity_stage: decision.identity_stage,
-            input_state: decision.input_state,
-            blocking_prompt: decision.blocking_prompt,
-            background_working: decision.background_working,
-            brief_idle_confirmed: decision.brief_idle_confirmed,
-            update_dialog_skipped: decision.update_dialog_skipped,
-            reported: true,
-            safe_for_post_start_once: decision.safe_for_post_start_once,
-            child_agent,
-            native_parent: Some(parent.pane_id.clone()),
-        })
+    fn start_main_agent(
+        &self,
+        session: &WorkspaceSession,
+        spec: &SpawnSpec,
+    ) -> HostResult<SpawnEvidence> {
+        self.spawn_internal(session, None, spec)
     }
 
     fn dismiss(&self, child: &VerifiedInstance, spec: &DismissSpec) -> HostResult<CloseEvidence> {
@@ -1974,6 +1653,561 @@ impl HostAdapter for HerdrAdapter {
             }
         }
         Ok(None)
+    }
+}
+
+impl HerdrAdapter {
+    fn resolve_main_agent_workspace_id(&self, session: &WorkspaceSession) -> Option<String> {
+        if let Ok(ws_val) = self.call(Some(session), &["workspace", "list"]) {
+            let list = ws_val
+                .get("result")
+                .and_then(|r| r.get("workspaces").or(Some(r)))
+                .or_else(|| ws_val.get("workspaces"))
+                .and_then(Value::as_array);
+            if let Some(arr) = list {
+                let pick = arr
+                    .iter()
+                    .find(|w| w.get("focused").and_then(Value::as_bool) == Some(true))
+                    .or_else(|| arr.first());
+                if let Some(id) = pick
+                    .and_then(|w| w.get("workspace_id").or_else(|| w.get("id")))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(id.to_string());
+                }
+            }
+        }
+        if let Ok(agents) = self.roster(session, 0) {
+            if let Some(first) = agents.first() {
+                if let Ok(pane_val) = self.call(Some(session), &["pane", "get", &first.pane_id]) {
+                    if let Some(ws_id) = pane_val
+                        .get("result")
+                        .and_then(|r| r.get("pane"))
+                        .and_then(|p| p.get("workspace_id"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return Some(ws_id.to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn spawn_internal(
+        &self,
+        session: &WorkspaceSession,
+        parent: Option<&VerifiedInstance>,
+        spec: &SpawnSpec,
+    ) -> HostResult<SpawnEvidence> {
+        // 1. Resolve workspace ID: for sub-agents require the verified parent's workspace;
+        //    for independent Main Agents prefer the focused workspace or omit `--workspace`.
+        let ws_id: Option<String> = if let Some(parent) = parent {
+            let pane_val = self
+                .call(Some(session), &["pane", "get", &parent.pane_id])
+                .map_err(|e| {
+                    PatmatError::new(
+                        e.code,
+                        format!("Failed to look up your pane: {}", e.message),
+                    )
+                    .with_stage("spawn")
+                    .with_host("herdr")
+                    .with_target(&parent.pane_id)
+                })?;
+            let id = pane_val
+                .get("result")
+                .and_then(|r| r.get("pane"))
+                .and_then(|p| p.get("workspace_id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    PatmatError::new(
+                        ErrorCode::HostUnsupported,
+                        format!("herdr pane get {} missing workspace_id", parent.pane_id),
+                    )
+                    .with_stage("spawn")
+                    .with_host("herdr")
+                })?
+                .to_string();
+            Some(id)
+        } else {
+            self.resolve_main_agent_workspace_id(session)
+        };
+
+        // 2. Create a new unfocused tab in the target workspace with the requested cwd & label.
+        let tab_label = spec
+            .short
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&spec.base_name);
+        let mut tab_args: Vec<&str> = vec!["tab", "create"];
+        if let Some(ref ws) = ws_id {
+            tab_args.push("--workspace");
+            tab_args.push(ws.as_str());
+        }
+        tab_args.extend(["--cwd", &spec.cwd, "--label", tab_label, "--no-focus"]);
+        let tab_val = self.call(Some(session), &tab_args).map_err(|e| {
+            PatmatError::new(e.code, format!("Failed to create a new tab: {}", e.message))
+                .with_stage(if parent.is_some() {
+                    "spawn"
+                } else {
+                    "start_agent"
+                })
+                .with_host("herdr")
+        })?;
+        let tab_id = tab_val
+            .get("result")
+            .and_then(|r| r.get("tab"))
+            .and_then(|t| t.get("tab_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                PatmatError::new(
+                    ErrorCode::HostUnsupported,
+                    "herdr tab create response missing result.tab.tab_id",
+                )
+                .with_stage("spawn")
+                .with_host("herdr")
+            })?
+            .to_string();
+        let new_pane = tab_val
+            .get("result")
+            .and_then(|r| r.get("root_pane"))
+            .and_then(|p| p.get("pane_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                let _ = self.call(Some(session), &["tab", "close", &tab_id]);
+                PatmatError::new(
+                    ErrorCode::HostUnsupported,
+                    "herdr tab create response missing result.root_pane.pane_id",
+                )
+                .with_stage("spawn")
+                .with_host("herdr")
+            })?
+            .to_string();
+
+        // 3. Start the requested CLI with Codex startup flags, hybrid non-intrusive context
+        //    injection args, optional Q14 Stage 3a positional initial prompt, collision fallback,
+        //    and bounded `agent_pane_busy` retry ONLY when provably not started (rulings Q24, #24).
+        const MAX_PANE_BUSY_RETRIES: usize = 3;
+        let candidates = candidate_spawn_names(&spec.base_name, spec.explicit_name.is_some());
+        let mut launch_args = build_spawn_cli_args(HostKind::Herdr, &spec.kind, &spec.args);
+        launch_args.extend(spec.context_injection_args.iter().cloned());
+        if let Some(ref prompt) = spec.initial_prompt {
+            if !prompt.is_empty() {
+                launch_args.push(prompt.clone());
+            }
+        }
+        let child_addr = HostAddress {
+            session: session.clone(),
+            pane_id: new_pane.clone(),
+        };
+        let mut started: Option<String> = None;
+        let mut launch_blocked = false;
+        let mut last_err: Option<PatmatError> = None;
+        let mut pane_has_unknown_agent = false;
+
+        for candidate in &candidates {
+            let mut argv: Vec<&str> = vec![
+                "agent",
+                "start",
+                candidate.as_str(),
+                "--kind",
+                &spec.kind,
+                "--pane",
+                &new_pane,
+            ];
+            if !launch_args.is_empty() {
+                argv.push("--");
+                for a in &launch_args {
+                    argv.push(a.as_str());
+                }
+            }
+            let mut busy_retries = 0usize;
+            loop {
+                match self.call_with_timeout(Some(session), &argv, SPAWN_TIMEOUT) {
+                    Ok(_) => {
+                        started = Some(candidate.clone());
+                        launch_blocked = false;
+                        break;
+                    }
+                    Err(boxed) => match *boxed {
+                        (Some(code), _) if code == "agent_not_ready" => {
+                            started = Some(candidate.clone());
+                            launch_blocked = true;
+                            break;
+                        }
+                        (Some(code), err) if code == "agent_name_taken" => {
+                            last_err = Some(err);
+                            break;
+                        }
+                        (Some(code), err) if code == "agent_pane_busy" => {
+                            let (agent_not_found, agent_succeeded) =
+                                match self.inspect(&child_addr, 0) {
+                                    Ok(_) => (false, true),
+                                    Err(e) if e.code == ErrorCode::TargetNotFound => (true, false),
+                                    Err(_) => (false, false),
+                                };
+                            let pane_info =
+                                self.call(Some(session), &["pane", "get", &new_pane]).ok();
+                            let process_info = self
+                                .call(
+                                    Some(session),
+                                    &["pane", "process-info", "--pane", &new_pane],
+                                )
+                                .ok();
+                            match verify_herdr_pane_busy_can_retry(
+                                agent_not_found,
+                                agent_succeeded,
+                                pane_info.as_ref(),
+                                process_info.as_ref(),
+                                &spec.kind,
+                            ) {
+                                PaneBusyDecision::RetryAllowed
+                                    if busy_retries < MAX_PANE_BUSY_RETRIES =>
+                                {
+                                    busy_retries += 1;
+                                    let delay = if self.test_mode {
+                                        Duration::from_millis(20)
+                                    } else {
+                                        Duration::from_millis(400 * (busy_retries as u64))
+                                    };
+                                    thread::sleep(delay);
+                                    continue;
+                                }
+                                PaneBusyDecision::RetryAllowed => {
+                                    last_err = Some(err.with_retry_safe(true));
+                                    break;
+                                }
+                                PaneBusyDecision::AgentAlreadyPresent => {
+                                    pane_has_unknown_agent = true;
+                                    last_err = Some(
+                                        PatmatError::new(
+                                            ErrorCode::OperationUnknown,
+                                            format!(
+                                                "herdr reported agent_pane_busy on new pane {new_pane}, and an agent is already present there; not retrying start."
+                                            ),
+                                        )
+                                        .with_stage("spawn")
+                                        .with_host("herdr")
+                                        .with_target(&new_pane)
+                                        .with_retry_safe(false)
+                                        .with_next_step(format!(
+                                            "Inspect pane {new_pane} before taking further action; do not blindly spawn another."
+                                        )),
+                                    );
+                                    break;
+                                }
+                                PaneBusyDecision::CannotVerify => {
+                                    // Fail closed: we could not prove whether an agent already
+                                    // started on `new_pane`, so neither retry nor blindly close tab.
+                                    pane_has_unknown_agent = true;
+                                    last_err = Some(err.with_retry_safe(false));
+                                    break;
+                                }
+                            }
+                        }
+                        (_, err) => {
+                            last_err = Some(err);
+                            break;
+                        }
+                    },
+                }
+            }
+            if started.is_some() {
+                break;
+            }
+            if last_err
+                .as_ref()
+                .is_some_and(|e| e.code == ErrorCode::OperationConflict)
+                && spec.explicit_name.is_none()
+            {
+                continue;
+            }
+            break;
+        }
+
+        let Some(started_name) = started else {
+            if !pane_has_unknown_agent {
+                let _ = self.call(Some(session), &["tab", "close", &tab_id]);
+            }
+            if let Some(err) = last_err {
+                if err.code == ErrorCode::TargetGone {
+                    return Err(spawn_exited_immediately_error(
+                        HostKind::Herdr,
+                        &spec.kind,
+                        &new_pane,
+                    ));
+                }
+                if err.code == ErrorCode::OperationUnknown {
+                    return Err(err);
+                }
+                return Err(PatmatError::new(
+                    err.code,
+                    format!("Failed to start {}: {}", spec.kind, err.message),
+                )
+                .with_stage("spawn")
+                .with_host("herdr")
+                .with_recovery(err.recovery)
+                .with_retry_safe(err.retry_safe));
+            }
+            return Err(PatmatError::new(
+                ErrorCode::HostUnavailable,
+                format!("Failed to start {}: unknown error", spec.kind),
+            )
+            .with_stage("spawn")
+            .with_host("herdr"));
+        };
+
+        // 4. Rename tab if auto-naming picked a suffixed name and no custom --name was supplied.
+        if spec.short.as_deref().unwrap_or("").is_empty() && started_name != spec.base_name {
+            let _ = self.call(Some(session), &["tab", "rename", &tab_id, &started_name]);
+        }
+
+        // 5. Project corroborating metadata onto the new pane (parent token is emitted ONLY for
+        //    sub-agent spawns; independent Main Agents strictly omit `parent=...`).
+        let tok_name = format!("name={started_name}");
+        let tok_parent = parent.map(|p| format!("parent={}", p.pane_id));
+        let tok_short = spec
+            .short
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("short={s}"));
+        let tok_role = spec
+            .role
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|r| format!("role={r}"));
+        let mut meta_args: Vec<&str> = vec![
+            "pane",
+            "report-metadata",
+            &new_pane,
+            "--source",
+            "patmat",
+            "--token",
+            &tok_name,
+        ];
+        if let Some(ref p_tok) = tok_parent {
+            meta_args.push("--token");
+            meta_args.push(p_tok);
+        }
+        if let Some(ref s) = tok_short {
+            meta_args.push("--token");
+            meta_args.push(s);
+        }
+        if let Some(ref r) = tok_role {
+            meta_args.push("--token");
+            meta_args.push(r);
+        }
+        let _ = self.call(Some(session), &meta_args);
+
+        // 6. Inspect the newly spawned child and detect immediate exit (`TargetGone`, zero screen leak).
+        let mut child_agent = match self.inspect(&child_addr, 0) {
+            Ok(agent) => Some(agent),
+            Err(e) if e.code == ErrorCode::TargetNotFound => {
+                let in_roster = self
+                    .roster(session, 0)
+                    .ok()
+                    .and_then(|agents| agents.into_iter().find(|a| a.pane_id == new_pane));
+                if in_roster.is_none() {
+                    let _ = self.call(Some(session), &["tab", "close", &tab_id]);
+                    return Err(spawn_exited_immediately_error(
+                        HostKind::Herdr,
+                        &spec.kind,
+                        &new_pane,
+                    ));
+                }
+                in_roster
+            }
+            Err(_) => self
+                .roster(session, 0)
+                .ok()
+                .and_then(|agents| agents.into_iter().find(|a| a.pane_id == new_pane)),
+        };
+
+        // 7. In-memory screen inspection + verified-version Codex update-dialog safe Skip (at most
+        //    ONCE, NEVER blind Enter, NEVER skipping login/trust/hook/approval/choice prompts).
+        let mut screen_snap = self.read_screen(&child_addr, 40).ok();
+        let mut update_dialog_skipped = false;
+        if let Some(ref snap) = screen_snap {
+            if let CodexUpdateSkipPlan::SkipWithKeys { keys, .. } =
+                plan_codex_update_skip(&spec.kind, spec.cli_version.as_deref(), &snap.raw_ansi)
+            {
+                if self.send_keys(session, &new_pane, &keys).is_ok() {
+                    let settle = if self.test_mode {
+                        Duration::from_millis(20)
+                    } else {
+                        Duration::from_millis(350)
+                    };
+                    thread::sleep(settle);
+                    match self.inspect(&child_addr, 0) {
+                        Ok(refreshed) => {
+                            child_agent = Some(refreshed);
+                        }
+                        Err(e) if e.code == ErrorCode::TargetNotFound => {
+                            let _ = self.call(Some(session), &["tab", "close", &tab_id]);
+                            return Err(spawn_exited_immediately_error(
+                                HostKind::Herdr,
+                                &spec.kind,
+                                &new_pane,
+                            ));
+                        }
+                        Err(_) => {}
+                    }
+                    match self.read_screen(&child_addr, 40) {
+                        Ok(snap_after) => {
+                            let assess_after = snap_after.assess_for_host();
+                            if assess_after.prompt_kind != ScreenPromptKind::Update {
+                                update_dialog_skipped = true;
+                                if launch_blocked {
+                                    let still_blocked_host =
+                                        child_agent.as_ref().is_some_and(|a| a.status == "blocked");
+                                    if !still_blocked_host
+                                        && assess_after.prompt_kind == ScreenPromptKind::None
+                                    {
+                                        launch_blocked = false;
+                                    }
+                                }
+                            }
+                            screen_snap = Some(snap_after);
+                        }
+                        Err(_) => {
+                            // Post-skip screen read failed: we cannot prove the Update dialog
+                            // cleared, so NEVER report `update_dialog_skipped = true` and NEVER
+                            // clear `launch_blocked`.
+                            screen_snap = None;
+                            launch_blocked = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 8. Q14 Stage 3a first-session initialization poll: if `herdr` `codex` was started with a
+        //    positional `initial_prompt` and currently sits at clean pre-turn-1 (`terminal_id` +
+        //    `agent_session: null`), poll briefly for `herdr:codex` `agent_session` materialization.
+        if spec.kind == "codex"
+            && spec
+                .initial_prompt
+                .as_deref()
+                .is_some_and(|p| !p.is_empty())
+        {
+            if let Some(tid) = child_agent
+                .as_ref()
+                .and_then(herdr_codex_spawn_terminal_incarnation)
+                .map(|inc| inc.value)
+            {
+                if let Ok(Some(upgraded)) = self.await_herdr_codex_first_session(&child_addr, &tid)
+                {
+                    child_agent = Some(upgraded);
+                    screen_snap = self.read_screen(&child_addr, 40).ok();
+                }
+            }
+        }
+
+        // 9. Brief idle confirmation (AC3): require two consecutive stable empty/idle observations
+        //    separated by a brief settle window before classifying as input-safe.
+        let mut screen_assessment = screen_snap.as_ref().map(ScreenSnapshot::assess_for_host);
+        let mut brief_idle_confirmed = false;
+        let initial_host_status = child_agent
+            .as_ref()
+            .map(|a| a.status.as_str())
+            .unwrap_or("unknown");
+        let initial_idle = initial_host_status == "idle" || initial_host_status == "done";
+        if !launch_blocked && initial_idle && screen_assessment.is_some_and(|s| s.safe_to_submit())
+        {
+            let seq1 = child_agent
+                .as_ref()
+                .and_then(|a| a.raw.get("state_change_seq").and_then(Value::as_i64));
+            let tid1 = child_agent
+                .as_ref()
+                .and_then(|a| a.raw.get("terminal_id").and_then(Value::as_str))
+                .map(str::to_string);
+            let brief_delay = if self.test_mode {
+                Duration::from_millis(20)
+            } else {
+                Duration::from_millis(250)
+            };
+            thread::sleep(brief_delay);
+
+            match self.inspect(&child_addr, 0) {
+                Ok(agent2) => {
+                    let snap2 = self.read_screen(&child_addr, 40).ok();
+                    let assess2 = snap2.as_ref().map(ScreenSnapshot::assess_for_host);
+                    let seq2 = agent2.raw.get("state_change_seq").and_then(Value::as_i64);
+                    let tid2 = agent2
+                        .raw
+                        .get("terminal_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let status2_idle = agent2.status == "idle" || agent2.status == "done";
+                    let stable = status2_idle
+                        && seq2 == seq1
+                        && tid2 == tid1
+                        && assess2.is_some_and(|s| s.safe_to_submit());
+                    child_agent = Some(agent2);
+                    screen_assessment = assess2;
+                    brief_idle_confirmed = stable;
+                }
+                Err(e) if e.code == ErrorCode::TargetNotFound => {
+                    let _ = self.call(Some(session), &["tab", "close", &tab_id]);
+                    return Err(spawn_exited_immediately_error(
+                        HostKind::Herdr,
+                        &spec.kind,
+                        &new_pane,
+                    ));
+                }
+                Err(_) => {
+                    brief_idle_confirmed = false;
+                }
+            }
+        }
+
+        let identity_verified = child_agent
+            .as_ref()
+            .is_some_and(|a| a.listed && a.identity_verified && a.incarnation.is_some());
+        let clean_pre_turn1_pending = !identity_verified
+            && spec.kind == "codex"
+            && child_agent
+                .as_ref()
+                .and_then(herdr_codex_spawn_terminal_incarnation)
+                .is_some();
+        let host_status = child_agent
+            .as_ref()
+            .map(|a| a.status.clone())
+            .unwrap_or_else(|| "unknown".to_string());
+
+        let decision = evaluate_startup_readiness(&StartupObservation {
+            identity_verified,
+            clean_pre_turn1_pending,
+            host_reported: true,
+            host_status,
+            host_launch_blocked: launch_blocked,
+            screen: screen_assessment,
+            brief_idle_confirmed,
+            update_dialog_skipped,
+            fresh_hc_placeholder_allowed: false,
+        });
+
+        Ok(SpawnEvidence {
+            pane_id: new_pane,
+            tab_id: Some(tab_id),
+            name: started_name,
+            readiness: HostSpawnReadiness::from(decision.readiness),
+            identity_stage: decision.identity_stage,
+            input_state: decision.input_state,
+            blocking_prompt: decision.blocking_prompt,
+            background_working: decision.background_working,
+            brief_idle_confirmed: decision.brief_idle_confirmed,
+            update_dialog_skipped: decision.update_dialog_skipped,
+            reported: true,
+            safe_for_post_start_once: decision.safe_for_post_start_once,
+            child_agent,
+            native_parent: parent.map(|p| p.pane_id.clone()),
+        })
     }
 }
 
@@ -2884,6 +3118,7 @@ mod tests {
         assert_eq!(agy_ok.incarnation.unwrap().value, "uuid-a1");
     }
 
+    #[cfg(unix)]
     #[test]
     fn mf06_herdr_dismiss_fails_closed_when_tab_id_missing_or_panes_mismatch() {
         use std::os::unix::fs::PermissionsExt;
@@ -3046,6 +3281,7 @@ mod tests {
         assert_eq!(err.delivery, Some(DeliveryCertainty::Failed));
     }
 
+    #[cfg(unix)]
     #[test]
     fn p1_herdr_multi_session_same_pane_without_socket_refuses_to_guess() {
         use std::os::unix::fs::PermissionsExt;
@@ -3289,6 +3525,7 @@ esac
         assert!(herdr_codex_spawn_terminal_incarnation(&unlisted).is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn herdr_normalizes_error_status_and_supports_read_screen_and_interrupt() {
         use std::os::unix::fs::PermissionsExt;
@@ -3391,6 +3628,7 @@ esac
         assert!(logged.contains("agent send-keys w1:p9 ctrl+c"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn q14_stage3a_positional_initial_prompt_materializes_verified_codex_session() {
         use std::os::unix::fs::PermissionsExt;
@@ -3547,14 +3785,16 @@ esac
 
         // 2. Spawning `kimi` with no model args passes `--kind kimi` with ZERO hardcoded `--model`
         //    or approval-bypass flags.
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let mock_herdr = dir.path().join("herdr");
-        let log_file = dir.path().join("herdr.log");
-        let sock = dir.path().join("herdr.sock");
-        std::fs::write(&sock, "").unwrap();
-        let script = format!(
-            r#"#!/bin/sh
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let mock_herdr = dir.path().join("herdr");
+            let log_file = dir.path().join("herdr.log");
+            let sock = dir.path().join("herdr.sock");
+            std::fs::write(&sock, "").unwrap();
+            let script = format!(
+                r#"#!/bin/sh
 printf '%s\n' "$*" >> '{}'
 if [ "$1" = pane ] && [ "$2" = get ]; then
   printf '{{"result":{{"pane":{{"pane_id":"w1:p1","workspace_id":"w1"}}}}}}\n'
@@ -3578,67 +3818,69 @@ if [ "$1" = agent ] && [ "$2" = read ]; then
 fi
 printf '{{"result":{{"ok":true}}}}\n'
 "#,
-            log_file.display()
-        );
-        std::fs::write(&mock_herdr, script).unwrap();
-        std::fs::set_permissions(&mock_herdr, std::fs::Permissions::from_mode(0o755)).unwrap();
+                log_file.display()
+            );
+            std::fs::write(&mock_herdr, script).unwrap();
+            std::fs::set_permissions(&mock_herdr, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let env = HostExecEnv {
-            path: format!("{}:/usr/bin:/bin", dir.path().display()),
-            home: Some(dir.path().to_string_lossy().into_owned()),
-            mock_state: None,
-            herdr_bin: Some(mock_herdr),
-            hc_bin: None,
-        };
-        let adapter = HerdrAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), true);
-        let parent = VerifiedInstance {
-            instance_id: "i_parent".into(),
-            session: WorkspaceSession {
-                host: HostKind::Herdr,
-                endpoint: sock.to_string_lossy().into_owned(),
-                session_name: "default".into(),
-                host_generation: "1:1".into(),
-            },
-            pane_id: "w1:p1".into(),
-            kind: "codex".into(),
-            incarnation: Incarnation {
-                kind: "host_session".into(),
-                value: "v1:term_p:uuid-p".into(),
-                source: "herdr:codex".into(),
-            },
-        };
-        let spec = SpawnSpec {
-            kind: "kimi".into(),
-            explicit_name: Some("k-child".into()),
-            base_name: "k-child".into(),
-            short: None,
-            cwd: "/tmp".into(),
-            role: None,
-            args: Vec::new(),
-            context_injection_args: Vec::new(),
-            initial_prompt: None,
-            cli_version: None,
-            hc_scope: None,
-        };
+            let env = HostExecEnv {
+                path: format!("{}:/usr/bin:/bin", dir.path().display()),
+                home: Some(dir.path().to_string_lossy().into_owned()),
+                mock_state: None,
+                herdr_bin: Some(mock_herdr),
+                hc_bin: None,
+            };
+            let adapter = HerdrAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), true);
+            let parent = VerifiedInstance {
+                instance_id: "i_parent".into(),
+                session: WorkspaceSession {
+                    host: HostKind::Herdr,
+                    endpoint: sock.to_string_lossy().into_owned(),
+                    session_name: "default".into(),
+                    host_generation: "1:1".into(),
+                },
+                pane_id: "w1:p1".into(),
+                kind: "codex".into(),
+                incarnation: Incarnation {
+                    kind: "host_session".into(),
+                    value: "v1:term_p:uuid-p".into(),
+                    source: "herdr:codex".into(),
+                },
+            };
+            let spec = SpawnSpec {
+                kind: "kimi".into(),
+                explicit_name: Some("k-child".into()),
+                base_name: "k-child".into(),
+                short: None,
+                cwd: "/tmp".into(),
+                role: None,
+                args: Vec::new(),
+                context_injection_args: Vec::new(),
+                initial_prompt: None,
+                cli_version: None,
+                hc_scope: None,
+            };
 
-        let ev = adapter.spawn(&parent, &spec).unwrap();
-        assert_eq!(ev.readiness, HostSpawnReadiness::Ready);
-        let child = ev.child_agent.expect("child agent");
-        assert_eq!(child.kind, "kimi");
-        assert!(child.identity_verified);
+            let ev = adapter.spawn(&parent, &spec).unwrap();
+            assert_eq!(ev.readiness, HostSpawnReadiness::Ready);
+            let child = ev.child_agent.expect("child agent");
+            assert_eq!(child.kind, "kimi");
+            assert!(child.identity_verified);
 
-        let logged = std::fs::read_to_string(&log_file).unwrap();
-        let start_line = logged
-            .lines()
-            .find(|l| l.starts_with("agent start "))
-            .expect("agent start recorded");
-        assert_eq!(start_line, "agent start k-child --kind kimi --pane w1:p9");
-        assert!(!start_line.contains("--model"));
-        assert!(!start_line.contains("-m"));
-        assert!(!start_line.contains("--yolo"));
-        assert!(!start_line.contains("--auto"));
+            let logged = std::fs::read_to_string(&log_file).unwrap();
+            let start_line = logged
+                .lines()
+                .find(|l| l.starts_with("agent start "))
+                .expect("agent start recorded");
+            assert_eq!(start_line, "agent start k-child --kind kimi --pane w1:p9");
+            assert!(!start_line.contains("--model"));
+            assert!(!start_line.contains("-m"));
+            assert!(!start_line.contains("--yolo"));
+            assert!(!start_line.contains("--auto"));
+        }
     }
 
+    #[cfg(unix)]
     #[test]
     fn herdr_project_progress_writes_clears_and_rejects_screen_text() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -3721,6 +3963,7 @@ printf '{{"result":{{"ok":true}}}}\n'
         assert!(lines[1].contains("--clear-token progress_rev"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn herdr_send_dialog_keys_enforces_allowlist_and_distinguishes_sent_rejected_unknown() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -3833,6 +4076,7 @@ esac
         assert!(logged.contains("agent send-keys w1:p9 esc"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn herdr_steer_four_states_and_interrupt_turn_evidence() {
         use std::os::unix::fs::PermissionsExt;
@@ -3942,6 +4186,7 @@ esac
         assert_eq!(intr.key.as_deref(), Some("ctrl+c"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn x4_herdr_error_passthrough_never_leaks_screen_canary_in_steer_deliver_or_classify() {
         use std::os::unix::fs::PermissionsExt;
@@ -4048,5 +4293,158 @@ esac
         assert_eq!(eperm.code, ErrorCode::HostUnavailable);
         assert!(eperm.message.contains("Operation not permitted"));
         assert!(!eperm.message.contains(canary));
+    }
+
+    #[test]
+    fn fix08_herdr_relay_policy_enforces_top_level_multi_session_and_unmatched_socket_veto() {
+        let top_forbid = serde_json::json!({
+            "allow_private_relay": false,
+            "sessions": [
+                {"name": "s1", "running": true, "socket_path": "/tmp/herdr-s1.sock", "allow_private_relay": true}
+            ]
+        });
+        assert_eq!(
+            evaluate_herdr_session_list_relay_policy(&top_forbid, Some("/tmp/herdr-s1.sock")),
+            HostRelayPolicy::ExplicitlyForbidden
+        );
+        assert_eq!(
+            evaluate_herdr_session_list_relay_policy(&top_forbid, None),
+            HostRelayPolicy::ExplicitlyForbidden
+        );
+
+        let multi = serde_json::json!({
+            "sessions": [
+                {"name": "restricted", "running": true, "socket_path": "/tmp/herdr-forbid.sock", "allow_private_relay": false},
+                {"name": "open", "running": true, "socket_path": "/tmp/herdr-allow.sock", "allow_private_relay": true},
+                {"name": "neutral", "running": true, "socket_path": "/tmp/herdr-neutral.sock"},
+                {"name": "stopped", "running": false, "socket_path": "/tmp/herdr-stopped.sock", "allow_private_relay": false}
+            ]
+        });
+        // Multi-session without socket -> any running session veto denies.
+        assert_eq!(
+            evaluate_herdr_session_list_relay_policy(&multi, None),
+            HostRelayPolicy::ExplicitlyForbidden
+        );
+        // Unmatched user-supplied socket MUST NEVER bypass a running session's veto.
+        assert_eq!(
+            evaluate_herdr_session_list_relay_policy(&multi, Some("/tmp/herdr-bogus.sock")),
+            HostRelayPolicy::ExplicitlyForbidden
+        );
+        // Explicitly matching the forbidding session -> ExplicitlyForbidden.
+        assert_eq!(
+            evaluate_herdr_session_list_relay_policy(&multi, Some("/tmp/herdr-forbid.sock")),
+            HostRelayPolicy::ExplicitlyForbidden
+        );
+        // Explicitly matching the allowed session -> ExplicitlyPermitted.
+        assert_eq!(
+            evaluate_herdr_session_list_relay_policy(&multi, Some("/tmp/herdr-allow.sock")),
+            HostRelayPolicy::ExplicitlyPermitted
+        );
+        // Explicitly matching a session with no explicit override -> Unspecified (effective policy).
+        assert_eq!(
+            evaluate_herdr_session_list_relay_policy(&multi, Some("/tmp/herdr-neutral.sock")),
+            HostRelayPolicy::Unspecified
+        );
+
+        // Single running forbidding session + unmatched bogus socket -> still ExplicitlyForbidden.
+        let single_forbid = serde_json::json!({
+            "sessions": [
+                {"name": "only", "running": true, "socket_path": "/tmp/herdr-only.sock", "private_relay": "forbid"}
+            ]
+        });
+        assert_eq!(
+            evaluate_herdr_session_list_relay_policy(&single_forbid, None),
+            HostRelayPolicy::ExplicitlyForbidden
+        );
+        assert_eq!(
+            evaluate_herdr_session_list_relay_policy(&single_forbid, Some("/tmp/herdr-fake.sock")),
+            HostRelayPolicy::ExplicitlyForbidden
+        );
+
+        // Duplicate socket entries where one forbids -> not uniquely matched -> ExplicitlyForbidden.
+        let dup_sock = serde_json::json!({
+            "sessions": [
+                {"name": "dup1", "running": true, "socket_path": "/tmp/herdr-dup.sock", "allow_private_relay": true},
+                {"name": "dup2", "running": true, "socket_path": "/tmp/herdr-dup.sock", "allow_private_relay": false}
+            ]
+        });
+        assert_eq!(
+            evaluate_herdr_session_list_relay_policy(&dup_sock, Some("/tmp/herdr-dup.sock")),
+            HostRelayPolicy::ExplicitlyForbidden
+        );
+
+        // Multi-session where none forbid -> Unspecified when no socket is supplied.
+        let multi_ok = serde_json::json!({
+            "sessions": [
+                {"name": "a", "running": true, "socket_path": "/tmp/herdr-a.sock", "allow_private_relay": true},
+                {"name": "b", "running": true, "socket_path": "/tmp/herdr-b.sock"}
+            ]
+        });
+        assert_eq!(
+            evaluate_herdr_session_list_relay_policy(&multi_ok, None),
+            HostRelayPolicy::Unspecified
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fix08_herdr_adapter_private_relay_policy_queries_live_cli() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock_herdr = dir.path().join("herdr");
+        let sessions_file = dir.path().join("sessions.json");
+        std::fs::write(
+            &sessions_file,
+            r#"{"sessions":[{"name":"forbid","running":true,"socket_path":"/tmp/h-forbid.sock","allow_private_relay":false},{"name":"allow","running":true,"socket_path":"/tmp/h-allow.sock","allow_private_relay":true}]}"#,
+        )
+        .unwrap();
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"session\" ] && [ \"$2\" = \"list\" ]; then\n  cat '{}'\n  exit 0\nfi\nexit 1\n",
+            sessions_file.display()
+        );
+        std::fs::write(&mock_herdr, script).unwrap();
+        std::fs::set_permissions(&mock_herdr, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HostExecEnv {
+            path: format!("{}:/usr/bin:/bin", dir.path().display()),
+            home: Some(dir.path().to_string_lossy().into_owned()),
+            mock_state: None,
+            herdr_bin: Some(mock_herdr),
+            hc_bin: None,
+        };
+        let adapter = HerdrAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), false);
+
+        // Routing-only claims with no socket -> veto enforced.
+        let no_sock = CallerClaims {
+            host: Some(HostKind::Herdr),
+            ..CallerClaims::default()
+        };
+        assert_eq!(
+            adapter.private_relay_policy(&no_sock),
+            HostRelayPolicy::ExplicitlyForbidden
+        );
+
+        // Unmatched socket -> veto enforced.
+        let bogus_sock = CallerClaims {
+            host: Some(HostKind::Herdr),
+            socket_path: Some("/tmp/h-bogus.sock".into()),
+            ..CallerClaims::default()
+        };
+        assert_eq!(
+            adapter.private_relay_policy(&bogus_sock),
+            HostRelayPolicy::ExplicitlyForbidden
+        );
+
+        // Explicitly matched allowed session -> ExplicitlyPermitted.
+        let allow_sock = CallerClaims {
+            host: Some(HostKind::Herdr),
+            socket_path: Some("/tmp/h-allow.sock".into()),
+            ..CallerClaims::default()
+        };
+        assert_eq!(
+            adapter.private_relay_policy(&allow_sock),
+            HostRelayPolicy::ExplicitlyPermitted
+        );
     }
 }

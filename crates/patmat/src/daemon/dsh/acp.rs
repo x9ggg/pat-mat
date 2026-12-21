@@ -18,6 +18,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use patmat_core::VERSION;
+use patmat_core::dsh_transcript::{
+    encode_dsh_permission_requested, encode_dsh_permission_resolved, encode_dsh_prompt_completed,
+    encode_dsh_prompt_submitted, encode_dsh_session_update, encode_dsh_transport_closed,
+};
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::evidence::ExecutionState;
 use serde::{Deserialize, Serialize};
@@ -27,10 +31,59 @@ use crate::sys::now_utc_ms;
 
 const MAX_ACP_FRAME_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ASSISTANT_TEXT_BYTES: usize = 128 * 1024;
+const MAX_TURN_EVENTS_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TOOL_CALLS_RETAINED: usize = 256;
 const MAX_DELIVERED_PROMPTS_RETAINED: usize = 128;
 const MAX_COMPLETED_PROMPTS_RETAINED: usize = 64;
 const MAX_STATE_TRANSITIONS_RETAINED: usize = 64;
+
+/// Structured permission option advertised by `dsh` in `session/request_permission`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpPermissionOption {
+    pub option_id: String,
+    pub label: String,
+    pub kind: String,
+}
+
+/// Live pending `session/request_permission` prompt awaiting authorized `answer`/`answer_dialog`
+/// or explicit cancellation (NEVER persisted to disk, NEVER auto-approved).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpPendingPermission {
+    pub request_id: Value,
+    pub tool_call_id: String,
+    pub tool_title: String,
+    pub prompt_id: Option<u64>,
+    pub options: Vec<AcpPermissionOption>,
+    pub observed_at_ms: i64,
+}
+
+/// Authorized answer sent back to `dsh` for a pending `session/request_permission`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AcpPermissionOutcome {
+    Selected { option_id: String },
+    Cancelled,
+}
+
+/// Reconstructed state seed handed from a detached `dsh-bridge` on Daemon restart reattach (#45).
+#[derive(Clone, Debug)]
+pub struct AcpReattachSeed {
+    pub session_id: String,
+    pub next_rpc_id: u64,
+    pub state: AcpSessionState,
+    pub inflight_prompt_id: Option<u64>,
+    pub inflight_saw_progress: bool,
+    pub pending_permission: Option<AcpPendingPermission>,
+    pub turn_event_seq: u64,
+    pub turn_events_ndjson: Vec<u8>,
+    pub turn_events_truncated: bool,
+    pub prompt_count: u64,
+    pub last_prompt_id: Option<u64>,
+    pub last_stop_reason: Option<String>,
+    pub last_error: Option<String>,
+    pub assistant_text: String,
+    pub tool_calls: Vec<AcpToolCallEvent>,
+    pub delivered_prompt_records: Vec<AcpDeliveredPromptRecord>,
+}
 
 /// Live state machine of one ACP session.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -249,6 +302,7 @@ struct AcpInner {
     last_prompt_id: Option<u64>,
     inflight_prompt_id: Option<u64>,
     inflight_saw_progress: bool,
+    pending_permission: Option<AcpPendingPermission>,
     completed_prompts: HashMap<u64, (RpcOutcome, bool)>,
     completed_prompt_order: VecDeque<u64>,
     pending_control: HashMap<u64, RpcOutcome>,
@@ -260,6 +314,10 @@ struct AcpInner {
     state_transitions: Vec<AcpStateTransition>,
     last_stop_reason: Option<String>,
     last_error: Option<String>,
+    turn_event_seq: u64,
+    turn_events_ndjson: Vec<u8>,
+    turn_events_truncated: bool,
+    detached_by_daemon: bool,
 }
 
 impl AcpInner {
@@ -272,6 +330,7 @@ impl AcpInner {
             last_prompt_id: None,
             inflight_prompt_id: None,
             inflight_saw_progress: false,
+            pending_permission: None,
             completed_prompts: HashMap::new(),
             completed_prompt_order: VecDeque::new(),
             pending_control: HashMap::new(),
@@ -288,7 +347,70 @@ impl AcpInner {
             }],
             last_stop_reason: None,
             last_error: None,
+            turn_event_seq: 0,
+            turn_events_ndjson: Vec::new(),
+            turn_events_truncated: false,
+            detached_by_daemon: false,
         }
+    }
+
+    fn from_reattach_seed(seed: AcpReattachSeed) -> Self {
+        let initial_state_name = seed.state.roster_status().to_string();
+        let delivered_prompts = seed
+            .delivered_prompt_records
+            .iter()
+            .map(|r| r.text.clone())
+            .collect();
+        let next_tool_event_seq = seed
+            .tool_calls
+            .iter()
+            .map(|t| t.event_seq)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        AcpInner {
+            state: seed.state,
+            state_change_seq: 1,
+            session_id: seed.session_id,
+            prompt_count: seed.prompt_count,
+            last_prompt_id: seed.last_prompt_id,
+            inflight_prompt_id: seed.inflight_prompt_id,
+            inflight_saw_progress: seed.inflight_saw_progress,
+            pending_permission: seed.pending_permission,
+            completed_prompts: HashMap::new(),
+            completed_prompt_order: VecDeque::new(),
+            pending_control: HashMap::new(),
+            next_tool_event_seq,
+            tool_calls: seed.tool_calls,
+            assistant_text: seed.assistant_text,
+            delivered_prompts,
+            delivered_prompt_records: seed.delivered_prompt_records,
+            state_transitions: vec![AcpStateTransition {
+                seq: 1,
+                state: initial_state_name,
+                prompt_id: seed.inflight_prompt_id,
+                at_ms: now_utc_ms(),
+            }],
+            last_stop_reason: seed.last_stop_reason,
+            last_error: seed.last_error,
+            turn_event_seq: seed.turn_event_seq,
+            turn_events_ndjson: seed.turn_events_ndjson,
+            turn_events_truncated: seed.turn_events_truncated,
+            detached_by_daemon: false,
+        }
+    }
+
+    fn push_turn_event_bytes(&mut self, line: &[u8]) {
+        if self.turn_events_ndjson.len().saturating_add(line.len()) > MAX_TURN_EVENTS_BYTES {
+            self.turn_events_truncated = true;
+            return;
+        }
+        self.turn_events_ndjson.extend_from_slice(line);
+    }
+
+    fn next_turn_seq(&mut self) -> u64 {
+        self.turn_event_seq = self.turn_event_seq.saturating_add(1);
+        self.turn_event_seq
     }
 
     fn record_delivered_prompt(&mut self, prompt_id: u64, text: &str, execution: ExecutionState) {
@@ -419,15 +541,37 @@ pub struct AcpClient {
     writer: SharedWriter,
     shared: Arc<AcpShared>,
     next_id: AtomicU64,
+    shutdown_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     _reader_thread: thread::JoinHandle<()>,
 }
 
 impl AcpClient {
     /// Start an ACP client over a paired reader and writer (Unix socket or pipes).
     pub fn start(reader: Box<dyn Read + Send>, writer: Box<dyn Write + Send>) -> Self {
+        Self::start_with_inner(reader, writer, AcpInner::new(), 1)
+    }
+
+    /// Reconstruct a live ACP client over a reattached detached `dsh-bridge` socket without
+    /// recreating the ACP session or interrupting any in-flight/blocked turn (#45 AC3).
+    pub fn start_reattached(
+        reader: Box<dyn Read + Send>,
+        writer: Box<dyn Write + Send>,
+        seed: AcpReattachSeed,
+    ) -> Self {
+        let next_id = seed.next_rpc_id.max(1);
+        let inner = AcpInner::from_reattach_seed(seed);
+        Self::start_with_inner(reader, writer, inner, next_id)
+    }
+
+    fn start_with_inner(
+        reader: Box<dyn Read + Send>,
+        writer: Box<dyn Write + Send>,
+        inner: AcpInner,
+        next_rpc_id: u64,
+    ) -> Self {
         let writer_arc: SharedWriter = Arc::new(Mutex::new(Some(BufWriter::new(writer))));
         let shared = Arc::new(AcpShared {
-            inner: Mutex::new(AcpInner::new()),
+            inner: Mutex::new(inner),
             cv: Condvar::new(),
             listeners: Mutex::new(Vec::new()),
         });
@@ -442,9 +586,250 @@ impl AcpClient {
         AcpClient {
             writer: writer_arc,
             shared,
-            next_id: AtomicU64::new(1),
+            next_id: AtomicU64::new(next_rpc_id),
+            shutdown_hook: Mutex::new(None),
             _reader_thread: handle,
         }
+    }
+
+    /// Attach a transport-level shutdown hook (e.g. `UnixStream::shutdown(Shutdown::Both)`) so
+    /// `detach_without_closing()` immediately delivers EOF to a detached `dsh-bridge` even while
+    /// this process is still alive and draining.
+    pub fn with_shutdown_hook(self, hook: impl FnOnce() + Send + 'static) -> Self {
+        *self.shutdown_hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
+        self
+    }
+
+    /// Return the current canonical NDJSON turn-event byte offset (captured right before
+    /// submitting a prompt so stale prior-turn text is strictly excluded).
+    pub fn current_turn_events_offset(&self) -> u64 {
+        let g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        u64::try_from(g.turn_events_ndjson.len()).unwrap_or(0)
+    }
+
+    /// Export the current `(session_id, ndjson_bytes, truncated)` canonical turn-event stream for
+    /// unified auto-result matching (`match_dsh_acp_turn_from_bytes`).
+    pub fn export_turn_events(&self) -> (String, Vec<u8>, bool) {
+        let g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            g.session_id.clone(),
+            g.turn_events_ndjson.clone(),
+            g.turn_events_truncated,
+        )
+    }
+
+    /// Return the current monotonic turn-event sequence number (persisted on reattach descriptors).
+    pub fn last_turn_event_seq(&self) -> u64 {
+        self.shared
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .turn_event_seq
+    }
+
+    /// Return the live pending `session/request_permission` prompt if blocked on approval.
+    pub fn pending_permission(&self) -> Option<AcpPendingPermission> {
+        self.shared
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_permission
+            .clone()
+    }
+
+    /// Send a bridge-local control frame (`{"__patmat_bridge_ctl": ...}`) intercepted by
+    /// `dsh-bridge` and NEVER forwarded to `dsh.stdin`.
+    pub fn send_bridge_control(&self, ctl: &Value) -> Result<(), PatmatError> {
+        self.write_json(ctl)
+    }
+
+    /// Send an authorized JSON-RPC response to a pending `session/request_permission` prompt.
+    ///
+    /// NEVER auto-approves; validates exact `request_id` and advertised `option_id` before writing.
+    pub fn respond_permission(
+        &self,
+        expected_request_id: &Value,
+        outcome: AcpPermissionOutcome,
+    ) -> Result<(), PatmatError> {
+        let (req_id, tool_call_id, cur_pid, session_id, outcome_label, resp_json) = {
+            let g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(ref pending) = g.pending_permission else {
+                return Err(PatmatError::new(
+                    ErrorCode::OperationConflict,
+                    "dsh ACP session has no pending approval prompt",
+                )
+                .with_stage("dsh_acp"));
+            };
+            if &pending.request_id != expected_request_id {
+                return Err(PatmatError::new(
+                    ErrorCode::RequestExpired,
+                    "dsh ACP approval prompt has changed or already resolved",
+                )
+                .with_stage("dsh_acp"));
+            }
+            let (label, payload) = match &outcome {
+                AcpPermissionOutcome::Selected { option_id } => {
+                    if !pending.options.is_empty()
+                        && !pending.options.iter().any(|o| o.option_id == *option_id)
+                    {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "option_id '{option_id}' is not advertised by pending dsh ACP approval"
+                            ),
+                        )
+                        .with_stage("dsh_acp"));
+                    }
+                    (
+                        format!("selected:{option_id}"),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": pending.request_id,
+                            "result": {
+                                "outcome": {
+                                    "outcome": "selected",
+                                    "optionId": option_id,
+                                }
+                            }
+                        }),
+                    )
+                }
+                AcpPermissionOutcome::Cancelled => (
+                    "cancelled".to_string(),
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": pending.request_id,
+                        "result": {
+                            "outcome": { "outcome": "cancelled" }
+                        }
+                    }),
+                ),
+            };
+            (
+                pending.request_id.clone(),
+                pending.tool_call_id.clone(),
+                g.inflight_prompt_id,
+                g.session_id.clone(),
+                label,
+                payload,
+            )
+        };
+
+        self.write_json(&resp_json)?;
+
+        {
+            let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.pending_permission
+                .as_ref()
+                .is_some_and(|p| p.request_id == req_id)
+            {
+                g.pending_permission = None;
+                let seq = g.next_turn_seq();
+                let line = encode_dsh_permission_resolved(
+                    seq,
+                    now_utc_ms(),
+                    &session_id,
+                    cur_pid,
+                    &tool_call_id,
+                    &outcome_label,
+                );
+                g.push_turn_event_bytes(&line);
+                if matches!(g.state, AcpSessionState::BlockedApproval { .. }) {
+                    if g.inflight_prompt_id.is_some() {
+                        g.state = AcpSessionState::Working;
+                        g.record_transition("working", cur_pid);
+                    } else {
+                        g.state = AcpSessionState::Idle;
+                        g.record_transition("idle", None);
+                    }
+                }
+                g.bump_seq();
+                self.shared.cv.notify_all();
+            }
+        }
+        self.shared.notify_listeners();
+        Ok(())
+    }
+
+    /// Cancel an active or blocked ACP turn cleanly via `session/cancel` (plus cancelling any
+    /// pending permission request) WITHOUT closing the ACP session or terminating `dsh` (#45 AC2).
+    pub fn cancel_turn(&self, session_id: &str) -> Result<(), PatmatError> {
+        let pending = self.pending_permission();
+        if let Some(p) = pending {
+            let _ = self.respond_permission(&p.request_id, AcpPermissionOutcome::Cancelled);
+        }
+        if session_id.is_empty() || !self.is_alive() {
+            return Err(PatmatError::new(
+                ErrorCode::StaleInstance,
+                "dsh ACP session is closed; cannot cancel turn",
+            )
+            .with_stage("dsh_acp"));
+        }
+        self.write_json(&json!({
+            "jsonrpc": "2.0",
+            "method": "session/cancel",
+            "params": { "sessionId": session_id }
+        }))
+    }
+
+    /// Wait until an in-flight/blocked turn transitions to `Idle` or `Closed` (or timeout).
+    pub fn wait_until_idle_or_closed(&self, timeout: Duration) -> AcpSessionState {
+        let deadline = Instant::now() + timeout;
+        let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if matches!(
+                g.state,
+                AcpSessionState::Idle | AcpSessionState::Closed { .. }
+            ) {
+                return g.state.clone();
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return g.state.clone();
+            }
+            let (next_g, _) = self
+                .shared
+                .cv
+                .wait_timeout(g, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            g = next_g;
+        }
+    }
+
+    /// Detach ONLY Daemon's side of the bridge transport on Daemon stop (#45 AC3).
+    ///
+    /// NEVER sends `session/cancel`, `session/close`, or permission `cancelled` so the execution-
+    /// side `dsh-bridge` and `dsh --profile acp` survive Daemon stop/restart uninterrupted.
+    pub fn detach_without_closing(&self) {
+        {
+            let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.detached_by_daemon = true;
+            if !g.state.is_closed() {
+                let pid = g.inflight_prompt_id;
+                g.state = AcpSessionState::Closed {
+                    reason: "detached on daemon stop".into(),
+                };
+                g.record_transition("detached", pid);
+            }
+            g.inflight_prompt_id = None;
+            g.inflight_saw_progress = false;
+            g.pending_permission = None;
+            g.bump_seq();
+            self.shared.cv.notify_all();
+        }
+        {
+            let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            *w = None;
+        }
+        if let Some(hook) = self
+            .shutdown_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            hook();
+        }
+        self.shared.notify_listeners();
     }
 
     pub fn status(&self) -> AcpSessionState {
@@ -767,7 +1152,13 @@ impl AcpClient {
         // Mark committed BEFORE writing so Drop never releases an ambiguous in-flight prompt.
         slot.committed = true;
 
-        // 1. Write the `session/prompt` frame ONCE to the ACP stream.
+        // 1. Record `prompt_submitted` in canonical turn-event stream & write `session/prompt` ONCE.
+        {
+            let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let seq = g.next_turn_seq();
+            let line = encode_dsh_prompt_submitted(seq, now_utc_ms(), session_id, id, text);
+            g.push_turn_event_bytes(&line);
+        }
         let req = json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -996,7 +1387,7 @@ impl AcpClient {
 
     /// Wait until any in-flight prompt finishes (returns to `Idle`), enters `BlockedApproval`, or
     /// the transport closes.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn wait_until_not_working(&self, timeout: Duration) -> AcpSessionState {
         let deadline = Instant::now() + timeout;
         let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1286,21 +1677,63 @@ fn handle_incoming_message(shared: &Arc<AcpShared>, writer: &SharedWriter, val: 
                     .and_then(Value::as_str)
                     .unwrap_or("unknown")
                     .to_string();
-                let options: Vec<String> = val
+                let tool_title = val
+                    .pointer("/params/toolCall/title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&tool_call_id)
+                    .to_string();
+                let structured_options: Vec<AcpPermissionOption> = val
                     .pointer("/params/options")
                     .and_then(Value::as_array)
                     .map(|arr| {
                         arr.iter()
-                            .filter_map(|o| o.get("optionId").and_then(Value::as_str))
-                            .map(str::to_string)
+                            .filter_map(|o| {
+                                let option_id = o.get("optionId").and_then(Value::as_str)?;
+                                let label = o
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or(option_id)
+                                    .to_string();
+                                let kind = o
+                                    .get("kind")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                Some(AcpPermissionOption {
+                                    option_id: option_id.to_string(),
+                                    label,
+                                    kind,
+                                })
+                            })
                             .collect()
                     })
                     .unwrap_or_default();
+                let options: Vec<String> = structured_options
+                    .iter()
+                    .map(|o| o.option_id.clone())
+                    .collect();
 
-                // NEVER auto-approve! Record blocked state and wait for human / cancellation.
+                // NEVER auto-approve! Record blocked state and wait for authorized answer / cancellation.
                 {
                     let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
                     let cur_pid = g.inflight_prompt_id;
+                    let sid = g.session_id.clone();
+                    let obs_now = now_utc_ms();
+                    g.pending_permission = Some(AcpPendingPermission {
+                        request_id: req_id.clone(),
+                        tool_call_id: tool_call_id.clone(),
+                        tool_title,
+                        prompt_id: cur_pid,
+                        options: structured_options,
+                        observed_at_ms: obs_now,
+                    });
+                    let seq = g.next_turn_seq();
+                    let line =
+                        encode_dsh_permission_requested(seq, obs_now, &sid, cur_pid, &tool_call_id);
+                    g.push_turn_event_bytes(&line);
                     g.state = AcpSessionState::BlockedApproval {
                         request_id: req_id,
                         tool_call_id,
@@ -1359,18 +1792,41 @@ fn handle_incoming_message(shared: &Arc<AcpShared>, writer: &SharedWriter, val: 
                 let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if g.inflight_prompt_id == Some(num_id) {
                     g.inflight_prompt_id = None;
-                    match &outcome {
+                    g.pending_permission = None;
+                    let sid = g.session_id.clone();
+                    let seq = g.next_turn_seq();
+                    let line = match &outcome {
                         RpcOutcome::Ok(res) => {
-                            g.last_stop_reason = res
+                            let sr = res
                                 .get("stopReason")
                                 .and_then(Value::as_str)
                                 .map(str::to_string);
+                            g.last_stop_reason = sr.clone();
                             g.last_error = None;
+                            encode_dsh_prompt_completed(
+                                seq,
+                                now_utc_ms(),
+                                &sid,
+                                num_id,
+                                sr.as_deref(),
+                                None,
+                                None,
+                            )
                         }
-                        RpcOutcome::Err { message, .. } => {
+                        RpcOutcome::Err { code, message } => {
                             g.last_error = Some(message.clone());
+                            encode_dsh_prompt_completed(
+                                seq,
+                                now_utc_ms(),
+                                &sid,
+                                num_id,
+                                None,
+                                Some(*code),
+                                Some(message.as_str()),
+                            )
                         }
-                    }
+                    };
+                    g.push_turn_event_bytes(&line);
                     let saw_progress = g.inflight_saw_progress;
                     g.inflight_saw_progress = false;
                     g.record_completed_prompt(num_id, outcome, saw_progress);
@@ -1498,6 +1954,13 @@ fn handle_session_update(shared: &Arc<AcpShared>, val: &Value) {
         _ => false,
     };
 
+    // Record canonical `session_update` line in the in-memory NDJSON turn-event stream.
+    let sid = g.session_id.clone();
+    let cur_pid = g.inflight_prompt_id;
+    let seq = g.next_turn_seq();
+    let line = encode_dsh_session_update(seq, now_utc_ms(), &sid, cur_pid, update);
+    g.push_turn_event_bytes(&line);
+
     if is_turn_progress && g.inflight_prompt_id.is_some() {
         g.inflight_saw_progress = true;
     }
@@ -1508,8 +1971,13 @@ fn handle_session_update(shared: &Arc<AcpShared>, val: &Value) {
 fn mark_closed(shared: &Arc<AcpShared>, reason: &str) {
     {
         let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !g.state.is_closed() {
-            let pid = g.inflight_prompt_id;
+        let was_detached = g.detached_by_daemon;
+        let pid = g.inflight_prompt_id;
+        if !was_detached && !g.state.is_closed() {
+            let sid = g.session_id.clone();
+            let seq = g.next_turn_seq();
+            let line = encode_dsh_transport_closed(seq, now_utc_ms(), &sid, pid, reason);
+            g.push_turn_event_bytes(&line);
             g.state = AcpSessionState::Closed {
                 reason: reason.to_string(),
             };
@@ -1517,13 +1985,14 @@ fn mark_closed(shared: &Arc<AcpShared>, reason: &str) {
         }
         g.inflight_prompt_id = None;
         g.inflight_saw_progress = false;
+        g.pending_permission = None;
         g.bump_seq();
         shared.cv.notify_all();
     }
     shared.notify_listeners();
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::net::UnixStream;

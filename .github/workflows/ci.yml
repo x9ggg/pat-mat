@@ -23,10 +23,22 @@ jobs:
 
       - name: Lint shell scripts, JS mod, and JSON
         run: |
-          /bin/bash -n scripts/patmat install.sh tests/run.sh tests/helpers.sh tests/test_*.sh
+          for script in scripts/patmat install.sh \
+            scripts/package-macos-arm64.sh \
+            scripts/package-linux-release.sh \
+            scripts/ci-linux-release-smoke.sh \
+            tests/run.sh tests/helpers.sh tests/test_*.sh
+          do
+            /bin/bash -n "$script"
+          done
           jq empty mods/patmat/mod.json
           command -v node >/dev/null && node --check mods/patmat/main.js
-          shellcheck -x -S warning scripts/patmat install.sh tests/run.sh tests/helpers.sh tests/test_*.sh
+          shellcheck -x -S warning \
+            scripts/patmat install.sh \
+            scripts/package-macos-arm64.sh \
+            scripts/package-linux-release.sh \
+            scripts/ci-linux-release-smoke.sh \
+            tests/run.sh tests/helpers.sh tests/test_*.sh
 
       - name: Rust format and clippy checks
         run: |

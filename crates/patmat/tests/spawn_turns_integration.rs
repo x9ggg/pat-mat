@@ -4,6 +4,10 @@
 
 #![cfg(feature = "test-support")]
 
+#[path = "common/desktop.rs"]
+mod desktop_common;
+
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -41,7 +45,13 @@ impl TurnsSandbox {
         let root = TempDir::new().unwrap();
         let sock_dir = tempfile::Builder::new()
             .prefix("pm27-")
-            .tempdir_in("/private/tmp")
+            .tempdir_in(if cfg!(target_os = "macos") {
+                std::path::PathBuf::from("/private/tmp")
+            } else if cfg!(unix) {
+                std::path::PathBuf::from("/tmp")
+            } else {
+                std::env::temp_dir()
+            })
             .unwrap();
         fs::set_permissions(sock_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -684,11 +694,119 @@ fn ac1_centralized_single_layer_isolation_and_historical_reply() {
     let doc: Value = serde_json::from_slice(&peer_tell.stdout).unwrap();
     assert_eq!(doc["error"]["code"], "not_authorized");
 
-    // 2. Management client `ask_agent` CANNOT bypass parent to ask sub-agent (exit 9, 0 deliveries).
-    let mgmt_ask = sb.run_manage(&["manage", "ask", "worker", "--json"], Some("mgmt bypass"));
-    assert_eq!(mgmt_ask.status.code(), Some(9));
-    let doc: Value = serde_json::from_slice(&mgmt_ask.stdout).unwrap();
-    assert_eq!(doc["error"]["code"], "not_authorized");
+    // 2. LegacyBasic desktop management client `ask_agent` CANNOT bypass parent to ask sub-agent
+    //    (`not_authorized`, 0 deliveries; #43 AC1 preserves legacy restriction while Full
+    //    management entries share the sub-agent's turn sequence).
+    {
+        let ds_ident = patmat::desktop::profile_for_client("deepseek-desktop")
+            .unwrap()
+            .expected_identity();
+        let app_dir = sb
+            ._root
+            .path()
+            .join("Applications/DeepSeek Harness.app/Contents/MacOS");
+        fs::create_dir_all(&app_dir).unwrap();
+        let app_contents = sb
+            ._root
+            .path()
+            .join("Applications/DeepSeek Harness.app/Contents");
+        let dr = format!(
+            "identifier \"{}\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = \"{}\"",
+            ds_ident.bundle_id, ds_ident.team_id
+        );
+        fs::write(
+            app_contents.join("patmat-mock-bundle.json"),
+            serde_json::to_string(&json!({
+                "bundle_id": ds_ident.bundle_id,
+                "signing_id": ds_ident.bundle_id,
+                "team_id": ds_ident.team_id,
+                "signing_policy": ds_ident.signing_policy,
+                "designated_requirement": dr,
+                "signature_valid": true,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let app_exe = app_dir.join("DeepSeek Harness");
+        fs::write(&app_exe, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&app_exe, fs::Permissions::from_mode(0o755)).unwrap();
+        let app_path =
+            fs::canonicalize(sb._root.path().join("Applications/DeepSeek Harness.app")).unwrap();
+        let valid_chain = desktop_common::mock_direct_launch_chain(
+            &app_path,
+            ds_ident.bundle_id,
+            ds_ident.team_id,
+            &sb.patmat_bin(),
+        );
+        let mut chains = HashMap::new();
+        chains.insert("deepseek-desktop".to_string(), valid_chain);
+        fs::write(
+            sb.state_dir.join("test_origin_policy.json"),
+            serde_json::to_string(&json!({
+                "allow_mock_bundles": true,
+                "chains": chains,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let pair_out = sb.run_manage(
+            &[
+                "manage",
+                "pair",
+                "deepseek-desktop",
+                "--app",
+                app_path.to_str().unwrap(),
+                "--scope",
+                "legacy_basic",
+                "--json",
+            ],
+            None,
+        );
+        assert!(
+            pair_out.status.success(),
+            "legacy pair failed: {}",
+            String::from_utf8_lossy(&pair_out.stderr)
+        );
+
+        let mut mcp = sb
+            .cmd(&["mcp", "--manage", "--client", "deepseek-desktop"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = mcp.stdin.take().unwrap();
+        let mut reader = BufReader::new(mcp.stdout.take().unwrap());
+        let init = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name":"test","version":"1"} }
+        });
+        writeln!(stdin, "{init}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+
+        let call = json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": "ask_agent",
+                "arguments": { "to": "worker", "body": "legacy mgmt bypass" }
+            }
+        });
+        writeln!(stdin, "{call}").unwrap();
+        stdin.flush().unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        let resp: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+        assert_eq!(
+            resp["result"]["structuredContent"]["error"]["code"], "not_authorized",
+            "legacy_basic desktop pairing must still be rejected when targeting sub-agents: {resp:?}"
+        );
+        drop(stdin);
+        let _ = mcp.wait();
+    }
 
     // 3. Sub-agent CANNOT `spawn`, `ask`, or `tell` (exit 9, 0 tabs / 0 deliveries).
     let child_spawn = sb.run_as(
@@ -1891,6 +2009,19 @@ fn hc_host_parity_spawn_prompt_multiturn_isolation_and_dismiss() {
     assert_eq!(q1_doc["data"]["terminal_outcome"], "answered");
     assert_eq!(q1_doc["data"]["result_status"], "answered");
 
+    // Child finishes Turn 1 and returns to idle before parent sends Turn 2.
+    {
+        let term_path = sb.mock_state.join("terminals.json");
+        let mut tdoc: Value =
+            serde_json::from_str(&fs::read_to_string(&term_path).unwrap()).unwrap();
+        for t in tdoc["result"]["terminals"].as_array_mut().unwrap() {
+            if t["address"].as_str() == Some(child_addr.as_str()) {
+                t["status"]["state"] = json!("idle");
+            }
+        }
+        fs::write(&term_path, serde_json::to_string_pretty(&tdoc).unwrap()).unwrap();
+    }
+
     let ask2 = sb.run_hc_as("t1", &["ask", "hc-worker", "--json"], Some("hc turn 2"));
     assert!(ask2.status.success());
     let ask2_doc: Value = serde_json::from_slice(&ask2.stdout).unwrap();
@@ -3082,6 +3213,157 @@ fn x3_spawn_initial_prompt_persistence_failures_and_wait_hints() {
     assert!(
         !next_step.contains("--wait`") && !next_step.contains("--wait or"),
         "STD-2: hint must not omit seconds after --wait: {next_step}"
+    );
+
+    sb.stop_daemon();
+}
+
+#[test]
+fn fix07_multiturn_stop_auth_before_idle_sync_and_valid_idle_transition() {
+    let sb = TurnsSandbox::new();
+
+    // 1. Parent (`w1:p1`) spawns child with Turn 1 and child answers Turn 1.
+    let sp = sb.run_as(
+        "w1:p1",
+        &[
+            "spawn",
+            "claude",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "fix07-turn-child",
+            "--prompt",
+            "Turn 1 parent work",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        sp.status.success(),
+        "spawn failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&sp.stdout),
+        String::from_utf8_lossy(&sp.stderr)
+    );
+    let sp_doc: Value = serde_json::from_slice(&sp.stdout).unwrap();
+    let child_pane = sp_doc["data"]["pane_id"].as_str().unwrap().to_string();
+    let ask1_id = sp_doc["data"]["initial_ask_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let rep1 = sb.run_as(
+        &child_pane,
+        &["reply", &ask1_id, "--json"],
+        Some("Turn 1 complete"),
+    );
+    assert!(rep1.status.success());
+
+    // 2. Management CLI starts Turn 2 (`from_type = 'management'`, `state = 'active'`).
+    //    Child stays `idle` in mock `agents.json` (simulating idle child before auto-result/reply).
+    let mgmt_send = sb.run_manage(
+        &["manage", "send", "fix07-turn-child", "--json"],
+        Some("Turn 2 management work"),
+    );
+    assert!(
+        mgmt_send.status.success(),
+        "manage send failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&mgmt_send.stdout),
+        String::from_utf8_lossy(&mgmt_send.stderr)
+    );
+    let mgmt_doc: Value = serde_json::from_slice(&mgmt_send.stdout).unwrap();
+    let ask2_id = mgmt_doc["data"]["id"].as_str().unwrap().to_string();
+
+    let t2_before = {
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
+        store.get_managed_turn_by_ask_id(&ask2_id).unwrap().unwrap()
+    };
+    assert_eq!(t2_before.turn, 2);
+    assert_eq!(t2_before.state, patmat_store::ManagedTurnState::Active);
+
+    thread::sleep(Duration::from_millis(25));
+
+    // Parent attempts `stop` on idle management Turn 2 -> MUST fail `not_authorized`
+    // with BOTH `managed_turns.state` AND `updated_at` untouched and 0 `send-keys`!
+    for args in [
+        vec!["stop", "fix07-turn-child", "--json"],
+        vec!["stop", "fix07-turn-child", "--turn", "2", "--json"],
+    ] {
+        let stop_out = sb.run_as("w1:p1", &args, None);
+        assert_eq!(
+            stop_out.status.code(),
+            Some(9),
+            "expected not_authorized (exit 9): stdout={} stderr={}",
+            String::from_utf8_lossy(&stop_out.stdout),
+            String::from_utf8_lossy(&stop_out.stderr)
+        );
+        let stop_doc: Value = serde_json::from_slice(&stop_out.stdout).unwrap();
+        assert_eq!(stop_doc["error"]["code"], "not_authorized");
+
+        let t2_after = {
+            let store = Store::open_readonly(&sb.state_dir).unwrap();
+            store.get_managed_turn_by_ask_id(&ask2_id).unwrap().unwrap()
+        };
+        assert_eq!(t2_after.state, patmat_store::ManagedTurnState::Active);
+        assert_eq!(t2_after.updated_at, t2_before.updated_at);
+    }
+
+    // 3. Child answers Turn 2; parent starts Turn 3 (`active`), child is `idle` on host.
+    let rep2 = sb.run_as(
+        &child_pane,
+        &["reply", &ask2_id, "--json"],
+        Some("Turn 2 management done"),
+    );
+    assert!(rep2.status.success());
+
+    let ask3 = sb.run_as(
+        "w1:p1",
+        &["ask", "fix07-turn-child", "-s", "Turn 3 parent", "--json"],
+        Some("Turn 3 parent work"),
+    );
+    assert!(ask3.status.success());
+    let ask3_id = serde_json::from_slice::<Value>(&ask3.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let t3_before = {
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
+        store.get_managed_turn_by_ask_id(&ask3_id).unwrap().unwrap()
+    };
+    assert_eq!(t3_before.turn, 3);
+    assert_eq!(t3_before.state, patmat_store::ManagedTurnState::Active);
+
+    thread::sleep(Duration::from_millis(25));
+    let stop3 = sb.run_as(
+        "w1:p1",
+        &["stop", "fix07-turn-child", "--turn", "3", "--json"],
+        None,
+    );
+    assert_eq!(
+        stop3.status.code(),
+        Some(11),
+        "valid idle parent turn stop must exit 11 (operation_conflict/awaiting_reply): stdout={} stderr={}",
+        String::from_utf8_lossy(&stop3.stdout),
+        String::from_utf8_lossy(&stop3.stderr)
+    );
+    let stop3_doc: Value = serde_json::from_slice(&stop3.stdout).unwrap();
+    assert_eq!(stop3_doc["error"]["code"], "operation_conflict");
+
+    let t3_after = {
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
+        store.get_managed_turn_by_ask_id(&ask3_id).unwrap().unwrap()
+    };
+    assert_eq!(
+        t3_after.state,
+        patmat_store::ManagedTurnState::AwaitingReply
+    );
+    assert!(t3_after.updated_at > t3_before.updated_at);
+
+    // Verify ZERO `send-keys` (Ctrl+C) calls occurred across the entire run!
+    let herdr_log = fs::read_to_string(sb.mock_state.join("herdr.log")).unwrap_or_default();
+    assert!(
+        !herdr_log.contains("send-keys"),
+        "expected 0 Ctrl+C interrupts across unauthorized + idle parent stop: {herdr_log}"
     );
 
     sb.stop_daemon();

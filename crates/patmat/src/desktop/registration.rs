@@ -4,7 +4,7 @@
 //! executable path, and `["mcp", "--manage", "--client", "<client-id>"]`. Credentials are NEVER
 //! placed in registration snippets or client config files.
 
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -13,6 +13,115 @@ use crate::desktop::provenance::is_forbidden_origin_basename;
 
 /// Canonical MCP server name shared by all Phase 1 desktop management entries (ruling #83).
 pub const MANAGEMENT_SERVER_NAME: &str = "patmat-manage";
+
+/// Return whether the current compilation target has a verified native desktop launch-chain
+/// provenance pipeline capable of proving shared-CLI non-escalation (FIX-14).
+///
+/// Currently only macOS implements native desktop app-bundle/helper launch-chain provenance;
+/// Linux and Windows fail closed until native shared-CLI isolation proof is implemented.
+pub fn platform_supports_shared_cli_isolation() -> bool {
+    cfg!(target_os = "macos")
+}
+
+/// Target-OS parameterized version of [`platform_supports_shared_cli_isolation`] for deterministic
+/// cross-platform planning and regression tests.
+pub fn target_os_supports_shared_cli_isolation(target_os: &str) -> bool {
+    target_os == "macos"
+}
+
+/// Pure static policy check for whether a `SharedWithCli` desktop client may be treated as
+/// isolation-proven before live probing on a platform with the given native support flag.
+pub fn shared_cli_static_isolation_allowed(
+    platform_supported: bool,
+    safe_to_suggest_shared_write: bool,
+) -> bool {
+    platform_supported && safe_to_suggest_shared_write
+}
+
+/// Unified static isolation decision for `SharedWithCli` desktop clients shared by `desktop-plan`,
+/// installer dry-run previews, and installer execution checks (FIX-14).
+///
+/// On unsupported platforms (`platform_supported == false`, e.g. Linux/Windows), this ALWAYS
+/// fails closed (`false`) regardless of `safe_to_suggest_shared_write` or any test override.
+pub fn evaluate_shared_cli_static_isolation(
+    platform_supported: bool,
+    safe_to_suggest_shared_write: bool,
+    override_proven: Option<bool>,
+) -> bool {
+    if !platform_supported {
+        return false;
+    }
+    override_proven.unwrap_or(safe_to_suggest_shared_write)
+}
+
+/// Consistent fail-closed explanation used whenever a target platform cannot prove shared-CLI
+/// isolation for a desktop client.
+pub fn unsupported_shared_cli_isolation_reason(
+    client_id: &str,
+    shared_cli_name: &str,
+    target_os: &str,
+) -> String {
+    format!(
+        "shared-CLI isolation for {client_id} (shared with `{shared_cli_name}` CLI) is not proven on `{target_os}`; automatic shared-config merge is blocked fail-closed"
+    )
+}
+
+/// Resolve the dedicated Claude Desktop MCP configuration path for a target OS (`"macos"`,
+/// `"linux"`, or `"windows"`), separate from Claude Code's `~/.claude.json`.
+pub fn claude_desktop_config_path_for_os(
+    target_os: &str,
+    home: &Path,
+    appdata: Option<&Path>,
+) -> PathBuf {
+    match target_os {
+        "windows" => appdata
+            .filter(|p| !p.to_string_lossy().trim().is_empty())
+            .map(|p| p.join("Claude").join("claude_desktop_config.json"))
+            .unwrap_or_else(|| {
+                home.join("AppData")
+                    .join("Roaming")
+                    .join("Claude")
+                    .join("claude_desktop_config.json")
+            }),
+        "linux" => home
+            .join(".config")
+            .join("Claude")
+            .join("claude_desktop_config.json"),
+        _ => home
+            .join("Library")
+            .join("Application Support")
+            .join("Claude")
+            .join("claude_desktop_config.json"),
+    }
+}
+
+/// Resolve the dedicated Claude Desktop MCP configuration path for the current compilation target.
+pub fn claude_desktop_config_path_for_current_os(home: &Path) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let appdata = std::env::var_os("APPDATA")
+            .filter(|s| !s.to_string_lossy().trim().is_empty())
+            .map(PathBuf::from);
+        claude_desktop_config_path_for_os("windows", home, appdata.as_deref())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        claude_desktop_config_path_for_os("linux", home, None)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        claude_desktop_config_path_for_os("macos", home, None)
+    }
+}
+
+/// Human-readable default path hint for Claude Desktop's dedicated config on a target OS.
+pub fn claude_desktop_default_config_display_path_for_os(target_os: &str) -> &'static str {
+    match target_os {
+        "windows" => r"%APPDATA%\Claude\claude_desktop_config.json",
+        "linux" => "~/.config/Claude/claude_desktop_config.json",
+        _ => "~/Library/Application Support/Claude/claude_desktop_config.json",
+    }
+}
 
 /// Registration configuration format used by a desktop product.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,5 +361,97 @@ mod tests {
         let s = render_toml_mcp_servers_snippet(Path::new("/Users/a\"b/patmat"), "codex-desktop");
         assert!(s.contains("[mcp_servers.patmat-manage]"));
         assert!(s.contains("command = \"/Users/a\\\"b/patmat\""));
+    }
+
+    #[test]
+    fn shared_cli_isolation_platform_policy_allows_only_macos_and_fails_closed_elsewhere() {
+        assert_eq!(
+            platform_supports_shared_cli_isolation(),
+            cfg!(target_os = "macos")
+        );
+        assert!(target_os_supports_shared_cli_isolation("macos"));
+        assert!(!target_os_supports_shared_cli_isolation("linux"));
+        assert!(!target_os_supports_shared_cli_isolation("windows"));
+
+        assert!(shared_cli_static_isolation_allowed(true, true));
+        assert!(!shared_cli_static_isolation_allowed(true, false));
+        assert!(!shared_cli_static_isolation_allowed(false, true));
+        assert!(!shared_cli_static_isolation_allowed(false, false));
+
+        // Unsupported platforms MUST fail closed even if a profile or override claims proven.
+        assert!(!evaluate_shared_cli_static_isolation(false, true, None));
+        assert!(!evaluate_shared_cli_static_isolation(
+            false,
+            true,
+            Some(true)
+        ));
+        assert!(!evaluate_shared_cli_static_isolation(
+            false,
+            false,
+            Some(true)
+        ));
+        assert!(evaluate_shared_cli_static_isolation(true, true, None));
+        assert!(!evaluate_shared_cli_static_isolation(true, false, None));
+        assert!(!evaluate_shared_cli_static_isolation(
+            true,
+            true,
+            Some(false)
+        ));
+        assert!(evaluate_shared_cli_static_isolation(
+            true,
+            false,
+            Some(true)
+        ));
+    }
+
+    #[test]
+    fn claude_desktop_config_paths_match_macos_linux_and_windows() {
+        let home = Path::new("/Users/alice");
+        assert_eq!(
+            claude_desktop_config_path_for_os("macos", home, None),
+            home.join("Library/Application Support/Claude/claude_desktop_config.json")
+        );
+        assert_eq!(
+            claude_desktop_config_path_for_os("linux", home, None),
+            home.join(".config/Claude/claude_desktop_config.json")
+        );
+
+        let win_home = Path::new(r"C:\Users\Alice");
+        let win_appdata = Path::new(r"D:\Profiles\Alice\AppData\Roaming");
+        assert_eq!(
+            claude_desktop_config_path_for_os("windows", win_home, Some(win_appdata)),
+            win_appdata
+                .join("Claude")
+                .join("claude_desktop_config.json")
+        );
+        assert_eq!(
+            claude_desktop_config_path_for_os("windows", win_home, None),
+            win_home
+                .join("AppData")
+                .join("Roaming")
+                .join("Claude")
+                .join("claude_desktop_config.json")
+        );
+        assert_eq!(
+            claude_desktop_config_path_for_os("windows", win_home, Some(Path::new("   "))),
+            win_home
+                .join("AppData")
+                .join("Roaming")
+                .join("Claude")
+                .join("claude_desktop_config.json")
+        );
+
+        assert_eq!(
+            claude_desktop_default_config_display_path_for_os("macos"),
+            "~/Library/Application Support/Claude/claude_desktop_config.json"
+        );
+        assert_eq!(
+            claude_desktop_default_config_display_path_for_os("linux"),
+            "~/.config/Claude/claude_desktop_config.json"
+        );
+        assert_eq!(
+            claude_desktop_default_config_display_path_for_os("windows"),
+            r"%APPDATA%\Claude\claude_desktop_config.json"
+        );
     }
 }

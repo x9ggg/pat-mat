@@ -1,15 +1,22 @@
 //! Resident daemon server: lifetime `flock`, stale-socket validation, bounded IPC worker
 //! threads, same-UID handshake, periodic cleanup, and graceful shutdown (rulings Q1, Q4–Q10).
 
+pub mod auto_result;
 pub mod dsh;
 pub mod handlers;
+pub mod http;
+pub mod notifications;
+pub mod queue;
+pub mod reattach;
+pub mod relay;
 pub mod state;
 
 use std::fs;
 use std::io::{BufReader, BufWriter, Read};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -18,6 +25,9 @@ use std::time::{Duration, Instant};
 use patmat_core::VERSION;
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::ids::{IdKind, format_id, hex};
+use patmat_core::service::{
+    DaemonStartMode, DaemonStopReason, LastDaemonError, ServiceLifecycleRecord, ServiceRunState,
+};
 use patmat_host::process::HostExecEnv;
 use patmat_proto::{
     FrameError, HelloParams, HelloResult, MAX_FRAME_BYTES, PROTO_VERSION, RpcError, RpcResponse,
@@ -76,11 +86,14 @@ pub fn current_binary_identity() -> (Option<String>, Option<String>) {
         .clone()
 }
 
-use crate::daemon::state::{DaemonState, MAX_IPC_CONNECTIONS};
+use crate::client::DAEMON_ENV_ALLOWLIST;
+use crate::daemon::reattach::ExecutionReattachRegistry;
+use crate::daemon::state::{DaemonState, MAX_IPC_CONNECTIONS, QueueResumeGateState};
 use crate::paths::{RuntimePaths, open_private_lock_file, set_private_umask};
+use crate::service::{QueueResumeGateStore, ServiceStateStore, current_login_session_id};
 use crate::sys::{
-    FlockGuard, RedactedLogEntry, append_redacted_log, close_inherited_fds, now_utc_ms, random_16,
-    verify_peer_credentials,
+    FlockGuard, LocalIpcListener, LocalIpcStream, RedactedLogEntry, append_redacted_log,
+    close_inherited_fds, ipc_stream_raw_handle, now_utc_ms, random_16, verify_peer_credentials,
 };
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -104,16 +117,30 @@ fn effective_idle_conn_timeout(#[allow(unused_variables)] paths: &RuntimePaths) 
     IDLE_CONN_TIMEOUT
 }
 
+fn effective_shutdown_drain_timeout(#[allow(unused_variables)] paths: &RuntimePaths) -> Duration {
+    #[cfg(feature = "test-support")]
+    if paths.test_mode {
+        let cfg_path = paths.state_dir.join("test_ipc_config.json");
+        if let Ok(raw) = fs::read_to_string(&cfg_path) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(ms) = v.get("shutdown_drain_timeout_ms").and_then(|x| x.as_u64()) {
+                    return Duration::from_millis(ms.clamp(50, 60_000));
+                }
+            }
+        }
+    }
+    SHUTDOWN_DRAIN_TIMEOUT
+}
+
 enum DesktopControlPoll {
     Readable,
     Disconnected,
     Timeout,
 }
 
-fn poll_desktop_control_wait(
-    fd: std::os::unix::io::RawFd,
-    timeout: Duration,
-) -> DesktopControlPoll {
+#[cfg(unix)]
+fn poll_desktop_control_wait(stream: &LocalIpcStream, timeout: Duration) -> DesktopControlPoll {
+    let fd = stream.as_raw_fd();
     let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
     let mut pfd = libc::pollfd {
         fd,
@@ -142,14 +169,27 @@ fn poll_desktop_control_wait(
     }
 }
 
+#[cfg(windows)]
+fn poll_desktop_control_wait(stream: &LocalIpcStream, timeout: Duration) -> DesktopControlPoll {
+    match stream.poll_readable(timeout) {
+        patmat::transport_windows::WindowsPipePoll::Readable => DesktopControlPoll::Readable,
+        patmat::transport_windows::WindowsPipePoll::Disconnected => {
+            DesktopControlPoll::Disconnected
+        }
+        patmat::transport_windows::WindowsPipePoll::Timeout => DesktopControlPoll::Timeout,
+    }
+}
+
 static SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unix)]
 extern "C" fn handle_term_signal(_sig: libc::c_int) {
     SIGNAL_STOP.store(true, Ordering::SeqCst);
 }
 
 fn install_signal_handlers() {
     SIGNAL_STOP.store(false, Ordering::SeqCst);
+    #[cfg(unix)]
     unsafe {
         libc::signal(
             libc::SIGTERM,
@@ -161,10 +201,117 @@ fn install_signal_handlers() {
         );
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
+    #[cfg(windows)]
+    patmat::sys_windows::install_ctrl_c_handler(&SIGNAL_STOP);
 }
 
+/// Startup options for `patmat daemon run` (foreground debug, login auto-start, on-demand,
+/// explicit start, restart handoff, and service-manager restart suppression; ADR 0009, Q23).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DaemonRunOptions {
+    pub start_mode: DaemonStartMode,
+    /// Set by service-manager supervision restarts so manual `daemon stop` suppresses immediate
+    /// relaunch within the same login session.
+    pub service_restart: bool,
+}
+
+impl Default for DaemonRunOptions {
+    fn default() -> Self {
+        Self {
+            start_mode: DaemonStartMode::ForegroundDebug,
+            service_restart: false,
+        }
+    }
+}
+
+fn env_key_matches_allowlist(key: &str, allowlist: &[&str], case_insensitive: bool) -> bool {
+    if case_insensitive {
+        allowlist
+            .iter()
+            .any(|allowed| key.eq_ignore_ascii_case(allowed))
+    } else {
+        allowlist.contains(&key)
+    }
+}
+
+fn should_keep_daemon_env_key(
+    key: &str,
+    #[allow(unused_variables)] test_mode: bool,
+    case_insensitive: bool,
+) -> bool {
+    const EXTRA_XDG_ALLOWLIST: &[&str] = &["XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR"];
+    #[cfg(feature = "test-support")]
+    const TEST_MODE_ALLOWLIST: &[&str] = &[
+        "PATMAT_TEST_MODE",
+        "PATMAT_STATE_DIR",
+        "PATMAT_SOCKET",
+        "PATMAT_CONFIG_DIR",
+        "PATMAT_SERVICE_DIR",
+        "PATMAT_LOGIN_SESSION_ID",
+        "MOCK_STATE",
+    ];
+
+    #[cfg(target_os = "linux")]
+    let keep_linux = env_key_matches_allowlist(
+        key,
+        crate::client::LINUX_DAEMON_SESSION_ENV_ALLOWLIST,
+        case_insensitive,
+    );
+    #[cfg(not(target_os = "linux"))]
+    let keep_linux = false;
+
+    let keep_base = env_key_matches_allowlist(key, DAEMON_ENV_ALLOWLIST, case_insensitive)
+        || env_key_matches_allowlist(key, EXTRA_XDG_ALLOWLIST, case_insensitive)
+        || keep_linux;
+    #[cfg(feature = "test-support")]
+    let keep_test =
+        test_mode && env_key_matches_allowlist(key, TEST_MODE_ALLOWLIST, case_insensitive);
+    #[cfg(not(feature = "test-support"))]
+    let keep_test = false;
+
+    keep_base || keep_test
+}
+
+/// Scrub inherited starter terminal / agent identity environment variables while single-threaded
+/// at daemon entry so `patmat daemon run` (foreground debug or service-manager launch) isolates
+/// starter terminal identity identically to `spawn_detached_daemon` (Issue #35 item 85, Issue #47 AC1, rulings Q4).
+fn scrub_starter_identity_env(test_mode: bool) {
+    let case_insensitive = cfg!(windows);
+    let keys: Vec<String> = std::env::vars_os()
+        .filter_map(|(k, _)| k.into_string().ok())
+        .collect();
+    for key in keys {
+        if !should_keep_daemon_env_key(key.as_str(), test_mode, case_insensitive) {
+            // SAFETY: invoked at daemon startup BEFORE any worker threads are spawned.
+            unsafe {
+                std::env::remove_var(&key);
+            }
+        }
+    }
+}
+
+fn is_daemon_service_error(code: &str) -> bool {
+    matches!(
+        code,
+        "daemon_unavailable"
+            | "daemon_stopping"
+            | "ipc_error"
+            | "internal_error"
+            | "host_unavailable"
+            | "store_error"
+            | "schema_too_new"
+            | "auth_denied"
+            | "protocol_mismatch"
+    )
+}
 /// Run the daemon in the foreground until graceful stop or fatal error (rulings Q4, Q7, Q9).
+#[allow(dead_code)]
 pub fn run_foreground() -> Result<(), PatmatError> {
+    run_foreground_with_options(DaemonRunOptions::default())
+}
+
+/// Run the daemon in the foreground with explicit lifecycle options (Issue #47 AC1 & AC2).
+pub fn run_foreground_with_options(opts: DaemonRunOptions) -> Result<(), PatmatError> {
     // Close any inherited FDs >= 3 immediately after exec (before opening daemon.lock, SQLite, or
     // the listener socket) so callers waiting on pipe EOF can never hang on the resident daemon.
     close_inherited_fds();
@@ -172,6 +319,9 @@ pub fn run_foreground() -> Result<(), PatmatError> {
     install_signal_handlers();
 
     let paths = RuntimePaths::resolve()?;
+    // Isolate starter terminal/agent identity unconditionally before spawning any thread
+    // (Issue #35 item 85, Issue #47 AC1, rulings Q4).
+    scrub_starter_identity_env(paths.test_mode);
     paths.ensure_private_dirs()?;
 
     // 1. Acquire permanent lifetime `daemon.lock` (never unlinked, rulings Q7).
@@ -190,12 +340,65 @@ pub fn run_foreground() -> Result<(), PatmatError> {
         }
     };
 
+    // 1b. Enforce single-dispatcher generation & manual-stop suppression policy (ADR 0009, Q23).
+    let prev_record = ServiceStateStore::load_readonly(&paths).ok().flatten();
+    let login_session_id = current_login_session_id(paths.test_mode);
+    let daemon_log = paths.log_dir.join("daemon.log");
+
+    if let Some(ref prev) = prev_record {
+        let suppress = (opts.service_restart
+            && prev.should_suppress_service_restart(login_session_id.as_deref()))
+            || (opts.start_mode == DaemonStartMode::LoginAutostart
+                && !prev.should_allow_login_autostart(login_session_id.as_deref()));
+        if suppress {
+            append_redacted_log(
+                &daemon_log,
+                true,
+                &RedactedLogEntry {
+                    direction: "internal",
+                    method: "daemon_start_suppressed",
+                    request_id: None,
+                    operation_id: None,
+                    host: None,
+                    stage: Some("daemon"),
+                    error_code: None,
+                    duration_ms: None,
+                    byte_count: None,
+                },
+            );
+            // Exit 0 cleanly so launchd (`SuccessfulExit=false`) and systemd (`Restart=on-failure`)
+            // do NOT relaunch after manual `patmat daemon stop`.
+            return Ok(());
+        }
+    }
+
+    let generation = prev_record
+        .as_ref()
+        .map_or(1, ServiceLifecycleRecord::next_generation);
+
     // 2. Open and migrate SQLite before binding the socket (rulings Q9).
     let started_at_ms = now_utc_ms();
+    let mut initial_last_error: Option<LastDaemonError> = None;
+    if prev_record
+        .as_ref()
+        .is_some_and(|r| r.state == ServiceRunState::Running)
+    {
+        initial_last_error = Some(LastDaemonError::redacted(
+            started_at_ms,
+            "daemon_crash_recovered",
+            Some("daemon".to_string()),
+            Some("startup_recovery".to_string()),
+            "previous daemon process exited uncleanly; recovered single-dispatcher lock",
+            Some(
+                "Run `patmat doctor --no-start` or inspect daemon logs if crashes recur."
+                    .to_string(),
+            ),
+        ));
+    }
+
     let mut store = Store::open(&paths.state_dir, started_at_ms)?;
     // Run startup cleanup with configured `[retention]` policy (Issue #33); invalid config falls
     // back to safe defaults with a redacted warning without blocking daemon startup (rulings Q10).
-    let daemon_log = paths.log_dir.join("daemon.log");
     let (startup_cfg, cfg_warn) = handlers::card::load_patmat_config_or_warn(&paths);
     if cfg_warn.is_some() {
         append_redacted_log(
@@ -216,6 +419,14 @@ pub fn run_foreground() -> Result<(), PatmatError> {
     }
     store.set_retention_policy(startup_cfg.retention.clone());
     if let Err(err) = store.run_cleanup_with_policy(started_at_ms, &startup_cfg.retention) {
+        initial_last_error = Some(LastDaemonError::redacted(
+            started_at_ms,
+            err.code.as_str(),
+            Some("store".to_string()),
+            Some("cleanup".to_string()),
+            "startup retention cleanup reported an error",
+            Some("Run `patmat doctor --no-start` to inspect store health.".to_string()),
+        ));
         append_redacted_log(
             &daemon_log,
             true,
@@ -233,11 +444,55 @@ pub fn run_foreground() -> Result<(), PatmatError> {
         );
     }
 
+    // 2b. Load persisted pre-reinstall queue pause gate (NEVER auto-cleared on startup/re-login!).
+    //     Distinguish absent gate (`Ok(None)`) vs read/parse/permission/size failure (`Err`):
+    //     any load failure enters `QueueResumeGateState::LoadFailed`, failing closed (`Some(None)`)
+    //     to forbid ALL queued dispatch until repaired (FIX-05.4).
+    //     Cross-service-switch execution handle reconciliation runs right after `DaemonState::new`
+    //     so detached `dsh` ACP bridges can reattach with live host/process/session/turn checks
+    //     BEFORE binding the IPC socket or resuming target queues (ADR 0009, #45, #47).
+    let (queue_resume_gate_state, gate_load_error) = match QueueResumeGateStore::load_readonly(
+        &paths.state_dir,
+        paths.uid,
+    ) {
+        Ok(Some(gate)) => (QueueResumeGateState::Loaded(gate), None),
+        Ok(None) => (QueueResumeGateState::None, None),
+        Err(reason) => {
+            append_redacted_log(
+                &daemon_log,
+                true,
+                &RedactedLogEntry {
+                    direction: "internal",
+                    method: "load_queue_resume_gate",
+                    request_id: None,
+                    operation_id: None,
+                    host: None,
+                    stage: Some("daemon"),
+                    error_code: Some(ErrorCode::DaemonUnavailable.as_str()),
+                    duration_ms: None,
+                    byte_count: None,
+                },
+            );
+            let err_rec = LastDaemonError::redacted(
+                    now_utc_ms(),
+                    ErrorCode::DaemonUnavailable.as_str(),
+                    Some("daemon".to_string()),
+                    Some("load_queue_resume_gate".to_string()),
+                    "queue-resume-gate.json failed to load or validate; failing closed and pausing all queued dispatch until repaired",
+                    Some(
+                        "Inspect or repair queue-resume-gate.json permissions/JSON, then run `patmat daemon resume-queue --dry-run`."
+                            .to_string(),
+                    ),
+                );
+            (QueueResumeGateState::LoadFailed { reason }, Some(err_rec))
+        }
+    };
+
     // 3. Validate runtime directory and remove a stale socket ONLY after holding daemon.lock
     //    and confirming no listener answers (rulings Q7).
     paths.verify_socket_path_safe()?;
     if paths.socket_path.exists() {
-        match UnixStream::connect(&paths.socket_path) {
+        match LocalIpcStream::connect(&paths.socket_path) {
             Ok(_) => {
                 // Live listener despite lock — never unlink!
                 return Err(PatmatError::new(
@@ -289,41 +544,188 @@ pub fn run_foreground() -> Result<(), PatmatError> {
     // Pre-compute immutable binary identity before binding the listener socket so the first
     // `hello` handshake (bounded by Q5's 2s `HELLO_TIMEOUT`) never stalls on executable I/O or
     // SHA-256 hashing under CPU/disk contention.
-    let _ = current_binary_identity();
-
-    // 5. Bind listener socket with mode 0600 (rulings Q6, Q9 step 8).
-    let listener = UnixListener::bind(&paths.socket_path).map_err(|e| {
-        PatmatError::new(
-            ErrorCode::DaemonUnavailable,
-            format!("failed to bind {}: {e}", paths.socket_path.display()),
-        )
-        .with_stage("daemon")
-    })?;
-    fs::set_permissions(&paths.socket_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
-        let _ = fs::remove_file(&paths.socket_path);
-        PatmatError::new(
-            ErrorCode::DaemonUnavailable,
-            format!("failed to chmod 0600 {}: {e}", paths.socket_path.display()),
-        )
-        .with_stage("daemon")
-    })?;
-    listener.set_nonblocking(true).map_err(|e| {
-        let _ = fs::remove_file(&paths.socket_path);
-        PatmatError::new(
-            ErrorCode::DaemonUnavailable,
-            format!("failed to configure listener: {e}"),
-        )
-        .with_stage("daemon")
-    })?;
+    let (binary_path, binary_sha256) = current_binary_identity();
 
     let daemon_id = format_id(IdKind::Daemon, random_16());
-    let state = Arc::new(DaemonState::new(
-        daemon_id,
-        started_at_ms,
-        paths.clone(),
-        store,
-        exec_env,
-    ));
+    let startup_last_error = gate_load_error.or_else(|| initial_last_error.clone());
+    let state = Arc::new(
+        DaemonState::new(
+            daemon_id.clone(),
+            started_at_ms,
+            paths.clone(),
+            store,
+            exec_env,
+        )
+        .with_lifecycle_context(
+            generation,
+            opts.start_mode,
+            login_session_id.clone(),
+            startup_last_error,
+            queue_resume_gate_state,
+            Vec::new(),
+        ),
+    );
+    state.queue.attach(Arc::downgrade(&state));
+    let reattach_decisions =
+        state
+            .dsh
+            .reconcile_and_reattach_on_startup(&state, generation, started_at_ms);
+    state.set_reattach_decisions(reattach_decisions);
+    state.queue.resume_unpaused_targets(&state);
+    auto_result::start_auto_result_observer(Arc::clone(&state));
+    handlers::manage_close::start_parent_exit_monitor(Arc::clone(&state));
+    handlers::manage_close::reconcile_ended_parents_on_startup(Arc::clone(&state));
+
+    // 4b. Initialize optional host-permitted private file-relay & loopback-only HTTP entry BEFORE
+    //     binding the primary IPC socket so `relay.json`, `loopback.token`, and `loopback.addr`
+    //     are guaranteed published the instant `patmat daemon start` succeeds.
+    let relay_handle = match relay::start_private_relay_server(
+        Arc::clone(&state),
+        startup_cfg.relay.clone(),
+        daemon_log.clone(),
+    ) {
+        Ok(h) => h,
+        Err(err) => {
+            state.record_last_error(LastDaemonError::redacted(
+                now_utc_ms(),
+                err.code.as_str(),
+                Some("relay".to_string()),
+                Some("relay_start".to_string()),
+                "private file-relay failed to start and remains disabled",
+                Some(
+                    "Check `[relay]` settings and runtime directory permissions (`0700`)."
+                        .to_string(),
+                ),
+            ));
+            append_redacted_log(
+                &daemon_log,
+                true,
+                &RedactedLogEntry {
+                    direction: "internal",
+                    method: "relay_start",
+                    request_id: None,
+                    operation_id: None,
+                    host: None,
+                    stage: Some("relay"),
+                    error_code: Some(err.code.as_str()),
+                    duration_ms: None,
+                    byte_count: None,
+                },
+            );
+            None
+        }
+    };
+
+    let http_handle = match http::start_loopback_http_server(
+        Arc::clone(&state),
+        startup_cfg.network.clone(),
+        daemon_log.clone(),
+    ) {
+        Ok(h) => h,
+        Err(err) => {
+            state.record_last_error(LastDaemonError::redacted(
+                now_utc_ms(),
+                err.code.as_str(),
+                Some("loopback_http".to_string()),
+                Some("loopback_http_start".to_string()),
+                "loopback HTTP entry failed to start and remains disabled",
+                Some(
+                    "Check `[network]` loopback bind address and runtime directory permissions."
+                        .to_string(),
+                ),
+            ));
+            append_redacted_log(
+                &daemon_log,
+                true,
+                &RedactedLogEntry {
+                    direction: "internal",
+                    method: "loopback_http_start",
+                    request_id: None,
+                    operation_id: None,
+                    host: None,
+                    stage: Some("loopback_http"),
+                    error_code: Some(err.code.as_str()),
+                    duration_ms: None,
+                    byte_count: None,
+                },
+            );
+            None
+        }
+    };
+
+    // 5. Bind listener socket/pipe with owner-only permissions (rulings Q6, Q9 step 8).
+    let bind_res: Result<LocalIpcListener, PatmatError> = (|| {
+        #[allow(unused_mut)]
+        let mut listener = LocalIpcListener::bind(&paths.socket_path).map_err(|e| {
+            PatmatError::new(
+                ErrorCode::DaemonUnavailable,
+                format!("failed to bind {}: {e}", paths.socket_path.display()),
+            )
+            .with_stage("daemon")
+        })?;
+        #[cfg(unix)]
+        fs::set_permissions(&paths.socket_path, fs::Permissions::from_mode(0o600)).map_err(
+            |e| {
+                let _ = fs::remove_file(&paths.socket_path);
+                PatmatError::new(
+                    ErrorCode::DaemonUnavailable,
+                    format!("failed to chmod 0600 {}: {e}", paths.socket_path.display()),
+                )
+                .with_stage("daemon")
+            },
+        )?;
+        listener.set_nonblocking(true).map_err(|e| {
+            let _ = fs::remove_file(&paths.socket_path);
+            PatmatError::new(
+                ErrorCode::DaemonUnavailable,
+                format!("failed to configure listener: {e}"),
+            )
+            .with_stage("daemon")
+        })?;
+        Ok(listener)
+    })();
+    #[allow(unused_mut)]
+    let mut listener = match bind_res {
+        Ok(l) => l,
+        Err(err) => {
+            state.request_stop_with_reason(DaemonStopReason::CrashOrUnclean);
+            state.dsh.notify_reply_queues();
+            let _ = state.wait_for_active_mutations_drain(effective_shutdown_drain_timeout(&paths));
+            state.dsh.shutdown_all(&state);
+            let _ = ExecutionReattachRegistry::detach_surviving_on_stop(
+                &paths,
+                state.generation,
+                now_utc_ms(),
+            );
+            if let Some(h) = relay_handle {
+                h.shutdown();
+            }
+            if let Some(h) = http_handle {
+                h.shutdown();
+            }
+            return Err(err);
+        }
+    };
+
+    let running_record = ServiceLifecycleRecord {
+        generation,
+        state: ServiceRunState::Running,
+        daemon_id: Some(daemon_id),
+        pid: Some(state.pid),
+        version: Some(VERSION.to_string()),
+        binary_path: binary_path.clone(),
+        binary_sha256: binary_sha256.clone(),
+        start_mode: Some(opts.start_mode),
+        started_at_ms: Some(started_at_ms),
+        stopped_at_ms: None,
+        stop_reason: None,
+        paused_by_manual_stop: false,
+        login_session_id: login_session_id.clone(),
+        preserved_exec_handles: state.preserved_exec_handle_count(),
+        last_error: state.last_error(),
+        ..ServiceLifecycleRecord::default()
+    };
+    let _ = ServiceStateStore::save_atomic(&paths, &running_record);
 
     append_redacted_log(
         &daemon_log,
@@ -410,30 +812,111 @@ pub fn run_foreground() -> Result<(), PatmatError> {
                     state.dsh.prune_inactive_runs(&state);
                     last_selftest_prune = Instant::now();
                 }
-                thread::sleep(Duration::from_millis(15));
+                let _ = state.wait_stop_timeout(Duration::from_millis(15));
             }
             Err(_) => {
-                thread::sleep(Duration::from_millis(25));
+                let _ = state.wait_stop_timeout(Duration::from_millis(25));
             }
         }
     }
 
-    // 7. Graceful shutdown: mark stopping (wakes all waiters immediately), drain active mutations
-    //    within 60s and let woken waiters emit `daemon_stopping` (up to 2s), remove only our socket.
-    state.request_stop();
-    state.dsh.shutdown_all(&state);
-    let drain_deadline = Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
-    while state.active_mutations.load(Ordering::SeqCst) > 0 && Instant::now() < drain_deadline {
-        thread::sleep(Duration::from_millis(20));
+    // 7. Graceful shutdown (FIX-15 / STD-12):
+    //    1. Mark stopping (`request_stop_with_reason`), rejecting new mutations and claims.
+    //    2. Wake waiters, queue workers, and background loops immediately.
+    let stop_reason = state.stop_reason().unwrap_or(DaemonStopReason::Signal);
+    state.request_stop_with_reason(stop_reason);
+    state.dsh.notify_reply_queues();
+
+    //    3. Wait for already-admitted short-lived `active_mutations` to drain (preserving the 60s
+    //       `SHUTDOWN_DRAIN_TIMEOUT` cap) BEFORE detaching live `dsh` ACP sessions so in-flight
+    //       mutations finish reading live bindings/events and committing write-backs cleanly.
+    //       On timeout, log ONLY the redacted undrained count (zero content/paths/secrets) and
+    //       never forge completed or safe-unsent (claimed items recover to `unknown` on startup).
+    let drain_started = Instant::now();
+    let undrained_mutations =
+        state.wait_for_active_mutations_drain(effective_shutdown_drain_timeout(&paths));
+    if undrained_mutations > 0 {
+        let drain_stage = format!("daemon:undrained={undrained_mutations}");
+        state.record_last_error(LastDaemonError::redacted(
+            now_utc_ms(),
+            "shutdown_drain_timeout",
+            Some("daemon".to_string()),
+            Some("shutdown_drain".to_string()),
+            &format!(
+                "daemon shutdown drain timed out with {undrained_mutations} active mutation(s) still in flight; claimed deliveries will recover to unknown on restart"
+            ),
+            Some(
+                "Restart the daemon to reconcile any claimed deliveries as delivery_unknown."
+                    .to_string(),
+            ),
+        ));
+        append_redacted_log(
+            &daemon_log,
+            true,
+            &RedactedLogEntry {
+                direction: "internal",
+                method: "shutdown_drain_timeout",
+                request_id: None,
+                operation_id: None,
+                host: None,
+                stage: Some(drain_stage.as_str()),
+                error_code: Some("shutdown_drain_timeout"),
+                duration_ms: Some(drain_started.elapsed().as_millis() as u64),
+                byte_count: None,
+            },
+        );
     }
+
+    //       Let woken waiters emit `daemon_stopping` cleanly (up to 2s).
     let waiter_deadline = Instant::now() + Duration::from_secs(2);
     while state.active_waiters.load(Ordering::SeqCst) > 0 && Instant::now() < waiter_deadline {
         thread::sleep(Duration::from_millis(10));
     }
+
+    //    4. Safely detach surviving formal `dsh` ACP execution handles (persisting latest
+    //       event_seq, active_turn, and active_request_id without closing `dsh`), and shut down
+    //       ephemeral selftest probes (ADR 0009, #45, #47).
+    state.dsh.shutdown_all(&state);
+
+    //    5. Persist surviving execution handles as detached on disk.
+    let stopped_at_ms = now_utc_ms();
+    let preserved_exec_handles = ExecutionReattachRegistry::detach_surviving_on_stop(
+        &paths,
+        state.generation,
+        stopped_at_ms,
+    );
+
+    //    6. Stop listeners, remove only our socket, persist final lifecycle state, and ONLY THEN
+    //       release `daemon.lock` when `_daemon_lock` drops on function return.
     drop(listener);
+    if let Some(h) = relay_handle {
+        h.shutdown();
+    }
+    if let Some(h) = http_handle {
+        h.shutdown();
+    }
     if paths.verify_socket_path_safe().is_ok() {
         let _ = fs::remove_file(&paths.socket_path);
     }
+    let stopped_record = ServiceLifecycleRecord {
+        generation: state.generation,
+        state: ServiceRunState::Stopped,
+        daemon_id: Some(state.daemon_id.clone()),
+        pid: Some(state.pid),
+        version: Some(VERSION.to_string()),
+        binary_path,
+        binary_sha256,
+        start_mode: Some(state.start_mode),
+        started_at_ms: Some(state.started_at_ms),
+        stopped_at_ms: Some(now_utc_ms()),
+        stop_reason: Some(stop_reason),
+        paused_by_manual_stop: stop_reason == DaemonStopReason::ManualStop,
+        login_session_id: state.login_session_id.clone(),
+        preserved_exec_handles,
+        last_error: state.last_error(),
+        ..ServiceLifecycleRecord::default()
+    };
+    let _ = ServiceStateStore::save_atomic(&paths, &stopped_record);
     append_redacted_log(
         &daemon_log,
         true,
@@ -467,7 +950,11 @@ impl Drop for ConnGuard {
     }
 }
 
-fn handle_connection(state: Arc<DaemonState>, stream: UnixStream, daemon_log: &std::path::Path) {
+fn handle_connection(
+    state: Arc<DaemonState>,
+    stream: LocalIpcStream,
+    daemon_log: &std::path::Path,
+) {
     let ipc_conn_id = state.next_ipc_conn_id.fetch_add(1, Ordering::Relaxed);
     let _guard = ConnGuard {
         state: Arc::clone(&state),
@@ -617,7 +1104,7 @@ fn handle_connection(state: Arc<DaemonState>, stream: UnixStream, daemon_log: &s
                 if state.is_stopping() {
                     return;
                 }
-                match poll_desktop_control_wait(reader.get_ref().as_raw_fd(), poll_slice) {
+                match poll_desktop_control_wait(reader.get_ref(), poll_slice) {
                     DesktopControlPoll::Readable => break,
                     DesktopControlPoll::Disconnected => return,
                     DesktopControlPoll::Timeout => continue,
@@ -655,7 +1142,7 @@ fn handle_connection(state: Arc<DaemonState>, stream: UnixStream, daemon_log: &s
         let method_name = req.method.clone();
         let is_dsh_launch = method_name == "selftest"
             && req.params.get("action").and_then(serde_json::Value::as_str) == Some("dsh_launch");
-        let peer_fd = reader.get_ref().as_raw_fd();
+        let peer_fd = ipc_stream_raw_handle(reader.get_ref());
         let resp = handlers::dispatch(
             &state,
             hello_params.client_kind,
@@ -682,7 +1169,17 @@ fn handle_connection(state: Arc<DaemonState>, stream: UnixStream, daemon_log: &s
             .and_then(|c| c.as_str())
             .map(str::to_string);
 
-        if err_code.is_some() {
+        if let Some(ref code) = err_code {
+            if is_daemon_service_error(code) {
+                state.record_last_error(LastDaemonError::redacted(
+                    now_utc_ms(),
+                    code.as_str(),
+                    Some("ipc".to_string()),
+                    Some(method_name.clone()),
+                    &format!("daemon returned '{code}' for {method_name}"),
+                    Some("Run `patmat doctor --no-start` for repair guidance.".to_string()),
+                ));
+            }
             append_redacted_log(
                 daemon_log,
                 true,
@@ -693,7 +1190,7 @@ fn handle_connection(state: Arc<DaemonState>, stream: UnixStream, daemon_log: &s
                     operation_id: None,
                     host: None,
                     stage: Some("ipc"),
-                    error_code: err_code.as_deref(),
+                    error_code: Some(code.as_str()),
                     duration_ms: Some(start.elapsed().as_millis() as u64),
                     byte_count: Some(byte_count),
                 },
@@ -709,7 +1206,7 @@ fn handle_connection(state: Arc<DaemonState>, stream: UnixStream, daemon_log: &s
     }
 }
 
-fn send_response(writer: &mut BufWriter<UnixStream>, resp: &RpcResponse) -> bool {
+fn send_response(writer: &mut BufWriter<LocalIpcStream>, resp: &RpcResponse) -> bool {
     let Ok(bytes) = serde_json::to_vec(resp) else {
         return false;
     };
@@ -746,5 +1243,51 @@ mod tests {
         let expected = sha256_file_hex(std::path::Path::new(&exe_path));
         assert_eq!(sha, expected);
         assert_eq!(sha.as_deref().map(str::len), Some(64));
+    }
+
+    #[test]
+    fn daemon_env_allowlist_matches_windows_mixed_case_keys_and_scrubs_identity_vars() {
+        for win_key in [
+            "Path",
+            "SystemRoot",
+            "WinDir",
+            "ComSpec",
+            "UserProfile",
+            "AppData",
+            "LocalAppData",
+            "Temp",
+            "Tmp",
+            "PATH",
+        ] {
+            assert!(
+                should_keep_daemon_env_key(win_key, false, true),
+                "Windows case-insensitive allowlist must preserve {win_key}"
+            );
+        }
+        // Unix matching stays strictly case-sensitive.
+        assert!(should_keep_daemon_env_key("PATH", false, false));
+        assert!(!should_keep_daemon_env_key("Path", false, false));
+        assert!(!should_keep_daemon_env_key("SystemRoot", false, false));
+
+        // Starter terminal / agent identity variables are always scrubbed on every OS.
+        for scrubbed in [
+            "HERDR_ENV",
+            "herdr_env",
+            "HC_TERMINAL_ID",
+            "hc_terminal_id",
+            "TMUX",
+            "CODEX_THREAD_ID",
+            "PATMAT_MANAGE_SESSION",
+            "Path_Extra",
+        ] {
+            assert!(
+                !should_keep_daemon_env_key(scrubbed, false, true),
+                "Windows allowlist must scrub {scrubbed}"
+            );
+            assert!(
+                !should_keep_daemon_env_key(scrubbed, false, false),
+                "Unix allowlist must scrub {scrubbed}"
+            );
+        }
     }
 }

@@ -30,8 +30,8 @@ pub fn spawn_kind_enum() -> Vec<&'static str> {
     out
 }
 
-/// Ordinary in-host MCP tools (Phase 1 9 tools + Phase 2 #21 `me` + Phase 2 #23 `list_presets`
-/// + Phase 2 #28 `peek` + Phase 2 #29 `steer`/`stop` + Phase 2 #30 `answer` = 15 tools).
+/// Ordinary in-host MCP tools (Phase 1 9 tools + Phase 2 #21 `me`, #23 `list_presets`, #28 `peek`,
+/// #29 `steer`/`stop`, #30 `answer`, and Phase 3 #40 `cancel_task` = 16 tools).
 pub fn ordinary_mcp_tools() -> Value {
     let kinds: Vec<Value> = spawn_kind_enum().into_iter().map(Value::from).collect();
     json!([
@@ -147,6 +147,17 @@ pub fn ordinary_mcp_tools() -> Value {
                         "maximum": 3600,
                         "default": 0,
                         "description": "Optional bounded wait in seconds for the final reply (0 = async default, max 3600)."
+                    },
+                    "replace": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Explicitly replace your existing unstarted queued ask or tell to this target (never auto-replaces without replace=true)."
+                    },
+                    "replace_id": {
+                        "type": "string",
+                        "pattern": "^\\S+$",
+                        "maxLength": 128,
+                        "description": "Optional specific pending message id to replace (implies replace=true; fails if that id already started delivery or changed)."
                     }
                 }
             }
@@ -234,6 +245,38 @@ pub fn ordinary_mcp_tools() -> Value {
                     },
                     "body": {
                         "type": "string"
+                    },
+                    "replace": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Explicitly replace your existing unstarted queued ask or tell to this target (never auto-replaces without replace=true)."
+                    },
+                    "replace_id": {
+                        "type": "string",
+                        "pattern": "^\\S+$",
+                        "maxLength": 128,
+                        "description": "Optional specific pending message id to replace (implies replace=true; fails if that id already started delivery or changed)."
+                    }
+                }
+            }
+        },
+        {
+            "name": "cancel_task",
+            "description": "Cancel one of your own unstarted queued ask or tell messages by id or operation_id before host delivery starts. Cannot cancel another sender's tasks or items that have already started delivery.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "pattern": "^\\S+$",
+                        "maxLength": 128,
+                        "description": "Original message/ask id to cancel (mutually exclusive with operation_id)."
+                    },
+                    "operation_id": {
+                        "type": "string",
+                        "pattern": "^op_[0-9a-f]{32}$",
+                        "description": "Original operation_id to cancel (mutually exclusive with id)."
                     }
                 }
             }
@@ -478,15 +521,157 @@ pub fn ordinary_mcp_tools() -> Value {
     ])
 }
 
-/// Phase 1 management MCP tools (rulings Q23, Issue #11 AC3):
+use crate::ipc::{
+    DEFAULT_STOP_TIMEOUT_SECONDS, MAX_STOP_TIMEOUT_SECONDS, ManagementOperation, ManagementScope,
+};
+
+/// Metadata descriptor for each of the 13 Phase 3 management MCP tools (Issue #35; ADR 0005).
+///
+/// Later tickets (`#36`–`#38`, `#40`, `#42`, `#43`) flip `implemented` to `true` and add their
+/// JSON Schema in `management_tool_schema_by_name` ONLY once the tool is actually implemented.
+/// Unimplemented tools are NEVER advertised in `tools/list`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ManagementToolDescriptor {
+    pub name: &'static str,
+    pub operation: ManagementOperation,
+    pub min_scope: ManagementScope,
+    pub implemented: bool,
+    pub sensitive_on_ambiguous_origin: bool,
+}
+
+/// Canonical 13-tool management catalog (ADR 0005).
+///
+/// Strictly enforces that ONLY implemented tools are ever advertised, while encoding the exact
+/// scope tier (`LegacyBasic` vs `Full`) and ambiguous-origin confirmation policy for all 13.
+pub const MANAGEMENT_TOOL_CATALOG: &[ManagementToolDescriptor] = &[
+    ManagementToolDescriptor {
+        name: "list_agents",
+        operation: ManagementOperation::ListAgents,
+        min_scope: ManagementScope::LegacyBasic,
+        implemented: true,
+        sensitive_on_ambiguous_origin: false,
+    },
+    ManagementToolDescriptor {
+        name: "ask_agent",
+        operation: ManagementOperation::AskAgent,
+        min_scope: ManagementScope::LegacyBasic,
+        implemented: true,
+        sensitive_on_ambiguous_origin: false,
+    },
+    ManagementToolDescriptor {
+        name: "get_result",
+        operation: ManagementOperation::GetResult,
+        min_scope: ManagementScope::LegacyBasic,
+        implemented: true,
+        sensitive_on_ambiguous_origin: false,
+    },
+    ManagementToolDescriptor {
+        name: "peek_agent",
+        operation: ManagementOperation::PeekAgent,
+        min_scope: ManagementScope::Full,
+        implemented: true,
+        sensitive_on_ambiguous_origin: true,
+    },
+    ManagementToolDescriptor {
+        name: "send_message",
+        operation: ManagementOperation::SendMessage,
+        min_scope: ManagementScope::Full,
+        implemented: true,
+        sensitive_on_ambiguous_origin: true,
+    },
+    ManagementToolDescriptor {
+        name: "start_agent",
+        operation: ManagementOperation::StartAgent,
+        min_scope: ManagementScope::Full,
+        implemented: true,
+        sensitive_on_ambiguous_origin: true,
+    },
+    ManagementToolDescriptor {
+        name: "interrupt_agent",
+        operation: ManagementOperation::InterruptAgent,
+        min_scope: ManagementScope::Full,
+        implemented: true,
+        sensitive_on_ambiguous_origin: true,
+    },
+    ManagementToolDescriptor {
+        name: "answer_dialog",
+        operation: ManagementOperation::AnswerDialog,
+        min_scope: ManagementScope::Full,
+        implemented: true,
+        sensitive_on_ambiguous_origin: true,
+    },
+    ManagementToolDescriptor {
+        name: "rename_agent",
+        operation: ManagementOperation::RenameAgent,
+        min_scope: ManagementScope::Full,
+        implemented: true,
+        sensitive_on_ambiguous_origin: true,
+    },
+    ManagementToolDescriptor {
+        name: "close_agent",
+        operation: ManagementOperation::CloseAgent,
+        min_scope: ManagementScope::Full,
+        implemented: true,
+        sensitive_on_ambiguous_origin: true,
+    },
+    ManagementToolDescriptor {
+        name: "list_tasks",
+        operation: ManagementOperation::ListTasks,
+        min_scope: ManagementScope::Full,
+        implemented: true,
+        sensitive_on_ambiguous_origin: false,
+    },
+    ManagementToolDescriptor {
+        name: "cancel_task",
+        operation: ManagementOperation::CancelTask,
+        min_scope: ManagementScope::Full,
+        implemented: true,
+        sensitive_on_ambiguous_origin: true,
+    },
+    ManagementToolDescriptor {
+        name: "resolve_delivery",
+        operation: ManagementOperation::ResolveDelivery,
+        min_scope: ManagementScope::Full,
+        implemented: true,
+        sensitive_on_ambiguous_origin: true,
+    },
+];
+
+/// Look up a management tool descriptor by MCP tool name.
+pub fn management_tool_descriptor(name: &str) -> Option<&'static ManagementToolDescriptor> {
+    MANAGEMENT_TOOL_CATALOG.iter().find(|d| d.name == name)
+}
+
+/// Return the MCP tool names visible to `scope` given the active `MANAGEMENT_TOOL_CATALOG`
+/// (never advertises unimplemented tools from later tickets).
+pub fn visible_management_tool_names_for_scope(scope: ManagementScope) -> Vec<&'static str> {
+    MANAGEMENT_TOOL_CATALOG
+        .iter()
+        .filter(|d| d.implemented && scope.allows(d.min_scope))
+        .map(|d| d.name)
+        .collect()
+}
+
+/// Filter `MANAGEMENT_TOOL_CATALOG` by `scope` against an explicit list of implemented tool names
+/// (used by tests and downstream tickets to prove legacy vs full visibility boundaries).
+pub fn visible_management_tool_names_with_implemented(
+    scope: ManagementScope,
+    implemented_names: &[&str],
+) -> Vec<&'static str> {
+    MANAGEMENT_TOOL_CATALOG
+        .iter()
+        .filter(|d| implemented_names.contains(&d.name) && scope.allows(d.min_scope))
+        .map(|d| d.name)
+        .collect()
+}
+
+/// Baseline management MCP tools (LegacyBasic 3-tool surface; rulings Q23, Issue #11 AC3).
 /// Strictly exposes ONLY `list_agents`, `ask_agent`, and `get_result`.
-/// Phase 3 controls (tell, read_screen, send_message, spawn_main, interrupt, answer_dialog,
-/// rename, dismiss/kill) are deliberately omitted.
 pub fn management_mcp_tools() -> Value {
     json!([
         {
             "name": "list_agents",
-            "description": "Discover live agents across local workspace sessions (herdr sessions and the Herdr app) with session-qualified addresses and instance selectors.",
+            "description": "Discover live agents across local workspace sessions (herdr sessions and the Herdr app) with per-session grouping, parent-child relations, role, task, status, elapsed time, turn, and unique addresses.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -554,6 +739,396 @@ pub fn management_mcp_tools() -> Value {
     ])
 }
 
+/// Phase 3 full-management MCP tool schemas implemented beyond the 3-tool legacy baseline
+/// (`send_message` + `list_tasks` from #43, `start_agent` + `rename_agent` from #36, and
+/// `cancel_task` from #40).
+fn phase3_management_mcp_tools() -> Vec<Value> {
+    let kinds: Vec<Value> = spawn_kind_enum().into_iter().map(Value::from).collect();
+    vec![
+        json!({
+            "name": "peek_agent",
+            "description": "Read a bounded tail of a live Main Agent or bound Sub-Agent's terminal screen across local workspace sessions. Returns current turn, status, block reason, eligible structured answer options, and a short-lived one-time prompt_id when a recognized answerable dialog is active (login, directory trust, and hooks stay human-handled). Screen text is never persisted.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["to"],
+                "properties": {
+                    "to": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256,
+                        "description": "Target address: preferred instance:<instance_id>, herdr/<session>/<target>, hc/app/<target>, or a globally unique name/label when discovery is complete."
+                    },
+                    "lines": {
+                        "type": "integer",
+                        "minimum": PEEK_MIN_LINES,
+                        "maximum": PEEK_MAX_LINES,
+                        "default": PEEK_DEFAULT_LINES,
+                        "description": "Maximum trailing screen lines to return (default 30, max 200)."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "send_message",
+            "description": "Dispatch a task message to a disambiguated Main Agent or bound Sub-Agent across local workspace sessions. Queues safely without interrupting busy parent turns; tracks Codex final output automatically (keeping explicit reply as fallback/authoritative override) and supports optional bounded wait_seconds.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["to", "body"],
+                "properties": {
+                    "to": {
+                        "type": "string",
+                        "description": "Target address: preferred instance:<instance_id>, herdr/<session>/<target>, hc/app/<target>, or a globally unique name/label when discovery is complete."
+                    },
+                    "subject": {
+                        "type": "string",
+                        "description": "Optional single-line subject (auto-summarized from body when omitted)."
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": "Self-contained Markdown task instruction in the user's language."
+                    },
+                    "wait_seconds": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 3600,
+                        "default": 0,
+                        "description": "Optional bounded wait in seconds for the automatic or explicit result (0 = async default, max 3600)."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "start_agent",
+            "description": "Launch an independent Main Agent (never a parent's sub-agent) on a chosen host (herdr or hc), workspace session, directory, CLI kind or Main Agent preset, name, and optional first prompt. Returns operation_id, instance identity, and first-prompt progress or failure stage separately; closing the initiating client does not terminate the new Main Agent.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["host"],
+                "properties": {
+                    "host": {
+                        "type": "string",
+                        "enum": ["herdr", "hc"],
+                        "description": "Target workspace host ('herdr' or 'hc'; 'dsh' is a --kind executed via ACP on herdr/hc, not a host)."
+                    },
+                    "session": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "description": "Target workspace session name or session_id on host (required when multiple running sessions exist on host)."
+                    },
+                    "cwd": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Absolute existing working directory for the new Main Agent (required unless the selected Main Agent preset sets cwd)."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": kinds,
+                        "description": "Coding agent CLI to launch (required unless a Main Agent preset supplies a default kind; overrides preset kind when both are given)."
+                    },
+                    "preset": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64,
+                        "description": "Main Agent preset name (scope=main: built-in 'main' or [main.presets.<name>] from config.toml; sub-agent presets are rejected)."
+                    },
+                    "full_name": {
+                        "type": "string",
+                        "pattern": FULL_NAME_PATTERN,
+                        "maxLength": 32,
+                        "description": "Main Agent full name / address name (validated against target host rules; auto-allocated when omitted)."
+                    },
+                    "name": {
+                        "type": "string",
+                        "maxLength": MAX_DISPLAY_COLS,
+                        "description": "Optional short display label (<=12 display cols)."
+                    },
+                    "role": {
+                        "type": "string",
+                        "description": "Optional card role describing what this Main Agent owns."
+                    },
+                    "args": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional extra CLI flags (merged after preset flags and validated against the preset safety baseline)."
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "Optional self-contained first prompt dispatched with input protection after startup."
+                    },
+                    "subject": {
+                        "type": "string",
+                        "description": "Optional single-line subject for the first prompt."
+                    },
+                    "no_prompt": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Explicitly launch the Main Agent without sending a first prompt."
+                    },
+                    "wait_seconds": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 3600,
+                        "default": 0,
+                        "description": "Optional bounded wait in seconds for the first prompt's automatic or explicit result when prompt is provided (0 = async default, max 3600)."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "interrupt_agent",
+            "description": "Interrupt ONLY the targeted live agent instance and turn while preserving its session. Reports whether stop was confirmed (interrupted, exited, already_closed, abandoned, or unknown). Late or mismatched turn interrupts never harm a newer turn.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["to"],
+                "properties": {
+                    "to": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256,
+                        "description": "Target address: preferred instance:<instance_id>, herdr/<session>/<target>, hc/app/<target>, or a globally unique name/label when discovery is complete."
+                    },
+                    "turn": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional expected turn number (managed turn for sub-agents; host turn/sequence for Main Agents). Refuses to interrupt if the target moved to another turn."
+                    },
+                    "ask_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "description": "Optional expected ask/task ID to guard against interrupting a different or newer turn."
+                    },
+                    "abandon": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Explicitly close a turn stuck in stopping or awaiting_reply as abandoned (requires turn or ask_id; never fakes interrupted)."
+                    },
+                    "timeout_seconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_STOP_TIMEOUT_SECONDS,
+                        "default": DEFAULT_STOP_TIMEOUT_SECONDS,
+                        "description": "Seconds to wait for stop confirmation (default 5, max 30)."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "answer_dialog",
+            "description": "Answer a recognized blocking dialog on a live Main Agent or bound Sub-Agent using a short-lived one-time prompt_id from peek_agent and a structured choice from allowed_actions. Reads back real state (unblocked, still_blocked, or unknown). Arbitrary keys or free-form text are forbidden; login, directory trust, and hooks stay human-handled; screen text and answer inputs are never persisted.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["to", "prompt_id", "choice"],
+                "properties": {
+                    "to": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256,
+                        "description": "Target address: preferred instance:<instance_id>, herdr/<session>/<target>, hc/app/<target>, or a globally unique name/label when discovery is complete."
+                    },
+                    "prompt_id": {
+                        "type": "string",
+                        "pattern": "^prm_[0-9a-f]{32}$",
+                        "description": "Short-lived one-time prompt_id issued in daemon memory by peek_agent or a previous still_blocked answer_dialog."
+                    },
+                    "choice": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 32,
+                        "description": "Structured action from the prompt's allowed_actions (e.g. \"1\", \"2\", \"yes\", \"no\", \"always\", \"cancel\"). Arbitrary keys and free-form text are forbidden."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "rename_agent",
+            "description": "Safely rename a live Main Agent (sub-agents are rejected). Preserves instance_id, parent-child ownership of active sub-agents, pending delivery queue items, open asks, and reply paths; rejects same-name conflicts and stale instances. Does not modify long-term cards (explicit card --remember is still required).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["to", "full_name"],
+                "properties": {
+                    "to": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256,
+                        "description": "Target Main Agent selector: preferred instance:<instance_id>, herdr/<session>/<target>, hc/app/<target>, or a globally unique live name/label."
+                    },
+                    "full_name": {
+                        "type": "string",
+                        "pattern": FULL_NAME_PATTERN,
+                        "maxLength": 32,
+                        "description": "New full name for the Main Agent (validated against target host rules; must not collide with another live agent in the same session)."
+                    },
+                    "name": {
+                        "type": "string",
+                        "maxLength": MAX_DISPLAY_COLS,
+                        "description": "Optional new short display label (<=12 display cols). Defaults to display-width-safe truncation of full_name."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "close_agent",
+            "description": "Safely close a live Main Agent (cleaning up its actual owned sub-agents while preserving independent colleagues) or a bound Sub-Agent across local workspace sessions. Closes directly ONLY when confirmed idle with zero running turns, zero pending queue items, zero unsent draft, and zero working/impacted sub-agents. Otherwise returns the zero-draft-leak impact scope and a short-lived confirm_snapshot_id; pass force=true together with confirm_snapshot_id to execute after re-verifying that target instance, turns, and impact scope have not changed.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["to"],
+                "properties": {
+                    "to": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256,
+                        "description": "Target address: preferred instance:<instance_id>, herdr/<session>/<target>, hc/app/<target>, or a globally unique name/label when discovery is complete."
+                    },
+                    "force": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Explicitly force close when impact exists or idle cannot be verified (must be paired with confirm_snapshot_id from the impact preview; never bypasses auth, scope, stale-instance, or ownership checks)."
+                    },
+                    "confirm_snapshot_id": {
+                        "type": "string",
+                        "pattern": "^cls_[0-9a-f]{32}$",
+                        "description": "Short-lived RAM-only snapshot token (cls_<32 hex>) returned by a prior close_agent impact preview. Re-verified against live state right before closing; requires force=true."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "list_tasks",
+            "description": "Recover in-flight and historical management delegations, parent-child turns, and peer asks within caller scope. Returns summary rows by default (origin, target, id, status, timestamps, elapsed); fetch full bodies on demand with get_result.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "project": {
+                        "type": "string",
+                        "description": "Optional project/working-directory substring filter."
+                    },
+                    "agent": {
+                        "type": "string",
+                        "description": "Optional agent filter matching target or origin address, name, pane, or instance_id."
+                    },
+                    "status": {
+                        "type": "string",
+                        "description": "Optional status filter (e.g. in_flight, historical, queued, running, awaiting_reply, blocked, completed, clarification, no_output, refused, failed, interrupted, exited, abandoned, delivery_unknown)."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["management", "parent_child", "peer", "peer_ask", "parent_spawn_prompt", "parent_child_ask", "management_ask", "management_send"],
+                        "description": "Optional task category or exact task_kind filter."
+                    },
+                    "since_ms": {
+                        "type": "integer",
+                        "description": "Optional inclusive lower bound timestamp in UTC milliseconds."
+                    },
+                    "until_ms": {
+                        "type": "integer",
+                        "description": "Optional inclusive upper bound timestamp in UTC milliseconds."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 500,
+                        "default": 50,
+                        "description": "Maximum number of summary rows to return (default 50, max 500)."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "cancel_task",
+            "description": "Cancel any unstarted queued task across workspace sessions by message/ask id or operation_id before host delivery starts. Refuses tasks that have already started delivery, have unknown outcome, or are running (use interrupt_agent instead).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "pattern": "^\\S+$",
+                        "maxLength": 128,
+                        "description": "Original task/message id to cancel (mutually exclusive with operation_id)."
+                    },
+                    "operation_id": {
+                        "type": "string",
+                        "pattern": "^op_[0-9a-f]{32}$",
+                        "description": "Original operation_id to cancel (mutually exclusive with id)."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "resolve_delivery",
+            "description": "Resolve a paused delivery_unknown item after automatic verification by original instance, input marker, and turn. Full management only (blocked for ordinary agents, legacy pairings, and private relay). Supports confirm_received (keep tracking original without fabricating host receipt), abandon (continue subsequent queue), or redispatch (only after verifying non-receipt AND explicit user confirmation, creating a linked new ID ahead of dependent subsequent items).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["action"],
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "pattern": "^\\S+$",
+                        "maxLength": 128,
+                        "description": "Original delivery_unknown message/ask id (mutually exclusive with operation_id)."
+                    },
+                    "operation_id": {
+                        "type": "string",
+                        "pattern": "^op_[0-9a-f]{32}$",
+                        "description": "Original operation_id of the delivery_unknown item (mutually exclusive with id)."
+                    },
+                    "action": {
+                        "type": "string",
+                        "enum": ["confirm_received", "abandon", "redispatch"],
+                        "description": "Human resolution decision: confirm_received, abandon, or redispatch."
+                    },
+                    "confirm_not_received": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Required true for redispatch: explicitly confirms the original target was verified not to have received the message."
+                    },
+                    "user_confirmed": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Required true for redispatch: explicit user confirmation to generate a linked new ID and re-dispatch."
+                    },
+                    "note": {
+                        "type": "string",
+                        "maxLength": 256,
+                        "description": "Optional single-line audit note recorded separately from host delivery evidence."
+                    }
+                }
+            }
+        }),
+    ]
+}
+
+/// Management MCP tools filtered by `scope` and currently implemented status (Issue #35, #40, #43; ADR 0005).
+/// Unimplemented tools from later Phase 3 tickets are NEVER advertised.
+pub fn management_mcp_tools_for_scope(scope: ManagementScope) -> Value {
+    let visible = visible_management_tool_names_for_scope(scope);
+    let mut all_schemas = management_mcp_tools()
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    all_schemas.extend(phase3_management_mcp_tools());
+    let tools: Vec<Value> = visible
+        .into_iter()
+        .filter_map(|name| {
+            all_schemas
+                .iter()
+                .find(|t| t.get("name").and_then(Value::as_str) == Some(name))
+                .cloned()
+        })
+        .collect();
+    Value::Array(tools)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -562,7 +1137,26 @@ mod tests {
     fn ordinary_tools_include_me_list_presets_peek_answer_doctor_get_result_and_exclude_dsh() {
         let tools = ordinary_mcp_tools();
         let arr = tools.as_array().unwrap();
-        assert_eq!(arr.len(), 15);
+        assert_eq!(arr.len(), 16);
+        let cancel_task = arr.iter().find(|t| t["name"] == "cancel_task").unwrap();
+        assert_eq!(cancel_task["inputSchema"]["additionalProperties"], false);
+        assert_eq!(
+            cancel_task["inputSchema"]["properties"]["id"]["type"],
+            "string"
+        );
+        assert_eq!(
+            cancel_task["inputSchema"]["properties"]["operation_id"]["type"],
+            "string"
+        );
+        let tell = arr.iter().find(|t| t["name"] == "tell").unwrap();
+        assert_eq!(
+            tell["inputSchema"]["properties"]["replace"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            tell["inputSchema"]["properties"]["replace_id"]["type"],
+            "string"
+        );
         let steer = arr.iter().find(|t| t["name"] == "steer").unwrap();
         assert_eq!(steer["inputSchema"]["additionalProperties"], false);
         assert_eq!(steer["inputSchema"]["required"], json!(["child", "body"]));
@@ -642,6 +1236,14 @@ mod tests {
             "integer"
         );
         assert_eq!(
+            ask["inputSchema"]["properties"]["replace"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            ask["inputSchema"]["properties"]["replace_id"]["type"],
+            "string"
+        );
+        assert_eq!(
             ask["inputSchema"]["properties"]["wait_seconds"]["maximum"],
             3600
         );
@@ -700,10 +1302,10 @@ mod tests {
             .collect();
         assert!(kinds.contains(&"claude"));
         assert!(kinds.contains(&"claude-code"));
+        assert!(kinds.contains(&"dsh"));
         assert!(kinds.contains(&"agy"));
         assert!(kinds.contains(&"antigravity"));
         assert!(kinds.contains(&"antigravity-cli"));
-        assert!(!kinds.contains(&"dsh"));
 
         // Q15: reply requires only ["re", "body"]; "to" is optional and "refuse" is boolean.
         let reply = arr.iter().find(|t| t["name"] == "reply").unwrap();
@@ -781,6 +1383,157 @@ mod tests {
         assert_eq!(
             ask["inputSchema"]["properties"]["wait_seconds"]["maximum"],
             3600
+        );
+    }
+
+    #[test]
+    fn management_scope_gating_keeps_legacy_three_tools_and_never_advertises_unimplemented() {
+        assert_eq!(MANAGEMENT_TOOL_CATALOG.len(), 13);
+        // LegacyBasic ALWAYS stays strictly locked to the original 3 baseline tools,
+        // while Full now exposes all 13 implemented Phase 3 management tools (including #38
+        // `close_agent`).
+        assert_eq!(
+            visible_management_tool_names_for_scope(ManagementScope::LegacyBasic),
+            vec!["list_agents", "ask_agent", "get_result"]
+        );
+        assert_eq!(
+            visible_management_tool_names_for_scope(ManagementScope::Full),
+            vec![
+                "list_agents",
+                "ask_agent",
+                "get_result",
+                "peek_agent",
+                "send_message",
+                "start_agent",
+                "interrupt_agent",
+                "answer_dialog",
+                "rename_agent",
+                "close_agent",
+                "list_tasks",
+                "cancel_task",
+                "resolve_delivery"
+            ]
+        );
+        let full_schemas = management_mcp_tools_for_scope(ManagementScope::Full);
+        let full_arr = full_schemas.as_array().unwrap();
+        let full_names: Vec<&str> = full_arr
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            full_names,
+            vec![
+                "list_agents",
+                "ask_agent",
+                "get_result",
+                "peek_agent",
+                "send_message",
+                "start_agent",
+                "interrupt_agent",
+                "answer_dialog",
+                "rename_agent",
+                "close_agent",
+                "list_tasks",
+                "cancel_task",
+                "resolve_delivery"
+            ]
+        );
+        let close_tool = full_arr
+            .iter()
+            .find(|t| t["name"] == "close_agent")
+            .unwrap();
+        assert_eq!(close_tool["inputSchema"]["required"], json!(["to"]));
+        assert_eq!(
+            close_tool["inputSchema"]["properties"]["force"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            close_tool["inputSchema"]["properties"]["confirm_snapshot_id"]["pattern"],
+            "^cls_[0-9a-f]{32}$"
+        );
+        let answer_dialog = full_arr
+            .iter()
+            .find(|t| t["name"] == "answer_dialog")
+            .unwrap();
+        assert_eq!(
+            answer_dialog["inputSchema"]["required"],
+            json!(["to", "prompt_id", "choice"])
+        );
+        assert!(
+            answer_dialog["inputSchema"]["properties"]
+                .get("keys")
+                .is_none()
+        );
+        assert!(
+            answer_dialog["inputSchema"]["properties"]
+                .get("raw_keys")
+                .is_none()
+        );
+        assert!(
+            answer_dialog["inputSchema"]["properties"]
+                .get("text")
+                .is_none()
+        );
+        for t in full_arr {
+            assert_eq!(t["inputSchema"]["type"], "object");
+            assert_eq!(t["inputSchema"]["additionalProperties"], false);
+        }
+        let start = full_arr
+            .iter()
+            .find(|t| t["name"] == "start_agent")
+            .unwrap();
+        assert_eq!(start["inputSchema"]["required"], json!(["host"]));
+        assert_eq!(
+            start["inputSchema"]["properties"]["wait_seconds"]["maximum"],
+            3600
+        );
+        let rename = full_arr
+            .iter()
+            .find(|t| t["name"] == "rename_agent")
+            .unwrap();
+        assert_eq!(
+            rename["inputSchema"]["required"],
+            json!(["to", "full_name"])
+        );
+        let resolve = full_arr
+            .iter()
+            .find(|t| t["name"] == "resolve_delivery")
+            .unwrap();
+        assert_eq!(resolve["inputSchema"]["required"], json!(["action"]));
+        assert_eq!(
+            resolve["inputSchema"]["properties"]["action"]["enum"],
+            json!(["confirm_received", "abandon", "redispatch"])
+        );
+        assert_eq!(
+            resolve["inputSchema"]["properties"]["confirm_not_received"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            resolve["inputSchema"]["properties"]["user_confirmed"]["type"],
+            "boolean"
+        );
+        let cancel = full_arr
+            .iter()
+            .find(|t| t["name"] == "cancel_task")
+            .unwrap();
+        assert_eq!(cancel["inputSchema"]["properties"]["id"]["type"], "string");
+        assert_eq!(
+            cancel["inputSchema"]["properties"]["operation_id"]["type"],
+            "string"
+        );
+        let legacy_schemas = management_mcp_tools_for_scope(ManagementScope::LegacyBasic);
+        assert_eq!(legacy_schemas.as_array().unwrap().len(), 3);
+
+        // Once downstream Phase 3 tools are implemented, `LegacyBasic` MUST still expose ONLY
+        // the original 3 tools while `Full` unlocks the implemented Phase 3 tools.
+        let all_13: Vec<&str> = MANAGEMENT_TOOL_CATALOG.iter().map(|d| d.name).collect();
+        assert_eq!(
+            visible_management_tool_names_with_implemented(ManagementScope::LegacyBasic, &all_13),
+            vec!["list_agents", "ask_agent", "get_result"]
+        );
+        assert_eq!(
+            visible_management_tool_names_with_implemented(ManagementScope::Full, &all_13),
+            all_13
         );
     }
 }

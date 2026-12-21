@@ -85,7 +85,18 @@ impl<'a> LoadedManifest<'a> {
 }
 
 pub(crate) fn logical_paths_match(a: &Path, b: &Path) -> bool {
-    a == b || crate::paths::normalize_tmp_path(a) == crate::paths::normalize_tmp_path(b)
+    let basic =
+        a == b || crate::paths::normalize_tmp_path(a) == crate::paths::normalize_tmp_path(b);
+    #[cfg(windows)]
+    {
+        basic
+            || patmat::sys_windows::normalize_windows_key_path(a)
+                == patmat::sys_windows::normalize_windows_key_path(b)
+    }
+    #[cfg(not(windows))]
+    {
+        basic
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +114,8 @@ pub enum EntryKind {
     MarkdownSection,
     TomlSection,
     JsonRule,
+    JsonMcpServer,
+    ServiceUnit,
     CopiedFile,
     HerdrIntegration,
 }
@@ -331,6 +344,7 @@ impl RecoveryManifest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
 
@@ -369,14 +383,19 @@ mod tests {
         });
 
         let path = m.save_atomic(&state_dir).unwrap();
-        assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert_eq!(
-            fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        #[cfg(not(unix))]
+        let _ = path;
 
         let loaded = InstallManifest::load_readonly(&state_dir).unwrap().unwrap();
         assert_eq!(loaded.pinned_ref.as_deref(), Some("v0.1.0"));

@@ -10,25 +10,34 @@ use std::collections::HashMap;
 use patmat_core::address::{RosterCandidate, TargetQuery, parse_target, resolve_target};
 use patmat_core::envelope::{format_sender_desc, normalize_body, render_tell_envelope};
 use patmat_core::error::{ErrorCode, PatmatError};
-use patmat_core::evidence::DeliveryState;
+use patmat_core::evidence::{DeliveryState, ExecutionState};
 use patmat_core::identity::HostKind;
-use patmat_core::ids::{IdKind, derive_message_prefix, format_message_id, is_id};
-use patmat_host::{Envelope, HostAddress, VerifiedInstance};
+use patmat_core::ids::{
+    IdKind, derive_message_prefix, format_message_id, is_id, validate_opaque_id,
+};
+use patmat_core::queue::{QueueItemState, QueueMessageKind, QueueOriginClass};
+use patmat_host::HostAddress;
 use patmat_proto::{
     ClientKind, OrdinaryParams, RpcError, SessionSummary, TellArgs, TellResult, rpc_code,
 };
-use patmat_store::{InstanceRecord, NoticeAdmission, OperationReservation};
+use patmat_store::{
+    InstanceRecord, OperationReservation, PendingSlotPolicy, QueueEnqueueMeta,
+    QueuedNoticeAdmission,
+};
 use serde_json::Value;
 
 use crate::daemon::dsh;
 use crate::daemon::handlers::ask::{
-    classify_deliver_err_certainty, project_codex_caller_identity_with_rule,
+    pending_slot_occupied_rpc_error, project_codex_caller_identity_with_rule,
 };
 use crate::daemon::handlers::card::evaluate_collab_card_policy;
 use crate::daemon::handlers::isolation;
 use crate::daemon::handlers::who::collect_preserved_live_panes;
+use crate::daemon::queue::{
+    DispatchOutcome, defer_unreachable_after_enqueue, try_dispatch_item_now,
+};
 use crate::daemon::state::DaemonState;
-use crate::sys::{PeerCreds, now_utc_ms, random_16};
+use crate::sys::{PeerCreds, daemon_now_ms, now_utc_ms, random_16};
 
 pub fn handle_tell(
     state: &DaemonState,
@@ -61,6 +70,10 @@ pub fn handle_tell(
             )
             .with_stage("admission"),
         ));
+    }
+
+    if let Some(replace_id) = parsed.args.replace_id.as_deref() {
+        validate_opaque_id(replace_id).map_err(|e| RpcError::application(&e))?;
     }
 
     let Some(host_kind) = parsed.caller.host else {
@@ -138,7 +151,7 @@ pub fn handle_tell(
             .map_err(|e| RpcError::application(&e))?
             .is_some()
     };
-    let card_warnings = if !op_already_recorded {
+    let mut card_warnings = if !op_already_recorded {
         let (cfg, warnings) = evaluate_collab_card_policy(
             &state.paths,
             &caller_agent.raw,
@@ -166,8 +179,9 @@ pub fn handle_tell(
     // 4. Fetch same-workspace-session roster and reconcile live instances in SQLite under a
     //    per-session reconciliation lock (MF-10 / rulings Q11). Verify the caller against the
     //    fresh roster snapshot and reconcile `caller_pane` ONCE (no double reconciliation).
-    let (roster, caller_inst, inst_by_pane, archived_asks): (
+    let (roster, session_id, caller_inst, inst_by_pane, archived_asks): (
         Vec<patmat_host::HostAgent>,
+        String,
         InstanceRecord,
         HashMap<String, InstanceRecord>,
         Vec<String>,
@@ -313,7 +327,7 @@ pub fn handle_tell(
             &live_inst_ids,
             now,
         );
-        (roster, c_inst, map, archived)
+        (roster, sess_rec.session_id, c_inst, map, archived)
     };
     for ask_id in archived_asks {
         state.waiters.notify_ask(&ask_id);
@@ -332,7 +346,9 @@ pub fn handle_tell(
             .check_operation_replay(op_id, &caller_inst.instance_id, "tell", &canonical_args)
             .map_err(|e| RpcError::application(&e))?
         {
+            drop(store);
             return replay_tell_outcome(
+                state,
                 op_id,
                 &op_state,
                 request_id.as_deref(),
@@ -453,13 +469,48 @@ pub fn handle_tell(
         .map_err(|e| RpcError::application(&e))?;
     }
 
+    // 6c. Fast preflight for explicit `--replace` / `--replace-id` BEFORE waiting on `target_lock`
+    //     so replacing an item whose delivery already started (`sending`) returns `cannot_cancel`
+    //     immediately instead of stalling behind the in-flight host call (#40 AC2).
+    if parsed.args.replace || parsed.args.replace_id.is_some() {
+        let store = state.store();
+        let is_parent = store
+            .get_spawn_relation_any(&target_inst.instance_id)
+            .ok()
+            .flatten()
+            .is_some_and(|r| {
+                r.ended_at.is_none() && r.parent_instance_id == caller_inst.instance_id
+            });
+        let target_addr_preview = target_inst
+            .current_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|n| format!("{n}@{}", target_inst.pane_id))
+            .unwrap_or_else(|| target_inst.pane_id.clone());
+        store
+            .preflight_ordinary_replace(
+                &caller_inst.instance_id,
+                &target_inst.instance_id,
+                &target_addr_preview,
+                host_kind,
+                PendingSlotPolicy {
+                    enforce_ordinary_slot: true,
+                    replace: parsed.args.replace || parsed.args.replace_id.is_some(),
+                    replace_id: parsed.args.replace_id.as_deref(),
+                },
+                is_parent,
+                daemon_now_ms(&state.paths),
+            )
+            .map_err(|e| RpcError::application(&e))?;
+    }
+
     // 7. Serialize deliveries to the target instance (no SQLite tx held across host calls).
     let target_lock = state.instance_locks.lock_for(&target_inst.instance_id);
-    let mut target_guard = Some(target_lock.lock().unwrap_or_else(|e| e.into_inner()));
+    let target_guard = Some(target_lock.lock().unwrap_or_else(|e| e.into_inner()));
 
     // F6: Re-verify in SQLite inside the instance lock that a concurrent `dismiss` did not end
     //     this target instance before we waited on `_target_guard`.
-    {
+    let target_is_subagent = {
         let store = state.store();
         let still_live = store
             .get_instance(&target_inst.instance_id)
@@ -479,74 +530,31 @@ pub fn handle_tell(
                 .with_target(&parsed.args.to),
             ));
         }
-    }
+        store
+            .get_spawn_relation_any(&target_inst.instance_id)
+            .map_err(|e| RpcError::application(&e))?
+            .is_some()
+    };
 
-    // 8. Live target re-inspection immediately before Transaction A (catch replacement/exit/blocked).
+    // 8. Live target re-inspection immediately before Transaction A (catch replacement/exit;
+    //    temporarily unreachable targets still enqueue durably and defer with reason & timestamp).
     let target_addr = HostAddress {
         session: caller.session.clone(),
         pane_id: target_host_agent.pane_id.clone(),
     };
-    let fresh_target = match dsh::inspect_if_dsh(state, &target_addr) {
+    let mut unreachable_err: Option<PatmatError> = None;
+    let fresh_target = match match dsh::inspect_if_dsh(state, &target_addr) {
         Some(res) => res,
         None => adapter.inspect(&target_addr, now),
-    }
-    .map_err(|e| {
-        let mapped = if e.code == ErrorCode::TargetNotFound {
-            PatmatError::new(
-                ErrorCode::StaleInstance,
-                format!(
-                    "{} (pane {}) is no longer live; the message was not delivered.",
-                    parsed.args.to, target_host_agent.pane_id
-                ),
-            )
-            .with_stage("delivery")
-            .with_host(host_kind.as_str())
-            .with_target(&parsed.args.to)
-        } else {
-            e
-        };
-        RpcError::application(&mapped)
-    })?;
-
-    if !fresh_target.delivery_eligible {
-        return Err(RpcError::application(
-            &PatmatError::new(
-                ErrorCode::CapabilityUnverified,
-                format!(
-                    "{} is no longer a verified delivery-eligible agent (terminal {}); the message was not delivered.",
-                    parsed.args.to, fresh_target.pane_id
-                ),
-            )
-            .with_stage("delivery")
-            .with_host(host_kind.as_str())
-            .with_target(&parsed.args.to),
-        ));
-    }
-    if fresh_target.kind != target_host_agent.kind
-        || fresh_target.incarnation.as_ref() != Some(&target_inc)
-    {
-        return Err(RpcError::application(
-            &PatmatError::new(
-                ErrorCode::StaleInstance,
-                format!(
-                    "target in {} was replaced by a new agent instance before delivery; the message was not delivered.",
-                    fresh_target.pane_id
-                ),
-            )
-            .with_stage("delivery")
-            .with_host(host_kind.as_str())
-            .with_target(&parsed.args.to)
-            .with_next_step("Run patmat who to confirm the new agent instance before resending."),
-        ));
-    }
-    if let Some(expected_name) = qualified_expected_name.as_deref() {
-        if fresh_target.name.as_deref() != Some(expected_name) {
+    } {
+        Ok(t) => t,
+        Err(e) if matches!(e.code, ErrorCode::TargetNotFound | ErrorCode::TargetGone) => {
             return Err(RpcError::application(
                 &PatmatError::new(
                     ErrorCode::StaleInstance,
                     format!(
-                        "Pane {} is no longer {}; the message was not delivered.",
-                        fresh_target.pane_id, expected_name
+                        "{} (pane {}) is no longer live; the message was not delivered.",
+                        parsed.args.to, target_host_agent.pane_id
                     ),
                 )
                 .with_stage("delivery")
@@ -554,22 +562,61 @@ pub fn handle_tell(
                 .with_target(&parsed.args.to),
             ));
         }
-    }
-    if fresh_target.status == "blocked" {
-        return Err(RpcError::application(
-            &PatmatError::new(
-                ErrorCode::Blocked,
-                format!(
-                    "{} is stopped at a confirmation or question prompt (blocked); the message was not delivered.",
-                    parsed.args.to
-                ),
-            )
-            .with_stage("delivery")
-            .with_host(host_kind.as_str())
-            .with_target(&parsed.args.to)
-            .with_delivery(DeliveryState::Failed)
-            .with_next_step("Ask the user to handle that pane/terminal, then resend."),
-        ));
+        Err(e) if matches!(e.code, ErrorCode::HostUnavailable | ErrorCode::ReadFailed) => {
+            unreachable_err = Some(e);
+            target_host_agent.clone()
+        }
+        Err(e) => return Err(RpcError::application(&e)),
+    };
+
+    if unreachable_err.is_none() {
+        if !fresh_target.delivery_eligible {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::CapabilityUnverified,
+                    format!(
+                        "{} is no longer a verified delivery-eligible agent (terminal {}); the message was not delivered.",
+                        parsed.args.to, fresh_target.pane_id
+                    ),
+                )
+                .with_stage("delivery")
+                .with_host(host_kind.as_str())
+                .with_target(&parsed.args.to),
+            ));
+        }
+        if fresh_target.kind != target_host_agent.kind
+            || fresh_target.incarnation.as_ref() != Some(&target_inc)
+        {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::StaleInstance,
+                    format!(
+                        "target in {} was replaced by a new agent instance before delivery; the message was not delivered.",
+                        fresh_target.pane_id
+                    ),
+                )
+                .with_stage("delivery")
+                .with_host(host_kind.as_str())
+                .with_target(&parsed.args.to)
+                .with_next_step("Run patmat who to confirm the new agent instance before resending."),
+            ));
+        }
+        if let Some(expected_name) = qualified_expected_name.as_deref() {
+            if fresh_target.name.as_deref() != Some(expected_name) {
+                return Err(RpcError::application(
+                    &PatmatError::new(
+                        ErrorCode::StaleInstance,
+                        format!(
+                            "Pane {} is no longer {}; the message was not delivered.",
+                            fresh_target.pane_id, expected_name
+                        ),
+                    )
+                    .with_stage("delivery")
+                    .with_host(host_kind.as_str())
+                    .with_target(&parsed.args.to),
+                ));
+            }
+        }
     }
 
     // 9. Prepare sender description & validate rendered message size before Transaction A.
@@ -591,67 +638,6 @@ pub fn handle_tell(
     render_tell_envelope(&probe_id, &caller_addr, &from_desc, &normalized_body)
         .map_err(|e| RpcError::application(&e))?;
 
-    // 10. Transaction A: admit notice + queued delivery (ZERO ask rows created).
-    let admission = {
-        let mut store = state.store();
-        store
-            .admit_notice(
-                op_id,
-                &caller_inst.instance_id,
-                &canonical_args,
-                &caller_inst.instance_id,
-                &target_inst.instance_id,
-                &id_prefix,
-                now,
-                || Ok(random_16()),
-            )
-            .map_err(|e| RpcError::application(&e))?
-    };
-
-    let message_id = match admission {
-        NoticeAdmission::Admitted { message_id } => message_id,
-        NoticeAdmission::Replay {
-            state: op_state,
-            request_id,
-            outcome_json,
-        } => {
-            return replay_tell_outcome(
-                op_id,
-                &op_state,
-                request_id.as_deref(),
-                outcome_json.as_deref(),
-                host_kind,
-                &parsed.args.to,
-            );
-        }
-    };
-
-    // 11. Render final envelope with the admitted unique Q14 message ID.
-    let rendered = render_tell_envelope(&message_id, &caller_addr, &from_desc, &normalized_body)
-        .map_err(|e| RpcError::application(&e))?;
-
-    // 12. Transaction B: conditionally claim `deliveries.state = 'sending'`.
-    let claimed = {
-        let mut store = state.store();
-        store
-            .claim_delivery_sending(&message_id, now_utc_ms())
-            .map_err(|e| RpcError::application(&e))?
-    };
-    if !claimed {
-        return Err(RpcError::application(
-            &PatmatError::new(
-                ErrorCode::OperationUnknown,
-                format!("notice {message_id} was already claimed; not dispatching again"),
-            )
-            .with_stage("delivery")
-            .with_host(host_kind.as_str())
-            .with_target(&parsed.args.to)
-            .with_request_id(&message_id)
-            .with_operation_id(op_id),
-        ));
-    }
-
-    // 13. External host delivery (ONCE, no SQLite lock held, never auto-retried).
     let target_display = fresh_target
         .name
         .as_deref()
@@ -662,175 +648,257 @@ pub fn handle_tell(
         Some(n) => format!("{n}@{}", fresh_target.pane_id),
         None => fresh_target.pane_id.clone(),
     };
-    let seq_before = fresh_target
-        .raw
-        .get("state_change_seq")
-        .and_then(Value::as_i64);
-    let verified_target = VerifiedInstance {
-        instance_id: target_inst.instance_id.clone(),
-        session: caller.session.clone(),
-        pane_id: fresh_target.pane_id.clone(),
-        kind: fresh_target.kind.clone(),
-        incarnation: target_inc,
-    };
-    let envelope = Envelope {
-        marker: rendered.marker,
-        text: rendered.text,
-        seq_before,
-        target_label: target_display.clone(),
-    };
-
-    // Drop `target_guard` before `dsh` ACP delivery so nested MCP `reply`/`card` calls from a
-    // `dsh` recipient cannot self-deadlock on the unified `instance_id` lock; non-`dsh` targets
-    // retain `target_guard` across delivery (F6).
-    if dsh::is_dsh_target(state, &verified_target) {
-        drop(target_guard.take());
-    }
-    let delivery_evidence = match dsh::deliver_or_host(state, adapter, &verified_target, &envelope)
-    {
-        Ok(ev) => ev,
-        Err(err) => {
-            let deliv_state = classify_deliver_err_certainty(&err);
-            let op_state = if deliv_state == DeliveryState::Failed {
-                "failed"
-            } else {
-                "unknown"
-            };
-            let err = err
-                .with_request_id(&message_id)
-                .with_operation_id(op_id)
-                .with_delivery(deliv_state);
-            let err_json = Some(err.to_persisted_json().to_string());
-            let ev_json = serde_json::json!({
-                "host": host_kind.as_str(),
-                "receipt": false,
-                "error_code": err.code.as_str(),
-                "delivery": deliv_state.as_str(),
-            })
-            .to_string();
-            let mut store = state.store();
-            if let Err(e) = store.record_delivery_outcome(
-                &message_id,
-                op_id,
-                deliv_state,
-                Some(err.code.as_str()),
-                &ev_json,
-                op_state,
-                err_json.as_deref(),
-                now_utc_ms(),
-            ) {
-                let store_err = PatmatError::new(
-                    ErrorCode::StoreFailure,
-                    format!(
-                        "failed to persist delivery outcome for notice {message_id}: {}; host delivery may already have occurred",
-                        e.message
-                    ),
-                )
-                .with_stage("store")
-                .with_host(host_kind.as_str())
-                .with_target(&target_qualified)
-                .with_request_id(&message_id)
-                .with_operation_id(op_id)
-                .with_delivery(deliv_state)
-                .with_next_step("Check the original target and notice ID before deciding whether to resend.");
-                return Err(RpcError::application(&store_err));
-            }
-            return Err(RpcError::application(&err));
-        }
-    };
-
-    let class = delivery_evidence.classification;
-    let evidence_json = serde_json::to_string(&class.evidence).unwrap_or_else(|_| "{}".into());
-
-    let to_brief = format!(
-        "{target_display} ({}, {})",
-        fresh_target.kind, fresh_target.status
-    );
     let from_qualified = match caller_agent.name.as_deref().filter(|s| !s.is_empty()) {
         Some(n) => format!("{n}@{caller_pane}"),
         None => caller_pane.clone(),
     };
 
-    let (op_state, outcome_json, response_result) = if class.delivery == DeliveryState::Delivered {
-        let res = TellResult {
-            id: message_id.clone(),
-            operation_id: op_id.to_string(),
-            from_instance_id: caller_inst.instance_id.clone(),
-            from_address: from_qualified,
-            to_instance_id: target_inst.instance_id.clone(),
-            to_pane_id: fresh_target.pane_id.clone(),
-            to_address: target_qualified.clone(),
-            to_brief,
-            delivery: class.delivery.as_str().to_string(),
-            execution: class.execution.as_str().to_string(),
-            session: SessionSummary {
-                host: caller.session.host,
-                name: Some(caller.session.session_name),
-                endpoint: Some(caller.session.endpoint),
-            },
-            warnings: card_warnings,
-        };
-        let json = serde_json::to_string(&res).ok();
-        ("completed", json, Ok(res))
+    // 10. Transaction A: admit notice + deliveries(queued) + delivery_queue(queued) atomically
+    //     (ZERO ask rows created; write failure aborts with exit 10 and zero host delivery).
+    let admit_now = daemon_now_ms(&state.paths);
+    let auth_scope = format!("agent_instance:{}", caller_inst.instance_id);
+    let origin_class = if target_is_subagent {
+        QueueOriginClass::Parent
     } else {
-        let err = class
-            .into_error(host_kind.as_str(), &target_qualified, &message_id, op_id)
-            .unwrap_or_else(|| {
-                PatmatError::new(ErrorCode::DeliveryUnknown, class.message.clone())
-                    .with_stage("delivery")
-                    .with_host(host_kind.as_str())
-                    .with_target(&target_qualified)
-                    .with_request_id(&message_id)
-                    .with_operation_id(op_id)
-                    .with_delivery(class.delivery)
-            });
-        let json = Some(err.to_persisted_json().to_string());
-        let st = match class.delivery {
-            DeliveryState::Failed => "failed",
-            _ => "unknown",
-        };
-        (st, json, Err(err))
+        QueueOriginClass::Peer
     };
-
-    // 14. Transaction C: persist observed delivery & execution evidence.
-    {
+    let queue_meta = QueueEnqueueMeta {
+        message_kind: QueueMessageKind::Tell,
+        origin_class,
+        from_type: "agent",
+        from_id: &caller_inst.instance_id,
+        auth_scope: &auth_scope,
+        auth_connection_id: None,
+        auth_conversation_id: None,
+        target_host: host_kind,
+        target_session_id: &session_id,
+        target_instance_id: &target_inst.instance_id,
+        target_pane_id: &fresh_target.pane_id,
+        target_address: &target_qualified,
+        target_display: &target_display,
+        subject: None,
+    };
+    let slot_policy = PendingSlotPolicy {
+        enforce_ordinary_slot: true,
+        replace: parsed.args.replace || parsed.args.replace_id.is_some(),
+        replace_id: parsed.args.replace_id.as_deref(),
+    };
+    #[cfg(feature = "test-support")]
+    let inject_replace_fault = slot_policy.replace
+        && crate::daemon::queue::take_test_queue_commit_fault(&state.paths, "replace");
+    let render_env = |allocated_id: &str| {
+        let r = render_tell_envelope(allocated_id, &caller_addr, &from_desc, &normalized_body)?;
+        Ok((r.marker, r.text))
+    };
+    let admission = {
         let mut store = state.store();
-        if let Err(e) = store.record_delivery_outcome(
-            &message_id,
-            op_id,
-            class.delivery,
-            class.host_code.as_deref(),
-            &evidence_json,
-            op_state,
-            outcome_json.as_deref(),
-            now_utc_ms(),
-        ) {
-            let store_err = PatmatError::new(
-                ErrorCode::StoreFailure,
-                format!(
-                    "failed to persist delivery outcome for notice {message_id}: {}; host delivery may already have occurred",
-                    e.message
-                ),
+        #[cfg(feature = "test-support")]
+        {
+            if inject_replace_fault {
+                store.admit_notice_with_slot_commit_fault(
+                    op_id,
+                    &caller_inst.instance_id,
+                    &canonical_args,
+                    &caller_inst.instance_id,
+                    &target_inst.instance_id,
+                    &id_prefix,
+                    admit_now,
+                    &queue_meta,
+                    slot_policy,
+                    || Ok(random_16()),
+                    render_env,
+                )
+            } else {
+                store.admit_notice_with_slot(
+                    op_id,
+                    &caller_inst.instance_id,
+                    &canonical_args,
+                    &caller_inst.instance_id,
+                    &target_inst.instance_id,
+                    &id_prefix,
+                    admit_now,
+                    &queue_meta,
+                    slot_policy,
+                    || Ok(random_16()),
+                    render_env,
+                )
+            }
+        }
+        #[cfg(not(feature = "test-support"))]
+        {
+            store.admit_notice_with_slot(
+                op_id,
+                &caller_inst.instance_id,
+                &canonical_args,
+                &caller_inst.instance_id,
+                &target_inst.instance_id,
+                &id_prefix,
+                admit_now,
+                &queue_meta,
+                slot_policy,
+                || Ok(random_16()),
+                render_env,
             )
-            .with_stage("store")
-            .with_host(host_kind.as_str())
-            .with_target(&target_qualified)
-            .with_request_id(&message_id)
-            .with_operation_id(op_id)
-            .with_delivery(class.delivery)
-            .with_next_step("Check the original target and notice ID before deciding whether to resend.");
-            return Err(RpcError::application(&store_err));
         }
     }
+    .map_err(|e| RpcError::application(&e))?;
 
-    match response_result {
-        Ok(res) => serde_json::to_value(res)
-            .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string())),
-        Err(err) => Err(RpcError::application(&err)),
+    let (message_id, replaced_id) = match admission {
+        QueuedNoticeAdmission::Admitted {
+            message_id,
+            replaced_id,
+        } => {
+            if let Some(ref old_id) = replaced_id {
+                state.waiters.notify_ask(old_id);
+            }
+            (message_id, replaced_id)
+        }
+        QueuedNoticeAdmission::PendingSlotOccupied(existing) => {
+            return Err(pending_slot_occupied_rpc_error(&existing, host_kind));
+        }
+        QueuedNoticeAdmission::Replay {
+            state: op_state,
+            request_id,
+            outcome_json,
+        } => {
+            return replay_tell_outcome(
+                state,
+                op_id,
+                &op_state,
+                request_id.as_deref(),
+                outcome_json.as_deref(),
+                host_kind,
+                &parsed.args.to,
+            );
+        }
+    };
+
+    // 11. Immediate single-target dispatch fast-path (input protection, send claim, or defer).
+    let dispatch = if let Some(err) = unreachable_err {
+        drop(target_guard);
+        defer_unreachable_after_enqueue(
+            state,
+            &target_inst.instance_id,
+            &message_id,
+            &err,
+            &target_display,
+            &fresh_target.kind,
+        )
+    } else {
+        try_dispatch_item_now(
+            state,
+            &target_inst.instance_id,
+            &message_id,
+            fresh_target.clone(),
+            target_guard,
+            card_warnings.clone(),
+        )
+    };
+
+    match dispatch {
+        DispatchOutcome::Delivered {
+            execution,
+            to_brief,
+            ..
+        } => {
+            let res = TellResult {
+                id: message_id,
+                operation_id: op_id.to_string(),
+                from_instance_id: caller_inst.instance_id,
+                from_address: from_qualified,
+                to_instance_id: target_inst.instance_id,
+                to_pane_id: fresh_target.pane_id,
+                to_address: target_qualified,
+                to_brief,
+                delivery: DeliveryState::Delivered.as_str().to_string(),
+                execution: execution.as_str().to_string(),
+                session: SessionSummary {
+                    host: caller.session.host,
+                    name: Some(caller.session.session_name),
+                    endpoint: Some(caller.session.endpoint),
+                },
+                warnings: card_warnings,
+                queue_state: Some(QueueItemState::Delivered.as_str().to_string()),
+                defer_reason: None,
+                last_attempt_at: None,
+                target_paused_reason: None,
+                replaced_id,
+            };
+            serde_json::to_value(res)
+                .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
+        }
+        DispatchOutcome::AutoConfirmed {
+            to_brief,
+            warnings: mut auto_warnings,
+            ..
+        } => {
+            card_warnings.append(&mut auto_warnings);
+            let res = TellResult {
+                id: message_id,
+                operation_id: op_id.to_string(),
+                from_instance_id: caller_inst.instance_id,
+                from_address: from_qualified,
+                to_instance_id: target_inst.instance_id,
+                to_pane_id: fresh_target.pane_id,
+                to_address: target_qualified,
+                to_brief,
+                delivery: DeliveryState::Unknown.as_str().to_string(),
+                execution: ExecutionState::Unknown.as_str().to_string(),
+                session: SessionSummary {
+                    host: caller.session.host,
+                    name: Some(caller.session.session_name),
+                    endpoint: Some(caller.session.endpoint),
+                },
+                warnings: card_warnings,
+                queue_state: Some(QueueItemState::DeliveryUnknown.as_str().to_string()),
+                defer_reason: None,
+                last_attempt_at: None,
+                target_paused_reason: None,
+                replaced_id,
+            };
+            serde_json::to_value(res)
+                .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
+        }
+        DispatchOutcome::Queued {
+            defer_reason,
+            last_attempt_at,
+            target_paused_reason,
+            to_brief,
+        } => {
+            let res = TellResult {
+                id: message_id,
+                operation_id: op_id.to_string(),
+                from_instance_id: caller_inst.instance_id,
+                from_address: from_qualified,
+                to_instance_id: target_inst.instance_id,
+                to_pane_id: fresh_target.pane_id,
+                to_address: target_qualified,
+                to_brief,
+                delivery: DeliveryState::Queued.as_str().to_string(),
+                execution: ExecutionState::Unknown.as_str().to_string(),
+                session: SessionSummary {
+                    host: caller.session.host,
+                    name: Some(caller.session.session_name),
+                    endpoint: Some(caller.session.endpoint),
+                },
+                warnings: card_warnings,
+                queue_state: Some(QueueItemState::Queued.as_str().to_string()),
+                defer_reason: defer_reason.map(|r| r.as_str().to_string()),
+                last_attempt_at,
+                target_paused_reason,
+                replaced_id,
+            };
+            serde_json::to_value(res)
+                .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
+        }
+        DispatchOutcome::Failed(err)
+        | DispatchOutcome::Unknown(err)
+        | DispatchOutcome::StoreFailure(err) => Err(RpcError::application(&err)),
     }
 }
 
 fn replay_tell_outcome(
+    state: &DaemonState,
     op_id: &str,
     op_state: &str,
     request_id: Option<&str>,
@@ -850,6 +918,55 @@ fn replay_tell_outcome(
         if let Some(json) = outcome_json {
             if let Ok(err) = serde_json::from_str::<PatmatError>(json) {
                 return Err(RpcError::application(&err));
+            }
+        }
+    }
+    if op_state == "pending" {
+        if let Some(rid) = request_id {
+            let store = state.store();
+            if let Ok(Some(item)) = store.get_queue_item(rid) {
+                if item.state == QueueItemState::Queued {
+                    let from_address = match store.get_instance(&item.from_id).ok().flatten() {
+                        Some(inst) => {
+                            match inst.current_name.as_deref().filter(|s| !s.is_empty()) {
+                                Some(n) => format!("{n}@{}", inst.pane_id),
+                                None => inst.pane_id,
+                            }
+                        }
+                        None => item.from_id.clone(),
+                    };
+                    let sess = store.get_session(&item.target_session_id).ok().flatten();
+                    let paused_reason = store
+                        .get_target_queue_state(&item.target_instance_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|s| s.paused_reason);
+                    let res = TellResult {
+                        id: item.message_id,
+                        operation_id: item.operation_id,
+                        from_instance_id: item.from_id,
+                        from_address,
+                        to_instance_id: item.target_instance_id,
+                        to_pane_id: item.target_pane_id,
+                        to_address: item.target_address,
+                        to_brief: format!("{} (queued)", item.target_display),
+                        delivery: DeliveryState::Queued.as_str().to_string(),
+                        execution: ExecutionState::Unknown.as_str().to_string(),
+                        session: SessionSummary {
+                            host: item.target_host,
+                            name: sess.as_ref().map(|s| s.session_name.clone()),
+                            endpoint: sess.map(|s| s.endpoint),
+                        },
+                        warnings: Vec::new(),
+                        queue_state: Some(QueueItemState::Queued.as_str().to_string()),
+                        defer_reason: item.defer_reason.map(|r| r.as_str().to_string()),
+                        last_attempt_at: item.last_attempt_at,
+                        target_paused_reason: paused_reason,
+                        replaced_id: None,
+                    };
+                    return serde_json::to_value(res)
+                        .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()));
+                }
             }
         }
     }
