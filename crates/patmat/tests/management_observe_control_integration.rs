@@ -3338,70 +3338,102 @@ fn batch4_answer_dialog_capability_gate_mcp_null_and_log_byte_count_redaction() 
                 .filter(|c| *c != capability::MANAGED_ANSWER_TEXT_V1)
                 .map(str::to_string)
                 .collect();
+            let mut conn_handles = Vec::new();
             while !stop_bg.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let mut reader = BufReader::new(stream.try_clone().unwrap());
-                        let mut writer = BufWriter::new(stream);
-                        while let Ok(Some(frame)) = read_frame(&mut reader, MAX_FRAME_BYTES) {
-                            if let Ok(req) = parse_request(&frame) {
-                                if req.method == "hello" {
-                                    let res = HelloResult {
-                                        proto: PROTO_VERSION,
-                                        daemon_version: "0.2.0-no-text".into(),
-                                        schema_version: 7,
-                                        daemon_id: "dmn_no_text_cap".into(),
-                                        pid: std::process::id(),
-                                        max_frame_bytes: MAX_FRAME_BYTES,
-                                        build_revision: None,
-                                        daemon_executable: None,
-                                        daemon_binary_sha256: None,
-                                        capabilities: caps_without_text.clone(),
-                                    };
-                                    let resp =
-                                        RpcResponse::ok(req.id, serde_json::to_value(res).unwrap());
-                                    let bytes = serde_json::to_vec(&resp).unwrap();
-                                    let _ = write_frame(&mut writer, &bytes);
-                                } else if req.method == "manage_authorize"
-                                    && allow_desktop_bg.load(Ordering::SeqCst)
-                                {
-                                    let res = json!({
-                                        "grant_id": null,
-                                        "principal_id": "desktop:claude-desktop",
-                                        "connection_id": "conn_mock_legacy",
-                                        "conversation_id": "conv_mock_legacy",
-                                        "management_scope": "full",
-                                        "provenance_ambiguous": false
-                                    });
-                                    let resp = RpcResponse::ok(req.id, res);
-                                    let bytes = serde_json::to_vec(&resp).unwrap();
-                                    let _ = write_frame(&mut writer, &bytes);
-                                } else if req.method == "ping" {
-                                    let resp = RpcResponse::ok(req.id, json!({"ok": true}));
-                                    let bytes = serde_json::to_vec(&resp).unwrap();
-                                    let _ = write_frame(&mut writer, &bytes);
-                                } else {
-                                    if req.method == "answer_dialog" {
-                                        saw_answer_bg.store(true, Ordering::SeqCst);
+                        let caps = caps_without_text.clone();
+                        let stop_conn = Arc::clone(&stop_bg);
+                        let allow_desktop = Arc::clone(&allow_desktop_bg);
+                        let saw_auth = Arc::clone(&saw_auth_bg);
+                        let saw_answer = Arc::clone(&saw_answer_bg);
+                        conn_handles.push(thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                            let mut reader = BufReader::new(stream.try_clone().unwrap());
+                            let mut writer = BufWriter::new(stream);
+                            while !stop_conn.load(Ordering::SeqCst) {
+                                match read_frame(&mut reader, MAX_FRAME_BYTES) {
+                                    Ok(Some(frame)) => {
+                                        if let Ok(req) = parse_request(&frame) {
+                                            if req.method == "hello" {
+                                                let res = HelloResult {
+                                                    proto: PROTO_VERSION,
+                                                    daemon_version: "0.2.0-no-text".into(),
+                                                    schema_version: 7,
+                                                    daemon_id: "dmn_no_text_cap".into(),
+                                                    pid: std::process::id(),
+                                                    max_frame_bytes: MAX_FRAME_BYTES,
+                                                    build_revision: None,
+                                                    daemon_executable: None,
+                                                    daemon_binary_sha256: None,
+                                                    capabilities: caps.clone(),
+                                                };
+                                                let resp = RpcResponse::ok(
+                                                    req.id,
+                                                    serde_json::to_value(res).unwrap(),
+                                                );
+                                                let bytes = serde_json::to_vec(&resp).unwrap();
+                                                let _ = write_frame(&mut writer, &bytes);
+                                            } else if req.method == "manage_authorize"
+                                                && allow_desktop.load(Ordering::SeqCst)
+                                            {
+                                                let res = json!({
+                                                    "grant_id": null,
+                                                    "principal_id": "desktop:claude-desktop",
+                                                    "connection_id": "conn_mock_legacy",
+                                                    "conversation_id": "conv_mock_legacy",
+                                                    "management_scope": "full",
+                                                    "provenance_ambiguous": false
+                                                });
+                                                let resp = RpcResponse::ok(req.id, res);
+                                                let bytes = serde_json::to_vec(&resp).unwrap();
+                                                let _ = write_frame(&mut writer, &bytes);
+                                            } else if req.method == "ping" {
+                                                let resp =
+                                                    RpcResponse::ok(req.id, json!({"ok": true}));
+                                                let bytes = serde_json::to_vec(&resp).unwrap();
+                                                let _ = write_frame(&mut writer, &bytes);
+                                            } else {
+                                                if req.method == "answer_dialog" {
+                                                    saw_answer.store(true, Ordering::SeqCst);
+                                                }
+                                                saw_auth.store(true, Ordering::SeqCst);
+                                                let resp = RpcResponse::err(
+                                                    req.id,
+                                                    RpcError::new(
+                                                        rpc_code::UNKNOWN_METHOD,
+                                                        "unexpected call",
+                                                    ),
+                                                );
+                                                let bytes = serde_json::to_vec(&resp).unwrap();
+                                                let _ = write_frame(&mut writer, &bytes);
+                                            }
+                                        }
                                     }
-                                    saw_auth_bg.store(true, Ordering::SeqCst);
-                                    let resp = RpcResponse::err(
-                                        req.id,
-                                        RpcError::new(rpc_code::UNKNOWN_METHOD, "unexpected call"),
-                                    );
-                                    let bytes = serde_json::to_vec(&resp).unwrap();
-                                    let _ = write_frame(&mut writer, &bytes);
+                                    Ok(None) => break,
+                                    Err(patmat_proto::FrameError::Io(io_err))
+                                        if matches!(
+                                            io_err.kind(),
+                                            std::io::ErrorKind::WouldBlock
+                                                | std::io::ErrorKind::TimedOut
+                                        ) =>
+                                    {
+                                        continue;
+                                    }
+                                    Err(_) => break,
                                 }
                             }
-                        }
+                        }));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(15));
                     }
                     Err(_) => break,
                 }
+            }
+            for h in conn_handles {
+                let _ = h.join();
             }
         });
 

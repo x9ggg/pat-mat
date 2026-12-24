@@ -3821,37 +3821,43 @@ fn spawn_herdr_events_watcher(
             let mut backoff_ms = 500u64;
 
             while !is_stopped() {
-                let mut sub = match HerdrEventSubscription::connect(
-                    &endpoint,
-                    Duration::from_secs(2),
-                    is_stopped,
-                ) {
-                    Ok(s) => s,
-                    Err(_) => {
-                        // Unsupported / unreachable / non-Unix endpoint degrades safely to the 5s
-                        // compensation scan while backing off up to 15s.
-                        if stop_bg.wait_timeout(&state, &wake, Duration::from_millis(backoff_ms)) {
-                            break;
+                let (stream_started, saw_event) = {
+                    let mut sub = match HerdrEventSubscription::connect(
+                        &endpoint,
+                        Duration::from_secs(2),
+                        is_stopped,
+                    ) {
+                        Ok(s) => s,
+                        Err(_) => {
+                            // Unsupported / unreachable / non-Unix endpoint degrades safely to the 5s
+                            // compensation scan while backing off up to 15s.
+                            if stop_bg.wait_timeout(
+                                &state,
+                                &wake,
+                                Duration::from_millis(backoff_ms),
+                            ) {
+                                break;
+                            }
+                            backoff_ms = (backoff_ms * 2).min(15_000);
+                            continue;
                         }
-                        backoff_ms = (backoff_ms * 2).min(15_000);
-                        continue;
-                    }
-                };
+                    };
 
-                let stream_started = Instant::now();
-                let mut saw_event = false;
-                while !is_stopped() {
-                    match sub.poll_next(Duration::from_millis(50), is_stopped) {
-                        HerdrEventPoll::Event => {
-                            saw_event = true;
-                            backoff_ms = 500;
-                            wake.notify();
+                    let stream_started = Instant::now();
+                    let mut saw_event = false;
+                    while !is_stopped() {
+                        match sub.poll_next(Duration::from_millis(50), is_stopped) {
+                            HerdrEventPoll::Event => {
+                                saw_event = true;
+                                backoff_ms = 500;
+                                wake.notify();
+                            }
+                            HerdrEventPoll::Idle => continue,
+                            HerdrEventPoll::Disconnected => break,
                         }
-                        HerdrEventPoll::Idle => continue,
-                        HerdrEventPoll::Disconnected => break,
                     }
-                }
-                drop(sub);
+                    (stream_started, saw_event)
+                };
 
                 if is_stopped() {
                     break;
