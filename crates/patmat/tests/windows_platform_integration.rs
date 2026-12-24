@@ -4919,139 +4919,199 @@ esac
 
         #[cfg(windows)]
         let path_env = {
-            let script = mock_bin.join("herdr.cmd");
+            // Compile a tiny native `herdr.exe` mock instead of `herdr.cmd` because Rust >= 1.77.2
+            // (CVE-2024-24576) rejects multi-line `\n` arguments passed to `.cmd`/`.bat` files,
+            // whereas real Windows `herdr.exe` is a native executable that accepts multi-line
+            // `[pat&mat ...]` prompt envelopes cleanly.
+            let mock_src = mock_bin.join("herdr_mock.rs");
+            let mock_exe = mock_bin.join("herdr.exe");
             fs::write(
-                &script,
-                "@echo off\r\n\
-                 if \"%~1\"==\"--version\" (\r\n\
-                   echo herdr 0.9.5-mock\r\n\
-                   exit /b 0\r\n\
-                 )\r\n\
-                 if \"%~1\"==\"session\" (\r\n\
-                   type \"%MOCK_STATE%\\sessions.json\"\r\n\
-                   exit /b 0\r\n\
-                 )\r\n\
-                 if \"%~1\"==\"workspace\" (\r\n\
-                   echo {\"result\":{\"workspaces\":[{\"workspace_id\":\"ws1\",\"focused\":true}]}}\r\n\
-                   exit /b 0\r\n\
-                 )\r\n\
-                 if \"%~1\"==\"tab\" (\r\n\
-                   if \"%~2\"==\"create\" (\r\n\
-                     echo {\"result\":{\"tab\":{\"tab_id\":\"t3\",\"pane_count\":1},\"root_pane\":{\"pane_id\":\"w1:p3\"}}}\r\n\
-                     exit /b 0\r\n\
-                   )\r\n\
-                   if \"%~2\"==\"get\" (\r\n\
-                     echo {\"result\":{\"tab\":{\"tab_id\":\"t3\",\"pane_count\":1,\"panes\":[{\"pane_id\":\"w1:p3\"}]}}}\r\n\
-                     exit /b 0\r\n\
-                   )\r\n\
-                   if \"%~2\"==\"rename\" (\r\n\
-                     echo {\"result\":{\"ok\":true}}\r\n\
-                     exit /b 0\r\n\
-                   )\r\n\
-                   if \"%~2\"==\"close\" (\r\n\
-                     echo tab:%~3>>\"%MOCK_STATE%\\closes.log\"\r\n\
-                     if exist \"%MOCK_STATE%\\agents_after_close_p3.json\" (\r\n\
-                       copy /y \"%MOCK_STATE%\\agents_after_close_p3.json\" \"%MOCK_STATE%\\agents.json\" >nul\r\n\
-                       del /f /q \"%MOCK_STATE%\\agent_p3.json\" >nul 2>&1\r\n\
-                     )\r\n\
-                     echo {\"result\":{\"ok\":true}}\r\n\
-                     exit /b 0\r\n\
-                   )\r\n\
-                   exit /b 1\r\n\
-                 )\r\n\
-                 if \"%~1\"==\"pane\" (\r\n\
-                   if \"%~2\"==\"get\" (\r\n\
-                     echo {\"result\":{\"pane\":{\"pane_id\":\"%~3\",\"workspace_id\":\"ws1\"}}}\r\n\
-                     exit /b 0\r\n\
-                   )\r\n\
-                   if \"%~2\"==\"report-metadata\" (\r\n\
-                     echo {\"result\":{\"ok\":true}}\r\n\
-                     exit /b 0\r\n\
-                   )\r\n\
-                   if \"%~2\"==\"close\" (\r\n\
-                     echo pane:%~3>>\"%MOCK_STATE%\\closes.log\"\r\n\
-                     if \"%~3\"==\"w1:p3\" if exist \"%MOCK_STATE%\\agents_after_close_p3.json\" (\r\n\
-                       copy /y \"%MOCK_STATE%\\agents_after_close_p3.json\" \"%MOCK_STATE%\\agents.json\" >nul\r\n\
-                       del /f /q \"%MOCK_STATE%\\agent_p3.json\" >nul 2>&1\r\n\
-                     )\r\n\
-                     if \"%~3\"==\"w1:p1\" if exist \"%MOCK_STATE%\\agents_after_close_p1.json\" (\r\n\
-                       copy /y \"%MOCK_STATE%\\agents_after_close_p1.json\" \"%MOCK_STATE%\\agents.json\" >nul\r\n\
-                       del /f /q \"%MOCK_STATE%\\agent_p1.json\" >nul 2>&1\r\n\
-                     )\r\n\
-                     echo {\"result\":{\"ok\":true}}\r\n\
-                     exit /b 0\r\n\
-                   )\r\n\
-                   exit /b 1\r\n\
-                 )\r\n\
-                 if \"%~1\"==\"agent\" (\r\n\
-                   if \"%~2\"==\"list\" (\r\n\
-                     type \"%MOCK_STATE%\\agents.json\"\r\n\
-                     exit /b 0\r\n\
-                   )\r\n\
-                   if \"%~2\"==\"get\" (\r\n\
-                     if \"%~3\"==\"w1:p1\" if exist \"%MOCK_STATE%\\agent_p1.json\" (type \"%MOCK_STATE%\\agent_p1.json\" & exit /b 0)\r\n\
-                     if \"%~3\"==\"web\" if exist \"%MOCK_STATE%\\agent_p1.json\" (type \"%MOCK_STATE%\\agent_p1.json\" & exit /b 0)\r\n\
-                     if \"%~3\"==\"w1:p2\" if exist \"%MOCK_STATE%\\agent_p2.json\" (type \"%MOCK_STATE%\\agent_p2.json\" & exit /b 0)\r\n\
-                     if \"%~3\"==\"db\" if exist \"%MOCK_STATE%\\agent_p2.json\" (type \"%MOCK_STATE%\\agent_p2.json\" & exit /b 0)\r\n\
-                     if \"%~3\"==\"w1:p3\" if exist \"%MOCK_STATE%\\agent_p3.json\" (type \"%MOCK_STATE%\\agent_p3.json\" & exit /b 0)\r\n\
-                     if \"%~3\"==\"lead\" if exist \"%MOCK_STATE%\\agent_p3.json\" (type \"%MOCK_STATE%\\agent_p3.json\" & exit /b 0)\r\n\
-                     if \"%~3\"==\"lead-v2\" if exist \"%MOCK_STATE%\\agent_p3.json\" (type \"%MOCK_STATE%\\agent_p3.json\" & exit /b 0)\r\n\
-                     exit /b 1\r\n\
-                   )\r\n\
-                   if \"%~2\"==\"start\" (\r\n\
-                     copy /y \"%MOCK_STATE%\\agent_p3_initial.json\" \"%MOCK_STATE%\\agent_p3.json\" >nul\r\n\
-                     copy /y \"%MOCK_STATE%\\agents_with_p3.json\" \"%MOCK_STATE%\\agents.json\" >nul\r\n\
-                     echo {\"result\":{\"ok\":true}}\r\n\
-                     exit /b 0\r\n\
-                   )\r\n\
-                   if \"%~2\"==\"rename\" (\r\n\
-                     copy /y \"%MOCK_STATE%\\agent_p3_renamed.json\" \"%MOCK_STATE%\\agent_p3.json\" >nul\r\n\
-                     copy /y \"%MOCK_STATE%\\agents_renamed.json\" \"%MOCK_STATE%\\agents.json\" >nul\r\n\
-                     echo {\"result\":{\"ok\":true}}\r\n\
-                     exit /b 0\r\n\
-                   )\r\n\
-                   if \"%~2\"==\"read\" (\r\n\
-                     if \"%~3\"==\"w1:p1\" (type \"%MOCK_STATE%\\screen_p1.txt\" & exit /b 0)\r\n\
-                     if \"%~3\"==\"web\" (type \"%MOCK_STATE%\\screen_p1.txt\" & exit /b 0)\r\n\
-                     if \"%~3\"==\"w1:p2\" (type \"%MOCK_STATE%\\screen_p2.txt\" & exit /b 0)\r\n\
-                     if \"%~3\"==\"db\" (type \"%MOCK_STATE%\\screen_p2.txt\" & exit /b 0)\r\n\
-                     if \"%~3\"==\"w1:p3\" (type \"%MOCK_STATE%\\screen_p3.txt\" & exit /b 0)\r\n\
-                     if \"%~3\"==\"lead\" (type \"%MOCK_STATE%\\screen_p3.txt\" & exit /b 0)\r\n\
-                     if \"%~3\"==\"lead-v2\" (type \"%MOCK_STATE%\\screen_p3.txt\" & exit /b 0)\r\n\
-                     exit /b 1\r\n\
-                   )\r\n\
-                   if \"%~2\"==\"prompt\" (\r\n\
-                     if \"%~3\"==\"w1:p2\" if exist \"%MOCK_STATE%\\lost_ack_p2.flag\" (\r\n\
-                       del /f /q \"%MOCK_STATE%\\lost_ack_p2.flag\" >nul 2>&1\r\n\
-                       echo truncated-non-json\r\n\
-                       exit /b 0\r\n\
-                     )\r\n\
-                     echo %~3>>\"%MOCK_STATE%\\deliveries.log\"\r\n\
-                     echo {\"result\":{\"ok\":true,\"agent_status\":\"working\"}}\r\n\
-                     exit /b 0\r\n\
-                   )\r\n\
-                   if \"%~2\"==\"send-keys\" (\r\n\
-                     echo %~3 %~4>>\"%MOCK_STATE%\\keys.log\"\r\n\
-                     if \"%~3\"==\"w1:p1\" if exist \"%MOCK_STATE%\\after_keys_agent_p1.json\" (\r\n\
-                       copy /y \"%MOCK_STATE%\\after_keys_agent_p1.json\" \"%MOCK_STATE%\\agent_p1.json\" >nul\r\n\
-                       del /f /q \"%MOCK_STATE%\\after_keys_agent_p1.json\" >nul 2>&1\r\n\
-                     )\r\n\
-                     if \"%~3\"==\"w1:p1\" if exist \"%MOCK_STATE%\\after_keys_agents.json\" (\r\n\
-                       copy /y \"%MOCK_STATE%\\after_keys_agents.json\" \"%MOCK_STATE%\\agents.json\" >nul\r\n\
-                       del /f /q \"%MOCK_STATE%\\after_keys_agents.json\" >nul 2>&1\r\n\
-                     )\r\n\
-                     if \"%~3\"==\"w1:p1\" if exist \"%MOCK_STATE%\\after_keys_screen_p1.txt\" (\r\n\
-                       copy /y \"%MOCK_STATE%\\after_keys_screen_p1.txt\" \"%MOCK_STATE%\\screen_p1.txt\" >nul\r\n\
-                       del /f /q \"%MOCK_STATE%\\after_keys_screen_p1.txt\" >nul 2>&1\r\n\
-                     )\r\n\
-                     echo {\"result\":{\"ok\":true}}\r\n\
-                     exit /b 0\r\n\
-                   )\r\n\
-                   exit /b 1\r\n\
-                 )\r\n\
-                 exit /b 1\r\n",
+                &mock_src,
+                r###"use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+fn print_file(path: &PathBuf) -> ExitCode {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let _ = std::io::stdout().write_all(&bytes);
+            ExitCode::SUCCESS
+        }
+        Err(_) => ExitCode::FAILURE,
+    }
+}
+
+fn append_line(path: &PathBuf, line: &str) {
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().collect();
+    let a1 = args.get(1).map(String::as_str).unwrap_or("");
+    let a2 = args.get(2).map(String::as_str).unwrap_or("");
+    let a3 = args.get(3).map(String::as_str).unwrap_or("");
+    let a4 = args.get(4).map(String::as_str).unwrap_or("");
+
+    if a1 == "--version" {
+        println!("herdr 0.9.5-mock");
+        return ExitCode::SUCCESS;
+    }
+
+    let state = match env::var("MOCK_STATE") {
+        Ok(s) if !s.is_empty() => PathBuf::from(s),
+        _ => return ExitCode::FAILURE,
+    };
+
+    match a1 {
+        "session" => print_file(&state.join("sessions.json")),
+        "workspace" => {
+            println!(r#"{{"result":{{"workspaces":[{{"workspace_id":"ws1","focused":true}}]}}}}"#);
+            ExitCode::SUCCESS
+        }
+        "tab" => match a2 {
+            "create" => {
+                println!(r#"{{"result":{{"tab":{{"tab_id":"t3","pane_count":1}},"root_pane":{{"pane_id":"w1:p3"}}}}}}"#);
+                ExitCode::SUCCESS
+            }
+            "get" => {
+                println!(r#"{{"result":{{"tab":{{"tab_id":"t3","pane_count":1,"panes":[{{"pane_id":"w1:p3"}}]}}}}"#);
+                ExitCode::SUCCESS
+            }
+            "rename" => {
+                println!(r#"{{"result":{{"ok":true}}}}"#);
+                ExitCode::SUCCESS
+            }
+            "close" => {
+                append_line(&state.join("closes.log"), &format!("tab:{a3}"));
+                let after = state.join("agents_after_close_p3.json");
+                if after.exists() {
+                    let _ = fs::copy(&after, state.join("agents.json"));
+                    let _ = fs::remove_file(state.join("agent_p3.json"));
+                }
+                println!(r#"{{"result":{{"ok":true}}}}"#);
+                ExitCode::SUCCESS
+            }
+            _ => ExitCode::FAILURE,
+        },
+        "pane" => match a2 {
+            "get" => {
+                println!(r#"{{"result":{{"pane":{{"pane_id":"{a3}","workspace_id":"ws1"}}}}}}"#);
+                ExitCode::SUCCESS
+            }
+            "report-metadata" => {
+                println!(r#"{{"result":{{"ok":true}}}}"#);
+                ExitCode::SUCCESS
+            }
+            "close" => {
+                append_line(&state.join("closes.log"), &format!("pane:{a3}"));
+                if a3 == "w1:p3" {
+                    let after = state.join("agents_after_close_p3.json");
+                    if after.exists() {
+                        let _ = fs::copy(&after, state.join("agents.json"));
+                        let _ = fs::remove_file(state.join("agent_p3.json"));
+                    }
+                }
+                if a3 == "w1:p1" {
+                    let after = state.join("agents_after_close_p1.json");
+                    if after.exists() {
+                        let _ = fs::copy(&after, state.join("agents.json"));
+                        let _ = fs::remove_file(state.join("agent_p1.json"));
+                    }
+                }
+                println!(r#"{{"result":{{"ok":true}}}}"#);
+                ExitCode::SUCCESS
+            }
+            _ => ExitCode::FAILURE,
+        },
+        "agent" => match a2 {
+            "list" => print_file(&state.join("agents.json")),
+            "get" => match a3 {
+                "w1:p1" | "web" => print_file(&state.join("agent_p1.json")),
+                "w1:p2" | "db" => print_file(&state.join("agent_p2.json")),
+                "w1:p3" | "lead" | "lead-v2" => print_file(&state.join("agent_p3.json")),
+                _ => ExitCode::FAILURE,
+            },
+            "start" => {
+                let _ = fs::copy(state.join("agent_p3_initial.json"), state.join("agent_p3.json"));
+                let _ = fs::copy(state.join("agents_with_p3.json"), state.join("agents.json"));
+                println!(r#"{{"result":{{"ok":true}}}}"#);
+                ExitCode::SUCCESS
+            }
+            "rename" => {
+                let _ = fs::copy(state.join("agent_p3_renamed.json"), state.join("agent_p3.json"));
+                let _ = fs::copy(state.join("agents_renamed.json"), state.join("agents.json"));
+                println!(r#"{{"result":{{"ok":true}}}}"#);
+                ExitCode::SUCCESS
+            }
+            "read" => match a3 {
+                "w1:p1" | "web" => print_file(&state.join("screen_p1.txt")),
+                "w1:p2" | "db" => print_file(&state.join("screen_p2.txt")),
+                "w1:p3" | "lead" | "lead-v2" => print_file(&state.join("screen_p3.txt")),
+                _ => ExitCode::FAILURE,
+            },
+            "prompt" => {
+                let lost = state.join("lost_ack_p2.flag");
+                if a3 == "w1:p2" && lost.exists() {
+                    let _ = fs::remove_file(&lost);
+                    println!("truncated-non-json");
+                    return ExitCode::SUCCESS;
+                }
+                append_line(&state.join("deliveries.log"), a3);
+                println!(r#"{{"result":{{"ok":true,"agent_status":"working"}}}}"#);
+                ExitCode::SUCCESS
+            }
+            "send-keys" => {
+                append_line(&state.join("keys.log"), &format!("{a3} {a4}"));
+                if a3 == "w1:p1" {
+                    let p1_after = state.join("after_keys_agent_p1.json");
+                    if p1_after.exists() {
+                        let _ = fs::copy(&p1_after, state.join("agent_p1.json"));
+                        let _ = fs::remove_file(&p1_after);
+                    }
+                    let all_after = state.join("after_keys_agents.json");
+                    if all_after.exists() {
+                        let _ = fs::copy(&all_after, state.join("agents.json"));
+                        let _ = fs::remove_file(&all_after);
+                    }
+                    let scr_after = state.join("after_keys_screen_p1.txt");
+                    if scr_after.exists() {
+                        let _ = fs::copy(&scr_after, state.join("screen_p1.txt"));
+                        let _ = fs::remove_file(&scr_after);
+                    }
+                }
+                println!(r#"{{"result":{{"ok":true}}}}"#);
+                ExitCode::SUCCESS
+            }
+            _ => ExitCode::FAILURE,
+        },
+        _ => ExitCode::FAILURE,
+    }
+}
+"###,
             )
             .unwrap();
+            let rustc =
+                std::env::var_os("RUSTC").unwrap_or_else(|| std::ffi::OsString::from("rustc"));
+            let compile_out = Command::new(&rustc)
+                .args([
+                    "--edition=2021",
+                    "-o",
+                    mock_exe.to_str().unwrap(),
+                    mock_src.to_str().unwrap(),
+                ])
+                .output()
+                .expect("invoke rustc to build native Windows mock herdr.exe");
+            assert!(
+                compile_out.status.success(),
+                "failed to compile mock herdr.exe: stdout={} stderr={}",
+                String::from_utf8_lossy(&compile_out.stdout),
+                String::from_utf8_lossy(&compile_out.stderr)
+            );
+            let _ = fs::remove_file(&mock_src);
             format!(
                 "{};{}",
                 mock_bin.display(),

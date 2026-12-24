@@ -772,7 +772,26 @@ pub fn run_host_command_checked(
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
 
-    let mut child = cmd.spawn().map_err(|e| {
+    #[cfg(unix)]
+    let spawn_res = {
+        // Retry transient Linux ETXTBSY (Text file busy) caused by another thread holding a
+        // freshly written executable script's writable FD briefly across fork().
+        let mut attempt = 0u8;
+        loop {
+            match cmd.spawn() {
+                Ok(child) => break Ok(child),
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && attempt < 5 => {
+                    attempt += 1;
+                    thread::sleep(Duration::from_millis(10 * u64::from(attempt)));
+                }
+                Err(e) => break Err(e),
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let spawn_res = cmd.spawn();
+
+    let mut child = spawn_res.map_err(|e| {
         #[cfg(unix)]
         let is_arg_too_large = e.raw_os_error() == Some(libc::E2BIG);
         #[cfg(not(unix))]
