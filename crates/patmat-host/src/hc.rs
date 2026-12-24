@@ -1,6 +1,7 @@
 //! `hc` (herdr-core / Herdr app) CLI host adapter (rulings Q3, Q4, Q11, Q12, Q13, and board #25 Q1).
 
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -32,9 +33,9 @@ use serde_json::{Map, Value, json};
 
 use crate::process::{
     CmdOutput, CommandFailureKind, DELIVERY_TIMEOUT, DISMISS_TIMEOUT, HostCommandError,
-    HostExecEnv, INSPECT_TIMEOUT, SPAWN_TIMEOUT, SubprocessLimiter, endpoint_generation,
-    is_process_descendant, normalize_socket_path, process_start_time_and_ppid, run_host_command,
-    run_host_command_checked,
+    HostExecEnv, INSPECT_TIMEOUT, SPAWN_TIMEOUT, SubprocessLimiter, configure_host_command_env,
+    endpoint_generation, is_process_descendant, normalize_socket_path, process_start_time_and_ppid,
+    run_host_command, run_host_command_checked,
 };
 use crate::{
     CallerEvidence, CardPatch, CloseEvidence, DeliveryEvidence, DialogKeySendOutcome, DismissSpec,
@@ -67,6 +68,39 @@ impl HcAdapter {
             limiter,
             test_mode,
         }
+    }
+
+    /// Build a sanitized `hc events --json` [`Command`] for a canonical discovered `hc` session
+    /// (P-C4 / S-H2). Forwards `HC_SOCKET` and `HC_TERMINAL_SOCKET` only when `session.endpoint`
+    /// is a concrete socket path (omitting both for `"default"`). Never inherits ambient daemon
+    /// environment variables or credentials.
+    pub fn build_events_command_for_session(
+        &self,
+        session: &WorkspaceSession,
+    ) -> HostResult<Command> {
+        let bin = self.bin()?;
+        let mut extra: Vec<(&str, &str)> = Vec::new();
+        if !session.endpoint.is_empty() && session.endpoint != "default" {
+            extra.push(("HC_SOCKET", &session.endpoint));
+            extra.push(("HC_TERMINAL_SOCKET", &session.endpoint));
+        }
+        let mut cmd = Command::new(bin);
+        cmd.args(["events", "--json"]);
+        configure_host_command_env(&mut cmd, &self.exec_env, &extra);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        Ok(cmd)
+    }
+
+    /// Resolve the canonical `hc` session via [`HostAdapter::discover_sessions`] /
+    /// [`Self::resolve_session`] and build a sanitized `hc events --json` [`Command`] (P-C4).
+    pub fn build_events_command(&self) -> HostResult<Command> {
+        let session = match self.discover_sessions()?.into_iter().next() {
+            Some(s) => s,
+            None => self.resolve_session(None)?,
+        };
+        self.build_events_command_for_session(&session)
     }
 
     fn bin(&self) -> HostResult<&PathBuf> {
@@ -461,6 +495,28 @@ impl HostAdapter for HcAdapter {
             .with_stage("host")
             .with_host("hc")
         })
+    }
+
+    fn pane_live_pids(&self, target: &HostAddress) -> HostResult<Option<Vec<i32>>> {
+        let term = self.call_get(&target.session, &target.pane_id)?;
+        let mut pids = Vec::new();
+        for cand in [
+            term.get("program")
+                .and_then(|p| p.get("pid"))
+                .and_then(Value::as_i64),
+            term.get("foreground")
+                .and_then(|f| f.get("pid"))
+                .and_then(Value::as_i64),
+            term.get("pid").and_then(Value::as_i64),
+        ] {
+            if let Some(p) = cand.filter(|&v| v > 1 && v <= i64::from(i32::MAX)) {
+                let pid = p as i32;
+                if !pids.contains(&pid) {
+                    pids.push(pid);
+                }
+            }
+        }
+        Ok((!pids.is_empty()).then_some(pids))
     }
 
     fn identify_caller(
@@ -1519,6 +1575,140 @@ impl HostAdapter for HcAdapter {
                 "hc structured key delivery returned an uncertain error; inspect target before retrying.",
             )
             .with_stage("answer")
+            .with_host("hc")
+            .with_target(&target.pane_id)
+            .with_retry_safe(false)
+            .normalized(),
+        ))
+    }
+
+    fn send_dialog_text(
+        &self,
+        target: &VerifiedInstance,
+        text: &str,
+        max_bytes: usize,
+    ) -> HostResult<DialogKeySendOutcome> {
+        let validated = patmat_core::answer::normalize_restricted_prompt_text(text, max_bytes)?;
+        let bin = match self.bin() {
+            Ok(b) => b,
+            Err(e) => {
+                return Ok(DialogKeySendOutcome::Rejected(
+                    PatmatError::new(
+                        e.code,
+                        format!(
+                            "hc rejected prompt-bounded dialog text delivery ({})",
+                            e.code.as_str()
+                        ),
+                    )
+                    .with_stage("answer_dialog")
+                    .with_host("hc")
+                    .with_target(&target.pane_id)
+                    .with_retry_safe(false)
+                    .normalized(),
+                ));
+            }
+        };
+        let mut extra: Vec<(&str, &str)> = Vec::new();
+        if !target.session.endpoint.is_empty() && target.session.endpoint != "default" {
+            extra.push(("HC_TERMINAL_SOCKET", &target.session.endpoint));
+            extra.push(("HC_SOCKET", &target.session.endpoint));
+        }
+        let argv = [
+            "send",
+            "--force",
+            "--json",
+            "--",
+            &target.pane_id,
+            &validated,
+        ];
+        let out = match run_host_command_checked(
+            bin,
+            &argv,
+            &self.exec_env,
+            &extra,
+            None,
+            INSPECT_TIMEOUT,
+            &self.limiter,
+        ) {
+            Ok(o) => o,
+            Err(cmd_err) if !cmd_err.dispatched => {
+                return Ok(DialogKeySendOutcome::Rejected(
+                    PatmatError::new(
+                        cmd_err.err.code,
+                        format!(
+                            "hc rejected prompt-bounded dialog text delivery ({})",
+                            cmd_err.err.code.as_str()
+                        ),
+                    )
+                    .with_stage("answer_dialog")
+                    .with_host("hc")
+                    .with_target(&target.pane_id)
+                    .with_retry_safe(false)
+                    .normalized(),
+                ));
+            }
+            Err(_) => {
+                return Ok(DialogKeySendOutcome::Unknown(
+                    PatmatError::new(
+                        ErrorCode::OperationUnknown,
+                        "hc prompt-bounded dialog text delivery timed out or lost transport; inspect target before retrying.",
+                    )
+                    .with_stage("answer_dialog")
+                    .with_host("hc")
+                    .with_target(&target.pane_id)
+                    .with_retry_safe(false)
+                    .normalized(),
+                ));
+            }
+        };
+
+        if out.status == Some(0) {
+            let trimmed = out.stdout.trim();
+            if trimmed.is_empty() {
+                return Ok(DialogKeySendOutcome::Sent);
+            }
+            return match serde_json::from_str::<Value>(trimmed) {
+                Ok(v) if v.get("error").is_none() => Ok(DialogKeySendOutcome::Sent),
+                _ => Ok(DialogKeySendOutcome::Unknown(
+                    PatmatError::new(
+                        ErrorCode::OperationUnknown,
+                        "hc send exited 0 without a valid receipt; inspect target before retrying.",
+                    )
+                    .with_stage("answer_dialog")
+                    .with_host("hc")
+                    .with_target(&target.pane_id)
+                    .with_retry_safe(false)
+                    .normalized(),
+                )),
+            };
+        }
+
+        let (host_kind, err) = classify_hc_error_with_kind(&out.stderr);
+        if let Some(ref kind) = host_kind {
+            let lc = kind.to_ascii_lowercase();
+            if !matches!(lc.as_str(), "timeout" | "unavailable" | "host_unavailable") {
+                return Ok(DialogKeySendOutcome::Rejected(
+                    PatmatError::new(
+                        err.code,
+                        format!(
+                            "hc rejected prompt-bounded dialog text delivery ({})",
+                            err.code.as_str()
+                        ),
+                    )
+                    .with_stage("answer_dialog")
+                    .with_host("hc")
+                    .with_target(&target.pane_id)
+                    .with_retry_safe(false)
+                    .normalized(),
+                ));
+            }
+        }
+        Ok(DialogKeySendOutcome::Unknown(
+            PatmatError::new(
+                ErrorCode::OperationUnknown,
+                "hc prompt-bounded dialog text delivery returned an uncertain error; inspect target before retrying.",
+            )
+            .with_stage("answer_dialog")
             .with_host("hc")
             .with_target(&target.pane_id)
             .with_retry_safe(false)
@@ -4512,6 +4702,159 @@ exit 1
         assert_eq!(
             adapter.private_relay_policy(&allowed_claims),
             HostRelayPolicy::ExplicitlyPermitted
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p_c3_hc_pane_live_pids_returns_none_on_empty_or_invalid_pids() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock_hc = dir.path().join("hc");
+        let resp_file = dir.path().join("resp.json");
+        let script = format!("#!/bin/sh\ncat '{}'\n", resp_file.display());
+        std::fs::write(&mock_hc, script).unwrap();
+        std::fs::set_permissions(&mock_hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HostExecEnv {
+            path: format!("{}:/usr/bin:/bin", dir.path().display()),
+            home: Some(dir.path().to_string_lossy().into_owned()),
+            mock_state: None,
+            herdr_bin: None,
+            hc_bin: Some(mock_hc),
+        };
+        let adapter = HcAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), false);
+        let target = HostAddress {
+            session: WorkspaceSession {
+                host: HostKind::Hc,
+                session_name: "app".into(),
+                endpoint: "default".into(),
+                host_generation: "hc-gen-1".into(),
+            },
+            pane_id: "t1".into(),
+        };
+
+        for (label, payload) in [
+            ("empty terminal json", r#"{"address":"t1"}"#),
+            (
+                "invalid pids only (0, 1, negative, > i32::MAX)",
+                r#"{"address":"t1","program":{"pid":0},"foreground":{"pid":-9},"pid":2147483648}"#,
+            ),
+        ] {
+            std::fs::write(&resp_file, payload).unwrap();
+            let got = adapter.pane_live_pids(&target).unwrap();
+            assert_eq!(
+                got, None,
+                "hc pane_live_pids must return Ok(None) for {label}, got {got:?}"
+            );
+        }
+
+        std::fs::write(
+            &resp_file,
+            r#"{"address":"t1","program":{"pid":5100},"foreground":{"pid":5101},"pid":1}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            adapter.pane_live_pids(&target).unwrap(),
+            Some(vec![5100, 5101])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p_c4_hc_build_events_command_sanitizes_env_and_omits_default_socket_vars() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_home = dir.path().join("home");
+        std::fs::create_dir_all(&fake_home).unwrap();
+        let mock_hc = dir.path().join("hc");
+        let script = r#"#!/bin/sh
+if [ "$1" = "events" ] && [ "$2" = "--json" ]; then
+  /usr/bin/env
+  exit 0
+fi
+exit 1
+"#;
+        std::fs::write(&mock_hc, script).unwrap();
+        std::fs::set_permissions(&mock_hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HostExecEnv {
+            path: format!("{}:/usr/bin:/bin", dir.path().display()),
+            home: Some(fake_home.to_string_lossy().into_owned()),
+            mock_state: Some("/tmp/patmat-hc-mock".into()),
+            herdr_bin: None,
+            hc_bin: Some(mock_hc),
+        };
+        let adapter = HcAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), true);
+
+        // 1. Default endpoint (no default.sock on disk) -> omits HC_SOCKET and HC_TERMINAL_SOCKET.
+        let mut cmd_default = adapter.build_events_command().unwrap();
+        let out_default = cmd_default.output().unwrap();
+        assert!(out_default.status.success());
+        let vars_default: std::collections::HashMap<String, String> =
+            String::from_utf8_lossy(&out_default.stdout)
+                .lines()
+                .filter_map(|l| l.split_once('='))
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+        assert!(!vars_default.contains_key("HC_SOCKET"));
+        assert!(!vars_default.contains_key("HC_TERMINAL_SOCKET"));
+        assert_eq!(
+            vars_default.get("HOME").map(String::as_str),
+            Some(fake_home.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            vars_default.get("MOCK_STATE").map(String::as_str),
+            Some("/tmp/patmat-hc-mock")
+        );
+        // `/bin/sh` itself populates PWD/SHLVL/_ when launching a shell script; verify zero
+        // ambient parent environment variables leaked through.
+        let non_shell_default: Vec<&str> = vars_default
+            .keys()
+            .map(String::as_str)
+            .filter(|k| !matches!(*k, "PWD" | "SHLVL" | "_"))
+            .collect();
+        assert_eq!(
+            non_shell_default.len(),
+            3,
+            "default hc events command must contain only PATH, HOME, MOCK_STATE: {vars_default:?}"
+        );
+
+        // 2. Concrete canonical socket path on disk -> forwards BOTH HC_SOCKET and HC_TERMINAL_SOCKET.
+        let sock_dir = fake_home.join(".local/state/herdr-core/default");
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        let sock_path = sock_dir.join("default.sock");
+        std::fs::write(&sock_path, "").unwrap();
+        let expected_sock = normalize_socket_path(&sock_path.to_string_lossy());
+
+        let mut cmd_sock = adapter.build_events_command().unwrap();
+        let out_sock = cmd_sock.output().unwrap();
+        assert!(out_sock.status.success());
+        let vars_sock: std::collections::HashMap<String, String> =
+            String::from_utf8_lossy(&out_sock.stdout)
+                .lines()
+                .filter_map(|l| l.split_once('='))
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+        assert_eq!(
+            vars_sock.get("HC_SOCKET").map(String::as_str),
+            Some(expected_sock.as_str())
+        );
+        assert_eq!(
+            vars_sock.get("HC_TERMINAL_SOCKET").map(String::as_str),
+            Some(expected_sock.as_str())
+        );
+        let non_shell_sock: Vec<&str> = vars_sock
+            .keys()
+            .map(String::as_str)
+            .filter(|k| !matches!(*k, "PWD" | "SHLVL" | "_"))
+            .collect();
+        assert_eq!(
+            non_shell_sock.len(),
+            5,
+            "concrete hc events command must contain only sanitized vars + HC_SOCKET/HC_TERMINAL_SOCKET: {vars_sock:?}"
         );
     }
 }

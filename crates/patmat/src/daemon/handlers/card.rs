@@ -839,6 +839,13 @@ pub fn handle_card(
         match commit_res {
             Ok(_) => {
                 let res = final_result.expect("outcome built on commit");
+                if res
+                    .long_term_card
+                    .as_ref()
+                    .is_some_and(|l| l.action == "forgotten")
+                {
+                    state.wake_discovery();
+                }
                 return serde_json::to_value(res)
                     .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()));
             }
@@ -1338,6 +1345,8 @@ pub fn handle_card(
         .with_next_step("The host card may already be updated; check with patmat who.");
         return Err(RpcError::application(&store_err));
     }
+
+    state.wake_discovery();
 
     let result = committed_result.expect("CardResult built on commit");
     serde_json::to_value(result).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))

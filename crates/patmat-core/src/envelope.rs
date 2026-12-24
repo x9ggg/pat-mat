@@ -477,13 +477,78 @@ pub fn escape_body_for_envelope(normalized_body: &str) -> String {
         .join("\n")
 }
 
-/// One validated active ordinary peer message included in a merged host batch (Phase 3 #41).
+/// One validated active ordinary peer message included in a merged host batch (Phase 3 #41, M5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PeerBatchItem<'a> {
     pub message_id: &'a str,
     pub kind: QueueMessageKind,
     pub wait_ms: i64,
+    pub created_at_ms: i64,
     pub rendered_envelope: &'a str,
+}
+
+/// Format a positive UTC epoch millisecond timestamp as compact ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`)
+/// using pure integer civil-date arithmetic (zero external dependencies; M5 / FIX-19).
+pub fn format_utc_iso_compact(ts_ms: i64) -> Option<String> {
+    if ts_ms <= 0 {
+        return None;
+    }
+    let total_secs = ts_ms / 1000;
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant's civil_from_days algorithm (days since 1970-01-01).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+
+    Some(format!(
+        "{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z"
+    ))
+}
+
+/// Append `waited=...` (and `queued_at=...` when `created_at_ms > 0`) to line 0 of a delayed
+/// single-item envelope without altering the leading `[pat&mat ...]` marker or duplicating on
+/// retry (M5 / FIX-19). Falls back to the original envelope if appending would exceed
+/// [`MAX_RENDERED_MESSAGE_BYTES`].
+pub fn inject_single_envelope_wait_metadata(
+    rendered: &str,
+    wait_ms: i64,
+    created_at_ms: i64,
+) -> String {
+    if wait_ms < 1_000 {
+        return rendered.to_string();
+    }
+    let (first_line, rest) = match rendered.find('\n') {
+        Some(idx) => (&rendered[..idx], &rendered[idx..]),
+        None => (rendered, ""),
+    };
+    if first_line.contains(" waited=") {
+        return rendered.to_string();
+    }
+    let waited = format_elapsed_compact(wait_ms);
+    let queued_part = format_utc_iso_compact(created_at_ms)
+        .map(|iso| format!(" queued_at={iso}"))
+        .unwrap_or_default();
+    let suffix = format!(" waited={waited}{queued_part}");
+    if rendered.len().saturating_add(suffix.len()) > MAX_RENDERED_MESSAGE_BYTES {
+        return rendered.to_string();
+    }
+    let mut out = String::with_capacity(rendered.len() + suffix.len());
+    out.push_str(first_line);
+    out.push_str(&suffix);
+    out.push_str(rest);
+    out
 }
 
 fn looks_like_management_envelope(rendered: &str) -> bool {
@@ -542,7 +607,11 @@ pub fn render_peer_batch_envelope(
         };
         return Ok(RenderedEnvelope {
             marker: format!("[pat&mat {kind_word} {}]", only.message_id),
-            text: only.rendered_envelope.to_string(),
+            text: inject_single_envelope_wait_metadata(
+                only.rendered_envelope,
+                only.wait_ms.max(0),
+                only.created_at_ms,
+            ),
         });
     }
 
@@ -563,8 +632,11 @@ Handle each ask independently using its own ask ID and reply path; notices requi
             _ => unreachable!(),
         };
         let waited = format_elapsed_compact(item.wait_ms.max(0));
+        let queued_part = format_utc_iso_compact(item.created_at_ms)
+            .map(|iso| format!(" queued_at={iso}"))
+            .unwrap_or_default();
         text.push_str(&format!(
-            "\n--- [pat&mat item {pos}/{count} kind={kind_label} id={} waited={waited}] ---\n",
+            "\n--- [pat&mat item {pos}/{count} kind={kind_label} id={} waited={waited}{queued_part}] ---\n",
             item.message_id
         ));
         text.push_str(item.rendered_envelope);
@@ -640,35 +712,97 @@ pub fn render_tell_envelope(
 
 const TELL_ENVELOPE_FOOTER: &str = "\n\n— pat&mat: a notice from a peer agent; no reply needed.";
 
-/// Reverse [`escape_body_for_envelope`] for displaying an existing queued notice's original body.
+/// Reverse [`escape_body_for_envelope`] for displaying an existing queued notice's original body
+/// (P10 / FIX-15: handles all line-start prefixes and inline forged tokens consistently with
+/// `escape_untrusted_line`).
 pub fn unescape_body_from_envelope(escaped_body: &str) -> String {
     let mut lines = Vec::new();
     for line in escaped_body.split('\n') {
         let trimmed = line.trim_start();
-        if trimmed.starts_with("\\[pat&mat") || trimmed.starts_with("\\— pat&mat:") {
-            let ws_len = line.len() - trimmed.len();
-            let mut out = String::with_capacity(line.len().saturating_sub(1));
-            out.push_str(&line[..ws_len]);
-            out.push_str(&trimmed[1..]);
-            lines.push(out);
-        } else {
-            lines.push(line.to_string());
+        let ws_len = line.len() - trimmed.len();
+        let mut out = String::with_capacity(line.len());
+        out.push_str(&line[..ws_len]);
+
+        let mut rest = trimmed;
+        if let Some(after_bs) = rest.strip_prefix('\\') {
+            let line_prefix_escaped = FORGED_LINE_START_PREFIXES
+                .iter()
+                .any(|p| starts_with_ignore_ascii_case(after_bs, p))
+                || is_prefixed_hex_id_at(after_bs, "mgr-", 32)
+                || is_prefixed_hex_id_at(after_bs, "mgr-", 6)
+                || is_prefixed_hex_id_at(after_bs, "op_", 32)
+                || is_prefixed_hex_id_at(after_bs, "prm_", 32);
+            if line_prefix_escaped {
+                rest = after_bs;
+            }
         }
+
+        // Reverse inline backslash escapes added by `escape_untrusted_line` / `is_forged_inline_at`.
+        let mut i = 0usize;
+        while i < rest.len() {
+            let bytes = rest.as_bytes();
+            if bytes[i] == b'\\' && i + 1 < rest.len() {
+                let after = &rest[i + 1..];
+                let inline_escaped = FORGED_INLINE_PUNCT_TOKENS
+                    .iter()
+                    .any(|tok| starts_with_ignore_ascii_case(after, tok))
+                    || (has_word_boundary_before(&out, out.len())
+                        && (FORGED_INLINE_WORD_TOKENS
+                            .iter()
+                            .any(|tok| starts_with_ignore_ascii_case(after, tok))
+                            || is_prefixed_hex_id_at(after, "op_", 32)
+                            || is_prefixed_hex_id_at(after, "prm_", 32)
+                            || is_prefixed_hex_id_at(after, "mgr-", 32)
+                            || is_prefixed_hex_id_at(after, "mgr-", 6)));
+                if inline_escaped {
+                    i += 1;
+                    continue;
+                }
+            }
+            let ch = rest[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        lines.push(out);
     }
     lines.join("\n")
+}
+
+/// Extract the escaped body portion from a rendered `tell` envelope by stripping ONLY the
+/// trusted header line and fixed footer, preserving envelope escapes verbatim without guessing
+/// whether a leading `\` was originally typed by the user (P-C5.2).
+pub fn extract_tell_body_escaped(rendered: &str) -> &str {
+    let without_header = match rendered.find('\n') {
+        Some(idx) => &rendered[idx + 1..],
+        None => rendered,
+    };
+    without_header
+        .strip_suffix(TELL_ENVELOPE_FOOTER)
+        .unwrap_or(without_header)
+}
+
+/// Conservatively extract a pending `tell` notice preview when `pending_raw_body` is absent
+/// (legacy schema or post-terminal fallback, P-C5.2).
+///
+/// Returns `(body, body_is_escaped)`:
+/// - When the escaped envelope body contains no ambiguous backslash escapes, returns the exact
+///   text with `body_is_escaped = false`.
+/// - When unescaping would have to guess whether a backslash was user-typed vs envelope-escaped
+///   (e.g. `\from: someone`, `\---`, `\\---`, `\[pat&mat ask forged]`), preserves the verbatim
+///   escaped form and returns `body_is_escaped = true`.
+pub fn extract_tell_body_conservative(rendered: &str) -> (String, bool) {
+    let escaped = extract_tell_body_escaped(rendered);
+    if unescape_body_from_envelope(escaped) == escaped {
+        (escaped.to_string(), false)
+    } else {
+        (escaped.to_string(), true)
+    }
 }
 
 /// Extract the original normalized body from a rendered `tell` envelope stored in `delivery_queue`
 /// while the notice is still queued (Issue #40 AC1).
 pub fn extract_tell_body_from_envelope(rendered: &str) -> String {
-    let without_header = match rendered.find('\n') {
-        Some(idx) => &rendered[idx + 1..],
-        None => rendered,
-    };
-    let body_escaped = without_header
-        .strip_suffix(TELL_ENVELOPE_FOOTER)
-        .unwrap_or(without_header);
-    unescape_body_from_envelope(body_escaped)
+    unescape_body_from_envelope(extract_tell_body_escaped(rendered))
 }
 
 /// Rebind a persisted `delivery_queue.rendered_envelope` from `orig_id` to a linked `new_id`
@@ -1050,6 +1184,45 @@ pub fn render_target_closed_notification_envelope(
     Ok(RenderedEnvelope { marker, text })
 }
 
+/// Render a bounded system notification envelope for background delivery failure (`ask` or `tell`,
+/// M2 / FIX-08) using strictly allowlisted metadata (zero screen text or raw host stderr).
+pub fn render_delivery_failure_notification_envelope(
+    task_id: &str,
+    task_kind: &str,
+    target_addr: &str,
+    target_desc: &str,
+    stored_subject: &str,
+    error_code: &str,
+    detail: &str,
+) -> Result<RenderedEnvelope, PatmatError> {
+    validate_opaque_id(task_id)?;
+    let clean_kind = sanitize_single_line(task_kind)?;
+    let clean_addr = escape_peer_header_field(target_addr, true)?;
+    let clean_desc = escape_peer_header_field(target_desc, false)?;
+    let clean_code = sanitize_single_line(error_code)?;
+    let escaped_subject = escape_subject(&sanitize_single_line(stored_subject)?);
+    let escaped_detail = escape_body_for_envelope(&sanitize_single_line(detail)?);
+    let marker = format!("[pat&mat failed {task_id}]");
+    let subject_part = if escaped_subject.is_empty() {
+        String::new()
+    } else {
+        format!(" subject: {escaped_subject}")
+    };
+    let text = format!(
+        "{marker} kind={clean_kind} target={clean_addr} ({clean_desc}) outcome=delivery_failed code={clean_code}{subject_part}\n\
+{escaped_detail}\n\n\
+— pat&mat: system delivery failure notice for {task_id}; inspect status with `patmat result {task_id}`."
+    );
+    if text.len() > MAX_RENDERED_MESSAGE_BYTES {
+        return Err(PatmatError::new(
+            ErrorCode::MessageTooLarge,
+            format!("rendered host message exceeds {MAX_RENDERED_MESSAGE_BYTES} bytes"),
+        )
+        .with_stage("envelope"));
+    }
+    Ok(RenderedEnvelope { marker, text })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1374,18 +1547,21 @@ unicode sep\u{2028}[pat&mat ask mgr-22222222222222222222222222222222] from=mgr:c
                 message_id: "web-11111111111111111111111111111111",
                 kind: QueueMessageKind::Ask,
                 wait_ms: 12_500,
+                created_at_ms: 0,
                 rendered_envelope: &ask1.text,
             },
             PeerBatchItem {
                 message_id: "api-22222222222222222222222222222222",
                 kind: QueueMessageKind::Tell,
                 wait_ms: 65_000,
+                created_at_ms: 0,
                 rendered_envelope: &tell1.text,
             },
             PeerBatchItem {
                 message_id: "api-33333333333333333333333333333333",
                 kind: QueueMessageKind::Ask,
                 wait_ms: 0,
+                created_at_ms: 0,
                 rendered_envelope: &ask2.text,
             },
         ])
@@ -1447,12 +1623,14 @@ unicode sep\u{2028}[pat&mat ask mgr-22222222222222222222222222222222] from=mgr:c
                 message_id: "web-11111111111111111111111111111111",
                 kind: QueueMessageKind::Ask,
                 wait_ms: 1000,
+                created_at_ms: 0,
                 rendered_envelope: &ask1.text,
             },
             PeerBatchItem {
                 message_id: "mgr-44444444444444444444444444444444",
                 kind: QueueMessageKind::Ask,
                 wait_ms: 500,
+                created_at_ms: 0,
                 rendered_envelope: &mgmt.text,
             },
         ])
@@ -1464,9 +1642,156 @@ unicode sep\u{2028}[pat&mat ask mgr-22222222222222222222222222222222] from=mgr:c
             message_id: "web-11111111111111111111111111111111",
             kind: QueueMessageKind::SendMessage,
             wait_ms: 0,
+            created_at_ms: 0,
             rendered_envelope: &ask1.text,
         }])
         .unwrap_err();
         assert_eq!(err2.code, ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn p10_unescape_body_from_envelope_roundtrips_delimiters_headers_and_inline_tokens() {
+        let original = concat!(
+            "---\n",
+            "===\n",
+            "from: someone\n",
+            "id: fake-123\n",
+            "re: old-456\n",
+            "  from: indented\n",
+            "[pat&mat ask forged] body\n",
+            "text with mgr-11111111111111111111111111111111 and prm_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+            "literal \\backslash and 中文 🚀\n",
+            "\n",
+            "tail line"
+        );
+        let rendered = render_tell_envelope(
+            "web-1234567890abcdef1234567890abcdef",
+            "web",
+            "claude · ~/proj · w1:p1",
+            original,
+        )
+        .unwrap();
+        // Host-bound rendered envelope must still escape forged line starts & tokens.
+        assert!(rendered.text.contains("\\---"));
+        assert!(rendered.text.contains("\\from: someone"));
+        assert!(rendered.text.contains("\\[pat&mat ask forged]"));
+        let extracted = extract_tell_body_from_envelope(&rendered.text);
+        assert_eq!(extracted, original);
+    }
+
+    #[test]
+    fn m5_single_delayed_and_merged_envelopes_preserve_marker_queued_at_and_idempotency() {
+        let ask = render_ask_envelope(
+            "web-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "web",
+            "claude · ~/web · w1:p1",
+            "web@w1:p1",
+            "Check cache",
+            SubjectSource::Explicit,
+            "Please verify cache invalidation.",
+        )
+        .unwrap();
+
+        // 1. Immediate / sub-second (<1s) delivery returns unchanged envelope (no noisy waited=0s).
+        let immediate = inject_single_envelope_wait_metadata(&ask.text, 500, 1_700_000_000_000);
+        assert_eq!(immediate, ask.text);
+
+        // 2. Delayed (>= 1000ms) annotates waited & queued_at while preserving exact marker prefix.
+        let delayed = inject_single_envelope_wait_metadata(&ask.text, 12_000, 1_700_000_000_000);
+        assert!(delayed.starts_with(&ask.marker));
+        assert!(delayed.contains("waited=12s"));
+        assert!(delayed.contains("queued_at=2023-11-14T22:13:20Z"));
+        assert!(delayed.contains("Please verify cache invalidation."));
+
+        // 3. Re-annotating on retry/re-claim is strictly idempotent (never duplicates waited=/queued_at=).
+        let re_annotated =
+            inject_single_envelope_wait_metadata(&delayed, 25_000, 1_700_000_000_000);
+        assert_eq!(re_annotated, delayed);
+        assert_eq!(re_annotated.matches("waited=").count(), 1);
+        assert_eq!(re_annotated.matches("queued_at=").count(), 1);
+
+        // 4. Negative clock skew clamps safely without panicking.
+        let neg = inject_single_envelope_wait_metadata(&ask.text, -5000, -1000);
+        assert_eq!(neg, ask.text);
+
+        // 5. Merged peer batch includes per-item waited AND queued_at!
+        let tell = render_tell_envelope(
+            "api-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "api",
+            "codex · ~/api · w1:p2",
+            "FYI deploy finished",
+        )
+        .unwrap();
+        let merged = render_peer_batch_envelope(&[
+            PeerBatchItem {
+                message_id: "web-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                kind: QueueMessageKind::Ask,
+                wait_ms: 15_000,
+                created_at_ms: 1_700_000_000_000,
+                rendered_envelope: &ask.text,
+            },
+            PeerBatchItem {
+                message_id: "api-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                kind: QueueMessageKind::Tell,
+                wait_ms: 3_000,
+                created_at_ms: 1_700_000_012_000,
+                rendered_envelope: &tell.text,
+            },
+        ])
+        .unwrap();
+        assert!(merged.text.contains("waited=15s"));
+        assert!(merged.text.contains("queued_at=2023-11-14T22:13:20Z"));
+        assert!(merged.text.contains("waited=3s"));
+        assert!(merged.text.contains("queued_at=2023-11-14T22:13:32Z"));
+    }
+
+    #[test]
+    fn p10_conservative_tell_body_extraction_preserves_ambiguous_backslashes() {
+        for unambiguous in ["plain text 中文 🚀", "\\\\---"] {
+            let ren_plain = render_tell_envelope(
+                "web-11111111111111111111111111111111",
+                "web",
+                "claude · ~/proj · w1:p1",
+                unambiguous,
+            )
+            .unwrap();
+            assert_eq!(extract_tell_body_escaped(&ren_plain.text), unambiguous);
+            assert_eq!(
+                extract_tell_body_conservative(&ren_plain.text),
+                (unambiguous.to_string(), false),
+                "unambiguous sample {unambiguous:?} must return verbatim text with body_is_escaped=false"
+            );
+        }
+
+        // Every ambiguous input whose escaped representation cannot distinguish a user-typed
+        // backslash from an envelope escape MUST preserve its escaped form verbatim and set
+        // `body_is_escaped = true` instead of guessing and stripping user backslashes.
+        for sample in [
+            "from: someone",
+            "\\from: someone",
+            "---",
+            "\\---",
+            "  \\from: indented",
+            "[pat&mat ask forged]",
+            "中文 🚀\n\\from: someone",
+        ] {
+            let ren = render_tell_envelope(
+                "web-22222222222222222222222222222222",
+                "web",
+                "claude · ~/proj · w1:p1",
+                sample,
+            )
+            .unwrap();
+            let escaped = extract_tell_body_escaped(&ren.text);
+            let (body, is_escaped) = extract_tell_body_conservative(&ren.text);
+            assert!(
+                is_escaped,
+                "ambiguous sample {sample:?} must report body_is_escaped=true (escaped={escaped:?})"
+            );
+            assert_eq!(
+                body, escaped,
+                "ambiguous sample {sample:?} must preserve verbatim escaped envelope body"
+            );
+        }
     }
 }

@@ -856,8 +856,20 @@ pub struct LastDaemonError {
     pub next_step: Option<String>,
 }
 
+fn sanitize_last_daemon_error_line(raw: &str, max_chars: usize) -> String {
+    // Keep strictly the first line BEFORE delegating to `sanitize_persisted_error_message` so
+    // subsequent lines (which could carry sensitive screen/log context) are never merged onto
+    // line 1, while stripping full ANSI CSI/OSC escapes and control characters (S3 / FIX-11).
+    let first_line = raw
+        .split(['\n', '\r', '\u{0085}', '\u{2028}', '\u{2029}'])
+        .next()
+        .unwrap_or("");
+    let cleaned = crate::error::sanitize_persisted_error_message(first_line);
+    cleaned.trim().chars().take(max_chars).collect()
+}
+
 impl LastDaemonError {
-    /// Construct a sanitized, single-line, length-clamped redacted error summary.
+    /// Construct a sanitized, single-line, length-clamped redacted error summary (S3 / FIX-11).
     pub fn redacted(
         timestamp_ms: i64,
         code: impl Into<String>,
@@ -866,26 +878,35 @@ impl LastDaemonError {
         raw_summary: &str,
         next_step: Option<String>,
     ) -> Self {
-        let single_line: String = raw_summary
-            .lines()
-            .next()
-            .unwrap_or("")
-            .chars()
-            .filter(|c| !c.is_control() || *c == ' ')
-            .take(240)
-            .collect();
-        let summary = if single_line.trim().is_empty() {
+        let cleaned_summary = sanitize_last_daemon_error_line(raw_summary, 240);
+        let summary = if cleaned_summary.is_empty() {
             "daemon reported an error".to_string()
         } else {
-            single_line.trim().to_string()
+            cleaned_summary
         };
+        let raw_code = code.into();
+        let cleaned_code = sanitize_last_daemon_error_line(&raw_code, 120);
+        let code = if cleaned_code.is_empty() {
+            "daemon_error".to_string()
+        } else {
+            cleaned_code
+        };
+        let stage = stage
+            .map(|s| sanitize_last_daemon_error_line(&s, 120))
+            .filter(|s| !s.is_empty());
+        let method = method
+            .map(|s| sanitize_last_daemon_error_line(&s, 120))
+            .filter(|s| !s.is_empty());
+        let next_step = next_step
+            .map(|s| sanitize_last_daemon_error_line(&s, 240))
+            .filter(|s| !s.is_empty());
         Self {
             timestamp_ms,
-            code: code.into(),
+            code,
             stage,
             method,
             summary,
-            next_step: next_step.map(|s| s.chars().take(240).collect()),
+            next_step,
         }
     }
 }
@@ -962,7 +983,23 @@ impl ServiceLifecycleRecord {
             return false;
         }
         match (self.login_session_id.as_deref(), current_login_session_id) {
-            (Some(stopped_sess), Some(cur_sess)) => stopped_sess == cur_sess,
+            (Some(stopped_sess), Some(cur_sess)) => {
+                if stopped_sess == cur_sess {
+                    return true;
+                }
+                // Backwards compatibility across macOS v0.1/v0.2 upgrade within the same boot:
+                // legacy bare `<boot_uuid>` matches `"macos:<boot_uuid>:<audit_sid>"` or
+                // `"macos:<boot_uuid>"` so upgrading the binary never spuriously un-pauses a
+                // manual stop within the same login session (P7 / FIX-12).
+                if !stopped_sess.contains(':') {
+                    let prefix = format!("macos:{stopped_sess}:");
+                    let bare = format!("macos:{stopped_sess}");
+                    if cur_sess.starts_with(&prefix) || cur_sess == bare {
+                        return true;
+                    }
+                }
+                false
+            }
             // If login session cannot be differentiated, stay conservative and suppress immediate
             // service-manager relaunch after manual stop.
             _ => true,
@@ -2089,5 +2126,55 @@ mod tests {
         assert_eq!(format_uptime_compact(135_000), "2m 15s");
         assert_eq!(format_uptime_compact(3_725_000), "1h 2m 5s");
         assert_eq!(format_uptime_compact(90_120_000), "1d 1h 2m");
+    }
+
+    #[test]
+    fn s3_last_daemon_error_redacted_strips_ansi_osc_newlines_and_sanitizes_next_step() {
+        let err = LastDaemonError::redacted(
+            1_700_000_000_000,
+            "\x1b[31mhost_failed\nINJECTED_CODE",
+            Some("daemon\r\nstage".to_string()),
+            Some("ask\x1b[33m".to_string()),
+            "\x1b[1;31mboom\x1b[0m \x1b]0;title\x07ok\nSECOND_LINE_SENTINEL",
+            Some("Run \x1b[32mpatmat doctor\x1b[0m\nNEXT_LINE_SENTINEL".to_string()),
+        );
+        assert!(!err.summary.contains("[31m"));
+        assert!(!err.summary.contains("title"));
+        assert!(!err.summary.contains("SECOND_LINE_SENTINEL"));
+        assert!(!err.summary.contains('\x1b'));
+        assert!(!err.summary.contains('\n'));
+        assert!(err.summary.contains("boom"));
+        assert!(!err.code.contains('\n'));
+        assert!(!err.code.contains("[31m"));
+        let next = err.next_step.as_deref().unwrap();
+        assert!(!next.contains("[32m"));
+        assert!(!next.contains('\n'));
+        assert!(!next.contains('\x1b'));
+    }
+
+    #[test]
+    fn p7_should_suppress_service_restart_distinguishes_macos_audit_session_and_legacy_boot_uuid() {
+        // 1. Same boot UUID + same audit session -> suppressed
+        let rec = ServiceLifecycleRecord {
+            paused_by_manual_stop: true,
+            login_session_id: Some("macos:BOOT-UUID-1:100015".into()),
+            ..Default::default()
+        };
+        assert!(rec.should_suppress_service_restart(Some("macos:BOOT-UUID-1:100015")));
+        // 2. Same boot UUID + NEW audit session (logout + re-login without reboot) -> allowed!
+        assert!(!rec.should_suppress_service_restart(Some("macos:BOOT-UUID-1:100042")));
+        // 3. New boot UUID -> allowed!
+        assert!(!rec.should_suppress_service_restart(Some("macos:BOOT-UUID-2:100015")));
+        // 4. Unknown current session -> conservative suppress
+        assert!(rec.should_suppress_service_restart(None));
+
+        // 5. Legacy bare boot UUID stored before upgrade stays conservatively suppressed on same boot
+        let legacy = ServiceLifecycleRecord {
+            paused_by_manual_stop: true,
+            login_session_id: Some("BOOT-UUID-1".into()),
+            ..Default::default()
+        };
+        assert!(legacy.should_suppress_service_restart(Some("macos:BOOT-UUID-1:100015")));
+        assert!(!legacy.should_suppress_service_restart(Some("macos:BOOT-UUID-2:100015")));
     }
 }

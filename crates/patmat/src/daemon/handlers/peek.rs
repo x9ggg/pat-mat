@@ -1022,7 +1022,8 @@ pub fn handle_peek(
         (
             obs.screen,
             extracted,
-            obs.answerable_meta,
+            obs.answerable_meta
+                .map(|(kind, actions, fp)| (kind, actions, None, fp)),
             obs.block_reason,
             patmat_host::ScreenReadCoverage::ScrollbackRequested,
             None,
@@ -1074,7 +1075,12 @@ pub fn handle_peek(
                 let fingerprint = sha256_hex_bytes(&parsed.canonical_material);
                 let reason = parsed.prompt_kind.as_str().to_string();
                 (
-                    Some((parsed.prompt_kind, parsed.allowed_actions, fingerprint)),
+                    Some((
+                        parsed.prompt_kind,
+                        parsed.allowed_actions,
+                        parsed.text_constraint,
+                        fingerprint,
+                    )),
                     Some(reason),
                 )
             }
@@ -1191,7 +1197,9 @@ pub fn handle_peek(
     );
     let turn_allows_prompt = !management_turn_open && turn_open_for_prompt;
     let issued_prompt = if turn_allows_prompt {
-        if let Some((prompt_kind, allowed_actions, screen_fingerprint)) = answerable_meta {
+        if let Some((prompt_kind, allowed_actions, text_constraint, screen_fingerprint)) =
+            answerable_meta
+        {
             let ttl_ms = effective_prompt_ttl_ms(&state.paths);
             Some(state.prompts.issue(
                 IssuePromptRequest {
@@ -1202,6 +1210,7 @@ pub fn handle_peek(
                     ask_id: ask_id.clone(),
                     prompt_kind,
                     allowed_actions,
+                    text_constraint,
                     screen_fingerprint,
                     host_seq: extract_host_seq(&live_child.raw),
                     read_lines,
@@ -1241,19 +1250,24 @@ pub fn handle_peek(
     );
 
     let blocking = extracted.blocking.map(|b| {
-        let can_answer = b.parent_answerable && !b.requires_human && turn_allows_prompt;
-        let (prompt_id, prompt_generation, allowed_actions, expires_at) = if can_answer {
+        let can_answer = b.parent_answerable
+            && !b.requires_human
+            && turn_allows_prompt
+            && issued_prompt.is_some();
+        let (prompt_id, prompt_generation, allowed_actions, text_input, expires_at) = if can_answer
+        {
             match issued_prompt {
                 Some(binding) => (
                     Some(binding.prompt_id),
                     Some(binding.prompt_generation),
                     binding.allowed_actions,
+                    binding.text_constraint,
                     Some(binding.expires_at),
                 ),
-                None => (None, None, Vec::new(), None),
+                None => (None, None, Vec::new(), None, None),
             }
         } else {
-            (None, None, Vec::new(), None)
+            (None, None, Vec::new(), None, None)
         };
         PeekBlockingPrompt {
             kind: b.kind,
@@ -1267,6 +1281,7 @@ pub fn handle_peek(
             prompt_id,
             prompt_generation,
             allowed_actions,
+            text_input,
             expires_at,
             human_handoff: Some(handoff),
         }

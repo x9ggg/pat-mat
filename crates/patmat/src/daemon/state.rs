@@ -411,6 +411,7 @@ pub struct PromptBinding {
     pub prompt_generation: u64,
     pub prompt_kind: ScreenPromptKind,
     pub allowed_actions: Vec<String>,
+    pub text_constraint: Option<patmat_core::answer::PromptTextConstraint>,
     /// SHA-256 hex digest of the exact unredacted bottom-modal screen window (RAM-only).
     pub screen_fingerprint: String,
     /// Host monotonic state counter (`state_change_seq` on `herdr`, `turn` on `hc`) when issued.
@@ -433,6 +434,7 @@ pub struct IssuePromptRequest {
     pub ask_id: Option<String>,
     pub prompt_kind: ScreenPromptKind,
     pub allowed_actions: Vec<String>,
+    pub text_constraint: Option<patmat_core::answer::PromptTextConstraint>,
     pub screen_fingerprint: String,
     pub host_seq: Option<i64>,
     pub read_lines: usize,
@@ -448,6 +450,8 @@ pub struct ConsumePromptCheck<'a> {
     pub owner: &'a PromptOwner,
     pub target_instance_id: &'a str,
     pub canonical_choice: &'a str,
+    pub is_restricted_text: bool,
+    pub text_len: usize,
     pub live_turn: Option<i64>,
     pub live_turn_state: Option<ManagedTurnState>,
     pub live_ask_id: Option<&'a str>,
@@ -610,6 +614,7 @@ impl PromptRegistry {
             prompt_generation: generation,
             prompt_kind: req.prompt_kind,
             allowed_actions: req.allowed_actions,
+            text_constraint: req.text_constraint,
             screen_fingerprint: req.screen_fingerprint,
             host_seq: req.host_seq,
             read_lines: req.read_lines.clamp(32, PEEK_MAX_LINES + 1),
@@ -837,8 +842,35 @@ impl PromptRegistry {
             .with_retry_safe(false));
         }
 
-        // 7. Allowed actions check (never echoes raw input; does not consume unchanged prompt).
-        if !binding
+        // 7. Allowed actions / restricted-text check (never echoes raw input; does not consume unchanged prompt).
+        if check.is_restricted_text {
+            let Some(ref tc) = binding.text_constraint else {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "this prompt does not permit text input; pass a structured choice from allowed_actions: [{}]",
+                        binding.allowed_actions.join(", ")
+                    ),
+                )
+                .with_stage("input")
+                .with_host(host_str)
+                .with_target(check.target_label)
+                .with_retry_safe(false));
+            };
+            if check.text_len == 0 || check.text_len > tc.max_bytes {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "prompt_text exceeds the prompt's allowed byte limit (max_bytes={}).",
+                        tc.max_bytes
+                    ),
+                )
+                .with_stage("input")
+                .with_host(host_str)
+                .with_target(check.target_label)
+                .with_retry_safe(false));
+            }
+        } else if !binding
             .allowed_actions
             .iter()
             .any(|a| a == check.canonical_choice)
@@ -1183,6 +1215,67 @@ pub enum QueueResumeGateState {
     LoadFailed { reason: String },
 }
 
+/// Shared wake & stop signal for the background discovery observer (S-H2 / P-A2.2).
+///
+/// Tracks a monotonic generation counter and dedicated stop flag behind a `Condvar` so
+/// `DaemonState::request_stop()`, host event watchers, and `handle_card` commits wake the
+/// discovery loop immediately without waiting for the periodic compensation interval.
+#[derive(Default)]
+pub struct DiscoveryWake {
+    state: Mutex<DiscoveryWakeState>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct DiscoveryWakeState {
+    generation: u64,
+    stopped: bool,
+}
+
+impl DiscoveryWake {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn notify(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.generation = g.generation.wrapping_add(1);
+        self.cv.notify_all();
+    }
+
+    pub fn request_stop(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.stopped = true;
+        g.generation = g.generation.wrapping_add(1);
+        self.cv.notify_all();
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).stopped
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
+    }
+
+    /// Wait until `generation != seen_generation`, `stopped == true`, or `timeout` elapses.
+    /// Returns `(current_generation, stopped)`.
+    pub fn wait_timeout(&self, seen_generation: u64, timeout: Duration) -> (u64, bool) {
+        let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.stopped || g.generation != seen_generation {
+            return (g.generation, g.stopped);
+        }
+        let (g, _) = self
+            .cv
+            .wait_timeout(g, timeout)
+            .unwrap_or_else(|e| e.into_inner());
+        (g.generation, g.stopped)
+    }
+}
+
 /// Daemon runtime state shared across IPC worker threads.
 pub struct DaemonState {
     pub daemon_id: String,
@@ -1224,6 +1317,7 @@ pub struct DaemonState {
     pub active_waiters: AtomicUsize,
     pub active_mutations: AtomicUsize,
     pub stopping: AtomicBool,
+    pub discovery_wake: Arc<DiscoveryWake>,
     stop_signal_mu: Mutex<bool>,
     stop_signal_cv: Condvar,
     mutation_drain_mu: Mutex<()>,
@@ -1279,6 +1373,7 @@ impl DaemonState {
             active_waiters: AtomicUsize::new(0),
             active_mutations: AtomicUsize::new(0),
             stopping: AtomicBool::new(false),
+            discovery_wake: Arc::new(DiscoveryWake::new()),
             stop_signal_mu: Mutex::new(false),
             stop_signal_cv: Condvar::new(),
             mutation_drain_mu: Mutex::new(()),
@@ -1333,6 +1428,10 @@ impl DaemonState {
         self.stopping.load(Ordering::SeqCst)
     }
 
+    pub fn wake_discovery(&self) {
+        self.discovery_wake.notify();
+    }
+
     pub fn request_stop(&self) {
         self.stopping.store(true, Ordering::SeqCst);
         {
@@ -1343,6 +1442,7 @@ impl DaemonState {
             *stopped = true;
             self.stop_signal_cv.notify_all();
         }
+        self.discovery_wake.request_stop();
         self.waiters.notify_all();
         self.queue.notify_shutdown();
     }
@@ -1925,6 +2025,7 @@ mod tests {
                 ask_id: Some("ask-a1".into()),
                 prompt_kind: ScreenPromptKind::Approval,
                 allowed_actions: vec!["1".into(), "2".into(), "cancel".into()],
+                text_constraint: None,
                 screen_fingerprint: "fp_a1".into(),
                 host_seq: Some(10),
                 read_lines: 51,
@@ -1966,6 +2067,7 @@ mod tests {
                 ask_id: Some("ask-a1".into()),
                 prompt_kind: ScreenPromptKind::Approval,
                 allowed_actions: vec!["1".into(), "2".into(), "cancel".into()],
+                text_constraint: None,
                 screen_fingerprint: "fp_a1".into(),
                 host_seq: Some(10),
                 read_lines: 51,
@@ -1986,6 +2088,7 @@ mod tests {
                 ask_id: Some("ask-b1".into()),
                 prompt_kind: ScreenPromptKind::Approval,
                 allowed_actions: vec!["1".into(), "2".into(), "cancel".into()],
+                text_constraint: None,
                 screen_fingerprint: "fp_b1".into(),
                 host_seq: Some(20),
                 read_lines: 32,
@@ -2004,6 +2107,8 @@ mod tests {
                 owner: &owner_other_parent,
                 target_instance_id: "i_child_a",
                 canonical_choice: "1",
+                is_restricted_text: false,
+                text_len: 0,
                 live_turn: Some(1),
                 live_turn_state: Some(ManagedTurnState::Active),
                 live_ask_id: Some("ask-a1"),
@@ -2025,6 +2130,8 @@ mod tests {
                 owner: &owner_cli,
                 target_instance_id: "i_child_a",
                 canonical_choice: "1",
+                is_restricted_text: false,
+                text_len: 0,
                 live_turn: Some(1),
                 live_turn_state: Some(ManagedTurnState::Active),
                 live_ask_id: Some("ask-a1"),
@@ -2046,6 +2153,8 @@ mod tests {
                 owner: &owner_parent,
                 target_instance_id: "i_child_b",
                 canonical_choice: "1",
+                is_restricted_text: false,
+                text_len: 0,
                 live_turn: Some(1),
                 live_turn_state: Some(ManagedTurnState::Active),
                 live_ask_id: Some("ask-b1"),
@@ -2068,6 +2177,8 @@ mod tests {
                 owner: &owner_parent,
                 target_instance_id: "i_child_a",
                 canonical_choice: "1",
+                is_restricted_text: false,
+                text_len: 0,
                 live_turn: Some(1),
                 live_turn_state: Some(ManagedTurnState::Active),
                 live_ask_id: Some("ask-a1"),
@@ -2090,6 +2201,8 @@ mod tests {
                 owner: &owner_desktop,
                 target_instance_id: "i_child_a",
                 canonical_choice: "1",
+                is_restricted_text: false,
+                text_len: 0,
                 live_turn: Some(1),
                 live_turn_state: Some(ManagedTurnState::Active),
                 live_ask_id: Some("ask-a1"),
@@ -2111,6 +2224,8 @@ mod tests {
                 owner: &owner_parent,
                 target_instance_id: "i_child_a",
                 canonical_choice: "1",
+                is_restricted_text: false,
+                text_len: 0,
                 live_turn: Some(1),
                 live_turn_state: Some(ManagedTurnState::Active),
                 live_ask_id: Some("ask-a1"),
@@ -2133,6 +2248,8 @@ mod tests {
                 owner: &owner_parent,
                 target_instance_id: "i_child_b",
                 canonical_choice: "2",
+                is_restricted_text: false,
+                text_len: 0,
                 live_turn: Some(1),
                 live_turn_state: Some(ManagedTurnState::Active),
                 live_ask_id: Some("ask-b1"),
@@ -2158,6 +2275,7 @@ mod tests {
                 ask_id: Some("ask-a1".into()),
                 prompt_kind: ScreenPromptKind::Approval,
                 allowed_actions: vec!["1".into(), "cancel".into()],
+                text_constraint: None,
                 screen_fingerprint: "fp_a2".into(),
                 host_seq: Some(11),
                 read_lines: 32,
@@ -2174,6 +2292,8 @@ mod tests {
                 owner: &owner_parent,
                 target_instance_id: "i_child_a",
                 canonical_choice: "1",
+                is_restricted_text: false,
+                text_len: 0,
                 live_turn: Some(1),
                 live_turn_state: Some(ManagedTurnState::Active),
                 live_ask_id: Some("ask-a1"),
@@ -2200,6 +2320,7 @@ mod tests {
                     ask_id: Some("ask-a1".into()),
                     prompt_kind: ScreenPromptKind::Approval,
                     allowed_actions: vec!["1".into(), "cancel".into()],
+                    text_constraint: None,
                     screen_fingerprint: "fp_a3".into(),
                     host_seq: Some(12),
                     read_lines: 32,
@@ -2219,6 +2340,8 @@ mod tests {
                     owner: &owner_parent,
                     target_instance_id: "i_child_a",
                     canonical_choice: "1",
+                    is_restricted_text: false,
+                    text_len: 0,
                     live_turn: Some(1),
                     live_turn_state: Some(target_state),
                     live_ask_id: Some("ask-a1"),
@@ -2234,6 +2357,176 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.code, ErrorCode::OperationConflict);
         }
+    }
+
+    #[test]
+    fn prompt_registry_enforces_parent_restricted_text_constraints_and_single_consumption() {
+        let reg = PromptRegistry::default();
+        let now = 1_750_000_000_000i64;
+        let parent = PromptOwner::ParentInstance("i_parent".into());
+
+        // 1. Choice-only prompt rejects restricted text WITHOUT consuming prompt_id.
+        let p_choice = reg.issue(
+            IssuePromptRequest {
+                owner: parent.clone(),
+                target_instance_id: "i_child".into(),
+                turn: Some(1),
+                turn_state: Some(ManagedTurnState::Active),
+                ask_id: Some("ask-1".into()),
+                prompt_kind: ScreenPromptKind::Approval,
+                allowed_actions: vec!["1".into(), "2".into(), "cancel".into()],
+                text_constraint: None,
+                screen_fingerprint: "fp_choice".into(),
+                host_seq: Some(1),
+                read_lines: 32,
+                force_new_generation: false,
+            },
+            now,
+            5_000,
+            [0x61; 16],
+        );
+        let err_choice = reg
+            .validate_and_consume(ConsumePromptCheck {
+                prompt_id: &p_choice.prompt_id,
+                owner: &parent,
+                target_instance_id: "i_child",
+                canonical_choice: "",
+                is_restricted_text: true,
+                text_len: 5,
+                live_turn: Some(1),
+                live_turn_state: Some(ManagedTurnState::Active),
+                live_ask_id: Some("ask-1"),
+                live_prompt_kind: Some(ScreenPromptKind::Approval),
+                live_requires_human: false,
+                live_screen_fingerprint: Some("fp_choice"),
+                live_host_seq: Some(1),
+                now_ms: now + 10,
+                host: HostKind::Herdr,
+                target_label: "child",
+                human_handoff_summary: "handoff",
+            })
+            .unwrap_err();
+        assert_eq!(err_choice.code, ErrorCode::InvalidArgument);
+
+        // Prompt is still consumable via valid choice after rejected text attempt.
+        let consumed_choice = reg
+            .validate_and_consume(ConsumePromptCheck {
+                prompt_id: &p_choice.prompt_id,
+                owner: &parent,
+                target_instance_id: "i_child",
+                canonical_choice: "1",
+                is_restricted_text: false,
+                text_len: 0,
+                live_turn: Some(1),
+                live_turn_state: Some(ManagedTurnState::Active),
+                live_ask_id: Some("ask-1"),
+                live_prompt_kind: Some(ScreenPromptKind::Approval),
+                live_requires_human: false,
+                live_screen_fingerprint: Some("fp_choice"),
+                live_host_seq: Some(1),
+                now_ms: now + 20,
+                host: HostKind::Herdr,
+                target_label: "child",
+                human_handoff_summary: "handoff",
+            })
+            .unwrap();
+        assert_eq!(consumed_choice.prompt_id, p_choice.prompt_id);
+
+        // 2. Prompt with bounded text_constraint rejects oversized text without consuming, then
+        //    consumes ONCE on valid length and rejects replay.
+        let tc = patmat_core::answer::PromptTextConstraint {
+            max_bytes: 16,
+            policy_id: "single_line_no_control".into(),
+        };
+        let p_text = reg.issue(
+            IssuePromptRequest {
+                owner: parent.clone(),
+                target_instance_id: "i_child".into(),
+                turn: Some(1),
+                turn_state: Some(ManagedTurnState::Active),
+                ask_id: Some("ask-1".into()),
+                prompt_kind: ScreenPromptKind::Choice,
+                allowed_actions: vec!["cancel".into()],
+                text_constraint: Some(tc.clone()),
+                screen_fingerprint: "fp_text".into(),
+                host_seq: Some(2),
+                read_lines: 32,
+                force_new_generation: true,
+            },
+            now + 50,
+            5_000,
+            [0x62; 16],
+        );
+        assert_eq!(p_text.text_constraint, Some(tc.clone()));
+
+        let err_oversized = reg
+            .validate_and_consume(ConsumePromptCheck {
+                prompt_id: &p_text.prompt_id,
+                owner: &parent,
+                target_instance_id: "i_child",
+                canonical_choice: "",
+                is_restricted_text: true,
+                text_len: 17,
+                live_turn: Some(1),
+                live_turn_state: Some(ManagedTurnState::Active),
+                live_ask_id: Some("ask-1"),
+                live_prompt_kind: Some(ScreenPromptKind::Choice),
+                live_requires_human: false,
+                live_screen_fingerprint: Some("fp_text"),
+                live_host_seq: Some(2),
+                now_ms: now + 60,
+                host: HostKind::Herdr,
+                target_label: "child",
+                human_handoff_summary: "handoff",
+            })
+            .unwrap_err();
+        assert_eq!(err_oversized.code, ErrorCode::InvalidArgument);
+
+        let consumed_text = reg
+            .validate_and_consume(ConsumePromptCheck {
+                prompt_id: &p_text.prompt_id,
+                owner: &parent,
+                target_instance_id: "i_child",
+                canonical_choice: "",
+                is_restricted_text: true,
+                text_len: 16,
+                live_turn: Some(1),
+                live_turn_state: Some(ManagedTurnState::Active),
+                live_ask_id: Some("ask-1"),
+                live_prompt_kind: Some(ScreenPromptKind::Choice),
+                live_requires_human: false,
+                live_screen_fingerprint: Some("fp_text"),
+                live_host_seq: Some(2),
+                now_ms: now + 70,
+                host: HostKind::Herdr,
+                target_label: "child",
+                human_handoff_summary: "handoff",
+            })
+            .unwrap();
+        assert_eq!(consumed_text.text_constraint, Some(tc));
+
+        let replay_err = reg
+            .validate_and_consume(ConsumePromptCheck {
+                prompt_id: &p_text.prompt_id,
+                owner: &parent,
+                target_instance_id: "i_child",
+                canonical_choice: "",
+                is_restricted_text: true,
+                text_len: 4,
+                live_turn: Some(1),
+                live_turn_state: Some(ManagedTurnState::Active),
+                live_ask_id: Some("ask-1"),
+                live_prompt_kind: Some(ScreenPromptKind::Choice),
+                live_requires_human: false,
+                live_screen_fingerprint: Some("fp_text"),
+                live_host_seq: Some(2),
+                now_ms: now + 80,
+                host: HostKind::Herdr,
+                target_label: "child",
+                human_handoff_summary: "handoff",
+            })
+            .unwrap_err();
+        assert_eq!(replay_err.code, ErrorCode::OperationConflict);
     }
 
     #[test]

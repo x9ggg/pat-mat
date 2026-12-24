@@ -1404,12 +1404,18 @@ fn windows_installer_and_ci_artifacts_static_contract_checks() {
         "daemon start",
         "pull --ff-only",
         "checkout --detach",
+        "Remove-Item -LiteralPath \"Env:PATMAT_REF\"",
     ] {
         assert!(
             install_ps1.contains(required_token),
             "install.ps1 missing required contract token: {required_token}"
         );
     }
+    assert!(
+        !install_ps1
+            .contains("$env:PATMAT_REF = if ($null -ne $PinnedRef) { $PinnedRef } else { \"\" }"),
+        "install.ps1 must remove Env:PATMAT_REF when unpinned rather than assigning an empty string"
+    );
     assert!(
         !install_ps1.contains("checkout --force"),
         "install.ps1 must never run destructive `git checkout --force`"
@@ -4698,6 +4704,746 @@ mod sandbox_e2e {
                 );
             }
         }
+    }
+
+    /// FIX-23 (M6): Full authenticated positive roundtrip covering ALL 13 management CLI
+    /// operations (`who`, `start`, `rename`, `send`, `ask` + peer `reply`, `result`, `tasks`,
+    /// `peek`, `answer`, `cancel` positive+negative, `interrupt`, `resolve-delivery`, and `close`
+    /// busy-preview + `--force --confirm-snapshot` + direct idle close) across Unix and native
+    /// Windows (including NTFS-safe filenames, Named Pipe / Unix IPC, and Windows `.cmd` launcher).
+    #[test]
+    fn management_cli_thirteen_ops_authenticated_positive_roundtrip() {
+        let sb = IsolatedDaemonSandbox::new();
+        let mock_bin = sb._tmp.path().join("mock-herdr13-bin");
+        let mock_state = sb._tmp.path().join("mock-herdr13-state");
+        let work_cwd = sb._tmp.path().join("cwd-work");
+        fs::create_dir_all(&mock_bin).unwrap();
+        fs::create_dir_all(&mock_state).unwrap();
+        fs::create_dir_all(&work_cwd).unwrap();
+
+        let mock_sock = sb._tmp.path().join("mock-herdr13.sock");
+        let work_cwd_str = work_cwd.to_string_lossy().into_owned();
+        let make_agent = |pane: &str, name: &str, status: &str, seq: i64, tab: &str, sid: &str| {
+            json!({
+                "pane_id": pane,
+                "name": name,
+                "agent": "claude",
+                "agent_status": status,
+                "cwd": work_cwd_str,
+                "tab_id": tab,
+                "terminal_id": format!("term_{sid}"),
+                "state_change_seq": seq,
+                "agent_session": {
+                    "agent": "claude",
+                    "source": "herdr:claude",
+                    "kind": "id",
+                    "value": sid
+                },
+                "tokens": { "name": name, "short": name }
+            })
+        };
+
+        let p1_idle = make_agent("w1:p1", "web", "idle", 1, "t1", "sess-web");
+        let p2_idle = make_agent("w1:p2", "db", "idle", 1, "t2", "sess-db");
+        let p3_lead = make_agent("w1:p3", "lead", "idle", 1, "t3", "sess-lead");
+        let p3_lead_v2 = make_agent("w1:p3", "lead-v2", "idle", 2, "t3", "sess-lead");
+
+        let write_json_file = |name: &str, val: &Value| {
+            fs::write(mock_state.join(name), serde_json::to_string(val).unwrap()).unwrap();
+        };
+
+        write_json_file(
+            "sessions.json",
+            &json!({
+                "sessions": [{
+                    "name": "win13",
+                    "socket_path": mock_sock.to_string_lossy(),
+                    "running": true,
+                    "private_relay": "permitted"
+                }]
+            }),
+        );
+        write_json_file("agent_p1.json", &json!({ "result": { "agent": p1_idle } }));
+        write_json_file("agent_p2.json", &json!({ "result": { "agent": p2_idle } }));
+        write_json_file(
+            "agent_p3_initial.json",
+            &json!({ "result": { "agent": p3_lead } }),
+        );
+        write_json_file(
+            "agent_p3_renamed.json",
+            &json!({ "result": { "agent": p3_lead_v2 } }),
+        );
+        write_json_file(
+            "agents.json",
+            &json!({ "result": { "agents": [p1_idle, p2_idle] } }),
+        );
+        write_json_file(
+            "agents_with_p3.json",
+            &json!({ "result": { "agents": [p1_idle, p2_idle, p3_lead] } }),
+        );
+        write_json_file(
+            "agents_renamed.json",
+            &json!({ "result": { "agents": [p1_idle, p2_idle, p3_lead_v2] } }),
+        );
+        fs::write(
+            mock_state.join("screen_p1.txt"),
+            "\x1b[1m›\x1b[0m \x1b[2mAsk to do anything\x1b[0m\n",
+        )
+        .unwrap();
+        fs::write(
+            mock_state.join("screen_p2.txt"),
+            "\x1b[1m›\x1b[0m \x1b[2mAsk to do anything\x1b[0m\n",
+        )
+        .unwrap();
+        fs::write(
+            mock_state.join("screen_p3.txt"),
+            "\x1b[1m›\x1b[0m \x1b[2mAsk to do anything\x1b[0m\n",
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        let path_env = {
+            use std::os::unix::fs::PermissionsExt;
+            let script = mock_bin.join("herdr");
+            fs::write(
+                &script,
+                r#"#!/bin/sh
+state="${MOCK_STATE:?}"
+case "$1" in
+  --version) printf 'herdr 0.9.5-mock\n' ;;
+  session) cat "$state/sessions.json" ;;
+  workspace) printf '{"result":{"workspaces":[{"workspace_id":"ws1","focused":true}]}}\n' ;;
+  tab)
+    case "$2" in
+      create) printf '{"result":{"tab":{"tab_id":"t3","pane_count":1},"root_pane":{"pane_id":"w1:p3"}}}\n' ;;
+      get) printf '{"result":{"tab":{"tab_id":"t3","pane_count":1,"panes":[{"pane_id":"w1:p3"}]}}}\n' ;;
+      rename) printf '{"result":{"ok":true}}\n' ;;
+      close)
+        printf 'tab:%s\n' "$3" >>"$state/closes.log"
+        if [ -f "$state/agents_after_close_p3.json" ]; then
+          cp "$state/agents_after_close_p3.json" "$state/agents.json"
+          rm -f "$state/agent_p3.json"
+        fi
+        printf '{"result":{"ok":true}}\n'
+        ;;
+      *) exit 1 ;;
+    esac
+    ;;
+  pane)
+    case "$2" in
+      get) printf '{"result":{"pane":{"pane_id":"%s","workspace_id":"ws1"}}}\n' "$3" ;;
+      report-metadata) printf '{"result":{"ok":true}}\n' ;;
+      close)
+        printf 'pane:%s\n' "$3" >>"$state/closes.log"
+        if [ "$3" = "w1:p3" ] && [ -f "$state/agents_after_close_p3.json" ]; then
+          cp "$state/agents_after_close_p3.json" "$state/agents.json"
+          rm -f "$state/agent_p3.json"
+        fi
+        if [ "$3" = "w1:p1" ] && [ -f "$state/agents_after_close_p1.json" ]; then
+          cp "$state/agents_after_close_p1.json" "$state/agents.json"
+          rm -f "$state/agent_p1.json"
+        fi
+        printf '{"result":{"ok":true}}\n'
+        ;;
+      *) exit 1 ;;
+    esac
+    ;;
+  agent)
+    case "$2" in
+      list) cat "$state/agents.json" ;;
+      get)
+        case "$3" in
+          w1:p1|web) [ -f "$state/agent_p1.json" ] && cat "$state/agent_p1.json" || exit 1 ;;
+          w1:p2|db) [ -f "$state/agent_p2.json" ] && cat "$state/agent_p2.json" || exit 1 ;;
+          w1:p3|lead|lead-v2) [ -f "$state/agent_p3.json" ] && cat "$state/agent_p3.json" || exit 1 ;;
+          *) exit 1 ;;
+        esac
+        ;;
+      start)
+        cp "$state/agent_p3_initial.json" "$state/agent_p3.json"
+        cp "$state/agents_with_p3.json" "$state/agents.json"
+        printf '{"result":{"ok":true}}\n'
+        ;;
+      rename)
+        cp "$state/agent_p3_renamed.json" "$state/agent_p3.json"
+        cp "$state/agents_renamed.json" "$state/agents.json"
+        printf '{"result":{"ok":true}}\n'
+        ;;
+      read)
+        case "$3" in
+          w1:p1|web) cat "$state/screen_p1.txt" ;;
+          w1:p2|db) cat "$state/screen_p2.txt" ;;
+          w1:p3|lead|lead-v2) cat "$state/screen_p3.txt" ;;
+          *) printf '› \n' ;;
+        esac
+        ;;
+      prompt)
+        pane="$3"
+        if [ "$pane" = "w1:p2" ] && [ -f "$state/lost_ack_p2.flag" ]; then
+          rm -f "$state/lost_ack_p2.flag"
+          printf 'truncated-non-json\n'
+          exit 0
+        fi
+        printf '%s\n' "$pane" >>"$state/deliveries.log"
+        printf '{"result":{"ok":true,"agent_status":"working"}}\n'
+        ;;
+      send-keys)
+        pane="$3"
+        key="$4"
+        printf '%s %s\n' "$pane" "$key" >>"$state/keys.log"
+        if [ "$pane" = "w1:p1" ] && [ -f "$state/after_keys_agent_p1.json" ]; then
+          cp "$state/after_keys_agent_p1.json" "$state/agent_p1.json"
+          rm -f "$state/after_keys_agent_p1.json"
+        fi
+        if [ "$pane" = "w1:p1" ] && [ -f "$state/after_keys_agents.json" ]; then
+          cp "$state/after_keys_agents.json" "$state/agents.json"
+          rm -f "$state/after_keys_agents.json"
+        fi
+        if [ "$pane" = "w1:p1" ] && [ -f "$state/after_keys_screen_p1.txt" ]; then
+          cp "$state/after_keys_screen_p1.txt" "$state/screen_p1.txt"
+          rm -f "$state/after_keys_screen_p1.txt"
+        fi
+        printf '{"result":{"ok":true}}\n'
+        ;;
+      *) exit 1 ;;
+    esac
+    ;;
+  *) exit 1 ;;
+esac
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            format!("{}:/usr/bin:/bin", mock_bin.display())
+        };
+
+        #[cfg(windows)]
+        let path_env = {
+            let script = mock_bin.join("herdr.cmd");
+            fs::write(
+                &script,
+                "@echo off\r\n\
+                 if \"%~1\"==\"--version\" (\r\n\
+                   echo herdr 0.9.5-mock\r\n\
+                   exit /b 0\r\n\
+                 )\r\n\
+                 if \"%~1\"==\"session\" (\r\n\
+                   type \"%MOCK_STATE%\\sessions.json\"\r\n\
+                   exit /b 0\r\n\
+                 )\r\n\
+                 if \"%~1\"==\"workspace\" (\r\n\
+                   echo {\"result\":{\"workspaces\":[{\"workspace_id\":\"ws1\",\"focused\":true}]}}\r\n\
+                   exit /b 0\r\n\
+                 )\r\n\
+                 if \"%~1\"==\"tab\" (\r\n\
+                   if \"%~2\"==\"create\" (\r\n\
+                     echo {\"result\":{\"tab\":{\"tab_id\":\"t3\",\"pane_count\":1},\"root_pane\":{\"pane_id\":\"w1:p3\"}}}\r\n\
+                     exit /b 0\r\n\
+                   )\r\n\
+                   if \"%~2\"==\"get\" (\r\n\
+                     echo {\"result\":{\"tab\":{\"tab_id\":\"t3\",\"pane_count\":1,\"panes\":[{\"pane_id\":\"w1:p3\"}]}}}\r\n\
+                     exit /b 0\r\n\
+                   )\r\n\
+                   if \"%~2\"==\"rename\" (\r\n\
+                     echo {\"result\":{\"ok\":true}}\r\n\
+                     exit /b 0\r\n\
+                   )\r\n\
+                   if \"%~2\"==\"close\" (\r\n\
+                     echo tab:%~3>>\"%MOCK_STATE%\\closes.log\"\r\n\
+                     if exist \"%MOCK_STATE%\\agents_after_close_p3.json\" (\r\n\
+                       copy /y \"%MOCK_STATE%\\agents_after_close_p3.json\" \"%MOCK_STATE%\\agents.json\" >nul\r\n\
+                       del /f /q \"%MOCK_STATE%\\agent_p3.json\" >nul 2>&1\r\n\
+                     )\r\n\
+                     echo {\"result\":{\"ok\":true}}\r\n\
+                     exit /b 0\r\n\
+                   )\r\n\
+                   exit /b 1\r\n\
+                 )\r\n\
+                 if \"%~1\"==\"pane\" (\r\n\
+                   if \"%~2\"==\"get\" (\r\n\
+                     echo {\"result\":{\"pane\":{\"pane_id\":\"%~3\",\"workspace_id\":\"ws1\"}}}\r\n\
+                     exit /b 0\r\n\
+                   )\r\n\
+                   if \"%~2\"==\"report-metadata\" (\r\n\
+                     echo {\"result\":{\"ok\":true}}\r\n\
+                     exit /b 0\r\n\
+                   )\r\n\
+                   if \"%~2\"==\"close\" (\r\n\
+                     echo pane:%~3>>\"%MOCK_STATE%\\closes.log\"\r\n\
+                     if \"%~3\"==\"w1:p3\" if exist \"%MOCK_STATE%\\agents_after_close_p3.json\" (\r\n\
+                       copy /y \"%MOCK_STATE%\\agents_after_close_p3.json\" \"%MOCK_STATE%\\agents.json\" >nul\r\n\
+                       del /f /q \"%MOCK_STATE%\\agent_p3.json\" >nul 2>&1\r\n\
+                     )\r\n\
+                     if \"%~3\"==\"w1:p1\" if exist \"%MOCK_STATE%\\agents_after_close_p1.json\" (\r\n\
+                       copy /y \"%MOCK_STATE%\\agents_after_close_p1.json\" \"%MOCK_STATE%\\agents.json\" >nul\r\n\
+                       del /f /q \"%MOCK_STATE%\\agent_p1.json\" >nul 2>&1\r\n\
+                     )\r\n\
+                     echo {\"result\":{\"ok\":true}}\r\n\
+                     exit /b 0\r\n\
+                   )\r\n\
+                   exit /b 1\r\n\
+                 )\r\n\
+                 if \"%~1\"==\"agent\" (\r\n\
+                   if \"%~2\"==\"list\" (\r\n\
+                     type \"%MOCK_STATE%\\agents.json\"\r\n\
+                     exit /b 0\r\n\
+                   )\r\n\
+                   if \"%~2\"==\"get\" (\r\n\
+                     if \"%~3\"==\"w1:p1\" if exist \"%MOCK_STATE%\\agent_p1.json\" (type \"%MOCK_STATE%\\agent_p1.json\" & exit /b 0)\r\n\
+                     if \"%~3\"==\"web\" if exist \"%MOCK_STATE%\\agent_p1.json\" (type \"%MOCK_STATE%\\agent_p1.json\" & exit /b 0)\r\n\
+                     if \"%~3\"==\"w1:p2\" if exist \"%MOCK_STATE%\\agent_p2.json\" (type \"%MOCK_STATE%\\agent_p2.json\" & exit /b 0)\r\n\
+                     if \"%~3\"==\"db\" if exist \"%MOCK_STATE%\\agent_p2.json\" (type \"%MOCK_STATE%\\agent_p2.json\" & exit /b 0)\r\n\
+                     if \"%~3\"==\"w1:p3\" if exist \"%MOCK_STATE%\\agent_p3.json\" (type \"%MOCK_STATE%\\agent_p3.json\" & exit /b 0)\r\n\
+                     if \"%~3\"==\"lead\" if exist \"%MOCK_STATE%\\agent_p3.json\" (type \"%MOCK_STATE%\\agent_p3.json\" & exit /b 0)\r\n\
+                     if \"%~3\"==\"lead-v2\" if exist \"%MOCK_STATE%\\agent_p3.json\" (type \"%MOCK_STATE%\\agent_p3.json\" & exit /b 0)\r\n\
+                     exit /b 1\r\n\
+                   )\r\n\
+                   if \"%~2\"==\"start\" (\r\n\
+                     copy /y \"%MOCK_STATE%\\agent_p3_initial.json\" \"%MOCK_STATE%\\agent_p3.json\" >nul\r\n\
+                     copy /y \"%MOCK_STATE%\\agents_with_p3.json\" \"%MOCK_STATE%\\agents.json\" >nul\r\n\
+                     echo {\"result\":{\"ok\":true}}\r\n\
+                     exit /b 0\r\n\
+                   )\r\n\
+                   if \"%~2\"==\"rename\" (\r\n\
+                     copy /y \"%MOCK_STATE%\\agent_p3_renamed.json\" \"%MOCK_STATE%\\agent_p3.json\" >nul\r\n\
+                     copy /y \"%MOCK_STATE%\\agents_renamed.json\" \"%MOCK_STATE%\\agents.json\" >nul\r\n\
+                     echo {\"result\":{\"ok\":true}}\r\n\
+                     exit /b 0\r\n\
+                   )\r\n\
+                   if \"%~2\"==\"read\" (\r\n\
+                     if \"%~3\"==\"w1:p1\" (type \"%MOCK_STATE%\\screen_p1.txt\" & exit /b 0)\r\n\
+                     if \"%~3\"==\"web\" (type \"%MOCK_STATE%\\screen_p1.txt\" & exit /b 0)\r\n\
+                     if \"%~3\"==\"w1:p2\" (type \"%MOCK_STATE%\\screen_p2.txt\" & exit /b 0)\r\n\
+                     if \"%~3\"==\"db\" (type \"%MOCK_STATE%\\screen_p2.txt\" & exit /b 0)\r\n\
+                     if \"%~3\"==\"w1:p3\" (type \"%MOCK_STATE%\\screen_p3.txt\" & exit /b 0)\r\n\
+                     if \"%~3\"==\"lead\" (type \"%MOCK_STATE%\\screen_p3.txt\" & exit /b 0)\r\n\
+                     if \"%~3\"==\"lead-v2\" (type \"%MOCK_STATE%\\screen_p3.txt\" & exit /b 0)\r\n\
+                     exit /b 1\r\n\
+                   )\r\n\
+                   if \"%~2\"==\"prompt\" (\r\n\
+                     if \"%~3\"==\"w1:p2\" if exist \"%MOCK_STATE%\\lost_ack_p2.flag\" (\r\n\
+                       del /f /q \"%MOCK_STATE%\\lost_ack_p2.flag\" >nul 2>&1\r\n\
+                       echo truncated-non-json\r\n\
+                       exit /b 0\r\n\
+                     )\r\n\
+                     echo %~3>>\"%MOCK_STATE%\\deliveries.log\"\r\n\
+                     echo {\"result\":{\"ok\":true,\"agent_status\":\"working\"}}\r\n\
+                     exit /b 0\r\n\
+                   )\r\n\
+                   if \"%~2\"==\"send-keys\" (\r\n\
+                     echo %~3 %~4>>\"%MOCK_STATE%\\keys.log\"\r\n\
+                     if \"%~3\"==\"w1:p1\" if exist \"%MOCK_STATE%\\after_keys_agent_p1.json\" (\r\n\
+                       copy /y \"%MOCK_STATE%\\after_keys_agent_p1.json\" \"%MOCK_STATE%\\agent_p1.json\" >nul\r\n\
+                       del /f /q \"%MOCK_STATE%\\after_keys_agent_p1.json\" >nul 2>&1\r\n\
+                     )\r\n\
+                     if \"%~3\"==\"w1:p1\" if exist \"%MOCK_STATE%\\after_keys_agents.json\" (\r\n\
+                       copy /y \"%MOCK_STATE%\\after_keys_agents.json\" \"%MOCK_STATE%\\agents.json\" >nul\r\n\
+                       del /f /q \"%MOCK_STATE%\\after_keys_agents.json\" >nul 2>&1\r\n\
+                     )\r\n\
+                     if \"%~3\"==\"w1:p1\" if exist \"%MOCK_STATE%\\after_keys_screen_p1.txt\" (\r\n\
+                       copy /y \"%MOCK_STATE%\\after_keys_screen_p1.txt\" \"%MOCK_STATE%\\screen_p1.txt\" >nul\r\n\
+                       del /f /q \"%MOCK_STATE%\\after_keys_screen_p1.txt\" >nul 2>&1\r\n\
+                     )\r\n\
+                     echo {\"result\":{\"ok\":true}}\r\n\
+                     exit /b 0\r\n\
+                   )\r\n\
+                   exit /b 1\r\n\
+                 )\r\n\
+                 exit /b 1\r\n",
+            )
+            .unwrap();
+            format!(
+                "{};{}",
+                mock_bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            )
+        };
+
+        let mock_state_str = mock_state.to_string_lossy().into_owned();
+        let host_env = [
+            ("PATH", path_env.as_str()),
+            ("MOCK_STATE", mock_state_str.as_str()),
+        ];
+
+        let (ok_daemon, daemon_doc) = sb.run_json(&["daemon", "start", "--json"], &host_env);
+        assert!(ok_daemon, "daemon start failed: {daemon_doc}");
+
+        fs::write(
+            sb.state_dir.join("test_auth_policy.json"),
+            serde_json::to_vec(&json!({ "mode": "approve" })).unwrap(),
+        )
+        .unwrap();
+
+        // 1. list_agents (`manage who`)
+        let (ok_who, who) = sb.run_json(&["manage", "who", "--json"], &host_env);
+        assert!(ok_who, "1. manage who failed: {who}");
+        assert!(
+            who["data"]["sessions"]
+                .as_array()
+                .is_some_and(|s| !s.is_empty()),
+            "manage who must return live sessions: {who}"
+        );
+
+        // On native Windows, also verify the bundled `scripts/patmat.cmd` launcher executes `manage who`!
+        #[cfg(windows)]
+        {
+            let cmd_launcher = sb._tmp.path().join("patmat.cmd");
+            fs::copy(repo_root().join("scripts/patmat.cmd"), &cmd_launcher).unwrap();
+            let bin_str = patmat_bin().to_string_lossy().into_owned();
+            let mut cmd_proc = Command::new("cmd.exe");
+            cmd_proc
+                .args([
+                    "/C",
+                    cmd_launcher.to_str().unwrap(),
+                    "manage",
+                    "who",
+                    "--json",
+                ])
+                .env("PATMAT_BIN", &bin_str)
+                .env("HOME", &sb.home)
+                .env("USERPROFILE", &sb.home)
+                .env("PATMAT_TEST_MODE", "1")
+                .env("PATMAT_CONFIG_DIR", &sb.config_dir)
+                .env("PATMAT_STATE_DIR", &sb.state_dir)
+                .env("PATMAT_INSTALL_STATE_DIR", &sb.state_dir)
+                .env("PATMAT_RUNTIME_DIR", &sb.runtime_dir)
+                .env("PATMAT_SOCKET", &sb.socket_path)
+                .env("PATMAT_SERVICE_DIR", &sb.service_dir)
+                .env("PATH", &path_env)
+                .env("MOCK_STATE", &mock_state_str);
+            let cmd_out = cmd_proc.output().expect("run patmat.cmd manage who");
+            assert!(
+                cmd_out.status.success(),
+                "patmat.cmd manage who failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&cmd_out.stdout),
+                String::from_utf8_lossy(&cmd_out.stderr)
+            );
+            let cmd_val: Value = serde_json::from_slice(&cmd_out.stdout).unwrap();
+            assert_eq!(cmd_val["ok"], true);
+        }
+
+        // 2. start_agent (`manage start`)
+        let (ok_start, started) = sb.run_json(
+            &[
+                "manage",
+                "start",
+                "--host",
+                "herdr",
+                "--session",
+                "win13",
+                "--cwd",
+                &work_cwd_str,
+                "claude",
+                "--full-name",
+                "lead",
+                "--no-prompt",
+                "--json",
+            ],
+            &host_env,
+        );
+        assert!(ok_start, "2. manage start failed: {started}");
+        assert_eq!(started["data"]["pane_id"], "w1:p3");
+        let lead_inst_id = started["data"]["instance_id"].as_str().unwrap().to_string();
+
+        // 3. rename_agent (`manage rename`) — name changes while instance_id stays identical!
+        let (ok_rename, renamed) = sb.run_json(
+            &[
+                "manage",
+                "rename",
+                "herdr/win13/lead@w1:p3",
+                "lead-v2",
+                "--json",
+            ],
+            &host_env,
+        );
+        assert!(ok_rename, "3. manage rename failed: {renamed}");
+        assert_eq!(renamed["data"]["instance_id"], lead_inst_id);
+        assert_eq!(renamed["data"]["full_name"], "lead-v2");
+
+        // 4. send_message (`manage send`)
+        let (ok_send, sent) = sb.run_json_with_stdin(
+            &[
+                "manage",
+                "send",
+                "herdr/win13/web@w1:p1",
+                "-s",
+                "win13 send",
+                "--json",
+            ],
+            &host_env,
+            Some("Audit health endpoint"),
+        );
+        assert!(ok_send, "4. manage send failed: {sent}");
+        assert!(sent["data"]["operation_id"].as_str().is_some());
+
+        // 5. ask_agent (`manage ask`) + real peer `patmat reply`
+        let (ok_ask, asked) = sb.run_json_with_stdin(
+            &[
+                "manage",
+                "ask",
+                "herdr/win13/db@w1:p2",
+                "-s",
+                "win13 ask",
+                "--json",
+            ],
+            &host_env,
+            Some("Verify migrations"),
+        );
+        assert!(ok_ask, "5. manage ask failed: {asked}");
+        let ask_id = asked["data"]["id"].as_str().unwrap().to_string();
+
+        let p2_env = [
+            ("PATH", path_env.as_str()),
+            ("MOCK_STATE", mock_state_str.as_str()),
+            ("HERDR_ENV", "1"),
+            ("HERDR_PANE_ID", "w1:p2"),
+        ];
+        let (ok_rep, rep_doc) = sb.run_json_with_stdin(
+            &["reply", &ask_id, "--json"],
+            &p2_env,
+            Some("migrations verified"),
+        );
+        assert!(ok_rep, "5b. peer reply failed: {rep_doc}");
+
+        // 6. get_result (`manage result`)
+        let (ok_res, res_doc) = sb.run_json(&["manage", "result", &ask_id, "--json"], &host_env);
+        assert!(ok_res, "6. manage result failed: {res_doc}");
+        assert_eq!(res_doc["data"]["answer"], "answered");
+        assert_eq!(res_doc["data"]["reply"]["body"], "migrations verified");
+
+        // 7. list_tasks (`manage tasks`)
+        let (ok_tasks, tasks_doc) = sb.run_json(&["manage", "tasks", "--json"], &host_env);
+        assert!(ok_tasks, "7. manage tasks failed: {tasks_doc}");
+        assert!(
+            tasks_doc["data"]["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["id"] == ask_id),
+            "manage tasks must include {ask_id}: {tasks_doc}"
+        );
+
+        // 8. peek_agent (`manage peek`) on recognized blocking approval dialog -> gets prompt_id
+        let p1_blocked = make_agent("w1:p1", "web", "blocked", 2, "t1", "sess-web");
+        let p1_working = make_agent("w1:p1", "web", "working", 3, "t1", "sess-web");
+        let p1_idle_after = make_agent("w1:p1", "web", "idle", 4, "t1", "sess-web");
+        write_json_file(
+            "agent_p1.json",
+            &json!({ "result": { "agent": p1_blocked } }),
+        );
+        write_json_file(
+            "agents.json",
+            &json!({ "result": { "agents": [p1_blocked, p2_idle, p3_lead_v2] } }),
+        );
+        fs::write(
+            mock_state.join("screen_p1.txt"),
+            "Do you want to run `cargo test`?\n› 1. Allow once\n  2. Deny\nEnter to select · Esc to cancel\n",
+        )
+        .unwrap();
+        let (ok_peek, peek_doc) = sb.run_json(
+            &[
+                "manage",
+                "peek",
+                "herdr/win13/web@w1:p1",
+                "--lines",
+                "20",
+                "--json",
+            ],
+            &host_env,
+        );
+        assert!(ok_peek, "8. manage peek failed: {peek_doc}");
+        let prompt_id = peek_doc["data"]["blocking"]["prompt_id"]
+            .as_str()
+            .expect("manage peek must issue one-shot prompt_id")
+            .to_string();
+
+        // 9. answer_dialog (`manage answer`) consumes prompt_id ONCE and unblocks!
+        write_json_file(
+            "after_keys_agent_p1.json",
+            &json!({ "result": { "agent": p1_working } }),
+        );
+        write_json_file(
+            "after_keys_agents.json",
+            &json!({ "result": { "agents": [p1_working, p2_idle, p3_lead_v2] } }),
+        );
+        fs::write(
+            mock_state.join("after_keys_screen_p1.txt"),
+            "Approved and continuing...\n",
+        )
+        .unwrap();
+        let (ok_ans, ans_doc) = sb.run_json(
+            &[
+                "manage",
+                "answer",
+                "herdr/win13/web@w1:p1",
+                "--prompt-id",
+                &prompt_id,
+                "--choice",
+                "1",
+                "--json",
+            ],
+            &host_env,
+        );
+        assert!(ok_ans, "9. manage answer failed: {ans_doc}");
+        assert_eq!(ans_doc["data"]["status"], "unblocked");
+        // Replay MUST fail with operation_conflict!
+        let (ok_ans_rep, ans_rep_doc) = sb.run_json(
+            &[
+                "manage",
+                "answer",
+                "herdr/win13/web@w1:p1",
+                "--prompt-id",
+                &prompt_id,
+                "--choice",
+                "1",
+                "--json",
+            ],
+            &host_env,
+        );
+        assert!(!ok_ans_rep);
+        assert_eq!(ans_rep_doc["error"]["code"], "operation_conflict");
+
+        // 10. cancel_task (`manage cancel`) — positive on queued item + negative on answered item!
+        let delivs_before_q = fs::read_to_string(mock_state.join("deliveries.log"))
+            .unwrap_or_default()
+            .lines()
+            .count();
+        let (ok_qask, qask_doc) = sb.run_json_with_stdin(
+            &[
+                "manage",
+                "ask",
+                "herdr/win13/web@w1:p1",
+                "-s",
+                "queued cancel",
+                "--json",
+            ],
+            &host_env,
+            Some("Cancel before delivery"),
+        );
+        assert!(ok_qask, "10a. queued ask failed: {qask_doc}");
+        assert_eq!(qask_doc["data"]["delivery"], "queued");
+        let queued_id = qask_doc["data"]["id"].as_str().unwrap().to_string();
+
+        let (ok_can, can_doc) = sb.run_json(&["manage", "cancel", &queued_id, "--json"], &host_env);
+        assert!(ok_can, "10b. manage cancel queued failed: {can_doc}");
+        let delivs_after_q = fs::read_to_string(mock_state.join("deliveries.log"))
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(
+            delivs_after_q, delivs_before_q,
+            "cancelled queued item must never be delivered"
+        );
+        let (ok_can_neg, can_neg_doc) =
+            sb.run_json(&["manage", "cancel", &ask_id, "--json"], &host_env);
+        assert!(!ok_can_neg);
+        assert_eq!(can_neg_doc["error"]["code"], "cannot_cancel");
+
+        // 11. interrupt_agent (`manage interrupt`) on working w1:p1 -> transitions cleanly to idle!
+        write_json_file(
+            "after_keys_agent_p1.json",
+            &json!({ "result": { "agent": p1_idle_after } }),
+        );
+        write_json_file(
+            "after_keys_agents.json",
+            &json!({ "result": { "agents": [p1_idle_after, p2_idle, p3_lead_v2] } }),
+        );
+        fs::write(
+            mock_state.join("after_keys_screen_p1.txt"),
+            "\x1b[1m›\x1b[0m \x1b[2mAsk to do anything\x1b[0m\n",
+        )
+        .unwrap();
+        let (ok_int, int_doc) = sb.run_json(
+            &["manage", "interrupt", "herdr/win13/web@w1:p1", "--json"],
+            &host_env,
+        );
+        assert!(ok_int, "11. manage interrupt failed: {int_doc}");
+        assert_eq!(int_doc["data"]["stop_status"], "interrupted");
+
+        // 12. resolve_delivery (`manage resolve-delivery`) on a genuine `delivery_unknown` item!
+        fs::write(mock_state.join("lost_ack_p2.flag"), "1").unwrap();
+        let (_ok_unk, unk_doc) = sb.run_json_with_stdin(
+            &[
+                "manage",
+                "send",
+                "herdr/win13/db@w1:p2",
+                "-s",
+                "win13 lost ack",
+                "--json",
+            ],
+            &host_env,
+            Some("Simulate lost ack"),
+        );
+        let unk_id = unk_doc["data"]["id"]
+            .as_str()
+            .or_else(|| unk_doc["error"]["request_id"].as_str())
+            .expect("delivery_unknown must return request_id")
+            .to_string();
+        let (ok_resv, resv_doc) = sb.run_json(
+            &[
+                "manage",
+                "resolve-delivery",
+                &unk_id,
+                "--action",
+                "abandon",
+                "--note",
+                "verified in M6 13-op roundtrip",
+                "--json",
+            ],
+            &host_env,
+        );
+        assert!(ok_resv, "12. manage resolve-delivery failed: {resv_doc}");
+
+        // 13. close_agent (`manage close`): busy refusal -> confirm_snapshot_id -> forced close,
+        //     plus direct idle close on w1:p1!
+        let p3_working = make_agent("w1:p3", "lead-v2", "working", 3, "t3", "sess-lead");
+        write_json_file(
+            "agent_p3.json",
+            &json!({ "result": { "agent": p3_working } }),
+        );
+        write_json_file(
+            "agents.json",
+            &json!({ "result": { "agents": [p1_idle_after, p2_idle, p3_working] } }),
+        );
+        write_json_file(
+            "agents_after_close_p3.json",
+            &json!({ "result": { "agents": [p1_idle_after, p2_idle] } }),
+        );
+        write_json_file(
+            "agents_after_close_p1.json",
+            &json!({ "result": { "agents": [p2_idle] } }),
+        );
+
+        let (ok_c_ref, c_ref_doc) = sb.run_json(
+            &["manage", "close", "herdr/win13/lead-v2@w1:p3", "--json"],
+            &host_env,
+        );
+        assert!(!ok_c_ref, "busy close without --force must refuse");
+        assert_eq!(c_ref_doc["error"]["code"], "operation_conflict");
+        let snap_id = c_ref_doc["data"]["confirm_snapshot_id"]
+            .as_str()
+            .expect("busy close refusal must emit confirm_snapshot_id")
+            .to_string();
+
+        let (ok_c_force, c_force_doc) = sb.run_json(
+            &[
+                "manage",
+                "close",
+                "herdr/win13/lead-v2@w1:p3",
+                "--force",
+                "--confirm-snapshot",
+                &snap_id,
+                "--json",
+            ],
+            &host_env,
+        );
+        assert!(ok_c_force, "13a. forced close failed: {c_force_doc}");
+
+        let (ok_c_idle, c_idle_doc) = sb.run_json(
+            &["manage", "close", "herdr/win13/web@w1:p1", "--json"],
+            &host_env,
+        );
+        assert!(ok_c_idle, "13b. direct idle close failed: {c_idle_doc}");
     }
 
     /// Install a zero-dependency cross-platform mock `herdr` (`herdr.cmd` on Windows, POSIX `herdr`

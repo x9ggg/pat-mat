@@ -35,8 +35,9 @@ pub mod windows_file_identity;
 pub mod worktree;
 
 pub use answer::{
-    ALLOWED_DIALOG_KEY_NAMES, AnswerStatus, DialogAnalysis, ParsedAnswerableDialog,
-    analyze_blocking_dialog, normalize_structured_choice, validate_dialog_keys,
+    ALLOWED_DIALOG_KEY_NAMES, AnswerStatus, DialogAnalysis, ParsedAnswerableDialog, PromptAction,
+    PromptTextConstraint, RESTRICTED_TEXT_MAX_BYTES_DEFAULT, analyze_blocking_dialog,
+    normalize_restricted_prompt_text, normalize_structured_choice, validate_dialog_keys,
 };
 pub use close::{
     AffectedTaskOutcomeKind, CloseImpactReason, CloseItemOutcomeKind, CloseStatus,

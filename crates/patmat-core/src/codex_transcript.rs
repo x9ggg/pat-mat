@@ -13,6 +13,8 @@
 //! - Never fabricates answers when unmatchable or empty; truthfully classifies `FinalAnswer`,
 //!   `Clarification`, `NoOutput`, `Interrupted`, `Failed`, `InProgress`, or `Unmatched`.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -333,6 +335,11 @@ pub fn match_codex_turn_from_bytes(
     let mut task_complete_duration_ms: Option<i64> = None;
     let mut turn_interrupted = false;
     let mut turn_failed_detail: Option<String> = None;
+    let mut streaming_in_progress = false;
+    let mut saw_incomplete_output = false;
+    let mut incomplete_texts: Vec<String> = Vec::new();
+    let mut unknown_status_drift = false;
+    let mut nested_tasks = NestedTaskTracker::default();
 
     let mut rel_offset = 0usize;
     let total_len = slice.len();
@@ -386,15 +393,18 @@ pub fn match_codex_turn_from_bytes(
                 let ev_type = payload.get("type").and_then(Value::as_str).unwrap_or("");
                 match ev_type {
                     "task_started" => {
-                        let tid = payload
-                            .get("turn_id")
-                            .and_then(Value::as_str)
-                            .map(str::to_string);
+                        let tid = non_empty_str(payload.get("turn_id")).map(str::to_string);
                         if matched {
                             // A NEW task_started with a different turn_id means our matched turn
                             // ended before this next turn began! Stop scanning so Turn N+1 text
                             // NEVER leaks into Turn N.
-                            if tid.is_some() && tid != matched_turn_id {
+                            if tid.is_some()
+                                && (matched_turn_id.is_none()
+                                    || !turn_ids_compatible(
+                                        matched_turn_id.as_deref(),
+                                        tid.as_deref(),
+                                    ))
+                            {
                                 break;
                             }
                         } else {
@@ -410,7 +420,9 @@ pub fn match_codex_turn_from_bytes(
                         if !matched {
                             if msg.contains(input_marker) {
                                 matched = true;
-                                matched_turn_id = current_task_turn_id.clone();
+                                matched_turn_id = current_task_turn_id.clone().or_else(|| {
+                                    non_empty_str(payload.get("turn_id")).map(str::to_string)
+                                });
                                 matched_user_offset = abs_line_start;
                                 matched_end_offset = abs_line_end;
                             }
@@ -437,17 +449,10 @@ pub fn match_codex_turn_from_bytes(
                     }
                     "task_complete" => {
                         if matched {
-                            let tid = payload
-                                .get("turn_id")
-                                .and_then(Value::as_str)
-                                .map(str::to_string);
+                            let tid = non_empty_str(payload.get("turn_id")).map(str::to_string);
                             // Ignore completion of an unrelated turn_id if both are known.
-                            if let (Some(m_tid), Some(ev_tid)) =
-                                (matched_turn_id.as_deref(), tid.as_deref())
-                            {
-                                if m_tid != ev_tid {
-                                    continue;
-                                }
+                            if !turn_ids_compatible(matched_turn_id.as_deref(), tid.as_deref()) {
+                                continue;
                             }
                             if matched_turn_id.is_none() {
                                 matched_turn_id = tid;
@@ -467,6 +472,10 @@ pub fn match_codex_turn_from_bytes(
                     }
                     "turn_aborted" | "task_aborted" | "interrupted" => {
                         if matched {
+                            let tid = non_empty_str(payload.get("turn_id")).map(str::to_string);
+                            if !turn_ids_compatible(matched_turn_id.as_deref(), tid.as_deref()) {
+                                continue;
+                            }
                             turn_interrupted = true;
                             matched_end_offset = abs_line_end;
                             break;
@@ -475,6 +484,10 @@ pub fn match_codex_turn_from_bytes(
                         }
                     }
                     "task_failed" | "turn_failed" | "error" if matched => {
+                        let tid = non_empty_str(payload.get("turn_id")).map(str::to_string);
+                        if !turn_ids_compatible(matched_turn_id.as_deref(), tid.as_deref()) {
+                            continue;
+                        }
                         let fatal = ev_type != "error"
                             || payload
                                 .get("will_retry")
@@ -493,6 +506,16 @@ pub fn match_codex_turn_from_bytes(
                             break;
                         }
                     }
+                    other
+                        if matched
+                            && nested_tasks.handle_event_msg(
+                                other,
+                                payload,
+                                matched_turn_id.as_deref(),
+                            ) =>
+                    {
+                        matched_end_offset = abs_line_end;
+                    }
                     _ => {}
                 }
             }
@@ -506,7 +529,9 @@ pub fn match_codex_turn_from_bytes(
                             if !matched {
                                 if text.contains(input_marker) {
                                     matched = true;
-                                    matched_turn_id = current_task_turn_id.clone();
+                                    matched_turn_id = current_task_turn_id.clone().or_else(|| {
+                                        non_empty_str(payload.get("turn_id")).map(str::to_string)
+                                    });
                                     matched_user_offset = abs_line_start;
                                     matched_end_offset = abs_line_end;
                                 }
@@ -517,32 +542,104 @@ pub fn match_codex_turn_from_bytes(
                         }
                         "assistant" if matched => {
                             let phase = payload.get("phase").and_then(Value::as_str);
-                            let status = payload.get("status").and_then(Value::as_str);
+                            let status = parse_assistant_status(payload);
                             let text = extract_message_content_text(payload, "output_text");
                             if phase == Some("commentary") {
                                 // Commentary narration is NEVER treated as final output.
                                 continue;
                             }
+                            match status {
+                                AssistantStatus::InProgress => {
+                                    // P5 / P-C1: Streaming / in-progress output invalidates prior
+                                    // candidates and must NEVER be accepted as final.
+                                    streaming_in_progress = true;
+                                    turn_final_answer = None;
+                                    turn_unphased_assistant = None;
+                                    matched_end_offset = abs_line_end;
+                                    continue;
+                                }
+                                AssistantStatus::Incomplete => {
+                                    // P5 / P-C1: Truncated / incomplete assistant output
+                                    // invalidates prior candidates and must NEVER be accepted as a
+                                    // credible final answer (nor via `last_agent_message` fallback).
+                                    saw_incomplete_output = true;
+                                    turn_final_answer = None;
+                                    turn_unphased_assistant = None;
+                                    let trimmed = text.trim();
+                                    if !trimmed.is_empty() {
+                                        incomplete_texts.push(trimmed.to_string());
+                                    }
+                                    matched_end_offset = abs_line_end;
+                                    continue;
+                                }
+                                AssistantStatus::UnknownOrInvalid => {
+                                    // Unknown string status OR non-string status type drift ->
+                                    // invalidate prior candidates and fail closed unless superseded
+                                    // by a later non-empty `phase=final_answer` + `status="completed"`.
+                                    unknown_status_drift = true;
+                                    turn_final_answer = None;
+                                    turn_unphased_assistant = None;
+                                    matched_end_offset = abs_line_end;
+                                    continue;
+                                }
+                                AssistantStatus::Completed | AssistantStatus::Missing => {}
+                            }
                             if !text.trim().is_empty() {
                                 saw_any_assistant_item_in_turn = true;
                                 matched_end_offset = abs_line_end;
                                 if phase == Some("final_answer") {
-                                    turn_final_answer = Some(text);
-                                    if status == Some("completed") {
-                                        // Strong final-answer signal (still allow scanning up to
-                                        // `task_complete` for `duration_ms` / `turn_id`!).
+                                    if status == AssistantStatus::Completed {
+                                        turn_final_answer = Some(text);
+                                        streaming_in_progress = false;
+                                        saw_incomplete_output = false;
+                                        unknown_status_drift = false;
+                                    } else if !streaming_in_progress
+                                        && !saw_incomplete_output
+                                        && !unknown_status_drift
+                                    {
+                                        // Legacy format compatibility (missing `status` field):
+                                        // accepted ONLY when no prior blocking status occurred.
+                                        turn_final_answer = Some(text);
                                     }
-                                } else {
+                                } else if !streaming_in_progress
+                                    && !saw_incomplete_output
+                                    && !unknown_status_drift
+                                {
                                     turn_unphased_assistant = Some(text);
                                 }
                             }
                         }
                         _ => {}
                     }
+                } else if matched && item_type == "function_call" {
+                    let ev_tid = non_empty_str(payload.get("turn_id"));
+                    if !turn_ids_compatible(matched_turn_id.as_deref(), ev_tid) {
+                        continue;
+                    }
+                    let fn_name = payload.get("name").and_then(Value::as_str).unwrap_or("");
+                    if matches!(
+                        fn_name,
+                        "spawn_agent" | "wait_agent" | "subagent" | "collab_agent_spawn"
+                    ) {
+                        let call_id = non_empty_str(payload.get("call_id"));
+                        nested_tasks
+                            .function_call
+                            .start(call_id, ev_tid.or(matched_turn_id.as_deref()));
+                        matched_end_offset = abs_line_end;
+                    }
+                } else if matched && item_type == "function_call_output" {
+                    let ev_tid = non_empty_str(payload.get("turn_id"));
+                    if !turn_ids_compatible(matched_turn_id.as_deref(), ev_tid) {
+                        continue;
+                    }
+                    if let Some(call_id) = non_empty_str(payload.get("call_id")) {
+                        nested_tasks.function_call.end(Some(call_id), ev_tid);
+                        matched_end_offset = abs_line_end;
+                    }
                 }
                 // Deliberately ignore: custom_tool_call, custom_tool_call_output,
-                // function_call, function_call_output, reasoning, local_shell_call,
-                // web_search_call, agent_message (nested/subagent calls).
+                // non-subagent function_call/output, reasoning, local_shell_call,
+                // web_search_call, agent_message.
             }
             _ => {}
         }
@@ -596,45 +693,46 @@ pub fn match_codex_turn_from_bytes(
         };
     }
 
-    // If neither `task_complete` nor a finalized `phase=final_answer` has arrived yet,
-    // the turn is still in progress (never treat commentary or partial writes as final!).
+    // P5 / FIX-05: Wait until a reliable turn-end event (`task_complete`) arrives; NEVER commit
+    // early on `response_item(phase=final_answer)` alone before the turn finishes!
     if !turn_completed {
-        if let Some(final_text) = turn_final_answer.filter(|s| !s.trim().is_empty()) {
-            // If there is a partial trailing JSON line being written right now, wait for it to finish.
-            if saw_partial_trailing_line {
-                return CodexMatchOutcome::InProgress {
-                    turn_id: matched_turn_id,
-                    matched_user_offset,
-                };
-            }
-            let kind = classify_codex_output_kind(&final_text);
-            return CodexMatchOutcome::Matched {
-                kind,
-                body: Some(final_text),
-                evidence: CodexMatchEvidence {
-                    session_id: meta.session_id,
-                    turn_id: matched_turn_id,
-                    baseline_offset,
-                    matched_user_offset,
-                    end_offset: matched_end_offset,
-                    duration_ms: None,
-                    match_kind: "response_item_final_answer".to_string(),
-                    source: "codex_rollout_jsonl".to_string(),
-                },
-            };
-        }
         return CodexMatchOutcome::InProgress {
             turn_id: matched_turn_id,
             matched_user_offset,
         };
     }
 
+    if saw_partial_trailing_line || streaming_in_progress || nested_tasks.has_pending() {
+        return CodexMatchOutcome::InProgress {
+            turn_id: matched_turn_id,
+            matched_user_offset,
+        };
+    }
+
+    if saw_incomplete_output {
+        return CodexMatchOutcome::Unmatched {
+            reason: "incomplete_assistant_output",
+        };
+    }
+
+    if unknown_status_drift {
+        return CodexMatchOutcome::Unmatched {
+            reason: "unknown_assistant_status_format",
+        };
+    }
+
+    let is_rejected_incomplete = |cand: &str| -> bool {
+        let t = cand.trim();
+        !t.is_empty() && incomplete_texts.iter().any(|inc| inc == t)
+    };
+
     // Turn completed (`task_complete` seen)!
     // Priority:
     //   1. `response_item` with `phase == "final_answer"` in this turn
-    //   2. `task_complete.last_agent_message` (ONLY if not a stale carry-over from before `baseline_offset`!)
+    //   2. `task_complete.last_agent_message` (ONLY if not a stale carry-over from before
+    //      `baseline_offset` AND not matching a rejected `incomplete` emission!)
     //   3. unphased `response_item` (`role == "assistant"`) in this turn
-    //   4. `event_msg` `agent_message` in this turn
+    //   4. `event_msg` `agent_message` in this turn (never matching a rejected `incomplete` emission)
     let candidate_text = turn_final_answer
         .filter(|s| !s.trim().is_empty())
         .or_else(|| {
@@ -642,6 +740,9 @@ pub fn match_codex_turn_from_bytes(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())?;
+            if is_rejected_incomplete(tc) {
+                return None;
+            }
             if !saw_any_assistant_item_in_turn {
                 if let Some(ref prior) = prior_last_assistant {
                     if prior.trim() == tc {
@@ -654,7 +755,9 @@ pub fn match_codex_turn_from_bytes(
             task_complete_last_msg.clone()
         })
         .or_else(|| turn_unphased_assistant.filter(|s| !s.trim().is_empty()))
-        .or_else(|| turn_event_agent_msg.filter(|s| !s.trim().is_empty()));
+        .or_else(|| {
+            turn_event_agent_msg.filter(|s| !s.trim().is_empty() && !is_rejected_incomplete(s))
+        });
 
     match candidate_text {
         Some(text) => {
@@ -688,6 +791,169 @@ pub fn match_codex_turn_from_bytes(
                 source: "codex_rollout_jsonl".to_string(),
             },
         },
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AssistantStatus {
+    Missing,
+    Completed,
+    InProgress,
+    Incomplete,
+    UnknownOrInvalid,
+}
+
+fn parse_assistant_status(payload: &Value) -> AssistantStatus {
+    match payload.get("status") {
+        None => AssistantStatus::Missing,
+        Some(Value::String(s)) => match s.as_str() {
+            "completed" => AssistantStatus::Completed,
+            "in_progress" => AssistantStatus::InProgress,
+            "incomplete" => AssistantStatus::Incomplete,
+            _ => AssistantStatus::UnknownOrInvalid,
+        },
+        Some(_) => AssistantStatus::UnknownOrInvalid,
+    }
+}
+
+fn non_empty_str(val: Option<&Value>) -> Option<&str> {
+    val.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn turn_ids_compatible(expected: Option<&str>, actual: Option<&str>) -> bool {
+    match (expected, actual) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+fn extract_first_id<'a>(payload: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    for key in keys {
+        if let Some(id) = non_empty_str(payload.get(*key)) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+struct PendingFamily {
+    keyed: HashMap<String, Option<String>>,
+    unkeyed: Vec<Option<String>>,
+}
+
+impl PendingFamily {
+    fn start(&mut self, id: Option<&str>, turn_id: Option<&str>) {
+        let tid = turn_id.map(str::to_string);
+        match id {
+            Some(key) => match self.keyed.get_mut(key) {
+                Some(existing_tid) => {
+                    if existing_tid.is_none() {
+                        *existing_tid = tid;
+                    }
+                }
+                None => {
+                    self.keyed.insert(key.to_string(), tid);
+                }
+            },
+            None => {
+                self.unkeyed.push(tid);
+            }
+        }
+    }
+
+    fn end(&mut self, id: Option<&str>, turn_id: Option<&str>) {
+        match id {
+            Some(key) => {
+                let can_remove = self
+                    .keyed
+                    .get(key)
+                    .map(|start_tid| turn_ids_compatible(start_tid.as_deref(), turn_id))
+                    .unwrap_or(false);
+                if can_remove {
+                    self.keyed.remove(key);
+                }
+            }
+            None => {
+                if let Some(pos) = self
+                    .unkeyed
+                    .iter()
+                    .position(|start_tid| turn_ids_compatible(start_tid.as_deref(), turn_id))
+                {
+                    self.unkeyed.remove(pos);
+                }
+            }
+        }
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.keyed.is_empty() || !self.unkeyed.is_empty()
+    }
+}
+
+#[derive(Default)]
+struct NestedTaskTracker {
+    subagent: PendingFamily,
+    nested_task: PendingFamily,
+    collab_agent_spawn: PendingFamily,
+    agent_spawn: PendingFamily,
+    collab_agent_wait: PendingFamily,
+    function_call: PendingFamily,
+}
+
+impl NestedTaskTracker {
+    fn handle_event_msg(
+        &mut self,
+        ev_type: &str,
+        payload: &Value,
+        matched_turn_id: Option<&str>,
+    ) -> bool {
+        const SUBAGENT_ID_KEYS: &[&str] = &["subagent_id", "agent_id", "task_id", "call_id", "id"];
+        const NESTED_TASK_ID_KEYS: &[&str] =
+            &["task_id", "subagent_id", "agent_id", "call_id", "id"];
+        const SPAWN_ID_KEYS: &[&str] = &["call_id", "agent_id", "subagent_id", "task_id", "id"];
+        const WAIT_ID_KEYS: &[&str] = &["call_id", "task_id", "agent_id", "subagent_id", "id"];
+
+        let (family, is_start, id_keys): (&mut PendingFamily, bool, &[&str]) = match ev_type {
+            "subagent_started" => (&mut self.subagent, true, SUBAGENT_ID_KEYS),
+            "subagent_completed" | "subagent_failed" => {
+                (&mut self.subagent, false, SUBAGENT_ID_KEYS)
+            }
+            "nested_task_started" => (&mut self.nested_task, true, NESTED_TASK_ID_KEYS),
+            "nested_task_completed" | "nested_task_failed" => {
+                (&mut self.nested_task, false, NESTED_TASK_ID_KEYS)
+            }
+            "collab_agent_spawn_begin" => (&mut self.collab_agent_spawn, true, SPAWN_ID_KEYS),
+            "collab_agent_spawn_end" => (&mut self.collab_agent_spawn, false, SPAWN_ID_KEYS),
+            "agent_spawn_begin" => (&mut self.agent_spawn, true, SPAWN_ID_KEYS),
+            "agent_spawn_end" => (&mut self.agent_spawn, false, SPAWN_ID_KEYS),
+            "collab_agent_wait_begin" => (&mut self.collab_agent_wait, true, WAIT_ID_KEYS),
+            "collab_agent_wait_end" => (&mut self.collab_agent_wait, false, WAIT_ID_KEYS),
+            _ => return false,
+        };
+
+        let ev_tid = non_empty_str(payload.get("turn_id"));
+        if !turn_ids_compatible(matched_turn_id, ev_tid) {
+            return false;
+        }
+        let id = extract_first_id(payload, id_keys);
+        if is_start {
+            family.start(id, ev_tid.or(matched_turn_id));
+        } else {
+            family.end(id, ev_tid);
+        }
+        true
+    }
+
+    fn has_pending(&self) -> bool {
+        self.subagent.has_pending()
+            || self.nested_task.has_pending()
+            || self.collab_agent_spawn.has_pending()
+            || self.agent_spawn.has_pending()
+            || self.collab_agent_wait.has_pending()
+            || self.function_call.has_pending()
     }
 }
 
@@ -1263,6 +1529,1002 @@ mod tests {
                 assert_eq!(body.as_deref(), Some("Answer waiting for task_complete"));
             }
             other => panic!("expected Matched after partial line completed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn p5_codex_rejects_incomplete_waits_for_task_complete_filters_turn_id_and_holds_nested_subtasks()
+     {
+        let sid = "sid-p5-hardened";
+        let marker = "[pat&mat send mgr-p5]";
+
+        // 1. Assistant final_answer with status="in_progress" MUST stay InProgress (never premature answer).
+        let in_prog = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            user_msg(&format!("{marker} run")),
+            json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "status": "in_progress",
+                    "content": [{"type": "output_text", "text": "Partial stream..."}]
+                }
+            }),
+        ]);
+        assert!(matches!(
+            match_codex_turn_from_bytes(&in_prog, Some(sid), marker, 0),
+            CodexMatchOutcome::InProgress { .. }
+        ));
+
+        // 2. Assistant final_answer WITHOUT task_complete stays InProgress (does not close turn early).
+        let no_complete = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            user_msg(&format!("{marker} run")),
+            assistant_msg(Some("final_answer"), "Draft before completion"),
+        ]);
+        assert!(matches!(
+            match_codex_turn_from_bytes(&no_complete, Some(sid), marker, 0),
+            CodexMatchOutcome::InProgress { .. }
+        ));
+
+        // 3. status="incomplete" MUST fail closed even if task_complete carries last_agent_message!
+        let incomplete = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            user_msg(&format!("{marker} run")),
+            json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "status": "incomplete",
+                    "content": [{"type": "output_text", "text": "Truncated output"}]
+                }
+            }),
+            json!({
+                "type": "event_msg",
+                "payload": {
+                    "type": "task_complete",
+                    "turn_id": "t1",
+                    "last_agent_message": "Truncated output"
+                }
+            }),
+        ]);
+        assert_eq!(
+            match_codex_turn_from_bytes(&incomplete, Some(sid), marker, 0),
+            CodexMatchOutcome::Unmatched {
+                reason: "incomplete_assistant_output"
+            }
+        );
+
+        // 4. Unknown status drift fails closed!
+        let status_drift = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            user_msg(&format!("{marker} run")),
+            json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "status": "schema_v99_unknown",
+                    "content": [{"type": "output_text", "text": "Unknown status"}]
+                }
+            }),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1"}}),
+        ]);
+        assert_eq!(
+            match_codex_turn_from_bytes(&status_drift, Some(sid), marker, 0),
+            CodexMatchOutcome::Unmatched {
+                reason: "unknown_assistant_status_format"
+            }
+        );
+
+        // 5. Stale/mismatched turn_id abort event MUST NOT abort active turn t2!
+        let mismatch_abort = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t2"}}),
+            user_msg(&format!("{marker} run")),
+            json!({"type": "event_msg", "payload": {"type": "turn_aborted", "turn_id": "t1"}}),
+            assistant_msg(Some("final_answer"), "Turn 2 finished cleanly"),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t2", "last_agent_message": "Turn 2 finished cleanly"}}),
+        ]);
+        match match_codex_turn_from_bytes(&mismatch_abort, Some(sid), marker, 0) {
+            CodexMatchOutcome::Matched { kind, body, .. } => {
+                assert_eq!(kind, AutoResultKind::FinalAnswer);
+                assert_eq!(body.as_deref(), Some("Turn 2 finished cleanly"));
+            }
+            other => panic!("stale turn_id abort must be ignored, got {other:?}"),
+        }
+
+        // 6. Unsettled nested sub-task function_call holds in InProgress until its output arrives!
+        let nested_open = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t3"}}),
+            user_msg(&format!("{marker} run")),
+            json!({"type": "response_item", "payload": {"type": "function_call", "name": "spawn_agent", "call_id": "call_sub_1"}}),
+            assistant_msg(Some("final_answer"), "Spawned helper"),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t3", "last_agent_message": "Spawned helper"}}),
+        ]);
+        assert!(matches!(
+            match_codex_turn_from_bytes(&nested_open, Some(sid), marker, 0),
+            CodexMatchOutcome::InProgress { .. }
+        ));
+    }
+
+    fn assistant_msg_without_status(phase: Option<&str>, text: &str) -> Value {
+        let mut payload = json!({
+            "type": "message",
+            "role": "assistant",
+            "content": [{ "type": "output_text", "text": text }]
+        });
+        if let Some(p) = phase {
+            payload["phase"] = json!(p);
+        }
+        json!({ "type": "response_item", "payload": payload })
+    }
+
+    fn assistant_msg_with_raw_status(phase: Option<&str>, status: Value, text: &str) -> Value {
+        let mut payload = json!({
+            "type": "message",
+            "role": "assistant",
+            "status": status,
+            "content": [{ "type": "output_text", "text": text }]
+        });
+        if let Some(p) = phase {
+            payload["phase"] = json!(p);
+        }
+        json!({ "type": "response_item", "payload": payload })
+    }
+
+    #[test]
+    fn p_c1_1_subsequent_incomplete_or_unknown_status_invalidates_prior_final_answer() {
+        let sid = "sid-pc1-invalidate";
+        let marker = "[pat&mat send mgr-pc1-inv]";
+
+        // 1. completed final -> incomplete -> task_complete => Unmatched
+        let completed_then_incomplete = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}}),
+            user_msg(&format!("{marker} run")),
+            assistant_msg(Some("final_answer"), "Earlier completed final"),
+            assistant_msg_with_raw_status(
+                Some("final_answer"),
+                json!("incomplete"),
+                "Truncated follow-up",
+            ),
+            json!({
+                "type": "event_msg",
+                "payload": {
+                    "type": "task_complete",
+                    "turn_id": "t1",
+                    "last_agent_message": "Earlier completed final"
+                }
+            }),
+        ]);
+        assert_eq!(
+            match_codex_turn_from_bytes(&completed_then_incomplete, Some(sid), marker, 0),
+            CodexMatchOutcome::Unmatched {
+                reason: "incomplete_assistant_output"
+            }
+        );
+
+        // 2. completed final -> unknown status -> task_complete => Unmatched
+        let completed_then_unknown = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t2"}}),
+            user_msg(&format!("{marker} run")),
+            assistant_msg(Some("final_answer"), "Earlier completed final"),
+            assistant_msg_with_raw_status(
+                None,
+                json!("future_unknown_state"),
+                "Unknown status follow-up",
+            ),
+            json!({
+                "type": "event_msg",
+                "payload": {
+                    "type": "task_complete",
+                    "turn_id": "t2",
+                    "last_agent_message": "Earlier completed final"
+                }
+            }),
+        ]);
+        assert_eq!(
+            match_codex_turn_from_bytes(&completed_then_unknown, Some(sid), marker, 0),
+            CodexMatchOutcome::Unmatched {
+                reason: "unknown_assistant_status_format"
+            }
+        );
+
+        // 3. completed final -> in_progress -> task_complete => InProgress (prior candidate cleared)
+        let completed_then_in_progress = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t3"}}),
+            user_msg(&format!("{marker} run")),
+            assistant_msg(Some("final_answer"), "Earlier completed final"),
+            assistant_msg_with_raw_status(
+                Some("final_answer"),
+                json!("in_progress"),
+                "Still streaming...",
+            ),
+            json!({
+                "type": "event_msg",
+                "payload": {
+                    "type": "task_complete",
+                    "turn_id": "t3",
+                    "last_agent_message": "Earlier completed final"
+                }
+            }),
+        ]);
+        assert!(matches!(
+            match_codex_turn_from_bytes(&completed_then_in_progress, Some(sid), marker, 0),
+            CodexMatchOutcome::InProgress { .. }
+        ));
+    }
+
+    #[test]
+    fn p_c1_1_missing_status_cannot_clear_prior_incomplete_or_unknown_block_but_legacy_still_works()
+    {
+        let sid = "sid-pc1-nostatus";
+        let marker = "[pat&mat send mgr-pc1-ns]";
+
+        // 1. incomplete -> no-status final -> task_complete => Unmatched
+        let incomplete_then_no_status = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}}),
+            user_msg(&format!("{marker} run")),
+            assistant_msg_with_raw_status(Some("final_answer"), json!("incomplete"), "Partial"),
+            assistant_msg_without_status(Some("final_answer"), "Statusless final bypass attempt"),
+            json!({
+                "type": "event_msg",
+                "payload": {
+                    "type": "task_complete",
+                    "turn_id": "t1",
+                    "last_agent_message": "Statusless final bypass attempt"
+                }
+            }),
+        ]);
+        assert_eq!(
+            match_codex_turn_from_bytes(&incomplete_then_no_status, Some(sid), marker, 0),
+            CodexMatchOutcome::Unmatched {
+                reason: "incomplete_assistant_output"
+            }
+        );
+
+        // 2. unknown -> no-status final -> task_complete => Unmatched
+        let unknown_then_no_status = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t2"}}),
+            user_msg(&format!("{marker} run")),
+            assistant_msg_with_raw_status(
+                Some("final_answer"),
+                json!("v2_weird_status"),
+                "Weird status",
+            ),
+            assistant_msg_without_status(Some("final_answer"), "Statusless final bypass attempt"),
+            json!({
+                "type": "event_msg",
+                "payload": {
+                    "type": "task_complete",
+                    "turn_id": "t2",
+                    "last_agent_message": "Statusless final bypass attempt"
+                }
+            }),
+        ]);
+        assert_eq!(
+            match_codex_turn_from_bytes(&unknown_then_no_status, Some(sid), marker, 0),
+            CodexMatchOutcome::Unmatched {
+                reason: "unknown_assistant_status_format"
+            }
+        );
+
+        // 3. legacy transcript: no-status final -> task_complete => Matched
+        let legacy_no_status = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t3"}}),
+            user_msg(&format!("{marker} run")),
+            assistant_msg_with_raw_status(
+                Some("commentary"),
+                json!("incomplete"),
+                "Commentary ignored",
+            ),
+            assistant_msg_without_status(Some("final_answer"), "Legacy statusless answer"),
+            json!({
+                "type": "event_msg",
+                "payload": {
+                    "type": "task_complete",
+                    "turn_id": "t3",
+                    "last_agent_message": "Legacy statusless answer"
+                }
+            }),
+        ]);
+        match match_codex_turn_from_bytes(&legacy_no_status, Some(sid), marker, 0) {
+            CodexMatchOutcome::Matched { kind, body, .. } => {
+                assert_eq!(kind, AutoResultKind::FinalAnswer);
+                assert_eq!(body.as_deref(), Some("Legacy statusless answer"));
+            }
+            other => panic!("expected legacy Matched, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn p_c1_1_explicit_completed_final_answer_recovers_from_incomplete_and_unknown_blocks() {
+        let sid = "sid-pc1-recover";
+        let marker = "[pat&mat send mgr-pc1-rec]";
+
+        // 1. incomplete -> completed final -> task_complete => Matched (later body)
+        let incomplete_then_completed = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}}),
+            user_msg(&format!("{marker} run")),
+            assistant_msg_with_raw_status(
+                Some("final_answer"),
+                json!("incomplete"),
+                "First truncated draft",
+            ),
+            assistant_msg(Some("final_answer"), "Recovered complete final answer"),
+            json!({
+                "type": "event_msg",
+                "payload": {
+                    "type": "task_complete",
+                    "turn_id": "t1",
+                    "last_agent_message": "Recovered complete final answer"
+                }
+            }),
+        ]);
+        match match_codex_turn_from_bytes(&incomplete_then_completed, Some(sid), marker, 0) {
+            CodexMatchOutcome::Matched { kind, body, .. } => {
+                assert_eq!(kind, AutoResultKind::FinalAnswer);
+                assert_eq!(body.as_deref(), Some("Recovered complete final answer"));
+            }
+            other => panic!("expected Matched after explicit completed final, got {other:?}"),
+        }
+
+        // 2. unknown (both string and object drift) -> completed final -> task_complete => Matched (later body)
+        let unknown_str_then_completed = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t2a"}}),
+            user_msg(&format!("{marker} run")),
+            assistant_msg_with_raw_status(Some("final_answer"), json!("v99_unknown"), "Draft"),
+            assistant_msg(Some("final_answer"), "Recovered after unknown string"),
+            json!({
+                "type": "event_msg",
+                "payload": {
+                    "type": "task_complete",
+                    "turn_id": "t2a",
+                    "last_agent_message": "Recovered after unknown string"
+                }
+            }),
+        ]);
+        match match_codex_turn_from_bytes(&unknown_str_then_completed, Some(sid), marker, 0) {
+            CodexMatchOutcome::Matched { kind, body, .. } => {
+                assert_eq!(kind, AutoResultKind::FinalAnswer);
+                assert_eq!(body.as_deref(), Some("Recovered after unknown string"));
+            }
+            other => panic!("expected Matched after unknown string recovery, got {other:?}"),
+        }
+
+        let unknown_then_completed = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t2"}}),
+            user_msg(&format!("{marker} run")),
+            assistant_msg_with_raw_status(Some("final_answer"), json!({"state": "draft"}), "Draft"),
+            assistant_msg(Some("final_answer"), "Recovered after drift"),
+            json!({
+                "type": "event_msg",
+                "payload": {
+                    "type": "task_complete",
+                    "turn_id": "t2",
+                    "last_agent_message": "Recovered after drift"
+                }
+            }),
+        ]);
+        match match_codex_turn_from_bytes(&unknown_then_completed, Some(sid), marker, 0) {
+            CodexMatchOutcome::Matched { kind, body, .. } => {
+                assert_eq!(kind, AutoResultKind::FinalAnswer);
+                assert_eq!(body.as_deref(), Some("Recovered after drift"));
+            }
+            other => panic!("expected Matched after drift recovery, got {other:?}"),
+        }
+
+        // 3. incomplete / unknown -> completed UNPHASED (not final_answer) -> task_complete => Unmatched
+        let incomplete_then_unphased_completed = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t3"}}),
+            user_msg(&format!("{marker} run")),
+            assistant_msg_with_raw_status(Some("final_answer"), json!("incomplete"), "Truncated"),
+            assistant_msg(None, "Unphased completed cannot clear incomplete"),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t3"}}),
+        ]);
+        assert_eq!(
+            match_codex_turn_from_bytes(&incomplete_then_unphased_completed, Some(sid), marker, 0),
+            CodexMatchOutcome::Unmatched {
+                reason: "incomplete_assistant_output"
+            }
+        );
+
+        let unknown_then_unphased_completed = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t3b"}}),
+            user_msg(&format!("{marker} run")),
+            assistant_msg_with_raw_status(Some("final_answer"), json!(999), "Drifted"),
+            assistant_msg(None, "Unphased completed cannot clear unknown drift"),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t3b"}}),
+        ]);
+        assert_eq!(
+            match_codex_turn_from_bytes(&unknown_then_unphased_completed, Some(sid), marker, 0),
+            CodexMatchOutcome::Unmatched {
+                reason: "unknown_assistant_status_format"
+            }
+        );
+
+        // 4. incomplete -> completed EMPTY final_answer -> task_complete => Unmatched
+        let incomplete_then_empty_completed = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t4"}}),
+            user_msg(&format!("{marker} run")),
+            assistant_msg_with_raw_status(Some("final_answer"), json!("incomplete"), "Truncated"),
+            assistant_msg(Some("final_answer"), "   "),
+            json!({
+                "type": "event_msg",
+                "payload": {
+                    "type": "task_complete",
+                    "turn_id": "t4",
+                    "last_agent_message": "Fallback must not bypass"
+                }
+            }),
+        ]);
+        assert_eq!(
+            match_codex_turn_from_bytes(&incomplete_then_empty_completed, Some(sid), marker, 0),
+            CodexMatchOutcome::Unmatched {
+                reason: "incomplete_assistant_output"
+            }
+        );
+    }
+
+    #[test]
+    fn p_c1_1_non_string_status_values_fail_closed_as_format_drift() {
+        let sid = "sid-pc1-status-type";
+        let marker = "[pat&mat send mgr-pc1-type]";
+
+        let bad_statuses = [
+            json!({"state": "completed"}),
+            json!(200),
+            json!(["completed"]),
+            json!(true),
+            json!(null),
+        ];
+
+        for (idx, bad_status) in bad_statuses.into_iter().enumerate() {
+            let turn_id = format!("t-bad-{idx}");
+            let bytes = jsonl(&[
+                session_meta_line(sid, "/repo"),
+                json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": turn_id}}),
+                user_msg(&format!("{marker} run")),
+                assistant_msg_with_raw_status(
+                    Some("final_answer"),
+                    bad_status.clone(),
+                    "Non-string status must fail closed",
+                ),
+                json!({
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "task_complete",
+                        "turn_id": turn_id,
+                        "last_agent_message": "Non-string status must fail closed"
+                    }
+                }),
+            ]);
+            assert_eq!(
+                match_codex_turn_from_bytes(&bytes, Some(sid), marker, 0),
+                CodexMatchOutcome::Unmatched {
+                    reason: "unknown_assistant_status_format"
+                },
+                "expected non-string status {bad_status:?} to fail closed"
+            );
+
+            // Also ensure a non-string status AFTER an earlier completed final_answer invalidates it.
+            let invalidate_bytes = jsonl(&[
+                session_meta_line(sid, "/repo"),
+                json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": turn_id}}),
+                user_msg(&format!("{marker} run")),
+                assistant_msg(Some("final_answer"), "Earlier valid final"),
+                assistant_msg_with_raw_status(
+                    Some("final_answer"),
+                    bad_status.clone(),
+                    "Later drifted status",
+                ),
+                json!({
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "task_complete",
+                        "turn_id": turn_id,
+                        "last_agent_message": "Earlier valid final"
+                    }
+                }),
+            ]);
+            assert_eq!(
+                match_codex_turn_from_bytes(&invalidate_bytes, Some(sid), marker, 0),
+                CodexMatchOutcome::Unmatched {
+                    reason: "unknown_assistant_status_format"
+                },
+                "expected non-string status {bad_status:?} to invalidate prior final_answer"
+            );
+        }
+    }
+
+    #[test]
+    fn p_c1_2_nested_event_families_pair_independently_and_support_failed_and_spawn_end() {
+        let sid = "sid-pc1-nested-ok";
+        let marker = "[pat&mat send mgr-pc1-ok]";
+
+        // 1. collab_agent_spawn_begin -> collab_agent_spawn_end -> final -> task_complete => Matched
+        let collab_spawn = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}}),
+            user_msg(&format!("{marker} run")),
+            json!({"type": "event_msg", "payload": {"type": "collab_agent_spawn_begin", "turn_id": "t1", "call_id": "spawn-1"}}),
+            json!({"type": "event_msg", "payload": {"type": "collab_agent_spawn_end", "turn_id": "t1", "call_id": "spawn-1", "agent_id": "agent-1"}}),
+            assistant_msg(Some("final_answer"), "Collab spawn finished"),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1", "last_agent_message": "Collab spawn finished"}}),
+        ]);
+        match match_codex_turn_from_bytes(&collab_spawn, Some(sid), marker, 0) {
+            CodexMatchOutcome::Matched { kind, body, .. } => {
+                assert_eq!(kind, AutoResultKind::FinalAnswer);
+                assert_eq!(body.as_deref(), Some("Collab spawn finished"));
+            }
+            other => panic!("expected Matched after collab_agent_spawn_end, got {other:?}"),
+        }
+
+        // 2. agent_spawn_begin -> agent_spawn_end (without ID) -> final -> task_complete => Matched
+        let agent_spawn = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t2"}}),
+            user_msg(&format!("{marker} run")),
+            json!({"type": "event_msg", "payload": {"type": "agent_spawn_begin", "turn_id": "t2"}}),
+            json!({"type": "event_msg", "payload": {"type": "agent_spawn_end", "turn_id": "t2"}}),
+            assistant_msg(Some("final_answer"), "Agent spawn finished"),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t2", "last_agent_message": "Agent spawn finished"}}),
+        ]);
+        match match_codex_turn_from_bytes(&agent_spawn, Some(sid), marker, 0) {
+            CodexMatchOutcome::Matched { kind, body, .. } => {
+                assert_eq!(kind, AutoResultKind::FinalAnswer);
+                assert_eq!(body.as_deref(), Some("Agent spawn finished"));
+            }
+            other => panic!("expected Matched after agent_spawn_end, got {other:?}"),
+        }
+
+        // 3. nested_task_started -> nested_task_failed -> final -> task_complete => Matched
+        let nested_failed = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t3"}}),
+            user_msg(&format!("{marker} run")),
+            json!({"type": "event_msg", "payload": {"type": "nested_task_started", "turn_id": "t3", "task_id": "nt-1"}}),
+            json!({"type": "event_msg", "payload": {"type": "nested_task_failed", "turn_id": "t3", "task_id": "nt-1"}}),
+            assistant_msg(Some("final_answer"), "Handled failed nested task"),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t3", "last_agent_message": "Handled failed nested task"}}),
+        ]);
+        match match_codex_turn_from_bytes(&nested_failed, Some(sid), marker, 0) {
+            CodexMatchOutcome::Matched { kind, body, .. } => {
+                assert_eq!(kind, AutoResultKind::FinalAnswer);
+                assert_eq!(body.as_deref(), Some("Handled failed nested task"));
+            }
+            other => panic!("expected Matched after nested_task_failed, got {other:?}"),
+        }
+
+        // 4. collab_agent_wait_begin -> collab_agent_wait_end -> final -> task_complete => Matched
+        let collab_wait = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t4"}}),
+            user_msg(&format!("{marker} run")),
+            json!({"type": "event_msg", "payload": {"type": "collab_agent_wait_begin", "turn_id": "t4", "call_id": "wait-1"}}),
+            json!({"type": "event_msg", "payload": {"type": "collab_agent_wait_end", "turn_id": "t4", "call_id": "wait-1"}}),
+            assistant_msg(Some("final_answer"), "Wait completed"),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t4", "last_agent_message": "Wait completed"}}),
+        ]);
+        match match_codex_turn_from_bytes(&collab_wait, Some(sid), marker, 0) {
+            CodexMatchOutcome::Matched { kind, body, .. } => {
+                assert_eq!(kind, AutoResultKind::FinalAnswer);
+                assert_eq!(body.as_deref(), Some("Wait completed"));
+            }
+            other => panic!("expected Matched after collab_agent_wait_end, got {other:?}"),
+        }
+
+        // 5. subagent_started -> subagent_failed -> final -> task_complete => Matched
+        let subagent_failed = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t5"}}),
+            user_msg(&format!("{marker} run")),
+            json!({"type": "event_msg", "payload": {"type": "subagent_started", "turn_id": "t5", "subagent_id": "sa-fail"}}),
+            json!({"type": "event_msg", "payload": {"type": "subagent_failed", "turn_id": "t5", "subagent_id": "sa-fail"}}),
+            assistant_msg(Some("final_answer"), "Handled failed subagent"),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t5", "last_agent_message": "Handled failed subagent"}}),
+        ]);
+        match match_codex_turn_from_bytes(&subagent_failed, Some(sid), marker, 0) {
+            CodexMatchOutcome::Matched { kind, body, .. } => {
+                assert_eq!(kind, AutoResultKind::FinalAnswer);
+                assert_eq!(body.as_deref(), Some("Handled failed subagent"));
+            }
+            other => panic!("expected Matched after subagent_failed, got {other:?}"),
+        }
+
+        // 6. Interrupt / failure still takes precedence over pending nested subtasks.
+        let abort_with_open_subtask = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t6"}}),
+            user_msg(&format!("{marker} run")),
+            json!({"type": "event_msg", "payload": {"type": "subagent_started", "turn_id": "t6", "subagent_id": "sa-open"}}),
+            json!({"type": "event_msg", "payload": {"type": "turn_aborted", "turn_id": "t6"}}),
+        ]);
+        match match_codex_turn_from_bytes(&abort_with_open_subtask, Some(sid), marker, 0) {
+            CodexMatchOutcome::Matched { kind, .. } => {
+                assert_eq!(kind, AutoResultKind::Interrupted);
+            }
+            other => panic!("expected Interrupted precedence, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn p_c1_2_two_subtasks_wrong_id_duplicate_end_and_other_turn_end_keep_in_progress() {
+        let sid = "sid-pc1-nested-hold";
+        let marker = "[pat&mat send mgr-pc1-hold]";
+
+        // 1. Two subtasks started, only one finished => InProgress
+        let two_started_one_ended = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}}),
+            user_msg(&format!("{marker} run")),
+            json!({"type": "event_msg", "payload": {"type": "subagent_started", "turn_id": "t1", "subagent_id": "sa-1"}}),
+            json!({"type": "event_msg", "payload": {"type": "subagent_started", "turn_id": "t1", "subagent_id": "sa-2"}}),
+            json!({"type": "event_msg", "payload": {"type": "subagent_completed", "turn_id": "t1", "subagent_id": "sa-1"}}),
+            assistant_msg(Some("final_answer"), "Waiting on second subagent"),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1"}}),
+        ]);
+        assert!(matches!(
+            match_codex_turn_from_bytes(&two_started_one_ended, Some(sid), marker, 0),
+            CodexMatchOutcome::InProgress { .. }
+        ));
+
+        // 2. Duplicate end of sa-1 MUST NOT release sa-2 => InProgress
+        let duplicate_end = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t2"}}),
+            user_msg(&format!("{marker} run")),
+            json!({"type": "event_msg", "payload": {"type": "subagent_started", "turn_id": "t2", "subagent_id": "sa-1"}}),
+            json!({"type": "event_msg", "payload": {"type": "subagent_started", "turn_id": "t2", "subagent_id": "sa-2"}}),
+            json!({"type": "event_msg", "payload": {"type": "subagent_completed", "turn_id": "t2", "subagent_id": "sa-1"}}),
+            json!({"type": "event_msg", "payload": {"type": "subagent_completed", "turn_id": "t2", "subagent_id": "sa-1"}}),
+            assistant_msg(Some("final_answer"), "Duplicate end must not release sa-2"),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t2"}}),
+        ]);
+        assert!(matches!(
+            match_codex_turn_from_bytes(&duplicate_end, Some(sid), marker, 0),
+            CodexMatchOutcome::InProgress { .. }
+        ));
+
+        // 3. Wrong ID end MUST NOT release sa-1 => InProgress
+        let wrong_id_end = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t3"}}),
+            user_msg(&format!("{marker} run")),
+            json!({"type": "event_msg", "payload": {"type": "subagent_started", "turn_id": "t3", "subagent_id": "sa-1"}}),
+            json!({"type": "event_msg", "payload": {"type": "subagent_completed", "turn_id": "t3", "subagent_id": "sa-wrong"}}),
+            assistant_msg(Some("final_answer"), "Wrong ID must not release sa-1"),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t3"}}),
+        ]);
+        assert!(matches!(
+            match_codex_turn_from_bytes(&wrong_id_end, Some(sid), marker, 0),
+            CodexMatchOutcome::InProgress { .. }
+        ));
+
+        // 4. End event from another turn_id MUST NOT release current turn's task (both keyed and unkeyed) => InProgress
+        let other_turn_keyed = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t4"}}),
+            user_msg(&format!("{marker} run")),
+            json!({"type": "event_msg", "payload": {"type": "nested_task_started", "turn_id": "t4", "task_id": "nt-1"}}),
+            json!({"type": "event_msg", "payload": {"type": "nested_task_completed", "turn_id": "t-other", "task_id": "nt-1"}}),
+            assistant_msg(Some("final_answer"), "Other turn end must be ignored"),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t4"}}),
+        ]);
+        assert!(matches!(
+            match_codex_turn_from_bytes(&other_turn_keyed, Some(sid), marker, 0),
+            CodexMatchOutcome::InProgress { .. }
+        ));
+
+        let other_turn_unkeyed = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t5"}}),
+            user_msg(&format!("{marker} run")),
+            json!({"type": "event_msg", "payload": {"type": "nested_task_started", "turn_id": "t5"}}),
+            json!({"type": "event_msg", "payload": {"type": "nested_task_completed", "turn_id": "t-other"}}),
+            assistant_msg(
+                Some("final_answer"),
+                "Other turn unkeyed end must be ignored",
+            ),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t5"}}),
+        ]);
+        assert!(matches!(
+            match_codex_turn_from_bytes(&other_turn_unkeyed, Some(sid), marker, 0),
+            CodexMatchOutcome::InProgress { .. }
+        ));
+
+        // 5. Even without `task_started`, mismatched turn_id on start vs end MUST NOT release!
+        let other_turn_without_task_started = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            user_msg(&format!("{marker} run")),
+            json!({"type": "event_msg", "payload": {"type": "subagent_started", "turn_id": "t6", "subagent_id": "sa-6"}}),
+            json!({"type": "event_msg", "payload": {"type": "subagent_completed", "turn_id": "t-other", "subagent_id": "sa-6"}}),
+            assistant_msg(Some("final_answer"), "Mismatched turn without task_started"),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t6"}}),
+        ]);
+        assert!(matches!(
+            match_codex_turn_from_bytes(&other_turn_without_task_started, Some(sid), marker, 0),
+            CodexMatchOutcome::InProgress { .. }
+        ));
+
+        // 6. Keyed start vs unkeyed end (and unkeyed start vs keyed end) MUST NOT cross-release!
+        let keyed_start_unkeyed_end = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t7"}}),
+            user_msg(&format!("{marker} run")),
+            json!({"type": "event_msg", "payload": {"type": "subagent_started", "turn_id": "t7", "subagent_id": "sa-7"}}),
+            json!({"type": "event_msg", "payload": {"type": "subagent_completed", "turn_id": "t7"}}),
+            assistant_msg(
+                Some("final_answer"),
+                "Unkeyed end must not release keyed start",
+            ),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t7"}}),
+        ]);
+        assert!(matches!(
+            match_codex_turn_from_bytes(&keyed_start_unkeyed_end, Some(sid), marker, 0),
+            CodexMatchOutcome::InProgress { .. }
+        ));
+
+        let unkeyed_start_keyed_end = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t8"}}),
+            user_msg(&format!("{marker} run")),
+            json!({"type": "event_msg", "payload": {"type": "subagent_started", "turn_id": "t8"}}),
+            json!({"type": "event_msg", "payload": {"type": "subagent_completed", "turn_id": "t8", "subagent_id": "sa-unrelated"}}),
+            assistant_msg(
+                Some("final_answer"),
+                "Keyed end must not release unkeyed start",
+            ),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t8"}}),
+        ]);
+        assert!(matches!(
+            match_codex_turn_from_bytes(&unkeyed_start_keyed_end, Some(sid), marker, 0),
+            CodexMatchOutcome::InProgress { .. }
+        ));
+
+        // 7. Open collab_agent_wait_begin without matching wait_end holds in InProgress.
+        let open_wait = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t9"}}),
+            user_msg(&format!("{marker} run")),
+            json!({"type": "event_msg", "payload": {"type": "collab_agent_wait_begin", "turn_id": "t9", "call_id": "w-9"}}),
+            assistant_msg(Some("final_answer"), "Wait still open"),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t9"}}),
+        ]);
+        assert!(matches!(
+            match_codex_turn_from_bytes(&open_wait, Some(sid), marker, 0),
+            CodexMatchOutcome::InProgress { .. }
+        ));
+    }
+
+    #[test]
+    fn p_c1_2_spawn_end_and_wait_end_never_release_open_function_call_or_other_families() {
+        let sid = "sid-pc1-cross-family";
+        let marker = "[pat&mat send mgr-pc1-xf]";
+
+        // 1. Open keyed function_call encountering unrelated spawn_end & collab_agent_wait_end => InProgress
+        let keyed_fc = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}}),
+            user_msg(&format!("{marker} run")),
+            json!({"type": "response_item", "payload": {"type": "function_call", "name": "spawn_agent", "call_id": "fc-1"}}),
+            json!({"type": "event_msg", "payload": {"type": "collab_agent_spawn_end", "turn_id": "t1", "call_id": "fc-1"}}),
+            json!({"type": "event_msg", "payload": {"type": "agent_spawn_end", "turn_id": "t1", "call_id": "fc-1"}}),
+            json!({"type": "event_msg", "payload": {"type": "collab_agent_wait_end", "turn_id": "t1", "call_id": "fc-1"}}),
+            assistant_msg(Some("final_answer"), "Function call still pending"),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1"}}),
+        ]);
+        assert!(matches!(
+            match_codex_turn_from_bytes(&keyed_fc, Some(sid), marker, 0),
+            CodexMatchOutcome::InProgress { .. }
+        ));
+
+        // 2. Open unkeyed function_call encountering unrelated spawn_end & collab_agent_wait_end => InProgress
+        let unkeyed_fc = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t2"}}),
+            user_msg(&format!("{marker} run")),
+            json!({"type": "response_item", "payload": {"type": "function_call", "name": "spawn_agent"}}),
+            json!({"type": "event_msg", "payload": {"type": "collab_agent_spawn_end", "turn_id": "t2"}}),
+            json!({"type": "event_msg", "payload": {"type": "agent_spawn_end", "turn_id": "t2"}}),
+            json!({"type": "event_msg", "payload": {"type": "collab_agent_wait_end", "turn_id": "t2"}}),
+            assistant_msg(Some("final_answer"), "Unkeyed function call still pending"),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t2"}}),
+        ]);
+        assert!(matches!(
+            match_codex_turn_from_bytes(&unkeyed_fc, Some(sid), marker, 0),
+            CodexMatchOutcome::InProgress { .. }
+        ));
+
+        // 3. spawn_end MUST NOT cancel an active subagent_started or nested_task_started (even same ID or unkeyed)
+        let spawn_end_vs_subagent = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t3"}}),
+            user_msg(&format!("{marker} run")),
+            json!({"type": "event_msg", "payload": {"type": "collab_agent_spawn_begin", "turn_id": "t3", "call_id": "shared-1"}}),
+            json!({"type": "event_msg", "payload": {"type": "subagent_started", "turn_id": "t3", "subagent_id": "shared-1"}}),
+            json!({"type": "event_msg", "payload": {"type": "collab_agent_spawn_end", "turn_id": "t3", "call_id": "shared-1"}}),
+            json!({"type": "event_msg", "payload": {"type": "agent_spawn_end", "turn_id": "t3", "call_id": "shared-1"}}),
+            json!({"type": "event_msg", "payload": {"type": "collab_agent_wait_end", "turn_id": "t3", "call_id": "shared-1"}}),
+            assistant_msg(
+                Some("final_answer"),
+                "Subagent still running after spawn_end",
+            ),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t3"}}),
+        ]);
+        assert!(matches!(
+            match_codex_turn_from_bytes(&spawn_end_vs_subagent, Some(sid), marker, 0),
+            CodexMatchOutcome::InProgress { .. }
+        ));
+
+        // 4. collab_agent_wait_end without wait_begin MUST NOT release open nested_task_started => InProgress
+        let wait_end_vs_nested = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t4"}}),
+            user_msg(&format!("{marker} run")),
+            json!({"type": "event_msg", "payload": {"type": "nested_task_started", "turn_id": "t4"}}),
+            json!({"type": "event_msg", "payload": {"type": "collab_agent_wait_end", "turn_id": "t4"}}),
+            assistant_msg(Some("final_answer"), "Nested task still open"),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t4"}}),
+        ]);
+        assert!(matches!(
+            match_codex_turn_from_bytes(&wait_end_vs_nested, Some(sid), marker, 0),
+            CodexMatchOutcome::InProgress { .. }
+        ));
+
+        // 5. Keyed function_call closes cleanly ONLY when matching function_call_output arrives!
+        let fc_wrong_then_right = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t5"}}),
+            user_msg(&format!("{marker} run")),
+            json!({"type": "response_item", "payload": {"type": "function_call", "name": "spawn_agent", "call_id": "fc-1"}}),
+            json!({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "fc-wrong"}}),
+            assistant_msg(Some("final_answer"), "Still waiting for fc-1"),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t5"}}),
+        ]);
+        assert!(matches!(
+            match_codex_turn_from_bytes(&fc_wrong_then_right, Some(sid), marker, 0),
+            CodexMatchOutcome::InProgress { .. }
+        ));
+
+        let fc_matched = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t6"}}),
+            user_msg(&format!("{marker} run")),
+            json!({"type": "response_item", "payload": {"type": "function_call", "name": "spawn_agent", "call_id": "fc-1"}}),
+            json!({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "fc-1", "output": "done"}}),
+            assistant_msg(Some("final_answer"), "Subagent call finished"),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t6", "last_agent_message": "Subagent call finished"}}),
+        ]);
+        match match_codex_turn_from_bytes(&fc_matched, Some(sid), marker, 0) {
+            CodexMatchOutcome::Matched { kind, body, .. } => {
+                assert_eq!(kind, AutoResultKind::FinalAnswer);
+                assert_eq!(body.as_deref(), Some("Subagent call finished"));
+            }
+            other => panic!("expected Matched after matching function_call_output, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn batch3_p_w3_streaming_final_answer_followed_by_unphased_completed_stays_in_progress_and_empty_turn_id_ignored()
+     {
+        let sid = "sid-batch3-pw3";
+        let marker = "[pat&mat send mgr-b3-pw3]";
+
+        // 1. Streaming `final_answer` (`in_progress`) followed by an unphased `completed` message
+        //    MUST NOT clear `streaming_in_progress` or write `turn_unphased_assistant` -> stays InProgress!
+        let streaming_then_unphased = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t-stream"}}),
+            user_msg(&format!("{marker} stream test")),
+            json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "status": "in_progress",
+                    "content": [{"type": "output_text", "text": "Partial stream..."}]
+                }
+            }),
+            json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "Unphased interim note"}]
+                }
+            }),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t-stream"}}),
+        ]);
+        assert!(
+            matches!(
+                match_codex_turn_from_bytes(&streaming_then_unphased, Some(sid), marker, 0),
+                CodexMatchOutcome::InProgress { .. }
+            ),
+            "P-W3: unphased completed assistant message must not clear streaming_in_progress"
+        );
+
+        // 2. Empty string `turn_id: ""` on task_started/task_complete/turn_aborted must be treated
+        //    as absent (None) rather than polluting `matched_turn_id` or failing compatibility!
+        let empty_tid_complete = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": ""}}),
+            user_msg(&format!("{marker} empty turn id")),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "   "}}),
+            json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "Clean result despite empty turn_id"}]
+                }
+            }),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": ""}}),
+        ]);
+        match match_codex_turn_from_bytes(&empty_tid_complete, Some(sid), marker, 0) {
+            CodexMatchOutcome::Matched {
+                kind,
+                body,
+                evidence,
+            } => {
+                assert_eq!(kind, AutoResultKind::FinalAnswer);
+                assert_eq!(body.as_deref(), Some("Clean result despite empty turn_id"));
+                assert_eq!(evidence.turn_id, None);
+            }
+            other => panic!("expected Matched for empty turn_id completion, got {other:?}"),
+        }
+
+        let matched_tid_empty_complete = jsonl(&[
+            session_meta_line(sid, "/repo"),
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "turn-real"}}),
+            user_msg(&format!("{marker} real turn id")),
+            json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "Completed with blank event turn_id"}]
+                }
+            }),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": ""}}),
+        ]);
+        match match_codex_turn_from_bytes(&matched_tid_empty_complete, Some(sid), marker, 0) {
+            CodexMatchOutcome::Matched {
+                kind,
+                body,
+                evidence,
+            } => {
+                assert_eq!(kind, AutoResultKind::FinalAnswer);
+                assert_eq!(body.as_deref(), Some("Completed with blank event turn_id"));
+                assert_eq!(evidence.turn_id.as_deref(), Some("turn-real"));
+            }
+            other => {
+                panic!("expected Matched when task_complete carries empty turn_id, got {other:?}")
+            }
         }
     }
 }

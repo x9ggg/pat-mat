@@ -639,7 +639,24 @@ impl AcpClient {
 
     /// Send a bridge-local control frame (`{"__patmat_bridge_ctl": ...}`) intercepted by
     /// `dsh-bridge` and NEVER forwarded to `dsh.stdin`.
+    ///
+    /// Rejects any payload lacking a recognized `__patmat_bridge_ctl` command so non-ACP internal
+    /// frames can NEVER leak into `dsh.stdin` (P3 / FIX-03).
     pub fn send_bridge_control(&self, ctl: &Value) -> Result<(), PatmatError> {
+        let Some(cmd) = ctl.get("__patmat_bridge_ctl").and_then(Value::as_str) else {
+            return Err(PatmatError::new(
+                ErrorCode::InvalidArgument,
+                "bridge control frame must specify a string __patmat_bridge_ctl command",
+            )
+            .with_stage("dsh_acp"));
+        };
+        if !matches!(cmd, "set_turn_context" | "update_metadata" | "shutdown") {
+            return Err(PatmatError::new(
+                ErrorCode::InvalidArgument,
+                format!("unrecognized bridge control command: {cmd}"),
+            )
+            .with_stage("dsh_acp"));
+        }
         self.write_json(ctl)
     }
 
@@ -2562,5 +2579,45 @@ mod tests {
         ));
 
         peer.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p3_send_bridge_control_rejects_non_control_and_unknown_frames_without_writing() {
+        let (client_sock, mut peer_sock) = UnixStream::pair().unwrap();
+        peer_sock
+            .set_read_timeout(Some(Duration::from_millis(80)))
+            .unwrap();
+        let client_r = client_sock.try_clone().unwrap();
+        let client = AcpClient::start(Box::new(client_r), Box::new(client_sock));
+
+        // Missing `__patmat_bridge_ctl` (the exact P3 bug frame!) MUST be rejected before write.
+        let err1 = client
+            .send_bridge_control(&json!({ "cmd": "update_metadata", "instance_id": "i_test" }))
+            .expect_err("frame without __patmat_bridge_ctl must be rejected");
+        assert_eq!(err1.code, ErrorCode::InvalidArgument);
+
+        // Unknown control command MUST also be rejected.
+        let err2 = client
+            .send_bridge_control(&json!({ "__patmat_bridge_ctl": "evil_cmd" }))
+            .expect_err("unrecognized __patmat_bridge_ctl command must be rejected");
+        assert_eq!(err2.code, ErrorCode::InvalidArgument);
+
+        // Zero frames were leaked to the underlying ACP transport!
+        let mut peek_buf = [0u8; 64];
+        assert!(
+            peer_sock.read(&mut peek_buf).is_err(),
+            "rejected non-control frames must not write to transport"
+        );
+
+        // Valid control frame passes through cleanly.
+        client
+            .send_bridge_control(&json!({ "__patmat_bridge_ctl": "shutdown" }))
+            .unwrap();
+        let mut line = String::new();
+        let mut br = BufReader::new(peer_sock);
+        br.read_line(&mut line).unwrap();
+        let parsed: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(parsed["__patmat_bridge_ctl"], "shutdown");
     }
 }

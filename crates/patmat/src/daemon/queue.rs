@@ -36,7 +36,9 @@ use patmat_host::{
     Envelope, HostAdapter, HostAddress, HostAgent, VerifiedInstance, WorkspaceSession,
 };
 use patmat_proto::{AskResult, SessionSummary, TellResult};
-use patmat_store::{DeliveryQueueItem, QueueBatchClaimResult, turns::ManagedTurnRecord};
+use patmat_store::{
+    DeliveryQueueItem, QueueBatchClaimResult, TerminatedQueueOutcome, turns::ManagedTurnRecord,
+};
 use serde_json::Value;
 
 use crate::daemon::dsh;
@@ -45,6 +47,46 @@ use crate::daemon::handlers::reply::persisted_to_request_record;
 use crate::daemon::handlers::stop::{HcTransientCheck, check_hc_transient_live};
 use crate::daemon::state::DaemonState;
 use crate::sys::{daemon_now_ms, now_utc_ms};
+
+/// Wake waiters and nudge agent initiators strictly AFTER the terminating queue transaction
+/// commits and the store lock is released (P-C2.1).
+fn wake_terminated_queue(state: &DaemonState, outcome: &TerminatedQueueOutcome) {
+    for id in &outcome.ended_ask_ids {
+        state.waiters.notify_ask(id);
+    }
+    for id in &outcome.notification_target_ids {
+        state.queue.nudge_target(id);
+    }
+}
+
+fn wake_failed_batch_and_terminated_queue(
+    state: &DaemonState,
+    claimed_items: &[DeliveryQueueItem],
+    terminated: Option<&TerminatedQueueOutcome>,
+) {
+    let mut notify_targets: Vec<String> = Vec::new();
+    for it in claimed_items {
+        if it.from_type == "agent"
+            && it.from_id != it.target_instance_id
+            && !notify_targets.contains(&it.from_id)
+        {
+            notify_targets.push(it.from_id.clone());
+        }
+    }
+    if let Some(outcome) = terminated {
+        for id in &outcome.ended_ask_ids {
+            state.waiters.notify_ask(id);
+        }
+        for id in &outcome.notification_target_ids {
+            if !notify_targets.contains(id) {
+                notify_targets.push(id.clone());
+            }
+        }
+    }
+    for id in &notify_targets {
+        state.queue.nudge_target(id);
+    }
+}
 
 const WORKER_POLL_TEST_MS: u64 = 40;
 const WORKER_POLL_PROD_MS: u64 = 350;
@@ -141,6 +183,25 @@ impl DeliveryQueueScheduler {
             .unwrap_or_else(|e| e.into_inner())
             .get(target_instance_id)
             .is_some_and(|sig| sig.active.load(Ordering::SeqCst))
+    }
+
+    /// Spawn a non-blocking one-shot verification pass for specific in-flight `delivery_unknown`
+    /// item IDs (e.g., triggered post-commit by `manage revoke` per M1 / FIX-04).
+    pub fn verify_unknown_items_async(&self, item_ids: Vec<String>) {
+        if item_ids.is_empty() {
+            return;
+        }
+        let state = {
+            let g = self.daemon.lock().unwrap_or_else(|e| e.into_inner());
+            g.as_ref().and_then(Weak::upgrade)
+        };
+        let Some(state) = state else {
+            return;
+        };
+        if state.is_stopping() {
+            return;
+        }
+        verify_pending_unknowns_for_ids(state, item_ids);
     }
 
     /// Wake or spawn the independent background worker for `target_instance_id`.
@@ -695,6 +756,7 @@ pub fn try_dispatch_item_now(
             now,
         );
         drop(store);
+        drop(target_guard);
         state.waiters.notify_ask(message_id);
         return DispatchOutcome::Queued {
             defer_reason: Some(DeliveryDeferReason::QueueResumeGatePaused),
@@ -716,6 +778,7 @@ pub fn try_dispatch_item_now(
             now,
         );
         drop(store);
+        drop(target_guard);
         state.waiters.notify_ask(message_id);
         return DispatchOutcome::Queued {
             defer_reason: Some(DeliveryDeferReason::TargetPaused),
@@ -834,15 +897,20 @@ fn dispatch_batch_under_lock(
     };
 
     if target_inst.ended_at.is_some() {
-        let affected = {
+        let terminated = {
             let mut store = state.store();
-            store
-                .end_target_and_terminate_queue(&head.target_instance_id, "target_gone", now)
-                .unwrap_or_default()
+            store.end_target_and_terminate_queue_detailed(
+                &head.target_instance_id,
+                "target_gone",
+                now,
+            )
         };
-        for id in affected {
-            state.waiters.notify_ask(&id);
-        }
+        let outcome = match terminated {
+            Ok(outcome) => outcome,
+            Err(e) => return DispatchOutcome::StoreFailure(e),
+        };
+        drop(target_guard.take());
+        wake_terminated_queue(state, &outcome);
         return DispatchOutcome::Failed(
             PatmatError::new(
                 ErrorCode::TargetGone,
@@ -933,19 +1001,20 @@ fn dispatch_batch_under_lock(
             match inspect_res {
                 Ok(t) => t,
                 Err(e) if matches!(e.code, ErrorCode::TargetNotFound | ErrorCode::TargetGone) => {
-                    let affected = {
+                    let terminated = {
                         let mut store = state.store();
-                        store
-                            .end_target_and_terminate_queue(
-                                &head.target_instance_id,
-                                "target_gone",
-                                now,
-                            )
-                            .unwrap_or_default()
+                        store.end_target_and_terminate_queue_detailed(
+                            &head.target_instance_id,
+                            "target_gone",
+                            now,
+                        )
                     };
-                    for id in affected {
-                        state.waiters.notify_ask(&id);
-                    }
+                    let outcome = match terminated {
+                        Ok(outcome) => outcome,
+                        Err(err) => return DispatchOutcome::StoreFailure(err),
+                    };
+                    drop(target_guard.take());
+                    wake_terminated_queue(state, &outcome);
                     return DispatchOutcome::Failed(
                         PatmatError::new(
                             ErrorCode::TargetGone,
@@ -1075,15 +1144,20 @@ fn dispatch_batch_under_lock(
                 HcTransientCheck::NotTransient => {}
             }
         }
-        let affected = {
+        let terminated = {
             let mut store = state.store();
-            store
-                .end_target_and_terminate_queue(&head.target_instance_id, "stale_instance", now)
-                .unwrap_or_default()
+            store.end_target_and_terminate_queue_detailed(
+                &head.target_instance_id,
+                "stale_instance",
+                now,
+            )
         };
-        for id in affected {
-            state.waiters.notify_ask(&id);
-        }
+        let outcome = match terminated {
+            Ok(outcome) => outcome,
+            Err(e) => return DispatchOutcome::StoreFailure(e),
+        };
+        drop(target_guard.take());
+        wake_terminated_queue(state, &outcome);
         return DispatchOutcome::Failed(
             PatmatError::new(
                 ErrorCode::StaleInstance,
@@ -1135,15 +1209,20 @@ fn dispatch_batch_under_lock(
             };
         }
         PreSendProtectionCheck::TargetGone(_) => {
-            let affected = {
+            let terminated = {
                 let mut store = state.store();
-                store
-                    .end_target_and_terminate_queue(&head.target_instance_id, "target_gone", now)
-                    .unwrap_or_default()
+                store.end_target_and_terminate_queue_detailed(
+                    &head.target_instance_id,
+                    "target_gone",
+                    now,
+                )
             };
-            for id in affected {
-                state.waiters.notify_ask(&id);
-            }
+            let outcome = match terminated {
+                Ok(outcome) => outcome,
+                Err(e) => return DispatchOutcome::StoreFailure(e),
+            };
+            drop(target_guard.take());
+            wake_terminated_queue(state, &outcome);
             return DispatchOutcome::Failed(
                 PatmatError::new(
                     ErrorCode::TargetGone,
@@ -1330,10 +1409,20 @@ fn dispatch_batch_under_lock(
                     to_brief,
                 };
             }
-            Ok(QueueBatchClaimResult::TargetEnded { ended_ask_ids }) => {
-                for id in ended_ask_ids {
-                    state.waiters.notify_ask(&id);
-                }
+            Ok(QueueBatchClaimResult::TargetEnded {
+                ended_ask_ids,
+                notification_target_ids,
+            }) => {
+                drop(target_guard.take());
+                #[cfg(feature = "test-support")]
+                drop(_reacquired_guard.take());
+                wake_terminated_queue(
+                    state,
+                    &TerminatedQueueOutcome {
+                        ended_ask_ids,
+                        notification_target_ids,
+                    },
+                );
                 return DispatchOutcome::Failed(
                     PatmatError::new(
                         ErrorCode::TargetGone,
@@ -1355,6 +1444,9 @@ fn dispatch_batch_under_lock(
                 message_id,
                 client_id,
             }) => {
+                drop(target_guard.take());
+                #[cfg(feature = "test-support")]
+                drop(_reacquired_guard.take());
                 state.waiters.notify_ask(&message_id);
                 if required_head_message_id.is_some_and(|req_id| req_id != message_id) {
                     state.queue.nudge_target(&head.target_instance_id);
@@ -1385,6 +1477,9 @@ fn dispatch_batch_under_lock(
                 message_id,
                 original_message_id,
             }) => {
+                drop(target_guard.take());
+                #[cfg(feature = "test-support")]
+                drop(_reacquired_guard.take());
                 state.waiters.notify_ask(&message_id);
                 state.waiters.notify_ask(&original_message_id);
                 if required_head_message_id.is_some_and(|req_id| req_id != message_id) {
@@ -1519,20 +1614,36 @@ fn dispatch_batch_under_lock(
                     .with_request_id(&head_claimed.message_id)
                     .with_operation_id(&head_claimed.operation_id)
                     .with_delivery(DeliveryState::Failed);
-                let mut store = state.store();
-                let _ = store.finish_queue_item_failed(
-                    &head_claimed,
-                    QueueItemState::Failed,
-                    ExecutionState::Unknown,
-                    Some(err.code.as_str()),
-                    &err.message,
-                    r#"{"receipt":false}"#,
-                    Some(&err.to_persisted_json().to_string()),
-                    true,
-                    now_utc_ms(),
-                );
-                drop(store);
+                let tx_res = {
+                    let mut store = state.store();
+                    store.finish_queue_item_failed(
+                        &head_claimed,
+                        QueueItemState::Failed,
+                        ExecutionState::Unknown,
+                        Some(err.code.as_str()),
+                        &err.message,
+                        r#"{"receipt":false}"#,
+                        Some(&err.to_persisted_json().to_string()),
+                        true,
+                        now_utc_ms(),
+                    )
+                };
+                if let Err(store_err) = tx_res {
+                    return DispatchOutcome::StoreFailure(tx_c_store_error(
+                        &head_claimed,
+                        DeliveryState::Failed,
+                        &store_err.message,
+                    ));
+                }
+                drop(target_guard.take());
+                #[cfg(feature = "test-support")]
+                drop(_reacquired_guard.take());
                 state.waiters.notify_ask(&head_claimed.message_id);
+                if head_claimed.from_type == "agent"
+                    && head_claimed.from_id != head_claimed.target_instance_id
+                {
+                    state.queue.nudge_target(&head_claimed.from_id);
+                }
                 return DispatchOutcome::Failed(err);
             }
         },
@@ -1646,22 +1757,74 @@ fn dispatch_batch_under_lock(
                         .iter()
                         .map(|it| it.message_id.as_str())
                         .collect();
-                    let mut store = state.store();
-                    let _ = store.defer_queue_batch(
-                        &ids,
-                        true,
-                        defer_reason,
-                        Some(err.code.as_str()),
-                        Some(&err.message),
-                        claimed_prefix.is_some(),
-                        finish_now,
-                    );
-                    return DispatchOutcome::Queued {
-                        defer_reason: Some(defer_reason),
-                        last_attempt_at: Some(finish_now),
-                        target_paused_reason: None,
-                        to_brief,
+                    let defer_res = {
+                        let mut store = state.store();
+                        store.defer_queue_batch_detailed(
+                            &ids,
+                            true,
+                            defer_reason,
+                            Some(err.code.as_str()),
+                            Some(&err.message),
+                            claimed_prefix.is_some(),
+                            finish_now,
+                        )
                     };
+                    match defer_res {
+                        Err(e) => {
+                            return DispatchOutcome::StoreFailure(tx_c_store_error(
+                                &head_claimed,
+                                DeliveryState::Failed,
+                                &e.message,
+                            ));
+                        }
+                        Ok(outcome) => {
+                            drop(target_guard.take());
+                            #[cfg(feature = "test-support")]
+                            drop(_reacquired_guard.take());
+                            for cid in &outcome.cancelled_ids {
+                                state.waiters.notify_ask(cid);
+                            }
+                            if outcome.cancelled_ids.contains(&head_claimed.message_id) {
+                                return DispatchOutcome::Failed(
+                                    PatmatError::new(
+                                        ErrorCode::CredentialRevoked,
+                                        format!(
+                                            "Task {} was cancelled before delivery because its management authorization was revoked; confirmed not delivered.",
+                                            head_claimed.message_id
+                                        ),
+                                    )
+                                    .with_stage("auth")
+                                    .with_host(head_claimed.target_host.as_str())
+                                    .with_target(&head_claimed.target_address)
+                                    .with_request_id(&head_claimed.message_id)
+                                    .with_operation_id(&head_claimed.operation_id)
+                                    .with_delivery(DeliveryState::Failed)
+                                    .normalized(),
+                                );
+                            }
+                            if outcome.requeued_ids.contains(&head_claimed.message_id) {
+                                return DispatchOutcome::Queued {
+                                    defer_reason: Some(defer_reason),
+                                    last_attempt_at: Some(finish_now),
+                                    target_paused_reason: None,
+                                    to_brief,
+                                };
+                            }
+                            return DispatchOutcome::Failed(
+                                PatmatError::new(
+                                    ErrorCode::OperationConflict,
+                                    format!(
+                                        "Queue item {} state changed concurrently during deferral; inspect `patmat result {}`.",
+                                        head_claimed.message_id, head_claimed.message_id
+                                    ),
+                                )
+                                .with_stage("delivery")
+                                .with_request_id(&head_claimed.message_id)
+                                .with_operation_id(&head_claimed.operation_id)
+                                .normalized(),
+                            );
+                        }
+                    }
                 }
 
                 let is_gone = matches!(
@@ -1708,9 +1871,6 @@ fn dispatch_batch_under_lock(
                         finish_now,
                     )
                 };
-                for it in &claimed_items {
-                    state.waiters.notify_ask(&it.message_id);
-                }
                 if let Err(e) = tx_res {
                     return DispatchOutcome::StoreFailure(tx_c_store_error(
                         &head_claimed,
@@ -1718,21 +1878,38 @@ fn dispatch_batch_under_lock(
                         &e.message,
                     ));
                 }
-                if is_gone {
-                    let affected = {
+                let terminated = if is_gone {
+                    let res = {
                         let mut store = state.store();
-                        store
-                            .end_target_and_terminate_queue(
-                                &head_claimed.target_instance_id,
-                                head_err.code.as_str(),
-                                finish_now,
-                            )
-                            .unwrap_or_default()
+                        store.end_target_and_terminate_queue_detailed(
+                            &head_claimed.target_instance_id,
+                            head_err.code.as_str(),
+                            finish_now,
+                        )
                     };
-                    for id in affected {
-                        state.waiters.notify_ask(&id);
+                    match res {
+                        Ok(outcome) => Some(outcome),
+                        Err(e) => {
+                            drop(target_guard.take());
+                            #[cfg(feature = "test-support")]
+                            drop(_reacquired_guard.take());
+                            for it in &claimed_items {
+                                state.waiters.notify_ask(&it.message_id);
+                            }
+                            wake_failed_batch_and_terminated_queue(state, &claimed_items, None);
+                            return DispatchOutcome::StoreFailure(e);
+                        }
                     }
+                } else {
+                    None
+                };
+                drop(target_guard.take());
+                #[cfg(feature = "test-support")]
+                drop(_reacquired_guard.take());
+                for it in &claimed_items {
+                    state.waiters.notify_ask(&it.message_id);
                 }
+                wake_failed_batch_and_terminated_queue(state, &claimed_items, terminated.as_ref());
                 return DispatchOutcome::Failed(head_err);
             }
 
@@ -1772,9 +1949,6 @@ fn dispatch_batch_under_lock(
                 )
             };
             if let Err(e) = tx_res {
-                for it in &claimed_items {
-                    state.waiters.notify_ask(&it.message_id);
-                }
                 return DispatchOutcome::StoreFailure(tx_c_store_error(
                     &head_claimed,
                     DeliveryState::Unknown,
@@ -1782,6 +1956,9 @@ fn dispatch_batch_under_lock(
                 ));
             }
             let auto_confirmed_all = run_auto_verification_for_unknown_batch(state, &claimed_items);
+            drop(target_guard.take());
+            #[cfg(feature = "test-support")]
+            drop(_reacquired_guard.take());
             for it in &claimed_items {
                 state.waiters.notify_ask(&it.message_id);
             }
@@ -1833,9 +2010,6 @@ fn dispatch_batch_under_lock(
                         finish_now,
                     )
                 };
-                for it in &claimed_items {
-                    state.waiters.notify_ask(&it.message_id);
-                }
                 if let Err(e) = tx_res {
                     return DispatchOutcome::StoreFailure(tx_c_store_error(
                         &head_claimed,
@@ -1874,6 +2048,13 @@ fn dispatch_batch_under_lock(
                     );
                 }
 
+                drop(target_guard.take());
+                #[cfg(feature = "test-support")]
+                drop(_reacquired_guard.take());
+                for it in &claimed_items {
+                    state.waiters.notify_ask(&it.message_id);
+                }
+
                 return DispatchOutcome::Delivered {
                     execution: class.execution,
                     to_brief,
@@ -1892,22 +2073,74 @@ fn dispatch_batch_under_lock(
                         .iter()
                         .map(|it| it.message_id.as_str())
                         .collect();
-                    let mut store = state.store();
-                    let _ = store.defer_queue_batch(
-                        &ids,
-                        true,
-                        defer_reason,
-                        class.host_code.as_deref(),
-                        Some(&class.message),
-                        claimed_prefix.is_some(),
-                        finish_now,
-                    );
-                    return DispatchOutcome::Queued {
-                        defer_reason: Some(defer_reason),
-                        last_attempt_at: Some(finish_now),
-                        target_paused_reason: None,
-                        to_brief,
+                    let defer_res = {
+                        let mut store = state.store();
+                        store.defer_queue_batch_detailed(
+                            &ids,
+                            true,
+                            defer_reason,
+                            class.host_code.as_deref(),
+                            Some(&class.message),
+                            claimed_prefix.is_some(),
+                            finish_now,
+                        )
                     };
+                    match defer_res {
+                        Err(e) => {
+                            return DispatchOutcome::StoreFailure(tx_c_store_error(
+                                &head_claimed,
+                                DeliveryState::Failed,
+                                &e.message,
+                            ));
+                        }
+                        Ok(outcome) => {
+                            drop(target_guard.take());
+                            #[cfg(feature = "test-support")]
+                            drop(_reacquired_guard.take());
+                            for cid in &outcome.cancelled_ids {
+                                state.waiters.notify_ask(cid);
+                            }
+                            if outcome.cancelled_ids.contains(&head_claimed.message_id) {
+                                return DispatchOutcome::Failed(
+                                    PatmatError::new(
+                                        ErrorCode::CredentialRevoked,
+                                        format!(
+                                            "Task {} was cancelled before delivery because its management authorization was revoked; confirmed not delivered.",
+                                            head_claimed.message_id
+                                        ),
+                                    )
+                                    .with_stage("auth")
+                                    .with_host(head_claimed.target_host.as_str())
+                                    .with_target(&head_claimed.target_address)
+                                    .with_request_id(&head_claimed.message_id)
+                                    .with_operation_id(&head_claimed.operation_id)
+                                    .with_delivery(DeliveryState::Failed)
+                                    .normalized(),
+                                );
+                            }
+                            if outcome.requeued_ids.contains(&head_claimed.message_id) {
+                                return DispatchOutcome::Queued {
+                                    defer_reason: Some(defer_reason),
+                                    last_attempt_at: Some(finish_now),
+                                    target_paused_reason: None,
+                                    to_brief,
+                                };
+                            }
+                            return DispatchOutcome::Failed(
+                                PatmatError::new(
+                                    ErrorCode::OperationConflict,
+                                    format!(
+                                        "Queue item {} state changed concurrently during deferral; inspect `patmat result {}`.",
+                                        head_claimed.message_id, head_claimed.message_id
+                                    ),
+                                )
+                                .with_stage("delivery")
+                                .with_request_id(&head_claimed.message_id)
+                                .with_operation_id(&head_claimed.operation_id)
+                                .normalized(),
+                            );
+                        }
+                    }
                 }
 
                 let is_gone = is_confirmed_target_gone_code(class.host_code.as_deref());
@@ -1959,9 +2192,6 @@ fn dispatch_batch_under_lock(
                         finish_now,
                     )
                 };
-                for it in &claimed_items {
-                    state.waiters.notify_ask(&it.message_id);
-                }
                 if let Err(e) = tx_res {
                     return DispatchOutcome::StoreFailure(tx_c_store_error(
                         &head_claimed,
@@ -1969,21 +2199,38 @@ fn dispatch_batch_under_lock(
                         &e.message,
                     ));
                 }
-                if is_gone {
-                    let affected = {
+                let terminated = if is_gone {
+                    let res = {
                         let mut store = state.store();
-                        store
-                            .end_target_and_terminate_queue(
-                                &head_claimed.target_instance_id,
-                                class.host_code.as_deref().unwrap_or("target_gone"),
-                                finish_now,
-                            )
-                            .unwrap_or_default()
+                        store.end_target_and_terminate_queue_detailed(
+                            &head_claimed.target_instance_id,
+                            class.host_code.as_deref().unwrap_or("target_gone"),
+                            finish_now,
+                        )
                     };
-                    for id in affected {
-                        state.waiters.notify_ask(&id);
+                    match res {
+                        Ok(outcome) => Some(outcome),
+                        Err(e) => {
+                            drop(target_guard.take());
+                            #[cfg(feature = "test-support")]
+                            drop(_reacquired_guard.take());
+                            for it in &claimed_items {
+                                state.waiters.notify_ask(&it.message_id);
+                            }
+                            wake_failed_batch_and_terminated_queue(state, &claimed_items, None);
+                            return DispatchOutcome::StoreFailure(e);
+                        }
                     }
+                } else {
+                    None
+                };
+                drop(target_guard.take());
+                #[cfg(feature = "test-support")]
+                drop(_reacquired_guard.take());
+                for it in &claimed_items {
+                    state.waiters.notify_ask(&it.message_id);
                 }
+                wake_failed_batch_and_terminated_queue(state, &claimed_items, terminated.as_ref());
                 return DispatchOutcome::Failed(head_err);
             }
 
@@ -2028,9 +2275,6 @@ fn dispatch_batch_under_lock(
                 )
             };
             if let Err(e) = tx_res {
-                for it in &claimed_items {
-                    state.waiters.notify_ask(&it.message_id);
-                }
                 return DispatchOutcome::StoreFailure(tx_c_store_error(
                     &head_claimed,
                     DeliveryState::Unknown,
@@ -2038,6 +2282,9 @@ fn dispatch_batch_under_lock(
                 ));
             }
             let auto_confirmed_all = run_auto_verification_for_unknown_batch(state, &claimed_items);
+            drop(target_guard.take());
+            #[cfg(feature = "test-support")]
+            drop(_reacquired_guard.take());
             for it in &claimed_items {
                 state.waiters.notify_ask(&it.message_id);
             }
@@ -2290,6 +2537,62 @@ fn run_auto_verification_for_unknown_batch(
 /// Guards each individual item's verification + DB update with `state.try_enter_mutation()` so
 /// graceful shutdown waits for an already-admitted item to finish and never starts new host probes
 /// or DB writes once stopping is set (FIX-15).
+fn verify_pending_unknowns_for_ids(state: Arc<DaemonState>, filter_ids: Vec<String>) {
+    if state.is_stopping() || filter_ids.is_empty() {
+        return;
+    }
+    let pending: Vec<DeliveryQueueItem> = {
+        let store = state.store();
+        store
+            .list_pending_unknown_resolutions()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|it| filter_ids.contains(&it.message_id))
+            .collect()
+    };
+    if pending.is_empty() {
+        return;
+    }
+    let _ = thread::Builder::new()
+        .name("verify-revoke-unk".into())
+        .spawn(move || {
+            for item in pending {
+                let Ok(_mutation) = state.try_enter_mutation() else {
+                    break;
+                };
+                let target_lock = state.instance_locks.lock_for(&item.target_instance_id);
+                let _guard = target_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let report = verify_unknown_item_live(&state, &item);
+                let source = if report.reply_committed || report.auto_result_committed {
+                    ResolutionSource::LateEvidence
+                } else {
+                    ResolutionSource::AutoVerified
+                };
+                let outcome = {
+                    let mut store = state.store();
+                    store
+                        .record_auto_verification_result(
+                            &item.message_id,
+                            &report,
+                            source,
+                            now_utc_ms(),
+                        )
+                        .ok()
+                        .flatten()
+                };
+                drop(_guard);
+                if let Some(out) = outcome {
+                    if out.resolved_now {
+                        state.waiters.notify_ask(&item.message_id);
+                    }
+                    if out.target_unpaused {
+                        state.queue.nudge_target(&item.target_instance_id);
+                    }
+                }
+            }
+        });
+}
+
 fn verify_pending_unknowns_on_startup(state: Arc<DaemonState>) {
     if state.is_stopping() {
         return;

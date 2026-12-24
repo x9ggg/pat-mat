@@ -163,6 +163,8 @@ impl std::fmt::Display for ManagedTurnState {
 pub enum ManagedTurnOutcome {
     Answered,
     Refused,
+    Clarification,
+    AutoFailed,
     Interrupted,
     Exited,
     Abandoned,
@@ -173,6 +175,8 @@ impl ManagedTurnOutcome {
         match self {
             ManagedTurnOutcome::Answered => "answered",
             ManagedTurnOutcome::Refused => "refused",
+            ManagedTurnOutcome::Clarification => "clarification",
+            ManagedTurnOutcome::AutoFailed => "auto_failed",
             ManagedTurnOutcome::Interrupted => "interrupted",
             ManagedTurnOutcome::Exited => "exited",
             ManagedTurnOutcome::Abandoned => "abandoned",
@@ -183,6 +187,8 @@ impl ManagedTurnOutcome {
         match raw {
             "answered" => Some(ManagedTurnOutcome::Answered),
             "refused" => Some(ManagedTurnOutcome::Refused),
+            "clarification" => Some(ManagedTurnOutcome::Clarification),
+            "auto_failed" => Some(ManagedTurnOutcome::AutoFailed),
             "interrupted" => Some(ManagedTurnOutcome::Interrupted),
             "exited" => Some(ManagedTurnOutcome::Exited),
             "abandoned" => Some(ManagedTurnOutcome::Abandoned),
@@ -784,6 +790,8 @@ mod tests {
         for outcome in [
             ManagedTurnOutcome::Answered,
             ManagedTurnOutcome::Refused,
+            ManagedTurnOutcome::Clarification,
+            ManagedTurnOutcome::AutoFailed,
             ManagedTurnOutcome::Interrupted,
             ManagedTurnOutcome::Exited,
             ManagedTurnOutcome::Abandoned,

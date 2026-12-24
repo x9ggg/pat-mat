@@ -795,7 +795,29 @@ pub fn match_dsh_acp_turn_from_bytes(
                 source: "dsh_acp_events".to_string(),
             },
         },
-        Some("error") | Some("refusal") => DshMatchOutcome::Matched {
+        Some("refusal") => {
+            let trimmed = assistant_buf.trim();
+            let body = if !trimmed.is_empty() {
+                Some(trimmed.to_string())
+            } else {
+                completed_error_detail
+            };
+            DshMatchOutcome::Matched {
+                kind: AutoResultKind::Refused,
+                body,
+                evidence: DshMatchEvidence {
+                    session_id,
+                    turn_id,
+                    baseline_offset,
+                    matched_user_offset,
+                    end_offset: matched_end_offset,
+                    duration_ms,
+                    match_kind: "acp_stop_refusal".to_string(),
+                    source: "dsh_acp_events".to_string(),
+                },
+            }
+        }
+        Some("error") => DshMatchOutcome::Matched {
             kind: AutoResultKind::Failed,
             body: completed_error_detail,
             evidence: DshMatchEvidence {
@@ -805,10 +827,7 @@ pub fn match_dsh_acp_turn_from_bytes(
                 matched_user_offset,
                 end_offset: matched_end_offset,
                 duration_ms,
-                match_kind: format!(
-                    "acp_stop_{}",
-                    completed_stop_reason.as_deref().unwrap_or("error")
-                ),
+                match_kind: "acp_stop_error".to_string(),
                 source: "dsh_acp_events".to_string(),
             },
         },
@@ -1089,5 +1108,22 @@ mod tests {
             filter_unverified_dsh_candidates(&[c1, c2], Some("/work/repo"), &[], 1500).len(),
             2
         );
+    }
+
+    #[test]
+    fn p6_dsh_refusal_maps_to_refused_distinct_from_failed() {
+        let sid = "acp-sess-refusal-p6";
+        let refusal = jsonl(&[
+            json!({"seq": 1, "event": "prompt_submitted", "session_id": sid, "prompt_id": 1, "ts_ms": 100, "text": "[pat&mat send m-ref]"}),
+            json!({"seq": 2, "event": "session_update", "session_id": sid, "prompt_id": 1, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Policy refusal explanation"}}}),
+            json!({"seq": 3, "event": "prompt_completed", "session_id": sid, "prompt_id": 1, "stop_reason": "refusal", "ts_ms": 200}),
+        ]);
+        match match_dsh_acp_turn_from_bytes(&refusal, Some(sid), "[pat&mat send m-ref]", 0) {
+            DshMatchOutcome::Matched { kind, body, .. } => {
+                assert_eq!(kind, AutoResultKind::Refused);
+                assert_eq!(body.as_deref(), Some("Policy refusal explanation"));
+            }
+            other => panic!("expected AutoResultKind::Refused, got {other:?}"),
+        }
     }
 }

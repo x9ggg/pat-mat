@@ -317,6 +317,16 @@ fn management_direct_ipc_required_err() -> PatmatError {
     .with_retry_safe(false)
 }
 
+fn direct_only_ordinary_ipc_required_err() -> PatmatError {
+    PatmatError::new(
+        ErrorCode::NotAuthorized,
+        "direct local IPC is restricted; prompt-bounded text answers strictly require a direct verifiable local IPC connection and cannot fall back to private file-relay.",
+    )
+    .with_stage("auth")
+    .with_recovery(ErrorRecovery::NeedsUser)
+    .with_retry_safe(false)
+}
+
 fn client_kind_wire_str(kind: ClientKind) -> &'static str {
     match kind {
         ClientKind::Cli => "cli",
@@ -452,19 +462,24 @@ impl RelayClient {
         cancel: Option<&CancelToken>,
         is_interrupted: impl Fn() -> bool,
     ) -> CancellableCall<RpcResponse> {
-        // Defense-in-depth client check: never emit management/daemon-control methods over relay.
-        let allowed = Method::parse(method)
+        // Defense-in-depth client check: never emit management/daemon-control methods OR
+        // prompt-bounded restricted text answers over private file-relay (zero persistence!).
+        let parsed_method = Method::parse(method);
+        let allowed = parsed_method
             .is_some_and(|m| is_allowed_on_private_relay(m, &params_val, self.client_kind));
         if !allowed {
-            return CancellableCall::Err(
-                PatmatError::new(
-                    ErrorCode::NotAuthorized,
-                    format!(
-                        "method '{method}' is not permitted over private file-relay; global management requires direct verifiable IPC."
-                    ),
+            let msg = if parsed_method == Some(Method::Answer) {
+                "prompt-bounded text answers are forbidden over private file-relay to guarantee zero persistence; direct verifiable IPC is required."
+                    .to_string()
+            } else {
+                format!(
+                    "method '{method}' is not permitted over private file-relay; global management requires direct verifiable IPC."
                 )
-                .with_stage("auth")
-                .with_retry_safe(false),
+            };
+            return CancellableCall::Err(
+                PatmatError::new(ErrorCode::NotAuthorized, msg)
+                    .with_stage("auth")
+                    .with_retry_safe(false),
             );
         }
 
@@ -863,6 +878,30 @@ impl DaemonClient {
         }
         let (client, _) = Self::connect_or_start_with_mode(paths, kind, DaemonStartMode::OnDemand)?;
         Ok(client)
+    }
+
+    /// Connect to the daemon strictly over direct local IPC for privacy-sensitive ordinary
+    /// operations (such as prompt-bounded `answer` with `prompt_text`) that MUST NEVER fall back
+    /// to private file-relay. When direct local IPC is restricted (including
+    /// `PATMAT_TEST_RESTRICT_DIRECT_IPC=1`), returns `ErrorCode::NotAuthorized` (exit 9, stage
+    /// `"auth"`, `retry_safe = false`) without probing or touching the relay directory.
+    pub fn connect_or_start_direct_only_ordinary(
+        paths: &RuntimePaths,
+        kind: ClientKind,
+    ) -> Result<Self, PatmatError> {
+        if !matches!(kind, ClientKind::Cli | ClientKind::Mcp | ClientKind::Doctor) {
+            return Self::connect_or_start(paths, kind);
+        }
+        if test_simulated_direct_ipc_restricted(paths) {
+            return Err(direct_only_ordinary_ipc_required_err());
+        }
+        match Self::connect_or_start_with_mode_classified(paths, kind, DaemonStartMode::OnDemand) {
+            Ok((client, _)) => Ok(client),
+            Err(failure) if failure.allows_ordinary_relay_fallback() => {
+                Err(direct_only_ordinary_ipc_required_err())
+            }
+            Err(failure) => Err(failure.into_patmat_error()),
+        }
     }
 
     /// Connect to the daemon for ordinary collaboration and already-permitted parent/child
@@ -1835,6 +1874,134 @@ mod tests {
             assert_eq!(
                 mgmt_mcp_res.err().expect("ManageMcp must fail").code,
                 ErrorCode::AuthDenied
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn m4_private_relay_blocks_answer_prompt_text_before_file_write_and_preserves_loopback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::daemon::handlers::{is_allowed_on_loopback_http, is_allowed_on_private_relay};
+
+        let choice_params = serde_json::json!({
+            "caller": {"host": "herdr"},
+            "args": {
+                "child": "worker",
+                "prompt_id": "prm_0123456789abcdef0123456789abcdef",
+                "choice": "1"
+            }
+        });
+        let text_canary = "CANARY_RELAY_CLIENT_BLOCKED_TEXT_99";
+        let text_params = serde_json::json!({
+            "caller": {"host": "herdr"},
+            "args": {
+                "child": "worker",
+                "prompt_id": "prm_0123456789abcdef0123456789abcdef",
+                "prompt_text": text_canary
+            }
+        });
+        let null_text_params = serde_json::json!({
+            "caller": {"host": "herdr"},
+            "args": {
+                "child": "worker",
+                "prompt_id": "prm_0123456789abcdef0123456789abcdef",
+                "choice": "1",
+                "prompt_text": null
+            }
+        });
+        let malformed_args_params = serde_json::json!({
+            "caller": {"host": "herdr"},
+            "args": "not-an-object"
+        });
+
+        // Private relay allows structured choice-only Answer, blocks ANY prompt_text/malformed args.
+        assert!(is_allowed_on_private_relay(
+            Method::Answer,
+            &choice_params,
+            ClientKind::Cli
+        ));
+        assert!(is_allowed_on_private_relay(
+            Method::Answer,
+            &choice_params,
+            ClientKind::Mcp
+        ));
+        for blocked in [&text_params, &null_text_params, &malformed_args_params] {
+            assert!(!is_allowed_on_private_relay(
+                Method::Answer,
+                blocked,
+                ClientKind::Cli
+            ));
+            assert!(!is_allowed_on_private_relay(
+                Method::Answer,
+                blocked,
+                ClientKind::Mcp
+            ));
+        }
+
+        // Loopback HTTP also forbids Method::Answer carrying prompt_text / malformed args while
+        // preserving choice-only ordinary collaboration semantics.
+        assert!(is_allowed_on_loopback_http(
+            Method::Answer,
+            &choice_params,
+            ClientKind::Cli
+        ));
+        assert!(is_allowed_on_loopback_http(
+            Method::Answer,
+            &choice_params,
+            ClientKind::Mcp
+        ));
+        for blocked in [&text_params, &null_text_params, &malformed_args_params] {
+            assert!(!is_allowed_on_loopback_http(
+                Method::Answer,
+                blocked,
+                ClientKind::Cli
+            ));
+            assert!(!is_allowed_on_loopback_http(
+                Method::Answer,
+                blocked,
+                ClientKind::Mcp
+            ));
+        }
+        assert!(!is_allowed_on_loopback_http(
+            Method::Answer,
+            &text_params,
+            ClientKind::ManageCli
+        ));
+
+        // End-to-end client-side RelayClient defense: rejects before touching relay dirs or writing files.
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let rt_dir = tmp.path().join("rt");
+        fs::create_dir_all(&rt_dir).unwrap();
+        fs::set_permissions(&rt_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let paths = test_paths(state_dir, rt_dir);
+        seed_valid_relay_descriptor(&paths, vec![HostKind::Herdr]);
+
+        let (mut relay, _) =
+            RelayClient::open(&paths, ClientKind::Cli, HostKind::Herdr).expect("open relay");
+        let res =
+            relay.call_cancellable_raw("answer", text_params, Duration::from_secs(2), None, || {
+                false
+            });
+        let CancellableCall::Err(err) = res else {
+            panic!("RelayClient MUST reject Method::Answer with prompt_text before writing files");
+        };
+        assert_eq!(err.code, ErrorCode::NotAuthorized);
+        assert!(
+            !err.message.contains(text_canary),
+            "relay rejection error must NEVER echo prompt_text canary"
+        );
+        for dir in [
+            paths.relay_requests_dir(),
+            paths.relay_responses_dir(),
+            paths.relay_leases_dir(),
+        ] {
+            let entries: Vec<_> = fs::read_dir(&dir).unwrap().filter_map(Result::ok).collect();
+            assert!(
+                entries.is_empty(),
+                "zero relay files may be created when prompt_text is blocked: {dir:?} -> {entries:?}"
             );
         }
     }

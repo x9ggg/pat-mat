@@ -865,7 +865,11 @@ fn log_http_outcome(
             stage: Some("loopback_http"),
             error_code,
             duration_ms: Some(start.elapsed().as_millis() as u64),
-            byte_count: Some(byte_count),
+            byte_count: if handlers::should_redact_logged_byte_count(method) {
+                None
+            } else {
+                Some(byte_count)
+            },
         },
     );
 }

@@ -218,6 +218,7 @@ pub fn derive_result_status(p: &PersistedAskRecord) -> Option<String> {
                 AutoResultKind::Clarification => "clarification",
                 AutoResultKind::NoOutput => "no_output",
                 AutoResultKind::Failed => "failed",
+                AutoResultKind::Refused => "refused",
                 AutoResultKind::Interrupted => "interrupted",
             }
             .to_string(),
@@ -231,6 +232,8 @@ pub fn derive_result_status(p: &PersistedAskRecord) -> Option<String> {
             }
             ManagedTurnOutcome::Answered => Some("answered".to_string()),
             ManagedTurnOutcome::Refused => Some("refused".to_string()),
+            ManagedTurnOutcome::Clarification => Some("clarification".to_string()),
+            ManagedTurnOutcome::AutoFailed => Some("failed".to_string()),
         };
     }
     if p.turn_state == Some(ManagedTurnState::AwaitingReply) {

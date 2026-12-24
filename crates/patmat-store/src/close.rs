@@ -845,14 +845,15 @@ impl Store {
             };
 
             let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
-            let ended_ids = crate::queue::terminate_queued_items_for_ended_target_in_tx(
-                &tx,
-                self.schema_version,
-                instance_id,
-                reason_code,
-                answered_ms,
-                now_ms,
-            )?;
+            let ended_ids =
+                crate::queue::terminate_queued_items_for_ended_target_without_notifications_in_tx(
+                    &tx,
+                    self.schema_version,
+                    instance_id,
+                    reason_code,
+                    answered_ms,
+                    now_ms,
+                )?;
             for id in &ended_ids {
                 push_wake(id);
             }

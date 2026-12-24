@@ -313,6 +313,7 @@ pub(crate) fn pending_slot_occupied_rpc_error(
         message_kind: existing.message_kind.as_str().to_string(),
         subject: existing.subject.clone(),
         body: existing.body.clone(),
+        body_is_escaped: existing.body_is_escaped,
         target_instance_id: existing.target_instance_id.clone(),
         target_address: existing.target_address.clone(),
         queue_state: QueueItemState::Queued.as_str().to_string(),
@@ -874,6 +875,11 @@ pub fn handle_ask(
                             .flatten()
                             .is_some_and(|it| it.state == QueueItemState::Queued)
                     }
+                    SubagentBusyReason::PendingParentQueue {
+                        initiator_id,
+                        queue_state: QueueItemState::Queued,
+                        ..
+                    } if initiator_id == &caller_inst.instance_id => true,
                     _ => false,
                 };
                 let explicit_replace = parsed.args.replace || parsed.args.replace_id.is_some();

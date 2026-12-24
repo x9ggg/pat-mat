@@ -575,6 +575,21 @@ pub fn run_foreground_with_options(opts: DaemonRunOptions) -> Result<(), PatmatE
     auto_result::start_auto_result_observer(Arc::clone(&state));
     handlers::manage_close::start_parent_exit_monitor(Arc::clone(&state));
     handlers::manage_close::reconcile_ended_parents_on_startup(Arc::clone(&state));
+    let discovery_observer = match handlers::manage::start_discovery_observer(Arc::clone(&state)) {
+        Ok(observer) => observer,
+        Err(err) => {
+            state.request_stop_with_reason(DaemonStopReason::CrashOrUnclean);
+            state.dsh.notify_reply_queues();
+            let _ = state.wait_for_active_mutations_drain(effective_shutdown_drain_timeout(&paths));
+            state.dsh.shutdown_all(&state);
+            let _ = ExecutionReattachRegistry::detach_surviving_on_stop(
+                &paths,
+                state.generation,
+                now_utc_ms(),
+            );
+            return Err(err);
+        }
+    };
 
     // 4b. Initialize optional host-permitted private file-relay & loopback-only HTTP entry BEFORE
     //     binding the primary IPC socket so `relay.json`, `loopback.token`, and `loopback.addr`
@@ -654,6 +669,9 @@ pub fn run_foreground_with_options(opts: DaemonRunOptions) -> Result<(), PatmatE
     };
 
     // 5. Bind listener socket/pipe with owner-only permissions (rulings Q6, Q9 step 8).
+    #[cfg(feature = "test-support")]
+    crate::daemon::state::test_wait_background_barrier(&state, "before_listener_bind", "bind");
+
     let bind_res: Result<LocalIpcListener, PatmatError> = (|| {
         #[allow(unused_mut)]
         let mut listener = LocalIpcListener::bind(&paths.socket_path).map_err(|e| {
@@ -690,7 +708,11 @@ pub fn run_foreground_with_options(opts: DaemonRunOptions) -> Result<(), PatmatE
         Err(err) => {
             state.request_stop_with_reason(DaemonStopReason::CrashOrUnclean);
             state.dsh.notify_reply_queues();
-            let _ = state.wait_for_active_mutations_drain(effective_shutdown_drain_timeout(&paths));
+            let shutdown_deadline = Instant::now() + effective_shutdown_drain_timeout(&paths);
+            let _ = discovery_observer.shutdown(shutdown_deadline);
+            let _ = state.wait_for_active_mutations_drain(
+                shutdown_deadline.saturating_duration_since(Instant::now()),
+            );
             state.dsh.shutdown_all(&state);
             let _ = ExecutionReattachRegistry::detach_surviving_on_stop(
                 &paths,
@@ -820,21 +842,39 @@ pub fn run_foreground_with_options(opts: DaemonRunOptions) -> Result<(), PatmatE
         }
     }
 
-    // 7. Graceful shutdown (FIX-15 / STD-12):
+    // 7. Graceful shutdown (FIX-15 / STD-12 / S-H2):
     //    1. Mark stopping (`request_stop_with_reason`), rejecting new mutations and claims.
-    //    2. Wake waiters, queue workers, and background loops immediately.
+    //    2. Wake discovery, host watchers, waiters, queue workers, and background loops immediately.
     let stop_reason = state.stop_reason().unwrap_or(DaemonStopReason::Signal);
     state.request_stop_with_reason(stop_reason);
     state.dsh.notify_reply_queues();
 
-    //    3. Wait for already-admitted short-lived `active_mutations` to drain (preserving the 60s
-    //       `SHUTDOWN_DRAIN_TIMEOUT` cap) BEFORE detaching live `dsh` ACP sessions so in-flight
-    //       mutations finish reading live bindings/events and committing write-backs cleanly.
-    //       On timeout, log ONLY the redacted undrained count (zero content/paths/secrets) and
-    //       never forge completed or safe-unsent (claimed items recover to `unknown` on startup).
+    //    3. Stop discovery observer + host watchers (reaping subprocesses) and wait for already-
+    //       admitted short-lived `active_mutations` to drain within the SAME shutdown deadline cap
+    //       (preserving `SHUTDOWN_DRAIN_TIMEOUT` without extending daemon stop latency) BEFORE
+    //       detaching live `dsh` ACP sessions.
     let drain_started = Instant::now();
-    let undrained_mutations =
-        state.wait_for_active_mutations_drain(effective_shutdown_drain_timeout(&paths));
+    let shutdown_deadline = drain_started + effective_shutdown_drain_timeout(&paths);
+    if discovery_observer.shutdown(shutdown_deadline).is_err() {
+        append_redacted_log(
+            &daemon_log,
+            true,
+            &RedactedLogEntry {
+                direction: "internal",
+                method: "discovery_shutdown_timeout",
+                request_id: None,
+                operation_id: None,
+                host: None,
+                stage: Some("daemon"),
+                error_code: Some("shutdown_drain_timeout"),
+                duration_ms: Some(drain_started.elapsed().as_millis() as u64),
+                byte_count: None,
+            },
+        );
+    }
+    let undrained_mutations = state.wait_for_active_mutations_drain(
+        shutdown_deadline.saturating_duration_since(Instant::now()),
+    );
     if undrained_mutations > 0 {
         let drain_stage = format!("daemon:undrained={undrained_mutations}");
         state.record_last_error(LastDaemonError::redacted(
@@ -1192,7 +1232,11 @@ fn handle_connection(
                     stage: Some("ipc"),
                     error_code: Some(code.as_str()),
                     duration_ms: Some(start.elapsed().as_millis() as u64),
-                    byte_count: Some(byte_count),
+                    byte_count: if handlers::should_redact_logged_byte_count(&method_name) {
+                        None
+                    } else {
+                        Some(byte_count)
+                    },
                 },
             );
         }

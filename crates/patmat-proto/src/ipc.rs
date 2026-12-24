@@ -1,7 +1,7 @@
 //! JSON-RPC 2.0 envelopes, the `hello` handshake and the method payloads shared by client and
 //! daemon. Request arguments reject unknown fields; readers ignore unknown response fields.
 
-use patmat_core::answer::AnswerStatus;
+use patmat_core::answer::{AnswerStatus, PromptTextConstraint};
 use patmat_core::close::{
     AffectedTaskOutcomeKind, CloseImpactReason, CloseItemOutcomeKind, CloseStatus,
 };
@@ -383,6 +383,9 @@ pub mod capability {
     /// Daemon supports parent-only structured sub-agent dialog answering (`Method::Answer`) with
     /// ephemeral in-memory one-time `prompt_id` issuance in `peek` and zero persistence (`#30`).
     pub const MANAGED_ANSWER_V1: &str = "managed.answer.v1";
+    /// Daemon supports parent-only prompt-bounded single-line text answering (`prompt_text`) on
+    /// `Method::Answer` over direct IPC with zero persistence (Phase 3 Spec #78).
+    pub const MANAGED_ANSWER_TEXT_V1: &str = "managed.answer.text.v1";
     /// Daemon supports per-target durable delivery queueing, crash-safe send claim, host-specific
     /// input protection, sub-agent busy reasons, and per-target pause on `delivery_unknown` (`#39`).
     pub const DELIVERY_QUEUE_V1: &str = "delivery.queue.v1";
@@ -451,6 +454,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     capability::SPAWN_RESERVATIONS_V1,
     capability::PEEK_AND_PROGRESS_V1,
     capability::MANAGED_ANSWER_V1,
+    capability::MANAGED_ANSWER_TEXT_V1,
     capability::DELIVERY_QUEUE_V1,
     capability::QUEUE_CONTROL_V1,
     capability::MANAGEMENT_PHASE3_AUTH_V1,
@@ -997,6 +1001,8 @@ pub struct PendingSlotInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
     pub body: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub body_is_escaped: bool,
     pub target_instance_id: String,
     pub target_address: String,
     pub queue_state: String,
@@ -1025,7 +1031,14 @@ impl PendingSlotInfo {
         if let Some(subj) = self.subject.as_deref().filter(|s| !s.is_empty()) {
             lines.push(format!("subject: {subj}"));
         }
-        lines.push(format!("content:\n{}", self.body));
+        if self.body_is_escaped {
+            lines.push(format!(
+                "content (escaped legacy envelope preview):\n{}",
+                self.body
+            ));
+        } else {
+            lines.push(format!("content:\n{}", self.body));
+        }
         lines.join("\n")
     }
 }
@@ -1604,7 +1617,7 @@ impl RequestRecord {
             || self.discrepancy.is_some()
             || matches!(
                 self.result_availability.as_deref(),
-                Some("clarification" | "no_output" | "unmatched" | "failed")
+                Some("clarification" | "refused" | "no_output" | "unmatched" | "failed")
             )
         {
             let mut rparts = Vec::new();
@@ -2179,6 +2192,9 @@ pub struct PeekBlockingPrompt {
     pub prompt_generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_actions: Vec<String>,
+    /// Optional single-line text capability present ONLY for recognized prompt-bounded text dialogs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_input: Option<PromptTextConstraint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2299,8 +2315,18 @@ impl PeekResult {
                     .expires_at
                     .map(|ts| format!("  |  expires_at={ts}"))
                     .unwrap_or_default();
+                let txt = blk
+                    .text_input
+                    .as_ref()
+                    .map(|tc| {
+                        format!(
+                            "  |  text_input: max_bytes={} ({})",
+                            tc.max_bytes, tc.policy_id
+                        )
+                    })
+                    .unwrap_or_default();
                 out.push(format!(
-                    "prompt_id: {pid}  |  allowed_actions: [{actions}]{exp}"
+                    "prompt_id: {pid}  |  allowed_actions: [{actions}]{txt}{exp}"
                 ));
             }
             if let Some(ref hh) = blk.human_handoff {
@@ -2317,8 +2343,11 @@ impl PeekResult {
     }
 }
 
-/// Arguments for parent-only structured sub-agent dialog answering (`Method::Answer`, Phase 2 #30).
-/// Deliberately accepts ONLY structured `prompt_id` + `choice` (never unrestricted raw `--keys`).
+/// Arguments for parent-only sub-agent dialog answering (`Method::Answer`, Phase 2 #30 & Phase 3 Spec #78).
+/// Accepts either a structured `choice` from `allowed_actions` OR prompt-bounded single-line
+/// `prompt_text` (mutually exclusive; `prompt_text` is permitted ONLY when `peek` advertised
+/// `text_input` on the referenced `prompt_id`, requires direct IPC, and is never persisted).
+/// Unrestricted raw `--keys` or arbitrary terminal injection remain strictly forbidden.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AnswerArgs {
@@ -2329,8 +2358,33 @@ pub struct AnswerArgs {
     /// `still_blocked` `answer` response (`prm_<32 hex>`).
     pub prompt_id: String,
     /// Structured choice token from the prompt's `allowed_actions` (`1`..=`9`, `yes`, `no`,
-    /// `always`, `cancel`).
+    /// `always`, `cancel`). Mutually exclusive with `prompt_text`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub choice: String,
+    /// Optional prompt-bounded single-line text answer, permitted ONLY when `peek` advertised
+    /// `text_input`. Mutually exclusive with `choice`. NEVER persisted to SQLite, WAL, logs,
+    /// backups, or private file-relay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_text: Option<String>,
+}
+
+impl AnswerArgs {
+    /// Canonical JSON bytes safe for SQLite `operations.args_sha256` persistence.
+    ///
+    /// For `prompt_text` answers, excludes the raw text, its byte length, and any raw-text digest
+    /// so neither plaintext nor an offline-guessable hash can ever enter SQLite, WAL, logs, or
+    /// backups.
+    pub fn canonical_args_redacted_for_persistence(&self) -> Result<Vec<u8>, serde_json::Error> {
+        if self.prompt_text.is_some() {
+            serde_json::to_vec(&serde_json::json!({
+                "child": self.child,
+                "prompt_id": self.prompt_id,
+                "mode": "restricted_text",
+            }))
+        } else {
+            serde_json::to_vec(self)
+        }
+    }
 }
 
 /// Ephemeral response returned by IPC `answer` (Phase 2 #30).
@@ -2425,8 +2479,18 @@ impl AnswerResult {
                     .expires_at
                     .map(|ts| format!("  |  expires_at={ts}"))
                     .unwrap_or_default();
+                let txt = blk
+                    .text_input
+                    .as_ref()
+                    .map(|tc| {
+                        format!(
+                            "  |  text_input: max_bytes={} ({})",
+                            tc.max_bytes, tc.policy_id
+                        )
+                    })
+                    .unwrap_or_default();
                 out.push(format!(
-                    "prompt_id: {pid}  |  allowed_actions: [{actions}]{exp}"
+                    "prompt_id: {pid}  |  allowed_actions: [{actions}]{txt}{exp}"
                 ));
             }
         }
@@ -3805,8 +3869,18 @@ impl PeekAgentResult {
                     .expires_at
                     .map(|ts| format!("  |  expires_at={ts}"))
                     .unwrap_or_default();
+                let txt = blk
+                    .text_input
+                    .as_ref()
+                    .map(|tc| {
+                        format!(
+                            "  |  text_input: max_bytes={} ({})",
+                            tc.max_bytes, tc.policy_id
+                        )
+                    })
+                    .unwrap_or_default();
                 out.push(format!(
-                    "prompt_id: {pid}  |  allowed_actions: [{actions}]{exp}"
+                    "prompt_id: {pid}  |  allowed_actions: [{actions}]{txt}{exp}"
                 ));
             }
             if let Some(ref hh) = blk.human_handoff {
@@ -3911,8 +3985,10 @@ impl InterruptAgentResult {
     }
 }
 
-/// Arguments for management `answer_dialog` (Phase 3 #37).
-/// Strictly accepts ONLY structured `to` + `prompt_id` + `choice` (forbids arbitrary keys/text).
+/// Arguments for management `answer_dialog` (Phase 3 #37 / Spec #78).
+/// Accepts either a structured `choice` OR prompt-bounded single-line `prompt_text` (mutually
+/// exclusive; `prompt_text` is permitted ONLY when the referenced `prompt_id` explicitly advertised
+/// `text_input` capabilities). Arbitrary keys or free-form terminal injection are strictly forbidden.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AnswerDialogArgs {
@@ -3923,8 +3999,43 @@ pub struct AnswerDialogArgs {
     /// previous `still_blocked` `answer_dialog` response (`prm_<32 hex>`).
     pub prompt_id: String,
     /// Structured choice token from the prompt's `allowed_actions` (`1`..=`9`, `yes`, `no`,
-    /// `always`, `cancel`). Arbitrary keys or free-form text are strictly forbidden.
+    /// `always`, `cancel`). Mutually exclusive with `prompt_text`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub choice: String,
+    /// Optional prompt-bounded single-line text answer, permitted ONLY when the prompt advertised
+    /// `text_input`. Mutually exclusive with `choice`. NEVER persisted to SQLite, WAL, logs, or
+    /// backups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_text: Option<String>,
+}
+
+impl AnswerDialogArgs {
+    /// Canonical JSON bytes safe for auth binding and SQLite `operations.args_sha256` persistence.
+    ///
+    /// For `prompt_text` answers, excludes the raw text AND its byte length so neither plaintext
+    /// nor an offline-guessable bare SHA-256 digest of low-entropy input can ever enter SQLite,
+    /// WAL, logs, or backups.
+    pub fn canonical_args_redacted_for_persistence(&self) -> Result<Vec<u8>, serde_json::Error> {
+        if self.prompt_text.is_some() {
+            serde_json::to_vec(&serde_json::json!({
+                "to": self.to,
+                "prompt_id": self.prompt_id,
+                "mode": "restricted_text",
+            }))
+        } else {
+            serde_json::to_vec(self)
+        }
+    }
+
+    /// Copy safe to send over local CLI auth initiation RPCs (strips raw `prompt_text`).
+    pub fn redacted_for_auth_ipc(&self) -> Self {
+        Self {
+            to: self.to.clone(),
+            prompt_id: self.prompt_id.clone(),
+            choice: self.choice.clone(),
+            prompt_text: self.prompt_text.as_ref().map(|_| "<redacted>".to_string()),
+        }
+    }
 }
 
 /// Parameters for management `answer_dialog` (Phase 3 #37).
@@ -4026,7 +4137,19 @@ impl AnswerDialogResult {
                 } else {
                     blk.allowed_actions.join(", ")
                 };
-                out.push(format!("prompt_id: {pid}  |  allowed_actions: [{actions}]"));
+                let txt = blk
+                    .text_input
+                    .as_ref()
+                    .map(|tc| {
+                        format!(
+                            "  |  text_input: max_bytes={} ({})",
+                            tc.max_bytes, tc.policy_id
+                        )
+                    })
+                    .unwrap_or_default();
+                out.push(format!(
+                    "prompt_id: {pid}  |  allowed_actions: [{actions}]{txt}"
+                ));
             }
         }
         if self.status != AnswerStatus::Unblocked {
@@ -4759,6 +4882,7 @@ mod tests {
                 prompt_id: Some("prm_0123456789abcdef0123456789abcdef".into()),
                 prompt_generation: Some(1),
                 allowed_actions: vec!["1".into(), "2".into(), "cancel".into()],
+                text_input: None,
                 expires_at: Some(1_700_000_125_000),
                 human_handoff: Some(HumanHandoffPath {
                     host: HostKind::Herdr,
@@ -4793,21 +4917,69 @@ mod tests {
     #[test]
     fn answer_protocol_types_reject_raw_keys_and_advertise_capability() {
         assert!(DAEMON_CAPABILITIES.contains(&capability::MANAGED_ANSWER_V1));
+        assert!(DAEMON_CAPABILITIES.contains(&capability::MANAGED_ANSWER_TEXT_V1));
         assert_eq!(Method::parse("answer"), Some(Method::Answer));
 
-        // AnswerArgs rejects unknown fields including `keys` (deny_unknown_fields).
-        assert!(
-            serde_json::from_str::<AnswerArgs>(
-                r#"{"child":"worker","prompt_id":"prm_0123456789abcdef0123456789abcdef","choice":"1","keys":["enter"]}"#
-            )
-            .is_err()
-        );
+        // AnswerArgs rejects unknown fields including `keys`, `raw_keys`, `text` (deny_unknown_fields).
+        for bad in [
+            r#"{"child":"worker","prompt_id":"prm_0123456789abcdef0123456789abcdef","choice":"1","keys":["enter"]}"#,
+            r#"{"child":"worker","prompt_id":"prm_0123456789abcdef0123456789abcdef","raw_keys":["enter"]}"#,
+            r#"{"child":"worker","prompt_id":"prm_0123456789abcdef0123456789abcdef","text":"hello"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<AnswerArgs>(bad).is_err(),
+                "AnswerArgs must reject unknown fields: {bad}"
+            );
+        }
         let args: AnswerArgs = serde_json::from_str(
             r#"{"child":"worker","prompt_id":"prm_0123456789abcdef0123456789abcdef","choice":"1"}"#,
         )
         .unwrap();
         assert_eq!(args.child, "worker");
         assert_eq!(args.choice, "1");
+        assert_eq!(args.prompt_text, None);
+        // Choice-only serialization omits `prompt_text` for backward compatibility with older daemons.
+        let choice_wire = serde_json::to_value(&args).unwrap();
+        assert!(choice_wire.get("prompt_text").is_none());
+
+        // Restricted text mode deserializes without `choice`, omits empty `choice` on wire, and
+        // redacts both raw text AND text length from `canonical_args_redacted_for_persistence()`.
+        let text_short: AnswerArgs = serde_json::from_str(
+            r#"{"child":"worker","prompt_id":"prm_0123456789abcdef0123456789abcdef","prompt_text":"ok"}"#,
+        )
+        .unwrap();
+        let text_long = AnswerArgs {
+            child: "worker".into(),
+            prompt_id: "prm_0123456789abcdef0123456789abcdef".into(),
+            choice: String::new(),
+            prompt_text: Some("CANARY_LONG_SECRET_TEXT_1234567890_ABCDEFGHIJ".into()),
+        };
+        assert_eq!(text_short.choice, "");
+        assert_eq!(text_short.prompt_text.as_deref(), Some("ok"));
+        let text_wire = serde_json::to_value(&text_short).unwrap();
+        assert!(text_wire.get("choice").is_none());
+        assert_eq!(text_wire["prompt_text"], "ok");
+
+        let canon_short = text_short
+            .canonical_args_redacted_for_persistence()
+            .unwrap();
+        let canon_long = text_long.canonical_args_redacted_for_persistence().unwrap();
+        assert_eq!(
+            canon_short, canon_long,
+            "redacted canonical bytes must be identical across different prompt_text lengths"
+        );
+        let canon_str = String::from_utf8(canon_long).unwrap();
+        assert!(!canon_str.contains("CANARY_LONG_SECRET"));
+        assert!(!canon_str.contains("ok"));
+        let canon_val: Value = serde_json::from_str(&canon_str).unwrap();
+        assert_eq!(
+            canon_val,
+            serde_json::json!({
+                "child": "worker",
+                "prompt_id": "prm_0123456789abcdef0123456789abcdef",
+                "mode": "restricted_text"
+            })
+        );
 
         let res = AnswerResult {
             operation_id: "op_0123456789abcdef0123456789abcdef".into(),
@@ -4846,6 +5018,7 @@ mod tests {
                 prompt_id: Some("prm_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
                 prompt_generation: Some(2),
                 allowed_actions: vec!["1".into(), "2".into(), "cancel".into()],
+                text_input: None,
                 expires_at: Some(1_700_000_240_000),
                 human_handoff: None,
             }),
@@ -5249,5 +5422,72 @@ mod tests {
             serde_json::from_value::<DaemonResumeQueueResult>(populated_val).unwrap(),
             populated
         );
+    }
+
+    #[test]
+    fn request_record_render_text_includes_refused_result_availability_metadata() {
+        let rec = RequestRecord {
+            id: "web-0123456789abcdef0123456789abcdef".into(),
+            operation_id: "op_0123456789abcdef0123456789abcdef".into(),
+            from: AskFromInfo {
+                from_type: "agent".into(),
+                id: "i_from".into(),
+                connection_id: None,
+                conversation_id: None,
+                address: "web@w1:p1".into(),
+                pane_id: Some("w1:p1".into()),
+                session_id: Some("ws_1".into()),
+            },
+            to: AskToInfo {
+                instance_id: "i_to".into(),
+                host: HostKind::Herdr,
+                session_id: "ws_1".into(),
+                pane_id: "w1:p2".into(),
+                address: "claude@w1:p2".into(),
+            },
+            subject: "Deploy".into(),
+            subject_source: SubjectSource::Explicit,
+            created_at: 1000,
+            delivery: "delivered".into(),
+            execution: "turn_ended".into(),
+            answer: "answered".into(),
+            acceptance: "unverified".into(),
+            reply: None,
+            notification: None,
+            timed_out: false,
+            turn: Some(1),
+            turn_state: Some(ManagedTurnState::Closed),
+            terminal_outcome: Some(ManagedTurnOutcome::Refused),
+            result_status: Some("refused".into()),
+            queue_state: None,
+            defer_reason: None,
+            last_attempt_at: None,
+            target_paused_reason: None,
+            replaced_by: None,
+            cancel_reason: None,
+            task_kind: Some("parent_child_ask".into()),
+            result_mode: Some("auto_result".into()),
+            result_source: Some("auto_transcript".into()),
+            result_availability: Some("refused".into()),
+            auto_result: None,
+            discrepancy: None,
+            parent_instance_id: Some("i_from".into()),
+            elapsed_ms: Some(420),
+            completed_at: Some(1420),
+            notification_suppressed: None,
+            delivery_resolution: None,
+            batch: None,
+            retry_of_id: None,
+        };
+        let rendered = rec.render_text();
+        assert!(
+            rendered.contains("result_source: auto_transcript"),
+            "rendered={rendered}"
+        );
+        assert!(
+            rendered.contains("result_availability: refused"),
+            "rendered={rendered}"
+        );
+        assert!(rendered.contains("elapsed_ms: 420"), "rendered={rendered}");
     }
 }

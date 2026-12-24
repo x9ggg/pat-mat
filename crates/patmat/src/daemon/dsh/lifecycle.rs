@@ -2920,18 +2920,22 @@ impl DshManager {
 
         // Guard removes per-instance `dsh_home` automatically if launch fails before publish.
         struct DshHomeGuard {
+            state_dir: PathBuf,
             path: PathBuf,
+            uid: u32,
             disarmed: bool,
         }
         impl Drop for DshHomeGuard {
             fn drop(&mut self) {
                 if !self.disarmed {
-                    let _ = fs::remove_dir_all(&self.path);
+                    let _ = remove_owned_dsh_home(&self.state_dir, &self.path, self.uid);
                 }
             }
         }
         let mut dsh_home_guard = DshHomeGuard {
+            state_dir: state.paths.state_dir.clone(),
             path: dsh_home_path.clone(),
+            uid: state.paths.uid,
             disarmed: false,
         };
 
@@ -3763,10 +3767,6 @@ impl DshManager {
         if let Some(desc) = sess.build_reattach_descriptor(state.generation, None, now_utc_ms()) {
             let _ = ExecutionReattachRegistry::register(&state.paths, &desc);
         }
-        let _ = sess.acp.send_bridge_control(&json!({
-            "cmd": "update_metadata",
-            "instance_id": new_instance_id,
-        }));
     }
 
     /// Ownership-verified cleanup & shutdown of a formal `dsh` instance (`dismiss` / verified
@@ -4035,11 +4035,7 @@ impl DshManager {
 
         // Clean up per-instance isolated `dsh_home` (strictly scoped under `state_dir/dsh-homes/`).
         if let Some(ref dh) = sess.dsh_home {
-            let root = state.paths.state_dir.join("dsh-homes");
-            let dh_path = Path::new(dh);
-            if dh_path.starts_with(&root) && dh_path != root {
-                let _ = fs::remove_dir_all(dh_path);
-            }
+            let _ = remove_owned_dsh_home(&state.paths.state_dir, Path::new(dh), state.paths.uid);
         }
 
         Ok(CloseEvidence {
@@ -7789,6 +7785,303 @@ fn write_dsh_attach_token_file(
     Ok(())
 }
 
+fn is_symlink_or_reparse_meta(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn remove_dir_tree_no_follow(dir: &Path) -> io::Result<()> {
+    let dir_meta = fs::symlink_metadata(dir)?;
+    if is_symlink_or_reparse_meta(&dir_meta) || !dir_meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to recursively remove symlink, reparse point, or non-directory",
+        ));
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let p = entry.path();
+        let meta = match fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if is_symlink_or_reparse_meta(&meta) {
+            // Unlink symlink / Windows junction itself without following into target.
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::{FileTypeExt, MetadataExt};
+                const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+                if meta.file_type().is_symlink_dir()
+                    || (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0
+                {
+                    fs::remove_dir(&p)?;
+                } else {
+                    fs::remove_file(&p)?;
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                fs::remove_file(&p)?;
+            }
+        } else if meta.is_dir() {
+            remove_dir_tree_no_follow(&p)?;
+        } else {
+            fs::remove_file(&p)?;
+        }
+    }
+    fs::remove_dir(dir)
+}
+
+/// Safely remove an owned formal per-instance `dsh_home` directory strictly under
+/// `<state_dir>/dsh-homes/dh-<tag>` without following symlinks or Windows junctions (S6 / FIX-06).
+fn remove_owned_dsh_home(
+    state_dir: &Path,
+    candidate: &Path,
+    expected_uid: u32,
+) -> Result<(), PatmatError> {
+    use std::path::Component;
+
+    let deny = |msg: String| PatmatError::new(ErrorCode::AuthDenied, msg).with_stage("dsh");
+
+    for comp in candidate.components() {
+        if matches!(comp, Component::ParentDir | Component::CurDir) {
+            return Err(deny(
+                "refusing dsh_home cleanup containing relative traversal component".into(),
+            ));
+        }
+    }
+
+    let root = state_dir.join("dsh-homes");
+    let rel = candidate.strip_prefix(&root).map_err(|_| {
+        deny("refusing dsh_home cleanup outside trusted state_dir/dsh-homes".into())
+    })?;
+    let mut comps = rel.components();
+    let Some(Component::Normal(leaf_os)) = comps.next() else {
+        return Err(deny(
+            "refusing dsh_home cleanup: candidate must be a direct child of dsh-homes".into(),
+        ));
+    };
+    if comps.next().is_some() {
+        return Err(deny(
+            "refusing dsh_home cleanup: nested subpaths are not allowed".into(),
+        ));
+    }
+    let Some(leaf) = leaf_os.to_str() else {
+        return Err(deny(
+            "refusing dsh_home cleanup: non-UTF-8 directory name".into(),
+        ));
+    };
+    if !leaf.starts_with("dh-")
+        || leaf.len() <= 3
+        || !leaf
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(deny(
+            "refusing dsh_home cleanup: directory name does not match dh-<tag>".into(),
+        ));
+    }
+
+    let root_meta = fs::symlink_metadata(&root)
+        .map_err(|e| deny(format!("dsh-homes root unavailable: {e}")))?;
+    if is_symlink_or_reparse_meta(&root_meta) || !root_meta.is_dir() {
+        return Err(deny(
+            "refusing dsh_home cleanup: dsh-homes root is symlink/reparse or not a directory"
+                .into(),
+        ));
+    }
+    #[cfg(unix)]
+    if root_meta.uid() != expected_uid {
+        return Err(deny(
+            "refusing dsh_home cleanup: dsh-homes root owner mismatch".into(),
+        ));
+    }
+    #[cfg(windows)]
+    {
+        let _ = expected_uid;
+        patmat::sys_windows::verify_owner_only_path(&root, "dsh")?;
+    }
+
+    let cand_meta = match fs::symlink_metadata(candidate) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(deny(format!("dsh_home stat failed: {e}"))),
+    };
+    if is_symlink_or_reparse_meta(&cand_meta) || !cand_meta.is_dir() {
+        return Err(deny(
+            "refusing dsh_home cleanup: target is symlink/reparse or not a directory".into(),
+        ));
+    }
+    #[cfg(unix)]
+    if cand_meta.uid() != expected_uid {
+        return Err(deny(
+            "refusing dsh_home cleanup: target owner mismatch".into(),
+        ));
+    }
+    #[cfg(windows)]
+    patmat::sys_windows::verify_owner_only_path(candidate, "dsh")?;
+
+    let canon_root = fs::canonicalize(&root)
+        .map_err(|e| deny(format!("dsh-homes root canonicalize failed: {e}")))?;
+    let canon_parent = candidate
+        .parent()
+        .ok_or_else(|| deny("dsh_home missing parent".into()))
+        .and_then(|p| {
+            fs::canonicalize(p)
+                .map_err(|e| deny(format!("dsh_home parent canonicalize failed: {e}")))
+        })?;
+    if canon_parent != canon_root {
+        return Err(deny(
+            "refusing dsh_home cleanup: canonical parent escapes dsh-homes".into(),
+        ));
+    }
+
+    remove_dir_tree_no_follow(candidate).map_err(|e| {
+        PatmatError::new(
+            ErrorCode::InternalError,
+            format!("dsh_home cleanup failed: {e}"),
+        )
+        .with_stage("dsh")
+    })
+}
+
+const MAX_BRIDGE_TOKEN_FILE_BYTES: u64 = 256;
+
+/// Read and safely unlink the one-shot `dsh-bridge` attach token without following symlinks,
+/// FIFOs, or Windows reparse points, bounding read size and never leaking token bytes (S6 / FIX-06).
+fn read_and_unlink_private_bridge_token(
+    tok_path: &Path,
+    expected_uid: u32,
+) -> Result<String, String> {
+    use std::path::Component;
+
+    if tok_path.as_os_str().is_empty() {
+        return Err("empty token file path".into());
+    }
+    for comp in tok_path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err("token file path must not contain '..'".into());
+        }
+    }
+    let Some(parent) = tok_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Err("token file path missing parent directory".into());
+    };
+    let parent_meta =
+        fs::symlink_metadata(parent).map_err(|e| format!("parent directory stat failed: {e}"))?;
+    if is_symlink_or_reparse_meta(&parent_meta) || !parent_meta.is_dir() {
+        return Err("token file parent directory is symlink/reparse or not a directory".into());
+    }
+    #[cfg(unix)]
+    {
+        if parent_meta.uid() != expected_uid || (parent_meta.permissions().mode() & 0o077) != 0 {
+            return Err("token file parent directory fails owner-only permission check".into());
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(tok_path)
+            .map_err(|e| format!("open failed: {e}"))?;
+        let meta = file.metadata().map_err(|e| format!("fstat failed: {e}"))?;
+        if !meta.file_type().is_file() {
+            return Err("token file is not a regular file".into());
+        }
+        if meta.uid() != expected_uid || (meta.permissions().mode() & 0o077) != 0 {
+            return Err("token file fails owner-only permission check".into());
+        }
+        if meta.len() > MAX_BRIDGE_TOKEN_FILE_BYTES {
+            return Err("token file exceeds maximum size".into());
+        }
+        let mut raw = String::new();
+        file.take(MAX_BRIDGE_TOKEN_FILE_BYTES + 1)
+            .read_to_string(&mut raw)
+            .map_err(|e| format!("read failed: {e}"))?;
+        if raw.len() as u64 > MAX_BRIDGE_TOKEN_FILE_BYTES {
+            return Err("token file exceeds maximum size".into());
+        }
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty()
+            || trimmed.len() > 128
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !b.is_ascii_control())
+        {
+            return Err("token file content failed format validation".into());
+        }
+        // Only unlink if the path still refers to the exact validated inode (prevents unlinking
+        // a concurrently swapped file).
+        if let Ok(cur_meta) = fs::symlink_metadata(tok_path) {
+            if !cur_meta.file_type().is_symlink()
+                && cur_meta.dev() == meta.dev()
+                && cur_meta.ino() == meta.ino()
+            {
+                let _ = fs::remove_file(tok_path);
+            }
+        }
+        Ok(trimmed)
+    }
+    #[cfg(windows)]
+    {
+        use patmat_core::windows_file_identity::remove_regular_file_if_identity_matches;
+        static WINDOWS_BRIDGE_TOKEN_CONSUME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+        let _ = expected_uid;
+        patmat::sys_windows::verify_owner_only_path(parent, "dsh-bridge").map_err(|e| e.message)?;
+        let verified =
+            patmat::sys_windows::open_existing_private_file_windows(tok_path, "dsh-bridge")
+                .map_err(|e| e.message)?
+                .ok_or_else(|| "bridge token file is missing".to_string())?;
+        let identity = verified.inspected.identity;
+        if verified.inspected.file_size > MAX_BRIDGE_TOKEN_FILE_BYTES {
+            return Err("token file exceeds maximum size".into());
+        }
+        let mut file = verified.file;
+        let mut raw = String::new();
+        std::io::Read::by_ref(&mut file)
+            .take(MAX_BRIDGE_TOKEN_FILE_BYTES + 1)
+            .read_to_string(&mut raw)
+            .map_err(|_| "bridge token read failed".to_string())?;
+        if raw.len() as u64 > MAX_BRIDGE_TOKEN_FILE_BYTES {
+            return Err("token file exceeds maximum size".into());
+        }
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty()
+            || trimmed.len() > 128
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !b.is_ascii_control())
+        {
+            return Err("token file content failed format validation".into());
+        }
+        // Keep `file` open across handle-pinned identity removal so concurrent readers observe
+        // delete-pending and cannot also consume the same one-shot token.
+        let _consume_guard = WINDOWS_BRIDGE_TOKEN_CONSUME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let removed = remove_regular_file_if_identity_matches(tok_path, Some(identity))
+            .map_err(|_| "bridge token identity check or removal failed".to_string())?;
+        if !removed {
+            return Err("bridge token disappeared before removal".into());
+        }
+        drop(file);
+        Ok(trimmed)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (tok_path, expected_uid);
+        Err("unsupported platform for private token reading".into())
+    }
+}
+
 /// Cleanup helper invoked by `HcTerminalLaunchGuard::drop` on any mid-launch failure after
 /// `hc run --bg` succeeded (F10b + S2/P5). Verifies core incarnation (`HcCoreObservation`),
 /// socket generation, terminal record, and process `(pid, start_us)` BEFORE issuing `hc kill` /
@@ -8459,14 +8752,13 @@ fn run_dsh_bridge_cli_with_ops<O: PrivateFsOps>(args: &[String], fs_ops: &mut O)
         return 2;
     };
 
-    // Read & immediately unlink one-shot token file before spawning `dsh`.
-    let token = match fs::read_to_string(&tok_path) {
-        Ok(t) => {
-            let _ = fs::remove_file(&tok_path);
-            t.trim().to_string()
-        }
-        Err(e) => {
-            eprintln!("patmat dsh-bridge: failed to read token file: {e}");
+    // Read & unlink one-shot token file strictly via non-following private-file checks before
+    // spawning `dsh` (S6 / FIX-06).
+    let expected_uid = crate::paths::effective_uid();
+    let token = match read_and_unlink_private_bridge_token(Path::new(&tok_path), expected_uid) {
+        Ok(t) => t,
+        Err(reason) => {
+            eprintln!("patmat dsh-bridge: failed to read token file: {reason}");
             return 1;
         }
     };
@@ -14820,5 +15112,229 @@ mod dsh_bridge_platform_env_and_auth_tests {
                     "strict owner-only parent + file must remain readable via standalone extractor",
                 );
         assert!(extracted.as_str().contains(token));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s6_remove_owned_dsh_home_and_private_bridge_token_enforce_no_symlink_and_bounds() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let homes_root = state_dir.join("dsh-homes");
+        fs::create_dir_all(&homes_root).unwrap();
+        fs::set_permissions(&homes_root, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let outside_victim = tmp.path().join("outside-victim");
+        fs::create_dir_all(&outside_victim).unwrap();
+        fs::write(outside_victim.join("keep.txt"), "precious").unwrap();
+
+        let uid = current_private_fs_uid();
+        // 1. Symlink child inside dsh-homes -> refused; outside victim untouched!
+        let link_home = homes_root.join("dh-symlink");
+        symlink(&outside_victim, &link_home).unwrap();
+        assert!(remove_owned_dsh_home(&state_dir, &link_home, uid).is_err());
+        assert!(outside_victim.join("keep.txt").is_file());
+
+        // 2. Non-`dh-` name and `..` traversal -> refused!
+        let bad_name = homes_root.join("other-dir");
+        fs::create_dir_all(&bad_name).unwrap();
+        assert!(remove_owned_dsh_home(&state_dir, &bad_name, uid).is_err());
+        assert!(bad_name.is_dir());
+        assert!(
+            remove_owned_dsh_home(
+                &state_dir,
+                &homes_root.join("..").join("outside-victim"),
+                uid
+            )
+            .is_err()
+        );
+        assert!(outside_victim.join("keep.txt").is_file());
+
+        // 3. Legitimate `dh-` dir containing an internal symlink removes ONLY the dir and symlink,
+        //    NEVER following the symlink into `outside_victim`!
+        let legit = homes_root.join("dh-0123456789abcdef");
+        fs::create_dir_all(&legit).unwrap();
+        fs::write(legit.join("inner.txt"), "temp").unwrap();
+        symlink(&outside_victim, legit.join("escape")).unwrap();
+        remove_owned_dsh_home(&state_dir, &legit, uid).unwrap();
+        assert!(!legit.exists());
+        assert!(outside_victim.join("keep.txt").is_file());
+
+        // 4. `read_and_unlink_private_bridge_token` rejects symlink & wide permissions without
+        //    unlinking the victim file!
+        let priv_dir = tmp.path().join("priv-tok");
+        fs::create_dir_all(&priv_dir).unwrap();
+        fs::set_permissions(&priv_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let victim_tok = tmp.path().join("victim.tok");
+        fs::write(&victim_tok, "secret-token-value\n").unwrap();
+        let link_tok = priv_dir.join("bridge.tok");
+        symlink(&victim_tok, &link_tok).unwrap();
+        assert!(read_and_unlink_private_bridge_token(&link_tok, uid).is_err());
+        assert!(victim_tok.is_file());
+
+        let wide_tok = priv_dir.join("wide.tok");
+        fs::write(&wide_tok, "valid-token-123\n").unwrap();
+        fs::set_permissions(&wide_tok, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_and_unlink_private_bridge_token(&wide_tok, uid).is_err());
+
+        let ok_tok = priv_dir.join("ok.tok");
+        fs::write(&ok_tok, "valid-token-123\n").unwrap();
+        fs::set_permissions(&ok_tok, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            read_and_unlink_private_bridge_token(&ok_tok, uid).unwrap(),
+            "valid-token-123"
+        );
+        assert!(!ok_tok.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn s6_windows_private_bridge_token_read_unlink_identity_and_concurrency() {
+        use patmat::sys_windows::{
+            create_private_dir_new_windows, open_existing_private_file_windows,
+            write_private_file_exclusive_windows,
+        };
+        use patmat_core::windows_file_identity::remove_regular_file_if_identity_matches;
+        use std::sync::{Arc, Barrier};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let priv_dir = tmp.path().join("priv-tok");
+        create_private_dir_new_windows(&priv_dir).unwrap();
+
+        // 1. Valid token read and identity-bound unlink succeeds once.
+        let ok_tok = priv_dir.join("ok.tok");
+        let secret = "win-valid-token-xyz-987654";
+        write_private_file_exclusive_windows(
+            &ok_tok,
+            format!("{secret}\n").as_bytes(),
+            true,
+            "dsh",
+        )
+        .unwrap();
+        assert_eq!(
+            read_and_unlink_private_bridge_token(&ok_tok, 0).unwrap(),
+            secret
+        );
+        assert!(!ok_tok.exists());
+
+        // 2. Missing file returns error cleanly.
+        let missing_err = read_and_unlink_private_bridge_token(&priv_dir.join("missing.tok"), 0)
+            .expect_err("missing token must fail");
+        assert!(!missing_err.contains(secret));
+
+        // 3. Oversized (> 256 bytes) token fails closed without leaking token bytes.
+        let big_tok = priv_dir.join("big.tok");
+        let big_payload = "A".repeat((MAX_BRIDGE_TOKEN_FILE_BYTES + 16) as usize);
+        write_private_file_exclusive_windows(&big_tok, big_payload.as_bytes(), true, "dsh")
+            .unwrap();
+        let big_err = read_and_unlink_private_bridge_token(&big_tok, 0)
+            .expect_err("oversized token must fail");
+        assert!(!big_err.contains(&big_payload));
+
+        // 4. Invalid UTF-8 and illegal token characters fail closed without leaking bytes.
+        let non_utf8_tok = priv_dir.join("non-utf8.tok");
+        write_private_file_exclusive_windows(&non_utf8_tok, &[0xff, 0xfe, 0x00, 0x80], true, "dsh")
+            .unwrap();
+        assert!(read_and_unlink_private_bridge_token(&non_utf8_tok, 0).is_err());
+
+        let bad_fmt_tok = priv_dir.join("bad-fmt.tok");
+        let bad_fmt = "secret with space";
+        write_private_file_exclusive_windows(&bad_fmt_tok, bad_fmt.as_bytes(), true, "dsh")
+            .unwrap();
+        let bad_fmt_err = read_and_unlink_private_bridge_token(&bad_fmt_tok, 0)
+            .expect_err("space in token must fail format check");
+        assert!(!bad_fmt_err.contains(bad_fmt));
+
+        // 5. Directory, junction (reparse point), and broad DACL fail closed.
+        let dir_tok = priv_dir.join("dir.tok");
+        create_private_dir_new_windows(&dir_tok).unwrap();
+        assert!(read_and_unlink_private_bridge_token(&dir_tok, 0).is_err());
+
+        let victim_dir = tmp.path().join("victim-dir");
+        fs::create_dir_all(&victim_dir).unwrap();
+        let junc_tok = priv_dir.join("junc.tok");
+        let mk_junc = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                junc_tok.to_str().unwrap(),
+                victim_dir.to_str().unwrap(),
+            ])
+            .status();
+        if mk_junc.is_ok_and(|s| s.success()) {
+            assert!(read_and_unlink_private_bridge_token(&junc_tok, 0).is_err());
+            let _ = fs::remove_dir(&junc_tok);
+        }
+
+        let broad_tok = priv_dir.join("broad.tok");
+        let broad_secret = "broad-dacl-secret-token";
+        write_private_file_exclusive_windows(&broad_tok, broad_secret.as_bytes(), true, "dsh")
+            .unwrap();
+        let icacls = std::process::Command::new("icacls")
+            .args([broad_tok.to_str().unwrap(), "/grant", "*S-1-1-0:R"])
+            .output();
+        if icacls.is_ok_and(|o| o.status.success()) {
+            let broad_err = read_and_unlink_private_bridge_token(&broad_tok, 0)
+                .expect_err("broad DACL token must fail closed");
+            assert!(!broad_err.contains(broad_secret));
+        }
+
+        // 6. Identity swap after open refuses removal and preserves replacement file intact.
+        let swap_tok = priv_dir.join("swap.tok");
+        write_private_file_exclusive_windows(&swap_tok, b"orig-token-1\n", true, "dsh").unwrap();
+        let verified = open_existing_private_file_windows(&swap_tok, "dsh-bridge")
+            .unwrap()
+            .expect("swap token must open");
+        let orig_identity = verified.inspected.identity;
+        drop(verified);
+        let removed_orig =
+            remove_regular_file_if_identity_matches(&swap_tok, Some(orig_identity)).unwrap();
+        assert!(removed_orig);
+        write_private_file_exclusive_windows(&swap_tok, b"replacement-precious\n", true, "dsh")
+            .unwrap();
+        assert!(
+            remove_regular_file_if_identity_matches(&swap_tok, Some(orig_identity)).is_err(),
+            "stale identity removal must fail closed on swapped file"
+        );
+        assert_eq!(
+            fs::read_to_string(&swap_tok).unwrap(),
+            "replacement-precious\n"
+        );
+
+        // 7. Two concurrent readers MUST NOT both succeed in consuming the same one-shot token.
+        let race_tok = Arc::new(priv_dir.join("race.tok"));
+        let race_secret = "one-shot-concurrent-secret";
+        write_private_file_exclusive_windows(
+            race_tok.as_ref(),
+            format!("{race_secret}\n").as_bytes(),
+            true,
+            "dsh",
+        )
+        .unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let p = Arc::clone(&race_tok);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                read_and_unlink_private_bridge_token(p.as_ref(), 0)
+            }));
+        }
+        let results: Vec<Result<String, String>> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let ok_count = results.iter().filter(|r| r.is_ok()).count();
+        assert_eq!(
+            ok_count, 1,
+            "exactly one concurrent reader may consume one-shot token: {results:?}"
+        );
+        for res in &results {
+            if let Err(err) = res {
+                assert!(!err.contains(race_secret));
+            }
+        }
+        assert!(!race_tok.exists());
     }
 }

@@ -367,6 +367,42 @@ fn atomic_write_target_preserving_mode(
     content: &str,
     existing_mode: Option<u32>,
 ) -> Result<(), String> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let parent = target_path.parent().ok_or_else(|| {
+        format!(
+            "target path {} has no parent directory",
+            target_path.display()
+        )
+    })?;
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let file_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("mcp_config.json");
+    atomic_write_target_preserving_mode_with_candidates(
+        target_path,
+        content,
+        existing_mode,
+        |attempt| parent.join(format!(".{file_name}.patmat-tmp-{pid}-{nanos:x}-{attempt}")),
+    )
+}
+
+fn atomic_write_target_preserving_mode_with_candidates<F>(
+    target_path: &Path,
+    content: &str,
+    existing_mode: Option<u32>,
+    mut candidate_for_attempt: F,
+) -> Result<(), String>
+where
+    F: FnMut(u32) -> PathBuf,
+{
+    use std::io::Write;
+
     let parent = target_path.parent().ok_or_else(|| {
         format!(
             "target path {} has no parent directory",
@@ -376,14 +412,68 @@ fn atomic_write_target_preserving_mode(
     fs::create_dir_all(parent)
         .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
 
-    let pid = std::process::id();
-    let file_name = target_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("mcp_config.json");
-    let tmp_path = parent.join(format!(".{file_name}.patmat-tmp-{pid}"));
-    fs::write(&tmp_path, content)
-        .map_err(|e| format!("failed to write temp config {}: {e}", tmp_path.display()))?;
+    // S7 / FIX-14: Create an exclusive, unpredictable same-directory temp file, write+sync+close,
+    // and atomically replace `target_path` WITHOUT ever pre-deleting `target_path` on Windows.
+    let mut tmp_path = None;
+    let mut tmp_file = None;
+    for attempt in 0u32..16 {
+        let cand = candidate_for_attempt(attempt);
+        #[cfg(unix)]
+        let open_res = {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mode = existing_mode.unwrap_or(0o600);
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(mode)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&cand)
+        };
+        #[cfg(windows)]
+        let open_res = {
+            let _ = existing_mode;
+            crate::sys_windows::open_private_file_windows(&cand, false, true, false, true, false)
+        };
+        #[cfg(not(any(unix, windows)))]
+        let open_res = {
+            let _ = existing_mode;
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&cand)
+        };
+        match open_res {
+            Ok(f) => {
+                tmp_path = Some(cand);
+                tmp_file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "failed to create temp config {}: {e}",
+                    cand.display()
+                ));
+            }
+        }
+    }
+    let (Some(tmp_path), Some(mut f)) = (tmp_path, tmp_file) else {
+        return Err(format!(
+            "failed to allocate unique temp config path beside {}",
+            target_path.display()
+        ));
+    };
+
+    if let Err(e) = f.write_all(content.as_bytes()).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to write temp config {}: {e}",
+            tmp_path.display()
+        ));
+    }
+    drop(f);
+
     #[cfg(unix)]
     {
         let mode = existing_mode.unwrap_or(0o600);
@@ -395,13 +485,13 @@ fn atomic_write_target_preserving_mode(
             ));
         }
     }
-    #[cfg(not(unix))]
-    let _ = existing_mode;
+
     #[cfg(windows)]
-    if target_path.exists() {
-        let _ = fs::remove_file(target_path);
-    }
-    if let Err(e) = fs::rename(&tmp_path, target_path) {
+    let replace_res = crate::sys_windows::replace_file_atomic_windows(&tmp_path, target_path);
+    #[cfg(not(windows))]
+    let replace_res = fs::rename(&tmp_path, target_path);
+
+    if let Err(e) = replace_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("failed to replace {}: {e}", target_path.display()));
     }
@@ -863,6 +953,95 @@ mod tests {
                 .unwrap()
                 .file_type()
                 .is_symlink()
+        );
+    }
+
+    #[test]
+    fn s7_atomic_write_uses_exclusive_temp_and_leaves_no_stray_temp_files() {
+        let find_stray = |dir: &Path| -> Vec<String> {
+            fs::read_dir(dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with(".mcp_config.json.patmat-tmp-"))
+                .collect()
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().join("mcp_config.json");
+        fs::write(&target, "{\"existing\":true}\n").unwrap();
+
+        // Prove the detector actually matches the real temp naming prefix.
+        let planted_stray = tmp.path().join(".mcp_config.json.patmat-tmp-999-abc-0");
+        fs::write(&planted_stray, "planted").unwrap();
+        assert_eq!(
+            find_stray(tmp.path()),
+            vec![".mcp_config.json.patmat-tmp-999-abc-0".to_string()]
+        );
+        fs::remove_file(&planted_stray).unwrap();
+
+        atomic_write_target_preserving_mode(&target, "{\"updated\":true}\n", None).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "{\"updated\":true}\n");
+        let stray = find_stray(tmp.path());
+        assert!(
+            stray.is_empty(),
+            "must leave zero stray temp files: {stray:?}"
+        );
+
+        // Collision on attempt 0 MUST retry to attempt 1 without clobbering the colliding file.
+        let colliding = tmp.path().join(".mcp_config.json.patmat-tmp-collision-0");
+        fs::write(&colliding, "keep-me-intact").unwrap();
+        let fallback = tmp.path().join(".mcp_config.json.patmat-tmp-collision-1");
+        atomic_write_target_preserving_mode_with_candidates(
+            &target,
+            "{\"retried\":true}\n",
+            None,
+            |attempt| {
+                if attempt == 0 {
+                    colliding.clone()
+                } else {
+                    fallback.clone()
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "{\"retried\":true}\n");
+        assert_eq!(
+            fs::read_to_string(&colliding).unwrap(),
+            "keep-me-intact",
+            "pre-existing colliding temp file must remain untouched"
+        );
+        assert!(
+            !fallback.exists(),
+            "winning temp file must be moved onto target"
+        );
+        fs::remove_file(&colliding).unwrap();
+
+        // Atomic replace failure (target is a non-empty directory) MUST preserve target and clean
+        // up our newly created temp file without pre-deleting target.
+        let dir_target = tmp.path().join("dir_target");
+        fs::create_dir_all(&dir_target).unwrap();
+        let sentinel = dir_target.join("keep.txt");
+        fs::write(&sentinel, "original-dir-content").unwrap();
+        let err = atomic_write_target_preserving_mode_with_candidates(
+            &dir_target,
+            "{\"should_fail\":true}\n",
+            None,
+            |attempt| {
+                tmp.path()
+                    .join(format!(".mcp_config.json.patmat-tmp-fail-{attempt}"))
+            },
+        )
+        .expect_err("replacing non-empty directory must fail");
+        assert!(err.contains("failed to replace"));
+        assert_eq!(
+            fs::read_to_string(&sentinel).unwrap(),
+            "original-dir-content",
+            "failed replace must never pre-delete or alter existing target"
+        );
+        assert!(
+            find_stray(tmp.path()).is_empty(),
+            "failed replace must remove its own temp file"
         );
     }
 }

@@ -1275,7 +1275,9 @@ fn evaluate_terminal(
     }
     if let Some(auto_kind) = ask.task_meta.as_ref().and_then(|m| m.auto_result_kind) {
         return match auto_kind {
-            AutoResultKind::FinalAnswer | AutoResultKind::Clarification => Some(GetResultResult {
+            AutoResultKind::FinalAnswer
+            | AutoResultKind::Clarification
+            | AutoResultKind::Refused => Some(GetResultResult {
                 record: persisted_to_request_record(ask),
                 error: None,
             }),

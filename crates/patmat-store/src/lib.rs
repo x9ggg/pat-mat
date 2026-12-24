@@ -34,9 +34,9 @@ pub use queue::{
     AutoVerifyCommitOutcome, CancelAuthority, CancelSelector, CancelledTaskRecord,
     DeliveryBatchRecord, DeliveryQueueItem, DeliveryResolutionRecord, ExistingPendingSlot,
     HumanResolveOutcome, LateEvidenceReconcile, PendingSlotPolicy, QueueBatchClaimResult,
-    QueueClaimResult, QueueCrashRecoveryReport, QueueEnqueueMeta, QueuedAskAdmission,
-    QueuedNoticeAdmission, RedispatchAuthority, ResolveDeliveryParams, RevokeClientOutcome,
-    TargetQueueState,
+    QueueClaimResult, QueueCrashRecoveryReport, QueueDeferOutcome, QueueEnqueueMeta,
+    QueuedAskAdmission, QueuedNoticeAdmission, RedispatchAuthority, ResolveDeliveryParams,
+    RevokeClientOutcome, TargetQueueState, TerminatedQueueOutcome,
 };
 pub use recovery::{
     ActiveWorkSnapshot, NotificationResumeEligibility, QueueResumeEligibility,
@@ -85,7 +85,7 @@ use rusqlite::{
 use sha2::{Digest, Sha256};
 
 /// Current schema `PRAGMA user_version` supported by this build.
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("migrations/0001_initial.sql")),
@@ -94,6 +94,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (4, include_str!("migrations/0004_phase3_turns_results.sql")),
     (5, include_str!("migrations/0005_delivery_recovery.sql")),
     (6, include_str!("migrations/0006_notification_jobs.sql")),
+    (7, include_str!("migrations/0007_phase3_review_fixes.sql")),
 ];
 
 const DAY_MS: i64 = 86_400_000;
@@ -746,6 +747,11 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("startup recovery tx: {e}")))?;
 
+        // Capture provably-unsent legacy `queued + active` managed_turns BEFORE queue startup
+        // recovery normalizes `delivery_queue.claim_state` to `'confirmed_not_sent'` (P-A3.1).
+        let legacy_unsent_turn_candidates =
+            turns::collect_legacy_unsent_turn_candidates_in_tx(&tx, self.schema_version)?;
+
         // Phase 3 #39/#40: recover durable `delivery_queue` FIRST so:
         // - `sending` items become `delivery_unknown` (`uncertain_sent`) AND pause their target;
         // - `queued` management items for revoked/superseded clients are cancelled (`credential_revoked`);
@@ -870,8 +876,14 @@ impl Store {
                     format!("recover pending after_start_states: {e}"),
                 )
             })?;
-            // Phase 2 #27: recover interrupted managed turns without ever re-sending unknown ones.
-            turns::recover_managed_turns_on_startup_in_tx(&tx, now_ms)?;
+            // Phase 2 #27 + P-A3.1: recover interrupted managed turns without ever re-sending
+            // unknown ones, and release provably-unsent legacy `queued + active` pre-allocations.
+            turns::recover_managed_turns_on_startup_in_tx(
+                &tx,
+                self.schema_version,
+                &legacy_unsent_turn_candidates,
+                now_ms,
+            )?;
             // Phase 2 #31: mark in-flight spawn reservations as orphan for visibility & manual cleanup.
             tx.execute(
                 "UPDATE spawn_reservations
@@ -1230,9 +1242,36 @@ impl Store {
         Ok((rec, archived))
     }
 
+    /// Reconcile a live agent instance and return the full [`TerminatedQueueOutcome`] (including
+    /// deduplicated `notification_target_ids` to nudge post-commit) when a replaced instance ends.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconcile_instance_with_archived_turns_detailed(
+        &mut self,
+        session_id: &str,
+        pane_id: &str,
+        kind: &str,
+        incarnation: &Incarnation,
+        current_name: Option<&str>,
+        now_ms: i64,
+        new_random: impl FnOnce() -> [u8; 16],
+    ) -> Result<(InstanceRecord, TerminatedQueueOutcome), PatmatError> {
+        let (rec, _status, outcome) = self.reconcile_instance_full_detailed(
+            session_id,
+            pane_id,
+            kind,
+            incarnation,
+            current_name,
+            now_ms,
+            new_random,
+        )?;
+        Ok((rec, outcome))
+    }
+
     /// Reconcile a live agent instance returning the `InstanceRecord`, its
     /// [`InstanceReconcileStatus`] (`Existing`/`Created`/`Replaced`), and any `ask_id`s whose open
     /// `managed_turns` were archived as `closed(exited)` upon replacement.
+    ///
+    /// Thin wrapper over [`Store::reconcile_instance_full_detailed`].
     #[allow(clippy::too_many_arguments)]
     pub fn reconcile_instance_full(
         &mut self,
@@ -1244,6 +1283,39 @@ impl Store {
         now_ms: i64,
         new_random: impl FnOnce() -> [u8; 16],
     ) -> Result<(InstanceRecord, InstanceReconcileStatus, Vec<String>), PatmatError> {
+        let (record, status, outcome) = self.reconcile_instance_full_detailed(
+            session_id,
+            pane_id,
+            kind,
+            incarnation,
+            current_name,
+            now_ms,
+            new_random,
+        )?;
+        Ok((record, status, outcome.ended_ask_ids))
+    }
+
+    /// Reconcile a live agent instance returning the `InstanceRecord`, its
+    /// [`InstanceReconcileStatus`], and the full [`TerminatedQueueOutcome`] (archived turns +
+    /// terminated queued items + agent initiator `notification_target_ids` to nudge post-commit).
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconcile_instance_full_detailed(
+        &mut self,
+        session_id: &str,
+        pane_id: &str,
+        kind: &str,
+        incarnation: &Incarnation,
+        current_name: Option<&str>,
+        now_ms: i64,
+        new_random: impl FnOnce() -> [u8; 16],
+    ) -> Result<
+        (
+            InstanceRecord,
+            InstanceReconcileStatus,
+            TerminatedQueueOutcome,
+        ),
+        PatmatError,
+    > {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1268,7 +1340,7 @@ impl Store {
             .optional()
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("select instance: {e}")))?;
 
-        let mut archived_asks = Vec::new();
+        let mut terminated_outcome = TerminatedQueueOutcome::default();
         let (record, status) = match existing {
             Some((id, old_kind, old_inc_kind, old_inc_val, first_seen_at))
                 if old_kind == kind
@@ -1349,14 +1421,15 @@ impl Store {
                 .map_err(|e| {
                     store_err(ErrorCode::StoreFailure, format!("end old instance: {e}"))
                 })?;
-                archived_asks = turns::close_open_turns_for_child_in_tx(
+                let archived = turns::close_open_turns_for_child_in_tx(
                     &tx,
                     self.schema_version,
                     &old_id,
                     now_ms,
                 )?;
+                terminated_outcome.push_ended_ask_ids(archived);
                 let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
-                let mut ended_queued = queue::terminate_queued_items_for_ended_target_in_tx(
+                let ended_queued = queue::terminate_queued_items_for_ended_target_detailed_in_tx(
                     &tx,
                     self.schema_version,
                     &old_id,
@@ -1364,11 +1437,7 @@ impl Store {
                     answered_ms,
                     now_ms,
                 )?;
-                for id in ended_queued.drain(..) {
-                    if !archived_asks.contains(&id) {
-                        archived_asks.push(id);
-                    }
-                }
+                terminated_outcome.merge(ended_queued);
                 let _ = reservations::release_reservation_for_child_in_tx(
                     &tx,
                     self.schema_version,
@@ -1428,7 +1497,7 @@ impl Store {
 
         tx.commit()
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("commit instance: {e}")))?;
-        Ok((record, status, archived_asks))
+        Ok((record, status, terminated_outcome))
     }
 
     /// Mark any live instances in `session_id` whose `pane_id` is not in `live_panes` as ended
@@ -2613,6 +2682,7 @@ impl Store {
             now_ms,
             None,
             PendingSlotPolicy::default(),
+            None,
             next_random,
             |_| Ok((String::new(), String::new())),
             #[cfg(any(test, feature = "test-support"))]
@@ -2663,6 +2733,7 @@ impl Store {
             now_ms,
             Some(queue_meta),
             PendingSlotPolicy::default(),
+            None,
             next_random,
             render_envelope,
             #[cfg(any(test, feature = "test-support"))]
@@ -2713,6 +2784,7 @@ impl Store {
             now_ms,
             Some(queue_meta),
             slot_policy,
+            None,
             next_random,
             render_envelope,
             #[cfg(any(test, feature = "test-support"))]
@@ -2749,9 +2821,47 @@ impl Store {
             now_ms,
             Some(queue_meta),
             slot_policy,
+            None,
             next_random,
             render_envelope,
             true,
+        )
+    }
+
+    /// Durable Transaction A for a queued `tell` notice, also persisting `pending_raw_body`
+    /// on schema v7+ so pending-slot replacement previews restore exact original text without
+    /// lossy envelope unescaping (P10 / FIX-15; cleared to NULL on terminal state).
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_notice_with_slot_and_raw_body(
+        &mut self,
+        operation_id: &str,
+        principal_id: &str,
+        canonical_args: &[u8],
+        from_instance_id: &str,
+        to_instance_id: &str,
+        id_prefix: &str,
+        now_ms: i64,
+        queue_meta: &QueueEnqueueMeta<'_>,
+        slot_policy: PendingSlotPolicy<'_>,
+        pending_raw_body: Option<&str>,
+        next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
+    ) -> Result<QueuedNoticeAdmission, PatmatError> {
+        self.admit_notice_inner(
+            operation_id,
+            principal_id,
+            canonical_args,
+            from_instance_id,
+            to_instance_id,
+            id_prefix,
+            now_ms,
+            Some(queue_meta),
+            slot_policy,
+            pending_raw_body,
+            next_random,
+            render_envelope,
+            #[cfg(any(test, feature = "test-support"))]
+            false,
         )
     }
 
@@ -2767,6 +2877,7 @@ impl Store {
         now_ms: i64,
         queue_meta: Option<&QueueEnqueueMeta<'_>>,
         slot_policy: PendingSlotPolicy<'_>,
+        pending_raw_body: Option<&str>,
         mut next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
         render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
         #[cfg(any(test, feature = "test-support"))] inject_commit_fault: bool,
@@ -2942,7 +3053,7 @@ impl Store {
 
         if let Some(meta) = queue_meta {
             let (input_marker, rendered_envelope) = render_envelope(&message_id)?;
-            queue::insert_queue_item_in_tx(
+            queue::insert_queue_item_with_raw_body_in_tx(
                 &tx,
                 self.schema_version,
                 &message_id,
@@ -2950,6 +3061,7 @@ impl Store {
                 meta,
                 &input_marker,
                 &rendered_envelope,
+                pending_raw_body,
                 now_ms,
             )?;
         }
@@ -4026,10 +4138,23 @@ impl Store {
             replaced_id = Some(old_item.message_id);
         }
 
-        // Enforce single-open-turn / pending-management / paused-queue constraints and allocate
-        // the next managed turn (if targeting own child). Runs AFTER releasing any replaced
-        // undelivered turn so replacing a queued child ask preserves turn numbering cleanly.
+        // Enforce single-open-turn / pending-queue / paused-queue constraints (if targeting own
+        // child). For queued paths (`queue_meta.is_some()`), do NOT insert `managed_turns(state='active')`
+        // while still queued (P4 / FIX-04): `claim_next_delivery_batch` allocates the active turn
+        // atomically at send-claim time so unsent queued asks never falsely appear as active.
+        // Direct non-queued paths (`queue_meta.is_none()`, e.g. `spawn.rs` Turn 1 or legacy v2)
+        // continue allocating the turn immediately on admission.
         let pending_turn = match target_parent_id.as_deref() {
+            Some(_parent_id) if queue_meta.is_some() => {
+                if let Some(busy) = queue::check_subagent_busy_in_conn(
+                    &tx,
+                    self.schema_version,
+                    req.to_instance_id,
+                )? {
+                    return Err(busy.into_error(req.to_address, None));
+                }
+                None
+            }
             Some(parent_id) => {
                 turns::allocate_managed_turn_in_tx(&tx, self.schema_version, req, parent_id)?
             }
@@ -4112,8 +4237,10 @@ impl Store {
                 eff_meta.input_marker = rendered_marker_for_meta.as_deref();
             }
             if eff_meta.parent_instance_id.is_none() {
-                eff_meta.parent_instance_id =
-                    pending_turn.as_ref().map(|p| p.parent_instance_id.as_str());
+                eff_meta.parent_instance_id = pending_turn
+                    .as_ref()
+                    .map(|p| p.parent_instance_id.as_str())
+                    .or(target_parent_id.as_deref());
             }
             results::insert_task_results_meta_in_tx(
                 &tx,
@@ -5935,14 +6062,18 @@ impl Store {
         // the SAME `BEGIN IMMEDIATE` transaction BEFORE staging credential removal and committing,
         // so any staging or commit failure rolls back auth + queue state atomically.
         let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
-        let (cancelled_task_ids, affected_target_instance_ids) =
-            queue::cancel_queued_items_for_revoked_client_in_tx(
-                &tx,
-                self.schema_version,
-                client_id,
-                answered_ms,
-                now_ms,
-            )?;
+        let (
+            cancelled_task_ids,
+            affected_target_instance_ids,
+            inflight_task_ids,
+            inflight_target_instance_ids,
+        ) = queue::cancel_queued_items_for_revoked_client_in_tx(
+            &tx,
+            self.schema_version,
+            client_id,
+            answered_ms,
+            now_ms,
+        )?;
 
         let credential_removed = stage_remove_file()?;
 
@@ -5983,6 +6114,8 @@ impl Store {
             credential_removed,
             cancelled_task_ids,
             affected_target_instance_ids,
+            inflight_task_ids,
+            inflight_target_instance_ids,
         })
     }
 
@@ -6492,7 +6625,56 @@ impl Store {
             )
         })?;
 
-        tx.execute(
+        // S2 / FIX-09: Completed auto-result tasks (`task_results_meta.completed_at IS NOT NULL`)
+        // use `answered_ask_days` from their completion timestamp (never reset back to `open_ask_days`),
+        // while keeping explicit `replies.saved_at` authoritative when present.
+        if self.schema_version >= 4 {
+            tx.execute(
+                "UPDATE asks
+                 SET expires_at = (
+                     SELECT m.completed_at FROM task_results_meta m
+                     WHERE m.ask_id = asks.id
+                       AND m.result_mode = 'auto_result'
+                       AND m.result_source = 'auto_transcript'
+                       AND m.completed_at IS NOT NULL
+                 ) + ?1
+                 WHERE NOT EXISTS (SELECT 1 FROM replies r WHERE r.ask_id = asks.id)
+                   AND EXISTS (
+                       SELECT 1 FROM task_results_meta m
+                       WHERE m.ask_id = asks.id
+                         AND m.result_mode = 'auto_result'
+                         AND m.result_source = 'auto_transcript'
+                         AND m.completed_at IS NOT NULL
+                   )",
+                params![answered_ask_ms],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("reconcile auto-completed ask retention: {e}"),
+                )
+            })?;
+        }
+
+        let failed_sql = if self.schema_version >= 4 {
+            "UPDATE asks
+             SET expires_at = COALESCE(
+                 (SELECT d.finished_at FROM deliveries d WHERE d.message_kind = 'ask' AND d.message_id = asks.id),
+                 created_at
+             ) + ?1
+             WHERE NOT EXISTS (SELECT 1 FROM replies r WHERE r.ask_id = asks.id)
+               AND NOT EXISTS (
+                   SELECT 1 FROM task_results_meta m
+                   WHERE m.ask_id = asks.id
+                     AND m.result_mode = 'auto_result'
+                     AND m.result_source = 'auto_transcript'
+                     AND m.completed_at IS NOT NULL
+               )
+               AND EXISTS (
+                   SELECT 1 FROM deliveries d
+                   WHERE d.message_kind = 'ask' AND d.message_id = asks.id AND d.state = 'failed'
+               )"
+        } else {
             "UPDATE asks
              SET expires_at = COALESCE(
                  (SELECT d.finished_at FROM deliveries d WHERE d.message_kind = 'ask' AND d.message_id = asks.id),
@@ -6502,27 +6684,41 @@ impl Store {
                AND EXISTS (
                    SELECT 1 FROM deliveries d
                    WHERE d.message_kind = 'ask' AND d.message_id = asks.id AND d.state = 'failed'
-               )",
-            params![answered_ask_ms],
-        )
-        .map_err(|e| {
-            store_err(
-                ErrorCode::StoreFailure,
-                format!("reconcile failed ask retention: {e}"),
-            )
-        })?;
+               )"
+        };
+        tx.execute(failed_sql, params![answered_ask_ms])
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("reconcile failed ask retention: {e}"),
+                )
+            })?;
 
-        tx.execute(
+        let open_sql = if self.schema_version >= 4 {
+            "UPDATE asks
+             SET expires_at = created_at + ?1
+             WHERE NOT EXISTS (SELECT 1 FROM replies r WHERE r.ask_id = asks.id)
+               AND NOT EXISTS (
+                   SELECT 1 FROM task_results_meta m
+                   WHERE m.ask_id = asks.id
+                     AND m.result_mode = 'auto_result'
+                     AND m.result_source = 'auto_transcript'
+                     AND m.completed_at IS NOT NULL
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM deliveries d
+                   WHERE d.message_kind = 'ask' AND d.message_id = asks.id AND d.state = 'failed'
+               )"
+        } else {
             "UPDATE asks
              SET expires_at = created_at + ?1
              WHERE NOT EXISTS (SELECT 1 FROM replies r WHERE r.ask_id = asks.id)
                AND NOT EXISTS (
                    SELECT 1 FROM deliveries d
                    WHERE d.message_kind = 'ask' AND d.message_id = asks.id AND d.state = 'failed'
-               )",
-            params![open_ask_ms],
-        )
-        .map_err(|e| {
+               )"
+        };
+        tx.execute(open_sql, params![open_ask_ms]).map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
                 format!("reconcile open ask retention: {e}"),
@@ -15099,5 +15295,1476 @@ mod windows_credential_recovery_tests {
         let err = verify_credentials_dir_fd(&cred_dir, 1, verified.identity)
             .expect_err("replaced directory identity must fail closed");
         assert_eq!(err.code, ErrorCode::StoreFailure);
+    }
+}
+
+#[cfg(test)]
+mod phase3_review_store_tests {
+    use super::*;
+    use patmat_core::evidence::ExecutionState;
+    use patmat_core::queue::{
+        DeliveryDeferReason, QueueItemState, QueueMessageKind, QueueOriginClass,
+    };
+    use patmat_core::results::AutoResultKind;
+    use tempfile::TempDir;
+
+    #[test]
+    fn phase3_review_v6_to_v7_migration_and_s2_p4_p6_p10_m1_m2_store_invariants() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("state.sqlite3");
+        let t0: i64 = 1_700_000_000_000;
+
+        // 1. Build a genuine schema v6 database with live rows before reopening on v7.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+            for &(ver, sql) in MIGRATIONS.iter().filter(|(v, _)| *v <= 6) {
+                conn.execute_batch(sql).unwrap();
+                conn.execute_batch(&format!("PRAGMA user_version = {ver};"))
+                    .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO workspace_sessions(session_id, host, session_name, endpoint, host_generation, last_seen_at)
+                 VALUES('s1', 'herdr', 'default', 'default', 'gen1', ?1)",
+                params![t0],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO instances(instance_id, session_id, pane_id, kind, incarnation_kind, incarnation_value, current_name, first_seen_at, last_seen_at)
+                 VALUES('i_p', 's1', 'w1:p1', 'claude', 'agent_session', 'inc-p', 'parent', ?1, ?1),
+                       ('i_c', 's1', 'w1:p2', 'codex', 'agent_session', 'inc-c', 'child', ?1, ?1)",
+                params![t0],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO operations(operation_id, principal_id, method, args_sha256, state, request_id, created_at, updated_at)
+                 VALUES('op_11111111111111111111111111111111', 'i_p', 'ask', '00', 'completed', 'ask-v6-legacy', ?1, ?1),
+                       ('op_spawn_child_000000000000000001', 'i_p', 'spawn', '00', 'completed', 'i_c', ?1, ?1)",
+                params![t0],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO spawn_relations(child_instance_id, parent_instance_id, session_id, operation_id, created_tab_id, created_at, ended_at)
+                 VALUES('i_c', 'i_p', 's1', 'op_spawn_child_000000000000000001', NULL, ?1, NULL)",
+                params![t0],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO asks(id, operation_id, from_type, from_id, from_address, from_session_id, from_pane_id, to_instance_id, to_session_id, to_pane_id, to_address, subject, subject_source, body, created_at, expires_at, execution, acceptance)
+                 VALUES('ask-v6-legacy', 'op_11111111111111111111111111111111', 'agent', 'i_p', 'parent@w1:p1', 's1', 'w1:p1', 'i_c', 's1', 'w1:p2', 'child@w1:p2', 'v6 row', 'explicit', 'hello', ?1, ?2, 'started', 'unverified')",
+                params![t0, t0 + 90 * DAY_MS],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO deliveries(message_id, operation_id, message_kind, target_instance_id, state, started_at, finished_at)
+                 VALUES('ask-v6-legacy', 'op_11111111111111111111111111111111', 'ask', 'i_c', 'delivered', ?1, ?1)",
+                params![t0],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO task_results_meta(ask_id, task_kind, result_mode, result_source, result_availability, parent_instance_id, updated_at)
+                 VALUES('ask-v6-legacy', 'parent_child_ask', 'auto_result', 'none', 'pending', 'i_p', ?1)",
+                params![t0],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO managed_turns(ask_id, child_instance_id, parent_instance_id, turn, state, started_at, updated_at)
+                 VALUES('ask-v6-legacy', 'i_c', 'i_p', 1, 'active', ?1, ?1)",
+                params![t0],
+            )
+            .unwrap();
+        }
+
+        // Reopen with v7 -> migrates cleanly, preserves existing rows & foreign keys!
+        let mut store = Store::open(dir.path(), t0 + 1_000).unwrap();
+        let ver: i64 = store
+            .connection()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 7);
+        let fk_issues: i64 = store
+            .connection()
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(fk_issues, 0);
+        assert!(store.get_ask_record("ask-v6-legacy").unwrap().is_some());
+
+        // 2. P6: Auto-result `Failed` writes `terminal_outcome = 'auto_failed'` (NOT `'abandoned'`)
+        //    so a subsequent valid explicit `reply` still overrides & closes cleanly!
+        let auto_fail = store
+            .commit_auto_result(
+                "ask-v6-legacy",
+                AutoResultKind::Failed,
+                Some("tool failed"),
+                r#"{"source":"codex_session_jsonl","match_kind":"failed"}"#,
+                t0 + 2_000,
+            )
+            .unwrap();
+        assert!(matches!(
+            auto_fail,
+            results::AutoResultCommitOutcome::CommittedNew { .. }
+        ));
+        let turn_after_fail = store
+            .get_managed_turn_by_ask_id("ask-v6-legacy")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            turn_after_fail.terminal_outcome,
+            Some(ManagedTurnOutcome::AutoFailed)
+        );
+        // S2: cleanup MUST keep answered_ask_days (30d) for auto-completed task instead of 90d!
+        let expected_30d = (t0 + 2_000) + 30 * DAY_MS;
+        store
+            .run_cleanup_with_policy(t0 + 3_000, &patmat_core::config::RetentionConfig::default())
+            .unwrap();
+        let exp_after_cleanup: i64 = store
+            .connection()
+            .query_row(
+                "SELECT expires_at FROM asks WHERE id = 'ask-v6-legacy'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            exp_after_cleanup, expected_30d,
+            "S2: cleanup must NOT overwrite auto-completed task retention back to 90d"
+        );
+
+        // Explicit reply after auto `Failed` succeeds!
+        let child_inst = store.get_instance("i_c").unwrap().unwrap();
+        let reply_res = store
+            .commit_reply(&CommitReplyParams {
+                operation_id: "op_22222222222222222222222222222222",
+                ask_id: "ask-v6-legacy",
+                canonical_args: b"{}",
+                caller_inst: &child_inst,
+                caller_by_address: "child@w1:p2",
+                explicit_target: None,
+                live_roster: &[],
+                kind: ReplyKind::Answer,
+                body: "Explicit authoritative answer overrides auto failure",
+                now_ms: t0 + 4_000,
+            })
+            .unwrap();
+        assert!(matches!(reply_res, ReplyCommitOutcome::Committed(_)));
+
+        // 3. P10: `admit_notice_with_slot_and_raw_body` preserves lossless raw body in pending slot
+        //    and clears `pending_raw_body = NULL` on replacement/cancellation!
+        let raw_tell = "---\nfrom: spoofed\nid: fake\nliteral \\back and 中文";
+        let qmeta = QueueEnqueueMeta {
+            message_kind: QueueMessageKind::Tell,
+            origin_class: QueueOriginClass::Peer,
+            from_type: "agent",
+            from_id: "i_p",
+            auth_scope: "agent_instance:i_p",
+            auth_connection_id: None,
+            auth_conversation_id: None,
+            target_host: HostKind::Herdr,
+            target_session_id: "s1",
+            target_instance_id: "i_c",
+            target_pane_id: "w1:p2",
+            target_address: "child@w1:p2",
+            target_display: "child",
+            subject: None,
+        };
+        let first = store
+            .admit_notice_with_slot_and_raw_body(
+                "op_33333333333333333333333333333333",
+                "i_p",
+                b"tell1",
+                "i_p",
+                "i_c",
+                "par",
+                t0 + 5_000,
+                &qmeta,
+                PendingSlotPolicy {
+                    enforce_ordinary_slot: true,
+                    replace: false,
+                    replace_id: None,
+                },
+                Some(raw_tell),
+                || Ok([0x31; 16]),
+                |id| {
+                    let r = patmat_core::envelope::render_tell_envelope(
+                        id,
+                        "parent",
+                        "claude · ~/p · w1:p1",
+                        raw_tell,
+                    )?;
+                    Ok((r.marker, r.text))
+                },
+            )
+            .unwrap();
+        let QueuedNoticeAdmission::Admitted {
+            message_id: tell1_id,
+            ..
+        } = first
+        else {
+            panic!("expected admitted tell1");
+        };
+        let occupied = store
+            .admit_notice_with_slot_and_raw_body(
+                "op_44444444444444444444444444444444",
+                "i_p",
+                b"tell2",
+                "i_p",
+                "i_c",
+                "par",
+                t0 + 6_000,
+                &qmeta,
+                PendingSlotPolicy {
+                    enforce_ordinary_slot: true,
+                    replace: false,
+                    replace_id: None,
+                },
+                Some("new tell"),
+                || Ok([0x32; 16]),
+                |id| {
+                    let r = patmat_core::envelope::render_tell_envelope(
+                        id,
+                        "parent",
+                        "claude · ~/p · w1:p1",
+                        "new tell",
+                    )?;
+                    Ok((r.marker, r.text))
+                },
+            )
+            .unwrap();
+        match occupied {
+            QueuedNoticeAdmission::PendingSlotOccupied(existing) => {
+                assert_eq!(existing.body, raw_tell);
+            }
+            other => panic!("expected PendingSlotOccupied, got {other:?}"),
+        }
+        // Replace clears `pending_raw_body` on the replaced row!
+        let _ = store
+            .admit_notice_with_slot_and_raw_body(
+                "op_55555555555555555555555555555555",
+                "i_p",
+                b"tell2rep",
+                "i_p",
+                "i_c",
+                "par",
+                t0 + 7_000,
+                &qmeta,
+                PendingSlotPolicy {
+                    enforce_ordinary_slot: true,
+                    replace: true,
+                    replace_id: Some(&tell1_id),
+                },
+                Some("replacement"),
+                || Ok([0x33; 16]),
+                |id| {
+                    let r = patmat_core::envelope::render_tell_envelope(
+                        id,
+                        "parent",
+                        "claude · ~/p · w1:p1",
+                        "replacement",
+                    )?;
+                    Ok((r.marker, r.text))
+                },
+            )
+            .unwrap();
+        let cleared_raw: Option<String> = store
+            .connection()
+            .query_row(
+                "SELECT pending_raw_body FROM delivery_queue WHERE message_id = ?1",
+                params![tell1_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            cleared_raw.is_none(),
+            "replaced tell MUST clear pending_raw_body to NULL"
+        );
+        // Cancel the replacement tell so our management ask sits at queue head.
+        store
+            .connection()
+            .execute(
+                "UPDATE delivery_queue SET state = 'cancelled', pending_raw_body = NULL, updated_at = ?1 WHERE state = 'queued'",
+                params![t0 + 7_500],
+            )
+            .unwrap();
+
+        // 4a. M1 + P4 (revoked management item on defer): Management ask targeting Main Agent `i_p`
+        //     is claimed (`sending`), client is revoked -> reported in `inflight_task_ids`, then
+        //     host rejects before delivery -> `defer_queue_batch_detailed` cancels it cleanly
+        //     instead of re-queueing!
+        store
+            .upsert_management_client(
+                "claude-desktop",
+                "desktop",
+                "Claude Desktop",
+                "{}",
+                &sha256_bytes(b"tok"),
+                t0 + 8_000,
+            )
+            .unwrap();
+        let auth_scope =
+            patmat_core::queue::format_management_client_auth_scope("claude-desktop", t0 + 8_000);
+        let mgmt_meta = QueueEnqueueMeta {
+            message_kind: QueueMessageKind::Ask,
+            origin_class: QueueOriginClass::Management,
+            from_type: "management",
+            from_id: "claude-desktop",
+            auth_scope: &auth_scope,
+            auth_connection_id: None,
+            auth_conversation_id: None,
+            target_host: HostKind::Herdr,
+            target_session_id: "s1",
+            target_instance_id: "i_p",
+            target_pane_id: "w1:p1",
+            target_address: "parent@w1:p1",
+            target_display: "parent",
+            subject: Some("admin task"),
+        };
+        let ask_p = NewAskParams {
+            operation_id: "op_66666666666666666666666666666666",
+            principal_id: "claude-desktop",
+            canonical_args: b"m1",
+            from_type: "management",
+            from_id: "claude-desktop",
+            from_connection_id: None,
+            from_conversation_id: None,
+            from_address: "claude-desktop",
+            from_session_id: None,
+            from_pane_id: None,
+            to_instance_id: "i_p",
+            to_session_id: "s1",
+            to_pane_id: "w1:p1",
+            to_address: "parent@w1:p1",
+            subject: "admin task",
+            subject_source: SubjectSource::Explicit,
+            body: "do work",
+            id_prefix: "mgr",
+            now_ms: t0 + 9_000,
+        };
+        let mgmt_adm = store
+            .admit_ask_with_queue(
+                &ask_p,
+                &mgmt_meta,
+                || Ok([0x66; 16]),
+                |id| {
+                    Ok((
+                        format!("[pat&mat ask {id}]"),
+                        format!("[pat&mat ask {id}]\ndo work"),
+                    ))
+                },
+            )
+            .unwrap();
+        let AskAdmission::Admitted { ask_id: mgmt_id } = mgmt_adm else {
+            panic!("expected admitted mgmt ask");
+        };
+        let claimed = store
+            .claim_next_delivery_batch("i_p", Some(&mgmt_id), t0 + 9_100)
+            .unwrap();
+        assert!(matches!(claimed, QueueBatchClaimResult::Claimed { .. }));
+        // M1: Revoking claude-desktop while mgmt_id is `sending` reports it in `inflight_task_ids`!
+        let rev = store
+            .revoke_management_client_with_queue_coordinated(
+                "claude-desktop",
+                t0 + 9_200,
+                || Ok(true),
+                || {},
+            )
+            .unwrap();
+        assert!(rev.inflight_task_ids.contains(&mgmt_id));
+        // P4: Host rejects before delivery -> `defer_queue_batch_detailed` cancels revoked item
+        //     cleanly instead of re-queueing!
+        let defer_out = store
+            .defer_queue_batch_detailed(
+                &[mgmt_id.as_str()],
+                true,
+                DeliveryDeferReason::TargetBlocked,
+                Some("agent_blocked"),
+                Some("blocked"),
+                false,
+                t0 + 9_300,
+            )
+            .unwrap();
+        assert_eq!(defer_out.cancelled_ids, vec![mgmt_id.clone()]);
+        assert!(defer_out.requeued_ids.is_empty());
+        let q_state: String = store
+            .connection()
+            .query_row(
+                "SELECT state FROM delivery_queue WHERE message_id = ?1",
+                params![mgmt_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(q_state, "cancelled");
+
+        // 4b. P4 (deferred sub-agent turn release) + M2 (failure notification job):
+        //     Queued parent ask has NO open managed_turn until claim; deferring an undelivered
+        //     claim deletes that active turn and re-queues cleanly; subsequent send failure
+        //     enqueues a durable `failure` notification job to parent `i_p`!
+        let agent_meta = QueueEnqueueMeta {
+            message_kind: QueueMessageKind::Ask,
+            origin_class: QueueOriginClass::Parent,
+            from_type: "agent",
+            from_id: "i_p",
+            auth_scope: "agent_instance:i_p",
+            auth_connection_id: None,
+            auth_conversation_id: None,
+            target_host: HostKind::Herdr,
+            target_session_id: "s1",
+            target_instance_id: "i_c",
+            target_pane_id: "w1:p2",
+            target_address: "child@w1:p2",
+            target_display: "child",
+            subject: Some("m2 failure"),
+        };
+        let ask_m2 = NewAskParams {
+            operation_id: "op_77777777777777777777777777777777",
+            principal_id: "i_p",
+            canonical_args: b"m2",
+            from_type: "agent",
+            from_id: "i_p",
+            from_connection_id: None,
+            from_conversation_id: None,
+            from_address: "parent@w1:p1",
+            from_session_id: Some("s1"),
+            from_pane_id: Some("w1:p1"),
+            to_instance_id: "i_c",
+            to_session_id: "s1",
+            to_pane_id: "w1:p2",
+            to_address: "child@w1:p2",
+            subject: "m2 failure",
+            subject_source: SubjectSource::Explicit,
+            body: "do m2",
+            id_prefix: "par",
+            now_ms: t0 + 10_000,
+        };
+        let AskAdmission::Admitted { ask_id: m2_id } = store
+            .admit_ask_with_queue(
+                &ask_m2,
+                &agent_meta,
+                || Ok([0x77; 16]),
+                |id| {
+                    Ok((
+                        format!("[pat&mat ask {id}]"),
+                        format!("[pat&mat ask {id}]\ndo m2"),
+                    ))
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected admitted m2 ask");
+        };
+        // P4: queued parent ask has NO open managed_turn before claim!
+        assert!(store.get_managed_turn_by_ask_id(&m2_id).unwrap().is_none());
+        let first_claim_m2 = store
+            .claim_next_delivery_batch("i_c", Some(&m2_id), t0 + 10_100)
+            .unwrap();
+        assert!(matches!(
+            first_claim_m2,
+            QueueBatchClaimResult::Claimed {
+                opened_turn: Some(_),
+                ..
+            }
+        ));
+        // Host rejects before delivery -> active turn MUST be released & item re-queued!
+        let defer_m2 = store
+            .defer_queue_batch_detailed(
+                &[m2_id.as_str()],
+                true,
+                DeliveryDeferReason::InputNotEmpty,
+                Some("input_not_empty"),
+                Some("draft present"),
+                false,
+                t0 + 10_150,
+            )
+            .unwrap();
+        assert_eq!(defer_m2.requeued_ids, vec![m2_id.clone()]);
+        assert!(defer_m2.cancelled_ids.is_empty());
+        assert!(
+            store.get_managed_turn_by_ask_id(&m2_id).unwrap().is_none(),
+            "P4: undelivered deferred sub-agent turn must be deleted cleanly"
+        );
+        // Re-claim opens turn again, then delivery failure enqueues durable `failure` notification!
+        let QueueBatchClaimResult::Claimed {
+            items: m2_items,
+            opened_turn: Some(_),
+            ..
+        } = store
+            .claim_next_delivery_batch("i_c", Some(&m2_id), t0 + 10_180)
+            .unwrap()
+        else {
+            panic!("expected re-claimed m2 ask with opened turn");
+        };
+        store
+            .finish_queue_batch_failed(
+                &m2_items,
+                QueueItemState::Failed,
+                ExecutionState::Unknown,
+                Some("host_unavailable"),
+                "simulated failure",
+                &[r#"{"host_code":"host_unavailable"}"#.to_string()],
+                &[None],
+                false,
+                t0 + 10_200,
+            )
+            .unwrap();
+        let failure_jobs: i64 = store
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM notification_jobs WHERE task_id = ?1 AND notification_kind = 'failure' AND target_instance_id = 'i_p'",
+                params![m2_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            failure_jobs, 1,
+            "M2: failed agent delivery must enqueue a durable failure notification job"
+        );
+    }
+
+    fn build_v6_base_db(db_path: &Path, t0: i64) -> Connection {
+        let conn = Connection::open(db_path).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        for &(ver, sql) in MIGRATIONS.iter().filter(|(v, _)| *v <= 6) {
+            conn.execute_batch(sql).unwrap();
+            conn.execute_batch(&format!("PRAGMA user_version = {ver};"))
+                .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO workspace_sessions(session_id, host, session_name, endpoint, host_generation, last_seen_at)
+             VALUES('s1', 'herdr', 'default', 'default', 'gen1', ?1)",
+            params![t0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO instances(instance_id, session_id, pane_id, kind, incarnation_kind, incarnation_value, current_name, first_seen_at, last_seen_at)
+             VALUES('i_p', 's1', 'w1:p1', 'claude', 'agent_session', 'inc-p', 'parent', ?1, ?1),
+                   ('i_c', 's1', 'w1:p2', 'codex', 'agent_session', 'inc-c', 'child', ?1, ?1),
+                   ('i_c2', 's1', 'w1:p3', 'codex', 'agent_session', 'inc-c2', 'child2', ?1, ?1),
+                   ('i_c3', 's1', 'w1:p4', 'codex', 'agent_session', 'inc-c3', 'child3', ?1, ?1),
+                   ('i_c4', 's1', 'w1:p5', 'codex', 'agent_session', 'inc-c4', 'child4', ?1, ?1)",
+            params![t0],
+        )
+        .unwrap();
+        for (idx, cid) in ["i_c", "i_c2", "i_c3", "i_c4"].iter().enumerate() {
+            let op_id = format!("op_spawn_v6_00000000000000000000000{idx}");
+            conn.execute(
+                "INSERT INTO operations(operation_id, principal_id, method, args_sha256, state, request_id, created_at, updated_at)
+                 VALUES(?1, 'i_p', 'spawn', '00', 'completed', ?2, ?3, ?3)",
+                params![op_id, cid, t0],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO spawn_relations(child_instance_id, parent_instance_id, session_id, operation_id, created_tab_id, created_at, ended_at)
+                 VALUES(?1, 'i_p', 's1', ?2, NULL, ?3, NULL)",
+                params![cid, op_id, t0],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn seed_v6_queued_turn_row(
+        conn: &Connection,
+        ask_id: &str,
+        op_id: &str,
+        child_id: &str,
+        child_pane: &str,
+        turn: i64,
+        turn_state: &str,
+        deliv_state: &str,
+        dq_state: &str,
+        dq_claim_state: &str,
+        started_at: Option<i64>,
+        origin_class: &str,
+        t0: i64,
+    ) {
+        conn.execute(
+            "INSERT INTO operations(operation_id, principal_id, method, args_sha256, state, request_id, created_at, updated_at)
+             VALUES(?1, 'i_p', 'ask', '00', 'pending', ?2, ?3, ?3)",
+            params![op_id, ask_id, t0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO asks(id, operation_id, from_type, from_id, from_address, from_session_id, from_pane_id, to_instance_id, to_session_id, to_pane_id, to_address, subject, subject_source, body, created_at, expires_at, execution, acceptance)
+             VALUES(?1, ?2, 'agent', 'i_p', 'parent@w1:p1', 's1', 'w1:p1', ?3, 's1', ?4, 'child@pane', 'v6', 'explicit', 'hello', ?5, ?6, 'unknown', 'unverified')",
+            params![ask_id, op_id, child_id, child_pane, t0, t0 + 90 * DAY_MS],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO deliveries(message_id, operation_id, message_kind, target_instance_id, state, started_at, finished_at)
+             VALUES(?1, ?2, 'ask', ?3, ?4, ?5, NULL)",
+            params![ask_id, op_id, child_id, deliv_state, started_at],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO delivery_queue(message_id, operation_id, message_kind, origin_class, from_type, from_id, auth_scope, target_host, target_session_id, target_instance_id, target_pane_id, target_address, target_display, input_marker, rendered_envelope, subject, state, claim_state, created_at, updated_at)
+             VALUES(?1, ?2, 'ask', ?3, 'agent', 'i_p', 'agent_instance:i_p', 'herdr', 's1', ?4, ?5, 'child@pane', 'child', ?6, ?7, 'v6', ?8, ?9, ?10, ?10)",
+            params![
+                ask_id,
+                op_id,
+                origin_class,
+                child_id,
+                child_pane,
+                format!("[pat&mat ask {ask_id}]"),
+                format!("[pat&mat ask {ask_id}]\nhello"),
+                dq_state,
+                dq_claim_state,
+                t0
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO managed_turns(ask_id, child_instance_id, parent_instance_id, turn, state, started_at, updated_at)
+             VALUES(?1, ?2, 'i_p', ?3, ?4, ?5, ?5)",
+            params![ask_id, child_id, turn, turn_state, t0],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn p4_upgrade_releases_proven_unsent_legacy_active_turn() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("state.sqlite3");
+        let t0: i64 = 1_700_000_000_000;
+        {
+            let conn = build_v6_base_db(&db_path, t0);
+            seed_v6_queued_turn_row(
+                &conn,
+                "ask-v6-unsent",
+                "op_v6_unsent_00000000000000000001",
+                "i_c",
+                "w1:p2",
+                1,
+                "active",
+                "queued",
+                "queued",
+                "unclaimed",
+                None,
+                "parent",
+                t0,
+            );
+        }
+
+        let mut store = Store::open(dir.path(), t0 + 1_000).unwrap();
+        // Proven unsent legacy `queued + active` turn MUST be released so the queued ask can claim!
+        assert!(
+            store
+                .get_managed_turn_by_ask_id("ask-v6-unsent")
+                .unwrap()
+                .is_none(),
+            "P-A3.1: provably unsent legacy queued+active turn must be released on v6->v7 startup"
+        );
+        let q = store.get_queue_item("ask-v6-unsent").unwrap().unwrap();
+        assert_eq!(q.state, QueueItemState::Queued);
+
+        // Next claim opens exactly ONE valid managed turn!
+        let claim = store
+            .claim_next_delivery_batch("i_c", Some("ask-v6-unsent"), t0 + 2_000)
+            .unwrap();
+        assert!(matches!(
+            claim,
+            QueueBatchClaimResult::Claimed {
+                opened_turn: Some(ref t),
+                ..
+            } if t.ask_id == "ask-v6-unsent" && t.turn == 1
+        ));
+        let fk_issues: i64 = store
+            .connection()
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(fk_issues, 0);
+    }
+
+    #[test]
+    fn p4_upgrade_preserves_unknown_delivered_and_stopping_turns() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("state.sqlite3");
+        let t0: i64 = 1_700_000_000_000;
+        {
+            let conn = build_v6_base_db(&db_path, t0);
+            // i_c: `sending` -> recovers to `delivery_unknown`, turn MUST stay preserved!
+            seed_v6_queued_turn_row(
+                &conn,
+                "ask-v6-sending",
+                "op_v6_sending_0000000000000000001",
+                "i_c",
+                "w1:p2",
+                1,
+                "active",
+                "sending",
+                "sending",
+                "claimed",
+                Some(t0),
+                "parent",
+                t0,
+            );
+            // i_c2: `delivered` + `active`, turn MUST stay preserved!
+            seed_v6_queued_turn_row(
+                &conn,
+                "ask-v6-deliv",
+                "op_v6_deliv_000000000000000000001",
+                "i_c2",
+                "w1:p3",
+                1,
+                "active",
+                "delivered",
+                "delivered",
+                "sent",
+                Some(t0),
+                "parent",
+                t0,
+            );
+            // i_c3: `stopping`, turn MUST stay preserved!
+            seed_v6_queued_turn_row(
+                &conn,
+                "ask-v6-stop",
+                "op_v6_stop_0000000000000000000001",
+                "i_c3",
+                "w1:p4",
+                1,
+                "stopping",
+                "queued",
+                "queued",
+                "unclaimed",
+                None,
+                "parent",
+                t0,
+            );
+            // i_c4: `queued` + `active` BUT had `claim_state = 'uncertain_sent'` BEFORE recovery ->
+            // MUST NOT be deleted even though queue recovery normalizes claim_state!
+            seed_v6_queued_turn_row(
+                &conn,
+                "ask-v6-uncertain-claim",
+                "op_v6_uncc_0000000000000000000001",
+                "i_c4",
+                "w1:p5",
+                1,
+                "active",
+                "queued",
+                "queued",
+                "uncertain_sent",
+                None,
+                "parent",
+                t0,
+            );
+        }
+
+        let store = Store::open(dir.path(), t0 + 1_000).unwrap();
+        assert!(
+            store
+                .get_managed_turn_by_ask_id("ask-v6-sending")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .get_managed_turn_by_ask_id("ask-v6-deliv")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .get_managed_turn_by_ask_id("ask-v6-stop")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .get_managed_turn_by_ask_id("ask-v6-uncertain-claim")
+                .unwrap()
+                .is_some(),
+            "P-A3.1: pre-normalization uncertain_sent claim_state must NOT be deleted"
+        );
+    }
+
+    #[test]
+    fn p4_upgrade_preserves_reply_and_auto_result_evidence() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("state.sqlite3");
+        let t0: i64 = 1_700_000_000_000;
+        {
+            let conn = build_v6_base_db(&db_path, t0);
+            // i_c has a reply row!
+            seed_v6_queued_turn_row(
+                &conn,
+                "ask-v6-replied",
+                "op_v6_rep_00000000000000000000001",
+                "i_c",
+                "w1:p2",
+                1,
+                "active",
+                "queued",
+                "queued",
+                "unclaimed",
+                None,
+                "parent",
+                t0,
+            );
+            conn.execute(
+                "INSERT INTO replies(ask_id, operation_id, by_instance_id, by_address, kind, body, saved_at)
+                 VALUES('ask-v6-replied', 'op_v6_rep_00000000000000000000001', 'i_c', 'child@w1:p2', 'answer', 'done', ?1)",
+                params![t0 + 5],
+            )
+            .unwrap();
+
+            // i_c2 has a saved auto_result!
+            seed_v6_queued_turn_row(
+                &conn,
+                "ask-v6-auto",
+                "op_v6_auto_0000000000000000000001",
+                "i_c2",
+                "w1:p3",
+                1,
+                "active",
+                "queued",
+                "queued",
+                "unclaimed",
+                None,
+                "parent",
+                t0,
+            );
+            conn.execute(
+                "INSERT INTO task_results_meta(ask_id, task_kind, result_mode, result_source, result_availability, parent_instance_id, auto_result_kind, auto_result_body, auto_result_saved_at, updated_at)
+                 VALUES('ask-v6-auto', 'parent_child_ask', 'auto_result', 'auto_transcript', 'available', 'i_p', 'final_answer', 'auto-out', ?1, ?1)",
+                params![t0 + 5],
+            )
+            .unwrap();
+
+            // i_c3 has an external control operation (`steer`) referencing the ask!
+            seed_v6_queued_turn_row(
+                &conn,
+                "ask-v6-steered",
+                "op_v6_steer_ask_00000000000000001",
+                "i_c3",
+                "w1:p4",
+                1,
+                "active",
+                "queued",
+                "queued",
+                "unclaimed",
+                None,
+                "parent",
+                t0,
+            );
+            conn.execute(
+                "INSERT INTO operations(operation_id, principal_id, method, args_sha256, state, request_id, created_at, updated_at)
+                 VALUES('op_v6_steer_ctrl_0000000000000001', 'i_p', 'steer', '00', 'completed', 'ask-v6-steered', ?1, ?1)",
+                params![t0 + 5],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(dir.path(), t0 + 1_000).unwrap();
+        assert!(
+            store
+                .get_managed_turn_by_ask_id("ask-v6-replied")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .get_managed_turn_by_ask_id("ask-v6-auto")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .get_managed_turn_by_ask_id("ask-v6-steered")
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn p4_upgrade_recovery_is_idempotent_and_preserves_fifo() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("state.sqlite3");
+        let t0: i64 = 1_700_000_000_000;
+        {
+            let conn = build_v6_base_db(&db_path, t0);
+            // Queue item 1: management ask ahead of parent ask 2 (with pre-allocated legacy active turn on ask 2).
+            conn.execute(
+                "INSERT INTO operations(operation_id, principal_id, method, args_sha256, state, request_id, created_at, updated_at)
+                 VALUES('op_v6_mgmt_1_00000000000000000001', 'mgr:cli:1', 'send_message', '00', 'pending', 'mgr-v6-1', ?1, ?1)",
+                params![t0],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO asks(id, operation_id, from_type, from_id, from_address, from_session_id, from_pane_id, to_instance_id, to_session_id, to_pane_id, to_address, subject, subject_source, body, created_at, expires_at, execution, acceptance)
+                 VALUES('mgr-v6-1', 'op_v6_mgmt_1_00000000000000000001', 'management', 'mgr:cli:1', 'mgr:cli:1', NULL, NULL, 'i_c', 's1', 'w1:p2', 'child@w1:p2', 'm1', 'explicit', 'mgmt first', ?1, ?2, 'unknown', 'unverified')",
+                params![t0, t0 + 90 * DAY_MS],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO deliveries(message_id, operation_id, message_kind, target_instance_id, state, started_at, finished_at)
+                 VALUES('mgr-v6-1', 'op_v6_mgmt_1_00000000000000000001', 'ask', 'i_c', 'queued', NULL, NULL)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO delivery_queue(message_id, operation_id, message_kind, origin_class, from_type, from_id, auth_scope, target_host, target_session_id, target_instance_id, target_pane_id, target_address, target_display, input_marker, rendered_envelope, subject, state, claim_state, created_at, updated_at)
+                 VALUES('mgr-v6-1', 'op_v6_mgmt_1_00000000000000000001', 'send_message', 'management', 'management', 'mgr:cli:1', 'cli_session', 'herdr', 's1', 'i_c', 'w1:p2', 'child@w1:p2', 'child', '[pat&mat ask mgr-v6-1]', '[pat&mat ask mgr-v6-1]\nmgmt first', 'm1', 'queued', 'unclaimed', ?1, ?1)",
+                params![t0],
+            )
+            .unwrap();
+            seed_v6_queued_turn_row(
+                &conn,
+                "ask-v6-parent-2",
+                "op_v6_par_2_000000000000000000001",
+                "i_c",
+                "w1:p2",
+                1,
+                "active",
+                "queued",
+                "queued",
+                "unclaimed",
+                None,
+                "parent",
+                t0 + 10,
+            );
+        }
+
+        // Restart TWICE to verify recovery is idempotent!
+        {
+            let store1 = Store::open(dir.path(), t0 + 1_000).unwrap();
+            assert!(
+                store1
+                    .get_managed_turn_by_ask_id("ask-v6-parent-2")
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let mut store2 = Store::open(dir.path(), t0 + 2_000).unwrap();
+        assert!(
+            store2
+                .get_managed_turn_by_ask_id("ask-v6-parent-2")
+                .unwrap()
+                .is_none()
+        );
+
+        // FIFO preserved: parent ask 2 MUST NOT jump ahead of management item 1!
+        let parent_jump = store2
+            .claim_next_delivery_batch("i_c", Some("ask-v6-parent-2"), t0 + 3_000)
+            .unwrap();
+        assert!(matches!(parent_jump, QueueBatchClaimResult::NotHead));
+
+        // Management item 1 claims head and opens turn 1 cleanly.
+        let head_claim = store2
+            .claim_next_delivery_batch("i_c", None, t0 + 3_100)
+            .unwrap();
+        assert!(matches!(
+            head_claim,
+            QueueBatchClaimResult::Claimed {
+                ref items,
+                opened_turn: Some(ref t),
+                ..
+            } if items.len() == 1 && items[0].message_id == "mgr-v6-1" && t.turn == 1
+        ));
+    }
+
+    #[test]
+    fn p6_upgrade_preserves_historical_manual_abandonment() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("state.sqlite3");
+        let t0: i64 = 1_700_000_000_000;
+        {
+            let conn = build_v6_base_db(&db_path, t0);
+            conn.execute(
+                "INSERT INTO operations(operation_id, principal_id, method, args_sha256, state, request_id, created_at, updated_at)
+                 VALUES('op_v6_ab_000000000000000000000001', 'i_p', 'ask', '00', 'completed', 'ask-v6-abandoned', ?1, ?1)",
+                params![t0],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO asks(id, operation_id, from_type, from_id, from_address, from_session_id, from_pane_id, to_instance_id, to_session_id, to_pane_id, to_address, subject, subject_source, body, created_at, expires_at, execution, acceptance)
+                 VALUES('ask-v6-abandoned', 'op_v6_ab_000000000000000000000001', 'agent', 'i_p', 'parent@w1:p1', 's1', 'w1:p1', 'i_c', 's1', 'w1:p2', 'child@w1:p2', 'abandoned', 'explicit', 'old', ?1, ?2, 'started', 'unverified')",
+                params![t0, t0 + 90 * DAY_MS],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO managed_turns(ask_id, child_instance_id, parent_instance_id, turn, state, terminal_outcome, started_at, updated_at, closed_at)
+                 VALUES('ask-v6-abandoned', 'i_c', 'i_p', 1, 'closed', 'abandoned', ?1, ?1, ?1)",
+                params![t0],
+            )
+            .unwrap();
+        }
+
+        let mut store = Store::open(dir.path(), t0 + 1_000).unwrap();
+        let turn = store
+            .get_managed_turn_by_ask_id("ask-v6-abandoned")
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn.terminal_outcome, Some(ManagedTurnOutcome::Abandoned));
+        // Late reply to historically manually abandoned turn MUST still be rejected!
+        let child_inst = store.get_instance("i_c").unwrap().unwrap();
+        let err = store
+            .commit_reply(&CommitReplyParams {
+                operation_id: "op_v6_ab_rep_00000000000000000001",
+                ask_id: "ask-v6-abandoned",
+                canonical_args: b"{}",
+                caller_inst: &child_inst,
+                caller_by_address: "child@w1:p2",
+                explicit_target: None,
+                live_roster: &[],
+                kind: ReplyKind::Answer,
+                body: "late reply must not reopen manual abandon",
+                now_ms: t0 + 2_000,
+            })
+            .expect_err("historical manual abandoned turn must keep rejecting late reply");
+        assert_eq!(err.code, ErrorCode::OperationConflict);
+    }
+
+    #[test]
+    fn batch1_s1_p_m2_close_reason_self_guard_send_message_and_close_precedence() {
+        let dir = TempDir::new().unwrap();
+        let t0: i64 = 1_700_000_000_000;
+        let mut store = Store::open(dir.path(), t0).unwrap();
+        let sess = store
+            .upsert_workspace_session(HostKind::Herdr, "default", "default", "gen1", t0, || {
+                [0xA1; 16]
+            })
+            .unwrap();
+        let sender = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p1",
+                "claude",
+                &Incarnation {
+                    kind: "agent_session".into(),
+                    value: "s-sender".into(),
+                    source: "herdr".into(),
+                },
+                Some("sender"),
+                t0,
+                || [0xA2; 16],
+            )
+            .unwrap();
+        let target_empty = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p2",
+                "codex",
+                &Incarnation {
+                    kind: "agent_session".into(),
+                    value: "s-empty".into(),
+                    source: "herdr".into(),
+                },
+                Some("t-empty"),
+                t0,
+                || [0xA3; 16],
+            )
+            .unwrap();
+        let target_long = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p3",
+                "codex",
+                &Incarnation {
+                    kind: "agent_session".into(),
+                    value: "s-long".into(),
+                    source: "herdr".into(),
+                },
+                Some("t-long"),
+                t0,
+                || [0xA4; 16],
+            )
+            .unwrap();
+        let target_fail = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p4",
+                "codex",
+                &Incarnation {
+                    kind: "agent_session".into(),
+                    value: "s-fail".into(),
+                    source: "herdr".into(),
+                },
+                Some("t-fail"),
+                t0,
+                || [0xA5; 16],
+            )
+            .unwrap();
+        let target_close = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p5",
+                "codex",
+                &Incarnation {
+                    kind: "agent_session".into(),
+                    value: "s-close".into(),
+                    source: "herdr".into(),
+                },
+                Some("t-close"),
+                t0,
+                || [0xA6; 16],
+            )
+            .unwrap();
+
+        let seed_ask_queue = |store: &mut Store,
+                              msg_id: &str,
+                              op_id: &str,
+                              kind: &str,
+                              from_id: &str,
+                              to_inst: &InstanceRecord| {
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO operations(operation_id, principal_id, method, args_sha256, state, request_id, created_at, updated_at)
+                     VALUES(?1, ?2, 'ask', '00', 'pending', ?3, ?4, ?4)",
+                    params![op_id, from_id, msg_id, t0],
+                )
+                .unwrap();
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO asks(id, operation_id, from_type, from_id, from_address, from_session_id, from_pane_id, to_instance_id, to_session_id, to_pane_id, to_address, subject, subject_source, body, created_at, expires_at, execution, acceptance)
+                     VALUES(?1, ?2, 'agent', ?3, 'sender@w1:p1', ?4, 'w1:p1', ?5, ?4, ?6, 'target@pane', 'subj', 'explicit', 'body', ?7, ?8, 'unknown', 'unverified')",
+                    params![msg_id, op_id, from_id, sess.session_id, to_inst.instance_id, to_inst.pane_id, t0, t0 + 90 * DAY_MS],
+                )
+                .unwrap();
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO deliveries(message_id, operation_id, message_kind, target_instance_id, state, started_at, finished_at)
+                     VALUES(?1, ?2, 'ask', ?3, 'queued', NULL, NULL)",
+                    params![msg_id, op_id, to_inst.instance_id],
+                )
+                .unwrap();
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO delivery_queue(message_id, operation_id, message_kind, origin_class, from_type, from_id, auth_scope, target_host, target_session_id, target_instance_id, target_pane_id, target_address, target_display, input_marker, rendered_envelope, subject, state, claim_state, created_at, updated_at)
+                     VALUES(?1, ?2, ?3, 'peer', 'agent', ?4, 'agent_instance:a', 'herdr', ?5, ?6, ?7, 'target@pane', 'target', '[m]', 'env', 'subj', 'queued', 'unclaimed', ?8, ?8)",
+                    params![msg_id, op_id, kind, from_id, sess.session_id, to_inst.instance_id, to_inst.pane_id, t0],
+                )
+                .unwrap();
+        };
+
+        // 1. Empty reason_code + send_message + self-sent item on target_empty.
+        seed_ask_queue(
+            &mut store,
+            "b1-sendmsg-empty",
+            "op_b1_00000000000000000000000001",
+            "send_message",
+            &sender.instance_id,
+            &target_empty,
+        );
+        seed_ask_queue(
+            &mut store,
+            "b1-self-empty",
+            "op_b1_00000000000000000000000002",
+            "ask",
+            &target_empty.instance_id,
+            &target_empty,
+        );
+        let out_empty = store
+            .end_target_and_terminate_queue_detailed(&target_empty.instance_id, "", t0 + 10)
+            .unwrap();
+        assert_eq!(
+            out_empty.notification_target_ids,
+            vec![sender.instance_id.clone()]
+        );
+        let job_empty = store
+            .get_notification_job(&NotificationJobCasKey::new(
+                "b1-sendmsg-empty",
+                NotificationKind::TargetClosed,
+                0,
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(job_empty.close_reason.as_deref(), Some("target_closed"));
+        let p_empty: serde_json::Value =
+            serde_json::from_str(job_empty.payload_json.as_deref().unwrap()).unwrap();
+        assert_eq!(p_empty["affected_kind"], "queued_send_message");
+        assert!(
+            store
+                .get_notification_job(&NotificationJobCasKey::new(
+                    "b1-self-empty",
+                    NotificationKind::TargetClosed,
+                    0,
+                ))
+                .unwrap()
+                .is_none(),
+            "self-sent queued item must not enqueue target_closed notification"
+        );
+
+        // 2. 300B reason_code on end_target_and_terminate_queue_detailed.
+        seed_ask_queue(
+            &mut store,
+            "b1-long-reason",
+            "op_b1_00000000000000000000000003",
+            "ask",
+            &sender.instance_id,
+            &target_long,
+        );
+        let long_reason = "r".repeat(300);
+        store
+            .end_target_and_terminate_queue_detailed(
+                &target_long.instance_id,
+                &long_reason,
+                t0 + 20,
+            )
+            .unwrap();
+        let job_long = store
+            .get_notification_job(&NotificationJobCasKey::new(
+                "b1-long-reason",
+                NotificationKind::TargetClosed,
+                0,
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(job_long.close_reason.as_deref().unwrap().len(), 128);
+
+        // 3. Empty/300B host_code, send_message affected_kind, and self-sent filter on finish_queue_batch_failed.
+        seed_ask_queue(
+            &mut store,
+            "b1-fail-sendmsg",
+            "op_b1_00000000000000000000000004",
+            "send_message",
+            &sender.instance_id,
+            &target_fail,
+        );
+        seed_ask_queue(
+            &mut store,
+            "b1-fail-self",
+            "op_b1_00000000000000000000000005",
+            "ask",
+            &target_fail.instance_id,
+            &target_fail,
+        );
+        let fail_item = store.get_queue_item("b1-fail-sendmsg").unwrap().unwrap();
+        let self_fail_item = store.get_queue_item("b1-fail-self").unwrap().unwrap();
+        store
+            .finish_queue_batch_failed(
+                &[fail_item, self_fail_item],
+                QueueItemState::EndedTargetGone,
+                ExecutionState::Unknown,
+                Some(&long_reason),
+                "target gone",
+                &[
+                    r#"{"receipt":false}"#.to_string(),
+                    r#"{"receipt":false}"#.to_string(),
+                ],
+                &[None, None],
+                false,
+                t0 + 30,
+            )
+            .unwrap();
+        let job_fail = store
+            .get_notification_job(&NotificationJobCasKey::new(
+                "b1-fail-sendmsg",
+                NotificationKind::TargetClosed,
+                0,
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(job_fail.close_reason.as_deref().unwrap().len(), 128);
+        let p_fail: serde_json::Value =
+            serde_json::from_str(job_fail.payload_json.as_deref().unwrap()).unwrap();
+        assert_eq!(p_fail["affected_kind"], "queued_send_message");
+        assert!(
+            store
+                .get_notification_job(&NotificationJobCasKey::new(
+                    "b1-fail-self",
+                    NotificationKind::TargetClosed,
+                    0,
+                ))
+                .unwrap()
+                .is_none(),
+            "self-sent item in finish_queue_batch_failed must not enqueue notification"
+        );
+
+        // 4. finalize_closed_instance_atomic strict Step 8 precedence:
+        //    `delivery_unknown` > `managed_turn` > `open_ask` > `queued_*`.
+        //    In particular, a `managed_turn` that also has a `queued` row MUST NOT be masked by
+        //    Step 6 `queued_*` before Step 8 runs.
+        seed_ask_queue(
+            &mut store,
+            "b1-close-unk",
+            "op_b1_00000000000000000000000009",
+            "ask",
+            &sender.instance_id,
+            &target_close,
+        );
+        seed_ask_queue(
+            &mut store,
+            "b1-close-turn",
+            "op_b1_00000000000000000000000006",
+            "ask",
+            &sender.instance_id,
+            &target_close,
+        );
+        seed_ask_queue(
+            &mut store,
+            "b1-close-open",
+            "op_b1_00000000000000000000000007",
+            "ask",
+            &sender.instance_id,
+            &target_close,
+        );
+        seed_ask_queue(
+            &mut store,
+            "b1-close-qonly",
+            "op_b1_00000000000000000000000008",
+            "send_message",
+            &sender.instance_id,
+            &target_close,
+        );
+        store
+            .connection()
+            .execute(
+                "UPDATE delivery_queue SET state = 'delivery_unknown', claim_state = 'uncertain_sent' WHERE message_id = 'b1-close-unk'",
+                [],
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "INSERT INTO managed_turns(ask_id, child_instance_id, parent_instance_id, turn, state, started_at, updated_at)
+                 VALUES('b1-close-turn', ?1, ?2, 1, 'active', ?3, ?3)",
+                params![target_close.instance_id, sender.instance_id, t0],
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE deliveries SET state = 'delivered', started_at = ?1, finished_at = ?1 WHERE message_id = 'b1-close-open'",
+                params![t0],
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE delivery_queue SET state = 'delivered', claim_state = 'sent' WHERE message_id = 'b1-close-open'",
+                [],
+            )
+            .unwrap();
+        let term = store
+            .finalize_closed_instance_atomic(&target_close.instance_id, "", t0 + 40)
+            .unwrap();
+        assert_eq!(term.notification_jobs.len(), 4);
+        let j_unk = store
+            .get_notification_job(&NotificationJobCasKey::new(
+                "b1-close-unk",
+                NotificationKind::TargetClosed,
+                0,
+            ))
+            .unwrap()
+            .unwrap();
+        let p_unk: serde_json::Value =
+            serde_json::from_str(j_unk.payload_json.as_deref().unwrap()).unwrap();
+        assert_eq!(p_unk["affected_kind"], "delivery_unknown");
+
+        let j_turn = store
+            .get_notification_job(&NotificationJobCasKey::new(
+                "b1-close-turn",
+                NotificationKind::TargetClosed,
+                0,
+            ))
+            .unwrap()
+            .unwrap();
+        let p_turn: serde_json::Value =
+            serde_json::from_str(j_turn.payload_json.as_deref().unwrap()).unwrap();
+        assert_eq!(p_turn["affected_kind"], "managed_turn");
+
+        let j_open = store
+            .get_notification_job(&NotificationJobCasKey::new(
+                "b1-close-open",
+                NotificationKind::TargetClosed,
+                0,
+            ))
+            .unwrap()
+            .unwrap();
+        let p_open: serde_json::Value =
+            serde_json::from_str(j_open.payload_json.as_deref().unwrap()).unwrap();
+        assert_eq!(p_open["affected_kind"], "open_ask");
+
+        let j_qonly = store
+            .get_notification_job(&NotificationJobCasKey::new(
+                "b1-close-qonly",
+                NotificationKind::TargetClosed,
+                0,
+            ))
+            .unwrap()
+            .unwrap();
+        let p_qonly: serde_json::Value =
+            serde_json::from_str(j_qonly.payload_json.as_deref().unwrap()).unwrap();
+        assert_eq!(p_qonly["affected_kind"], "queued_send_message");
+    }
+
+    #[test]
+    fn batch1_p_w4_v6_confirmed_not_sent_with_claimed_at_releases_and_v7_defer_clears_claimed_at() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("state.sqlite3");
+        let t0: i64 = 1_700_000_000_000;
+        {
+            let conn = build_v6_base_db(&db_path, t0);
+            seed_v6_queued_turn_row(
+                &conn,
+                "ask-v6-deferred",
+                "op_v6_def_0000000000000000000001",
+                "i_c",
+                "w1:p2",
+                1,
+                "active",
+                "queued",
+                "queued",
+                "confirmed_not_sent",
+                None,
+                "parent",
+                t0,
+            );
+            // Legacy v6 `defer_queue_batch_detailed` left `claimed_at` non-null!
+            conn.execute(
+                "UPDATE delivery_queue SET claimed_at = ?1 WHERE message_id = 'ask-v6-deferred'",
+                params![t0 + 5],
+            )
+            .unwrap();
+        }
+
+        let mut store = Store::open(dir.path(), t0 + 1_000).unwrap();
+        assert!(
+            store
+                .get_managed_turn_by_ask_id("ask-v6-deferred")
+                .unwrap()
+                .is_none(),
+            "P-W4: v6 confirmed_not_sent row with non-null claimed_at must release legacy active turn on v7 startup"
+        );
+        let claim = store
+            .claim_next_delivery_batch("i_c", Some("ask-v6-deferred"), t0 + 2_000)
+            .unwrap();
+        assert!(matches!(
+            claim,
+            QueueBatchClaimResult::Claimed {
+                opened_turn: Some(ref t),
+                ..
+            } if t.ask_id == "ask-v6-deferred" && t.turn == 1
+        ));
+        // Deferring from `sending` on v7 MUST clear `claimed_at` back to NULL!
+        let def = store
+            .defer_queue_batch_detailed(
+                &["ask-v6-deferred"],
+                true,
+                DeliveryDeferReason::TargetWorking,
+                Some("target_working"),
+                Some("busy"),
+                false,
+                t0 + 2_500,
+            )
+            .unwrap();
+        assert_eq!(def.requeued_ids, vec!["ask-v6-deferred".to_string()]);
+        let q = store.get_queue_item("ask-v6-deferred").unwrap().unwrap();
+        assert_eq!(q.state, QueueItemState::Queued);
+        assert_eq!(
+            q.claim_state,
+            patmat_core::queue::SendClaimState::ConfirmedNotSent
+        );
+        assert_eq!(
+            q.claimed_at, None,
+            "P-W4: defer_queue_batch_detailed(from_sending=true) must clear claimed_at to NULL"
+        );
     }
 }

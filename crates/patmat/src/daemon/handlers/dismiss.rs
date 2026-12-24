@@ -21,7 +21,7 @@ use patmat_host::{
     WorkspaceSession,
 };
 use patmat_proto::{ClientKind, DismissArgs, DismissResult, OrdinaryParams, RpcError, rpc_code};
-use patmat_store::{InstanceRecord, OperationReservation};
+use patmat_store::{InstanceRecord, OperationReservation, TerminatedQueueOutcome};
 use serde_json::{Value, json};
 
 use crate::daemon::handlers::ask::project_codex_caller_identity_with_rule;
@@ -246,7 +246,7 @@ pub fn handle_dismiss(
         ReplacedPreTurnChild { pane_id: String },
     }
 
-    let (resolved_target, archived_during_reconcile) = {
+    let (resolved_target, terminated_during_reconcile, unblocked_inst_id) = {
         let sess_lock = state.session_reconcile_lock(&caller.session);
         let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -285,8 +285,8 @@ pub fn handle_dismiss(
             .flatten()
         {
             let mut store = state.store();
-            let (child_rec, archived) = store
-                .reconcile_instance_with_archived_turns(
+            let (child_rec, terminated) = store
+                .reconcile_instance_with_archived_turns_detailed(
                     &sess_rec.session_id,
                     &target_agent.pane_id,
                     &target_agent.kind,
@@ -298,7 +298,8 @@ pub fn handle_dismiss(
                 .map_err(|e| RpcError::application(&e))?;
             (
                 ResolvedDismissTarget::Live(Box::new((target_agent, child_incarnation, child_rec))),
-                archived,
+                terminated,
+                None,
             )
         } else if let Some(placeholder_inc) = (host_kind == HostKind::Herdr)
             .then(|| herdr_codex_spawn_terminal_incarnation(&target_agent))
@@ -327,7 +328,8 @@ pub fn handle_dismiss(
                                 placeholder_inc,
                                 inst,
                             ))),
-                            Vec::new(),
+                            TerminatedQueueOutcome::default(),
+                            None,
                         )
                     } else {
                         return Err(RpcError::application(
@@ -350,17 +352,17 @@ pub fn handle_dismiss(
                     // parent-child evidence, and never swallow `end_instance` or ownership query
                     // failures.
                     let end_res = store
-                        .end_instance_archive_turns_and_release_reservation(&inst.instance_id, now);
-                    if end_res.is_ok() {
-                        state.prompts.observe_unblocked(&inst.instance_id, now);
-                    }
+                        .end_instance_archive_turns_and_release_reservation_detailed(
+                            &inst.instance_id,
+                            now,
+                        );
                     let owned_prior_res = store.has_replaced_child_on_pane(
                         &sess_rec.session_id,
                         &target_agent.pane_id,
                         &caller_rec.instance_id,
                         "",
                     );
-                    let archived = match end_res {
+                    let terminated = match end_res {
                         Ok(a) => a,
                         Err(end_err) => {
                             let msg = match owned_prior_res {
@@ -389,18 +391,35 @@ pub fn handle_dismiss(
                             ));
                         }
                     };
-                    let owned_prior = owned_prior_res.map_err(|e| RpcError::application(&e))?;
+                    drop(store);
+                    let owned_prior = match owned_prior_res {
+                        Ok(v) => v,
+                        Err(e) => {
+                            state.prompts.observe_unblocked(&inst.instance_id, now);
+                            for ask_id in terminated.ended_ask_ids {
+                                state.waiters.notify_ask(&ask_id);
+                            }
+                            for target_id in terminated.notification_target_ids {
+                                state.queue.nudge_target(&target_id);
+                            }
+                            return Err(RpcError::application(&e));
+                        }
+                    };
                     if owned_prior {
                         (
                             ResolvedDismissTarget::ReplacedPreTurnChild {
                                 pane_id: target_agent.pane_id.clone(),
                             },
-                            archived,
+                            terminated,
+                            Some(inst.instance_id),
                         )
                     } else {
-                        drop(store);
-                        for ask_id in archived {
+                        state.prompts.observe_unblocked(&inst.instance_id, now);
+                        for ask_id in terminated.ended_ask_ids {
                             state.waiters.notify_ask(&ask_id);
+                        }
+                        for target_id in terminated.notification_target_ids {
+                            state.queue.nudge_target(&target_id);
                         }
                         return Err(RpcError::application(
                             &PatmatError::new(
@@ -429,7 +448,8 @@ pub fn handle_dismiss(
                         ResolvedDismissTarget::ReplacedPreTurnChild {
                             pane_id: target_agent.pane_id.clone(),
                         },
-                        Vec::new(),
+                        TerminatedQueueOutcome::default(),
+                        None,
                     )
                 } else {
                     return Err(RpcError::application(
@@ -461,8 +481,14 @@ pub fn handle_dismiss(
             ));
         }
     };
-    for ask_id in archived_during_reconcile {
+    if let Some(inst_id) = unblocked_inst_id {
+        state.prompts.observe_unblocked(&inst_id, now);
+    }
+    for ask_id in terminated_during_reconcile.ended_ask_ids {
         state.waiters.notify_ask(&ask_id);
+    }
+    for target_id in terminated_during_reconcile.notification_target_ids {
+        state.queue.nudge_target(&target_id);
     }
 
     let (target_agent, child_incarnation, child_rec) = match resolved_target {
@@ -946,12 +972,12 @@ pub fn handle_dismiss(
 
     // 8. Mark the relation and child instance ended AND atomically archive any open managed turns
     //    as `closed(exited)` after confirmed termination (Q24 step 8 + #27), then wake blocked
-    //    waiters immediately after releasing SQLite lock.
+    //    waiters and nudge asynchronous agent initiators strictly after releasing SQLite & target locks.
     let end_now = now_utc_ms();
-    let archived_asks = {
+    let terminated = {
         let mut store = state.store();
         store
-            .end_spawn_relation_archive_turns_and_release_reservation(
+            .end_spawn_relation_archive_turns_and_release_reservation_detailed(
                 &child_rec.instance_id,
                 &operation_id,
                 &outcome_json,
@@ -976,11 +1002,15 @@ pub fn handle_dismiss(
                 )
             })?
     };
+    drop(_target_guard);
     state
         .prompts
         .observe_unblocked(&child_rec.instance_id, end_now);
-    for ask_id in archived_asks {
+    for ask_id in terminated.ended_ask_ids {
         state.waiters.notify_ask(&ask_id);
+    }
+    for target_id in terminated.notification_target_ids {
+        state.queue.nudge_target(&target_id);
     }
 
     serde_json::to_value(result).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))

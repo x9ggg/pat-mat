@@ -987,6 +987,176 @@ test_install_sh_windows_zip_verifier_and_smoke_script_contracts() {
   assert_eq 2 "$rc" "ci-linux-release-smoke.sh must reject non-Linux target with exit 2"
 }
 
+test_install_sh_p8_patmat_ref_method_selection_and_conflicts() {
+  install_mock_herdr
+  make_dummy_bin claude
+  local fresh_dest="$TEST_SANDBOX/p8-fresh-dest"
+  local out rc
+
+  # 1. auto + non-release PATMAT_REF (main, feature branch, commit SHA, numeric non-semver branch)
+  #    MUST select install_method=source (never silently fall back to release bundle!) and perform zero writes on --dry-run.
+  local ref_val
+  for ref_val in "main" "feature/test" "89f1786a91bf19eae94bcb9f83dec604ab76de52" "2026.12-hotfix"; do
+    out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+      PATMAT_HOME="$fresh_dest" PATMAT_REF="$ref_val" \
+      "$REPO_ROOT/install.sh" --dry-run --json 2>&1)
+    assert_eq "source" "$(jq -r '.data.install_method' <<<"$out")" "auto + PATMAT_REF=$ref_val must select source"
+    assert_eq "$ref_val" "$(jq -r '.data.pinned_ref' <<<"$out")" "dry-run must preserve requested ref=$ref_val"
+    [ ! -e "$fresh_dest" ] || fail "dry-run for PATMAT_REF=$ref_val must not create PATMAT_HOME"
+  done
+
+  # 2. auto + valid release tag (v0.2.0 or 0.2.0) selects install_method=release with normalized patmat_version.
+  for ref_val in "v0.2.0" "0.2.0"; do
+    out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+      PATMAT_HOME="$fresh_dest" PATMAT_REF="$ref_val" \
+      "$REPO_ROOT/install.sh" --dry-run --json 2>&1)
+    assert_eq "release" "$(jq -r '.data.install_method' <<<"$out")" "auto + PATMAT_REF=$ref_val must select release"
+    assert_eq "0.2.0" "$(jq -r '.data.patmat_version' <<<"$out")" "auto + PATMAT_REF=$ref_val must normalize version"
+  done
+
+  # 3. Explicit --release AND PATMAT_INSTALL_METHOD=release with non-release PATMAT_REF MUST exit 2
+  #    with the specific non-release diagnostic and zero writes!
+  rc=0
+  out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_HOME="$fresh_dest" PATMAT_REF="main" \
+    "$REPO_ROOT/install.sh" --release --dry-run --json 2>&1) || rc=$?
+  assert_eq 2 "$rc" "explicit --release + non-release PATMAT_REF must exit 2"
+  assert_contains "$out" "is a branch or commit, not a release version"
+  [ ! -e "$fresh_dest" ] || fail "conflicting --release + PATMAT_REF must perform zero writes"
+
+  rc=0
+  out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_HOME="$fresh_dest" PATMAT_INSTALL_METHOD="release" PATMAT_REF="main" \
+    "$REPO_ROOT/install.sh" --dry-run --json 2>&1) || rc=$?
+  assert_eq 2 "$rc" "PATMAT_INSTALL_METHOD=release + non-release PATMAT_REF must exit 2"
+  assert_contains "$out" "is a branch or commit, not a release version"
+  [ ! -e "$fresh_dest" ] || fail "conflicting PATMAT_INSTALL_METHOD=release + PATMAT_REF must perform zero writes"
+
+  # 4. Conflicting PATMAT_RELEASE_VERSION vs PATMAT_REF MUST exit 2 with actionable unset guidance and zero writes!
+  rc=0
+  out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_HOME="$fresh_dest" PATMAT_RELEASE_VERSION="0.2.0" PATMAT_REF="v0.1.0" \
+    "$REPO_ROOT/install.sh" --dry-run --json 2>&1) || rc=$?
+  assert_eq 2 "$rc" "conflicting PATMAT_RELEASE_VERSION vs PATMAT_REF must exit 2"
+  assert_contains "$out" "unset PATMAT_RELEASE_VERSION before using --from-source"
+  [ ! -e "$fresh_dest" ] || fail "conflicting release version vs ref must perform zero writes"
+
+  # 5. Multi-v prefix like vv0.2.0 is NOT a valid release version -> auto routes to source, explicit --release exits 2!
+  out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_HOME="$fresh_dest" PATMAT_REF="vv0.2.0" \
+    "$REPO_ROOT/install.sh" --dry-run --json 2>&1)
+  assert_eq "source" "$(jq -r '.data.install_method' <<<"$out")" "vv0.2.0 must not be treated as a valid release tag"
+
+  # 6. Multiline PATMAT_REF / PATMAT_RELEASE_VERSION (LF or CR) MUST exit 2 with zero writes!
+  local bad_multiline_ref bad_multiline_ver
+  bad_multiline_ref=$(printf 'v0.2.0\nmain')
+  rc=0
+  out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_HOME="$fresh_dest" PATMAT_REF="$bad_multiline_ref" \
+    "$REPO_ROOT/install.sh" --dry-run --json 2>&1) || rc=$?
+  assert_eq 2 "$rc" "multiline PATMAT_REF must exit 2"
+  [ ! -e "$fresh_dest" ] || fail "multiline PATMAT_REF must perform zero writes"
+
+  bad_multiline_ver=$(printf '0.2.0\rfoo')
+  rc=0
+  out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_HOME="$fresh_dest" PATMAT_RELEASE_VERSION="$bad_multiline_ver" \
+    "$REPO_ROOT/install.sh" --dry-run --json 2>&1) || rc=$?
+  assert_eq 2 "$rc" "CR-containing PATMAT_RELEASE_VERSION must exit 2"
+  [ ! -e "$fresh_dest" ] || fail "CR-containing PATMAT_RELEASE_VERSION must perform zero writes"
+
+  # 7. Leading/trailing horizontal whitespace around PATMAT_REF & PATMAT_RELEASE_VERSION is trimmed cleanly.
+  out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_HOME="$fresh_dest" PATMAT_REF="  v0.2.0  " PATMAT_RELEASE_VERSION="  0.2.0  " \
+    "$REPO_ROOT/install.sh" --dry-run --json 2>&1)
+  assert_eq "release" "$(jq -r '.data.install_method' <<<"$out")" "trimmed release ref/version must select release"
+  assert_eq "0.2.0" "$(jq -r '.data.patmat_version' <<<"$out")" "trimmed release ref/version must normalize to 0.2.0"
+
+  out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_HOME="$fresh_dest" PATMAT_REF="  main  " \
+    "$REPO_ROOT/install.sh" --dry-run --json 2>&1)
+  assert_eq "source" "$(jq -r '.data.install_method' <<<"$out")" "trimmed branch PATMAT_REF must select source"
+  assert_eq "main" "$(jq -r '.data.pinned_ref' <<<"$out")" "trimmed source PATMAT_REF must be preserved without whitespace"
+}
+
+test_check_version_consistency_script_exact_matching() {
+  local fx="$TEST_SANDBOX/ver-fixture"
+  local rc out fake_bin
+
+  build_ver_fixture() {
+    local cargo_ver=$1 patmat_line=$2 ps_pkg_line=$3
+    rm -rf "$fx"
+    mkdir -p "$fx/scripts"
+    cp "$REPO_ROOT/scripts/check-version-consistency.sh" "$fx/scripts/check-version-consistency.sh"
+    chmod +x "$fx/scripts/check-version-consistency.sh"
+    cat >"$fx/Cargo.toml" <<EOF
+[workspace.package]
+version = "${cargo_ver}"
+EOF
+    printf 'DEFAULT_RELEASE_VERSION="%s"\n' "$cargo_ver" >"$fx/install.sh"
+    printf '$DefaultReleaseVersion = "%s"\r\n' "$cargo_ver" >"$fx/install.ps1"
+    printf '#!/usr/bin/env bash\n%s\n' "$patmat_line" >"$fx/scripts/patmat"
+    printf '@echo off\r\nset "PATMAT_VERSION=%s"\r\nset "VERSION=%s"\r\n' "$cargo_ver" "$cargo_ver" >"$fx/scripts/patmat.cmd"
+    printf 'param(\r\n    %s\r\n    [string]$OutDir = "dist"\r\n)\r\n' "$ps_pkg_line" >"$fx/scripts/package-windows-bundle.ps1"
+  }
+
+  # 1. Exact version with CRLF & PowerShell indentation + trailing comma MUST pass.
+  build_ver_fixture "0.2.0" "VERSION=0.2.0" '[string]$Version = "0.2.0",'
+  out=$(PATMAT_BIN="" /bin/bash "$fx/scripts/check-version-consistency.sh" 2>&1)
+  assert_contains "$out" "Version consistency OK (0.2.0"
+
+  # 2. Prefix/suffix mismatches (0.2.0-rc1, 0.2.00, 0.2.0+build) MUST fail closed.
+  local bad_ver
+  for bad_ver in "0.2.0-rc1" "0.2.00" "0.2.0+build"; do
+    build_ver_fixture "0.2.0" "VERSION=${bad_ver}" '[string]$Version = "0.2.0",'
+    rc=0
+    out=$(PATMAT_BIN="" /bin/bash "$fx/scripts/check-version-consistency.sh" 2>&1) || rc=$?
+    assert_eq 1 "$rc" "check-version-consistency must reject scripts/patmat VERSION=${bad_ver}"
+  done
+
+  # 3. A comment mentioning the correct version MUST NOT mask a wrong active assignment.
+  build_ver_fixture "0.2.0" "$(printf '# VERSION=0.2.0\nVERSION=0.2.0-rc1')" '[string]$Version = "0.2.0",'
+  rc=0
+  out=$(PATMAT_BIN="" /bin/bash "$fx/scripts/check-version-consistency.sh" 2>&1) || rc=$?
+  assert_eq 1 "$rc" "commented VERSION=0.2.0 must not mask VERSION=0.2.0-rc1"
+
+  # 4. package-windows-bundle.ps1 trailing comma mismatch / prerelease suffix MUST fail closed.
+  build_ver_fixture "0.2.0" "VERSION=0.2.0" '[string]$Version = "0.2.0-rc1",'
+  rc=0
+  out=$(PATMAT_BIN="" /bin/bash "$fx/scripts/check-version-consistency.sh" 2>&1) || rc=$?
+  assert_eq 1 "$rc" "package-windows-bundle.ps1 prerelease version must fail closed"
+
+  # 5. PATMAT_BIN --version mismatch MUST fail closed; exact match passes.
+  build_ver_fixture "0.2.0" "VERSION=0.2.0" '[string]$Version = "0.2.0",'
+  fake_bin="$TEST_SANDBOX/fake-patmat-ver"
+  printf '#!/usr/bin/env bash\necho "patmat 0.2.0-rc1"\n' >"$fake_bin"
+  chmod +x "$fake_bin"
+  rc=0
+  out=$(PATMAT_BIN="$fake_bin" /bin/bash "$fx/scripts/check-version-consistency.sh" 2>&1) || rc=$?
+  assert_eq 1 "$rc" "mismatched PATMAT_BIN --version must fail closed"
+  printf '#!/usr/bin/env bash\necho "patmat 0.2.0"\n' >"$fake_bin"
+  out=$(PATMAT_BIN="$fake_bin" /bin/bash "$fx/scripts/check-version-consistency.sh" 2>&1)
+  assert_contains "$out" "Version consistency OK (0.2.0"
+
+  # 6. Windows CRLF in PATMAT_BIN --version output MUST pass after CR strip.
+  printf '#!/usr/bin/env bash\nprintf "patmat 0.2.0\\r\\n"\n' >"$fake_bin"
+  out=$(PATMAT_BIN="$fake_bin" /bin/bash "$fx/scripts/check-version-consistency.sh" 2>&1)
+  assert_contains "$out" "Version consistency OK (0.2.0"
+
+  # 7. Explicitly set PATMAT_BIN that does not exist or is not executable MUST fail closed (non-zero)!
+  rc=0
+  out=$(PATMAT_BIN="$TEST_SANDBOX/does-not-exist-patmat-rs" /bin/bash "$fx/scripts/check-version-consistency.sh" 2>&1) || rc=$?
+  assert_eq 1 "$rc" "missing PATMAT_BIN must fail closed"
+  assert_contains "$out" "does not exist or is not executable"
+
+  chmod -x "$fake_bin"
+  rc=0
+  out=$(PATMAT_BIN="$fake_bin" /bin/bash "$fx/scripts/check-version-consistency.sh" 2>&1) || rc=$?
+  assert_eq 1 "$rc" "non-executable PATMAT_BIN must fail closed"
+  assert_contains "$out" "does not exist or is not executable"
+  chmod +x "$fake_bin"
+}
+
 echo "Running install.sh tests..."
 run_test "install_sh_clone_pin_upgrade_and_errors" test_install_sh_clone_pin_upgrade_and_errors
 run_test "install_build_failure_leaves_configs_untouched" test_install_build_failure_leaves_configs_untouched
@@ -998,6 +1168,8 @@ run_test "install_sh_archive_prescan_and_same_fs_staging" test_install_sh_archiv
 run_test "install_sh_patmat_home_normalization_and_unsafe_targets" test_install_sh_patmat_home_normalization_and_unsafe_targets
 run_test "install_sh_unique_sibling_backup_and_rollback" test_install_sh_unique_sibling_backup_and_rollback
 run_test "install_sh_windows_zip_verifier_and_smoke_script_contracts" test_install_sh_windows_zip_verifier_and_smoke_script_contracts
+run_test "install_sh_p8_patmat_ref_method_selection_and_conflicts" test_install_sh_p8_patmat_ref_method_selection_and_conflicts
+run_test "check_version_consistency_script_exact_matching" test_check_version_consistency_script_exact_matching
 
 printf 'install.sh tests: %d run, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
 [ "$TESTS_FAILED" -eq 0 ]

@@ -2149,6 +2149,63 @@ fn run_peek(args: &[String]) -> i32 {
     }
 }
 
+/// Bounded stdin reader for `--text-stdin` restricted dialog answers (`patmat answer` &
+/// `patmat manage answer`). Reads at most `RESTRICTED_TEXT_MAX_BYTES_DEFAULT + 3` bytes so
+/// unbounded streams can never exhaust memory, strips at most ONE trailing line ending
+/// (`\r\n` or `\n`), validates single-line/no-control/UTF-8/byte-cap rules, and NEVER echoes
+/// rejected text into errors.
+pub(crate) fn read_restricted_prompt_text_from_reader<R: Read>(
+    reader: R,
+    cmd_label: &str,
+) -> Result<String, PatmatError> {
+    let max_bytes = patmat_core::answer::RESTRICTED_TEXT_MAX_BYTES_DEFAULT;
+    // Allow up to `max_bytes` payload + optional single trailing `\r\n` (2 bytes) + 1 sentinel byte.
+    let cap = (max_bytes + 3) as u64;
+    let mut raw_buf = Vec::with_capacity(cap as usize);
+    Read::take(reader, cap)
+        .read_to_end(&mut raw_buf)
+        .map_err(|io_err| {
+            PatmatError::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "{cmd_label}: failed to read --text-stdin: {}",
+                    io_err.kind()
+                ),
+            )
+            .with_stage("input")
+        })?;
+    if raw_buf.len() > max_bytes + 2 {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "invalid prompt_text; must be non-empty single-line text without control/escape characters and at most {max_bytes} UTF-8 bytes."
+            ),
+        )
+        .with_stage("input"));
+    }
+    let raw_str = String::from_utf8(raw_buf).map_err(|_| {
+        PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "{cmd_label}: --text-stdin must be valid UTF-8 single-line text without control characters."
+            ),
+        )
+        .with_stage("input")
+    })?;
+    // Strip at most ONE trailing line terminator from piped stdin; internal or extra newlines stay rejected.
+    let stripped = raw_str
+        .strip_suffix("\r\n")
+        .or_else(|| raw_str.strip_suffix('\n'))
+        .unwrap_or(&raw_str);
+    patmat_core::answer::normalize_restricted_prompt_text(stripped, max_bytes)
+}
+
+pub(crate) fn read_restricted_prompt_text_from_stdin(
+    cmd_label: &str,
+) -> Result<String, PatmatError> {
+    read_restricted_prompt_text_from_reader(std::io::stdin().lock(), cmd_label)
+}
+
 pub(crate) fn call_answer(
     client_kind: ClientKind,
     thread_override: Option<String>,
@@ -2161,16 +2218,43 @@ pub(crate) fn call_answer(
         )
         .with_stage("input"));
     }
-    let normalized_choice = normalize_structured_choice(&args.choice)?;
+    let has_choice = !args.choice.trim().is_empty();
+    let has_text = args.prompt_text.is_some();
+    if has_choice == has_text {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            "answer requires either a structured choice OR prompt-bounded prompt_text (mutually exclusive).",
+        )
+        .with_stage("input"));
+    }
+    let (normalized_choice, normalized_text) = if let Some(ref raw_text) = args.prompt_text {
+        let validated = patmat_core::answer::normalize_restricted_prompt_text(
+            raw_text,
+            patmat_core::answer::RESTRICTED_TEXT_MAX_BYTES_DEFAULT,
+        )?;
+        (String::new(), Some(validated))
+    } else {
+        (normalize_structured_choice(&args.choice)?, None)
+    };
     let clean_args = AnswerArgs {
         child: args.child.trim().to_string(),
         prompt_id: args.prompt_id.trim().to_string(),
         choice: normalized_choice,
+        prompt_text: normalized_text,
     };
+    let is_text_mode = clean_args.prompt_text.is_some();
     let claims = collect_caller_claims(thread_override)?;
     let paths = RuntimePaths::resolve()?;
-    let mut client = DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)?;
+    let mut client = if is_text_mode {
+        // Restricted prompt_text MUST strictly traverse direct IPC and NEVER enter private file-relay.
+        DaemonClient::connect_or_start_direct_only_ordinary(&paths, client_kind)?
+    } else {
+        DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)?
+    };
     client.require_capability(capability::MANAGED_ANSWER_V1, "answer")?;
+    if is_text_mode {
+        client.require_capability(capability::MANAGED_ANSWER_TEXT_V1, "restricted text answer")?;
+    }
     let op_id = format_id(IdKind::Operation, random_16());
     let params = OrdinaryParams {
         operation_id: Some(op_id.clone()),
@@ -2197,10 +2281,19 @@ pub(crate) fn call_answer(
         })
 }
 
-fn parse_cli_answer(args: &[String]) -> Result<Option<(AnswerArgs, bool)>, PatmatError> {
+struct ParsedCliAnswerSpec {
+    child: String,
+    prompt_id: String,
+    choice: Option<String>,
+    text_stdin: bool,
+    as_json: bool,
+}
+
+fn parse_cli_answer_spec(args: &[String]) -> Result<Option<ParsedCliAnswerSpec>, PatmatError> {
     let mut child: Option<String> = None;
     let mut prompt_id: Option<String> = None;
     let mut choice: Option<String> = None;
+    let mut text_stdin = false;
     let mut as_json = false;
     let mut positional_only = false;
     let mut i = 0;
@@ -2255,26 +2348,39 @@ fn parse_cli_answer(args: &[String]) -> Result<Option<(AnswerArgs, bool)>, Patma
                     i += 1;
                     continue;
                 }
-                "--keys" => {
+                "--text-stdin" => {
+                    text_stdin = true;
+                    i += 1;
+                    continue;
+                }
+                "--keys" | "--raw-keys" | "--text" | "--input" | "--prompt-text" | "-k" => {
+                    // Static error: NEVER echo rejected arbitrary keys/text input values.
                     return Err(PatmatError::new(
                         ErrorCode::Usage,
-                        "answer: raw --keys is not supported; pass a structured --choice from `patmat peek` allowed_actions.",
+                        "answer: raw keys/text CLI arguments are not supported; pass --choice from `patmat peek` allowed_actions or --text-stdin when peek advertised text_input.",
                     )
                     .with_stage("input")
                     .with_next_step("Run `patmat answer --help` for usage."));
                 }
-                s if s.starts_with("--keys=") => {
+                s if s.starts_with("--keys=")
+                    || s.starts_with("--raw-keys=")
+                    || s.starts_with("--text=")
+                    || s.starts_with("--input=")
+                    || s.starts_with("--prompt-text=") =>
+                {
                     return Err(PatmatError::new(
                         ErrorCode::Usage,
-                        "answer: raw --keys is not supported; pass a structured --choice from `patmat peek` allowed_actions.",
+                        "answer: raw keys/text CLI arguments are not supported; pass --choice from `patmat peek` allowed_actions or --text-stdin when peek advertised text_input.",
                     )
                     .with_stage("input")
                     .with_next_step("Run `patmat answer --help` for usage."));
                 }
                 s if s.starts_with('-') => {
+                    // Strip any `=<value>` suffix so sensitive values can never echo to stderr/JSON.
+                    let flag_name = s.split('=').next().unwrap_or(s);
                     return Err(PatmatError::new(
                         ErrorCode::Usage,
-                        format!("answer: unknown argument {s}"),
+                        format!("answer: unknown argument {flag_name}"),
                     )
                     .with_stage("input")
                     .with_next_step("Run `patmat answer --help` for usage."));
@@ -2285,7 +2391,7 @@ fn parse_cli_answer(args: &[String]) -> Result<Option<(AnswerArgs, bool)>, Patma
         if child.is_some() {
             return Err(PatmatError::new(
                 ErrorCode::Usage,
-                "usage: patmat answer <child> --prompt-id ID --choice ACTION [--json]",
+                "usage: patmat answer <child> --prompt-id ID (--choice ACTION | --text-stdin) [--json]",
             )
             .with_stage("input")
             .with_next_step("Run `patmat answer --help` for usage."));
@@ -2297,7 +2403,7 @@ fn parse_cli_answer(args: &[String]) -> Result<Option<(AnswerArgs, bool)>, Patma
     let Some(child) = child.filter(|s| !s.trim().is_empty()) else {
         return Err(PatmatError::new(
             ErrorCode::Usage,
-            "usage: patmat answer <child> --prompt-id ID --choice ACTION [--json]",
+            "usage: patmat answer <child> --prompt-id ID (--choice ACTION | --text-stdin) [--json]",
         )
         .with_stage("input")
         .with_next_step("Run `patmat answer --help` for usage."));
@@ -2317,22 +2423,55 @@ fn parse_cli_answer(args: &[String]) -> Result<Option<(AnswerArgs, bool)>, Patma
         )
         .with_stage("input"));
     }
-    let Some(raw_choice) = choice else {
+    if choice.is_some() && text_stdin {
         return Err(PatmatError::new(
             ErrorCode::Usage,
-            "answer requires --choice <action> from `patmat peek` allowed_actions",
+            "answer accepts either --choice or --text-stdin, not both",
         )
         .with_stage("input")
         .with_next_step("Run `patmat answer --help` for usage."));
+    }
+    if choice.is_none() && !text_stdin {
+        return Err(PatmatError::new(
+            ErrorCode::Usage,
+            "answer requires --choice <action> (or --text-stdin when `patmat peek` advertised text_input)",
+        )
+        .with_stage("input")
+        .with_next_step("Run `patmat answer --help` for usage."));
+    }
+    let canonical_choice = match choice {
+        Some(raw) => Some(normalize_structured_choice(&raw)?),
+        None => None,
     };
-    let canonical_choice = normalize_structured_choice(&raw_choice)?;
+    Ok(Some(ParsedCliAnswerSpec {
+        child,
+        prompt_id: prompt_id.trim().to_string(),
+        choice: canonical_choice,
+        text_stdin,
+        as_json,
+    }))
+}
+
+fn parse_cli_answer(args: &[String]) -> Result<Option<(AnswerArgs, bool)>, PatmatError> {
+    let Some(spec) = parse_cli_answer_spec(args)? else {
+        return Ok(None);
+    };
+    let (choice, prompt_text) = if spec.text_stdin {
+        (
+            String::new(),
+            Some(read_restricted_prompt_text_from_stdin("answer")?),
+        )
+    } else {
+        (spec.choice.unwrap_or_default(), None)
+    };
     Ok(Some((
         AnswerArgs {
-            child,
-            prompt_id: prompt_id.trim().to_string(),
-            choice: canonical_choice,
+            child: spec.child,
+            prompt_id: spec.prompt_id,
+            choice,
+            prompt_text,
         },
-        as_json,
+        spec.as_json,
     )))
 }
 
@@ -3298,15 +3437,38 @@ pub(crate) fn resolve_body_only_result(
         return Ok((reply.body.as_str(), notice));
     }
     if let Some(auto) = res.record.auto_result.as_ref() {
-        if matches!(auto.kind.as_str(), "final_answer" | "clarification") {
+        if matches!(
+            auto.kind.as_str(),
+            "final_answer" | "clarification" | "refused"
+        ) {
             if let Some(body) = auto.body.as_deref().filter(|b| !b.trim().is_empty()) {
-                let notice = (auto.kind == "clarification").then(|| {
-                    format!(
+                let notice = match auto.kind.as_str() {
+                    "clarification" => Some(format!(
                         "patmat: notice: request {} returned a clarification prompt.",
                         res.record.id
-                    )
-                });
+                    )),
+                    "refused" => Some(format!(
+                        "patmat: notice: request {} received a refusal auto-result.",
+                        res.record.id
+                    )),
+                    _ => None,
+                };
                 return Ok((body, notice));
+            }
+            if auto.kind == "refused" {
+                return Err(PatmatError::new(
+                    ErrorCode::EmptyReply,
+                    format!(
+                        "Request {} received an empty refusal auto-result.",
+                        res.record.id
+                    ),
+                )
+                .with_stage("result")
+                .with_host(res.record.to.host.as_str())
+                .with_target(&res.record.to.address)
+                .with_request_id(&res.record.id)
+                .with_operation_id(&res.record.operation_id)
+                .normalized());
             }
         }
     }
@@ -5644,7 +5806,7 @@ Examples:
 Common failures:
   exit 2 (invalid_argument) Unknown preset, duplicate preset, `--no-prompt` + `--prompt`/`--wait`, or `--` override violating read-only preset
   exit 6 (target_gone)      Child CLI exited immediately after starting (zero screen text persisted)
-  exit 12 (client_unsupported) Ordinary `spawn dsh` is disabled; use `patmat selftest --client dsh`",
+  exit 12 (client_unsupported) Direct pane-input delivery to `dsh` is unsupported; `dsh` runs over the managed ACP transport",
 
         "steer" => "\
 usage: patmat steer <child> [--turn N] [--json] [--help] [<text>]
@@ -5746,18 +5908,24 @@ Common failures:
   exit 12 (daemon_capability_unsupported) Running daemon lacks `peek.progress.v1`; restart daemon",
 
         "answer" => "\
-usage: patmat answer <child> --prompt-id ID --choice ACTION [--json] [--help]
+usage: patmat answer <child> --prompt-id ID (--choice ACTION | --text-stdin) [--json] [--help]
 
-Answer a parent-answerable blocking dialog (approval, choice, update) on a sub-agent you started
-using a short-lived one-time `prompt_id` from `patmat peek <child>`. Reads back the target state
-and returns `unblocked`, `still_blocked` (with fresh screen summary, new `prompt_id` if answerable,
-and human jump-in path), or `unknown` (`retry_safe=false`). Login, directory trust, hook, and
-security confirmation dialogs always remain human-handled. Answer inputs and screen text are NEVER
-persisted to SQLite, WAL, logs, or backups.
+Answer a parent-answerable blocking dialog (approval, choice, update, or prompt-bounded text) on a
+sub-agent you started using a short-lived one-time `prompt_id` from `patmat peek <child>`. Reads
+back the target state and returns `unblocked`, `still_blocked` (with fresh screen summary, new
+`prompt_id` and any `text_input` constraint if answerable, and human jump-in path), or `unknown`
+(`retry_safe=false`). Login, directory trust, hook, and security/credential dialogs always remain
+human-handled. Answer inputs and screen text are NEVER persisted to SQLite, WAL, logs, backups, or
+private file-relay.
 
 Options:
   --prompt-id ID     Required one-time `prm_<32 hex>` credential issued in daemon memory by `peek`
-  --choice ACTION    Required structured action from `allowed_actions` (e.g. 1..9, yes, no, always, cancel)
+  --choice ACTION    Structured action from `allowed_actions` (e.g. 1..9, yes, no, always, cancel;
+                     mutually exclusive with `--text-stdin`)
+  --text-stdin       Read prompt-bounded single-line UTF-8 text (<= 200 bytes, no control chars, at
+                     most one trailing newline) from stdin; permitted ONLY when `peek` advertised
+                     `text_input` on this `prompt_id`. Mutually exclusive with `--choice`, requires
+                     direct IPC (never private file-relay), and forbids `--text <value>`
   --json             Emit structured JSON output
   --                 End option parsing; next argument is `<child>`
   -h, --help         Show this help message
@@ -5765,16 +5933,18 @@ Options:
 Examples:
   patmat peek review-codex --json
   patmat answer review-codex --prompt-id prm_0123456789abcdef0123456789abcdef --choice 1
-  patmat answer review-codex --prompt-id prm_0123456789abcdef0123456789abcdef --choice cancel --json
+  printf 'focus on auth.rs\\n' | patmat answer review-codex --prompt-id prm_0123456789abcdef0123456789abcdef --text-stdin --json
 
 Common failures:
-  exit 2 (usage/invalid_argument) Missing `--prompt-id`/`--choice`, raw `--keys` attempt, or disallowed choice
+  exit 2 (usage/invalid_argument) Missing `--prompt-id`, missing/conflicting `--choice`/`--text-stdin`,
+                                  forbidden `--keys`/`--text`, or disallowed choice/text
   exit 5 (unknown_id/request_expired) Unknown or expired `prompt_id`; rerun `patmat peek <child>`
   exit 6 (blocked)          Prompt escalated to human-only (login/trust/hook); follow `human_handoff`
-  exit 7 (operation_unknown) Key delivery or readback uncertain (`retry_safe=false`); inspect target first
+  exit 7 (operation_unknown) Delivery or readback uncertain (`retry_safe=false`); inspect target first
   exit 9 (not_authorized/not_parent) Only the spawning parent agent may answer its own sub-agent
   exit 11 (operation_conflict) One-time `prompt_id` already consumed, or prompt/turn changed before send
-  exit 12 (daemon_capability_unsupported) Running daemon lacks `managed.answer.v1`; restart daemon",
+  exit 12 (daemon_capability_unsupported/client_unsupported) Daemon lacks `managed.answer.v1` /
+                                  `managed.answer.text.v1`, or target is ACP-managed `dsh`",
 
         "presets" => "\
 usage: patmat presets [--scope main|sub|all] [--validate] [--json] [--help]
@@ -5796,7 +5966,7 @@ Examples:
 Common failures:
   exit 2 (invalid_argument) Syntax error, duplicate preset, or read-only conflict in `config.toml`
                             (original file is always preserved untouched)
-  exit 12 (client_unsupported) Preset targets `dsh` which is disabled for ordinary spawning",
+  exit 12 (client_unsupported) Preset targets an unsupported CLI configuration (note: `dsh` uses managed ACP rather than ordinary pane-input spawning)",
 
         "doctor" => "\
 usage: patmat doctor [--no-start] [--json] [--help]
@@ -5827,9 +5997,10 @@ usage: patmat mcp [--help]
 Serve pat&mat collaboration tools over stdio JSON-RPC 2.0 MCP.
 - Ordinary mode (`patmat mcp`): exposes in-host collaboration tools inside herdr / Herdr app;
   outside a host it fails closed with 0 tools (`tools/list -> []`).
-- Management mode (`--manage --client <client-id>`): exposes strictly 3 desktop management tools
-  (`list_agents`, `ask_agent`, `get_result`) only to paired macOS Desktop apps with verified
-  launcher provenance.
+- Management mode (`--manage --client <client-id>`): exposes desktop management tools only to
+  paired desktop apps with verified launcher provenance on supported platforms (`legacy_basic`
+  pairings retain the original 3 tools: `list_agents`, `ask_agent`, `get_result`; after per-client
+  upgrade confirmation via `patmat manage upgrade`, `full` scope exposes all 13 management tools).
 
 Options:
   --manage             Run the desktop management MCP server (`patmat-manage`)
@@ -6517,6 +6688,62 @@ mod tests {
         let (body, notice) = resolve_body_only_result(&refusal).unwrap();
         assert_eq!(body, "Cannot touch prod DB");
         assert!(notice.as_deref().unwrap().contains("refusal"));
+
+        // Auto-result refusal with non-empty body -> pure body + stderr refusal notice
+        let mut auto_refusal_rec = base_record("answered", None);
+        auto_refusal_rec.result_status = Some("refused".into());
+        auto_refusal_rec.result_availability = Some("refused".into());
+        auto_refusal_rec.auto_result = Some(patmat_proto::AutoResultInfo {
+            kind: "refused".into(),
+            source: Some("claude_project_jsonl".into()),
+            body: Some("I cannot modify production secrets.".into()),
+            saved_at: 2100,
+            session_id: Some("sess-ref".into()),
+            turn_id: Some("msg_ref".into()),
+            duration_ms: Some(120),
+        });
+        let auto_refusal = GetResultResult {
+            record: auto_refusal_rec,
+            error: None,
+        };
+        let (body, notice) = resolve_body_only_result(&auto_refusal).unwrap();
+        assert_eq!(body, "I cannot modify production secrets.");
+        assert_eq!(
+            notice.as_deref(),
+            Some(
+                "patmat: notice: request web-0123456789abcdef0123456789abcdef received a refusal auto-result."
+            )
+        );
+
+        // Auto-result refusal with None or whitespace-only body -> EmptyReply (exit 14, stage="result")
+        for empty_body in [None, Some("  \n\t ".to_string())] {
+            let mut empty_refusal_rec = base_record("answered", None);
+            empty_refusal_rec.result_status = Some("refused".into());
+            empty_refusal_rec.result_availability = Some("refused".into());
+            empty_refusal_rec.auto_result = Some(patmat_proto::AutoResultInfo {
+                kind: "refused".into(),
+                source: Some("claude_project_jsonl".into()),
+                body: empty_body,
+                saved_at: 2200,
+                session_id: Some("sess-ref".into()),
+                turn_id: Some("msg_ref_empty".into()),
+                duration_ms: Some(90),
+            });
+            let empty_refusal = GetResultResult {
+                record: empty_refusal_rec,
+                error: None,
+            };
+            let err = resolve_body_only_result(&empty_refusal).unwrap_err();
+            assert_eq!(err.code, ErrorCode::EmptyReply);
+            assert_eq!(err.exit_code, 14);
+            assert_eq!(err.stage.as_deref(), Some("result"));
+            assert_eq!(
+                err.message,
+                "Request web-0123456789abcdef0123456789abcdef received an empty refusal auto-result."
+            );
+            assert_eq!(err.recovery, ErrorRecovery::Terminal);
+            assert!(!err.retry_safe);
+        }
     }
 
     #[test]
@@ -6748,6 +6975,95 @@ mod tests {
         .unwrap_err();
         assert_eq!(bad_choice_err.code, ErrorCode::InvalidArgument);
         assert!(!bad_choice_err.message.contains("CANARY_CLI_BAD_CHOICE"));
+
+        // `--text` / `--text=...` forbidden without echoing canary; `--choice` + `--text-stdin` rejected.
+        let bad_text_flag = parse_cli_answer(&s(&[
+            "worker",
+            "--prompt-id",
+            "prm_0123456789abcdef0123456789abcdef",
+            "--text=CANARY_CLI_TEXT_FLAG",
+        ]))
+        .unwrap_err();
+        assert_eq!(bad_text_flag.code, ErrorCode::Usage);
+        assert!(!bad_text_flag.message.contains("CANARY_CLI_TEXT_FLAG"));
+        assert_eq!(
+            parse_cli_answer(&s(&[
+                "worker",
+                "--prompt-id",
+                "prm_0123456789abcdef0123456789abcdef",
+                "--choice",
+                "1",
+                "--text-stdin",
+            ]))
+            .unwrap_err()
+            .code,
+            ErrorCode::Usage
+        );
+        let text_spec = parse_cli_answer_spec(&s(&[
+            "worker",
+            "--prompt-id",
+            "prm_0123456789abcdef0123456789abcdef",
+            "--text-stdin",
+            "--json",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert!(text_spec.text_stdin);
+        assert!(text_spec.choice.is_none());
+        assert!(text_spec.as_json);
+
+        // Bounded `--text-stdin` reader: allows one trailing LF/CRLF, rejects empty, multiline,
+        // control/ANSI, U+2028/U+2029, invalid UTF-8, and oversized/unbounded streams without echoing.
+        assert_eq!(
+            read_restricted_prompt_text_from_reader(
+                std::io::Cursor::new(b"focus on auth.rs\n"),
+                "answer",
+            )
+            .unwrap(),
+            "focus on auth.rs"
+        );
+        assert_eq!(
+            read_restricted_prompt_text_from_reader(
+                std::io::Cursor::new(b"focus on auth.rs\r\n"),
+                "answer",
+            )
+            .unwrap(),
+            "focus on auth.rs"
+        );
+        assert_eq!(
+            read_restricted_prompt_text_from_reader(
+                std::io::Cursor::new(format!("{}\r\n", "a".repeat(200)).into_bytes()),
+                "answer",
+            )
+            .unwrap()
+            .len(),
+            200
+        );
+        let canary = "CANARY_BOUNDED_STDIN_SECRET";
+        for bad_bytes in [
+            b"".to_vec(),
+            b"   \n".to_vec(),
+            format!("{canary}\nsecond-line\n").into_bytes(),
+            format!("{canary}\n\n").into_bytes(),
+            format!("{canary}\x1b[31mred\x1b[0m\n").into_bytes(),
+            format!("{canary}\u{2028}sep\n").into_bytes(),
+            format!("{canary}\u{2029}sep\n").into_bytes(),
+            format!("{canary}{}\n", "x".repeat(200)).into_bytes(),
+            vec![0xff, 0xfe, b'x'],
+        ] {
+            let err =
+                read_restricted_prompt_text_from_reader(std::io::Cursor::new(bad_bytes), "answer")
+                    .unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidArgument);
+            assert!(
+                !err.message.contains(canary),
+                "bounded stdin error MUST NEVER echo rejected text"
+            );
+        }
+        // Infinite reader MUST stop after bounded prefix (never OOM / hang).
+        let infinite_err =
+            read_restricted_prompt_text_from_reader(std::io::repeat(b'z'), "answer").unwrap_err();
+        assert_eq!(infinite_err.code, ErrorCode::InvalidArgument);
 
         let (result_after, _) =
             parse_cli_result(&s(&["--", "web-0123456789abcdef0123456789abcdef"]))

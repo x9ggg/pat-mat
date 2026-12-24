@@ -484,14 +484,17 @@ fn process_claimed_relay_file(
         return;
     };
 
-    let Some(method) = Method::parse(&envelope.method)
+    let parsed_method = Method::parse(&envelope.method);
+    let Some(method) = parsed_method
         .filter(|&m| handlers::is_allowed_on_private_relay(m, &envelope.params, client_kind))
     else {
         let err = PatmatError::new(
             ErrorCode::NotAuthorized,
-            format!(
-                "method '{}' is not permitted over private file-relay; global management, management sessions, and daemon control strictly require direct verifiable IPC.",
-                envelope.method
+            handlers::non_direct_transport_denial_message(
+                TransportChannel::PrivateFileRelay,
+                parsed_method,
+                &envelope.method,
+                &envelope.params,
             ),
         )
         .with_stage("auth");
@@ -1029,7 +1032,11 @@ fn log_relay_outcome(
             stage: Some("relay"),
             error_code,
             duration_ms: Some(start.elapsed().as_millis() as u64),
-            byte_count: Some(byte_count),
+            byte_count: if handlers::should_redact_logged_byte_count(method) {
+                None
+            } else {
+                Some(byte_count)
+            },
         },
     );
 }

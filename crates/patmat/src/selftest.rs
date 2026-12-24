@@ -6384,56 +6384,96 @@ pub fn resolve_workspace_base(
     Ok((canon, "system_temp"))
 }
 
-/// Create a private directory exclusively (`0700`, non-recursive so existing paths/symlinks fail closed)
-/// and verify non-symlink directory type, owner UID, and canonical containment under `expected_parent`.
+#[cfg(any(windows, test))]
+fn require_verified_private_dir_windows_result(
+    verified: Result<bool, PatmatError>,
+) -> Result<(), PatmatError> {
+    if !verified.map_err(|e| e.with_stage("selftest"))? {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            "new private selftest directory disappeared before verification",
+        )
+        .with_stage("selftest"));
+    }
+    Ok(())
+}
+
+/// Create a private directory exclusively (`0700` on Unix / atomic owner-only DACL on Windows,
+/// non-recursive so existing paths/symlinks/reparse points fail closed) and verify non-symlink
+/// directory type, owner identity, and canonical containment under `expected_parent` (S1 / FIX-10).
 fn create_exclusive_private_dir(
     dir: &Path,
     expected_parent: &Path,
     uid: u32,
 ) -> Result<(), PatmatError> {
-    #[cfg(unix)]
-    let db = {
-        let mut db = DirBuilder::new();
-        db.mode(0o700);
-        db
-    };
-    #[cfg(not(unix))]
-    let db = DirBuilder::new();
-    db.create(dir).map_err(|e| {
-        PatmatError::new(
-            ErrorCode::InternalError,
-            format!(
-                "failed to exclusively create private dir {}: {e}",
-                dir.display()
-            ),
-        )
-        .with_stage("selftest")
-    })?;
-    let meta = fs::symlink_metadata(dir).map_err(|e| {
-        PatmatError::new(
-            ErrorCode::InternalError,
-            format!("failed to inspect {}: {e}", dir.display()),
-        )
-        .with_stage("selftest")
-    })?;
-    #[cfg(unix)]
-    let bad_owner = meta.uid() != uid;
-    #[cfg(not(unix))]
-    let bad_owner = {
+    #[cfg(windows)]
+    {
         let _ = uid;
-        false
-    };
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() || bad_owner {
-        return Err(PatmatError::new(
-            ErrorCode::InternalError,
-            format!("unsafe directory ownership or symlink at {}", dir.display()),
-        )
-        .with_stage("selftest"));
+        patmat::sys_windows::create_private_dir_new_windows(dir).map_err(|e| {
+            PatmatError::new(
+                ErrorCode::InternalError,
+                format!(
+                    "failed to exclusively create private dir {}: {e}",
+                    dir.display()
+                ),
+            )
+            .with_stage("selftest")
+        })?;
+        require_verified_private_dir_windows_result(
+            patmat::sys_windows::verify_existing_private_dir_windows(dir),
+        )?;
     }
     #[cfg(unix)]
-    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-    #[cfg(windows)]
-    let _ = patmat::sys_windows::apply_owner_only_dacl(dir);
+    {
+        let mut db = DirBuilder::new();
+        db.mode(0o700);
+        db.create(dir).map_err(|e| {
+            PatmatError::new(
+                ErrorCode::InternalError,
+                format!(
+                    "failed to exclusively create private dir {}: {e}",
+                    dir.display()
+                ),
+            )
+            .with_stage("selftest")
+        })?;
+        let meta = fs::symlink_metadata(dir).map_err(|e| {
+            PatmatError::new(
+                ErrorCode::InternalError,
+                format!("failed to inspect {}: {e}", dir.display()),
+            )
+            .with_stage("selftest")
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() || meta.uid() != uid {
+            return Err(PatmatError::new(
+                ErrorCode::InternalError,
+                format!("unsafe directory ownership or symlink at {}", dir.display()),
+            )
+            .with_stage("selftest"));
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+            PatmatError::new(
+                ErrorCode::InternalError,
+                format!("failed to set 0700 permissions on {}: {e}", dir.display()),
+            )
+            .with_stage("selftest")
+        })?;
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = uid;
+        DirBuilder::new().create(dir).map_err(|e| {
+            PatmatError::new(
+                ErrorCode::InternalError,
+                format!(
+                    "failed to exclusively create private dir {}: {e}",
+                    dir.display()
+                ),
+            )
+            .with_stage("selftest")
+        })?;
+    }
+
     let canon_dir = fs::canonicalize(dir).map_err(|e| {
         PatmatError::new(
             ErrorCode::InternalError,
@@ -6455,31 +6495,90 @@ fn create_exclusive_private_dir(
     Ok(())
 }
 
-/// Write a private `0600` file using `O_NOFOLLOW` so symlinks are never followed.
+/// Exclusively create and write a private `0600` (Unix) / owner-only DACL (Windows) file,
+/// failing closed on pre-existing files, symlinks, reparse points, or permission errors (S1 / FIX-10).
 fn write_private_file(path: &Path, content: &str) -> Result<(), PatmatError> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    let mut f = opts.open(path).map_err(|e| {
-        PatmatError::new(
-            ErrorCode::InternalError,
-            format!("failed to write {}: {e}", path.display()),
-        )
-        .with_stage("selftest")
-    })?;
-    f.write_all(content.as_bytes()).map_err(|e| {
-        PatmatError::new(
-            ErrorCode::InternalError,
-            format!("failed to write {}: {e}", path.display()),
-        )
-        .with_stage("selftest")
-    })?;
-    #[cfg(unix)]
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     #[cfg(windows)]
-    let _ = patmat::sys_windows::apply_owner_only_dacl(path);
-    Ok(())
+    {
+        patmat::sys_windows::write_private_file_exclusive_windows(
+            path,
+            content.as_bytes(),
+            true,
+            "selftest",
+        )?;
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        let mut opts = OpenOptions::new();
+        opts.write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW);
+        let mut f = opts.open(path).map_err(|e| {
+            PatmatError::new(
+                ErrorCode::InternalError,
+                format!("failed to exclusively create {}: {e}", path.display()),
+            )
+            .with_stage("selftest")
+        })?;
+        let meta = f.metadata().map_err(|e| {
+            PatmatError::new(
+                ErrorCode::InternalError,
+                format!("failed to stat {}: {e}", path.display()),
+            )
+            .with_stage("selftest")
+        })?;
+        if !meta.file_type().is_file() {
+            let _ = fs::remove_file(path);
+            return Err(PatmatError::new(
+                ErrorCode::InternalError,
+                format!("refusing non-regular file at {}", path.display()),
+            )
+            .with_stage("selftest"));
+        }
+        if let Err(e) = f.write_all(content.as_bytes()) {
+            drop(f);
+            let _ = fs::remove_file(path);
+            return Err(PatmatError::new(
+                ErrorCode::InternalError,
+                format!("failed to write {}: {e}", path.display()),
+            )
+            .with_stage("selftest"));
+        }
+        if let Err(e) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
+            drop(f);
+            let _ = fs::remove_file(path);
+            return Err(PatmatError::new(
+                ErrorCode::InternalError,
+                format!("failed to set 0600 permissions on {}: {e}", path.display()),
+            )
+            .with_stage("selftest"));
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|e| {
+                PatmatError::new(
+                    ErrorCode::InternalError,
+                    format!("failed to write {}: {e}", path.display()),
+                )
+                .with_stage("selftest")
+            })?;
+        f.write_all(content.as_bytes()).map_err(|e| {
+            PatmatError::new(
+                ErrorCode::InternalError,
+                format!("failed to write {}: {e}", path.display()),
+            )
+            .with_stage("selftest")
+        })?;
+        Ok(())
+    }
 }
 
 /// Safely remove an owned temporary directory after re-verifying non-symlink, UID, prefix, and
@@ -16632,5 +16731,93 @@ mod dsh_existing_auth_platform_tests {
             assert!(err.message.contains("Windows"), "{err:?}");
             assert_eq!(extract_calls, 0);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s1_selftest_private_dir_and_file_enforce_exclusive_0700_0600_and_reject_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let canon_tmp = fs::canonicalize(tmp.path()).unwrap();
+        let uid = crate::paths::effective_uid();
+        let priv_dir = canon_tmp.join("private-dir");
+        create_exclusive_private_dir(&priv_dir, &canon_tmp, uid).unwrap();
+        assert_eq!(
+            fs::metadata(&priv_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let priv_file = priv_dir.join("secret.txt");
+        write_private_file(&priv_file, "selftest-payload").unwrap();
+        assert_eq!(
+            fs::metadata(&priv_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read_to_string(&priv_file).unwrap(), "selftest-payload");
+
+        // Pre-existing file MUST be rejected (exclusive create_new).
+        assert!(write_private_file(&priv_file, "overwrite").is_err());
+        assert_eq!(fs::read_to_string(&priv_file).unwrap(), "selftest-payload");
+
+        // Symlink MUST be rejected without modifying target.
+        let outside = tmp.path().join("outside.txt");
+        fs::write(&outside, "untouched").unwrap();
+        let link = priv_dir.join("link.txt");
+        symlink(&outside, &link).unwrap();
+        assert!(write_private_file(&link, "clobber").is_err());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "untouched");
+    }
+
+    #[test]
+    fn s1_private_dir_verification_fails_closed_on_missing_result() {
+        let err = require_verified_private_dir_windows_result(Ok(false))
+            .expect_err("Ok(false) must fail closed");
+        assert_eq!(err.code, ErrorCode::AuthDenied);
+        assert_eq!(err.stage.as_deref(), Some("selftest"));
+        require_verified_private_dir_windows_result(Ok(true)).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn s1_windows_private_dir_requires_positive_verification() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let canon_tmp = fs::canonicalize(tmp.path()).unwrap();
+        let priv_dir = canon_tmp.join("selftest-win-dir");
+
+        create_exclusive_private_dir(&priv_dir, &canon_tmp, 0).unwrap();
+        assert!(priv_dir.is_dir());
+        assert!(patmat::sys_windows::verify_existing_private_dir_windows(&priv_dir).unwrap());
+        patmat::sys_windows::verify_owner_only_path(&priv_dir, "selftest").unwrap();
+
+        // Pre-existing directory MUST fail closed on exclusive creation.
+        assert!(create_exclusive_private_dir(&priv_dir, &canon_tmp, 0).is_err());
+
+        // Simulate disappearance before verification -> Ok(false) must fail closed as AuthDenied.
+        let vanished = canon_tmp.join("vanished-before-verify");
+        let missing_res = patmat::sys_windows::verify_existing_private_dir_windows(&vanished);
+        assert!(matches!(missing_res, Ok(false)));
+        let err = require_verified_private_dir_windows_result(missing_res)
+            .expect_err("vanished private dir must fail closed");
+        assert_eq!(err.code, ErrorCode::AuthDenied);
+        assert_eq!(err.stage.as_deref(), Some("selftest"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn s1_windows_private_file_exclusive_preserves_existing_bytes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let canon_tmp = fs::canonicalize(tmp.path()).unwrap();
+        let priv_dir = canon_tmp.join("selftest-win-file-dir");
+        create_exclusive_private_dir(&priv_dir, &canon_tmp, 0).unwrap();
+
+        let priv_file = priv_dir.join("secret.txt");
+        write_private_file(&priv_file, "selftest-payload").unwrap();
+        patmat::sys_windows::verify_owner_only_path(&priv_file, "selftest").unwrap();
+        assert_eq!(fs::read_to_string(&priv_file).unwrap(), "selftest-payload");
+
+        // Second exclusive write MUST fail and preserve existing bytes untouched.
+        assert!(write_private_file(&priv_file, "overwrite-attempt").is_err());
+        assert_eq!(fs::read_to_string(&priv_file).unwrap(), "selftest-payload");
     }
 }

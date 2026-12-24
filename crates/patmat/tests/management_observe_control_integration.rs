@@ -483,6 +483,12 @@ case "${1:-}" in
         rmdir "$alock"
         printf '{"result":{"ok":true}}\n'
         ;;
+      send-text)
+        if [ "${1:-}" = "--" ]; then shift; fi
+        pane=$1; text=$2
+        jq -cn --arg p "$pane" --arg t "$text" '{pane: $p, text: $t}' >>"$state/herdr_dialog_text.jsonl"
+        printf '{"result":{"ok":true}}\n'
+        ;;
     esac
     ;;
   tab)
@@ -650,7 +656,38 @@ case "${1:-}" in
     printf '{"ok":true}\n'
     ;;
   send)
-    addr=$2; text=$3
+    shift
+    force_send=0
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --force) force_send=1; shift ;;
+        --json) shift ;;
+        --) shift; break ;;
+        *) break ;;
+      esac
+    done
+    addr=$1; text=$2
+    if [ "$force_send" -eq 1 ]; then
+      jq -cn --arg a "$addr" --arg t "$text" '{addr:$a, text:$t}' >>"$state/hc_dialog_text.jsonl"
+      if [ -f "$state/hc_screen_after_keys_${addr}" ]; then
+        cp "$state/hc_screen_after_keys_${addr}" "$state/hc_screen_${addr}"
+        rm -f "$state/hc_screen_after_keys_${addr}"
+      fi
+      if [ -f "$state/hc_status_after_keys_${addr}" ]; then
+        st=$(cat "$state/hc_status_after_keys_${addr}")
+        alock="$state/terminals.lock"
+        while ! mkdir "$alock" 2>/dev/null; do sleep 0.01; done
+        tmp=$(mktemp)
+        jq --arg a "$addr" --arg st "$st" \
+          '.result.terminals |= map(if .address == $a then .status.state = $st | .turn = ((.turn // 0) + 1) else . end)' \
+          "$state/terminals.json" >"$tmp"
+        mv "$tmp" "$state/terminals.json"
+        rmdir "$alock"
+        rm -f "$state/hc_status_after_keys_${addr}"
+      fi
+      printf '{"ok":true,"started":true}\n'
+      exit 0
+    fi
     jq -cn --arg a "$addr" --arg t "$text" '{addr:$a, text:$t}' >>"$state/hc_deliveries.jsonl"
     alock="$state/terminals.lock"
     while ! mkdir "$alock" 2>/dev/null; do sleep 0.01; done
@@ -2388,9 +2425,12 @@ fn ac4_parent_observability_management_turn_isolation_peers_legacy_and_auth_deni
 
     // 5. Parent initiates Turn 2 (`patmat ask worker`) and retains FULL control (`peek` -> `answer`,
     //    `steer`, `stop`) on its own turn!
+    sb.set_herdr_screen(&worker_pane, "› \n");
     let parent_t2 = sb.run_herdr_as("w1:p1", &["ask", "worker", "--json"], Some("parent turn 2"));
     assert!(parent_t2.status.success());
-    assert_eq!(parse_json_stdout(&parent_t2)["data"]["turn"], 2);
+    let parent_t2_json = parse_json_stdout(&parent_t2);
+    assert_eq!(parent_t2_json["data"]["delivery"], "delivered");
+    assert_eq!(parent_t2_json["data"]["turn"], 2);
 
     sb.set_herdr_status(&worker_pane, "blocked");
     sb.set_herdr_screen(&worker_pane, APPROVAL_MENU_SCREEN);
@@ -2746,6 +2786,480 @@ fn legacy_daemon_without_observe_control_capability_fails_closed_exit_12() {
     let _ = handle.join();
 }
 
+#[test]
+fn m4_prompt_bounded_restricted_text_answer_dialog_enforcement_and_zero_persistence() {
+    let sb = ManageControlSandbox::new("pm78-m4-");
+    sb.setup_desktop_clients();
+    let mut claude_mcp = sb.spawn_manage_mcp("claude-desktop");
+    let _ = claude_mcp.initialize();
+    let t0: i64 = 1_800_000_000_000;
+    fs::write(sb.state_dir.join("test_clock_ms.txt"), t0.to_string()).unwrap();
+
+    let text_prompt_screen = concat!(
+        "Provide feedback for the next step:\n",
+        "> \n",
+        "Enter to submit · Esc to cancel\n"
+    );
+    let secret_text_prompt_screen = concat!(
+        "Enter password to continue:\n",
+        "> \n",
+        "Enter to submit · Esc to cancel\n"
+    );
+    let canary_mcp_text = "CANARY_M4_MCP_RESTRICTED_TEXT_78";
+    let canary_cli_text = "CANARY_M4_CLI_RESTRICTED_TEXT_78";
+    let canary_bad_ctrl = "CANARY_M4_BAD_CTRL\nrm -rf /";
+
+    // 1. Choice-only prompt: text_input is absent; sending prompt_text MUST fail WITHOUT consuming prompt_id!
+    sb.set_herdr_status("w1:p2", "blocked");
+    sb.set_herdr_screen("w1:p2", APPROVAL_MENU_SCREEN);
+    let pk_choice = claude_mcp.call_tool(1, "peek_agent", json!({"to": "peer"}));
+    assert_ne!(pk_choice["result"]["isError"], true);
+    let blk_choice = &pk_choice["result"]["structuredContent"]["data"]["blocking"];
+    assert!(
+        blk_choice.get("text_input").is_none() || blk_choice["text_input"].is_null(),
+        "choice-only prompt must NOT advertise text_input: {blk_choice}"
+    );
+    let p_choice = blk_choice["prompt_id"].as_str().unwrap().to_string();
+    let rej_text_on_choice = claude_mcp.call_tool(
+        2,
+        "answer_dialog",
+        json!({"to": "peer", "prompt_id": p_choice, "prompt_text": canary_mcp_text}),
+    );
+    assert_eq!(rej_text_on_choice["result"]["isError"], true);
+    assert_eq!(
+        rej_text_on_choice["result"]["structuredContent"]["error"]["code"],
+        "invalid_argument"
+    );
+    assert!(!rej_text_on_choice.to_string().contains(canary_mcp_text));
+    assert_eq!(sb.log_lines("herdr_dialog_text.jsonl").len(), 0);
+
+    // Original choice-only prompt_id is STILL valid after rejected prompt_text!
+    fs::write(sb.mock_state.join("screen_after_keys_w1:p2"), "› \n").unwrap();
+    fs::write(sb.mock_state.join("status_after_keys_w1:p2"), "working").unwrap();
+    let ok_choice = claude_mcp.call_tool(
+        3,
+        "answer_dialog",
+        json!({"to": "peer", "prompt_id": p_choice, "choice": "1"}),
+    );
+    assert_ne!(ok_choice["result"]["isError"], true);
+    assert_eq!(
+        ok_choice["result"]["structuredContent"]["data"]["status"],
+        "unblocked"
+    );
+
+    // 2. Security/password text prompt MUST remain requires_human with ZERO prompt_id / text_input!
+    sb.set_herdr_status("w1:p2", "blocked");
+    sb.set_herdr_screen("w1:p2", secret_text_prompt_screen);
+    let pk_sec = claude_mcp.call_tool(4, "peek_agent", json!({"to": "peer"}));
+    assert_ne!(pk_sec["result"]["isError"], true);
+    let blk_sec = &pk_sec["result"]["structuredContent"]["data"]["blocking"];
+    assert_eq!(blk_sec["requires_human"], true);
+    assert!(blk_sec["prompt_id"].is_null());
+    assert!(blk_sec.get("text_input").is_none() || blk_sec["text_input"].is_null());
+
+    // 3. Recognized non-security text-input prompt on `herdr`: advertises text_input, rejects bad
+    //    inputs (newline, oversized, both choice+prompt_text, legacy "text" key), and delivers ONCE!
+    sb.set_herdr_status("w1:p2", "blocked");
+    sb.set_herdr_screen("w1:p2", text_prompt_screen);
+    let pk_txt = claude_mcp.call_tool(5, "peek_agent", json!({"to": "peer"}));
+    assert_ne!(pk_txt["result"]["isError"], true, "peek failed: {pk_txt}");
+    let blk_txt = &pk_txt["result"]["structuredContent"]["data"]["blocking"];
+    assert_eq!(blk_txt["requires_human"], false);
+    assert_eq!(blk_txt["text_input"]["max_bytes"], 200);
+    assert_eq!(blk_txt["text_input"]["policy_id"], "single_line_no_control");
+    let p_txt = blk_txt["prompt_id"].as_str().unwrap().to_string();
+
+    // Reject multiline/control characters without echoing canary
+    let rej_ctrl = claude_mcp.call_tool(
+        6,
+        "answer_dialog",
+        json!({"to": "peer", "prompt_id": p_txt, "prompt_text": canary_bad_ctrl}),
+    );
+    assert_eq!(rej_ctrl["result"]["isError"], true);
+    assert!(!rej_ctrl.to_string().contains("CANARY_M4_BAD_CTRL"));
+
+    // Reject oversized (>200 bytes)
+    let rej_long = claude_mcp.call_tool(
+        7,
+        "answer_dialog",
+        json!({"to": "peer", "prompt_id": p_txt, "prompt_text": "a".repeat(201)}),
+    );
+    assert_eq!(rej_long["result"]["isError"], true);
+
+    // Reject both choice and prompt_text
+    let rej_both = claude_mcp.call_tool(
+        8,
+        "answer_dialog",
+        json!({"to": "peer", "prompt_id": p_txt, "choice": "cancel", "prompt_text": "ok"}),
+    );
+    assert_eq!(rej_both["result"]["isError"], true);
+
+    // Legacy raw "text" key remains strictly rejected!
+    let rej_raw_text = claude_mcp.call_tool(
+        9,
+        "answer_dialog",
+        json!({"to": "peer", "prompt_id": p_txt, "text": canary_mcp_text}),
+    );
+    assert_eq!(rej_raw_text["result"]["isError"], true);
+    assert!(!rej_raw_text.to_string().contains(canary_mcp_text));
+    assert_eq!(sb.log_lines("herdr_dialog_text.jsonl").len(), 0);
+
+    // Valid restricted text answer succeeds ONCE and unblocks target!
+    fs::write(
+        sb.mock_state.join("screen_after_keys_w1:p2"),
+        "Feedback applied, continuing...\n› \n",
+    )
+    .unwrap();
+    fs::write(sb.mock_state.join("status_after_keys_w1:p2"), "working").unwrap();
+    let ans_txt = claude_mcp.call_tool(
+        10,
+        "answer_dialog",
+        json!({"to": "peer", "prompt_id": p_txt, "prompt_text": canary_mcp_text}),
+    );
+    assert_ne!(
+        ans_txt["result"]["isError"], true,
+        "restricted text answer_dialog failed: {ans_txt}"
+    );
+    assert_eq!(
+        ans_txt["result"]["structuredContent"]["data"]["status"],
+        "unblocked"
+    );
+    assert!(!ans_txt.to_string().contains(canary_mcp_text));
+    let herdr_texts = sb.log_lines("herdr_dialog_text.jsonl");
+    assert_eq!(herdr_texts.len(), 1);
+    let rec: Value = serde_json::from_str(&herdr_texts[0]).unwrap();
+    assert_eq!(rec["pane"], "w1:p2");
+    assert_eq!(rec["text"], canary_mcp_text);
+
+    // Replay of consumed prompt_id fails with operation_conflict and zero extra sends!
+    let replay_txt = claude_mcp.call_tool(
+        11,
+        "answer_dialog",
+        json!({"to": "peer", "prompt_id": p_txt, "prompt_text": "second try"}),
+    );
+    assert_eq!(replay_txt["result"]["isError"], true);
+    assert_eq!(
+        replay_txt["result"]["structuredContent"]["error"]["code"],
+        "operation_conflict"
+    );
+    assert_eq!(sb.log_lines("herdr_dialog_text.jsonl").len(), 1);
+
+    // 4. CLI `--text-stdin` on `hc` target succeeds ONCE, while `--text` remains rejected!
+    sb.set_hc_status("t1", "blocked");
+    sb.set_hc_screen("t1", text_prompt_screen);
+    let cli_pk = sb.run_manage(&["manage", "peek", "hc-main", "--json"], None);
+    assert!(cli_pk.status.success());
+    let cli_pk_json = parse_json_stdout(&cli_pk);
+    let hc_pid = cli_pk_json["data"]["blocking"]["prompt_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        cli_pk_json["data"]["blocking"]["text_input"]["max_bytes"],
+        200
+    );
+
+    let cli_rej = sb.run_manage(
+        &[
+            "manage",
+            "answer",
+            "hc-main",
+            "--prompt-id",
+            &hc_pid,
+            "--text",
+            canary_cli_text,
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(cli_rej.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&cli_rej.stdout).contains(canary_cli_text));
+    assert!(!String::from_utf8_lossy(&cli_rej.stderr).contains(canary_cli_text));
+
+    fs::write(sb.mock_state.join("hc_screen_after_keys_t1"), "› \n").unwrap();
+    fs::write(sb.mock_state.join("hc_status_after_keys_t1"), "working").unwrap();
+    let cli_ans = sb.run_manage(
+        &[
+            "manage",
+            "answer",
+            "hc-main",
+            "--prompt-id",
+            &hc_pid,
+            "--text-stdin",
+            "--json",
+        ],
+        Some(&format!("{canary_cli_text}\n")),
+    );
+    assert!(
+        cli_ans.status.success(),
+        "CLI --text-stdin answer failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&cli_ans.stdout),
+        String::from_utf8_lossy(&cli_ans.stderr)
+    );
+    let cli_ans_json = parse_json_stdout(&cli_ans);
+    assert_eq!(cli_ans_json["data"]["status"], "unblocked");
+    assert!(!cli_ans_json.to_string().contains(canary_cli_text));
+    let hc_texts = sb.log_lines("hc_dialog_text.jsonl");
+    assert_eq!(hc_texts.len(), 1);
+    let hc_rec: Value = serde_json::from_str(&hc_texts[0]).unwrap();
+    assert_eq!(hc_rec["addr"], "t1");
+    assert_eq!(hc_rec["text"], canary_cli_text);
+
+    claude_mcp.close();
+    sb.stop_daemon();
+
+    // 5. Full-tree zero-persistence scan (SQLite, WAL, SHM, backup, logs) + verify `args_sha256`
+    //    does NOT contain an offline-guessable bare digest of raw `prompt_text`!
+    {
+        let store = Store::open(&sb.state_dir, t0 + 180_000).unwrap();
+        let backup_path = sb.state_dir.join("verify-m4-backup.sqlite3");
+        store
+            .connection()
+            .execute("VACUUM INTO ?1", [backup_path.to_str().unwrap()])
+            .unwrap();
+        let raw_mcp_args_json = serde_json::to_vec(&json!({
+            "to": "peer",
+            "prompt_id": p_txt,
+            "prompt_text": canary_mcp_text
+        }))
+        .unwrap();
+        let raw_cli_args_json = serde_json::to_vec(&json!({
+            "to": "hc-main",
+            "prompt_id": hc_pid,
+            "prompt_text": canary_cli_text
+        }))
+        .unwrap();
+        let bad_mcp_sha = patmat_store::sha256_hex(&raw_mcp_args_json);
+        let bad_cli_sha = patmat_store::sha256_hex(&raw_cli_args_json);
+        let mut stmt = store
+            .connection()
+            .prepare("SELECT args_sha256 FROM operations WHERE method = 'answer_dialog'")
+            .unwrap();
+        let shas: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(shas.len() >= 2);
+        assert!(
+            !shas.contains(&bad_mcp_sha) && !shas.contains(&bad_cli_sha),
+            "operations.args_sha256 must NOT store an offline-guessable bare hash of raw prompt_text!"
+        );
+    }
+
+    let mut files_to_scan = Vec::new();
+    collect_all_files(&sb.state_dir, &mut files_to_scan);
+    if sb.mcp_log.is_file() {
+        files_to_scan.push(sb.mcp_log.clone());
+    }
+    for path in &files_to_scan {
+        let bytes = fs::read(path).unwrap_or_default();
+        for canary in [canary_mcp_text, canary_cli_text, "CANARY_M4_BAD_CTRL"] {
+            assert!(
+                !bytes.windows(canary.len()).any(|w| w == canary.as_bytes()),
+                "zero-persistence violation: found {canary} in {}",
+                path.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn m4_parent_text_rejects_management_owned_turn() {
+    let sb = ManageControlSandbox::new("pm78-m4-mgmt-");
+    sb.setup_desktop_clients();
+    let t0: i64 = 1_800_000_000_000;
+    fs::write(sb.state_dir.join("test_clock_ms.txt"), t0.to_string()).unwrap();
+
+    // 1. Parent `lead@w1:p1` spawns sub-agent `worker` without an initial prompt.
+    let sp = sb.run_herdr_as(
+        "w1:p1",
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "worker",
+            "--no-prompt",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        sp.status.success(),
+        "spawn failed: {}",
+        String::from_utf8_lossy(&sp.stderr)
+    );
+    let worker_pane = parse_json_stdout(&sp)["data"]["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Full Desktop MCP (`claude-desktop`) starts Turn 1 on `worker` via `send_message`.
+    let mut claude_mcp = sb.spawn_manage_mcp("claude-desktop");
+    let _ = claude_mcp.initialize();
+    let mgmt_t1 = claude_mcp.call_tool(
+        10,
+        "send_message",
+        json!({"to": "worker", "body": "management owned turn 1 for text dialog"}),
+    );
+    assert_ne!(mgmt_t1["result"]["isError"], true, "mgmt send: {mgmt_t1}");
+    assert_eq!(mgmt_t1["result"]["structuredContent"]["data"]["turn"], 1);
+
+    // Worker blocks on a recognized non-security restricted-text prompt during the management turn.
+    let text_prompt_screen =
+        "Provide feedback for the next step:\n> \nEnter to submit · Esc to cancel\n";
+    sb.set_herdr_status(&worker_pane, "blocked");
+    sb.set_herdr_screen(&worker_pane, text_prompt_screen);
+
+    // 3. Management `peek_agent` receives `p_mgmt` WITH `text_input`.
+    let mgmt_pk = claude_mcp.call_tool(11, "peek_agent", json!({"to": "worker"}));
+    assert_ne!(mgmt_pk["result"]["isError"], true);
+    let mgmt_blk = &mgmt_pk["result"]["structuredContent"]["data"]["blocking"];
+    let p_mgmt = mgmt_blk["prompt_id"].as_str().unwrap().to_string();
+    assert_eq!(mgmt_blk["management_answerable"], true);
+    assert_eq!(mgmt_blk["text_input"]["max_bytes"], 200);
+    assert_eq!(
+        mgmt_blk["text_input"]["policy_id"],
+        "single_line_no_control"
+    );
+
+    // 4. Parent `patmat peek worker` can observe status/screen, MUST receive
+    //    `parent_answerable = false`, `prompt_id = null`, `text_input = null`, and MUST NOT
+    //    invalidate `p_mgmt`!
+    let parent_pk = sb.run_herdr_as("w1:p1", &["peek", "worker", "--json"], None);
+    assert!(
+        parent_pk.status.success(),
+        "parent peek failed: {}",
+        String::from_utf8_lossy(&parent_pk.stderr)
+    );
+    let pp_blk = &parse_json_stdout(&parent_pk)["data"]["blocking"];
+    assert_eq!(pp_blk["parent_answerable"], false);
+    assert!(pp_blk["prompt_id"].is_null());
+    assert!(
+        pp_blk.get("text_input").is_none() || pp_blk["text_input"].is_null(),
+        "parent peek MUST NOT advertise text_input on management-owned turn: {pp_blk}"
+    );
+
+    // 5. Parent CLI `--text-stdin` (using stolen `p_mgmt` AND a forged prompt_id) MUST fail with
+    //    `not_authorized` (exit 9), zero host dialog text writes, and zero canary echo!
+    let parent_canary = "CANARY_PARENT_HIJACK_MGMT_TURN_78";
+    for pid in [p_mgmt.as_str(), "prm_0123456789abcdef0123456789abcdef"] {
+        let parent_ans = sb.run_herdr_as(
+            "w1:p1",
+            &[
+                "answer",
+                "worker",
+                "--prompt-id",
+                pid,
+                "--text-stdin",
+                "--json",
+            ],
+            Some(&format!("{parent_canary}\n")),
+        );
+        assert_eq!(
+            parent_ans.status.code(),
+            Some(9),
+            "parent text answer on mgmt turn must exit 9: stdout={} stderr={}",
+            String::from_utf8_lossy(&parent_ans.stdout),
+            String::from_utf8_lossy(&parent_ans.stderr)
+        );
+        let stdout_s = String::from_utf8_lossy(&parent_ans.stdout);
+        let stderr_s = String::from_utf8_lossy(&parent_ans.stderr);
+        assert!(!stdout_s.contains(parent_canary));
+        assert!(!stderr_s.contains(parent_canary));
+        assert_eq!(
+            parse_json_stdout(&parent_ans)["error"]["code"],
+            "not_authorized"
+        );
+    }
+
+    // Ordinary parent MCP `answer` with `prompt_text` MUST also be rejected fail-closed!
+    let mcp_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "answer",
+            "arguments": {
+                "child": "worker",
+                "prompt_id": p_mgmt,
+                "prompt_text": parent_canary
+            }
+        }
+    });
+    let parent_mcp_out = sb.run_herdr_as("w1:p1", &["mcp"], Some(&format!("{mcp_req}\n")));
+    assert!(parent_mcp_out.status.success());
+    let parent_mcp_line = String::from_utf8_lossy(&parent_mcp_out.stdout)
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(!parent_mcp_line.contains(parent_canary));
+    let parent_mcp_val: Value = serde_json::from_str(&parent_mcp_line).unwrap();
+    assert_eq!(parent_mcp_val["result"]["isError"], true);
+    assert_eq!(
+        parent_mcp_val["result"]["structuredContent"]["error"]["code"],
+        "not_authorized"
+    );
+    assert_eq!(
+        sb.log_lines("herdr_dialog_text.jsonl").len(),
+        0,
+        "rejected parent text answers MUST execute ZERO host text sends"
+    );
+
+    // 6. Management's own `p_mgmt` MUST STILL be intact and succeed with `prompt_text`!
+    let mgmt_canary = "CANARY_MGMT_OWNED_TEXT_OK_78";
+    fs::write(
+        sb.mock_state
+            .join(format!("screen_after_keys_{worker_pane}")),
+        "Applied management text.\n› \n",
+    )
+    .unwrap();
+    fs::write(
+        sb.mock_state
+            .join(format!("status_after_keys_{worker_pane}")),
+        "working",
+    )
+    .unwrap();
+    let mgmt_ans = claude_mcp.call_tool(
+        12,
+        "answer_dialog",
+        json!({"to": "worker", "prompt_id": p_mgmt, "prompt_text": mgmt_canary}),
+    );
+    assert_ne!(
+        mgmt_ans["result"]["isError"], true,
+        "management answer_dialog after parent rejection should succeed: {mgmt_ans}"
+    );
+    assert_eq!(
+        mgmt_ans["result"]["structuredContent"]["data"]["status"],
+        "unblocked"
+    );
+    let sent = sb.log_lines("herdr_dialog_text.jsonl");
+    assert_eq!(sent.len(), 1);
+    let rec: Value = serde_json::from_str(&sent[0]).unwrap();
+    assert_eq!(rec["pane"], worker_pane);
+    assert_eq!(rec["text"], mgmt_canary);
+
+    claude_mcp.close();
+    sb.stop_daemon();
+
+    let mut files_to_scan = Vec::new();
+    collect_all_files(&sb.state_dir, &mut files_to_scan);
+    if sb.mcp_log.is_file() {
+        files_to_scan.push(sb.mcp_log.clone());
+    }
+    for path in &files_to_scan {
+        let bytes = fs::read(path).unwrap_or_default();
+        for canary in [parent_canary, mgmt_canary] {
+            assert!(
+                !bytes.windows(canary.len()).any(|w| w == canary.as_bytes()),
+                "zero-persistence violation: found {canary} in {}",
+                path.display()
+            );
+        }
+    }
+}
+
 fn raw_ipc_call(
     socket: &Path,
     client_kind: ClientKind,
@@ -2786,4 +3300,268 @@ fn raw_ipc_call(
     write_frame(&mut writer, &req_bytes).unwrap();
     let raw = read_frame(&mut reader, MAX_FRAME_BYTES).unwrap().unwrap();
     serde_json::from_slice(&raw).unwrap()
+}
+
+#[test]
+fn batch4_answer_dialog_capability_gate_mcp_null_and_log_byte_count_redaction() {
+    // Part A: Legacy daemon advertising `MANAGEMENT_OBSERVE_CONTROL_V1` but NOT
+    // `MANAGED_ANSWER_TEXT_V1`:
+    //   - `patmat manage answer --text-stdin` MUST fail closed with exit 12
+    //     (`daemon_capability_unsupported`) BEFORE calling `manage_authorize`!
+    //   - Desktop MCP `answer_dialog` with `prompt_text` MUST also fail closed with
+    //     `daemon_capability_unsupported`!
+    {
+        let sb = ManageControlSandbox::new("pm-b4-cap-");
+        // Pair desktop client against the real daemon first, then stop the real daemon and bind a
+        // legacy mock daemon advertising `MANAGEMENT_OBSERVE_CONTROL_V1` WITHOUT
+        // `MANAGED_ANSWER_TEXT_V1` so we test BOTH CLI `manage answer --text-stdin` AND Desktop
+        // MCP `answer_dialog` with `prompt_text`.
+        sb.setup_desktop_clients();
+        sb.stop_daemon();
+        let sock_path = sb.socket_path.clone();
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let allow_desktop_connect = Arc::new(AtomicBool::new(false));
+        let allow_desktop_bg = Arc::clone(&allow_desktop_connect);
+        let saw_auth_or_answer = Arc::new(AtomicBool::new(false));
+        let saw_auth_bg = Arc::clone(&saw_auth_or_answer);
+        let saw_answer_dialog = Arc::new(AtomicBool::new(false));
+        let saw_answer_bg = Arc::clone(&saw_answer_dialog);
+
+        let handle = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let caps_without_text: Vec<String> = DAEMON_CAPABILITIES
+                .iter()
+                .copied()
+                .filter(|c| *c != capability::MANAGED_ANSWER_TEXT_V1)
+                .map(str::to_string)
+                .collect();
+            while !stop_bg.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut writer = BufWriter::new(stream);
+                        while let Ok(Some(frame)) = read_frame(&mut reader, MAX_FRAME_BYTES) {
+                            if let Ok(req) = parse_request(&frame) {
+                                if req.method == "hello" {
+                                    let res = HelloResult {
+                                        proto: PROTO_VERSION,
+                                        daemon_version: "0.2.0-no-text".into(),
+                                        schema_version: 7,
+                                        daemon_id: "dmn_no_text_cap".into(),
+                                        pid: std::process::id(),
+                                        max_frame_bytes: MAX_FRAME_BYTES,
+                                        build_revision: None,
+                                        daemon_executable: None,
+                                        daemon_binary_sha256: None,
+                                        capabilities: caps_without_text.clone(),
+                                    };
+                                    let resp =
+                                        RpcResponse::ok(req.id, serde_json::to_value(res).unwrap());
+                                    let bytes = serde_json::to_vec(&resp).unwrap();
+                                    let _ = write_frame(&mut writer, &bytes);
+                                } else if req.method == "manage_authorize"
+                                    && allow_desktop_bg.load(Ordering::SeqCst)
+                                {
+                                    let res = json!({
+                                        "grant_id": null,
+                                        "principal_id": "desktop:claude-desktop",
+                                        "connection_id": "conn_mock_legacy",
+                                        "conversation_id": "conv_mock_legacy",
+                                        "management_scope": "full",
+                                        "provenance_ambiguous": false
+                                    });
+                                    let resp = RpcResponse::ok(req.id, res);
+                                    let bytes = serde_json::to_vec(&resp).unwrap();
+                                    let _ = write_frame(&mut writer, &bytes);
+                                } else if req.method == "ping" {
+                                    let resp = RpcResponse::ok(req.id, json!({"ok": true}));
+                                    let bytes = serde_json::to_vec(&resp).unwrap();
+                                    let _ = write_frame(&mut writer, &bytes);
+                                } else {
+                                    if req.method == "answer_dialog" {
+                                        saw_answer_bg.store(true, Ordering::SeqCst);
+                                    }
+                                    saw_auth_bg.store(true, Ordering::SeqCst);
+                                    let resp = RpcResponse::err(
+                                        req.id,
+                                        RpcError::new(rpc_code::UNKNOWN_METHOD, "unexpected call"),
+                                    );
+                                    let bytes = serde_json::to_vec(&resp).unwrap();
+                                    let _ = write_frame(&mut writer, &bytes);
+                                }
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(15));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let out = sb.run_manage(
+            &[
+                "manage",
+                "answer",
+                "peer",
+                "--prompt-id",
+                "prm_0123456789abcdef0123456789abcdef",
+                "--text-stdin",
+                "--json",
+            ],
+            Some("hello-text\n"),
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(12),
+            "manage answer --text-stdin must fail closed with exit 12 when MANAGED_ANSWER_TEXT_V1 is absent: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            parse_json_stdout(&out)["error"]["code"],
+            "daemon_capability_unsupported"
+        );
+        assert!(
+            !saw_auth_or_answer.load(Ordering::SeqCst),
+            "capability gate must fire BEFORE authorize_cli_or_session or answer_dialog RPC"
+        );
+
+        allow_desktop_connect.store(true, Ordering::SeqCst);
+        let mut claude_mcp = sb.spawn_manage_mcp("claude-desktop");
+        let _ = claude_mcp.initialize();
+        let mcp_ans = claude_mcp.call_tool(
+            1,
+            "answer_dialog",
+            json!({
+                "to": "peer",
+                "prompt_id": "prm_0123456789abcdef0123456789abcdef",
+                "prompt_text": "hello-text"
+            }),
+        );
+        assert_eq!(
+            mcp_ans["result"]["isError"], true,
+            "Desktop MCP answer_dialog with prompt_text must fail closed when MANAGED_ANSWER_TEXT_V1 is absent: {mcp_ans}"
+        );
+        assert_eq!(
+            mcp_ans["result"]["structuredContent"]["error"]["code"],
+            "daemon_capability_unsupported",
+            "expected daemon_capability_unsupported from Desktop MCP answer_dialog: {mcp_ans}"
+        );
+        assert!(
+            !saw_answer_dialog.load(Ordering::SeqCst),
+            "Desktop MCP capability gate must fire BEFORE calling answer_dialog RPC"
+        );
+        claude_mcp.close();
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+    }
+
+    // Part B: Real daemon + MCP `answer_dialog` `null` compatibility (`choice: null` /
+    // `prompt_text: null`) + `daemon.log` & `PATMAT_MCP_LOG` `byte_count` omission!
+    {
+        let sb = ManageControlSandbox::new("pm-b4-null-");
+        sb.setup_desktop_clients();
+        let mut claude_mcp = sb.spawn_manage_mcp("claude-desktop");
+        let _ = claude_mcp.initialize();
+
+        let text_prompt_screen = concat!(
+            "Provide feedback for the next step:\n",
+            "> \n",
+            "Enter to submit · Esc to cancel\n"
+        );
+
+        // 1. `choice: null` + `prompt_text: "..."` succeeds!
+        sb.set_herdr_status("w1:p2", "blocked");
+        sb.set_herdr_screen("w1:p2", text_prompt_screen);
+        let pk1 = claude_mcp.call_tool(1, "peek_agent", json!({"to": "peer"}));
+        let pid1 = pk1["result"]["structuredContent"]["data"]["blocking"]["prompt_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        fs::write(sb.mock_state.join("screen_after_keys_w1:p2"), "› \n").unwrap();
+        fs::write(sb.mock_state.join("status_after_keys_w1:p2"), "working").unwrap();
+        let ans1 = claude_mcp.call_tool(
+            2,
+            "answer_dialog",
+            json!({"to": "peer", "prompt_id": pid1, "choice": null, "prompt_text": "null-choice-ok"}),
+        );
+        assert_ne!(
+            ans1["result"]["isError"], true,
+            "answer_dialog must ignore choice: null: {ans1}"
+        );
+
+        // 2. `choice: "1"` + `prompt_text: null` succeeds!
+        sb.set_herdr_status("w1:p2", "blocked");
+        sb.set_herdr_screen("w1:p2", APPROVAL_MENU_SCREEN);
+        let pk2 = claude_mcp.call_tool(3, "peek_agent", json!({"to": "peer"}));
+        let pid2 = pk2["result"]["structuredContent"]["data"]["blocking"]["prompt_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        fs::write(sb.mock_state.join("screen_after_keys_w1:p2"), "› \n").unwrap();
+        fs::write(sb.mock_state.join("status_after_keys_w1:p2"), "working").unwrap();
+        let ans2 = claude_mcp.call_tool(
+            4,
+            "answer_dialog",
+            json!({"to": "peer", "prompt_id": pid2, "choice": "1", "prompt_text": null}),
+        );
+        assert_ne!(
+            ans2["result"]["isError"], true,
+            "answer_dialog must ignore prompt_text: null: {ans2}"
+        );
+
+        // 3. Replay `pid2` to emit a `daemon.log` error entry for `answer_dialog`.
+        let replay = claude_mcp.call_tool(
+            5,
+            "answer_dialog",
+            json!({"to": "peer", "prompt_id": pid2, "choice": null, "prompt_text": "replayed"}),
+        );
+        assert_eq!(replay["result"]["isError"], true);
+
+        claude_mcp.close();
+        sb.stop_daemon();
+
+        let daemon_log_raw =
+            fs::read_to_string(sb.state_dir.join("logs").join("daemon.log")).unwrap();
+        let mut saw_daemon_ans_err = false;
+        for line in daemon_log_raw.lines().filter(|l| !l.trim().is_empty()) {
+            let entry: Value = serde_json::from_str(line).unwrap();
+            if entry["method"].as_str() == Some("answer_dialog") {
+                assert!(
+                    entry["byte_count"].is_null(),
+                    "daemon.log must omit byte_count for answer_dialog: {entry}"
+                );
+                saw_daemon_ans_err = true;
+            }
+        }
+        assert!(
+            saw_daemon_ans_err,
+            "expected answer_dialog error entry in daemon.log"
+        );
+
+        let mcp_log_raw = fs::read_to_string(&sb.mcp_log).unwrap();
+        let mut saw_mcp_ans_out = false;
+        for line in mcp_log_raw.lines().filter(|l| !l.trim().is_empty()) {
+            let entry: Value = serde_json::from_str(line).unwrap();
+            if entry["method"].as_str() == Some("tools/call:answer_dialog") {
+                assert!(
+                    entry["byte_count"].is_null(),
+                    "PATMAT_MCP_LOG must omit byte_count for tools/call:answer_dialog: {entry}"
+                );
+                saw_mcp_ans_out = true;
+            }
+        }
+        assert!(
+            saw_mcp_ans_out,
+            "expected tools/call:answer_dialog in PATMAT_MCP_LOG"
+        );
+    }
 }

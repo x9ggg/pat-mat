@@ -375,6 +375,372 @@ fn collect_windows_host_env(
     kept
 }
 
+/// Hard upper bound on a single NDJSON line read from a host event stream (64 KiB; S-H2 / P-A2).
+/// Lines exceeding this limit are safely drained to the next `\n` without allocating unbounded memory.
+pub const MAX_HOST_EVENT_LINE_BYTES: usize = 64 * 1024;
+
+/// Configure a host subprocess [`Command`] with `env_clear()`, minimal Windows runtime allowlist
+/// (on Windows), sanitized `PATH`, `HOME`, test-only `MOCK_STATE`, and explicit caller-verified
+/// `extra_env` pairs. Never inherits arbitrary daemon environment variables or credentials (P-C4 /
+/// rulings Q4).
+pub fn configure_host_command_env(
+    cmd: &mut Command,
+    exec_env: &HostExecEnv,
+    extra_env: &[(&str, &str)],
+) {
+    cmd.env_clear();
+    #[cfg(windows)]
+    {
+        for (k, v) in collect_windows_host_env(exec_env, |k| std::env::var(k).ok()) {
+            cmd.env(k, v);
+        }
+    }
+    cmd.env("PATH", &exec_env.path);
+    if let Some(home) = &exec_env.home {
+        cmd.env("HOME", home);
+    }
+    if let Some(ms) = &exec_env.mock_state {
+        cmd.env("MOCK_STATE", ms);
+    }
+    for (k, v) in extra_env {
+        cmd.env(OsStr::new(k), OsStr::new(v));
+    }
+}
+
+/// Result of reading one bounded line from an interruptible host event stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BoundedLineRead {
+    /// Complete line within `max_bytes` (trailing `\n` and optional `\r` stripped).
+    Line(Vec<u8>),
+    /// Complete line that exceeded `max_bytes`; payload was discarded safely without OOM.
+    OversizedDiscarded,
+    /// Poll slice elapsed or stop was requested before a full line arrived.
+    Timeout,
+    /// Clean end-of-stream.
+    Eof,
+}
+
+/// Cross-platform bounded line accumulator for NDJSON host event streams (S-H2 / P-A2).
+///
+/// Guarantees internal line buffers never exceed `max_bytes`: once an incoming line crosses the
+/// limit, its bytes are dropped in constant memory until the terminating `\n`.
+pub struct BoundedLineAccumulator {
+    max_bytes: usize,
+    pending: Vec<u8>,
+    pending_pos: usize,
+    line_buf: Vec<u8>,
+    discarding: bool,
+}
+
+impl BoundedLineAccumulator {
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes: max_bytes.max(1),
+            pending: Vec::new(),
+            pending_pos: 0,
+            line_buf: Vec::new(),
+            discarding: false,
+        }
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if self.pending_pos >= self.pending.len() {
+            self.pending.clear();
+            self.pending_pos = 0;
+        }
+        self.pending.extend_from_slice(bytes);
+    }
+
+    pub fn next_line(&mut self) -> Option<BoundedLineRead> {
+        if self.pending_pos >= self.pending.len() {
+            self.pending.clear();
+            self.pending_pos = 0;
+            return None;
+        }
+        let slice = &self.pending[self.pending_pos..];
+        if let Some(rel_nl) = slice.iter().position(|&b| b == b'\n') {
+            let segment = &slice[..rel_nl];
+            let result = if self.discarding {
+                self.discarding = false;
+                self.line_buf.clear();
+                BoundedLineRead::OversizedDiscarded
+            } else if self.line_buf.len().saturating_add(segment.len()) > self.max_bytes {
+                self.line_buf.clear();
+                BoundedLineRead::OversizedDiscarded
+            } else {
+                self.line_buf.extend_from_slice(segment);
+                if self.line_buf.last() == Some(&b'\r') {
+                    self.line_buf.pop();
+                }
+                BoundedLineRead::Line(std::mem::take(&mut self.line_buf))
+            };
+            self.pending_pos += rel_nl + 1;
+            if self.pending_pos >= self.pending.len() {
+                self.pending.clear();
+                self.pending_pos = 0;
+            }
+            return Some(result);
+        }
+
+        if !self.discarding {
+            if self.line_buf.len().saturating_add(slice.len()) > self.max_bytes {
+                self.line_buf.clear();
+                self.discarding = true;
+            } else {
+                self.line_buf.extend_from_slice(slice);
+            }
+        }
+        self.pending.clear();
+        self.pending_pos = 0;
+        None
+    }
+
+    pub fn finish_eof(&mut self) -> BoundedLineRead {
+        if self.discarding {
+            self.discarding = false;
+            self.line_buf.clear();
+            return BoundedLineRead::OversizedDiscarded;
+        }
+        if !self.line_buf.is_empty() {
+            if self.line_buf.last() == Some(&b'\r') {
+                self.line_buf.pop();
+            }
+            return BoundedLineRead::Line(std::mem::take(&mut self.line_buf));
+        }
+        BoundedLineRead::Eof
+    }
+}
+
+/// Non-blocking, `poll(2)`-interruptible bounded line reader for Unix pipes and Unix domain
+/// sockets (S-H2 / P-A2). Allows silent subprocesses or descendants holding an inherited pipe open
+/// to be interrupted promptly on shutdown without blocking indefinitely in `read(2)`.
+#[cfg(unix)]
+pub struct NonblockingLineReader<R: Read + std::os::unix::io::AsRawFd> {
+    reader: R,
+    acc: BoundedLineAccumulator,
+    eof: bool,
+}
+
+#[cfg(unix)]
+impl<R: Read + std::os::unix::io::AsRawFd> NonblockingLineReader<R> {
+    pub fn new(reader: R) -> std::io::Result<Self> {
+        Self::with_max_bytes(reader, MAX_HOST_EVENT_LINE_BYTES)
+    }
+
+    pub fn with_max_bytes(reader: R, max_bytes: usize) -> std::io::Result<Self> {
+        let fd = reader.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if (flags & libc::O_NONBLOCK) == 0 {
+            let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+            if rc < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(Self {
+            reader,
+            acc: BoundedLineAccumulator::new(max_bytes),
+            eof: false,
+        })
+    }
+
+    pub fn read_line_interruptible(
+        &mut self,
+        poll_timeout: Duration,
+        should_stop: impl Fn() -> bool,
+    ) -> std::io::Result<BoundedLineRead> {
+        let deadline = Instant::now() + poll_timeout;
+        let mut first_poll = true;
+        loop {
+            if let Some(item) = self.acc.next_line() {
+                return Ok(item);
+            }
+            if self.eof {
+                return Ok(self.acc.finish_eof());
+            }
+            if should_stop() {
+                return Ok(BoundedLineRead::Timeout);
+            }
+
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let timeout_ms: libc::c_int = if rem.is_zero() {
+                if first_poll {
+                    0
+                } else {
+                    return Ok(BoundedLineRead::Timeout);
+                }
+            } else {
+                rem.as_millis().max(1).min(i32::MAX as u128) as libc::c_int
+            };
+            first_poll = false;
+
+            let fd = self.reader.as_raw_fd();
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    return Ok(BoundedLineRead::Timeout);
+                }
+                return Err(err);
+            }
+            if rc == 0 {
+                return Ok(BoundedLineRead::Timeout);
+            }
+            if (pfd.revents & libc::POLLNVAL) != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid event stream file descriptor",
+                ));
+            }
+
+            let mut chunk = [0u8; 4096];
+            match self.reader.read(&mut chunk) {
+                Ok(0) => {
+                    self.eof = true;
+                    return Ok(self.acc.finish_eof());
+                }
+                Ok(n) => {
+                    self.acc.feed(&chunk[..n]);
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::Interrupted =>
+                {
+                    if (pfd.revents & (libc::POLLHUP | libc::POLLERR)) != 0 {
+                        self.eof = true;
+                        return Ok(self.acc.finish_eof());
+                    }
+                    return Ok(BoundedLineRead::Timeout);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+/// Non-blocking, `PeekNamedPipe`-interruptible bounded line reader for Windows child stdout pipes
+/// (S-H2 / S-H1.5). Allows a single child-owning supervisor to interrupt silent watchers or
+/// pipe-inheriting descendants on shutdown without spawning an unjoinable blocking reader thread.
+#[cfg(windows)]
+pub struct WindowsPipeLineReader {
+    stdout: std::process::ChildStdout,
+    acc: BoundedLineAccumulator,
+    eof: bool,
+}
+
+#[cfg(windows)]
+impl WindowsPipeLineReader {
+    pub fn new(stdout: std::process::ChildStdout) -> Self {
+        Self {
+            stdout,
+            acc: BoundedLineAccumulator::new(MAX_HOST_EVENT_LINE_BYTES),
+            eof: false,
+        }
+    }
+
+    pub fn read_line_interruptible(
+        &mut self,
+        poll_timeout: Duration,
+        should_stop: impl Fn() -> bool,
+    ) -> std::io::Result<BoundedLineRead> {
+        use std::ffi::c_void;
+        use std::os::windows::io::AsRawHandle;
+
+        const ERROR_BROKEN_PIPE: i32 = 109;
+        const ERROR_PIPE_NOT_CONNECTED: i32 = 233;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn PeekNamedPipe(
+                h_named_pipe: *mut c_void,
+                lp_buffer: *mut c_void,
+                n_buffer_size: u32,
+                lp_bytes_read: *mut u32,
+                lp_total_bytes_avail: *mut u32,
+                lp_bytes_left_this_message: *mut u32,
+            ) -> i32;
+        }
+
+        let deadline = Instant::now() + poll_timeout;
+        let mut first_poll = true;
+        loop {
+            if let Some(item) = self.acc.next_line() {
+                return Ok(item);
+            }
+            if self.eof {
+                return Ok(self.acc.finish_eof());
+            }
+            if should_stop() {
+                return Ok(BoundedLineRead::Timeout);
+            }
+            if !first_poll && Instant::now() >= deadline {
+                return Ok(BoundedLineRead::Timeout);
+            }
+            first_poll = false;
+
+            let mut avail: u32 = 0;
+            let ok = unsafe {
+                PeekNamedPipe(
+                    self.stdout.as_raw_handle(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &raw mut avail,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                let err = std::io::Error::last_os_error();
+                if matches!(
+                    err.raw_os_error(),
+                    Some(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED)
+                ) {
+                    self.eof = true;
+                    return Ok(self.acc.finish_eof());
+                }
+                return Err(err);
+            }
+
+            if avail == 0 {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Ok(BoundedLineRead::Timeout);
+                }
+                thread::sleep(rem.min(Duration::from_millis(10)));
+                continue;
+            }
+
+            let mut chunk = [0u8; 4096];
+            let to_read = (avail as usize).min(chunk.len());
+            match self.stdout.read(&mut chunk[..to_read]) {
+                Ok(0) => {
+                    self.eof = true;
+                    return Ok(self.acc.finish_eof());
+                }
+                Ok(n) => {
+                    self.acc.feed(&chunk[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+                    self.eof = true;
+                    return Ok(self.acc.finish_eof());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
 /// Like [`run_host_command`], but preserves whether a child process was actually spawned so
 /// delivery callers can distinguish definitive pre-dispatch failures from post-dispatch
 /// `delivery_unknown` (rulings Q17, Q20).
@@ -397,23 +763,7 @@ pub fn run_host_command_checked(
 
     let mut cmd = Command::new(bin);
     cmd.args(args);
-    cmd.env_clear();
-    #[cfg(windows)]
-    {
-        for (k, v) in collect_windows_host_env(exec_env, |k| std::env::var(k).ok()) {
-            cmd.env(k, v);
-        }
-    }
-    cmd.env("PATH", &exec_env.path);
-    if let Some(home) = &exec_env.home {
-        cmd.env("HOME", home);
-    }
-    if let Some(ms) = &exec_env.mock_state {
-        cmd.env("MOCK_STATE", ms);
-    }
-    for (k, v) in extra_env {
-        cmd.env(OsStr::new(k), OsStr::new(v));
-    }
+    configure_host_command_env(&mut cmd, exec_env, extra_env);
     cmd.stdin(if stdin_bytes.is_some() {
         Stdio::piped()
     } else {
@@ -1234,5 +1584,182 @@ mod tests {
         );
         assert_eq!(step2, 2);
         assert_eq!(failed_post, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configure_host_command_env_clears_ambient_secrets_and_sets_expected_vars() {
+        let exec_env = HostExecEnv {
+            path: "/usr/bin:/bin".into(),
+            home: Some("/tmp/patmat-env-home".into()),
+            mock_state: Some("/tmp/patmat-env-mock".into()),
+            herdr_bin: None,
+            hc_bin: None,
+        };
+        let mut cmd = Command::new("/usr/bin/env");
+        configure_host_command_env(&mut cmd, &exec_env, &[("HC_SOCKET", "/tmp/hc-test.sock")]);
+        let out = cmd.output().expect("spawn /usr/bin/env");
+        assert!(out.status.success());
+        let env_map: std::collections::HashMap<String, String> =
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+        assert_eq!(
+            env_map.get("PATH").map(String::as_str),
+            Some("/usr/bin:/bin")
+        );
+        assert_eq!(
+            env_map.get("HOME").map(String::as_str),
+            Some("/tmp/patmat-env-home")
+        );
+        assert_eq!(
+            env_map.get("MOCK_STATE").map(String::as_str),
+            Some("/tmp/patmat-env-mock")
+        );
+        assert_eq!(
+            env_map.get("HC_SOCKET").map(String::as_str),
+            Some("/tmp/hc-test.sock")
+        );
+        assert_eq!(
+            env_map.len(),
+            4,
+            "configure_host_command_env must not inherit any extra ambient env vars: {env_map:?}"
+        );
+    }
+
+    #[test]
+    fn bounded_line_accumulator_discards_oversized_lines_and_recovers_on_next_line() {
+        let mut acc = BoundedLineAccumulator::new(16);
+        acc.feed(b"{\"ok\":1}\r\n");
+        assert_eq!(
+            acc.next_line(),
+            Some(BoundedLineRead::Line(b"{\"ok\":1}".to_vec()))
+        );
+        assert_eq!(acc.next_line(), None);
+
+        // Oversized line split across multiple chunks must discard cleanly until `\n`.
+        acc.feed(b"0123456789");
+        assert_eq!(acc.next_line(), None);
+        acc.feed(b"abcdefghij");
+        assert_eq!(acc.next_line(), None);
+        acc.feed(b"tail\n{\"ok\":2}\n");
+        assert_eq!(acc.next_line(), Some(BoundedLineRead::OversizedDiscarded));
+        assert_eq!(
+            acc.next_line(),
+            Some(BoundedLineRead::Line(b"{\"ok\":2}".to_vec()))
+        );
+        assert_eq!(acc.next_line(), None);
+
+        // Exact 64 KiB boundary is accepted; 64 KiB + 1 byte is discarded.
+        let mut exact = BoundedLineAccumulator::new(MAX_HOST_EVENT_LINE_BYTES);
+        let max_line = vec![b'a'; MAX_HOST_EVENT_LINE_BYTES];
+        exact.feed(&max_line);
+        exact.feed(b"\n");
+        match exact.next_line() {
+            Some(BoundedLineRead::Line(v)) => assert_eq!(v.len(), MAX_HOST_EVENT_LINE_BYTES),
+            other => panic!("expected exact 64KiB line to pass, got {other:?}"),
+        }
+        exact.feed(&max_line);
+        exact.feed(b"x\n");
+        assert_eq!(exact.next_line(), Some(BoundedLineRead::OversizedDiscarded));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nonblocking_line_reader_interrupts_silent_stream_and_handles_oversized_and_eof() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (mut writer, reader_stream) = UnixStream::pair().unwrap();
+        let mut reader = NonblockingLineReader::new(reader_stream).unwrap();
+
+        // 1. Silent peer returns Timeout promptly when poll slice elapses or stop flips.
+        let stop = Arc::new(AtomicBool::new(false));
+        let t0 = Instant::now();
+        let res = reader
+            .read_line_interruptible(Duration::from_millis(30), || stop.load(Ordering::SeqCst))
+            .unwrap();
+        assert_eq!(res, BoundedLineRead::Timeout);
+        assert!(t0.elapsed() < Duration::from_secs(1));
+
+        stop.store(true, Ordering::SeqCst);
+        let t1 = Instant::now();
+        let res_stop = reader
+            .read_line_interruptible(Duration::from_secs(10), || stop.load(Ordering::SeqCst))
+            .unwrap();
+        assert_eq!(res_stop, BoundedLineRead::Timeout);
+        assert!(t1.elapsed() < Duration::from_millis(200));
+
+        // 2. Oversized >64 KiB line followed by valid JSON line + close.
+        stop.store(false, Ordering::SeqCst);
+        let writer_thread = thread::spawn(move || {
+            let big = vec![b'x'; MAX_HOST_EVENT_LINE_BYTES + 8192];
+            writer.write_all(&big).unwrap();
+            writer.write_all(b"\n{\"event\":\"ok\"}\n").unwrap();
+            drop(writer);
+        });
+
+        let mut got = Vec::new();
+        loop {
+            match reader
+                .read_line_interruptible(Duration::from_millis(50), || false)
+                .unwrap()
+            {
+                BoundedLineRead::Timeout => continue,
+                BoundedLineRead::Eof => break,
+                item => got.push(item),
+            }
+        }
+        writer_thread.join().unwrap();
+        assert_eq!(
+            got,
+            vec![
+                BoundedLineRead::OversizedDiscarded,
+                BoundedLineRead::Line(b"{\"event\":\"ok\"}".to_vec()),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nonblocking_line_reader_enforces_cumulative_timeout_under_continuous_drip() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (mut writer, reader_stream) = UnixStream::pair().unwrap();
+        let mut reader = NonblockingLineReader::new(reader_stream).unwrap();
+        let stop_writer = Arc::new(AtomicBool::new(false));
+        let stop_writer_bg = Arc::clone(&stop_writer);
+
+        let drip = thread::spawn(move || {
+            while !stop_writer_bg.load(Ordering::SeqCst) {
+                if writer.write_all(b"a").is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let t0 = Instant::now();
+        let res = reader
+            .read_line_interruptible(Duration::from_millis(80), || false)
+            .unwrap();
+        let elapsed = t0.elapsed();
+        stop_writer.store(true, Ordering::SeqCst);
+        drip.join().unwrap();
+
+        assert_eq!(
+            res,
+            BoundedLineRead::Timeout,
+            "continuous non-newline drip must hit cumulative poll_timeout"
+        );
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "cumulative timeout stalled for {elapsed:?}"
+        );
     }
 }

@@ -3739,15 +3739,39 @@ pub fn call_desktop_answer_dialog(
         )
         .with_stage("input"));
     }
-    let normalized_choice = normalize_structured_choice(&args.choice)?;
+    let has_choice = !args.choice.trim().is_empty();
+    let has_text = args.prompt_text.is_some();
+    if has_choice == has_text {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            "answer_dialog requires either a structured \"choice\" OR a prompt-bounded \"prompt_text\" (mutually exclusive).",
+        )
+        .with_stage("input"));
+    }
+    let (normalized_choice, normalized_prompt_text) = if let Some(ref raw_text) = args.prompt_text {
+        let validated = patmat_core::answer::normalize_restricted_prompt_text(
+            raw_text,
+            patmat_core::answer::RESTRICTED_TEXT_MAX_BYTES_DEFAULT,
+        )?;
+        (String::new(), Some(validated))
+    } else {
+        (normalize_structured_choice(&args.choice)?, None)
+    };
     let clean_args = AnswerDialogArgs {
         to: args.to.trim().to_string(),
         prompt_id: args.prompt_id.trim().to_string(),
         choice: normalized_choice,
+        prompt_text: normalized_prompt_text,
     };
     let paths = RuntimePaths::resolve()?;
     let mut client = DaemonClient::connect_or_start(&paths, ClientKind::ManageMcp)?;
     client.require_capability(capability::MANAGEMENT_OBSERVE_CONTROL_V1, "answer_dialog")?;
+    if clean_args.prompt_text.is_some() {
+        client.require_capability(
+            capability::MANAGED_ANSWER_TEXT_V1,
+            "restricted text answer_dialog",
+        )?;
+    }
     let op_id = format_id(IdKind::Operation, random_16());
     let params = AnswerDialogParams {
         operation_id: op_id.clone(),
@@ -3873,26 +3897,27 @@ fn print_manage_help(sub: &str) {
 usage: patmat manage <who|peek|ask|send|start|interrupt|answer|rename|close|tasks|result|cancel|resolve-delivery|pair|upgrade|connections|revoke|session|desktop-plan> [options]
 
 Explicit cross-session management CLI (works in plain terminals and inside herdr/Herdr app
-without borrowing any pane's agent identity). Every live operation requires local macOS user
-authentication (Touch ID / password) or an active kernel-bound CLI management session opened
-with `patmat manage session start`; `--yes` bypass is forbidden. `pair`, `upgrade`, and `revoke`
+without borrowing any pane's agent identity). Every live operation requires local OS user
+authentication (macOS LocalAuthentication Touch ID/password, Linux Polkit/PAM, or Windows native
+user authentication) or an active kernel-bound CLI management session opened with
+`patmat manage session start`; `--yes` bypass is forbidden. `pair`, `upgrade`, and `revoke`
 ALWAYS require independent local user authentication.
 
 Subcommands:
   who               List live agents across all workspace sessions (per-session with parent-child, role, task, turn, elapsed)
   peek              Read bounded recent screen output, current turn, status, and eligible dialog options of any live agent
   ask               Ask a live Main Agent or Sub-Agent across sessions (explicit reply, UTF-8 body on stdin)
-  send              Send a management message/task to a live Main Agent or Sub-Agent (Codex auto-result + reply fallback)
+  send              Send a management message/task to a live Main Agent or Sub-Agent (auto-result + reply fallback)
   start             Independently launch a new Main Agent (never a sub-agent) on a chosen host, session, dir, CLI/preset, and optional first prompt
   interrupt         Interrupt only the targeted live turn of a Main Agent or Sub-Agent without closing its session
-  answer            Answer a recognized blocking dialog using a one-shot daemon-issued prompt_id and structured choice
+  answer            Answer a recognized blocking dialog using a one-shot daemon-issued prompt_id and structured --choice or --text-stdin
   rename            Safely rename a live Main Agent (preserves sub-agents, queue, asks, IDs; rejects sub-agent/stale/conflict; leaves long-term cards untouched)
   close             Safely close a live Main Agent or Sub-Agent (direct only when verified idle; otherwise lists impact scope and requires --force --confirm-snapshot)
   tasks             List in-flight and historical cross-entry tasks (summary by default; read full body with `result`)
   result            Query status/reply/auto-result of a task by `<id>` or `--operation`
   cancel            Cancel any unstarted queued task by `<id>` or `--operation`
   resolve-delivery  Resolve a paused `delivery_unknown` item (`confirm-received`, `abandon`, or confirmed `redispatch`)
-  pair              Pair a macOS Desktop app for `patmat-manage` MCP access
+  pair              Pair a Desktop app (on supported platforms) for `patmat-manage` MCP access
   upgrade           Explicitly confirm upgrading one paired Desktop client from legacy 3-tool scope to Phase 3 scope
   connections       List paired/revoked Desktop management clients, scope, and active connections
   revoke            Revoke a paired Desktop management client's credentials
@@ -3974,7 +3999,7 @@ structured dialog actions for any live Main Agent or bound Sub-Agent across work
 Zero screen bodies are ever persisted to SQLite, WAL, backups, or logs.
 
 Options:
-  --lines N   Number of recent screen lines to return (default: 40, range: 1..=80)
+  --lines N   Number of recent screen lines to return (default: 30, range: 1..=200)
   --poll      Passive polling read (does not extend an active CLI management session idle timer)
   --json      Emit structured JSON output
   --          End option parsing; next argument is `<target>`
@@ -4008,16 +4033,20 @@ Common failures:
   exit 12 (client_unsupported) Target host/client (e.g. `dsh`) does not support pane interrupt",
 
         "answer" => "\
-usage: patmat manage answer <target> --prompt-id ID --choice ACTION [--json] [--help]
+usage: patmat manage answer <target> --prompt-id ID (--choice ACTION | --text-stdin) [--json] [--help]
 
 Respond to a recognized blocking dialog on a live Main Agent or bound Sub-Agent using a one-shot
-daemon-issued `prompt_id` from `patmat manage peek <target>` and a strictly constrained structured
-`--choice` from `allowed_actions`. Arbitrary keys/text are forbidden. Login, directory trust, and
-Hook dialogs remain strictly human-only. Neither dialog screens nor answer inputs are ever persisted.
+daemon-issued `prompt_id` from `patmat manage peek <target>` and either a strictly constrained
+structured `--choice` from `allowed_actions` OR `--text-stdin` (only when `peek` advertised
+`text_input` for that prompt). Arbitrary keys/text injection (`--keys`, `--text`, `--input`) are
+forbidden. Login, directory trust, and Hook dialogs remain strictly human-only. Neither dialog
+screens nor answer inputs are ever persisted.
 
 Options:
   --prompt-id ID    One-shot daemon-issued prompt ID (`prm_<32 hex>`) from `patmat manage peek`
   --choice ACTION   Structured action from `allowed_actions` (`1`..`9`, `yes`, `no`, `always`, `cancel`)
+  --text-stdin      Read prompt-bounded single-line text from stdin (mutually exclusive with --choice;
+                    only accepted when `peek` advertised `text_input` for this `prompt_id`)
   --json            Emit structured JSON output
   --                End option parsing; next argument is `<target>`
   -h, --help        Show this help message (never triggers auth)
@@ -4025,10 +4054,12 @@ Options:
 Common failures:
   exit 2 (usage/invalid_argument) Missing/invalid flags or unsupported raw keys/text
   exit 5 (request_expired)        `prompt_id` expired past TTL; re-run `patmat manage peek`
-  exit 7 (operation_unknown)      Key delivery or read-back could not be confirmed (`retry_safe=false`)
+  exit 6 (blocked)                Human-only dialog (login, directory trust, Hook, or unrecognized)
+  exit 7 (operation_unknown)      Key/text delivery or read-back could not be confirmed (`retry_safe=false`)
   exit 9 (auth_denied)            Local user authentication cancelled or caller mismatch
   exit 11 (operation_conflict)    Prompt already consumed, disappeared, superseded, or turn drifted
-  exit 13 (blocked)               Human-only dialog (login, directory trust, Hook, or unrecognized)",
+  exit 12 (client_unsupported / daemon_capability_unsupported)
+                                  Target host/client (e.g. `dsh`) or legacy daemon does not support dialog answering / `--text-stdin`",
 
         "ask" => "\
 usage: patmat manage ask <target> [-s SUBJECT] [--wait SECONDS] [--body-only | --json] [--help] <<'EOF'
@@ -5012,6 +5043,7 @@ fn run_manage_answer(args: &[String]) -> i32 {
     let mut target: Option<String> = None;
     let mut prompt_id: Option<String> = None;
     let mut choice: Option<String> = None;
+    let mut text_stdin = false;
     let mut after_sep = false;
 
     let mut i = 0;
@@ -5073,11 +5105,16 @@ fn run_manage_answer(args: &[String]) -> i32 {
                     i += 1;
                     continue;
                 }
-                "--keys" | "--raw-keys" | "--text" | "--input" | "-k" => {
+                "--text-stdin" => {
+                    text_stdin = true;
+                    i += 1;
+                    continue;
+                }
+                "--keys" | "--raw-keys" | "--text" | "--prompt-text" | "--input" | "-k" => {
                     // Static error: NEVER echo rejected arbitrary keys/text input values.
                     let err = PatmatError::new(
                         ErrorCode::Usage,
-                        "manage answer: raw keys/text input is not supported; pass a structured --choice from `patmat manage peek` allowed_actions.",
+                        "manage answer: raw keys/text input is not supported; pass a structured --choice from `patmat manage peek` allowed_actions (or --text-stdin when peek advertised text_input).",
                     )
                     .with_stage("input")
                     .with_next_step("Run `patmat manage answer --help` for usage.");
@@ -5087,11 +5124,12 @@ fn run_manage_answer(args: &[String]) -> i32 {
                 s if s.starts_with("--keys=")
                     || s.starts_with("--raw-keys=")
                     || s.starts_with("--text=")
+                    || s.starts_with("--prompt-text=")
                     || s.starts_with("--input=") =>
                 {
                     let err = PatmatError::new(
                         ErrorCode::Usage,
-                        "manage answer: raw keys/text input is not supported; pass a structured --choice from `patmat manage peek` allowed_actions.",
+                        "manage answer: raw keys/text input is not supported; pass a structured --choice from `patmat manage peek` allowed_actions (or --text-stdin when peek advertised text_input).",
                     )
                     .with_stage("input")
                     .with_next_step("Run `patmat manage answer --help` for usage.");
@@ -5116,7 +5154,7 @@ fn run_manage_answer(args: &[String]) -> i32 {
         if target.is_some() {
             let err = PatmatError::new(
                 ErrorCode::Usage,
-                "usage: patmat manage answer <target> --prompt-id ID --choice ACTION [--json]",
+                "usage: patmat manage answer <target> --prompt-id ID (--choice ACTION | --text-stdin) [--json]",
             )
             .with_stage("input")
             .with_next_step("Run `patmat manage answer --help` for usage.");
@@ -5130,7 +5168,7 @@ fn run_manage_answer(args: &[String]) -> i32 {
     let Some(to) = target.filter(|s| !s.trim().is_empty()) else {
         let err = PatmatError::new(
             ErrorCode::Usage,
-            "usage: patmat manage answer <target> --prompt-id ID --choice ACTION [--json]",
+            "usage: patmat manage answer <target> --prompt-id ID (--choice ACTION | --text-stdin) [--json]",
         )
         .with_stage("input")
         .with_next_step("Run `patmat manage answer --help` for usage.");
@@ -5160,21 +5198,41 @@ fn run_manage_answer(args: &[String]) -> i32 {
         print_manage_err(&err, as_json);
         return err.exit_code;
     }
-    let Some(raw_choice) = choice else {
+    if choice.is_some() && text_stdin {
         let err = PatmatError::new(
             ErrorCode::Usage,
-            "manage answer requires --choice <action> from `patmat manage peek` allowed_actions",
+            "manage answer accepts either --choice or --text-stdin, not both",
         )
         .with_stage("input")
         .with_next_step("Run `patmat manage answer --help` for usage.");
         print_manage_err(&err, as_json);
         return err.exit_code;
-    };
-    let canonical_choice = match normalize_structured_choice(&raw_choice) {
-        Ok(c) => c,
-        Err(err) => {
+    }
+    let (canonical_choice, validated_prompt_text) = if text_stdin {
+        match crate::cli::read_restricted_prompt_text_from_stdin("manage answer") {
+            Ok(t) => (String::new(), Some(t)),
+            Err(err) => {
+                print_manage_err(&err, as_json);
+                return err.exit_code;
+            }
+        }
+    } else {
+        let Some(raw_choice) = choice else {
+            let err = PatmatError::new(
+                ErrorCode::Usage,
+                "manage answer requires --choice <action> (or --text-stdin when peek advertised text_input)",
+            )
+            .with_stage("input")
+            .with_next_step("Run `patmat manage answer --help` for usage.");
             print_manage_err(&err, as_json);
             return err.exit_code;
+        };
+        match normalize_structured_choice(&raw_choice) {
+            Ok(c) => (c, None),
+            Err(err) => {
+                print_manage_err(&err, as_json);
+                return err.exit_code;
+            }
         }
     };
 
@@ -5198,16 +5256,26 @@ fn run_manage_answer(args: &[String]) -> i32 {
         print_manage_err(&err, as_json);
         return err.exit_code;
     }
+    if validated_prompt_text.is_some() {
+        if let Err(err) = client.require_capability(
+            capability::MANAGED_ANSWER_TEXT_V1,
+            "restricted text manage answer",
+        ) {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    }
 
     let answer_args = AnswerDialogArgs {
         to,
         prompt_id: prompt_id.trim().to_string(),
         choice: canonical_choice,
+        prompt_text: validated_prompt_text,
     };
     let (auth, _) = match authorize_cli_or_session(
         &mut client,
         ManageCliOperation::AnswerDialog {
-            args: answer_args.clone(),
+            args: answer_args.redacted_for_auth_ipc(),
         },
         false,
     ) {

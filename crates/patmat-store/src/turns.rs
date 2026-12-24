@@ -464,6 +464,56 @@ pub(crate) fn release_failed_undelivered_turn_in_tx(
     Ok(deleted > 0)
 }
 
+/// Strictly release an `active` `managed_turns` row created for a send attempt that was explicitly
+/// proven NOT delivered (`confirmed_not_sent`) during `defer_queue_batch_detailed` (P4 / FIX-04).
+///
+/// Refuses to delete any turn that is not `active`, already has a `closed_at`/`terminal_outcome`,
+/// has an explicit `replies` row, has a `deliveries` row in `delivered`/`unknown`, or has any
+/// saved auto-result.
+pub(crate) fn release_deferred_undelivered_turn_in_tx(
+    tx: &Transaction<'_>,
+    schema_version: i64,
+    ask_id: &str,
+) -> Result<bool, PatmatError> {
+    if schema_version < 2 {
+        return Ok(false);
+    }
+    let sql = if schema_version >= 4 {
+        "DELETE FROM managed_turns
+         WHERE ask_id = ?1
+           AND state = 'active'
+           AND closed_at IS NULL
+           AND terminal_outcome IS NULL
+           AND NOT EXISTS (SELECT 1 FROM replies WHERE ask_id = ?1)
+           AND NOT EXISTS (
+               SELECT 1 FROM deliveries
+               WHERE message_id = ?1 AND state IN ('delivered', 'unknown')
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM task_results_meta
+               WHERE ask_id = ?1 AND auto_result_saved_at IS NOT NULL
+           )"
+    } else {
+        "DELETE FROM managed_turns
+         WHERE ask_id = ?1
+           AND state = 'active'
+           AND closed_at IS NULL
+           AND terminal_outcome IS NULL
+           AND NOT EXISTS (SELECT 1 FROM replies WHERE ask_id = ?1)
+           AND NOT EXISTS (
+               SELECT 1 FROM deliveries
+               WHERE message_id = ?1 AND state IN ('delivered', 'unknown')
+           )"
+    };
+    let deleted = tx.execute(sql, params![ask_id]).map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!("release deferred undelivered managed_turn {ask_id}: {e}"),
+        )
+    })?;
+    Ok(deleted > 0)
+}
+
 /// Transition an `active` managed turn to `awaiting_reply` inside `record_ask_delivery_outcome`
 /// when delivery succeeded and the host already observed `ExecutionState::TurnEnded`.
 pub(crate) fn mark_turn_awaiting_reply_in_tx(
@@ -548,21 +598,30 @@ pub(crate) fn close_managed_turn_on_reply_in_tx(
                 .with_stage("state")
                 .with_request_id(ask_id));
             }
-            Some(ManagedTurnOutcome::Answered) if allow_auto_override => {
+            Some(
+                ManagedTurnOutcome::Answered
+                | ManagedTurnOutcome::Refused
+                | ManagedTurnOutcome::Clarification
+                | ManagedTurnOutcome::AutoFailed,
+            ) if allow_auto_override => {
                 // Turn was closed earlier by auto-result; valid explicit reply supersedes it
-                // without reopening, advancing turn numbering, or affecting any later turn (#43 AC3).
-                if reply_kind == ReplyKind::Refusal {
+                // without reopening, advancing turn numbering, or affecting any later turn (#43 AC3, P6).
+                let target_outcome = match reply_kind {
+                    ReplyKind::Answer => ManagedTurnOutcome::Answered,
+                    ReplyKind::Refusal => ManagedTurnOutcome::Refused,
+                };
+                if rec.terminal_outcome != Some(target_outcome) {
                     tx.execute(
-                        "UPDATE managed_turns SET terminal_outcome = 'refused', updated_at = ?1 WHERE ask_id = ?2",
-                        params![now_ms, ask_id],
+                        "UPDATE managed_turns SET terminal_outcome = ?1, updated_at = ?2 WHERE ask_id = ?3",
+                        params![target_outcome.as_str(), now_ms, ask_id],
                     )
                     .map_err(|e| {
                         store_err(
                             ErrorCode::StoreFailure,
-                            format!("update auto-closed managed_turn to refused {ask_id}: {e}"),
+                            format!("update auto-closed managed_turn to {} {ask_id}: {e}", target_outcome.as_str()),
                         )
                     })?;
-                    rec.terminal_outcome = Some(ManagedTurnOutcome::Refused);
+                    rec.terminal_outcome = Some(target_outcome);
                     rec.updated_at = now_ms;
                 }
                 return Ok(Some(rec));
@@ -633,7 +692,10 @@ fn sync_task_meta_on_turn_close_in_tx(
         ManagedTurnOutcome::Interrupted => "interrupted",
         ManagedTurnOutcome::Exited => "exited",
         ManagedTurnOutcome::Abandoned => "abandoned",
-        ManagedTurnOutcome::Answered | ManagedTurnOutcome::Refused => return Ok(()),
+        ManagedTurnOutcome::Answered
+        | ManagedTurnOutcome::Refused
+        | ManagedTurnOutcome::Clarification
+        | ManagedTurnOutcome::AutoFailed => return Ok(()),
     };
     let auto_kind = if outcome == ManagedTurnOutcome::Interrupted {
         Some("interrupted")
@@ -726,14 +788,102 @@ pub(crate) fn close_open_turns_for_child_in_tx(
     Ok(ask_ids)
 }
 
+/// Collect legacy `queued + active` `managed_turns` candidates BEFORE `recover_queue_on_startup_in_tx`
+/// normalizes `delivery_queue.claim_state` to `'confirmed_not_sent'` (P-A3.1).
+///
+/// Only selects rows provably never sent (either `claim_state = 'unclaimed'` with
+/// `claimed_at IS NULL`, or `claim_state = 'confirmed_not_sent'` including legacy v6 deferred rows
+/// whose `claimed_at` remained non-null; `deliveries.state = 'queued'`,
+/// `deliveries.started_at IS NULL`, `deliveries.finished_at IS NULL`,
+/// `deliveries.evidence_json IS NULL`, `asks.execution = 'unknown'`,
+/// `asks.execution_evidence_json IS NULL`, live child & spawn relation, zero replies, zero saved
+/// auto-results, and zero external control operations referencing the ask).
+pub(crate) fn collect_legacy_unsent_turn_candidates_in_tx(
+    tx: &Transaction<'_>,
+    schema_version: i64,
+) -> Result<Vec<String>, PatmatError> {
+    if schema_version < 3 {
+        return Ok(Vec::new());
+    }
+    let auto_result_clause = if schema_version >= 4 {
+        "AND NOT EXISTS (
+             SELECT 1 FROM task_results_meta trm
+             WHERE trm.ask_id = mt.ask_id AND trm.auto_result_saved_at IS NOT NULL
+         )"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT mt.ask_id
+         FROM managed_turns mt
+         JOIN delivery_queue dq
+           ON dq.message_id = mt.ask_id
+          AND dq.target_instance_id = mt.child_instance_id
+         JOIN deliveries d
+           ON d.message_id = mt.ask_id
+          AND d.target_instance_id = mt.child_instance_id
+         JOIN asks a
+           ON a.id = mt.ask_id
+         JOIN instances i
+           ON i.instance_id = mt.child_instance_id
+         JOIN spawn_relations sr
+           ON sr.child_instance_id = mt.child_instance_id
+          AND sr.parent_instance_id = mt.parent_instance_id
+         WHERE mt.state = 'active'
+           AND mt.closed_at IS NULL
+           AND mt.terminal_outcome IS NULL
+           AND dq.state = 'queued'
+           AND ((dq.claim_state = 'unclaimed' AND dq.claimed_at IS NULL) OR dq.claim_state = 'confirmed_not_sent')
+           AND dq.message_kind IN ('ask', 'send_message')
+           AND dq.origin_class IN ('parent', 'management')
+           AND d.state = 'queued'
+           AND d.started_at IS NULL
+           AND d.finished_at IS NULL
+           AND d.evidence_json IS NULL
+           AND a.execution = 'unknown'
+           AND a.execution_evidence_json IS NULL
+           AND i.ended_at IS NULL
+           AND sr.ended_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM replies r WHERE r.ask_id = mt.ask_id)
+           AND NOT EXISTS (
+               SELECT 1 FROM operations o
+               WHERE o.request_id = mt.ask_id
+                 AND o.method IN ('steer', 'stop', 'interrupt_agent', 'answer', 'answer_dialog')
+           )
+           {auto_result_clause}"
+    );
+    let mut stmt = tx.prepare(&sql).map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!("prepare legacy unsent managed_turns recovery query: {e}"),
+        )
+    })?;
+    let rows = stmt.query_map([], |row| row.get(0)).map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!("query legacy unsent managed_turns recovery candidates: {e}"),
+        )
+    })?;
+    rows.collect::<Result<Vec<String>, _>>().map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!("read legacy unsent managed_turns recovery candidates: {e}"),
+        )
+    })
+}
+
 /// Startup recovery for `managed_turns` (called inside `recover_interrupted_on_startup` after
-/// `deliveries` recovery on `schema_version >= 2`):
+/// `deliveries` and `delivery_queue` recovery on `schema_version >= 2`):
 /// - Deletes open unanswered turns whose delivery recovered to `failed` (never sent).
 /// - Archives open turns as `closed(exited)` when the child instance or spawn relation already ended.
-/// - Preserves open turns whose delivery is `unknown` (`sending -> unknown`) for live children so
-///   no duplicate turn can be opened and `--wait` can still observe late replies.
+/// - Releases provably unsent legacy `queued + active` turns captured before queue normalization
+///   so upgraded v6 queues can claim cleanly without deadlock (P-A3.1).
+/// - Preserves open turns whose delivery is `unknown`/`delivered`, `stopping`/`awaiting_reply`
+///   turns, turns with reply/auto-result/control evidence, and historical `abandoned` rows.
 pub(crate) fn recover_managed_turns_on_startup_in_tx(
     tx: &Transaction<'_>,
+    schema_version: i64,
+    pre_normalized_unsent_candidates: &[String],
     now_ms: i64,
 ) -> Result<(), PatmatError> {
     tx.execute(
@@ -766,6 +916,54 @@ pub(crate) fn recover_managed_turns_on_startup_in_tx(
             format!("recover ended-child managed_turns: {e}"),
         )
     })?;
+
+    if schema_version >= 3 && !pre_normalized_unsent_candidates.is_empty() {
+        for ask_id in pre_normalized_unsent_candidates {
+            // Re-verify post-queue-recovery that the item is STILL `queued` + `confirmed_not_sent`
+            // with `deliveries.state = 'queued'` and `started_at IS NULL` before releasing.
+            let still_provably_unsent: bool = tx
+                .query_row(
+                    "SELECT EXISTS(
+                         SELECT 1
+                         FROM managed_turns mt
+                         JOIN delivery_queue dq
+                           ON dq.message_id = mt.ask_id
+                          AND dq.target_instance_id = mt.child_instance_id
+                         JOIN deliveries d
+                           ON d.message_id = mt.ask_id
+                          AND d.target_instance_id = mt.child_instance_id
+                         JOIN instances i
+                           ON i.instance_id = mt.child_instance_id
+                         JOIN spawn_relations sr
+                           ON sr.child_instance_id = mt.child_instance_id
+                          AND sr.parent_instance_id = mt.parent_instance_id
+                         WHERE mt.ask_id = ?1
+                           AND mt.state = 'active'
+                           AND mt.closed_at IS NULL
+                           AND mt.terminal_outcome IS NULL
+                           AND dq.state = 'queued'
+                           AND dq.claim_state = 'confirmed_not_sent'
+                           AND dq.message_kind IN ('ask', 'send_message')
+                           AND dq.origin_class IN ('parent', 'management')
+                           AND d.state = 'queued'
+                           AND d.started_at IS NULL
+                           AND i.ended_at IS NULL
+                           AND sr.ended_at IS NULL
+                     )",
+                    params![ask_id],
+                    |row| row.get(0),
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("verify legacy unsent managed_turn {ask_id}: {e}"),
+                    )
+                })?;
+            if still_provably_unsent {
+                let _ = release_deferred_undelivered_turn_in_tx(tx, schema_version, ask_id)?;
+            }
+        }
+    }
 
     Ok(())
 }
@@ -2618,11 +2816,25 @@ impl Store {
 
     /// Atomically end an instance and archive any open `managed_turns` as `closed(exited)`.
     /// Returns the `ask_id`s of archived turns so callers can wake blocked waiters.
+    ///
+    /// Thin wrapper over [`Store::end_instance_and_archive_turns_detailed`].
     pub fn end_instance_and_archive_turns(
         &mut self,
         instance_id: &str,
         now_ms: i64,
     ) -> Result<Vec<String>, PatmatError> {
+        Ok(self
+            .end_instance_and_archive_turns_detailed(instance_id, now_ms)?
+            .ended_ask_ids)
+    }
+
+    /// Detailed variant returning [`crate::TerminatedQueueOutcome`] (including deduplicated
+    /// `notification_target_ids` to nudge post-commit).
+    pub fn end_instance_and_archive_turns_detailed(
+        &mut self,
+        instance_id: &str,
+        now_ms: i64,
+    ) -> Result<crate::TerminatedQueueOutcome, PatmatError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -2637,10 +2849,12 @@ impl Store {
             params![now_ms, instance_id],
         )
         .map_err(|e| store_err(ErrorCode::StoreFailure, format!("end_instance: {e}")))?;
-        let mut archived =
+        let mut outcome = crate::TerminatedQueueOutcome::default();
+        let archived =
             close_open_turns_for_child_in_tx(&tx, self.schema_version, instance_id, now_ms)?;
+        outcome.push_ended_ask_ids(archived);
         let answered_ms = crate::retention_days_to_ms(self.retention.answered_ask_days);
-        let mut ended_queued = crate::queue::terminate_queued_items_for_ended_target_in_tx(
+        let ended_queued = crate::queue::terminate_queued_items_for_ended_target_detailed_in_tx(
             &tx,
             self.schema_version,
             instance_id,
@@ -2648,22 +2862,20 @@ impl Store {
             answered_ms,
             now_ms,
         )?;
-        for id in ended_queued.drain(..) {
-            if !archived.contains(&id) {
-                archived.push(id);
-            }
-        }
+        outcome.merge(ended_queued);
         tx.commit().map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
                 format!("end_instance_and_archive_turns commit: {e}"),
             )
         })?;
-        Ok(archived)
+        Ok(outcome)
     }
 
     /// Atomically end a spawn relation + child instance + dismiss operation AND archive all open
     /// `managed_turns` for `child_instance_id` as `closed(exited)`, returning archived `ask_id`s.
+    ///
+    /// Thin wrapper over [`Store::end_spawn_relation_and_archive_turns_detailed`].
     pub fn end_spawn_relation_and_archive_turns(
         &mut self,
         child_instance_id: &str,
@@ -2671,6 +2883,25 @@ impl Store {
         outcome_json: &str,
         now_ms: i64,
     ) -> Result<Vec<String>, PatmatError> {
+        Ok(self
+            .end_spawn_relation_and_archive_turns_detailed(
+                child_instance_id,
+                dismiss_operation_id,
+                outcome_json,
+                now_ms,
+            )?
+            .ended_ask_ids)
+    }
+
+    /// Detailed variant returning [`crate::TerminatedQueueOutcome`] (including deduplicated
+    /// `notification_target_ids` to nudge post-commit).
+    pub fn end_spawn_relation_and_archive_turns_detailed(
+        &mut self,
+        child_instance_id: &str,
+        dismiss_operation_id: &str,
+        outcome_json: &str,
+        now_ms: i64,
+    ) -> Result<crate::TerminatedQueueOutcome, PatmatError> {
         patmat_core::error::validate_persisted_outcome_json(outcome_json)?;
         let tx = self
             .conn
@@ -2694,10 +2925,12 @@ impl Store {
         )
         .map_err(|e| store_err(ErrorCode::StoreFailure, format!("end child instance: {e}")))?;
 
-        let mut archived =
+        let mut outcome = crate::TerminatedQueueOutcome::default();
+        let archived =
             close_open_turns_for_child_in_tx(&tx, self.schema_version, child_instance_id, now_ms)?;
+        outcome.push_ended_ask_ids(archived);
         let answered_ms = crate::retention_days_to_ms(self.retention.answered_ask_days);
-        let mut ended_queued = crate::queue::terminate_queued_items_for_ended_target_in_tx(
+        let ended_queued = crate::queue::terminate_queued_items_for_ended_target_detailed_in_tx(
             &tx,
             self.schema_version,
             child_instance_id,
@@ -2705,11 +2938,7 @@ impl Store {
             answered_ms,
             now_ms,
         )?;
-        for id in ended_queued.drain(..) {
-            if !archived.contains(&id) {
-                archived.push(id);
-            }
-        }
+        outcome.merge(ended_queued);
 
         tx.execute(
             "UPDATE operations SET state = 'completed', outcome_json = ?1, updated_at = ?2 WHERE operation_id = ?3",
@@ -2728,7 +2957,7 @@ impl Store {
                 format!("end_spawn_relation_and_archive_turns commit: {e}"),
             )
         })?;
-        Ok(archived)
+        Ok(outcome)
     }
 
     /// Mark any live instances in `session_id` whose `pane_id` is not in `live_panes` as ended,
@@ -2742,13 +2971,27 @@ impl Store {
     /// confirmation happens via direct host `inspect`, `reconcile_instance_full`, `dismiss`, or
     /// manual reservation cleanup. Ordinary Main Agents preserve immediate Phase 1 behavior.
     ///
-    /// Returns `(ended_instance_count, archived_ask_ids)`.
+    /// Returns `(ended_instance_count, archived_ask_ids)`. Thin wrapper over
+    /// [`Store::mark_missing_instances_ended_and_archive_turns_detailed`].
     pub fn mark_missing_instances_ended_and_archive_turns(
         &mut self,
         session_id: &str,
         live_panes: &[&str],
         now_ms: i64,
     ) -> Result<(usize, Vec<String>), PatmatError> {
+        let (ended, outcome) = self.mark_missing_instances_ended_and_archive_turns_detailed(
+            session_id, live_panes, now_ms,
+        )?;
+        Ok((ended, outcome.ended_ask_ids))
+    }
+
+    /// Detailed variant returning `(ended_instance_count, TerminatedQueueOutcome)`.
+    pub fn mark_missing_instances_ended_and_archive_turns_detailed(
+        &mut self,
+        session_id: &str,
+        live_panes: &[&str],
+        now_ms: i64,
+    ) -> Result<(usize, crate::TerminatedQueueOutcome), PatmatError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -2789,7 +3032,7 @@ impl Store {
         };
 
         let mut ended = 0usize;
-        let mut archived_asks = Vec::new();
+        let mut outcome = crate::TerminatedQueueOutcome::default();
         for (instance_id, pane_id) in current_live {
             if !live_panes.iter().any(|&p| p == pane_id) {
                 tx.execute(
@@ -2797,34 +3040,31 @@ impl Store {
                     params![now_ms, instance_id],
                 )
                 .map_err(|e| store_err(ErrorCode::StoreFailure, format!("mark ended: {e}")))?;
-                let mut archived = close_open_turns_for_child_in_tx(
+                let archived = close_open_turns_for_child_in_tx(
                     &tx,
                     self.schema_version,
                     &instance_id,
                     now_ms,
                 )?;
-                archived_asks.append(&mut archived);
+                outcome.push_ended_ask_ids(archived);
                 let answered_ms = crate::retention_days_to_ms(self.retention.answered_ask_days);
-                let mut ended_queued = crate::queue::terminate_queued_items_for_ended_target_in_tx(
-                    &tx,
-                    self.schema_version,
-                    &instance_id,
-                    "target_gone",
-                    answered_ms,
-                    now_ms,
-                )?;
-                for id in ended_queued.drain(..) {
-                    if !archived_asks.contains(&id) {
-                        archived_asks.push(id);
-                    }
-                }
+                let ended_queued =
+                    crate::queue::terminate_queued_items_for_ended_target_detailed_in_tx(
+                        &tx,
+                        self.schema_version,
+                        &instance_id,
+                        "target_gone",
+                        answered_ms,
+                        now_ms,
+                    )?;
+                outcome.merge(ended_queued);
                 ended += 1;
             }
         }
 
         tx.commit()
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("commit end missing: {e}")))?;
-        Ok((ended, archived_asks))
+        Ok((ended, outcome))
     }
 }
 

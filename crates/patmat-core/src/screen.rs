@@ -755,6 +755,54 @@ pub(crate) const HOOK_PROMPT_PHRASES: &[&str] = &[
     "run this hook",
 ];
 
+/// Sensitive credential / secret / privilege-escalation phrases that MUST NEVER qualify for
+/// prompt-bounded restricted text answering (shared between `screen.rs` and `answer.rs`).
+pub(crate) const SENSITIVE_TEXT_PROMPT_PHRASES: &[&str] = &[
+    "password",
+    "passphrase",
+    "secret",
+    "token",
+    "credential",
+    "passcode",
+    "otp",
+    "verification code",
+    "2fa",
+    "mfa",
+    "private key",
+    "ssh key",
+    "api key",
+    "access key",
+    "secret key",
+    "client secret",
+    "sudo",
+    "密码",
+    "密钥",
+    "口令",
+    "验证码",
+];
+
+/// Normalize ASCII case, punctuation separators (`_`, `-`, `:`, `=`, `/`, `.`), consecutive
+/// whitespace, and terminal line wraps before checking [`SENSITIVE_TEXT_PROMPT_PHRASES`].
+pub(crate) fn has_sensitive_text_prompt(text: &str) -> bool {
+    let mut normalized = String::with_capacity(text.len());
+    let mut prev_space = true;
+    for ch in text.chars() {
+        if ch.is_whitespace() || matches!(ch, '_' | '-' | ':' | '=' | '/' | '.') {
+            if !prev_space {
+                normalized.push(' ');
+                prev_space = true;
+            }
+        } else {
+            normalized.push(ch.to_ascii_lowercase());
+            prev_space = false;
+        }
+    }
+    if normalized.ends_with(' ') {
+        normalized.pop();
+    }
+    contains_any(&normalized, SENSITIVE_TEXT_PROMPT_PHRASES)
+}
+
 /// True when `trimmed` is a standalone weak directory-trust modal title (e.g. `"Folder access"`,
 /// `"│ Folder access │"`, `"Folder access:"`), NOT embedded inside ordinary conversation prose.
 pub(crate) fn is_directory_trust_weak_title(trimmed: &str) -> bool {
@@ -1115,6 +1163,44 @@ fn detect_blocking_prompt(window: &[ParsedLine]) -> ScreenPromptKind {
         .filter(|line| is_numbered_choice_line(line))
         .count();
     if numbered_choices >= 2 && (has_nav_hint || has_menu_cursor_line(&relevant)) {
+        return ScreenPromptKind::Choice;
+    }
+
+    // 7. Explicit non-security prompt-bounded single-line text modal (Phase 3 Spec #78).
+    //    Requires BOTH an explicit text-input prompt cue AND an explicit modal submit/cancel hint,
+    //    must NOT be a framed idle coding-agent chat composer, and must NEVER match credential/
+    //    secret/security prompts.
+    let has_text_submit_hint = contains_any(
+        &combined,
+        &[
+            "enter to submit",
+            "press enter to submit",
+            "enter to confirm",
+            "esc to cancel",
+            "esc back",
+        ],
+    );
+    let has_text_prompt_cue = contains_any(
+        &combined,
+        &[
+            "type your response",
+            "type your answer",
+            "enter your answer",
+            "enter response",
+            "provide feedback",
+            "tell claude what to do instead",
+            "enter value",
+            "[text input]",
+            "(single-line text)",
+        ],
+    );
+    if has_text_submit_hint
+        && has_text_prompt_cue
+        && framed_idle_chat_input_top_idx(window).is_none()
+    {
+        if has_sensitive_text_prompt(&combined) {
+            return ScreenPromptKind::Login;
+        }
         return ScreenPromptKind::Choice;
     }
 
@@ -2159,5 +2245,84 @@ mod tests {
         assert!(r_wrap.marker_on_screen);
         assert!(r_wrap.marker_submitted);
         assert!(!r_wrap.marker_only_in_draft);
+    }
+
+    #[test]
+    fn s_sm1_sensitive_text_prompt_phrases_unified_and_preserve_structured_approvals() {
+        // 0. Direct shared helper normalization checks (ASCII case, newlines, consecutive spaces).
+        for hit in [
+            "sudo",
+            "SUDO",
+            "API KEY",
+            "api\nkey",
+            "api   \t\n  key",
+            "private key",
+            "PRIVATE\nKEY",
+            "password",
+            "OTP",
+            "API_KEY",
+            "api-key",
+            "AWS_ACCESS_KEY_ID",
+            "secret:key",
+            "client_secret=1",
+            "ssh.key/path",
+            "请输入密码：",
+            "请输入访问密钥",
+            "输入口令",
+            "短信验证码:",
+        ] {
+            assert!(
+                has_sensitive_text_prompt(hit),
+                "has_sensitive_text_prompt must match {hit:?}"
+            );
+        }
+        assert!(!has_sensitive_text_prompt(
+            "Provide feedback for the next step"
+        ));
+
+        // 1. Sensitive text-input prompts (including `sudo`, `API KEY`, wrapped `api\nkey`,
+        //    `private key`, `password`, `OTP`) MUST classify as human-only Login, NEVER Choice
+        //    and NEVER safe_to_submit.
+        for sensitive in [
+            "Provide feedback for sudo escalation:\n> \nEnter to submit · Esc to cancel\n",
+            "Provide feedback with API KEY:\n> \nEnter to submit · Esc to cancel\n",
+            "Provide feedback with api\nkey:\n> \nEnter to submit · Esc to cancel\n",
+            "Provide feedback with private key:\n> \nEnter to submit · Esc to cancel\n",
+            "Provide feedback password:\n> \nEnter to submit · Esc to cancel\n",
+            "Provide feedback OTP:\n> \nEnter to submit · Esc to cancel\n",
+            "Provide feedback with OPENAI_API_KEY:\n> \nEnter to submit · Esc to cancel\n",
+            "Provide feedback with client-secret:\n> \nEnter to submit · Esc to cancel\n",
+            "Provide feedback 请输入密码：\n> \nEnter to submit · Esc to cancel\n",
+            "Enter value 请输入一次性验证码：\n> \nEnter to submit · Esc to cancel\n",
+        ] {
+            let a = assess_screen(sensitive);
+            assert_eq!(
+                a.prompt_kind,
+                ScreenPromptKind::Login,
+                "sensitive text prompt MUST classify as Login: {sensitive:?}"
+            );
+            assert!(!a.safe_to_submit());
+        }
+
+        // 2. Ordinary non-security text feedback modal still classifies as Choice.
+        let normal_feedback =
+            "Provide feedback for the next step:\n> \nEnter to submit · Esc to cancel\n";
+        let a_fb = assess_screen(normal_feedback);
+        assert_eq!(a_fb.prompt_kind, ScreenPromptKind::Choice);
+
+        // 3. Ordinary structured command approval boxes containing `sudo`, `api key`, or `token`
+        //    MUST NOT be misclassified or suppressed (still Approval!).
+        for approval in [
+            "Do you want to run `sudo cargo test`?\n› 1. Allow once\n  2. Deny\n",
+            "Do you want to run `deploy --env=staging --token=ALPHA`?\n› 1. Allow once\n  2. Deny\n",
+            "Do you want to run `curl -H 'api key header'`?\n› 1. Allow once\n  2. Deny\n",
+        ] {
+            let a_app = assess_screen(approval);
+            assert_eq!(
+                a_app.prompt_kind,
+                ScreenPromptKind::Approval,
+                "structured approval box must remain Approval: {approval:?}"
+            );
+        }
     }
 }

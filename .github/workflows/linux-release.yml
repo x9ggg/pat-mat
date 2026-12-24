@@ -32,6 +32,7 @@ jobs:
       - name: Lint shell scripts and JSON
         run: |
           for script in scripts/patmat install.sh \
+            scripts/check-version-consistency.sh \
             scripts/package-macos-arm64.sh \
             scripts/package-linux-release.sh \
             scripts/ci-linux-release-smoke.sh \
@@ -42,6 +43,7 @@ jobs:
           jq empty mods/patmat/mod.json
           shellcheck -x -S warning \
             scripts/patmat install.sh \
+            scripts/check-version-consistency.sh \
             scripts/package-macos-arm64.sh \
             scripts/package-linux-release.sh \
             scripts/ci-linux-release-smoke.sh \
@@ -100,6 +102,7 @@ jobs:
       - name: Lint shell scripts and JSON
         run: |
           for script in scripts/patmat install.sh \
+            scripts/check-version-consistency.sh \
             scripts/package-macos-arm64.sh \
             scripts/package-linux-release.sh \
             scripts/ci-linux-release-smoke.sh \
@@ -110,6 +113,7 @@ jobs:
           jq empty mods/patmat/mod.json
           shellcheck -x -S warning \
             scripts/patmat install.sh \
+            scripts/check-version-consistency.sh \
             scripts/package-macos-arm64.sh \
             scripts/package-linux-release.sh \
             scripts/ci-linux-release-smoke.sh \

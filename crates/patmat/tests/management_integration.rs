@@ -329,6 +329,33 @@ case "${1:-}" in
         ;;
     esac
     ;;
+  pane)
+    sub=${2:-}; shift 2
+    case "$sub" in
+      process-info)
+        pane=""
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --pane) pane=$2; shift 2 ;;
+            *) pane=$1; shift ;;
+          esac
+        done
+        if [ -n "$pane" ] && [ -f "$state/pane_process_info_hook.sh" ]; then
+          hook_tmp="$state/pane_process_info_hook.sh"
+          /bin/sh "$hook_tmp" "$pane" || true
+          rm -f "$hook_tmp"
+        fi
+        sock_base=$(basename "$sock")
+        if [ -n "$pane" ] && [ -f "$state/pane_process_info_${sock_base}_${pane}.json" ]; then
+          cat "$state/pane_process_info_${sock_base}_${pane}.json"
+        elif [ -n "$pane" ] && [ -f "$state/pane_process_info_${pane}.json" ]; then
+          cat "$state/pane_process_info_${pane}.json"
+        else
+          printf '{"result":{"process_info":{"pane_id":"%s"}}}\n' "$pane"
+        fi
+        ;;
+    esac
+    ;;
 esac
 "#;
         write_exec(&self.bin_dir.join("herdr"), script);
@@ -4414,9 +4441,17 @@ impl PtyPair {
         }
 
         let tty_name = unsafe {
-            let ptr = libc::ttyname(slave);
-            assert!(!ptr.is_null(), "ttyname(slave) returned null");
-            std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned()
+            let mut buf = [0 as libc::c_char; 512];
+            let rc = libc::ttyname_r(slave, buf.as_mut_ptr(), buf.len());
+            assert_eq!(
+                rc,
+                0,
+                "ttyname_r(slave) failed with errno {rc} ({})",
+                std::io::Error::from_raw_os_error(rc)
+            );
+            std::ffi::CStr::from_ptr(buf.as_ptr())
+                .to_string_lossy()
+                .into_owned()
         };
 
         PtyPair {
@@ -4691,7 +4726,7 @@ fn phase3_issue35_ac1_cross_session_discovery_reconnect_outage_and_peer_isolatio
                         },
                         {
                             "pane_id": "w1:p4", "name": "worker", "agent": "codex",
-                            "agent_status": "working", "cwd": "/tmp/alpha-worker", "tab_id": "t4",
+                            "agent_status": "idle", "cwd": "/tmp/alpha-worker", "tab_id": "t4",
                             "state_change_seq": 1, "agent_session": { "value": "alpha-worker-1" },
                             "tokens": { "name": "worker", "short": "子工", "role": "Sub Worker", "doing": "indexing" }
                         }
@@ -5050,7 +5085,7 @@ fn phase3_issue35_ac1_cross_session_discovery_reconnect_outage_and_peer_isolatio
                         },
                         {
                             "pane_id": "w1:p4", "name": "worker", "agent": "codex",
-                            "agent_status": "working", "cwd": "/tmp/alpha-worker", "tab_id": "t4",
+                            "agent_status": "idle", "cwd": "/tmp/alpha-worker", "tab_id": "t4",
                             "state_change_seq": 1, "agent_session": { "value": "alpha-worker-1" },
                             "tokens": { "name": "worker", "short": "子工", "role": "Sub Worker", "doing": "indexing" }
                         }
@@ -6214,6 +6249,14 @@ fn phase3_issue35_ac3_cli_session_binding_clock_polling_and_non_inheritance() {
         db_agent["instance_id"].as_str().unwrap(),
         2_500_000,
     );
+    // Provide a realistic distinct live shell PID for `w1:p2` (matching real `herdr 0.9.5`
+    // `pane process-info`) so subsequent tests on unrelated `shell_hc_sub` don't hit fail-closed
+    // unverified-herdr-child protection while `w1:p2` remains active.
+    fs::write(
+        sb.mock_state.join("pane_process_info_w1:p2.json"),
+        r#"{"result":{"process_info":{"pane_id":"w1:p2","shell_pid":99992}}}"#,
+    )
+    .unwrap();
 
     let (rc_sub, out_sub, _) = shell_c.run_sh(&format!(
         "HERDR_ENV=1 HERDR_PANE_ID=w1:p2 HERDR_SOCKET_PATH='{}' \"$PATMAT_BIN\" manage session start --json",
@@ -8793,5 +8836,2548 @@ fn fix12_4_management_initiator_attribution_matches_conversation_across_reconnec
     }
 
     mcp2.close_and_wait();
+    sb.stop_daemon();
+}
+
+#[test]
+fn phase3_review_b1_p1_legacy_get_result_scope_and_p2_p9_m3_session_discovery_regressions() {
+    use patmat_store::Store;
+
+    // ---- Part A: M3 startup discovery scan reconciles live agents before any CLI call ----
+    {
+        let sb_m3 = Sandbox::new();
+        sb_m3.install_mock_herdr();
+        sb_m3.install_mock_hc();
+        let _ = sb_m3.seed_multi_session_roster();
+        fs::write(
+            sb_m3.state_dir.join("test_discovery_config.json"),
+            r#"{"initial_scan":true,"poll_ms":10000,"hc_events":false}"#,
+        )
+        .unwrap();
+        let st = sb_m3.run_no_stdin(&["daemon", "start", "--json"], &[]);
+        assert!(
+            st.status.success(),
+            "M3 daemon start failed: {}",
+            String::from_utf8_lossy(&st.stderr)
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut reconciled = 0i64;
+        while Instant::now() < deadline {
+            if let Ok(store) = Store::open_readonly(&sb_m3.state_dir) {
+                reconciled = store
+                    .connection()
+                    .query_row("SELECT COUNT(*) FROM instances", [], |r| r.get(0))
+                    .unwrap_or(0);
+                if reconciled >= 2 {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            reconciled >= 2,
+            "M3 startup discovery scan must reconcile live agents on startup without CLI calls (got {reconciled})"
+        );
+        sb_m3.stop_daemon();
+    }
+
+    // ---- Part B: P1 legacy_basic get_result(id=...) authorization + P9 fresh Main Agent + P2 env-stripped herdr subagent ----
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    let (sock_a, _sock_b) = sb.seed_multi_session_roster();
+    sb.set_auth_policy(json!({ "mode": "approve" }));
+
+    let claude_app = sb.create_mock_app("Claude", "com.anthropic.claudefordesktop", "Q6L2SF6YDW");
+    let deepseek_app = sb.create_mock_app("DeepSeek Harness", "com.deepseek.dsh", "NAN929V4UM");
+    sb.set_origin_policy(json!({
+        "allow_mock_bundles": true,
+        "allowed_clients": ["claude-desktop", "deepseek-desktop"]
+    }));
+
+    // P9: Fresh herdr Main Agent (w1:p1) has NEVER called `who` or `card` yet -> DB has 0 instances!
+    {
+        let pty_main = PtyPair::open();
+        let mut shell_main = pty_main.spawn_shell(&sb, &[]);
+        let main_pid = shell_main.pid();
+        fs::write(
+            sb.mock_state.join("pane_process_info_w1:p1.json"),
+            serde_json::to_string(&json!({
+                "result": { "process_info": { "pane_id": "w1:p1", "shell_pid": main_pid } }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let cmd_p9 = format!(
+            "HERDR_ENV=1 HERDR_PANE_ID=w1:p1 HERDR_SOCKET_PATH='{sock_a}' \"$PATMAT_BIN\" manage session start --json",
+        );
+        let (rc_p9, out_p9, err_p9) = shell_main.run_sh(&cmd_p9);
+        assert_eq!(
+            rc_p9, 0,
+            "P9: fresh live herdr Main Agent must open CLI management session without prior who/card: stdout={out_p9} stderr={err_p9}"
+        );
+        let _ = shell_main.run_sh(&format!(
+            "HERDR_ENV=1 HERDR_PANE_ID=w1:p1 HERDR_SOCKET_PATH='{sock_a}' \"$PATMAT_BIN\" manage session stop --json",
+        ));
+        shell_main.exit_and_wait();
+    }
+
+    // Pair both desktop clients at `legacy_basic` scope.
+    let pair_c = sb.run_no_stdin(
+        &[
+            "manage",
+            "pair",
+            "claude-desktop",
+            "--app",
+            claude_app.to_str().unwrap(),
+            "--json",
+        ],
+        &[],
+    );
+    assert!(
+        pair_c.status.success(),
+        "pair claude failed: {}",
+        String::from_utf8_lossy(&pair_c.stderr)
+    );
+    let pair_d = sb.run_no_stdin(
+        &[
+            "manage",
+            "pair",
+            "deepseek-desktop",
+            "--app",
+            deepseek_app.to_str().unwrap(),
+            "--json",
+        ],
+        &[],
+    );
+    assert!(
+        pair_d.status.success(),
+        "pair deepseek failed: {}",
+        String::from_utf8_lossy(&pair_d.stderr)
+    );
+
+    let mcp_init = |h: &mut McpHandle| {
+        h.send(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
+        let _ = h.recv();
+    };
+    let mcp_call = |h: &mut McpHandle, id: u64, name: &str, args: Value| -> Value {
+        h.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        }));
+        h.recv()
+    };
+
+    let mut claude_mcp = sb.spawn_mcp(&["mcp", "--manage", "--client", "claude-desktop"], &[]);
+    mcp_init(&mut claude_mcp);
+    let mut ds_mcp = sb.spawn_mcp(&["mcp", "--manage", "--client", "deepseek-desktop"], &[]);
+    mcp_init(&mut ds_mcp);
+
+    // 1. Own legacy ask by `claude-desktop` -> allowed!
+    let c_ask = mcp_call(
+        &mut claude_mcp,
+        10,
+        "ask_agent",
+        json!({"to": "herdr/alpha/db@w1:p2", "subject": "claude own", "body": "own legacy ask"}),
+    );
+    assert_eq!(
+        c_ask["result"]["isError"], false,
+        "claude ask failed: {c_ask}"
+    );
+    let ask_claude = c_ask["result"]["structuredContent"]["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Other client ask by `deepseek-desktop`
+    let d_ask = mcp_call(
+        &mut ds_mcp,
+        11,
+        "ask_agent",
+        json!({"to": "herdr/alpha/db@w1:p2", "subject": "ds own", "body": "ds legacy ask"}),
+    );
+    assert_eq!(d_ask["result"]["isError"], false, "ds ask failed: {d_ask}");
+    let ask_ds = d_ask["result"]["structuredContent"]["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 3. Peer ask from `w1:p1` -> `w1:p2`
+    let peer_ask_out = sb.run_with_stdin(
+        &["ask", "db@w1:p2", "-s", "peer task", "--json"],
+        &[
+            ("HERDR_ENV", "1"),
+            ("HERDR_PANE_ID", "w1:p1"),
+            ("HERDR_SOCKET_PATH", sock_a.as_str()),
+        ],
+        "peer work body",
+    );
+    assert!(peer_ask_out.status.success());
+    let ask_peer = serde_json::from_slice::<Value>(&peer_ask_out.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 4. Phase-3 `send_message` from management CLI
+    let cli_send_out = sb.run_with_stdin(
+        &[
+            "manage",
+            "send",
+            "herdr/alpha/db@w1:p2",
+            "-s",
+            "phase3 send",
+            "--json",
+        ],
+        &[],
+        "phase3 send body",
+    );
+    assert!(cli_send_out.status.success());
+    let send_cli_id = serde_json::from_slice::<Value>(&cli_send_out.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // P1: `claude-desktop` (`legacy_basic`) CAN read its own ask via `id`,
+    //     and MUST BE DENIED (`not_authorized`) on `ask_ds`, `ask_peer`, `send_cli_id`!
+    let own_res = mcp_call(&mut claude_mcp, 12, "get_result", json!({"id": ask_claude}));
+    assert_eq!(own_res["result"]["isError"], false);
+
+    for (req_id, forbidden_id, label) in [
+        (13, &ask_ds, "other desktop client ask"),
+        (14, &ask_peer, "peer ask"),
+        (15, &send_cli_id, "phase3 send_message"),
+    ] {
+        let denied = mcp_call(
+            &mut claude_mcp,
+            req_id,
+            "get_result",
+            json!({"id": forbidden_id}),
+        );
+        assert_eq!(
+            denied["result"]["isError"], true,
+            "P1: legacy_basic get_result(id=...) must reject {label}: {denied}"
+        );
+        assert_eq!(
+            denied["result"]["structuredContent"]["error"]["code"], "not_authorized",
+            "P1: expected not_authorized for {label}: {denied}"
+        );
+    }
+
+    // Verify zero side effects on `initiator_pulled_at` for rejected reads!
+    {
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
+        for id in [&ask_ds, &ask_peer, &send_cli_id] {
+            let pulled = store
+                .get_ask_record(id)
+                .unwrap()
+                .and_then(|r| r.task_meta)
+                .and_then(|m| m.initiator_pulled_at);
+            assert!(
+                pulled.is_none(),
+                "P1: unauthorized legacy get_result must not mutate initiator_pulled_at for {id}"
+            );
+        }
+    }
+
+    // Upgrade `claude-desktop` to `full` -> now allowed to read Phase-3 & cross-client tasks!
+    let upg = sb.run_no_stdin(&["manage", "upgrade", "claude-desktop", "--json"], &[]);
+    assert!(upg.status.success());
+    claude_mcp.close_and_wait();
+    let mut claude_full = sb.spawn_mcp(&["mcp", "--manage", "--client", "claude-desktop"], &[]);
+    mcp_init(&mut claude_full);
+    let after_upg = mcp_call(
+        &mut claude_full,
+        16,
+        "get_result",
+        json!({"id": send_cli_id}),
+    );
+    assert_eq!(
+        after_upg["result"]["isError"], false,
+        "after upgrade to full, get_result(id=...) on send_message must succeed: {after_upg}"
+    );
+    claude_full.close_and_wait();
+    ds_mcp.close_and_wait();
+
+    // P2: Env-stripped `herdr` sub-agent (non-PID incarnation `kind="id"`) MUST be blocked via
+    //     `herdr pane process-info` ancestry matching!
+    {
+        let pty_sub = PtyPair::open();
+        let mut shell_sub = pty_sub.spawn_shell(&sb, &[]);
+        let sub_pid = shell_sub.pid();
+
+        // Bind `w1:p2` as a sub-agent of `w1:p1` in SQLite (preserving `incarnation_kind = "id"`!)
+        {
+            let store = Store::open(&sb.state_dir, 3_000_000).unwrap();
+            let (sess_id, p1_id): (String, String) = store
+                .connection()
+                .query_row(
+                    "SELECT session_id, instance_id FROM instances WHERE pane_id = 'w1:p1' LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            let p2_id: String = store
+                .connection()
+                .query_row(
+                    "SELECT instance_id FROM instances WHERE pane_id = 'w1:p2' LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            drop(store);
+            seed_spawn_relation_in_store(&sb.state_dir, &sess_id, &p1_id, &p2_id, 3_000_000);
+        }
+        // Advertise `shell_sub`'s PID inside `herdr pane process-info --pane w1:p2`!
+        fs::write(
+            sb.mock_state.join("pane_process_info_w1:p2.json"),
+            serde_json::to_string(&json!({
+                "result": {
+                    "process_info": {
+                        "pane_id": "w1:p2",
+                        "shell_pid": sub_pid,
+                        "foreground_process_group_id": sub_pid,
+                        "foreground_processes": [{ "pid": sub_pid, "command": "sh" }]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let (rc_sub, out_sub, _) = shell_sub.run_sh(
+            "unset HERDR_ENV HERDR_PANE_ID HERDR_SOCKET_PATH; \"$PATMAT_BIN\" manage session start --json",
+        );
+        assert_ne!(
+            rc_sub, 0,
+            "P2: env-stripped herdr sub-agent MUST NOT start CLI management session: {out_sub}"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&out_sub).unwrap()["error"]["code"],
+            "not_authorized",
+            "P2: expected not_authorized for env-stripped herdr sub-agent: {out_sub}"
+        );
+        shell_sub.exit_and_wait();
+    }
+
+    sb.stop_daemon();
+}
+
+#[test]
+fn p2_empty_herdr_process_info_cannot_authorize_stripped_child() {
+    use patmat_store::Store;
+
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    let _ = sb.seed_multi_session_roster();
+    sb.set_auth_policy(json!({ "mode": "approve" }));
+
+    // Reconcile roster so `w1:p1` and `w1:p2` exist in SQLite (`incarnation_kind = "id"`).
+    assert!(
+        sb.run_no_stdin(&["manage", "who", "--json"], &[])
+            .status
+            .success()
+    );
+    {
+        let store = Store::open(&sb.state_dir, 3_100_000).unwrap();
+        let (sess_id, p1_id): (String, String) = store
+            .connection()
+            .query_row(
+                "SELECT session_id, instance_id FROM instances WHERE pane_id = 'w1:p1' LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let p2_id: String = store
+            .connection()
+            .query_row(
+                "SELECT instance_id FROM instances WHERE pane_id = 'w1:p2' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        drop(store);
+        seed_spawn_relation_in_store(&sb.state_dir, &sess_id, &p1_id, &p2_id, 3_100_000);
+    }
+
+    let pty = PtyPair::open();
+    let mut shell = pty.spawn_shell(&sb, &[]);
+
+    for (label, payload) in [
+        (
+            "empty process_info",
+            json!({ "result": { "process_info": {} } }),
+        ),
+        (
+            "empty foreground_processes",
+            json!({ "result": { "process_info": { "pane_id": "w1:p2", "foreground_processes": [] } } }),
+        ),
+        (
+            "invalid pids only",
+            json!({ "result": { "process_info": { "pane_id": "w1:p2", "shell_pid": 0, "foreground_process_group_id": 1, "foreground_processes": [{ "pid": -7 }, { "pid": 2147483648_i64 }] } } }),
+        ),
+    ] {
+        fs::write(
+            sb.mock_state.join("pane_process_info_w1:p2.json"),
+            serde_json::to_string(&payload).unwrap(),
+        )
+        .unwrap();
+
+        let (rc, out, _) = shell.run_sh(
+            "unset HERDR_ENV HERDR_PANE_ID HERDR_SOCKET_PATH; \"$PATMAT_BIN\" manage session start --json",
+        );
+        assert_ne!(
+            rc, 0,
+            "P-C3: stripped caller must be rejected when herdr process_info is {label}: {out}"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&out).unwrap()["error"]["code"],
+            "auth_denied",
+            "P-C3: expected auth_denied for {label}: {out}"
+        );
+
+        let (rc_st, out_st, _) = shell.run_sh(
+            "unset HERDR_ENV HERDR_PANE_ID HERDR_SOCKET_PATH; \"$PATMAT_BIN\" manage session status --json",
+        );
+        assert_eq!(rc_st, 0);
+        let st_doc: Value = serde_json::from_str(&out_st).unwrap();
+        assert_eq!(
+            st_doc["data"]["active"], false,
+            "no session may be created for {label}"
+        );
+    }
+
+    shell.exit_and_wait();
+    sb.stop_daemon();
+}
+
+#[test]
+fn p2_unbound_spawn_reservation_rejects_ambiguous_session() {
+    use patmat_store::Store;
+
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    let _ = sb.seed_multi_session_roster();
+    sb.set_auth_policy(json!({ "mode": "approve" }));
+
+    assert!(
+        sb.run_no_stdin(&["manage", "who", "--json"], &[])
+            .status
+            .success()
+    );
+    {
+        let store = Store::open(&sb.state_dir, 3_200_000).unwrap();
+        let (sess_id, p1_id): (String, String) = store
+            .connection()
+            .query_row(
+                "SELECT session_id, instance_id FROM instances WHERE pane_id = 'w1:p1' LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "INSERT INTO operations(operation_id, principal_id, method, args_sha256, state, request_id, outcome_json, created_at, updated_at) \
+                 VALUES('op_unb_res_1', ?1, 'spawn', '00', 'pending', NULL, NULL, 3200000, 3200000)",
+                [p1_id.as_str()],
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "INSERT INTO spawn_reservations(reservation_id, operation_id, parent_instance_id, session_id, child_instance_id, pane_id, kind, worktree_root, is_write_task, state, created_at, updated_at, released_at) \
+                 VALUES('res_unb_1', 'op_unb_res_1', ?1, ?2, NULL, NULL, 'codex', NULL, 0, 'reserving', 3200000, 3200000, NULL)",
+                (p1_id.as_str(), sess_id.as_str()),
+            )
+            .unwrap();
+    }
+
+    let pty = PtyPair::open();
+    let mut shell = pty.spawn_shell(&sb, &[]);
+    let (rc, out, _) = shell.run_sh(
+        "unset HERDR_ENV HERDR_PANE_ID HERDR_SOCKET_PATH; \"$PATMAT_BIN\" manage session start --json",
+    );
+    assert_ne!(
+        rc, 0,
+        "P-C3: unbound spawn_reservation (pane_id IS NULL, child_instance_id IS NULL) must fail closed: {out}"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["error"]["code"],
+        "auth_denied",
+        "P-C3: expected auth_denied for unbound reservation: {out}"
+    );
+
+    // Release the reservation -> session start succeeds again!
+    let (sess_id_for_race, p1_id_for_race, p2_id_for_race) = {
+        let store = Store::open(&sb.state_dir, 3_200_100).unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE spawn_reservations SET state = 'released', released_at = 3200100 WHERE reservation_id = 'res_unb_1'",
+                [],
+            )
+            .unwrap();
+        let (sess_id, p1_id): (String, String) = store
+            .connection()
+            .query_row(
+                "SELECT session_id, instance_id FROM instances WHERE pane_id = 'w1:p1' LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let p2_id: String = store
+            .connection()
+            .query_row(
+                "SELECT instance_id FROM instances WHERE pane_id = 'w1:p2' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (sess_id, p1_id, p2_id)
+    };
+    let (rc_ok, out_ok, err_ok) = shell.run_sh(
+        "unset HERDR_ENV HERDR_PANE_ID HERDR_SOCKET_PATH; \"$PATMAT_BIN\" manage session start --json",
+    );
+    assert_eq!(
+        rc_ok, 0,
+        "after reservation release, unrelated session start must succeed: {out_ok} {err_ok}"
+    );
+    let _ = shell.run_sh(
+        "unset HERDR_ENV HERDR_PANE_ID HERDR_SOCKET_PATH; \"$PATMAT_BIN\" manage session stop --json",
+    );
+
+    // TOCTOU race check: seed a verified sub-agent `w1:p2` (unrelated PID 99992), and inject a
+    // brand new unbound `spawn_reservation` DURING the `pane process-info` host probe! Post-probe
+    // re-verification MUST catch the new reservation and fail closed.
+    seed_spawn_relation_in_store(
+        &sb.state_dir,
+        &sess_id_for_race,
+        &p1_id_for_race,
+        &p2_id_for_race,
+        3_200_200,
+    );
+    fs::write(
+        sb.mock_state.join("pane_process_info_w1:p2.json"),
+        r#"{"result":{"process_info":{"pane_id":"w1:p2","shell_pid":99992}}}"#,
+    )
+    .unwrap();
+    let db_path = sb.state_dir.join("state.sqlite3");
+    let hook_sql = format!(
+        "#!/bin/sh\nsqlite3 '{}' \"INSERT INTO operations(operation_id, principal_id, method, args_sha256, state, request_id, outcome_json, created_at, updated_at) VALUES('op_race_res_2', '{}', 'spawn', '00', 'pending', NULL, NULL, 3200250, 3200250); INSERT INTO spawn_reservations(reservation_id, operation_id, parent_instance_id, session_id, child_instance_id, pane_id, kind, worktree_root, is_write_task, state, created_at, updated_at, released_at) VALUES('res_race_2', 'op_race_res_2', '{}', '{}', NULL, NULL, 'codex', NULL, 0, 'reserving', 3200250, 3200250, NULL);\"\n",
+        db_path.display(),
+        p1_id_for_race,
+        p1_id_for_race,
+        sess_id_for_race
+    );
+    fs::write(sb.mock_state.join("pane_process_info_hook.sh"), hook_sql).unwrap();
+
+    let (rc_race, out_race, _) = shell.run_sh(
+        "unset HERDR_ENV HERDR_PANE_ID HERDR_SOCKET_PATH; \"$PATMAT_BIN\" manage session start --json",
+    );
+    assert_ne!(
+        rc_race, 0,
+        "P-C3: reservation inserted after round-1 SQLite scan during host probe must fail closed: {out_race}"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&out_race).unwrap()["error"]["code"],
+        "auth_denied",
+        "P-C3: expected auth_denied on post-probe reservation race: {out_race}"
+    );
+
+    shell.exit_and_wait();
+    sb.stop_daemon();
+}
+
+#[test]
+fn p2_hc_probe_and_inspect_failure_fail_closed() {
+    use patmat_store::Store;
+
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    let _ = sb.seed_multi_session_roster();
+    sb.set_auth_policy(json!({ "mode": "approve" }));
+
+    assert!(
+        sb.run_no_stdin(&["manage", "who", "--json"], &[])
+            .status
+            .success()
+    );
+
+    // Seed an `hc` sub-agent whose stored incarnation has NO PID (`kind = "id"`) so daemon MUST
+    // rely on live `hc` probe / inspect.
+    let (hc_sess_id, hc_child_id) = {
+        let mut store = Store::open(&sb.state_dir, 3_300_000).unwrap();
+        let hc_sess = store
+            .upsert_workspace_session(
+                patmat_core::identity::HostKind::Hc,
+                "app",
+                "default",
+                "hc-gen-pc3",
+                3_300_000,
+                || [0xc3; 16],
+            )
+            .unwrap();
+        let hc_parent = store
+            .reconcile_instance(
+                &hc_sess.session_id,
+                "t1",
+                "claude",
+                &patmat_core::identity::Incarnation {
+                    kind: "id".into(),
+                    value: "hc-parent-pc3".into(),
+                    source: "hc:terminal_id".into(),
+                },
+                Some("ops"),
+                3_300_000,
+                || [0xc4; 16],
+            )
+            .unwrap();
+        let hc_child = store
+            .reconcile_instance(
+                &hc_sess.session_id,
+                "t_sub_pc3",
+                "codex",
+                &patmat_core::identity::Incarnation {
+                    kind: "id".into(),
+                    value: "hc-child-pc3".into(),
+                    source: "hc:terminal_id".into(),
+                },
+                Some("hc-sub"),
+                3_300_000,
+                || [0xc5; 16],
+            )
+            .unwrap();
+        drop(store);
+        seed_spawn_relation_in_store(
+            &sb.state_dir,
+            &hc_sess.session_id,
+            &hc_parent.instance_id,
+            &hc_child.instance_id,
+            3_300_000,
+        );
+        (hc_sess.session_id, hc_child.instance_id)
+    };
+    let _ = (hc_sess_id, hc_child_id);
+
+    let pty = PtyPair::open();
+    let mut shell = pty.spawn_shell(&sb, &[]);
+    let shell_pid = shell.pid();
+
+    // 1. Both `hc` probe and `inspect` fail (`hc_down` set) -> MUST fail closed (`auth_denied`)!
+    fs::write(sb.mock_state.join("hc_down"), "1").unwrap();
+    let (rc_down, out_down, _) = shell.run_sh(
+        "unset HC_TERMINAL_ID HC_TERMINAL_SOCKET HC_SCOPE HERDR_ENV HERDR_PANE_ID; \"$PATMAT_BIN\" manage session start --json",
+    );
+    assert_ne!(
+        rc_down, 0,
+        "P-C3: hc probe+inspect failure must fail closed: {out_down}"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&out_down).unwrap()["error"]["code"],
+        "auth_denied"
+    );
+    fs::remove_file(sb.mock_state.join("hc_down")).unwrap();
+
+    // 2. `hc` returns terminal with NO valid PIDs -> MUST still fail closed (`auth_denied`)!
+    fs::write(
+        sb.mock_state.join("terminals.json"),
+        serde_json::to_string(&json!({
+            "result": {
+                "terminals": [
+                    {
+                        "address": "t_sub_pc3",
+                        "state": "live",
+                        "reported": true,
+                        "cwd": "/tmp/hc-sub",
+                        "created_ms": 1797118200000_u64,
+                        "terminal_id": "hc-child-pc3",
+                        "status": { "app": "codex", "state": "idle" }
+                    }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let (rc_nopid, out_nopid, _) = shell.run_sh(
+        "unset HC_TERMINAL_ID HC_TERMINAL_SOCKET HC_SCOPE HERDR_ENV HERDR_PANE_ID; \"$PATMAT_BIN\" manage session start --json",
+    );
+    assert_ne!(
+        rc_nopid, 0,
+        "P-C3: hc terminal without PIDs must fail closed: {out_nopid}"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&out_nopid).unwrap()["error"]["code"],
+        "auth_denied"
+    );
+
+    // 3. `hc` returns actual child shell PID -> MUST reject with `not_authorized`!
+    fs::write(
+        sb.mock_state.join("terminals.json"),
+        serde_json::to_string(&json!({
+            "result": {
+                "terminals": [
+                    {
+                        "address": "t_sub_pc3",
+                        "state": "live",
+                        "reported": true,
+                        "cwd": "/tmp/hc-sub",
+                        "created_ms": 1797118200000_u64,
+                        "terminal_id": "hc-child-pc3",
+                        "program": { "name": "sh", "pid": shell_pid },
+                        "foreground": { "name": "sh", "pid": shell_pid },
+                        "status": { "app": "codex", "state": "idle" }
+                    }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let (rc_sub, out_sub, _) = shell.run_sh(
+        "unset HC_TERMINAL_ID HC_TERMINAL_SOCKET HC_SCOPE HERDR_ENV HERDR_PANE_ID; \"$PATMAT_BIN\" manage session start --json",
+    );
+    assert_ne!(rc_sub, 0, "P-C3: hc child PID match must reject: {out_sub}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&out_sub).unwrap()["error"]["code"],
+        "not_authorized"
+    );
+
+    shell.exit_and_wait();
+    sb.stop_daemon();
+}
+
+#[test]
+fn p2_forged_main_pane_cannot_bypass_unverified_child() {
+    use patmat_store::Store;
+
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    let (sock_a, _sock_b) = sb.seed_multi_session_roster();
+    sb.set_auth_policy(json!({ "mode": "approve" }));
+
+    assert!(
+        sb.run_no_stdin(&["manage", "who", "--json"], &[])
+            .status
+            .success()
+    );
+    {
+        let store = Store::open(&sb.state_dir, 3_400_000).unwrap();
+        let (sess_id, p1_id): (String, String) = store
+            .connection()
+            .query_row(
+                "SELECT session_id, instance_id FROM instances WHERE pane_id = 'w1:p1' LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let p2_id: String = store
+            .connection()
+            .query_row(
+                "SELECT instance_id FROM instances WHERE pane_id = 'w1:p2' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        drop(store);
+        seed_spawn_relation_in_store(&sb.state_dir, &sess_id, &p1_id, &p2_id, 3_400_000);
+    }
+
+    // `w1:p2` (sub-agent) has empty `process_info`, while real Main Agent `w1:p1` belongs to a
+    // different unrelated PID (99991). An env-forging child claiming `HERDR_PANE_ID=w1:p1` MUST
+    // NOT bypass the unverified sub-agent check!
+    fs::write(
+        sb.mock_state.join("pane_process_info_w1:p2.json"),
+        r#"{"result":{"process_info":{}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        sb.mock_state.join("pane_process_info_w1:p1.json"),
+        r#"{"result":{"process_info":{"pane_id":"w1:p1","shell_pid":99991}}}"#,
+    )
+    .unwrap();
+
+    let pty = PtyPair::open();
+    let mut forged_shell = pty.spawn_shell(&sb, &[]);
+    let (rc, out, _) = forged_shell.run_sh(&format!(
+        "HERDR_ENV=1 HERDR_PANE_ID=w1:p1 HERDR_SOCKET_PATH='{sock_a}' \"$PATMAT_BIN\" manage session start --json"
+    ));
+    assert_ne!(
+        rc, 0,
+        "P-C3: forging another real Main Agent pane must NOT bypass unverified child: {out}"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["error"]["code"],
+        "auth_denied",
+        "P-C3: expected auth_denied on forged Main Agent pane: {out}"
+    );
+
+    forged_shell.exit_and_wait();
+    sb.stop_daemon();
+}
+
+#[test]
+fn p2_existing_session_rechecks_child_identity() {
+    use patmat_store::Store;
+
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    let (sock_a, _sock_b) = sb.seed_multi_session_roster();
+    sb.set_auth_policy(json!({ "mode": "approve" }));
+
+    assert!(
+        sb.run_no_stdin(&["manage", "who", "--json"], &[])
+            .status
+            .success()
+    );
+
+    let pty = PtyPair::open();
+    let mut shell = pty.spawn_shell(&sb, &[]);
+    let shell_pid = shell.pid();
+    fs::write(
+        sb.mock_state.join("pane_process_info_w1:p1.json"),
+        serde_json::to_string(&json!({
+            "result": { "process_info": { "pane_id": "w1:p1", "shell_pid": shell_pid } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 1. Legitimate Main Agent `w1:p1` opens continuous CLI session.
+    let (rc_start, out_start, err_start) = shell.run_sh(&format!(
+        "HERDR_ENV=1 HERDR_PANE_ID=w1:p1 HERDR_SOCKET_PATH='{sock_a}' \"$PATMAT_BIN\" manage session start --json"
+    ));
+    assert_eq!(rc_start, 0, "start failed: {out_start} {err_start}");
+
+    // Deny per-op auth so only the existing continuous session could authorize `manage who`.
+    sb.set_auth_policy(json!({ "mode": "deny" }));
+
+    // 2. Host binding mismatch (stripping HERDR_* or switching pane) MUST fail closed without
+    //    executing target operation or refreshing TTL!
+    let (rc_strip, out_strip, _) = shell.run_sh(
+        "unset HERDR_ENV HERDR_PANE_ID HERDR_SOCKET_PATH; \"$PATMAT_BIN\" manage who --json",
+    );
+    assert_ne!(
+        rc_strip, 0,
+        "P-C3: stripped host env must not reuse host-bound CLI session: {out_strip}"
+    );
+
+    // 3. Re-open a fresh session, then transition `w1:p1` into an active sub-agent in SQLite ->
+    //    existing session MUST fail status and refuse management operations!
+    sb.set_auth_policy(json!({ "mode": "approve" }));
+    let (rc_start2, out_start2, err_start2) = shell.run_sh(&format!(
+        "HERDR_ENV=1 HERDR_PANE_ID=w1:p1 HERDR_SOCKET_PATH='{sock_a}' \"$PATMAT_BIN\" manage session start --json"
+    ));
+    assert_eq!(
+        rc_start2, 0,
+        "second start failed: {out_start2} {err_start2}"
+    );
+    sb.set_auth_policy(json!({ "mode": "deny" }));
+
+    {
+        let store = Store::open(&sb.state_dir, 3_500_000).unwrap();
+        let (sess_id, p1_id): (String, String) = store
+            .connection()
+            .query_row(
+                "SELECT session_id, instance_id FROM instances WHERE pane_id = 'w1:p1' LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let p2_id: String = store
+            .connection()
+            .query_row(
+                "SELECT instance_id FROM instances WHERE pane_id = 'w1:p2' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        drop(store);
+        seed_spawn_relation_in_store(&sb.state_dir, &sess_id, &p2_id, &p1_id, 3_500_000);
+    }
+
+    let (rc_st, out_st, _) = shell.run_sh(&format!(
+        "HERDR_ENV=1 HERDR_PANE_ID=w1:p1 HERDR_SOCKET_PATH='{sock_a}' \"$PATMAT_BIN\" manage session status --json"
+    ));
+    assert_eq!(rc_st, 0);
+    let st_doc: Value = serde_json::from_str(&out_st).unwrap();
+    assert_eq!(st_doc["data"]["active"], false);
+    assert_eq!(st_doc["data"]["status_reason"], "subagent_forbidden");
+
+    let (rc_op, out_op, _) = shell.run_sh(&format!(
+        "HERDR_ENV=1 HERDR_PANE_ID=w1:p1 HERDR_SOCKET_PATH='{sock_a}' \"$PATMAT_BIN\" manage who --json"
+    ));
+    assert_ne!(
+        rc_op, 0,
+        "P-C3: existing session must reject operation once caller becomes sub-agent: {out_op}"
+    );
+
+    shell.exit_and_wait();
+    sb.stop_daemon();
+}
+
+#[test]
+fn p2_unrelated_verified_main_session_still_works() {
+    use patmat_store::Store;
+
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    let (sock_a, _sock_b) = sb.seed_multi_session_roster();
+    sb.set_auth_policy(json!({ "mode": "approve" }));
+
+    // 1. P9: Fresh Main Agent `w1:p1` can still open session BEFORE any `who`/`card`!
+    let pty = PtyPair::open();
+    let mut main_shell = pty.spawn_shell(&sb, &[]);
+    let main_pid = main_shell.pid();
+    fs::write(
+        sb.mock_state.join("pane_process_info_w1:p1.json"),
+        serde_json::to_string(&json!({
+            "result": { "process_info": { "pane_id": "w1:p1", "shell_pid": main_pid } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let (rc_p9, out_p9, err_p9) = main_shell.run_sh(&format!(
+        "HERDR_ENV=1 HERDR_PANE_ID=w1:p1 HERDR_SOCKET_PATH='{sock_a}' \"$PATMAT_BIN\" manage session start --json"
+    ));
+    assert_eq!(rc_p9, 0, "P9 fresh main session failed: {out_p9} {err_p9}");
+
+    // 2. Seed a verified unrelated sub-agent `w1:p2` (with its own distinct PID 99992), and verify
+    //    the legitimate verified Main Agent `w1:p1` can STILL use its session and run operations!
+    {
+        let store = Store::open(&sb.state_dir, 3_600_000).unwrap();
+        let (sess_id, p1_id): (String, String) = store
+            .connection()
+            .query_row(
+                "SELECT session_id, instance_id FROM instances WHERE pane_id = 'w1:p1' LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let p2_id: String = store
+            .connection()
+            .query_row(
+                "SELECT instance_id FROM instances WHERE pane_id = 'w1:p2' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        drop(store);
+        seed_spawn_relation_in_store(&sb.state_dir, &sess_id, &p1_id, &p2_id, 3_600_000);
+    }
+    fs::write(
+        sb.mock_state.join("pane_process_info_w1:p2.json"),
+        r#"{"result":{"process_info":{"pane_id":"w1:p2","shell_pid":99992}}}"#,
+    )
+    .unwrap();
+
+    sb.set_auth_policy(json!({ "mode": "deny" }));
+    let (rc_who, out_who, err_who) = main_shell.run_sh(&format!(
+        "HERDR_ENV=1 HERDR_PANE_ID=w1:p1 HERDR_SOCKET_PATH='{sock_a}' \"$PATMAT_BIN\" manage who --json"
+    ));
+    assert_eq!(
+        rc_who, 0,
+        "verified Main Agent session must keep working alongside verified sub-agent: {out_who} {err_who}"
+    );
+
+    // 3. Even if `w1:p2`'s probe turns empty, kernel-proven ancestry to verified Main Agent `w1:p1`
+    //    disambiguates `main_shell` cleanly!
+    fs::write(
+        sb.mock_state.join("pane_process_info_w1:p2.json"),
+        r#"{"result":{"process_info":{}}}"#,
+    )
+    .unwrap();
+    let (rc_who2, out_who2, err_who2) = main_shell.run_sh(&format!(
+        "HERDR_ENV=1 HERDR_PANE_ID=w1:p1 HERDR_SOCKET_PATH='{sock_a}' \"$PATMAT_BIN\" manage who --json"
+    ));
+    assert_eq!(
+        rc_who2, 0,
+        "kernel-verified Main Agent ancestry must still succeed: {out_who2} {err_who2}"
+    );
+
+    main_shell.exit_and_wait();
+    sb.stop_daemon();
+}
+
+fn wait_for_pid_dead(pid: i32, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+fn count_instances_in_store(state_dir: &Path) -> i64 {
+    let Ok(store) = patmat_store::Store::open_readonly(state_dir) else {
+        return 0;
+    };
+    store
+        .connection()
+        .query_row("SELECT COUNT(*) FROM instances", [], |r| r.get(0))
+        .unwrap_or(0)
+}
+
+fn has_pane_in_store(state_dir: &Path, pane_id: &str) -> bool {
+    let Ok(store) = patmat_store::Store::open_readonly(state_dir) else {
+        return false;
+    };
+    store
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM instances WHERE pane_id = ?1 AND ended_at IS NULL",
+            [pane_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .expect("query live pane in instances")
+        > 0
+}
+
+#[test]
+fn m3_invalid_discovery_config_rejects_unknown_fields() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    let _ = sb.seed_multi_session_roster();
+
+    // Unknown/misspelled keys MUST be rejected by `#[serde(deny_unknown_fields)]` rather than
+    // silently falling back to `initial_scan = true`.
+    fs::write(
+        sb.state_dir.join("test_discovery_config.json"),
+        r#"{"enable_startup_scan":true,"poll_interval_ms":50,"enable_hc_events":false}"#,
+    )
+    .unwrap();
+
+    let st = sb.run_no_stdin(&["daemon", "start", "--json"], &[]);
+    assert!(
+        st.status.success(),
+        "daemon start failed: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+    thread::sleep(Duration::from_millis(450));
+    assert_eq!(
+        count_instances_in_store(&sb.state_dir),
+        0,
+        "invalid test_discovery_config.json with unknown fields must not trigger silent startup scan"
+    );
+    sb.stop_daemon();
+}
+
+#[test]
+fn m3_initial_scan_reconciles_without_cli_activity() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    let _ = sb.seed_multi_session_roster();
+
+    fs::write(
+        sb.state_dir.join("test_discovery_config.json"),
+        r#"{"initial_scan":true,"poll_ms":10000,"hc_events":false}"#,
+    )
+    .unwrap();
+
+    let st = sb.run_no_stdin(&["daemon", "start", "--json"], &[]);
+    assert!(
+        st.status.success(),
+        "daemon start failed: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut reconciled = 0i64;
+    while Instant::now() < deadline {
+        reconciled = count_instances_in_store(&sb.state_dir);
+        if reconciled >= 5 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        reconciled >= 5,
+        "initial_scan must reconcile all 5 seeded agents across herdr & hc without CLI activity (got {reconciled})"
+    );
+    sb.stop_daemon();
+}
+
+#[test]
+fn m3_hc_event_wakes_before_poll_deadline() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    let _ = sb.seed_multi_session_roster();
+
+    let hc_script = r#"#!/usr/bin/env bash
+set -euo pipefail
+state=${MOCK_STATE:?}
+printf '%s\n' "$*" >>"$state/hc.log"
+case "${1:-}" in
+  connect)
+    cat >/dev/null
+    cat "$state/terminals.json"
+    ;;
+  get)
+    addr=$2
+    out=$(jq -c --arg a "$addr" '[.result.terminals[] | select(.address == $a)][0] // empty' "$state/terminals.json")
+    if [ -z "$out" ]; then
+      printf '{"error":{"kind":"not_found","message":"no terminal %s"}}\n' "$addr" >&2
+      exit 1
+    fi
+    printf '%s\n' "$out"
+    ;;
+  events)
+    printf '%s\n' "$$" >"$state/hc_watcher.pid"
+    : >"$state/hc_events_connected"
+    sent=0
+    while true; do
+      if [ -f "$state/hc_events.stream" ]; then
+        total=$(wc -l <"$state/hc_events.stream" | tr -d ' ')
+        if [ "$total" -gt "$sent" ]; then
+          sed -n "$((sent + 1)),${total}p" "$state/hc_events.stream"
+          sent=$total
+        fi
+      fi
+      sleep 0.02
+    done
+    ;;
+esac
+"#;
+    write_exec(&sb.bin_dir.join("hc"), hc_script);
+
+    fs::write(
+        sb.state_dir.join("test_discovery_config.json"),
+        r#"{"initial_scan":false,"poll_ms":10000,"hc_events":true}"#,
+    )
+    .unwrap();
+
+    let st = sb.run_no_stdin(&["daemon", "start", "--json"], &[]);
+    assert!(
+        st.status.success(),
+        "daemon start failed: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+    assert!(
+        wait_for_file(
+            &sb.mock_state.join("hc_events_connected"),
+            Duration::from_secs(4)
+        ),
+        "hc events watcher did not connect in time"
+    );
+    let watcher_pid: i32 = fs::read_to_string(sb.mock_state.join("hc_watcher.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        count_instances_in_store(&sb.state_dir),
+        0,
+        "initial_scan=false must keep SQLite empty before any host event"
+    );
+
+    // 1. Malformed JSON + oversized (>64 KiB) line must be safely ignored/discarded without
+    //    crashing the watcher or triggering spurious scans.
+    {
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(sb.mock_state.join("hc_events.stream"))
+            .unwrap();
+        writeln!(f, "not valid json {{{{").unwrap();
+        writeln!(
+            f,
+            "{{\"type\":\"huge\",\"pad\":\"{}\"}}",
+            "A".repeat(80_000)
+        )
+        .unwrap();
+        f.flush().unwrap();
+    }
+    thread::sleep(Duration::from_millis(250));
+    assert_eq!(
+        unsafe { libc::kill(watcher_pid as libc::pid_t, 0) },
+        0,
+        "hc watcher must stay alive after malformed JSON and >64 KiB line"
+    );
+    assert_eq!(
+        count_instances_in_store(&sb.state_dir),
+        0,
+        "malformed JSON and oversized garbage lines must not trigger bogus discovery scans"
+    );
+
+    // 2. Add a new live terminal `t2` and blast a 200-event storm -> must reconcile well before
+    //    the 10s poll deadline AND coalesce the storm via debounce!
+    fs::write(
+        sb.mock_state.join("terminals.json"),
+        serde_json::to_string(&json!({
+            "result": {
+                "terminals": [
+                    {
+                        "address": "t1",
+                        "state": "live",
+                        "reported": true,
+                        "cwd": "/tmp/hc-ops",
+                        "created_ms": 1797118200000_u64,
+                        "terminal_id": "hc-term-ops-1",
+                        "foreground": { "name": "claude", "pid": 4001 },
+                        "program": { "name": "claude", "pid": 4001 },
+                        "status": { "app": "claude", "state": "idle" },
+                        "labels": { "patmat.name": "ops" }
+                    },
+                    {
+                        "address": "t2",
+                        "state": "live",
+                        "reported": true,
+                        "cwd": "/tmp/hc-builder",
+                        "created_ms": 1797118200500_u64,
+                        "terminal_id": "hc-term-builder-2",
+                        "foreground": { "name": "codex", "pid": 4002 },
+                        "program": { "name": "codex", "pid": 4002 },
+                        "status": { "app": "codex", "state": "idle" },
+                        "labels": { "patmat.name": "builder" }
+                    }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let t_emit = Instant::now();
+    {
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(sb.mock_state.join("hc_events.stream"))
+            .unwrap();
+        for seq in 1..=200 {
+            writeln!(f, "{{\"type\":\"terminal.updated\",\"seq\":{seq}}}").unwrap();
+        }
+        f.flush().unwrap();
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline && !has_pane_in_store(&sb.state_dir, "t2") {
+        thread::sleep(Duration::from_millis(30));
+    }
+    let elapsed = t_emit.elapsed();
+    assert!(
+        has_pane_in_store(&sb.state_dir, "t2"),
+        "hc event must wake discovery and reconcile t2 before 10s poll deadline without CLI calls"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "hc event wake took {elapsed:?}, expected well below 10s poll_ms"
+    );
+
+    // Debounce must coalesce the 200-event burst into only a handful of `hc connect` scans.
+    thread::sleep(Duration::from_millis(250));
+    let connect_calls = fs::read_to_string(sb.mock_state.join("hc.log"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.trim() == "connect")
+        .count();
+    assert!(
+        connect_calls <= 8,
+        "200-event storm must coalesce via debounce (got {connect_calls} connect scans)"
+    );
+
+    sb.stop_daemon();
+    assert!(
+        wait_for_pid_dead(watcher_pid, Duration::from_secs(3)),
+        "hc events watcher child {watcher_pid} must be reaped on daemon stop"
+    );
+}
+
+#[test]
+fn m3_hc_watcher_uses_sanitized_environment() {
+    let hc_script = r#"#!/usr/bin/env bash
+set -euo pipefail
+state=${MOCK_STATE:?}
+case "${1:-}" in
+  events)
+    /usr/bin/env >"$state/hc_watcher.env.tmp"
+    mv "$state/hc_watcher.env.tmp" "$state/hc_watcher.env"
+    exec sleep 60
+    ;;
+  connect)
+    cat >/dev/null
+    cat "$state/terminals.json"
+    ;;
+esac
+"#;
+
+    let forged_and_secret_envs = [
+        ("PATMAT_SECRET_CANARY", "super-secret-canary-do-not-leak"),
+        ("AWS_SECRET_ACCESS_KEY", "aws-secret-canary"),
+        ("CODEX_HOME", "/tmp/secret-codex-home-canary"),
+        ("CLAUDE_CONFIG_DIR", "/tmp/secret-claude-config-canary"),
+        ("PATMAT_LOGIN_SESSION_ID", "secret-login-session-canary"),
+        ("HC_SOCKET", "/tmp/forged-caller-hc.sock"),
+        ("HC_TERMINAL_SOCKET", "/tmp/forged-caller-hc.sock"),
+    ];
+
+    let parse_env = |path: &Path| -> std::collections::HashMap<String, String> {
+        fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    };
+
+    // Case A: Default hc endpoint (no default.sock on disk) -> omit HC_SOCKET/HC_TERMINAL_SOCKET
+    // and scrub all daemon-retained & ambient secrets.
+    {
+        let sb = Sandbox::new();
+        sb.install_mock_herdr();
+        let _ = sb.seed_multi_session_roster();
+        write_exec(&sb.bin_dir.join("hc"), hc_script);
+        fs::write(
+            sb.state_dir.join("test_discovery_config.json"),
+            r#"{"initial_scan":false,"poll_ms":10000,"hc_events":true}"#,
+        )
+        .unwrap();
+
+        let st = sb.run_no_stdin(&["daemon", "start", "--json"], &forged_and_secret_envs);
+        assert!(
+            st.status.success(),
+            "daemon start failed: {}",
+            String::from_utf8_lossy(&st.stderr)
+        );
+        let env_path = sb.mock_state.join("hc_watcher.env");
+        assert!(
+            wait_for_file(&env_path, Duration::from_secs(4)),
+            "hc watcher did not dump env in time"
+        );
+        let vars = parse_env(&env_path);
+        for forbidden in [
+            "PATMAT_SECRET_CANARY",
+            "AWS_SECRET_ACCESS_KEY",
+            "CODEX_HOME",
+            "CLAUDE_CONFIG_DIR",
+            "PATMAT_STATE_DIR",
+            "PATMAT_SOCKET",
+            "PATMAT_TEST_MODE",
+            "PATMAT_LOGIN_SESSION_ID",
+            "HC_SOCKET",
+            "HC_TERMINAL_SOCKET",
+        ] {
+            assert!(
+                !vars.contains_key(forbidden),
+                "hc events watcher must not inherit {forbidden}: {vars:?}"
+            );
+        }
+        assert_eq!(
+            vars.get("HOME").map(String::as_str),
+            Some(sb.home_dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            vars.get("MOCK_STATE").map(String::as_str),
+            Some(sb.mock_state.to_string_lossy().as_ref())
+        );
+        sb.stop_daemon();
+    }
+
+    // Case B: Concrete canonical default.sock exists on disk -> forward verified canonical socket
+    // via HC_SOCKET and HC_TERMINAL_SOCKET (never forged caller env) while keeping secrets scrubbed.
+    {
+        let sb = Sandbox::new();
+        sb.install_mock_herdr();
+        let _ = sb.seed_multi_session_roster();
+        write_exec(&sb.bin_dir.join("hc"), hc_script);
+        let default_sock_dir = sb.home_dir.join(".local/state/herdr-core/default");
+        fs::create_dir_all(&default_sock_dir).unwrap();
+        let default_sock = default_sock_dir.join("default.sock");
+        fs::write(&default_sock, "").unwrap();
+        let expected_sock =
+            patmat_host::process::normalize_socket_path(&default_sock.to_string_lossy());
+
+        fs::write(
+            sb.state_dir.join("test_discovery_config.json"),
+            r#"{"initial_scan":false,"poll_ms":10000,"hc_events":true}"#,
+        )
+        .unwrap();
+
+        let st = sb.run_no_stdin(&["daemon", "start", "--json"], &forged_and_secret_envs);
+        assert!(
+            st.status.success(),
+            "daemon start failed: {}",
+            String::from_utf8_lossy(&st.stderr)
+        );
+        let env_path = sb.mock_state.join("hc_watcher.env");
+        assert!(
+            wait_for_file(&env_path, Duration::from_secs(4)),
+            "hc watcher did not dump env in time"
+        );
+        let vars = parse_env(&env_path);
+        for forbidden in [
+            "PATMAT_SECRET_CANARY",
+            "AWS_SECRET_ACCESS_KEY",
+            "CODEX_HOME",
+            "CLAUDE_CONFIG_DIR",
+            "PATMAT_STATE_DIR",
+            "PATMAT_SOCKET",
+            "PATMAT_TEST_MODE",
+            "PATMAT_LOGIN_SESSION_ID",
+        ] {
+            assert!(
+                !vars.contains_key(forbidden),
+                "hc events watcher must not inherit {forbidden}: {vars:?}"
+            );
+        }
+        assert_eq!(
+            vars.get("HC_SOCKET").map(String::as_str),
+            Some(expected_sock.as_str())
+        );
+        assert_eq!(
+            vars.get("HC_TERMINAL_SOCKET").map(String::as_str),
+            Some(expected_sock.as_str())
+        );
+        sb.stop_daemon();
+    }
+}
+
+#[test]
+fn m3_hc_disconnect_resyncs_and_reconnects() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    let _ = sb.seed_multi_session_roster();
+
+    let hc_script = r#"#!/usr/bin/env bash
+set -euo pipefail
+state=${MOCK_STATE:?}
+printf '%s\n' "$*" >>"$state/hc.log"
+case "${1:-}" in
+  connect)
+    cat >/dev/null
+    cat "$state/terminals.json"
+    ;;
+  events)
+    printf 'x\n' >>"$state/hc_connect_count"
+    conn=$(wc -l <"$state/hc_connect_count" | tr -d ' ')
+    if [ "$conn" -eq 1 ]; then
+      printf '{"type":"ready","conn":1}\n'
+      while [ ! -f "$state/hc_drop_conn1" ]; do
+        sleep 0.02
+      done
+      exit 0
+    else
+      : >"$state/hc_reconnected"
+      sent=0
+      while true; do
+        if [ -f "$state/hc_events_v2.stream" ]; then
+          total=$(wc -l <"$state/hc_events_v2.stream" | tr -d ' ')
+          if [ "$total" -gt "$sent" ]; then
+            sed -n "$((sent + 1)),${total}p" "$state/hc_events_v2.stream"
+            sent=$total
+          fi
+        fi
+        sleep 0.02
+      done
+    fi
+    ;;
+esac
+"#;
+    write_exec(&sb.bin_dir.join("hc"), hc_script);
+
+    fs::write(
+        sb.state_dir.join("test_discovery_config.json"),
+        r#"{"initial_scan":false,"poll_ms":10000,"hc_events":true}"#,
+    )
+    .unwrap();
+
+    let st = sb.run_no_stdin(&["daemon", "start", "--json"], &[]);
+    assert!(st.status.success());
+
+    // 1. Initial event on conn #1 wakes discovery and reconciles `t1`.
+    let d1 = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < d1 && !has_pane_in_store(&sb.state_dir, "t1") {
+        thread::sleep(Duration::from_millis(30));
+    }
+    assert!(has_pane_in_store(&sb.state_dir, "t1"));
+
+    // 2. Add `t_missed` WITHOUT sending an event; drop conn #1 with EOF -> disconnect MUST
+    //    trigger a resync scan AND reconnect automatically!
+    fs::write(
+        sb.mock_state.join("terminals.json"),
+        serde_json::to_string(&json!({
+            "result": {
+                "terminals": [
+                    {
+                        "address": "t1",
+                        "state": "live",
+                        "reported": true,
+                        "cwd": "/tmp/hc-ops",
+                        "created_ms": 1797118200000_u64,
+                        "terminal_id": "hc-term-ops-1",
+                        "foreground": { "name": "claude", "pid": 4001 },
+                        "program": { "name": "claude", "pid": 4001 },
+                        "status": { "app": "claude", "state": "idle" },
+                        "labels": { "patmat.name": "ops" }
+                    },
+                    {
+                        "address": "t_missed",
+                        "state": "live",
+                        "reported": true,
+                        "cwd": "/tmp/hc-missed",
+                        "created_ms": 1797118201000_u64,
+                        "terminal_id": "hc-term-missed-2",
+                        "foreground": { "name": "codex", "pid": 4003 },
+                        "program": { "name": "codex", "pid": 4003 },
+                        "status": { "app": "codex", "state": "idle" },
+                        "labels": { "patmat.name": "missed" }
+                    }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let t_drop = Instant::now();
+    fs::write(sb.mock_state.join("hc_drop_conn1"), "1").unwrap();
+
+    let d2 = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < d2 && !has_pane_in_store(&sb.state_dir, "t_missed") {
+        thread::sleep(Duration::from_millis(30));
+    }
+    assert!(
+        has_pane_in_store(&sb.state_dir, "t_missed"),
+        "hc stream disconnect must trigger resync scan before 10s poll deadline"
+    );
+    assert!(t_drop.elapsed() < Duration::from_secs(5));
+    assert!(
+        wait_for_file(
+            &sb.mock_state.join("hc_reconnected"),
+            Duration::from_secs(4)
+        ),
+        "hc watcher must automatically reconnect after disconnect"
+    );
+
+    // 3. Emit an event on conn #2 for a third terminal `t_after` -> proves reconnected stream works.
+    fs::write(
+        sb.mock_state.join("terminals.json"),
+        serde_json::to_string(&json!({
+            "result": {
+                "terminals": [
+                    {
+                        "address": "t1",
+                        "state": "live",
+                        "reported": true,
+                        "cwd": "/tmp/hc-ops",
+                        "created_ms": 1797118200000_u64,
+                        "terminal_id": "hc-term-ops-1",
+                        "foreground": { "name": "claude", "pid": 4001 },
+                        "program": { "name": "claude", "pid": 4001 },
+                        "status": { "app": "claude", "state": "idle" },
+                        "labels": { "patmat.name": "ops" }
+                    },
+                    {
+                        "address": "t_missed",
+                        "state": "live",
+                        "reported": true,
+                        "cwd": "/tmp/hc-missed",
+                        "created_ms": 1797118201000_u64,
+                        "terminal_id": "hc-term-missed-2",
+                        "foreground": { "name": "codex", "pid": 4003 },
+                        "program": { "name": "codex", "pid": 4003 },
+                        "status": { "app": "codex", "state": "idle" },
+                        "labels": { "patmat.name": "missed" }
+                    },
+                    {
+                        "address": "t_after",
+                        "state": "live",
+                        "reported": true,
+                        "cwd": "/tmp/hc-after",
+                        "created_ms": 1797118202000_u64,
+                        "terminal_id": "hc-term-after-3",
+                        "foreground": { "name": "claude", "pid": 4004 },
+                        "program": { "name": "claude", "pid": 4004 },
+                        "status": { "app": "claude", "state": "idle" },
+                        "labels": { "patmat.name": "after" }
+                    }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        sb.mock_state.join("hc_events_v2.stream"),
+        "{\"type\":\"terminal.created\",\"address\":\"t_after\"}\n",
+    )
+    .unwrap();
+    let d3 = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < d3 && !has_pane_in_store(&sb.state_dir, "t_after") {
+        thread::sleep(Duration::from_millis(30));
+    }
+    assert!(
+        has_pane_in_store(&sb.state_dir, "t_after"),
+        "reconnected hc watcher must deliver subsequent events before 10s poll deadline"
+    );
+
+    sb.stop_daemon();
+}
+
+#[test]
+fn m3_herdr_subscription_wakes_and_rotates_generation() {
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+
+    let sock_path = sb._sock_dir.path().join("herdr-live.sock");
+    let sock_str = sock_path.to_string_lossy().into_owned();
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    fs::write(
+        sb.mock_state.join("sessions.json"),
+        serde_json::to_string(&json!({
+            "sessions": [
+                { "name": "alpha", "socket_path": sock_str, "running": true, "generation": "gen-1" }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        sb.mock_state.join("session_agents.json"),
+        serde_json::to_string(&json!({
+            sock_str.clone(): {
+                "result": {
+                    "agents": [
+                        {
+                            "pane_id": "w1:p1", "name": "web", "agent": "claude",
+                            "agent_status": "idle", "cwd": "/tmp/alpha-web", "tab_id": "t1",
+                            "state_change_seq": 1, "agent_session": { "value": "alpha-web-1" },
+                            "tokens": { "name": "web" }
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    struct SubSlot {
+        tx: mpsc::Sender<String>,
+        closed: Arc<AtomicBool>,
+    }
+
+    let stop_server = Arc::new(AtomicBool::new(false));
+    let active_subs = Arc::new(AtomicUsize::new(0));
+    let sub_slots: Arc<Mutex<Vec<SubSlot>>> = Arc::new(Mutex::new(Vec::new()));
+    let forbidden_output_seen = Arc::new(AtomicBool::new(false));
+    let fallback_exercised = Arc::new(AtomicBool::new(false));
+
+    let stop_bg = Arc::clone(&stop_server);
+    let active_bg = Arc::clone(&active_subs);
+    let slots_bg = Arc::clone(&sub_slots);
+    let forbidden_bg = Arc::clone(&forbidden_output_seen);
+    let fallback_bg = Arc::clone(&fallback_exercised);
+
+    let server_thread = thread::spawn(move || {
+        let mut conn_handles = Vec::new();
+        while !stop_bg.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let stop_c = Arc::clone(&stop_bg);
+                    let active_c = Arc::clone(&active_bg);
+                    let slots_c = Arc::clone(&slots_bg);
+                    let forbidden_c = Arc::clone(&forbidden_bg);
+                    let fallback_c = Arc::clone(&fallback_bg);
+                    conn_handles.push(thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut req_line = String::new();
+                        if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let Ok(req) = serde_json::from_str::<Value>(&req_line) else {
+                            return;
+                        };
+                        if req.get("method").and_then(Value::as_str) != Some("events.subscribe") {
+                            return;
+                        }
+                        let req_id = req.get("id").and_then(Value::as_str).unwrap_or("sub");
+                        let subs = req
+                            .get("params")
+                            .and_then(|p| p.get("subscriptions"))
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        let mut has_status_without_pane = false;
+                        for s in &subs {
+                            let ty = s.get("type").and_then(Value::as_str).unwrap_or("");
+                            if ty.contains("output") || ty.contains("scroll") {
+                                forbidden_c.store(true, Ordering::SeqCst);
+                            }
+                            if ty == "pane.agent_status_changed" && s.get("pane_id").is_none() {
+                                has_status_without_pane = true;
+                            }
+                        }
+                        // Exercise real herdr 0.9.5 schema behavior: reject per-pane
+                        // `pane.agent_status_changed` when `pane_id` is omitted, forcing the
+                        // client to fall back cleanly to the 6 session-wide metadata event types.
+                        if has_status_without_pane {
+                            fallback_c.store(true, Ordering::SeqCst);
+                            let err = json!({
+                                "id": req_id,
+                                "error": {
+                                    "code": "invalid_request",
+                                    "message": "missing field `pane_id`"
+                                }
+                            });
+                            let _ = writeln!(stream, "{err}");
+                            let _ = stream.flush();
+                            return;
+                        }
+
+                        let ack = json!({
+                            "id": req_id,
+                            "result": { "type": "subscription_started" }
+                        });
+                        if writeln!(stream, "{ack}").is_err() || stream.flush().is_err() {
+                            return;
+                        }
+
+                        active_c.fetch_add(1, Ordering::SeqCst);
+                        let closed = Arc::new(AtomicBool::new(false));
+                        let (tx, rx) = mpsc::channel::<String>();
+                        slots_c.lock().unwrap().push(SubSlot {
+                            tx,
+                            closed: Arc::clone(&closed),
+                        });
+
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(25)));
+                        let mut probe_buf = [0u8; 16];
+                        while !stop_c.load(Ordering::SeqCst) {
+                            while let Ok(line) = rx.try_recv() {
+                                if stream.write_all(line.as_bytes()).is_err()
+                                    || stream.flush().is_err()
+                                {
+                                    closed.store(true, Ordering::SeqCst);
+                                    active_c.fetch_sub(1, Ordering::SeqCst);
+                                    return;
+                                }
+                            }
+                            match std::io::Read::read(&mut stream, &mut probe_buf) {
+                                Ok(0) => break,
+                                Ok(_) => {}
+                                Err(e)
+                                    if matches!(
+                                        e.kind(),
+                                        std::io::ErrorKind::WouldBlock
+                                            | std::io::ErrorKind::TimedOut
+                                            | std::io::ErrorKind::Interrupted
+                                    ) => {}
+                                Err(_) => break,
+                            }
+                        }
+                        closed.store(true, Ordering::SeqCst);
+                        active_c.fetch_sub(1, Ordering::SeqCst);
+                    }));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => break,
+            }
+        }
+        for h in conn_handles {
+            let _ = h.join();
+        }
+    });
+
+    fs::write(
+        sb.state_dir.join("test_discovery_config.json"),
+        r#"{"initial_scan":false,"poll_ms":10000,"hc_events":false,"herdr_events":true}"#,
+    )
+    .unwrap();
+
+    let st = sb.run_no_stdin(&["daemon", "start", "--json"], &[]);
+    assert!(
+        st.status.success(),
+        "daemon start failed: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+
+    // 1. Wait for gen-1 subscription to attach (at most 1 active subscription!).
+    let d1 = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < d1 && sub_slots.lock().unwrap().is_empty() {
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(sub_slots.lock().unwrap().len(), 1);
+    assert_eq!(active_subs.load(Ordering::SeqCst), 1);
+    assert!(fallback_exercised.load(Ordering::SeqCst));
+    assert!(!forbidden_output_seen.load(Ordering::SeqCst));
+    assert_eq!(count_instances_in_store(&sb.state_dir), 0);
+
+    // 2. Add `w1:p9` and emit a metadata event on gen-1 -> reconciles well before 10s poll!
+    fs::write(
+        sb.mock_state.join("session_agents.json"),
+        serde_json::to_string(&json!({
+            sock_str.clone(): {
+                "result": {
+                    "agents": [
+                        {
+                            "pane_id": "w1:p1", "name": "web", "agent": "claude",
+                            "agent_status": "idle", "cwd": "/tmp/alpha-web", "tab_id": "t1",
+                            "state_change_seq": 1, "agent_session": { "value": "alpha-web-1" },
+                            "tokens": { "name": "web" }
+                        },
+                        {
+                            "pane_id": "w1:p9", "name": "evt-one", "agent": "codex",
+                            "agent_status": "idle", "cwd": "/tmp/alpha-evt1", "tab_id": "t9",
+                            "state_change_seq": 1, "agent_session": { "value": "alpha-evt-9" },
+                            "tokens": { "name": "evt-one" }
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let t_ev1 = Instant::now();
+    sub_slots.lock().unwrap()[0]
+        .tx
+        .send("{\"event\":\"pane_agent_detected\",\"data\":{\"type\":\"pane_agent_detected\",\"pane_id\":\"w1:p9\",\"workspace_id\":\"w1\"}}\n".to_string())
+        .unwrap();
+
+    let d2 = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < d2 && !has_pane_in_store(&sb.state_dir, "w1:p9") {
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        has_pane_in_store(&sb.state_dir, "w1:p9"),
+        "herdr event subscription must wake discovery before 10s poll deadline"
+    );
+    assert!(t_ev1.elapsed() < Duration::from_secs(5));
+    assert_eq!(
+        active_subs.load(Ordering::SeqCst),
+        1,
+        "must maintain at most 1 subscription per (endpoint, generation)"
+    );
+
+    // 3. Rotate generation `gen-1` -> `gen-2` -> old subscription closes & new one attaches!
+    fs::write(
+        sb.mock_state.join("sessions.json"),
+        serde_json::to_string(&json!({
+            "sessions": [
+                { "name": "alpha", "socket_path": sock_str, "running": true, "generation": "gen-2" }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    sub_slots.lock().unwrap()[0]
+        .tx
+        .send("{\"event\":\"workspace_metadata_updated\",\"data\":{\"type\":\"workspace_metadata_updated\"}}\n".to_string())
+        .unwrap();
+
+    let d3 = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < d3 {
+        let slots = sub_slots.lock().unwrap();
+        if slots.len() >= 2 && slots[0].closed.load(Ordering::SeqCst) {
+            break;
+        }
+        drop(slots);
+        thread::sleep(Duration::from_millis(25));
+    }
+    {
+        let slots = sub_slots.lock().unwrap();
+        assert!(
+            slots[0].closed.load(Ordering::SeqCst),
+            "old gen-1 subscription must be stopped and closed upon generation rotation"
+        );
+        assert_eq!(
+            slots.len(),
+            2,
+            "generation rotation must create exactly one new subscription for gen-2"
+        );
+    }
+    assert_eq!(active_subs.load(Ordering::SeqCst), 1);
+
+    // 4. Event on new gen-2 subscription wakes discovery for `w1:p10`.
+    fs::write(
+        sb.mock_state.join("session_agents.json"),
+        serde_json::to_string(&json!({
+            sock_str.clone(): {
+                "result": {
+                    "agents": [
+                        {
+                            "pane_id": "w1:p1", "name": "web", "agent": "claude",
+                            "agent_status": "idle", "cwd": "/tmp/alpha-web", "tab_id": "t1",
+                            "state_change_seq": 1, "agent_session": { "value": "alpha-web-1" },
+                            "tokens": { "name": "web" }
+                        },
+                        {
+                            "pane_id": "w1:p9", "name": "evt-one", "agent": "codex",
+                            "agent_status": "idle", "cwd": "/tmp/alpha-evt1", "tab_id": "t9",
+                            "state_change_seq": 1, "agent_session": { "value": "alpha-evt-9" },
+                            "tokens": { "name": "evt-one" }
+                        },
+                        {
+                            "pane_id": "w1:p10", "name": "evt-two", "agent": "claude",
+                            "agent_status": "idle", "cwd": "/tmp/alpha-evt2", "tab_id": "t10",
+                            "state_change_seq": 1, "agent_session": { "value": "alpha-evt-10" },
+                            "tokens": { "name": "evt-two" }
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    sub_slots.lock().unwrap()[1]
+        .tx
+        .send("{\"event\":\"pane_created\",\"data\":{\"type\":\"pane_created\",\"pane_id\":\"w1:p10\"}}\n".to_string())
+        .unwrap();
+
+    let d4 = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < d4 && !has_pane_in_store(&sb.state_dir, "w1:p10") {
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        has_pane_in_store(&sb.state_dir, "w1:p10"),
+        "new gen-2 subscription must wake discovery for w1:p10"
+    );
+
+    // 5. Session disappears (`running: false`) -> gen-2 subscription is stopped & closed.
+    fs::write(
+        sb.mock_state.join("sessions.json"),
+        serde_json::to_string(&json!({
+            "sessions": [
+                { "name": "alpha", "socket_path": sock_str, "running": false, "generation": "gen-2" }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    sub_slots.lock().unwrap()[1]
+        .tx
+        .send("{\"event\":\"pane_closed\",\"data\":{\"type\":\"pane_closed\",\"pane_id\":\"w1:p10\"}}\n".to_string())
+        .unwrap();
+
+    let d5 = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < d5 && !sub_slots.lock().unwrap()[1].closed.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        sub_slots.lock().unwrap()[1].closed.load(Ordering::SeqCst),
+        "disappeared session must stop and join its herdr event subscription"
+    );
+    assert_eq!(active_subs.load(Ordering::SeqCst), 0);
+    assert!(!forbidden_output_seen.load(Ordering::SeqCst));
+
+    sb.stop_daemon();
+    stop_server.store(true, Ordering::SeqCst);
+    server_thread.join().unwrap();
+}
+
+#[test]
+fn m3_card_commit_wakes_discovery_without_feedback_loop() {
+    let sb = Sandbox::new();
+    sb.install_mock_hc();
+
+    let sock_alpha = sb.mock_state.join("alpha.sock");
+    fs::write(&sock_alpha, "").unwrap();
+    let sock_a = sock_alpha.to_string_lossy().into_owned();
+
+    let herdr_script = r#"#!/usr/bin/env bash
+set -euo pipefail
+state=${MOCK_STATE:?}
+printf '%s\n' "$*" >>"$state/herdr.log"
+case "${1:-}" in
+  session)
+    if [ "${2:-}" = list ]; then
+      cat "$state/sessions.json"
+    fi
+    ;;
+  agent)
+    sub=${2:-}; shift 2
+    case "$sub" in
+      list) cat "$state/agents.json" ;;
+      get)
+        target=$1
+        jq -c --arg t "$target" '[.result.agents[] | select(.pane_id == $t or .name == $t)][0] | {result:{agent:.}}' "$state/agents.json"
+        ;;
+      rename)
+        pane=$1 newname=$2
+        tmp=$(mktemp)
+        jq --arg p "$pane" --arg n "$newname" '.result.agents |= map(if .pane_id == $p then .name = $n else . end)' "$state/agents.json" >"$tmp"
+        mv "$tmp" "$state/agents.json"
+        printf '{"result":{"ok":true}}\n'
+        ;;
+    esac
+    ;;
+  pane)
+    if [ "${2:-}" = report-metadata ]; then
+      pane=$3; shift 3
+      tmp=$(mktemp)
+      cp "$state/agents.json" "$tmp"
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --token)
+            kv=$2; k=${kv%%=*}; v=${kv#*=}
+            jq --arg p "$pane" --arg k "$k" --arg v "$v" '.result.agents |= map(if .pane_id == $p then .tokens = ((.tokens // {}) + {($k): $v}) else . end)' "$tmp" >"$tmp.2"
+            mv "$tmp.2" "$tmp"
+            shift 2 ;;
+          --clear-token)
+            k=$2
+            jq --arg p "$pane" --arg k "$k" '.result.agents |= map(if .pane_id == $p then del(.tokens[$k]) else . end)' "$tmp" >"$tmp.2"
+            mv "$tmp.2" "$tmp"
+            shift 2 ;;
+          --source|--ttl-ms) shift 2 ;;
+          *) shift ;;
+        esac
+      done
+      mv "$tmp" "$state/agents.json"
+      printf '{"result":{"ok":true}}\n'
+    fi
+    ;;
+esac
+"#;
+    write_exec(&sb.bin_dir.join("herdr"), herdr_script);
+
+    fs::write(
+        sb.mock_state.join("sessions.json"),
+        serde_json::to_string(&json!({
+            "sessions": [
+                { "name": "alpha", "socket_path": sock_a, "running": true, "generation": "gen-card-1" }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        sb.mock_state.join("agents.json"),
+        serde_json::to_string(&json!({
+            "result": {
+                "agents": [
+                    {
+                        "pane_id": "w1:p1", "name": "alice", "agent": "claude",
+                        "agent_status": "idle", "cwd": "/tmp/card-alice", "tab_id": "t1",
+                        "state_change_seq": 1, "agent_session": { "value": "sess-alice-1" },
+                        "tokens": { "name": "alice" }
+                    },
+                    {
+                        "pane_id": "w1:p2", "name": "bob", "agent": "codex",
+                        "agent_status": "idle", "cwd": "/tmp/card-bob", "tab_id": "t2",
+                        "state_change_seq": 1, "agent_session": { "value": "sess-bob-2" },
+                        "tokens": { "name": "bob" }
+                    }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        sb.mock_state.join("terminals.json"),
+        r#"{"result":{"terminals":[]}}"#,
+    )
+    .unwrap();
+
+    fs::write(
+        sb.state_dir.join("test_discovery_config.json"),
+        r#"{"initial_scan":false,"poll_ms":10000,"hc_events":false,"herdr_events":false}"#,
+    )
+    .unwrap();
+
+    let st = sb.run_no_stdin(&["daemon", "start", "--json"], &[]);
+    assert!(st.status.success());
+    assert_eq!(count_instances_in_store(&sb.state_dir), 0);
+
+    // Commit a card update as `w1:p1` -> handle_card only reconciles `w1:p1`, then wakes discovery
+    // so `w1:p2` (`bob`) is reconciled well before the 10s poll deadline!
+    let t_card = Instant::now();
+    let card_out = sb.run_no_stdin(
+        &["card", "--name", "ali", "--role", "Lead", "--json"],
+        &[
+            ("HERDR_ENV", "1"),
+            ("HERDR_PANE_ID", "w1:p1"),
+            ("HERDR_SOCKET_PATH", sock_a.as_str()),
+        ],
+    );
+    assert!(
+        card_out.status.success(),
+        "card failed: {} {}",
+        String::from_utf8_lossy(&card_out.stdout),
+        String::from_utf8_lossy(&card_out.stderr)
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline && !has_pane_in_store(&sb.state_dir, "w1:p2") {
+        thread::sleep(Duration::from_millis(30));
+    }
+    assert!(
+        has_pane_in_store(&sb.state_dir, "w1:p2"),
+        "handle_card commit must wake discovery and reconcile sibling w1:p2 before 10s poll deadline"
+    );
+    assert!(t_card.elapsed() < Duration::from_secs(5));
+
+    // Wait briefly for debounce/scan completion, then assert ZERO continuous feedback-loop scans.
+    thread::sleep(Duration::from_millis(200));
+    let agent_list_count = || -> usize {
+        fs::read_to_string(sb.mock_state.join("herdr.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.trim() == "agent list")
+            .count()
+    };
+    let count_after_card = agent_list_count();
+    thread::sleep(Duration::from_millis(700));
+    assert_eq!(
+        agent_list_count(),
+        count_after_card,
+        "card commit wake must not trigger a self-sustaining discovery feedback loop"
+    );
+
+    // Calling `who` (exercises `apply_long_term_cards_for_roster` with no card changes) must also
+    // NOT trigger any recurring discovery loop.
+    let who_out = sb.run_no_stdin(
+        &["who", "--json"],
+        &[
+            ("HERDR_ENV", "1"),
+            ("HERDR_PANE_ID", "w1:p1"),
+            ("HERDR_SOCKET_PATH", sock_a.as_str()),
+        ],
+    );
+    assert!(who_out.status.success());
+    thread::sleep(Duration::from_millis(150));
+    let count_after_who = agent_list_count();
+    thread::sleep(Duration::from_millis(700));
+    assert_eq!(
+        agent_list_count(),
+        count_after_who,
+        "unchanged roster projection must not trigger continuous discovery scans"
+    );
+
+    sb.stop_daemon();
+}
+
+#[test]
+fn m3_stop_joins_silent_watcher_and_reaps_child() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    let _ = sb.seed_multi_session_roster();
+
+    // Silent watcher spawns a background descendant inheriting stdout AND blocks silently forever
+    // without emitting a single byte.
+    let hc_script = r#"#!/usr/bin/env bash
+set -euo pipefail
+state=${MOCK_STATE:?}
+case "${1:-}" in
+  events)
+    sleep 60 &
+    printf '%s\n' "$!" >"$state/grandchild.pid"
+    printf '%s\n' "$$" >"$state/silent_watcher.pid"
+    : >"$state/hc_events_connected"
+    exec sleep 60
+    ;;
+  connect)
+    cat >/dev/null
+    cat "$state/terminals.json"
+    ;;
+esac
+"#;
+    write_exec(&sb.bin_dir.join("hc"), hc_script);
+
+    fs::write(
+        sb.state_dir.join("test_discovery_config.json"),
+        r#"{"initial_scan":false,"poll_ms":10000,"hc_events":true}"#,
+    )
+    .unwrap();
+
+    let st = sb.run_no_stdin(&["daemon", "start", "--json"], &[]);
+    assert!(st.status.success());
+    assert!(
+        wait_for_file(
+            &sb.mock_state.join("hc_events_connected"),
+            Duration::from_secs(4)
+        ),
+        "silent hc watcher did not start in time"
+    );
+    let watcher_pid: i32 = fs::read_to_string(sb.mock_state.join("silent_watcher.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let grandchild_pid: i32 = fs::read_to_string(sb.mock_state.join("grandchild.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(unsafe { libc::kill(watcher_pid as libc::pid_t, 0) }, 0);
+
+    let t_stop = Instant::now();
+    let stop_out = sb.run_no_stdin(&["daemon", "stop", "--json"], &[]);
+    let stop_elapsed = t_stop.elapsed();
+    assert!(
+        stop_out.status.success(),
+        "daemon stop failed: {}",
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    assert!(
+        stop_elapsed < Duration::from_secs(4),
+        "daemon stop must interrupt and join silent watcher promptly (took {stop_elapsed:?})"
+    );
+    assert!(
+        wait_for_pid_dead(watcher_pid, Duration::from_secs(3)),
+        "silent hc watcher child {watcher_pid} must be killed and reaped on stop"
+    );
+
+    // Clean up test's simulated pipe-inheriting grandchild so no stray sleep remains.
+    unsafe {
+        libc::kill(grandchild_pid as libc::pid_t, libc::SIGKILL);
+    }
+}
+
+#[test]
+fn m3_immediate_child_exit_cannot_signal_reused_pid() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    let _ = sb.seed_multi_session_roster();
+
+    // Mock `hc events --json` exits immediately on every invocation to maximize race overlap
+    // between child exit and daemon stop.
+    let hc_script = r#"#!/usr/bin/env bash
+set -euo pipefail
+state=${MOCK_STATE:?}
+case "${1:-}" in
+  events)
+    printf '%s\n' "$$" >>"$state/immediate_exit_pids"
+    n=$(wc -l <"$state/immediate_exit_pids" | tr -d ' ')
+    if [ $((n % 2)) -eq 0 ]; then
+      exit 1
+    fi
+    exit 0
+    ;;
+  connect)
+    cat >/dev/null
+    cat "$state/terminals.json"
+    ;;
+esac
+"#;
+    write_exec(&sb.bin_dir.join("hc"), hc_script);
+
+    fs::write(
+        sb.state_dir.join("test_discovery_config.json"),
+        r#"{"initial_scan":false,"poll_ms":10000,"hc_events":true}"#,
+    )
+    .unwrap();
+
+    // Unrelated bystander process that MUST remain untouched throughout all stop races.
+    let mut bystander = Command::new("/bin/sleep")
+        .arg("30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    for round in 0..4 {
+        let st = sb.run_no_stdin(&["daemon", "start", "--json"], &[]);
+        assert!(
+            st.status.success(),
+            "round {round} daemon start failed: {}",
+            String::from_utf8_lossy(&st.stderr)
+        );
+        assert!(
+            wait_for_file(
+                &sb.mock_state.join("immediate_exit_pids"),
+                Duration::from_secs(4)
+            ),
+            "round {round}: immediate-exit watcher never spawned"
+        );
+        let t_stop = Instant::now();
+        let stop_out = sb.run_no_stdin(&["daemon", "stop", "--json"], &[]);
+        assert!(
+            stop_out.status.success(),
+            "round {round} daemon stop failed: {}",
+            String::from_utf8_lossy(&stop_out.stderr)
+        );
+        assert!(
+            t_stop.elapsed() < Duration::from_secs(4),
+            "round {round} daemon stop stalled on immediate-exit watcher"
+        );
+        assert!(
+            matches!(bystander.try_wait(), Ok(None)),
+            "unrelated bystander process must never be signaled during round {round}"
+        );
+    }
+
+    let pids_raw = fs::read_to_string(sb.mock_state.join("immediate_exit_pids")).unwrap();
+    let pids: Vec<i32> = pids_raw
+        .lines()
+        .filter_map(|l| l.trim().parse::<i32>().ok())
+        .collect();
+    assert!(!pids.is_empty());
+    for pid in pids {
+        assert!(
+            wait_for_pid_dead(pid, Duration::from_secs(2)),
+            "immediate-exit child {pid} must be reaped"
+        );
+    }
+
+    let _ = bystander.kill();
+    let _ = bystander.wait();
+}
+
+#[test]
+fn m3_listener_bind_failure_stops_discovery() {
+    use std::os::unix::net::UnixListener;
+
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    let _ = sb.seed_multi_session_roster();
+
+    let hc_script = r#"#!/usr/bin/env bash
+set -euo pipefail
+state=${MOCK_STATE:?}
+case "${1:-}" in
+  events)
+    printf '%s\n' "$$" >"$state/bind_fail_watcher.pid"
+    : >"$state/hc_events_connected"
+    exec sleep 60
+    ;;
+  connect)
+    cat >/dev/null
+    cat "$state/terminals.json"
+    ;;
+esac
+"#;
+    write_exec(&sb.bin_dir.join("hc"), hc_script);
+
+    fs::write(
+        sb.state_dir.join("test_discovery_config.json"),
+        r#"{"initial_scan":false,"poll_ms":10000,"hc_events":true}"#,
+    )
+    .unwrap();
+    fs::write(
+        sb.state_dir.join("test_barrier_before_listener_bind.arm"),
+        "bind",
+    )
+    .unwrap();
+
+    let mut daemon_child = sb
+        .cmd(&["daemon", "run"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    assert!(
+        wait_for_file(
+            &sb.state_dir
+                .join("test_barrier_before_listener_bind.reached"),
+            Duration::from_secs(5)
+        ),
+        "daemon run did not reach before_listener_bind barrier"
+    );
+    assert!(
+        wait_for_file(
+            &sb.mock_state.join("hc_events_connected"),
+            Duration::from_secs(4)
+        ),
+        "silent hc watcher did not start before listener bind"
+    );
+    let watcher_pid: i32 = fs::read_to_string(sb.mock_state.join("bind_fail_watcher.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::kill(watcher_pid as libc::pid_t, 0) },
+        0,
+        "watcher child must be live before bind failure"
+    );
+
+    // Occupy `sb.socket_path` so `LocalIpcListener::bind` deterministically fails, then release
+    // the startup barrier.
+    let blocking_listener = UnixListener::bind(&sb.socket_path).unwrap();
+    let t_release = Instant::now();
+    fs::write(
+        sb.state_dir
+            .join("test_barrier_before_listener_bind.release"),
+        "go",
+    )
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let exit_status = loop {
+        if let Some(st) = daemon_child.try_wait().unwrap() {
+            break st;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon run did not exit promptly after listener bind failure"
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+    assert!(
+        !exit_status.success(),
+        "daemon run must fail when listener bind fails"
+    );
+    assert!(
+        t_release.elapsed() < Duration::from_secs(4),
+        "bind-failure shutdown stalled for {:?}",
+        t_release.elapsed()
+    );
+    assert!(
+        wait_for_pid_dead(watcher_pid, Duration::from_secs(3)),
+        "listener bind failure MUST stop discovery and kill/reap silent watcher child {watcher_pid}"
+    );
+    drop(blocking_listener);
+}
+
+#[test]
+fn batch2_p_w1_cross_session_subagent_does_not_block_other_session_main_agent() {
+    use patmat_store::Store;
+
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    let (sock_a, sock_b) = sb.seed_multi_session_roster();
+    sb.set_auth_policy(json!({ "mode": "approve" }));
+
+    // Reconcile both herdr/alpha (has w1:p1, w1:p2) and herdr/beta (has w1:p2, w1:p3).
+    assert!(
+        sb.run_no_stdin(&["manage", "who", "--json"], &[])
+            .status
+            .success()
+    );
+
+    // Mark ONLY `herdr/alpha` `w1:p2` as a sub-agent of `herdr/alpha` `w1:p1`.
+    // `herdr/beta` `w1:p2` is a legitimate Main Agent sharing the same pane ID string `w1:p2`!
+    {
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
+        let alpha_sess_id: String = store
+            .connection()
+            .query_row(
+                "SELECT session_id FROM workspace_sessions WHERE endpoint = ?1",
+                [sock_a.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let alpha_p1: String = store
+            .connection()
+            .query_row(
+                "SELECT instance_id FROM instances WHERE session_id = ?1 AND pane_id = 'w1:p1' AND ended_at IS NULL",
+                [alpha_sess_id.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let alpha_p2: String = store
+            .connection()
+            .query_row(
+                "SELECT instance_id FROM instances WHERE session_id = ?1 AND pane_id = 'w1:p2' AND ended_at IS NULL",
+                [alpha_sess_id.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        drop(store);
+        seed_spawn_relation_in_store(
+            &sb.state_dir,
+            &alpha_sess_id,
+            &alpha_p1,
+            &alpha_p2,
+            4_100_000,
+        );
+    }
+
+    let pty_beta = PtyPair::open();
+    let mut shell_beta = pty_beta.spawn_shell(&sb, &[]);
+    let beta_pid = shell_beta.pid();
+
+    // Give `alpha.sock` `w1:p2` (sub-agent) a distinct unrelated PID, and give `beta.sock` `w1:p2`
+    // (Main Agent) `shell_beta.pid()`.
+    fs::write(
+        sb.mock_state
+            .join("pane_process_info_alpha.sock_w1:p2.json"),
+        r#"{"result":{"process_info":{"pane_id":"w1:p2","shell_pid":99994}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        sb.mock_state.join("pane_process_info_beta.sock_w1:p2.json"),
+        serde_json::to_string(&json!({
+            "result": { "process_info": { "pane_id": "w1:p2", "shell_pid": beta_pid } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // `herdr/beta` `w1:p2` Main Agent MUST succeed opening & querying its CLI management session!
+    let (rc_start, out_start, err_start) = shell_beta.run_sh(&format!(
+        "HERDR_ENV=1 HERDR_PANE_ID=w1:p2 HERDR_SOCKET_PATH='{sock_b}' \"$PATMAT_BIN\" manage session start --json"
+    ));
+    assert_eq!(
+        rc_start, 0,
+        "P-W1: herdr/alpha w1:p2 sub-agent must NOT block herdr/beta w1:p2 Main Agent: stdout={out_start} stderr={err_start}"
+    );
+    let (rc_who, out_who, err_who) = shell_beta.run_sh(&format!(
+        "HERDR_ENV=1 HERDR_PANE_ID=w1:p2 HERDR_SOCKET_PATH='{sock_b}' \"$PATMAT_BIN\" manage who --json"
+    ));
+    assert_eq!(
+        rc_who, 0,
+        "P-W1: herdr/beta w1:p2 manage who under active session failed: stdout={out_who} stderr={err_who}"
+    );
+    let _ = shell_beta.run_sh(&format!(
+        "HERDR_ENV=1 HERDR_PANE_ID=w1:p2 HERDR_SOCKET_PATH='{sock_b}' \"$PATMAT_BIN\" manage session stop --json"
+    ));
+    shell_beta.exit_and_wait();
+    sb.stop_daemon();
+}
+
+#[test]
+fn batch2_p_w2_forged_host_env_rejected_even_with_zero_subagents() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    let (sock_a, _sock_b) = sb.seed_multi_session_roster();
+    sb.set_auth_policy(json!({ "mode": "approve" }));
+
+    // Zero sub-agents exist in the store; `w1:p1` is a real Main Agent with unrelated shell PID.
+    fs::write(
+        sb.mock_state.join("pane_process_info_w1:p1.json"),
+        r#"{"result":{"process_info":{"pane_id":"w1:p1","shell_pid":99995}}}"#,
+    )
+    .unwrap();
+
+    let pty = PtyPair::open();
+    let mut external_shell = pty.spawn_shell(&sb, &[]);
+    let (rc, out, err) = external_shell.run_sh(&format!(
+        "HERDR_ENV=1 HERDR_PANE_ID=w1:p1 HERDR_SOCKET_PATH='{sock_a}' \"$PATMAT_BIN\" manage session start --json"
+    ));
+    assert_eq!(
+        rc, 9,
+        "P-W2: external terminal forging HERDR_ENV/HERDR_PANE_ID must fail with exit 9 (auth_denied) even with 0 sub-agents: stdout={out} stderr={err}"
+    );
+    let doc: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        doc["error"]["code"], "auth_denied",
+        "P-W2: expected auth_denied on forged host env: {doc}"
+    );
+
+    external_shell.exit_and_wait();
     sb.stop_daemon();
 }

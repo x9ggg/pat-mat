@@ -3,7 +3,7 @@
 
 use patmat_core::config::AfterStartMode;
 use patmat_core::envelope::{
-    SubjectSource, extract_tell_body_from_envelope, rebind_envelope_for_redispatch,
+    SubjectSource, extract_tell_body_conservative, rebind_envelope_for_redispatch,
 };
 use patmat_core::error::{
     DeliveryCertainty, ErrorCode, PatmatError, sanitize_persisted_error_message,
@@ -239,7 +239,10 @@ pub enum QueueClaimResult {
     /// Target is a sub-agent currently busy with an active managed turn for another ask.
     TurnBusy(SubagentBusyReason),
     /// Target instance was already ended (`ended_at IS NOT NULL`); queued items terminated.
-    TargetEnded { ended_ask_ids: Vec<String> },
+    TargetEnded {
+        ended_ask_ids: Vec<String>,
+        notification_target_ids: Vec<String>,
+    },
     /// Queued management item's authorization was revoked or superseded before send claim;
     /// atomically cancelled (`state = 'cancelled'`, `claim_state = 'confirmed_not_sent'`) and
     /// NEVER dispatched to the host (Issue #40 AC3/AC4).
@@ -264,6 +267,38 @@ pub struct PendingSlotPolicy<'a> {
     pub replace_id: Option<&'a str>,
 }
 
+/// Outcome of terminating queued items for a confirmed-ended or replaced target instance,
+/// carrying both ended `ask_id`s (to wake waiters) and deduplicated agent initiator instance IDs
+/// that received durable `target_closed` notifications (to nudge post-commit, P-C2.1).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TerminatedQueueOutcome {
+    pub ended_ask_ids: Vec<String>,
+    pub notification_target_ids: Vec<String>,
+}
+
+impl TerminatedQueueOutcome {
+    pub fn merge(&mut self, other: TerminatedQueueOutcome) {
+        for id in other.ended_ask_ids {
+            if !self.ended_ask_ids.contains(&id) {
+                self.ended_ask_ids.push(id);
+            }
+        }
+        for id in other.notification_target_ids {
+            if !self.notification_target_ids.contains(&id) {
+                self.notification_target_ids.push(id);
+            }
+        }
+    }
+
+    pub fn push_ended_ask_ids<I: IntoIterator<Item = String>>(&mut self, ids: I) {
+        for id in ids {
+            if !self.ended_ask_ids.contains(&id) {
+                self.ended_ask_ids.push(id);
+            }
+        }
+    }
+}
+
 /// Snapshot of the existing unstarted pending item occupying an ordinary sender's slot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExistingPendingSlot {
@@ -274,6 +309,7 @@ pub struct ExistingPendingSlot {
     pub target_address: String,
     pub subject: Option<String>,
     pub body: String,
+    pub body_is_escaped: bool,
     pub created_at: i64,
     pub waited_ms: i64,
     pub defer_reason: Option<DeliveryDeferReason>,
@@ -355,8 +391,16 @@ pub struct CancelledTaskRecord {
     pub reason: String,
 }
 
+/// Outcome of atomically deferring a batch (`defer_queue_batch_detailed`, P4 / FIX-04).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QueueDeferOutcome {
+    pub requeued_ids: Vec<String>,
+    pub cancelled_ids: Vec<String>,
+    pub affected_targets: Vec<String>,
+}
+
 /// Outcome of coordinated management client revocation including atomic cancellation of that
-/// authorization's unstarted queued items (Issue #40 AC3/AC4).
+/// authorization's unstarted queued items (Issue #40 AC3/AC4, M1 / FIX-04).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RevokeClientOutcome {
     pub revoked_at: i64,
@@ -364,6 +408,10 @@ pub struct RevokeClientOutcome {
     pub credential_removed: bool,
     pub cancelled_task_ids: Vec<String>,
     pub affected_target_instance_ids: Vec<String>,
+    /// In-flight (`sending` or `delivery_unknown`) items belonging to the revoked client that
+    /// were NOT blindly cancelled inside the revoke tx and require post-commit verification (M1).
+    pub inflight_task_ids: Vec<String>,
+    pub inflight_target_instance_ids: Vec<String>,
 }
 
 /// Internal result of checking an ordinary sender's shared pending slot inside Transaction A.
@@ -399,7 +447,10 @@ pub enum QueueBatchClaimResult {
     /// Target is a sub-agent currently busy with an active managed turn for another ask.
     TurnBusy(SubagentBusyReason),
     /// Target instance was already ended (`ended_at IS NOT NULL`); queued items terminated.
-    TargetEnded { ended_ask_ids: Vec<String> },
+    TargetEnded {
+        ended_ask_ids: Vec<String>,
+        notification_target_ids: Vec<String>,
+    },
     /// Head queued management item's authorization was revoked or superseded before send claim;
     /// atomically cancelled (`state = 'cancelled'`, `claim_state = 'confirmed_not_sent'`) and
     /// NEVER dispatched to the host (Issue #40 AC3/AC4).
@@ -1029,47 +1080,123 @@ pub(crate) fn insert_queue_item_in_tx(
     rendered_envelope: &str,
     now_ms: i64,
 ) -> Result<(), PatmatError> {
+    insert_queue_item_with_raw_body_in_tx(
+        tx,
+        schema_version,
+        message_id,
+        operation_id,
+        meta,
+        input_marker,
+        rendered_envelope,
+        None,
+        now_ms,
+    )
+}
+
+/// Insert a new `delivery_queue` row, optionally recording `pending_raw_body` on schema v7+
+/// for pending `tell` notices (P10 / FIX-15; cleared to `NULL` on terminal state).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn insert_queue_item_with_raw_body_in_tx(
+    tx: &Transaction<'_>,
+    schema_version: i64,
+    message_id: &str,
+    operation_id: &str,
+    meta: &QueueEnqueueMeta<'_>,
+    input_marker: &str,
+    rendered_envelope: &str,
+    pending_raw_body: Option<&str>,
+    now_ms: i64,
+) -> Result<(), PatmatError> {
     if schema_version < 3 {
         return Ok(());
     }
-    tx.execute(
-        "INSERT INTO delivery_queue (
-            message_id, operation_id, message_kind, origin_class, from_type, from_id,
-            auth_scope, auth_connection_id, auth_conversation_id,
-            target_host, target_session_id, target_instance_id, target_pane_id,
-            target_address, target_display, input_marker, rendered_envelope, subject,
-            state, claim_state, attempt_count, defer_reason, last_error_code,
-            last_error_message, last_attempt_at, claimed_at, created_at, updated_at, finished_at
-         ) VALUES (
-            ?1, ?2, ?3, ?4, ?5, ?6,
-            ?7, ?8, ?9,
-            ?10, ?11, ?12, ?13,
-            ?14, ?15, ?16, ?17, ?18,
-            'queued', 'unclaimed', 0, NULL, NULL,
-            NULL, NULL, NULL, ?19, ?19, NULL
-         )",
-        params![
-            message_id,
-            operation_id,
-            meta.message_kind.as_str(),
-            meta.origin_class.as_str(),
-            meta.from_type,
-            meta.from_id,
-            meta.auth_scope,
-            meta.auth_connection_id,
-            meta.auth_conversation_id,
-            meta.target_host.as_str(),
-            meta.target_session_id,
-            meta.target_instance_id,
-            meta.target_pane_id,
-            meta.target_address,
-            meta.target_display,
-            input_marker,
-            rendered_envelope,
-            meta.subject,
-            now_ms,
-        ],
-    )
+    if schema_version >= 7 {
+        let stored_raw_body = if meta.message_kind == QueueMessageKind::Tell {
+            pending_raw_body
+        } else {
+            None
+        };
+        tx.execute(
+            "INSERT INTO delivery_queue (
+                message_id, operation_id, message_kind, origin_class, from_type, from_id,
+                auth_scope, auth_connection_id, auth_conversation_id,
+                target_host, target_session_id, target_instance_id, target_pane_id,
+                target_address, target_display, input_marker, rendered_envelope, subject,
+                state, claim_state, attempt_count, defer_reason, last_error_code,
+                last_error_message, last_attempt_at, claimed_at, created_at, updated_at, finished_at,
+                pending_raw_body
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6,
+                ?7, ?8, ?9,
+                ?10, ?11, ?12, ?13,
+                ?14, ?15, ?16, ?17, ?18,
+                'queued', 'unclaimed', 0, NULL, NULL,
+                NULL, NULL, NULL, ?19, ?19, NULL,
+                ?20
+             )",
+            params![
+                message_id,
+                operation_id,
+                meta.message_kind.as_str(),
+                meta.origin_class.as_str(),
+                meta.from_type,
+                meta.from_id,
+                meta.auth_scope,
+                meta.auth_connection_id,
+                meta.auth_conversation_id,
+                meta.target_host.as_str(),
+                meta.target_session_id,
+                meta.target_instance_id,
+                meta.target_pane_id,
+                meta.target_address,
+                meta.target_display,
+                input_marker,
+                rendered_envelope,
+                meta.subject,
+                now_ms,
+                stored_raw_body,
+            ],
+        )
+    } else {
+        tx.execute(
+            "INSERT INTO delivery_queue (
+                message_id, operation_id, message_kind, origin_class, from_type, from_id,
+                auth_scope, auth_connection_id, auth_conversation_id,
+                target_host, target_session_id, target_instance_id, target_pane_id,
+                target_address, target_display, input_marker, rendered_envelope, subject,
+                state, claim_state, attempt_count, defer_reason, last_error_code,
+                last_error_message, last_attempt_at, claimed_at, created_at, updated_at, finished_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6,
+                ?7, ?8, ?9,
+                ?10, ?11, ?12, ?13,
+                ?14, ?15, ?16, ?17, ?18,
+                'queued', 'unclaimed', 0, NULL, NULL,
+                NULL, NULL, NULL, ?19, ?19, NULL
+             )",
+            params![
+                message_id,
+                operation_id,
+                meta.message_kind.as_str(),
+                meta.origin_class.as_str(),
+                meta.from_type,
+                meta.from_id,
+                meta.auth_scope,
+                meta.auth_connection_id,
+                meta.auth_conversation_id,
+                meta.target_host.as_str(),
+                meta.target_session_id,
+                meta.target_instance_id,
+                meta.target_pane_id,
+                meta.target_address,
+                meta.target_display,
+                input_marker,
+                rendered_envelope,
+                meta.subject,
+                now_ms,
+            ],
+        )
+    }
     .map_err(|e| {
         store_err(
             ErrorCode::StoreFailure,
@@ -1265,6 +1392,46 @@ pub(crate) fn check_subagent_busy_in_conn(
                 }));
             }
         }
+
+        // P4 / FIX-04: Parent queued asks no longer open `managed_turns(state='active')` until
+        // send-claim time, so also detect pending `origin_class = 'parent'` items here to prevent
+        // duplicate concurrent parent asks or queue jumping.
+        let order_by = queue_fifo_order_by(schema_version);
+        let parent_sql = format!(
+            "SELECT message_id, operation_id, from_id, state, defer_reason
+             FROM delivery_queue
+             WHERE target_instance_id = ?1
+               AND origin_class = 'parent'
+               AND state IN ('queued', 'sending')
+             ORDER BY {order_by}
+             LIMIT 1"
+        );
+        let parent_head: Option<(String, String, String, String, Option<String>)> = conn
+            .query_row(&parent_sql, params![child_instance_id], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("load head pending parent queue for {child_instance_id}: {e}"),
+                )
+            })?;
+        if let Some((msg_id, op_id, from_id, st_raw, defer_raw)) = parent_head {
+            return Ok(Some(SubagentBusyReason::PendingParentQueue {
+                head_message_id: msg_id,
+                head_operation_id: op_id,
+                initiator_id: from_id,
+                queue_state: QueueItemState::parse(&st_raw).unwrap_or(QueueItemState::Queued),
+                defer_reason: defer_raw.as_deref().and_then(DeliveryDeferReason::parse),
+            }));
+        }
     }
 
     Ok(None)
@@ -1315,6 +1482,34 @@ pub(crate) fn load_ask_queue_summary_in_conn(
     }
 }
 
+/// Clear transient `pending_raw_body` for a `tell` notice once it leaves active `queued`/`sending`
+/// states on schema v7+ (P-C5.1 privacy boundary).
+fn clear_terminal_tell_raw_body_in_tx(
+    tx: &Transaction<'_>,
+    schema_version: i64,
+    message_id: &str,
+) -> Result<(), PatmatError> {
+    if schema_version < 7 {
+        return Ok(());
+    }
+    tx.execute(
+        "UPDATE delivery_queue
+         SET pending_raw_body = NULL
+         WHERE message_id = ?1
+           AND message_kind = 'tell'
+           AND state NOT IN ('queued', 'sending')
+           AND pending_raw_body IS NOT NULL",
+        params![message_id],
+    )
+    .map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!("clear terminal pending_raw_body for {message_id}: {e}"),
+        )
+    })?;
+    Ok(())
+}
+
 /// Terminate all remaining `queued` (confirmed-not-sent) items for a confirmed-ended or replaced
 /// target instance inside an existing `BEGIN IMMEDIATE` transaction (Issue #39 AC4).
 ///
@@ -1328,13 +1523,84 @@ pub(crate) fn terminate_queued_items_for_ended_target_in_tx(
     answered_ask_ms: i64,
     now_ms: i64,
 ) -> Result<Vec<String>, PatmatError> {
+    Ok(terminate_queued_items_for_ended_target_detailed_in_tx(
+        tx,
+        schema_version,
+        target_instance_id,
+        reason_code,
+        answered_ask_ms,
+        now_ms,
+    )?
+    .ended_ask_ids)
+}
+
+pub(crate) fn terminate_queued_items_for_ended_target_detailed_in_tx(
+    tx: &Transaction<'_>,
+    schema_version: i64,
+    target_instance_id: &str,
+    reason_code: &str,
+    answered_ask_ms: i64,
+    now_ms: i64,
+) -> Result<TerminatedQueueOutcome, PatmatError> {
+    terminate_queued_items_for_ended_target_inner_in_tx(
+        tx,
+        schema_version,
+        target_instance_id,
+        reason_code,
+        answered_ask_ms,
+        now_ms,
+        true,
+    )
+}
+
+pub(crate) fn terminate_queued_items_for_ended_target_without_notifications_in_tx(
+    tx: &Transaction<'_>,
+    schema_version: i64,
+    target_instance_id: &str,
+    reason_code: &str,
+    answered_ask_ms: i64,
+    now_ms: i64,
+) -> Result<Vec<String>, PatmatError> {
+    Ok(terminate_queued_items_for_ended_target_inner_in_tx(
+        tx,
+        schema_version,
+        target_instance_id,
+        reason_code,
+        answered_ask_ms,
+        now_ms,
+        false,
+    )?
+    .ended_ask_ids)
+}
+
+fn terminate_queued_items_for_ended_target_inner_in_tx(
+    tx: &Transaction<'_>,
+    schema_version: i64,
+    target_instance_id: &str,
+    reason_code: &str,
+    answered_ask_ms: i64,
+    now_ms: i64,
+    enqueue_notifications: bool,
+) -> Result<TerminatedQueueOutcome, PatmatError> {
     if schema_version < 3 {
-        return Ok(Vec::new());
+        return Ok(TerminatedQueueOutcome::default());
     }
-    let queued_rows: Vec<(String, String, String, String, String)> = {
+    type EndedQueuedRow = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+    );
+    let queued_rows: Vec<EndedQueuedRow> = {
         let order_by = queue_fifo_order_by(schema_version);
         let sql = format!(
-            "SELECT message_id, operation_id, message_kind, target_host, target_address
+            "SELECT message_id, operation_id, message_kind, target_host, target_address,
+                    from_type, from_id, target_pane_id, subject
              FROM delivery_queue
              WHERE target_instance_id = ?1 AND state = 'queued'
              ORDER BY {order_by}"
@@ -1353,6 +1619,10 @@ pub(crate) fn terminate_queued_items_for_ended_target_in_tx(
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
                 ))
             })
             .map_err(|e| {
@@ -1370,10 +1640,27 @@ pub(crate) fn terminate_queued_items_for_ended_target_in_tx(
     };
 
     if queued_rows.is_empty() {
-        return Ok(Vec::new());
+        return Ok(TerminatedQueueOutcome::default());
     }
 
-    let safe_reason = sanitize_persisted_error_message(reason_code);
+    let target_kind: Option<String> = tx
+        .query_row(
+            "SELECT kind FROM instances WHERE instance_id = ?1",
+            params![target_instance_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("load ended target kind {target_instance_id}: {e}"),
+            )
+        })?;
+
+    let safe_reason = crate::notifications::sanitize_notification_close_reason(
+        &sanitize_persisted_error_message(reason_code),
+    );
+    let safe_close_reason = safe_reason.clone();
     let evidence_json = serde_json::json!({
         "receipt": false,
         "target_gone_reason": safe_reason,
@@ -1382,22 +1669,41 @@ pub(crate) fn terminate_queued_items_for_ended_target_in_tx(
     validate_persisted_evidence_json(&evidence_json)?;
     let failed_expires_at = now_ms.saturating_add(answered_ask_ms);
 
-    let mut affected_asks = Vec::new();
-    for (msg_id, op_id, kind, host, target_addr) in queued_rows {
+    let mut outcome = TerminatedQueueOutcome::default();
+    for (msg_id, op_id, kind, host, target_addr, from_type, from_id, target_pane_id, subject) in
+        queued_rows
+    {
         let clear_body = kind == "tell";
-        tx.execute(
-            "UPDATE delivery_queue
-             SET state = 'ended_target_gone',
-                 claim_state = 'confirmed_not_sent',
-                 defer_reason = NULL,
-                 last_error_code = ?1,
-                 last_error_message = 'target instance exited or was replaced before delivery',
-                 rendered_envelope = CASE WHEN ?2 THEN '' ELSE rendered_envelope END,
-                 updated_at = ?3,
-                 finished_at = ?3
-             WHERE message_id = ?4 AND state = 'queued'",
-            params![safe_reason, clear_body, now_ms, msg_id],
-        )
+        if schema_version >= 7 {
+            tx.execute(
+                "UPDATE delivery_queue
+                 SET state = 'ended_target_gone',
+                     claim_state = 'confirmed_not_sent',
+                     defer_reason = NULL,
+                     last_error_code = ?1,
+                     last_error_message = 'target instance exited or was replaced before delivery',
+                     rendered_envelope = CASE WHEN ?2 THEN '' ELSE rendered_envelope END,
+                     pending_raw_body = CASE WHEN ?2 THEN NULL ELSE pending_raw_body END,
+                     updated_at = ?3,
+                     finished_at = ?3
+                 WHERE message_id = ?4 AND state = 'queued'",
+                params![safe_reason, clear_body, now_ms, msg_id],
+            )
+        } else {
+            tx.execute(
+                "UPDATE delivery_queue
+                 SET state = 'ended_target_gone',
+                     claim_state = 'confirmed_not_sent',
+                     defer_reason = NULL,
+                     last_error_code = ?1,
+                     last_error_message = 'target instance exited or was replaced before delivery',
+                     rendered_envelope = CASE WHEN ?2 THEN '' ELSE rendered_envelope END,
+                     updated_at = ?3,
+                     finished_at = ?3
+                 WHERE message_id = ?4 AND state = 'queued'",
+                params![safe_reason, clear_body, now_ms, msg_id],
+            )
+        }
         .map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
@@ -1461,7 +1767,9 @@ pub(crate) fn terminate_queued_items_for_ended_target_in_tx(
                 )
             })?;
             turns::release_failed_undelivered_turn_in_tx(tx, schema_version, &msg_id)?;
-            affected_asks.push(msg_id.clone());
+            if !outcome.ended_ask_ids.contains(&msg_id) {
+                outcome.ended_ask_ids.push(msg_id.clone());
+            }
         }
         update_parent_resolution_outcome_for_retry_in_tx(
             tx,
@@ -1470,9 +1778,70 @@ pub(crate) fn terminate_queued_items_for_ended_target_in_tx(
             "redispatch_target_gone",
             now_ms,
         )?;
+
+        // M2 / FIX-08: Enqueue durable `target_closed` notification for asynchronous agent
+        // initiators inside this same transaction (idempotent via UNIQUE(task_id, kind, rev)).
+        if enqueue_notifications
+            && from_type == "agent"
+            && from_id != target_instance_id
+            && matches!(kind.as_str(), "ask" | "send_message" | "tell")
+            && schema_version >= crate::notifications::NOTIFICATION_JOBS_SCHEMA_VERSION
+        {
+            let task_kind = if kind == "tell" {
+                crate::notifications::NotificationTaskKind::Tell
+            } else {
+                crate::notifications::NotificationTaskKind::Ask
+            };
+            let affected_kind = format!("queued_{kind}");
+            let payload = crate::notifications::TargetClosedNotificationPayload {
+                affected_kind: crate::notifications::sanitize_notification_payload_scalar(
+                    &affected_kind,
+                ),
+                actual_outcome: Some("queue_ended_target_gone".to_string()),
+                previous_state: Some("queued".to_string()),
+                close_reason: Some(safe_close_reason.clone()),
+                closed_target_instance_id:
+                    crate::notifications::sanitize_notification_payload_scalar(target_instance_id),
+                target_address: crate::notifications::sanitize_notification_payload_scalar(
+                    &target_addr,
+                ),
+                target_kind: target_kind
+                    .as_deref()
+                    .and_then(crate::notifications::sanitize_notification_payload_scalar),
+                target_pane_id: crate::notifications::sanitize_notification_payload_scalar(
+                    &target_pane_id,
+                ),
+                subject: subject
+                    .as_deref()
+                    .and_then(crate::notifications::sanitize_notification_payload_scalar),
+                turn: None,
+                message_kind: Some(kind.clone()),
+            };
+            let payload_json = payload.to_validated_json()?;
+            let enq = crate::notifications::enqueue_notification_job_in_tx(
+                tx,
+                schema_version,
+                &crate::notifications::EnqueueNotificationJobParams {
+                    task_id: &msg_id,
+                    task_kind,
+                    notification_kind: crate::notifications::NotificationKind::TargetClosed,
+                    revision_seq: 0,
+                    target_instance_id: &from_id,
+                    close_reason: Some(&safe_close_reason),
+                    payload_json: Some(&payload_json),
+                    now_ms,
+                },
+            )?;
+            if (enq.was_inserted()
+                || enq.record().state == crate::notifications::NotificationJobState::Pending)
+                && !outcome.notification_target_ids.contains(&from_id)
+            {
+                outcome.notification_target_ids.push(from_id);
+            }
+        }
     }
 
-    Ok(affected_asks)
+    Ok(outcome)
 }
 
 /// When a managed turn is explicitly closed (`abandoned`, `interrupted`, `answered`, `refused`,
@@ -1579,8 +1948,9 @@ fn load_queue_item_by_operation_id_in_conn(
 
 fn load_item_subject_and_body_in_tx(
     tx: &Connection,
+    schema_version: i64,
     item: &DeliveryQueueItem,
-) -> Result<(Option<String>, String), PatmatError> {
+) -> Result<(Option<String>, String, bool), PatmatError> {
     if matches!(
         item.message_kind,
         QueueMessageKind::Ask | QueueMessageKind::SendMessage
@@ -1599,11 +1969,29 @@ fn load_item_subject_and_body_in_tx(
                 )
             })?;
         if let Some((subject, body)) = ask_row {
-            return Ok((Some(subject), body));
+            return Ok((Some(subject), body, false));
         }
     }
-    let body = extract_tell_body_from_envelope(&item.rendered_envelope);
-    Ok((item.subject.clone(), body))
+    if schema_version >= 7 && item.message_kind == QueueMessageKind::Tell {
+        let raw_body: Option<Option<String>> = tx
+            .query_row(
+                "SELECT pending_raw_body FROM delivery_queue WHERE message_id = ?1",
+                params![item.message_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("load pending tell raw body {}: {e}", item.message_id),
+                )
+            })?;
+        if let Some(Some(body)) = raw_body {
+            return Ok((item.subject.clone(), body, false));
+        }
+    }
+    let (body, body_is_escaped) = extract_tell_body_conservative(&item.rendered_envelope);
+    Ok((item.subject.clone(), body, body_is_escaped))
 }
 
 /// Check whether a desktop management pairing referenced by `auth_scope` is STILL active in
@@ -1777,8 +2165,30 @@ pub(crate) fn transition_queued_item_terminal_in_tx(
     let clean_msg = sanitize_persisted_error_message(&last_error_message);
     let clear_body = item.message_kind == QueueMessageKind::Tell;
 
-    let changed = tx
-        .execute(
+    let changed = if schema_version >= 7 {
+        tx.execute(
+            "UPDATE delivery_queue
+             SET state = ?1,
+                 claim_state = 'confirmed_not_sent',
+                 defer_reason = NULL,
+                 last_error_code = ?2,
+                 last_error_message = ?3,
+                 rendered_envelope = CASE WHEN ?4 THEN '' ELSE rendered_envelope END,
+                 pending_raw_body = CASE WHEN ?4 THEN NULL ELSE pending_raw_body END,
+                 updated_at = ?5,
+                 finished_at = ?5
+             WHERE message_id = ?6 AND state = 'queued'",
+            params![
+                new_state,
+                host_code,
+                clean_msg,
+                clear_body,
+                now_ms,
+                item.message_id,
+            ],
+        )
+    } else {
+        tx.execute(
             "UPDATE delivery_queue
              SET state = ?1,
                  claim_state = 'confirmed_not_sent',
@@ -1798,15 +2208,16 @@ pub(crate) fn transition_queued_item_terminal_in_tx(
                 item.message_id,
             ],
         )
-        .map_err(|e| {
-            store_err(
-                ErrorCode::StoreFailure,
-                format!(
-                    "transition queued item {} to {new_state}: {e}",
-                    item.message_id
-                ),
-            )
-        })?;
+    }
+    .map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!(
+                "transition queued item {} to {new_state}: {e}",
+                item.message_id
+            ),
+        )
+    })?;
     if changed != 1 {
         return Ok(false);
     }
@@ -2045,7 +2456,8 @@ pub(crate) fn check_and_prepare_ordinary_slot_in_tx(
         if replace_requested {
             return Ok(OrdinarySlotCheck::Replace(Box::new(item)));
         }
-        let (subject, body) = load_item_subject_and_body_in_tx(tx, &item)?;
+        let (subject, body, body_is_escaped) =
+            load_item_subject_and_body_in_tx(tx, schema_version, &item)?;
         let waited_ms = now_ms.saturating_sub(item.created_at).max(0);
         return Ok(OrdinarySlotCheck::Occupied(ExistingPendingSlot {
             message_id: item.message_id,
@@ -2055,6 +2467,7 @@ pub(crate) fn check_and_prepare_ordinary_slot_in_tx(
             target_address: item.target_address,
             subject,
             body,
+            body_is_escaped,
             created_at: item.created_at,
             waited_ms,
             defer_reason: item.defer_reason,
@@ -2156,70 +2569,94 @@ pub(crate) fn mark_queue_item_replaced_in_tx(
 }
 
 /// Atomically cancel ONLY the unstarted `queued` management items belonging to `client_id` inside
-/// `revoke_management_client_coordinated_inner`'s `BEGIN IMMEDIATE` transaction (Issue #40 AC3/AC4).
+/// `revoke_management_client_coordinated_inner`'s `BEGIN IMMEDIATE` transaction (Issue #40 AC3/AC4,
+/// M1 / FIX-04).
 ///
-/// NEVER touches `sending`, `delivered`, `delivery_unknown`, or other senders'/clients' items.
-/// Returns `(cancelled_message_ids, deduplicated_affected_target_instance_ids)`.
+/// NEVER cancels `sending`, `delivered`, `delivery_unknown`, or other senders'/clients' items
+/// inside the revoke tx; instead collects in-flight (`sending` / `delivery_unknown`) items
+/// belonging to `client_id` so the daemon can reconcile their true state post-commit.
+/// Returns `(cancelled_ids, affected_targets, inflight_ids, inflight_targets)`.
+pub(crate) type RevokeClientQueueChanges = (Vec<String>, Vec<String>, Vec<String>, Vec<String>);
+
 pub(crate) fn cancel_queued_items_for_revoked_client_in_tx(
     tx: &Transaction<'_>,
     schema_version: i64,
     client_id: &str,
     answered_ask_ms: i64,
     now_ms: i64,
-) -> Result<(Vec<String>, Vec<String>), PatmatError> {
+) -> Result<RevokeClientQueueChanges, PatmatError> {
     if schema_version < 3 {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
     }
-    let queued_mgmt_items: Vec<DeliveryQueueItem> = {
+    let pending_mgmt_items: Vec<DeliveryQueueItem> = {
         let cols = queue_item_select_cols(schema_version);
         let order_by = queue_fifo_order_by(schema_version);
         let sql = format!(
             "SELECT {cols}
              FROM delivery_queue
-             WHERE state = 'queued' AND origin_class = 'management'
+             WHERE state IN ('queued', 'sending', 'delivery_unknown')
+               AND origin_class = 'management'
              ORDER BY {order_by}"
         );
         let mut stmt = tx.prepare(&sql).map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
-                format!("prepare queued management items for revoke {client_id}: {e}"),
+                format!("prepare pending management items for revoke {client_id}: {e}"),
             )
         })?;
         let rows = stmt.query_map([], decode_queue_item_row).map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
-                format!("query queued management items for revoke {client_id}: {e}"),
+                format!("query pending management items for revoke {client_id}: {e}"),
             )
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
-                format!("read queued management items for revoke {client_id}: {e}"),
+                format!("read pending management items for revoke {client_id}: {e}"),
             )
         })?
     };
 
     let mut cancelled_ids = Vec::new();
     let mut affected_targets = Vec::new();
-    for item in queued_mgmt_items {
+    let mut inflight_ids = Vec::new();
+    let mut inflight_targets = Vec::new();
+    for item in pending_mgmt_items {
         if !auth_scope_belongs_to_management_client(&item.auth_scope, client_id) {
             continue;
         }
-        if transition_queued_item_terminal_in_tx(
-            tx,
-            schema_version,
-            &item,
-            QueueCancelMode::CancelledByRevocation { client_id },
-            answered_ask_ms,
-            now_ms,
-        )? {
-            cancelled_ids.push(item.message_id);
-            if !affected_targets.contains(&item.target_instance_id) {
-                affected_targets.push(item.target_instance_id);
+        match item.state {
+            QueueItemState::Queued => {
+                if transition_queued_item_terminal_in_tx(
+                    tx,
+                    schema_version,
+                    &item,
+                    QueueCancelMode::CancelledByRevocation { client_id },
+                    answered_ask_ms,
+                    now_ms,
+                )? {
+                    cancelled_ids.push(item.message_id);
+                    if !affected_targets.contains(&item.target_instance_id) {
+                        affected_targets.push(item.target_instance_id);
+                    }
+                }
             }
+            QueueItemState::Sending | QueueItemState::DeliveryUnknown => {
+                inflight_ids.push(item.message_id);
+                if !inflight_targets.contains(&item.target_instance_id) {
+                    inflight_targets.push(item.target_instance_id);
+                }
+            }
+            _ => {}
         }
     }
-    Ok((cancelled_ids, affected_targets))
+    Ok((
+        cancelled_ids,
+        affected_targets,
+        inflight_ids,
+        inflight_targets,
+    ))
 }
 
 fn classify_missing_or_legacy_for_cancel_in_tx(
@@ -2539,6 +2976,7 @@ pub(crate) fn recover_queue_on_startup_in_tx(
                 format!("recover sending queue item {}: {e}", item.message_id),
             )
         })?;
+        clear_terminal_tell_raw_body_in_tx(tx, schema_version, &item.message_id)?;
 
         tx.execute(
             "UPDATE deliveries
@@ -2750,6 +3188,25 @@ pub(crate) fn recover_queue_on_startup_in_tx(
                 format!("mark queued items confirmed_not_sent on startup: {e}"),
             )
         })?;
+
+    // P-C5.1: Idempotent v7+ startup scrub ensuring zero terminal `tell` rows retain transient
+    // `pending_raw_body` (including pre-fix `delivery_unknown` rows).
+    if schema_version >= 7 {
+        tx.execute(
+            "UPDATE delivery_queue
+             SET pending_raw_body = NULL
+             WHERE message_kind = 'tell'
+               AND state NOT IN ('queued', 'sending')
+               AND pending_raw_body IS NOT NULL",
+            [],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("scrub terminal tell pending_raw_body on startup: {e}"),
+            )
+        })?;
+    }
 
     Ok(report)
 }
@@ -3023,7 +3480,7 @@ impl Store {
             })?;
         if !matches!(ended_at, Some(None)) {
             let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
-            let ended_ask_ids = terminate_queued_items_for_ended_target_in_tx(
+            let outcome = terminate_queued_items_for_ended_target_detailed_in_tx(
                 &tx,
                 self.schema_version,
                 &item.target_instance_id,
@@ -3037,7 +3494,10 @@ impl Store {
                     format!("commit ended target cleanup in claim: {e}"),
                 )
             })?;
-            return Ok(QueueClaimResult::TargetEnded { ended_ask_ids });
+            return Ok(QueueClaimResult::TargetEnded {
+                ended_ask_ids: outcome.ended_ask_ids,
+                notification_target_ids: outcome.notification_target_ids,
+            });
         }
 
         // 1b. (#40 AC3/AC4) For desktop management items, re-verify inside `BEGIN IMMEDIATE` that
@@ -3123,7 +3583,7 @@ impl Store {
         if let Some((parent_id, rel_ended)) = target_parent {
             if rel_ended.is_some() {
                 let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
-                let ended_ask_ids = terminate_queued_items_for_ended_target_in_tx(
+                let outcome = terminate_queued_items_for_ended_target_detailed_in_tx(
                     &tx,
                     self.schema_version,
                     &item.target_instance_id,
@@ -3137,7 +3597,10 @@ impl Store {
                         format!("commit ended subagent cleanup in claim: {e}"),
                     )
                 })?;
-                return Ok(QueueClaimResult::TargetEnded { ended_ask_ids });
+                return Ok(QueueClaimResult::TargetEnded {
+                    ended_ask_ids: outcome.ended_ask_ids,
+                    notification_target_ids: outcome.notification_target_ids,
+                });
             }
             let open_turn: Option<(String, i64, String, String, String)> = tx
                 .query_row(
@@ -3403,7 +3866,7 @@ impl Store {
             })?;
         if !matches!(ended_at, Some(None)) {
             let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
-            let ended_ask_ids = terminate_queued_items_for_ended_target_in_tx(
+            let outcome = terminate_queued_items_for_ended_target_detailed_in_tx(
                 &tx,
                 self.schema_version,
                 target_instance_id,
@@ -3417,7 +3880,10 @@ impl Store {
                     format!("commit ended target cleanup in batch claim: {e}"),
                 )
             })?;
-            return Ok(QueueBatchClaimResult::TargetEnded { ended_ask_ids });
+            return Ok(QueueBatchClaimResult::TargetEnded {
+                ended_ask_ids: outcome.ended_ask_ids,
+                notification_target_ids: outcome.notification_target_ids,
+            });
         }
 
         // 2. Check per-target pause state (e.g. `delivery_unknown`).
@@ -3607,7 +4073,7 @@ impl Store {
         if let Some((parent_id, rel_ended)) = target_parent {
             if rel_ended.is_some() {
                 let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
-                let ended_ask_ids = terminate_queued_items_for_ended_target_in_tx(
+                let outcome = terminate_queued_items_for_ended_target_detailed_in_tx(
                     &tx,
                     self.schema_version,
                     target_instance_id,
@@ -3621,7 +4087,10 @@ impl Store {
                         format!("commit ended subagent cleanup in batch claim: {e}"),
                     )
                 })?;
-                return Ok(QueueBatchClaimResult::TargetEnded { ended_ask_ids });
+                return Ok(QueueBatchClaimResult::TargetEnded {
+                    ended_ask_ids: outcome.ended_ask_ids,
+                    notification_target_ids: outcome.notification_target_ids,
+                });
             }
             let head_id = pending[0].message_id.clone();
             let head_kind = pending[0].message_kind;
@@ -3959,6 +4428,7 @@ impl Store {
 
     /// Record a deferral atomically across one or more batch items (either pre-claim from
     /// `queued`, OR post-claim from `sending` ONLY when host explicitly proved `receipt = false`).
+    /// Thin compatibility wrapper over [`Store::defer_queue_batch_detailed`].
     #[allow(clippy::too_many_arguments)]
     pub fn defer_queue_batch(
         &mut self,
@@ -3970,11 +4440,43 @@ impl Store {
         reset_first_prompt_prefix: bool,
         now_ms: i64,
     ) -> Result<usize, PatmatError> {
+        let outcome = self.defer_queue_batch_detailed(
+            message_ids,
+            from_sending,
+            reason,
+            error_code,
+            error_message,
+            reset_first_prompt_prefix,
+            now_ms,
+        )?;
+        Ok(outcome.requeued_ids.len())
+    }
+
+    /// Detailed atomic deferral across one or more batch items (P4 / FIX-04):
+    /// - Verifies expected state (`sending` + `claim_state = 'claimed'` when `from_sending`) and
+    ///   absence of any delivery/reply/auto-result evidence before rolling back.
+    /// - Re-checks management authorization (`auth_scope` & pairing generation) before re-queueing:
+    ///   if revoked while `sending`, cancels atomically (`credential_revoked`) instead of re-queueing.
+    /// - Strictly releases any undelivered `active` `managed_turns` row created for this send attempt.
+    /// - Resets `first_prompt_prefix` when requested and updates `target_queue_states` on unreachable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn defer_queue_batch_detailed(
+        &mut self,
+        message_ids: &[&str],
+        from_sending: bool,
+        reason: DeliveryDeferReason,
+        error_code: Option<&str>,
+        error_message: Option<&str>,
+        reset_first_prompt_prefix: bool,
+        now_ms: i64,
+    ) -> Result<QueueDeferOutcome, PatmatError> {
+        let mut outcome = QueueDeferOutcome::default();
         if self.schema_version < 3 || message_ids.is_empty() {
-            return Ok(0);
+            return Ok(outcome);
         }
         let clean_msg = error_message.map(sanitize_persisted_error_message);
         let clean_code = error_code.map(sanitize_persisted_error_message);
+        let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -3985,34 +4487,252 @@ impl Store {
                 )
             })?;
 
-        let expected_state = if from_sending { "sending" } else { "queued" };
+        let expected_state = if from_sending {
+            QueueItemState::Sending
+        } else {
+            QueueItemState::Queued
+        };
+        let expected_state_str = expected_state.as_str();
         let new_claim_state = SendClaimState::ConfirmedNotSent.as_str();
-        let mut updated_count = 0usize;
         let mut target_meta: Option<(String, String, String)> = None;
 
         for &message_id in message_ids {
-            let target_info: Option<(String, String, String, String)> = tx
+            let Some(item) =
+                load_queue_item_by_message_id_in_conn(&tx, self.schema_version, message_id)?
+            else {
+                continue;
+            };
+            if item.state != expected_state {
+                continue;
+            }
+            if from_sending && item.claim_state != SendClaimState::Claimed {
+                continue;
+            }
+            let has_delivery_or_result: bool = tx
                 .query_row(
-                    "SELECT target_instance_id, target_host, target_session_id, state
-                     FROM delivery_queue WHERE message_id = ?1",
+                    if self.schema_version >= 4 {
+                        "SELECT EXISTS(
+                            SELECT 1 FROM deliveries WHERE message_id = ?1 AND state IN ('delivered', 'unknown')
+                            UNION ALL SELECT 1 FROM replies WHERE ask_id = ?1
+                            UNION ALL SELECT 1 FROM task_results_meta WHERE ask_id = ?1 AND auto_result_saved_at IS NOT NULL
+                        )"
+                    } else {
+                        "SELECT EXISTS(
+                            SELECT 1 FROM deliveries WHERE message_id = ?1 AND state IN ('delivered', 'unknown')
+                            UNION ALL SELECT 1 FROM replies WHERE ask_id = ?1
+                        )"
+                    },
                     params![message_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    |row| row.get(0),
                 )
-                .optional()
                 .map_err(|e| {
                     store_err(
                         ErrorCode::StoreFailure,
-                        format!("load queue item for batch defer {message_id}: {e}"),
+                        format!("check delivery evidence before defer {message_id}: {e}"),
                     )
                 })?;
-            let Some((target_inst, target_host, target_sess, cur_state)) = target_info else {
-                continue;
-            };
-            if cur_state != expected_state {
+            if has_delivery_or_result {
                 continue;
             }
+
             if target_meta.is_none() {
-                target_meta = Some((target_inst, target_host, target_sess));
+                target_meta = Some((
+                    item.target_instance_id.clone(),
+                    item.target_host.as_str().to_string(),
+                    item.target_session_id.clone(),
+                ));
+            }
+
+            let revoked_client = if item.origin_class == QueueOriginClass::Management {
+                check_management_auth_active_in_tx(&tx, &item.auth_scope)?
+            } else {
+                None
+            };
+
+            if let Some(revoked_cid) = revoked_client {
+                let safe_cid = sanitize_persisted_error_message(&revoked_cid);
+                let ev = serde_json::json!({
+                    "receipt": false,
+                    "queue_state": "cancelled",
+                    "error_code": "credential_revoked",
+                    "cancel_reason": "credential_revoked",
+                    "revoked_client_id": safe_cid,
+                })
+                .to_string();
+                validate_persisted_evidence_json(&ev)?;
+                let cancel_msg = sanitize_persisted_error_message(&format!(
+                    "cancelled before delivery: management authorization for {revoked_cid} was revoked"
+                ));
+                let clear_body = item.message_kind == QueueMessageKind::Tell;
+                let changed = if from_sending && self.schema_version >= 7 {
+                    tx.execute(
+                        "UPDATE delivery_queue
+                         SET state = 'cancelled',
+                             claim_state = 'confirmed_not_sent',
+                             defer_reason = NULL,
+                             last_error_code = 'credential_revoked',
+                             last_error_message = ?1,
+                             rendered_envelope = CASE WHEN ?2 THEN '' ELSE rendered_envelope END,
+                             pending_raw_body = CASE WHEN ?2 THEN NULL ELSE pending_raw_body END,
+                             updated_at = ?3,
+                             finished_at = ?3,
+                             batch_id = NULL,
+                             batch_marker = NULL,
+                             batch_size = NULL,
+                             batch_index = NULL
+                         WHERE message_id = ?4 AND state = ?5 AND claim_state = 'claimed'",
+                        params![
+                            cancel_msg,
+                            clear_body,
+                            now_ms,
+                            message_id,
+                            expected_state_str
+                        ],
+                    )
+                } else if from_sending && self.schema_version >= 5 {
+                    tx.execute(
+                        "UPDATE delivery_queue
+                         SET state = 'cancelled',
+                             claim_state = 'confirmed_not_sent',
+                             defer_reason = NULL,
+                             last_error_code = 'credential_revoked',
+                             last_error_message = ?1,
+                             rendered_envelope = CASE WHEN ?2 THEN '' ELSE rendered_envelope END,
+                             updated_at = ?3,
+                             finished_at = ?3,
+                             batch_id = NULL,
+                             batch_marker = NULL,
+                             batch_size = NULL,
+                             batch_index = NULL
+                         WHERE message_id = ?4 AND state = ?5 AND claim_state = 'claimed'",
+                        params![
+                            cancel_msg,
+                            clear_body,
+                            now_ms,
+                            message_id,
+                            expected_state_str
+                        ],
+                    )
+                } else if self.schema_version >= 7 {
+                    tx.execute(
+                        "UPDATE delivery_queue
+                         SET state = 'cancelled',
+                             claim_state = 'confirmed_not_sent',
+                             defer_reason = NULL,
+                             last_error_code = 'credential_revoked',
+                             last_error_message = ?1,
+                             rendered_envelope = CASE WHEN ?2 THEN '' ELSE rendered_envelope END,
+                             pending_raw_body = CASE WHEN ?2 THEN NULL ELSE pending_raw_body END,
+                             updated_at = ?3,
+                             finished_at = ?3
+                         WHERE message_id = ?4 AND state = ?5",
+                        params![
+                            cancel_msg,
+                            clear_body,
+                            now_ms,
+                            message_id,
+                            expected_state_str
+                        ],
+                    )
+                } else {
+                    tx.execute(
+                        "UPDATE delivery_queue
+                         SET state = 'cancelled',
+                             claim_state = 'confirmed_not_sent',
+                             defer_reason = NULL,
+                             last_error_code = 'credential_revoked',
+                             last_error_message = ?1,
+                             rendered_envelope = CASE WHEN ?2 THEN '' ELSE rendered_envelope END,
+                             updated_at = ?3,
+                             finished_at = ?3
+                         WHERE message_id = ?4 AND state = ?5",
+                        params![
+                            cancel_msg,
+                            clear_body,
+                            now_ms,
+                            message_id,
+                            expected_state_str
+                        ],
+                    )
+                }
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("cancel revoked deferred item {message_id}: {e}"),
+                    )
+                })?;
+                if changed == 1 {
+                    tx.execute(
+                        "UPDATE deliveries
+                         SET state = 'failed', host_code = 'credential_revoked', evidence_json = ?1, finished_at = ?2
+                         WHERE message_id = ?3 AND state IN ('queued', 'sending')",
+                        params![ev, now_ms, message_id],
+                    )
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("fail delivery for revoked deferred item {message_id}: {e}"),
+                        )
+                    })?;
+                    let op_err = PatmatError::new(
+                        ErrorCode::Cancelled,
+                        format!(
+                            "Queued {} {} to {} was cancelled before delivery because management authorization for {revoked_cid} was revoked; confirmed not delivered.",
+                            item.message_kind.as_str(),
+                            item.message_id,
+                            item.target_address,
+                        ),
+                    )
+                    .with_stage("delivery")
+                    .with_host(item.target_host.as_str())
+                    .with_target(&item.target_address)
+                    .with_request_id(&item.message_id)
+                    .with_operation_id(&item.operation_id)
+                    .with_delivery(DeliveryCertainty::Failed)
+                    .normalized();
+                    let op_err_json = op_err.to_persisted_json().to_string();
+                    validate_persisted_outcome_json(&op_err_json)?;
+                    tx.execute(
+                        "UPDATE operations
+                         SET state = 'failed', request_id = ?1, outcome_json = ?2, updated_at = ?3
+                         WHERE operation_id = ?4 AND state = 'pending'",
+                        params![item.message_id, op_err_json, now_ms, item.operation_id],
+                    )
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("fail op for revoked deferred item {message_id}: {e}"),
+                        )
+                    })?;
+                    if matches!(
+                        item.message_kind,
+                        QueueMessageKind::Ask | QueueMessageKind::SendMessage
+                    ) {
+                        let failed_expires_at = now_ms.saturating_add(answered_ms);
+                        tx.execute(
+                            "UPDATE asks
+                             SET expires_at = ?1
+                             WHERE id = ?2 AND NOT EXISTS (SELECT 1 FROM replies WHERE ask_id = ?2)",
+                            params![failed_expires_at, message_id],
+                        )
+                        .map_err(|e| {
+                            store_err(
+                                ErrorCode::StoreFailure,
+                                format!("expire revoked deferred ask {message_id}: {e}"),
+                            )
+                        })?;
+                        turns::release_deferred_undelivered_turn_in_tx(
+                            &tx,
+                            self.schema_version,
+                            message_id,
+                        )?;
+                    }
+                    outcome.cancelled_ids.push(item.message_id);
+                    if !outcome.affected_targets.contains(&item.target_instance_id) {
+                        outcome.affected_targets.push(item.target_instance_id);
+                    }
+                }
+                continue;
             }
 
             let changed = if from_sending && self.schema_version >= 5 {
@@ -4020,6 +4740,7 @@ impl Store {
                     "UPDATE delivery_queue
                      SET state = 'queued',
                          claim_state = ?1,
+                         claimed_at = NULL,
                          defer_reason = ?2,
                          last_error_code = ?3,
                          last_error_message = ?4,
@@ -4029,7 +4750,7 @@ impl Store {
                          batch_marker = NULL,
                          batch_size = NULL,
                          batch_index = NULL
-                     WHERE message_id = ?6 AND state = ?7",
+                     WHERE message_id = ?6 AND state = ?7 AND claim_state = 'claimed'",
                     params![
                         new_claim_state,
                         reason.as_str(),
@@ -4037,29 +4758,48 @@ impl Store {
                         clean_msg,
                         now_ms,
                         message_id,
-                        expected_state,
+                        expected_state_str,
+                    ],
+                )
+            } else if from_sending {
+                tx.execute(
+                    "UPDATE delivery_queue
+                     SET state = 'queued',
+                         claim_state = ?1,
+                         claimed_at = NULL,
+                         defer_reason = ?2,
+                         last_error_code = ?3,
+                         last_error_message = ?4,
+                         last_attempt_at = ?5,
+                         updated_at = ?5
+                     WHERE message_id = ?6 AND state = ?7 AND claim_state = 'claimed'",
+                    params![
+                        new_claim_state,
+                        reason.as_str(),
+                        clean_code,
+                        clean_msg,
+                        now_ms,
+                        message_id,
+                        expected_state_str,
                     ],
                 )
             } else {
                 tx.execute(
                     "UPDATE delivery_queue
                      SET state = 'queued',
-                         claim_state = CASE WHEN ?1 THEN ?2 ELSE claim_state END,
-                         defer_reason = ?3,
-                         last_error_code = ?4,
-                         last_error_message = ?5,
-                         last_attempt_at = ?6,
-                         updated_at = ?6
-                     WHERE message_id = ?7 AND state = ?8",
+                         defer_reason = ?1,
+                         last_error_code = ?2,
+                         last_error_message = ?3,
+                         last_attempt_at = ?4,
+                         updated_at = ?4
+                     WHERE message_id = ?5 AND state = ?6",
                     params![
-                        from_sending,
-                        new_claim_state,
                         reason.as_str(),
                         clean_code,
                         clean_msg,
                         now_ms,
                         message_id,
-                        expected_state,
+                        expected_state_str,
                     ],
                 )
             }
@@ -4070,7 +4810,6 @@ impl Store {
                 )
             })?;
             if changed == 1 {
-                updated_count += 1;
                 if from_sending {
                     tx.execute(
                         "UPDATE deliveries
@@ -4084,12 +4823,26 @@ impl Store {
                             format!("reset deferred delivery {message_id}: {e}"),
                         )
                     })?;
+                    if matches!(
+                        item.message_kind,
+                        QueueMessageKind::Ask | QueueMessageKind::SendMessage
+                    ) {
+                        turns::release_deferred_undelivered_turn_in_tx(
+                            &tx,
+                            self.schema_version,
+                            message_id,
+                        )?;
+                    }
+                }
+                outcome.requeued_ids.push(item.message_id);
+                if !outcome.affected_targets.contains(&item.target_instance_id) {
+                    outcome.affected_targets.push(item.target_instance_id);
                 }
             }
         }
 
-        if updated_count == 0 {
-            return Ok(0);
+        if outcome.requeued_ids.is_empty() && outcome.cancelled_ids.is_empty() {
+            return Ok(outcome);
         }
 
         if let Some((target_inst, target_host, target_sess)) = target_meta {
@@ -4115,7 +4868,8 @@ impl Store {
                 })?;
             }
 
-            if reason == DeliveryDeferReason::TargetUnreachable {
+            if reason == DeliveryDeferReason::TargetUnreachable && !outcome.requeued_ids.is_empty()
+            {
                 let unreach = clean_code.as_deref().unwrap_or("target_unreachable");
                 tx.execute(
                     "INSERT INTO target_queue_states (
@@ -4152,7 +4906,7 @@ impl Store {
                 format!("commit defer_queue_batch: {e}"),
             )
         })?;
-        Ok(updated_count)
+        Ok(outcome)
     }
 
     /// Transaction C (Delivered) for a single item (delegates to [`Store::finish_queue_batch_delivered`]).
@@ -4229,19 +4983,36 @@ impl Store {
             let evidence_json = &evidence_jsons[idx];
             let outcome_json = outcome_jsons[idx].as_deref();
             let clear_body = item.message_kind == QueueMessageKind::Tell;
-            tx.execute(
-                "UPDATE delivery_queue
-                 SET state = 'delivered',
-                     claim_state = 'sent',
-                     defer_reason = NULL,
-                     last_error_code = NULL,
-                     last_error_message = NULL,
-                     rendered_envelope = CASE WHEN ?1 THEN '' ELSE rendered_envelope END,
-                     updated_at = ?2,
-                     finished_at = ?2
-                 WHERE message_id = ?3",
-                params![clear_body, now_ms, item.message_id],
-            )
+            if self.schema_version >= 7 {
+                tx.execute(
+                    "UPDATE delivery_queue
+                     SET state = 'delivered',
+                         claim_state = 'sent',
+                         defer_reason = NULL,
+                         last_error_code = NULL,
+                         last_error_message = NULL,
+                         rendered_envelope = CASE WHEN ?1 THEN '' ELSE rendered_envelope END,
+                         pending_raw_body = CASE WHEN ?1 THEN NULL ELSE pending_raw_body END,
+                         updated_at = ?2,
+                         finished_at = ?2
+                     WHERE message_id = ?3",
+                    params![clear_body, now_ms, item.message_id],
+                )
+            } else {
+                tx.execute(
+                    "UPDATE delivery_queue
+                     SET state = 'delivered',
+                         claim_state = 'sent',
+                         defer_reason = NULL,
+                         last_error_code = NULL,
+                         last_error_message = NULL,
+                         rendered_envelope = CASE WHEN ?1 THEN '' ELSE rendered_envelope END,
+                         updated_at = ?2,
+                         finished_at = ?2
+                     WHERE message_id = ?3",
+                    params![clear_body, now_ms, item.message_id],
+                )
+            }
             .map_err(|e| {
                 store_err(
                     ErrorCode::StoreFailure,
@@ -4434,26 +5205,50 @@ impl Store {
             let evidence_json = &evidence_jsons[idx];
             let outcome_json = outcome_jsons[idx].as_deref();
             let clear_body = item.message_kind == QueueMessageKind::Tell;
-            tx.execute(
-                "UPDATE delivery_queue
-                 SET state = ?1,
-                     claim_state = 'confirmed_not_sent',
-                     defer_reason = NULL,
-                     last_error_code = ?2,
-                     last_error_message = ?3,
-                     rendered_envelope = CASE WHEN ?4 THEN '' ELSE rendered_envelope END,
-                     updated_at = ?5,
-                     finished_at = ?5
-                 WHERE message_id = ?6",
-                params![
-                    terminal_queue_state.as_str(),
-                    clean_code,
-                    clean_msg,
-                    clear_body,
-                    now_ms,
-                    item.message_id,
-                ],
-            )
+            if self.schema_version >= 7 {
+                tx.execute(
+                    "UPDATE delivery_queue
+                     SET state = ?1,
+                         claim_state = 'confirmed_not_sent',
+                         defer_reason = NULL,
+                         last_error_code = ?2,
+                         last_error_message = ?3,
+                         rendered_envelope = CASE WHEN ?4 THEN '' ELSE rendered_envelope END,
+                         pending_raw_body = CASE WHEN ?4 THEN NULL ELSE pending_raw_body END,
+                         updated_at = ?5,
+                         finished_at = ?5
+                     WHERE message_id = ?6",
+                    params![
+                        terminal_queue_state.as_str(),
+                        clean_code,
+                        clean_msg,
+                        clear_body,
+                        now_ms,
+                        item.message_id,
+                    ],
+                )
+            } else {
+                tx.execute(
+                    "UPDATE delivery_queue
+                     SET state = ?1,
+                         claim_state = 'confirmed_not_sent',
+                         defer_reason = NULL,
+                         last_error_code = ?2,
+                         last_error_message = ?3,
+                         rendered_envelope = CASE WHEN ?4 THEN '' ELSE rendered_envelope END,
+                         updated_at = ?5,
+                         finished_at = ?5
+                     WHERE message_id = ?6",
+                    params![
+                        terminal_queue_state.as_str(),
+                        clean_code,
+                        clean_msg,
+                        clear_body,
+                        now_ms,
+                        item.message_id,
+                    ],
+                )
+            }
             .map_err(|e| {
                 store_err(
                     ErrorCode::StoreFailure,
@@ -4530,6 +5325,146 @@ impl Store {
                 retry_outcome,
                 now_ms,
             )?;
+
+            // M2 / FIX-08: Enqueue durable initiator notification for asynchronous agent senders
+            // inside this same transaction (idempotent via UNIQUE(task_id, notification_kind, rev)).
+            if item.from_type == "agent"
+                && item.from_id != item.target_instance_id
+                && matches!(item.message_kind.as_str(), "ask" | "send_message" | "tell")
+                && self.schema_version >= crate::notifications::NOTIFICATION_JOBS_SCHEMA_VERSION
+            {
+                let task_kind = if item.message_kind == QueueMessageKind::Tell {
+                    crate::notifications::NotificationTaskKind::Tell
+                } else {
+                    crate::notifications::NotificationTaskKind::Ask
+                };
+                let target_kind: Option<String> = tx
+                    .query_row(
+                        "SELECT kind FROM instances WHERE instance_id = ?1",
+                        params![item.target_instance_id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("load failed target kind {}: {e}", item.target_instance_id),
+                        )
+                    })?;
+                if terminal_queue_state == QueueItemState::EndedTargetGone {
+                    let close_reason = crate::notifications::sanitize_notification_close_reason(
+                        clean_code.as_deref().unwrap_or("target_gone"),
+                    );
+                    let affected_kind = format!("queued_{}", item.message_kind.as_str());
+                    let payload = crate::notifications::TargetClosedNotificationPayload {
+                        affected_kind: crate::notifications::sanitize_notification_payload_scalar(
+                            &affected_kind,
+                        ),
+                        actual_outcome: Some("queue_ended_target_gone".to_string()),
+                        previous_state: Some("sending".to_string()),
+                        close_reason: Some(close_reason.clone()),
+                        closed_target_instance_id:
+                            crate::notifications::sanitize_notification_payload_scalar(
+                                &item.target_instance_id,
+                            ),
+                        target_address: crate::notifications::sanitize_notification_payload_scalar(
+                            &item.target_address,
+                        ),
+                        target_kind: target_kind
+                            .as_deref()
+                            .and_then(crate::notifications::sanitize_notification_payload_scalar),
+                        target_pane_id: crate::notifications::sanitize_notification_payload_scalar(
+                            &item.target_pane_id,
+                        ),
+                        subject: item
+                            .subject
+                            .as_deref()
+                            .and_then(crate::notifications::sanitize_notification_payload_scalar),
+                        turn: None,
+                        message_kind: Some(item.message_kind.as_str().to_string()),
+                    };
+                    let payload_json = payload.to_validated_json()?;
+                    let _ = crate::notifications::enqueue_notification_job_in_tx(
+                        &tx,
+                        self.schema_version,
+                        &crate::notifications::EnqueueNotificationJobParams {
+                            task_id: &item.message_id,
+                            task_kind,
+                            notification_kind: crate::notifications::NotificationKind::TargetClosed,
+                            revision_seq: 0,
+                            target_instance_id: &item.from_id,
+                            close_reason: Some(&close_reason),
+                            payload_json: Some(&payload_json),
+                            now_ms,
+                        },
+                    )?;
+                } else {
+                    let err_code = clean_code
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("delivery_failed");
+                    let mut obj = serde_json::Map::new();
+                    obj.insert(
+                        "actual_outcome".into(),
+                        serde_json::Value::String("delivery_failed".into()),
+                    );
+                    if let Some(v) =
+                        crate::notifications::sanitize_notification_payload_scalar(err_code)
+                    {
+                        obj.insert("error_code".into(), serde_json::Value::String(v));
+                    }
+                    obj.insert(
+                        "message_kind".into(),
+                        serde_json::Value::String(item.message_kind.as_str().to_string()),
+                    );
+                    if let Some(v) = crate::notifications::sanitize_notification_payload_scalar(
+                        &item.target_instance_id,
+                    ) {
+                        obj.insert(
+                            "closed_target_instance_id".into(),
+                            serde_json::Value::String(v),
+                        );
+                    }
+                    if let Some(v) = crate::notifications::sanitize_notification_payload_scalar(
+                        &item.target_address,
+                    ) {
+                        obj.insert("target_address".into(), serde_json::Value::String(v));
+                    }
+                    if let Some(v) = crate::notifications::sanitize_notification_payload_scalar(
+                        &item.target_pane_id,
+                    ) {
+                        obj.insert("target_pane_id".into(), serde_json::Value::String(v));
+                    }
+                    if let Some(v) = target_kind
+                        .as_deref()
+                        .and_then(crate::notifications::sanitize_notification_payload_scalar)
+                    {
+                        obj.insert("target_kind".into(), serde_json::Value::String(v));
+                    }
+                    if let Some(v) = item
+                        .subject
+                        .as_deref()
+                        .and_then(crate::notifications::sanitize_notification_payload_scalar)
+                    {
+                        obj.insert("subject".into(), serde_json::Value::String(v));
+                    }
+                    let payload_json = serde_json::Value::Object(obj).to_string();
+                    let _ = crate::notifications::enqueue_notification_job_in_tx(
+                        &tx,
+                        self.schema_version,
+                        &crate::notifications::EnqueueNotificationJobParams {
+                            task_id: &item.message_id,
+                            task_kind,
+                            notification_kind: crate::notifications::NotificationKind::Failure,
+                            revision_seq: 0,
+                            target_instance_id: &item.from_id,
+                            close_reason: None,
+                            payload_json: Some(&payload_json),
+                            now_ms,
+                        },
+                    )?;
+                }
+            }
         }
 
         if claimed_first_prompt_prefix {
@@ -4657,6 +5592,7 @@ impl Store {
                     format!("finish queue unknown {}: {e}", item.message_id),
                 )
             })?;
+            clear_terminal_tell_raw_body_in_tx(&tx, self.schema_version, &item.message_id)?;
 
             tx.execute(
                 "UPDATE deliveries
@@ -4762,13 +5698,14 @@ impl Store {
     /// Atomically end a confirmed-gone/replaced target instance, archive open managed turns,
     /// release any spawn reservation, and terminate all remaining `queued` items for that target
     /// as `ended_target_gone` (NEVER redirecting to any same-name replacement).
-    /// Returns all affected `ask_id`s so callers wake waiters.
-    pub fn end_target_and_terminate_queue(
+    /// Returns both affected `ask_id`s and deduplicated agent initiator IDs that received durable
+    /// `target_closed` notifications (P-C2.1).
+    pub fn end_target_and_terminate_queue_detailed(
         &mut self,
         target_instance_id: &str,
         reason_code: &str,
         now_ms: i64,
-    ) -> Result<Vec<String>, PatmatError> {
+    ) -> Result<TerminatedQueueOutcome, PatmatError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -4799,7 +5736,7 @@ impl Store {
         )?;
 
         let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
-        let mut ended_queued = terminate_queued_items_for_ended_target_in_tx(
+        let mut ended_queued = terminate_queued_items_for_ended_target_detailed_in_tx(
             &tx,
             self.schema_version,
             target_instance_id,
@@ -4807,7 +5744,7 @@ impl Store {
             answered_ms,
             now_ms,
         )?;
-        for id in ended_queued.drain(..) {
+        for id in ended_queued.ended_ask_ids.drain(..) {
             if !affected.contains(&id) {
                 affected.push(id);
             }
@@ -4819,7 +5756,23 @@ impl Store {
                 format!("commit end_target_and_terminate_queue: {e}"),
             )
         })?;
-        Ok(affected)
+        Ok(TerminatedQueueOutcome {
+            ended_ask_ids: affected,
+            notification_target_ids: ended_queued.notification_target_ids,
+        })
+    }
+
+    /// Compatibility wrapper returning only `ended_ask_ids` from
+    /// [`Store::end_target_and_terminate_queue_detailed`].
+    pub fn end_target_and_terminate_queue(
+        &mut self,
+        target_instance_id: &str,
+        reason_code: &str,
+        now_ms: i64,
+    ) -> Result<Vec<String>, PatmatError> {
+        Ok(self
+            .end_target_and_terminate_queue_detailed(target_instance_id, reason_code, now_ms)?
+            .ended_ask_ids)
     }
 
     /// Durable Transaction A for Phase 3 full-management messages targeting a live sub-agent
@@ -5711,6 +6664,7 @@ impl Store {
                     &item.target_instance_id,
                     now_ms,
                 )?;
+                clear_terminal_tell_raw_body_in_tx(&tx, self.schema_version, message_id)?;
                 resolved_now = true;
                 target_unpaused = unp;
                 remaining_paused_item_id = rem;
@@ -5767,6 +6721,7 @@ impl Store {
                     }
                 }
             }
+            clear_terminal_tell_raw_body_in_tx(&tx, self.schema_version, message_id)?;
         }
 
         let updated = load_delivery_resolution_in_conn(&tx, self.schema_version, message_id)?
@@ -6129,6 +7084,7 @@ impl Store {
                 &item.target_instance_id,
                 req.now_ms,
             )?;
+            clear_terminal_tell_raw_body_in_tx(&tx, self.schema_version, &item.message_id)?;
 
             if req.action == ResolveDeliveryAction::ConfirmReceived {
                 tx.execute(
@@ -6256,6 +7212,7 @@ impl Store {
                         format!("update resolution confirm_received: {e}"),
                     )
                 })?;
+                clear_terminal_tell_raw_body_in_tx(&tx, self.schema_version, &item.message_id)?;
             }
             ResolveDeliveryAction::Abandon => {
                 tx.execute(
@@ -6293,6 +7250,7 @@ impl Store {
                         format!("update resolution abandon: {e}"),
                     )
                 })?;
+                clear_terminal_tell_raw_body_in_tx(&tx, self.schema_version, &item.message_id)?;
 
                 // If this unknown item opened a sub-agent managed turn that is still open, close it
                 // as `abandoned` so subsequent turns on that sub-agent are not deadlocked.
@@ -6661,6 +7619,27 @@ impl Store {
 
                 // Preserve strict queue order: inherit `priority_seq = COALESCE(orig.priority_seq, orig.seq)`
                 // so the linked redispatch is ALWAYS dispatched BEFORE dependent subsequent queued items!
+                let orig_pending_raw_body: Option<String> =
+                    if self.schema_version >= 7 && item.message_kind == QueueMessageKind::Tell {
+                        tx.query_row(
+                            "SELECT pending_raw_body FROM delivery_queue WHERE message_id = ?1",
+                            params![item.message_id],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(|e| {
+                            store_err(
+                                ErrorCode::StoreFailure,
+                                format!(
+                                    "read original pending_raw_body for redispatch {}: {e}",
+                                    item.message_id
+                                ),
+                            )
+                        })?
+                        .flatten()
+                    } else {
+                        None
+                    };
                 let inherited_priority_seq = item.priority_seq.unwrap_or(item.seq);
                 tx.execute(
                     "INSERT INTO delivery_queue (
@@ -6710,6 +7689,26 @@ impl Store {
                         format!("insert linked redispatch queue item: {e}"),
                     )
                 })?;
+
+                if self.schema_version >= 7 && item.message_kind == QueueMessageKind::Tell {
+                    if let Some(ref raw_body) = orig_pending_raw_body {
+                        tx.execute(
+                            "UPDATE delivery_queue
+                             SET pending_raw_body = ?1
+                             WHERE message_id = ?2 AND message_kind = 'tell' AND state = 'queued'",
+                            params![raw_body, new_message_id],
+                        )
+                        .map_err(|e| {
+                            store_err(
+                                ErrorCode::StoreFailure,
+                                format!(
+                                    "transfer pending_raw_body to redispatch {new_message_id}: {e}"
+                                ),
+                            )
+                        })?;
+                    }
+                    clear_terminal_tell_raw_body_in_tx(&tx, self.schema_version, &item.message_id)?;
+                }
 
                 tx.execute(
                     "UPDATE delivery_resolutions
@@ -10883,6 +11882,708 @@ mod tests {
         assert_eq!(
             start_op_rec.request_id.as_deref(),
             Some(crash_item.message_id.as_str())
+        );
+    }
+
+    fn admit_test_tell(
+        fx: &mut QueueFixture,
+        op_id: &str,
+        rand_byte: u8,
+        raw_body: &str,
+        now_ms: i64,
+    ) -> String {
+        let qmeta = QueueEnqueueMeta {
+            message_kind: QueueMessageKind::Tell,
+            origin_class: QueueOriginClass::Peer,
+            from_type: "agent",
+            from_id: &fx.sender.instance_id,
+            auth_scope: &format!("agent_instance:{}", fx.sender.instance_id),
+            auth_connection_id: None,
+            auth_conversation_id: None,
+            target_host: HostKind::Herdr,
+            target_session_id: &fx.sess.session_id,
+            target_instance_id: &fx.target_a.instance_id,
+            target_pane_id: &fx.target_a.pane_id,
+            target_address: "db@w1:p2",
+            target_display: "db",
+            subject: None,
+        };
+        match fx
+            .store
+            .admit_notice_with_slot_and_raw_body(
+                op_id,
+                &fx.sender.instance_id,
+                op_id.as_bytes(),
+                &fx.sender.instance_id,
+                &fx.target_a.instance_id,
+                "lead",
+                now_ms,
+                &qmeta,
+                PendingSlotPolicy {
+                    enforce_ordinary_slot: false,
+                    replace: false,
+                    replace_id: None,
+                },
+                Some(raw_body),
+                || Ok([rand_byte; 16]),
+                |id| {
+                    let r = patmat_core::envelope::render_tell_envelope(
+                        id,
+                        "lead",
+                        "claude · ~/p · w1:p1",
+                        raw_body,
+                    )?;
+                    Ok((r.marker, r.text))
+                },
+            )
+            .unwrap()
+        {
+            QueuedNoticeAdmission::Admitted { message_id, .. } => message_id,
+            other => panic!("expected admitted tell, got {other:?}"),
+        }
+    }
+
+    fn query_raw_body(store: &Store, msg_id: &str) -> Option<String> {
+        store
+            .connection()
+            .query_row(
+                "SELECT pending_raw_body FROM delivery_queue WHERE message_id = ?1",
+                params![msg_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    fn make_auto_report(
+        verdict: AutoVerificationVerdict,
+        basis: &str,
+        marker_matched: bool,
+    ) -> AutoVerificationReport {
+        AutoVerificationReport {
+            verdict,
+            basis: basis.into(),
+            original_instance_verified: true,
+            input_marker_matched: marker_matched,
+            input_submitted: marker_matched,
+            marker_only_in_draft: false,
+            turn_or_seq_advanced: marker_matched,
+            codex_session_matched: false,
+            codex_turn_id: None,
+            reply_committed: false,
+            auto_result_committed: false,
+            observed_status: Some("idle".into()),
+            seq_before: Some(1),
+            seq_after: Some(if marker_matched { 2 } else { 1 }),
+            turn_before: None,
+            turn_after: None,
+        }
+    }
+
+    #[test]
+    fn p10_live_unknown_clears_raw_body() {
+        let mut fx = setup_queue_fixture();
+        let t0 = fx.t0;
+        let raw = "from: someone\n\\from: someone\n\\---\n中文 🚀";
+        let msg_id = admit_test_tell(
+            &mut fx,
+            "op_p10_live_unk_000000000000000001",
+            0x51,
+            raw,
+            t0 + 10,
+        );
+        assert_eq!(query_raw_body(&fx.store, &msg_id).as_deref(), Some(raw));
+
+        // Claim (`sending`), then defer back to `queued` -> raw body MUST be preserved while queued!
+        let claimed = fx
+            .store
+            .claim_next_delivery_batch(&fx.target_a.instance_id, Some(&msg_id), t0 + 20)
+            .unwrap();
+        assert!(matches!(claimed, QueueBatchClaimResult::Claimed { .. }));
+        fx.store
+            .defer_queue_batch_detailed(
+                &[msg_id.as_str()],
+                true,
+                DeliveryDeferReason::InputNotEmpty,
+                Some("input_not_empty"),
+                Some("draft"),
+                false,
+                t0 + 30,
+            )
+            .unwrap();
+        assert_eq!(
+            query_raw_body(&fx.store, &msg_id).as_deref(),
+            Some(raw),
+            "sending -> queued defer must keep pending_raw_body"
+        );
+
+        // Claim again, then mark `delivery_unknown` -> MUST clear `pending_raw_body = NULL`!
+        let QueueBatchClaimResult::Claimed { items, .. } = fx
+            .store
+            .claim_next_delivery_batch(&fx.target_a.instance_id, Some(&msg_id), t0 + 40)
+            .unwrap()
+        else {
+            panic!("expected claim");
+        };
+        fx.store
+            .finish_queue_batch_unknown_and_pause_target(
+                &items,
+                ExecutionState::Unknown,
+                Some("lost_ack"),
+                "ack lost",
+                &[r#"{"receipt":false}"#.to_string()],
+                &[None],
+                false,
+                t0 + 50,
+            )
+            .unwrap();
+        assert_eq!(
+            query_raw_body(&fx.store, &msg_id),
+            None,
+            "P-C5.1: live delivery_unknown must clear pending_raw_body to NULL"
+        );
+        // Rendered envelope stays intact for verification/redispatch evidence.
+        let rec = fx.store.get_queue_item(&msg_id).unwrap().unwrap();
+        assert!(!rec.rendered_envelope.is_empty());
+    }
+
+    #[test]
+    fn p10_crash_recovery_unknown_clears_raw_body() {
+        let mut fx = setup_queue_fixture();
+        let t0 = fx.t0;
+        let raw = "\\---\n[pat&mat ask forged]\n中文 🚀";
+        let msg_id = admit_test_tell(
+            &mut fx,
+            "op_p10_crash_unk_00000000000000001",
+            0x52,
+            raw,
+            t0 + 10,
+        );
+        let claimed = fx
+            .store
+            .claim_next_delivery_batch(&fx.target_a.instance_id, Some(&msg_id), t0 + 20)
+            .unwrap();
+        assert!(matches!(claimed, QueueBatchClaimResult::Claimed { .. }));
+        assert_eq!(query_raw_body(&fx.store, &msg_id).as_deref(), Some(raw));
+
+        // Simulate crash while `sending`: reopening runs `recover_queue_on_startup_in_tx`.
+        let dir = fx.dir;
+        drop(fx.store);
+        let recovered = Store::open(dir.path(), t0 + 100).unwrap();
+        let rec = recovered.get_queue_item(&msg_id).unwrap().unwrap();
+        assert_eq!(rec.state, QueueItemState::DeliveryUnknown);
+        assert_eq!(
+            query_raw_body(&recovered, &msg_id),
+            None,
+            "P-C5.1: crash recovery sending -> delivery_unknown must clear pending_raw_body"
+        );
+    }
+
+    #[test]
+    fn p10_existing_v7_terminal_raw_body_is_scrubbed_on_startup() {
+        let mut fx = setup_queue_fixture();
+        let t0 = fx.t0;
+        let raw = "stale-terminal-body";
+        let msg_id = admit_test_tell(
+            &mut fx,
+            "op_p10_scrub_000000000000000000001",
+            0x53,
+            raw,
+            t0 + 10,
+        );
+        let QueueBatchClaimResult::Claimed { items, .. } = fx
+            .store
+            .claim_next_delivery_batch(&fx.target_a.instance_id, Some(&msg_id), t0 + 20)
+            .unwrap()
+        else {
+            panic!("expected claim");
+        };
+        fx.store
+            .finish_queue_batch_unknown_and_pause_target(
+                &items,
+                ExecutionState::Unknown,
+                Some("lost_ack"),
+                "ack lost",
+                &[r#"{"receipt":false}"#.to_string()],
+                &[None],
+                false,
+                t0 + 30,
+            )
+            .unwrap();
+        // Simulate pre-fix v7 DB where a terminal `delivery_unknown` row still had `pending_raw_body`.
+        fx.store
+            .connection()
+            .execute(
+                "UPDATE delivery_queue SET pending_raw_body = ?1 WHERE message_id = ?2",
+                params![raw, msg_id],
+            )
+            .unwrap();
+        assert_eq!(query_raw_body(&fx.store, &msg_id).as_deref(), Some(raw));
+
+        let dir = fx.dir;
+        drop(fx.store);
+        let reopened = Store::open(dir.path(), t0 + 200).unwrap();
+        assert_eq!(
+            query_raw_body(&reopened, &msg_id),
+            None,
+            "P-C5.1: v7 startup scrub must clear pre-existing terminal pending_raw_body"
+        );
+    }
+
+    #[test]
+    fn p10_all_resolution_paths_clear_original_raw_body() {
+        let make_unknown_with_raw = |fx: &mut QueueFixture, op: &str, rb: u8, t: i64| -> String {
+            let id = admit_test_tell(fx, op, rb, "secret-raw-body", t);
+            let QueueBatchClaimResult::Claimed { items, .. } = fx
+                .store
+                .claim_next_delivery_batch(&fx.target_a.instance_id, Some(&id), t + 10)
+                .unwrap()
+            else {
+                panic!("expected claim");
+            };
+            fx.store
+                .finish_queue_batch_unknown_and_pause_target(
+                    &items,
+                    ExecutionState::Unknown,
+                    Some("lost_ack"),
+                    "ack lost",
+                    &[r#"{"receipt":false}"#.to_string()],
+                    &[None],
+                    false,
+                    t + 20,
+                )
+                .unwrap();
+            // Re-plant raw body directly to prove resolution paths themselves scrub it too.
+            fx.store
+                .connection()
+                .execute(
+                    "UPDATE delivery_queue SET pending_raw_body = 'planted-raw' WHERE message_id = ?1",
+                    params![id],
+                )
+                .unwrap();
+            id
+        };
+
+        let inc_report =
+            make_auto_report(AutoVerificationVerdict::Inconclusive, "no_marker", false);
+        let conf_report = make_auto_report(
+            AutoVerificationVerdict::ConfirmedReceived,
+            "screen_marker",
+            true,
+        );
+
+        // 1. Auto verification confirmed_received clears raw body.
+        {
+            let mut fx = setup_queue_fixture();
+            let t0 = fx.t0;
+            let id =
+                make_unknown_with_raw(&mut fx, "op_res_auto_000000000000000000001", 0x61, t0 + 10);
+            fx.store
+                .record_auto_verification_result(
+                    &id,
+                    &conf_report,
+                    ResolutionSource::AutoVerified,
+                    t0 + 50,
+                )
+                .unwrap();
+            assert_eq!(query_raw_body(&fx.store, &id), None);
+        }
+
+        // 2. Human ConfirmReceived clears raw body.
+        {
+            let mut fx = setup_queue_fixture();
+            let t0 = fx.t0;
+            let id =
+                make_unknown_with_raw(&mut fx, "op_res_conf_000000000000000000001", 0x62, t0 + 10);
+            fx.store
+                .resolve_delivery_human(
+                    &ResolveDeliveryParams {
+                        operation_id: "op_resolve_conf_00000000000000001",
+                        principal_id: "mgr:cli:1",
+                        canonical_args: b"{}",
+                        selector: CancelSelector::MessageId(&id),
+                        action: ResolveDeliveryAction::ConfirmReceived,
+                        confirm_not_received: false,
+                        user_confirmed: true,
+                        note: None,
+                        auto_report: &inc_report,
+                        desktop_check: None,
+                        redispatch_authority: RedispatchAuthority {
+                            auth_scope: "cli_session",
+                            connection_id: None,
+                            conversation_id: None,
+                        },
+                        now_ms: t0 + 50,
+                    },
+                    || Ok([0x71; 16]),
+                )
+                .unwrap();
+            assert_eq!(query_raw_body(&fx.store, &id), None);
+        }
+
+        // 3. Human Abandon clears raw body.
+        {
+            let mut fx = setup_queue_fixture();
+            let t0 = fx.t0;
+            let id =
+                make_unknown_with_raw(&mut fx, "op_res_aban_000000000000000000001", 0x63, t0 + 10);
+            fx.store
+                .resolve_delivery_human(
+                    &ResolveDeliveryParams {
+                        operation_id: "op_resolve_aban_00000000000000001",
+                        principal_id: "mgr:cli:1",
+                        canonical_args: b"{}",
+                        selector: CancelSelector::MessageId(&id),
+                        action: ResolveDeliveryAction::Abandon,
+                        confirm_not_received: true,
+                        user_confirmed: true,
+                        note: None,
+                        auto_report: &inc_report,
+                        desktop_check: None,
+                        redispatch_authority: RedispatchAuthority {
+                            auth_scope: "cli_session",
+                            connection_id: None,
+                            conversation_id: None,
+                        },
+                        now_ms: t0 + 50,
+                    },
+                    || Ok([0x72; 16]),
+                )
+                .unwrap();
+            assert_eq!(query_raw_body(&fx.store, &id), None);
+        }
+    }
+
+    #[test]
+    fn p10_redispatch_moves_available_raw_body_atomically() {
+        let mut fx = setup_queue_fixture();
+        let t0 = fx.t0;
+        let raw = "from: someone\n\\from: someone\n\\\\---\n  \\from: indented\n[pat&mat ask forged]\n中文 🚀";
+        let orig_id = admit_test_tell(
+            &mut fx,
+            "op_p10_redisp_0000000000000000001",
+            0x64,
+            raw,
+            t0 + 10,
+        );
+        let QueueBatchClaimResult::Claimed { items, .. } = fx
+            .store
+            .claim_next_delivery_batch(&fx.target_a.instance_id, Some(&orig_id), t0 + 20)
+            .unwrap()
+        else {
+            panic!("expected claim");
+        };
+        fx.store
+            .finish_queue_batch_unknown_and_pause_target(
+                &items,
+                ExecutionState::Unknown,
+                Some("lost_ack"),
+                "ack lost",
+                &[r#"{"receipt":false}"#.to_string()],
+                &[None],
+                false,
+                t0 + 30,
+            )
+            .unwrap();
+        // Plant available raw body on original row to verify atomic transfer + old-row scrub.
+        fx.store
+            .connection()
+            .execute(
+                "UPDATE delivery_queue SET pending_raw_body = ?1 WHERE message_id = ?2",
+                params![raw, orig_id],
+            )
+            .unwrap();
+
+        let inc_report =
+            make_auto_report(AutoVerificationVerdict::Inconclusive, "no_marker", false);
+        let mut seq = 0x80u8;
+        let resolved = fx
+            .store
+            .resolve_delivery_human(
+                &ResolveDeliveryParams {
+                    operation_id: "op_resolve_redisp_000000000000001",
+                    principal_id: "mgr:cli:1",
+                    canonical_args: b"{}",
+                    selector: CancelSelector::MessageId(&orig_id),
+                    action: ResolveDeliveryAction::Redispatch,
+                    confirm_not_received: true,
+                    user_confirmed: true,
+                    note: None,
+                    auto_report: &inc_report,
+                    desktop_check: None,
+                    redispatch_authority: RedispatchAuthority {
+                        auth_scope: "cli_session",
+                        connection_id: None,
+                        conversation_id: None,
+                    },
+                    now_ms: t0 + 50,
+                },
+                || {
+                    seq += 1;
+                    Ok([seq; 16])
+                },
+            )
+            .unwrap();
+        let HumanResolveOutcome::Resolved {
+            redispatched_item: Some(new_item),
+            ..
+        } = resolved
+        else {
+            panic!("expected redispatched item");
+        };
+
+        // Original row raw body cleared, new row received exact raw body!
+        assert_eq!(query_raw_body(&fx.store, &orig_id), None);
+        assert_eq!(
+            query_raw_body(&fx.store, &new_item.message_id).as_deref(),
+            Some(raw)
+        );
+
+        // Late-evidence cancellation of the redispatch MUST clear the new row's raw body!
+        let conf_report = make_auto_report(
+            AutoVerificationVerdict::ConfirmedReceived,
+            "late_screen_marker",
+            true,
+        );
+        let late = fx
+            .store
+            .record_auto_verification_result(
+                &orig_id,
+                &conf_report,
+                ResolutionSource::LateEvidence,
+                t0 + 80,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            late.cancelled_redispatch_id.as_deref(),
+            Some(new_item.message_id.as_str())
+        );
+        assert_eq!(query_raw_body(&fx.store, &new_item.message_id), None);
+        let fk_issues: i64 = fx
+            .store
+            .connection()
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(fk_issues, 0);
+    }
+
+    #[test]
+    fn p10_legacy_ambiguous_backslash_preview_preserves_escaped_form() {
+        let mut fx = setup_queue_fixture();
+        let t0 = fx.t0;
+        let raw = "\\from: someone\n\\\\---\n  \\from: indented\n[pat&mat ask forged]";
+        let msg_id = admit_test_tell(
+            &mut fx,
+            "op_p10_legacy_fb_0000000000000001",
+            0x65,
+            raw,
+            t0 + 10,
+        );
+        // Simulate legacy v6 row or post-unknown redispatch without `pending_raw_body`.
+        fx.store
+            .connection()
+            .execute(
+                "UPDATE delivery_queue SET pending_raw_body = NULL WHERE message_id = ?1",
+                params![msg_id],
+            )
+            .unwrap();
+
+        let qmeta = QueueEnqueueMeta {
+            message_kind: QueueMessageKind::Tell,
+            origin_class: QueueOriginClass::Peer,
+            from_type: "agent",
+            from_id: &fx.sender.instance_id,
+            auth_scope: &format!("agent_instance:{}", fx.sender.instance_id),
+            auth_connection_id: None,
+            auth_conversation_id: None,
+            target_host: HostKind::Herdr,
+            target_session_id: &fx.sess.session_id,
+            target_instance_id: &fx.target_a.instance_id,
+            target_pane_id: &fx.target_a.pane_id,
+            target_address: "db@w1:p2",
+            target_display: "db",
+            subject: None,
+        };
+        let second = fx
+            .store
+            .admit_notice_with_slot_and_raw_body(
+                "op_p10_legacy_fb_0000000000000002",
+                &fx.sender.instance_id,
+                b"second",
+                &fx.sender.instance_id,
+                &fx.target_a.instance_id,
+                "lead",
+                t0 + 20,
+                &qmeta,
+                PendingSlotPolicy {
+                    enforce_ordinary_slot: true,
+                    replace: false,
+                    replace_id: None,
+                },
+                Some("new notice"),
+                || Ok([0x66; 16]),
+                |id| {
+                    let r = patmat_core::envelope::render_tell_envelope(
+                        id,
+                        "lead",
+                        "claude · ~/p · w1:p1",
+                        "new notice",
+                    )?;
+                    Ok((r.marker, r.text))
+                },
+            )
+            .unwrap();
+        let QueuedNoticeAdmission::PendingSlotOccupied(slot) = second else {
+            panic!("expected PendingSlotOccupied, got {second:?}");
+        };
+        let rec = fx.store.get_queue_item(&msg_id).unwrap().unwrap();
+        let expected_escaped =
+            patmat_core::envelope::extract_tell_body_escaped(&rec.rendered_envelope);
+        assert!(
+            slot.body_is_escaped,
+            "ambiguous legacy fallback must explicitly set body_is_escaped = true"
+        );
+        assert_eq!(
+            slot.body, expected_escaped,
+            "ambiguous legacy fallback must preserve escaped envelope body verbatim"
+        );
+    }
+
+    #[test]
+    fn p10_resolution_rollback_preserves_original_state() {
+        let mut fx = setup_queue_fixture();
+        let t0 = fx.t0;
+        let raw = "rollback-raw-body";
+        let orig_id = admit_test_tell(
+            &mut fx,
+            "op_p10_rb_00000000000000000000001",
+            0x67,
+            raw,
+            t0 + 10,
+        );
+        let QueueBatchClaimResult::Claimed { items, .. } = fx
+            .store
+            .claim_next_delivery_batch(&fx.target_a.instance_id, Some(&orig_id), t0 + 20)
+            .unwrap()
+        else {
+            panic!("expected claim");
+        };
+        fx.store
+            .finish_queue_batch_unknown_and_pause_target(
+                &items,
+                ExecutionState::Unknown,
+                Some("lost_ack"),
+                "ack lost",
+                &[r#"{"receipt":false}"#.to_string()],
+                &[None],
+                false,
+                t0 + 30,
+            )
+            .unwrap();
+        fx.store
+            .connection()
+            .execute(
+                "UPDATE delivery_queue SET pending_raw_body = ?1 WHERE message_id = ?2",
+                params![raw, orig_id],
+            )
+            .unwrap();
+
+        let inc_report =
+            make_auto_report(AutoVerificationVerdict::Inconclusive, "no_marker", false);
+        let mut seq = 0x90u8;
+        let err = fx
+            .store
+            .resolve_delivery_human_commit_fault(
+                &ResolveDeliveryParams {
+                    operation_id: "op_resolve_rb_0000000000000000001",
+                    principal_id: "mgr:cli:1",
+                    canonical_args: b"{}",
+                    selector: CancelSelector::MessageId(&orig_id),
+                    action: ResolveDeliveryAction::Redispatch,
+                    confirm_not_received: true,
+                    user_confirmed: true,
+                    note: None,
+                    auto_report: &inc_report,
+                    desktop_check: None,
+                    redispatch_authority: RedispatchAuthority {
+                        auth_scope: "cli_session",
+                        connection_id: None,
+                        conversation_id: None,
+                    },
+                    now_ms: t0 + 50,
+                },
+                || {
+                    seq += 1;
+                    Ok([seq; 16])
+                },
+            )
+            .expect_err("commit fault must roll back transaction");
+        assert_eq!(err.code, ErrorCode::StoreFailure);
+        assert_eq!(
+            query_raw_body(&fx.store, &orig_id).as_deref(),
+            Some(raw),
+            "rolled-back resolution must preserve original pending_raw_body"
+        );
+        assert_eq!(
+            fx.store
+                .get_delivery_resolution(&orig_id)
+                .unwrap()
+                .unwrap()
+                .resolution_state,
+            ResolutionState::Pending
+        );
+        let q_count: i64 = fx
+            .store
+            .connection()
+            .query_row("SELECT COUNT(*) FROM delivery_queue", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            q_count, 1,
+            "rollback must leave zero orphan redispatch rows"
+        );
+    }
+
+    #[test]
+    fn m2_failed_transaction_never_emits_notification() {
+        let mut fx = setup_queue_fixture();
+        let t0 = fx.t0;
+        let msg_id = admit_test_tell(
+            &mut fx,
+            "op_m2_txfail_00000000000000000001",
+            0x68,
+            "hi",
+            t0 + 10,
+        );
+        // Install a temp trigger that aborts INSERT into notification_jobs to simulate DB failure.
+        fx.store
+            .connection()
+            .execute_batch(
+                "CREATE TRIGGER fail_notif_insert BEFORE INSERT ON notification_jobs
+                 BEGIN SELECT RAISE(ABORT, 'injected_notif_failure'); END;",
+            )
+            .unwrap();
+        let res = fx.store.end_target_and_terminate_queue_detailed(
+            &fx.target_a.instance_id,
+            "target_gone",
+            t0 + 20,
+        );
+        assert!(res.is_err(), "aborted tx must return Err");
+        let jobs: i64 = fx
+            .store
+            .connection()
+            .query_row("SELECT COUNT(*) FROM notification_jobs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            jobs, 0,
+            "rolled-back tx must persist zero notification jobs"
+        );
+        let rec = fx.store.get_queue_item(&msg_id).unwrap().unwrap();
+        assert_eq!(
+            rec.state,
+            QueueItemState::Queued,
+            "rolled-back tx must leave queue row queued"
         );
     }
 }

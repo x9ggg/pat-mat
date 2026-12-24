@@ -489,7 +489,8 @@ pub fn handle_peek_agent(
             obs.host_seq.or(host_seq),
             obs.screen,
             extracted,
-            obs.answerable_meta,
+            obs.answerable_meta
+                .map(|(pk, actions, fp)| (pk, actions, None, fp)),
             obs.block_reason,
             ScreenReadCoverage::ScrollbackRequested,
             None,
@@ -545,6 +546,7 @@ pub fn handle_peek_agent(
                     Some((
                         parsed_dialog.prompt_kind,
                         parsed_dialog.allowed_actions,
+                        parsed_dialog.text_constraint,
                         fingerprint,
                     )),
                     Some(reason),
@@ -692,7 +694,9 @@ pub fn handle_peek_agent(
         && !requires_human;
 
     let issued_prompt = if turn_allows_mgmt_prompt {
-        if let Some((prompt_kind, allowed_actions, screen_fingerprint)) = answerable_meta {
+        if let Some((prompt_kind, allowed_actions, text_constraint, screen_fingerprint)) =
+            answerable_meta
+        {
             let ttl_ms = effective_prompt_ttl_ms(&state.paths);
             Some(state.prompts.issue(
                 IssuePromptRequest {
@@ -703,6 +707,7 @@ pub fn handle_peek_agent(
                     ask_id: ask_id.clone(),
                     prompt_kind,
                     allowed_actions,
+                    text_constraint,
                     screen_fingerprint,
                     host_seq,
                     read_lines,
@@ -738,19 +743,21 @@ pub fn handle_peek_agent(
 
     let blocking = extracted.blocking.map(|b| {
         let mgmt_can_answer = !b.requires_human && issued_prompt.is_some();
-        let (prompt_id, prompt_generation, allowed_actions, expires_at) = if mgmt_can_answer {
-            match issued_prompt {
-                Some(binding) => (
-                    Some(binding.prompt_id),
-                    Some(binding.prompt_generation),
-                    binding.allowed_actions,
-                    Some(binding.expires_at),
-                ),
-                None => (None, None, Vec::new(), None),
-            }
-        } else {
-            (None, None, Vec::new(), None)
-        };
+        let (prompt_id, prompt_generation, allowed_actions, text_input, expires_at) =
+            if mgmt_can_answer {
+                match issued_prompt {
+                    Some(binding) => (
+                        Some(binding.prompt_id),
+                        Some(binding.prompt_generation),
+                        binding.allowed_actions,
+                        binding.text_constraint,
+                        Some(binding.expires_at),
+                    ),
+                    None => (None, None, Vec::new(), None, None),
+                }
+            } else {
+                (None, None, Vec::new(), None, None)
+            };
         PeekBlockingPrompt {
             kind: b.kind,
             requires_human: b.requires_human,
@@ -763,6 +770,7 @@ pub fn handle_peek_agent(
             prompt_id,
             prompt_generation,
             allowed_actions,
+            text_input,
             expires_at,
             human_handoff: Some(handoff),
         }
@@ -3321,7 +3329,9 @@ pub fn handle_answer_dialog(
         .try_enter_mutation()
         .map_err(|e| RpcError::application(&e))?;
 
-    let canonical_args = serde_json::to_vec(&parsed.args)
+    let canonical_args = parsed
+        .args
+        .canonical_args_redacted_for_persistence()
         .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
     let expected_summary = sanitize_single_line(&parsed.args.to)
         .ok()
@@ -3367,8 +3377,32 @@ pub fn handle_answer_dialog(
             .with_stage("input"),
         ));
     }
-    let canonical_choice =
-        normalize_structured_choice(&parsed.args.choice).map_err(|e| RpcError::application(&e))?;
+    let has_choice = !parsed.args.choice.trim().is_empty();
+    let has_text = parsed.args.prompt_text.is_some();
+    if has_choice == has_text {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::InvalidArgument,
+                "answer_dialog requires either a structured \"choice\" OR a prompt-bounded \"prompt_text\" (mutually exclusive).",
+            )
+            .with_stage("input"),
+        ));
+    }
+    let (canonical_choice, validated_prompt_text) =
+        if let Some(ref raw_text) = parsed.args.prompt_text {
+            let validated = patmat_core::answer::normalize_restricted_prompt_text(
+                raw_text,
+                patmat_core::answer::RESTRICTED_TEXT_MAX_BYTES_DEFAULT,
+            )
+            .map_err(|e| RpcError::application(&e))?;
+            (String::new(), Some(validated))
+        } else {
+            (
+                normalize_structured_choice(&parsed.args.choice)
+                    .map_err(|e| RpcError::application(&e))?,
+                None,
+            )
+        };
 
     let op_id = parsed.operation_id.clone();
 
@@ -3388,6 +3422,17 @@ pub fn handle_answer_dialog(
         .or_else(|| target.inst.current_name.clone());
     let handoff = build_human_handoff_path(&target.disc.session, &pane_id, &address);
     let is_dsh = target.is_dsh(state);
+    if is_dsh && validated_prompt_text.is_some() {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::ClientUnsupported,
+                "prompt-bounded text answering is not supported for ACP-managed dsh instances.",
+            )
+            .with_stage("answer_dialog")
+            .with_host(host_kind.as_str())
+            .with_target(&address),
+        ));
+    }
     if is_dsh
         && !state.dsh.has_binding_for(&target.disc.session, &pane_id)
         && !state.dsh.is_known_dsh_instance(&target.inst.instance_id)
@@ -3668,6 +3713,8 @@ pub fn handle_answer_dialog(
         owner: &caller_owner,
         target_instance_id: &target.inst.instance_id,
         canonical_choice: &canonical_choice,
+        is_restricted_text: validated_prompt_text.is_some(),
+        text_len: validated_prompt_text.as_deref().map_or(0, str::len),
         live_turn,
         live_turn_state,
         live_ask_id: live_ask_id.as_deref(),
@@ -3705,6 +3752,53 @@ pub fn handle_answer_dialog(
             &canonical_choice,
         ) {
             Ok(()) => DialogKeySendOutcome::Sent,
+            Err(err) => {
+                let err = err
+                    .with_stage("answer_dialog")
+                    .with_host(host_kind.as_str())
+                    .with_target(&address)
+                    .with_operation_id(&op_id)
+                    .with_retry_safe(false);
+                finish_manage_answer_error(state, &op_id, &err, now_utc_ms());
+                return Err(RpcError::application(&err));
+            }
+        }
+    } else if let Some(ref text_val) = validated_prompt_text {
+        let parsed_dialog =
+            parsed_dialog_opt.expect("validate_and_consume guarantees parsed dialog");
+        let (Some(live_tc), Some(bound_tc)) =
+            (&parsed_dialog.text_constraint, &consumed.text_constraint)
+        else {
+            let err = PatmatError::new(
+                ErrorCode::InvalidArgument,
+                "this prompt does not permit text input.",
+            )
+            .with_stage("answer_dialog")
+            .with_host(host_kind.as_str())
+            .with_target(&address)
+            .with_operation_id(&op_id)
+            .with_retry_safe(false);
+            finish_manage_answer_error(state, &op_id, &err, now_utc_ms());
+            return Err(RpcError::application(&err));
+        };
+        let effective_max_bytes = live_tc.max_bytes.min(bound_tc.max_bytes);
+        if live_tc.policy_id != bound_tc.policy_id || text_val.len() > effective_max_bytes {
+            let err = PatmatError::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "prompt_text violates the prompt's allowed text constraint (max_bytes={effective_max_bytes})."
+                ),
+            )
+            .with_stage("answer_dialog")
+            .with_host(host_kind.as_str())
+            .with_target(&address)
+            .with_operation_id(&op_id)
+            .with_retry_safe(false);
+            finish_manage_answer_error(state, &op_id, &err, now_utc_ms());
+            return Err(RpcError::application(&err));
+        }
+        match adapter.send_dialog_text(&verified_target, text_val, effective_max_bytes) {
+            Ok(o) => o,
             Err(err) => {
                 let err = err
                     .with_stage("answer_dialog")
@@ -3902,7 +3996,9 @@ pub fn handle_answer_dialog(
             seq_after,
             obs_after.screen,
             extracted_after,
-            obs_after.answerable_meta,
+            obs_after
+                .answerable_meta
+                .map(|(pk, actions, fp)| (pk, actions, None, fp)),
             None::<String>,
         )
     } else {
@@ -4017,6 +4113,7 @@ pub fn handle_answer_dialog(
                     Some((
                         parsed_next.prompt_kind,
                         parsed_next.allowed_actions,
+                        parsed_next.text_constraint,
                         fp_next,
                     )),
                     None,
@@ -4088,7 +4185,9 @@ pub fn handle_answer_dialog(
             Some(ManagedTurnState::Stopping | ManagedTurnState::Closed)
         );
         let (issued_next, reason_after) = match (next_answerable_opt, next_requires_human_reason) {
-            (Some((prompt_kind_next, allowed_next, fp_next)), _) if turn_allows_next_prompt => {
+            (Some((prompt_kind_next, allowed_next, text_constraint_next, fp_next)), _)
+                if turn_allows_next_prompt =>
+            {
                 let ttl_ms = effective_prompt_ttl_ms(&state.paths);
                 let reason = prompt_kind_next.as_str().to_string();
                 (
@@ -4101,6 +4200,7 @@ pub fn handle_answer_dialog(
                             ask_id: latest_ask_id.clone(),
                             prompt_kind: prompt_kind_next,
                             allowed_actions: allowed_next,
+                            text_constraint: text_constraint_next,
                             screen_fingerprint: fp_next,
                             host_seq: host_seq_after,
                             read_lines,
@@ -4113,7 +4213,7 @@ pub fn handle_answer_dialog(
                     Some(reason),
                 )
             }
-            (Some((prompt_kind_next, _, _)), _) => {
+            (Some((prompt_kind_next, _, _, _)), _) => {
                 if let Some(ref mut blk) = extracted_after.blocking {
                     blk.parent_answerable = false;
                 }
@@ -4154,18 +4254,19 @@ pub fn handle_answer_dialog(
 
         let blk = extracted_after.blocking.map(|b| {
             let mgmt_can_answer = !b.requires_human && issued_next.is_some();
-            let (pid, pgen, actions, exp) = if mgmt_can_answer {
+            let (pid, pgen, actions, text_input, exp) = if mgmt_can_answer {
                 match issued_next {
                     Some(binding) => (
                         Some(binding.prompt_id),
                         Some(binding.prompt_generation),
                         binding.allowed_actions,
+                        binding.text_constraint,
                         Some(binding.expires_at),
                     ),
-                    None => (None, None, Vec::new(), None),
+                    None => (None, None, Vec::new(), None, None),
                 }
             } else {
-                (None, None, Vec::new(), None)
+                (None, None, Vec::new(), None, None)
             };
             PeekBlockingPrompt {
                 kind: b.kind,
@@ -4179,6 +4280,7 @@ pub fn handle_answer_dialog(
                 prompt_id: pid,
                 prompt_generation: pgen,
                 allowed_actions: actions,
+                text_input,
                 expires_at: exp,
                 human_handoff: Some(handoff.clone()),
             }

@@ -300,7 +300,7 @@ case "${1:-}" in
         elif [ -f "$state/prompt_mode" ]; then
           mode=$(cat "$state/prompt_mode")
         fi
-        if [ "$mode" != blocked ] && [ "$mode" != rejected ]; then
+        if [ "$mode" != blocked ] && [ "$mode" != rejected ] && [ "$mode" != failed_non_gone ]; then
           jq -cn --arg p "$target" --arg t "$text" '{pane:$p, text:$t}' >>"$state/herdr_deliveries"
         fi
         case "$mode" in
@@ -318,6 +318,10 @@ case "${1:-}" in
             ;;
           rejected)
             printf '{"error":{"code":"pane_closed","message":"pane closed"}}\n' >&2
+            exit 1
+            ;;
+          failed_non_gone)
+            printf '{"error":{"code":"invalid_request","message":"rejected by host"}}\n' >&2
             exit 1
             ;;
           stalled_advance)
@@ -1913,15 +1917,15 @@ fn issue41_merged_peer_batch_multi_peer_out_of_order_replies_and_failure_isolati
         .to_string();
     assert!(wave1_text.starts_with("[pat&mat batch count=3 origin=peer]\n"));
     assert!(wave1_text.contains(&format!(
-        "--- [pat&mat item 1/3 kind=ask id={ask_a1_id} waited=15s] ---"
+        "--- [pat&mat item 1/3 kind=ask id={ask_a1_id} waited=15s queued_at="
     )));
     assert!(wave1_text.contains(&format!("--- [pat&mat end-item 1/3 id={ask_a1_id}] ---")));
     assert!(wave1_text.contains(&format!(
-        "--- [pat&mat item 2/3 kind=tell id={tell_b1_id} waited=8s] ---"
+        "--- [pat&mat item 2/3 kind=tell id={tell_b1_id} waited=8s queued_at="
     )));
     assert!(wave1_text.contains(&format!("--- [pat&mat end-item 2/3 id={tell_b1_id}] ---")));
     assert!(wave1_text.contains(&format!(
-        "--- [pat&mat item 3/3 kind=ask id={ask_c1_id} waited=3s] ---"
+        "--- [pat&mat item 3/3 kind=ask id={ask_c1_id} waited=3s queued_at="
     )));
     assert!(wave1_text.contains(&format!("--- [pat&mat end-item 3/3 id={ask_c1_id}] ---")));
     assert!(wave1_text.contains("from=web (claude · /tmp/web · w1:p1) subject: Schema audit"));
@@ -1962,7 +1966,7 @@ fn issue41_merged_peer_batch_multi_peer_out_of_order_replies_and_failure_isolati
         .to_string();
     assert!(wave2_text.starts_with("[pat&mat batch count=2 origin=peer]\n"));
     assert!(wave2_text.contains(&format!(
-        "--- [pat&mat item 1/2 kind=ask id={ask_b2_id} waited=5s] ---"
+        "--- [pat&mat item 1/2 kind=ask id={ask_b2_id} waited=5s queued_at="
     )));
     assert!(wave2_text.contains("API_ASK_2_BODY"));
     assert!(wave2_text.contains("waited=3s"));
@@ -3696,4 +3700,720 @@ fn hc_transient_foreground_shell_defers_queue_and_avoids_false_target_gone() {
             "verify_unknown_item_live MUST NOT misclassify hc foreground shell as target_gone: {res:?}"
         );
     }
+}
+
+#[test]
+fn m2_preclaim_target_exit_wakes_all_agent_initiators() {
+    let sb = QueueSandbox::new();
+    sb.install_mock_herdr();
+    sb.seed_herdr_agents(json!([
+        {
+            "pane_id": "w1:p1", "name": "alice", "agent": "claude", "agent_status": "idle",
+            "cwd": "/tmp/alice", "tab_id": "tab-1", "terminal_id": "term-p1", "state_change_seq": 1,
+            "agent_session": { "agent": "claude", "source": "herdr:claude", "kind": "id", "value": "sess-p1" },
+            "tokens": { "name": "alice", "role": "Alice" }
+        },
+        {
+            "pane_id": "w1:p2", "name": "bob", "agent": "claude", "agent_status": "idle",
+            "cwd": "/tmp/bob", "tab_id": "tab-2", "terminal_id": "term-p2", "state_change_seq": 1,
+            "agent_session": { "agent": "claude", "source": "herdr:claude", "kind": "id", "value": "sess-p2" },
+            "tokens": { "name": "bob", "role": "Bob" }
+        },
+        {
+            "pane_id": "w1:p3", "name": "worker", "agent": "codex", "agent_status": "working",
+            "cwd": "/tmp/worker", "tab_id": "tab-3", "terminal_id": "term-p3", "state_change_seq": 1,
+            "agent_session": { "agent": "codex", "source": "herdr:codex", "kind": "id", "value": "sess-p3" },
+            "tokens": { "name": "worker", "role": "Worker" }
+        }
+    ]));
+    let alice_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+    let bob_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")];
+
+    // Both Alice (ask) and Bob (tell) enqueue items while `worker` is `working`.
+    let a_out = sb.run_with_stdin(
+        &["ask", "worker", "-s", "A-Work", "--json"],
+        &alice_env,
+        "hello from alice",
+    );
+    assert_eq!(a_out.status.code(), Some(0));
+    let a_id = serde_json::from_slice::<Value>(&a_out.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let b_out = sb.run_with_stdin(&["tell", "worker", "--json"], &bob_env, "fyi from bob");
+    assert_eq!(b_out.status.code(), Some(0));
+    let b_id = serde_json::from_slice::<Value>(&b_out.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Remove `worker` from host roster (`inspect` returns `TargetNotFound`) with NO extra CLI calls!
+    sb.seed_herdr_agents(json!([
+        {
+            "pane_id": "w1:p1", "name": "alice", "agent": "claude", "agent_status": "idle",
+            "cwd": "/tmp/alice", "tab_id": "tab-1", "terminal_id": "term-p1", "state_change_seq": 1,
+            "agent_session": { "agent": "claude", "source": "herdr:claude", "kind": "id", "value": "sess-p1" },
+            "tokens": { "name": "alice", "role": "Alice" }
+        },
+        {
+            "pane_id": "w1:p2", "name": "bob", "agent": "claude", "agent_status": "idle",
+            "cwd": "/tmp/bob", "tab_id": "tab-2", "terminal_id": "term-p2", "state_change_seq": 1,
+            "agent_session": { "agent": "claude", "source": "herdr:claude", "kind": "id", "value": "sess-p2" },
+            "tokens": { "name": "bob", "role": "Bob" }
+        }
+    ]));
+
+    // BOTH Alice and Bob MUST automatically receive their `TargetClosed` notification without any
+    // additional CLI calls, restarts, or subsequent messages!
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let delivs = sb.herdr_deliveries();
+            let alice_got = delivs.iter().any(|d| {
+                d["pane"].as_str() == Some("w1:p1")
+                    && d["text"].as_str().unwrap_or("").contains(&a_id)
+            });
+            let bob_got = delivs.iter().any(|d| {
+                d["pane"].as_str() == Some("w1:p2")
+                    && d["text"].as_str().unwrap_or("").contains(&b_id)
+            });
+            alice_got && bob_got
+        }),
+        "P-C2.1: pre-claim target exit must wake BOTH Alice (ask) and Bob (tell); deliveries={:?}",
+        sb.herdr_deliveries()
+    );
+    sb.stop_daemon();
+}
+
+#[test]
+fn m2_stale_target_wakes_pending_tell_initiator() {
+    let sb = QueueSandbox::new();
+    sb.install_mock_herdr();
+    sb.seed_herdr_agents(json!([
+        {
+            "pane_id": "w1:p1", "name": "alice", "agent": "claude", "agent_status": "idle",
+            "cwd": "/tmp/alice", "tab_id": "tab-1", "terminal_id": "term-p1", "state_change_seq": 1,
+            "agent_session": { "agent": "claude", "source": "herdr:claude", "kind": "id", "value": "sess-p1" },
+            "tokens": { "name": "alice", "role": "Alice" }
+        },
+        {
+            "pane_id": "w1:p2", "name": "worker", "agent": "codex", "agent_status": "working",
+            "cwd": "/tmp/worker", "tab_id": "tab-2", "terminal_id": "term-p2", "state_change_seq": 1,
+            "agent_session": { "agent": "codex", "source": "herdr:codex", "kind": "id", "value": "sess-p2-old" },
+            "tokens": { "name": "worker", "role": "Worker" }
+        }
+    ]));
+    let alice_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+    let tell_out = sb.run_with_stdin(
+        &["tell", "worker", "--json"],
+        &alice_env,
+        "only-for-old-worker",
+    );
+    assert_eq!(tell_out.status.code(), Some(0));
+    let tell_id = serde_json::from_slice::<Value>(&tell_out.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Put a draft on Alice's pane so notification waits until input clears!
+    fs::write(
+        sb.mock_state.join("screen_w1:p1"),
+        "› user is typing draft...\n",
+    )
+    .unwrap();
+
+    // Replace `worker` on `w1:p2` with a brand-new same-name incarnation (`sess-p2-NEW`)!
+    sb.seed_herdr_agents(json!([
+        {
+            "pane_id": "w1:p1", "name": "alice", "agent": "claude", "agent_status": "idle",
+            "cwd": "/tmp/alice", "tab_id": "tab-1", "terminal_id": "term-p1", "state_change_seq": 1,
+            "agent_session": { "agent": "claude", "source": "herdr:claude", "kind": "id", "value": "sess-p1" },
+            "tokens": { "name": "alice", "role": "Alice" }
+        },
+        {
+            "pane_id": "w1:p2", "name": "worker", "agent": "codex", "agent_status": "idle",
+            "cwd": "/tmp/worker", "tab_id": "tab-2", "terminal_id": "term-p2", "state_change_seq": 2,
+            "agent_session": { "agent": "codex", "source": "herdr:codex", "kind": "id", "value": "sess-p2-NEW" },
+            "tokens": { "name": "worker", "role": "Worker" }
+        }
+    ]));
+
+    // Wait briefly: draft protects Alice, and replacement `w1:p2` receives ZERO deliveries.
+    thread::sleep(Duration::from_millis(250));
+    assert!(
+        sb.herdr_deliveries()
+            .iter()
+            .all(|d| d["pane"].as_str() != Some("w1:p2") && d["pane"].as_str() != Some("w1:p1")),
+        "replacement worker must receive 0 deliveries and Alice's draft must hold notification"
+    );
+
+    // Clear Alice's draft -> TargetClosed notification delivers ONCE!
+    fs::remove_file(sb.mock_state.join("screen_w1:p1")).unwrap();
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            sb.herdr_deliveries().iter().any(|d| {
+                d["pane"].as_str() == Some("w1:p1")
+                    && d["text"].as_str().unwrap_or("").contains(&tell_id)
+            })
+        }),
+        "P-C2.1: stale target replacement must wake pending tell initiator once draft clears; deliveries={:?}",
+        sb.herdr_deliveries()
+    );
+    let alice_hits = sb
+        .herdr_deliveries()
+        .into_iter()
+        .filter(|d| {
+            d["pane"].as_str() == Some("w1:p1")
+                && d["text"].as_str().unwrap_or("").contains(&tell_id)
+        })
+        .count();
+    assert_eq!(
+        alice_hits, 1,
+        "TargetClosed notification must be delivered exactly once"
+    );
+    sb.stop_daemon();
+}
+
+#[test]
+fn m2_claim_race_target_ended_wakes_notification_targets() {
+    let sb = QueueSandbox::new();
+    sb.install_mock_herdr();
+    sb.seed_herdr_agents(json!([
+        {
+            "pane_id": "w1:p1", "name": "alice", "agent": "claude", "agent_status": "idle",
+            "cwd": "/tmp/alice", "tab_id": "tab-1", "terminal_id": "term-p1", "state_change_seq": 1,
+            "agent_session": { "agent": "claude", "source": "herdr:claude", "kind": "id", "value": "sess-p1" },
+            "tokens": { "name": "alice", "role": "Alice" }
+        },
+        {
+            "pane_id": "w1:p2", "name": "worker", "agent": "codex", "agent_status": "working",
+            "cwd": "/tmp/worker", "tab_id": "tab-2", "terminal_id": "term-p2", "state_change_seq": 1,
+            "agent_session": { "agent": "codex", "source": "herdr:codex", "kind": "id", "value": "sess-p2" },
+            "tokens": { "name": "worker", "role": "Worker" }
+        }
+    ]));
+    let alice_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+    let tell_out = sb.run_with_stdin(&["tell", "worker", "--json"], &alice_env, "claim-race-tell");
+    assert_eq!(tell_out.status.code(), Some(0));
+    let tell_id = serde_json::from_slice::<Value>(&tell_out.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Arm pre-claim pause gate so worker passes `inspect` + input-protection cleanly and pauses
+    // strictly BEFORE `claim_next_delivery_batch_with_gate`!
+    let gate = sb.state_dir.join("test_pause_before_claim.gate");
+    let marker = sb.state_dir.join("test_paused_before_claim.marker");
+    fs::write(&gate, &tell_id).unwrap();
+
+    // Flip `worker` idle so dispatcher advances to the pre-claim gate.
+    sb.seed_herdr_agents(json!([
+        {
+            "pane_id": "w1:p1", "name": "alice", "agent": "claude", "agent_status": "idle",
+            "cwd": "/tmp/alice", "tab_id": "tab-1", "terminal_id": "term-p1", "state_change_seq": 1,
+            "agent_session": { "agent": "claude", "source": "herdr:claude", "kind": "id", "value": "sess-p1" },
+            "tokens": { "name": "alice", "role": "Alice" }
+        },
+        {
+            "pane_id": "w1:p2", "name": "worker", "agent": "codex", "agent_status": "idle",
+            "cwd": "/tmp/worker", "tab_id": "tab-2", "terminal_id": "term-p2", "state_change_seq": 2,
+            "agent_session": { "agent": "codex", "source": "herdr:codex", "kind": "id", "value": "sess-p2" },
+            "tokens": { "name": "worker", "role": "Worker" }
+        }
+    ]));
+    assert!(
+        wait_until(Duration::from_secs(5), || marker.exists()),
+        "dispatcher did not reach pre-claim gate"
+    );
+
+    // Mark `worker` ended directly in SQLite while paused right before claim ->
+    // `claim_next_delivery_batch_with_gate` MUST hit `QueueBatchClaimResult::TargetEnded`!
+    {
+        let status = Command::new("sqlite3")
+            .arg(sb.state_dir.join("state.sqlite3"))
+            .arg("UPDATE instances SET ended_at = 1799000000000 WHERE pane_id = 'w1:p2';")
+            .status()
+            .expect("invoke sqlite3");
+        assert!(status.success(), "sqlite3 UPDATE instances failed");
+    }
+    fs::remove_file(&gate).unwrap();
+
+    // Alice MUST automatically receive the `TargetClosed` notification from `TargetEnded`!
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            sb.herdr_deliveries().iter().any(|d| {
+                d["pane"].as_str() == Some("w1:p1")
+                    && d["text"].as_str().unwrap_or("").contains(&tell_id)
+            })
+        }),
+        "P-C2.1: QueueBatchClaimResult::TargetEnded must wake tell initiator; deliveries={:?}",
+        sb.herdr_deliveries()
+    );
+    sb.stop_daemon();
+}
+
+#[test]
+fn m2_prefix_failure_wakes_parent_after_commit() {
+    let sb = QueueSandbox::new();
+    sb.install_mock_herdr();
+    sb.seed_herdr_agents(json!([
+        {
+            "pane_id": "w1:p1", "name": "parent", "agent": "claude", "agent_status": "idle",
+            "cwd": "/tmp/parent", "tab_id": "tab-1", "terminal_id": "term-p1", "state_change_seq": 1,
+            "agent_session": { "agent": "claude", "source": "herdr:claude", "kind": "id", "value": "sess-p1" },
+            "tokens": { "name": "parent", "role": "Parent" }
+        }
+    ]));
+    let parent_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+    let sp = sb.run_no_stdin(
+        &["spawn", "codex", "--name", "child", "--no-prompt", "--json"],
+        &parent_env,
+    );
+    assert_eq!(
+        sp.status.code(),
+        Some(0),
+        "spawn failed: {}",
+        String::from_utf8_lossy(&sp.stderr)
+    );
+    let sp_j: Value = serde_json::from_slice(&sp.stdout).unwrap();
+    let child_id = sp_j["data"]["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let child_pane = sp_j["data"]["pane_id"].as_str().unwrap().to_string();
+
+    // Mark `child` working first so `ask` queues cleanly, THEN inject an oversized
+    // `first_prompt_prefix` (> MAX_RENDERED_MESSAGE_BYTES) in `after_start_states` so background
+    // dispatch hits `apply_first_prompt_prefix` failure strictly after claim!
+    {
+        let mut agents: Value =
+            serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
+                .unwrap();
+        for a in agents["result"]["agents"].as_array_mut().unwrap() {
+            if a["pane_id"].as_str() == Some(child_pane.as_str()) {
+                a["agent_status"] = json!("working");
+            }
+        }
+        fs::write(
+            sb.mock_state.join("agents.json"),
+            serde_json::to_string(&agents).unwrap(),
+        )
+        .unwrap();
+    }
+
+    let ask_out = sb.run_with_stdin(
+        &["ask", "child", "-s", "HugePrefix", "--json"],
+        &parent_env,
+        "task body",
+    );
+    assert_eq!(
+        ask_out.status.code(),
+        Some(0),
+        "ask enqueue failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&ask_out.stdout),
+        String::from_utf8_lossy(&ask_out.stderr)
+    );
+    let ask_id = serde_json::from_slice::<Value>(&ask_out.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    {
+        let huge_prefix = "P".repeat(140_000);
+        let store = Store::open(&sb.state_dir, 1_799_000_000_000).unwrap();
+        let spawn_op_id: String = store
+            .connection()
+            .query_row(
+                "SELECT operation_id FROM spawn_relations WHERE child_instance_id = ?1",
+                [child_id.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "INSERT OR REPLACE INTO after_start_states(child_instance_id, operation_id, mode, payload, state, error_code, created_at, updated_at)
+                 VALUES(?1, ?2, 'first_prompt_prefix', ?3, 'pending', NULL, 1799000000000, 1799000000000)",
+                [child_id.as_str(), spawn_op_id.as_str(), huge_prefix.as_str()],
+            )
+            .unwrap();
+    }
+
+    // Flip `child` idle -> dispatcher claims, fails in `apply_first_prompt_prefix`, persists
+    // `NotificationKind::Failure`, and wakes `parent` without any extra CLI call!
+    {
+        let mut agents: Value =
+            serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
+                .unwrap();
+        for a in agents["result"]["agents"].as_array_mut().unwrap() {
+            if a["pane_id"].as_str() == Some(child_pane.as_str()) {
+                a["agent_status"] = json!("idle");
+            }
+        }
+        fs::write(
+            sb.mock_state.join("agents.json"),
+            serde_json::to_string(&agents).unwrap(),
+        )
+        .unwrap();
+    }
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            sb.herdr_deliveries().iter().any(|d| {
+                d["pane"].as_str() == Some("w1:p1")
+                    && d["text"].as_str().unwrap_or("").contains(&ask_id)
+            })
+        }),
+        "P-C2.1: apply_first_prompt_prefix failure must wake parent after commit; deliveries={:?}",
+        sb.herdr_deliveries()
+    );
+    sb.stop_daemon();
+}
+
+#[test]
+fn m2_inline_failure_preserves_one_durable_failure_job() {
+    let sb = QueueSandbox::new();
+    sb.install_mock_herdr();
+    sb.seed_herdr_agents(json!([
+        {
+            "pane_id": "w1:p1", "name": "alice", "agent": "claude", "agent_status": "idle",
+            "cwd": "/tmp/alice", "tab_id": "tab-1", "terminal_id": "term-p1", "state_change_seq": 1,
+            "agent_session": { "agent": "claude", "source": "herdr:claude", "kind": "id", "value": "sess-p1" },
+            "tokens": { "name": "alice", "role": "Alice" }
+        },
+        {
+            "pane_id": "w1:p2", "name": "worker", "agent": "codex", "agent_status": "idle",
+            "cwd": "/tmp/worker", "tab_id": "tab-2", "terminal_id": "term-p2", "state_change_seq": 1,
+            "agent_session": { "agent": "codex", "source": "herdr:codex", "kind": "id", "value": "sess-p2" },
+            "tokens": { "name": "worker", "role": "Worker" }
+        }
+    ]));
+    fs::write(sb.mock_state.join("prompt_mode_w1:p2"), "failed_non_gone").unwrap();
+    let alice_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+
+    // Synchronous immediate failure on `ask` still persists ONE durable `failure` notification job
+    // (P-C2.2 WONTFIX: Spec #66 requires failure feedback even if CLI disconnects) and never
+    // delivers more than one copy.
+    let fail_out = sb.run_with_stdin(
+        &["ask", "worker", "-s", "SyncFail", "--json"],
+        &alice_env,
+        "will reject",
+    );
+    assert_ne!(fail_out.status.code(), Some(0));
+    let ask_id = serde_json::from_slice::<Value>(&fail_out.stdout).unwrap()["error"]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            sb.herdr_deliveries().iter().any(|d| {
+                d["pane"].as_str() == Some("w1:p1")
+                    && d["text"].as_str().unwrap_or("").contains(&ask_id)
+            })
+        }),
+        "durable failure notification must deliver to alice; deliveries={:?}",
+        sb.herdr_deliveries()
+    );
+    sb.stop_daemon();
+
+    // Verify exactly ONE notification_jobs row for `(ask_id, 'failure', 0)` and no duplicate on restart!
+    let store = Store::open(&sb.state_dir, 1_799_000_000_000).unwrap();
+    let count: i64 = store
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM notification_jobs WHERE task_id = ?1 AND notification_kind = 'failure' AND revision_seq = 0",
+            [ask_id.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        count, 1,
+        "must persist strictly one durable failure notification job"
+    );
+}
+
+#[test]
+fn batch1_who_and_dismiss_queue_termination_wakes_async_agent_initiator() {
+    // Part A: `who` detects a disappeared target whose queue was paused (so background worker did
+    // NOT terminate it), ends the target, drops store, and wakes async agent initiator Alice.
+    {
+        let sb = QueueSandbox::new();
+        sb.install_mock_herdr();
+        sb.seed_herdr_agents(json!([
+            {
+                "pane_id": "w1:p1", "name": "alice", "agent": "claude", "agent_status": "idle",
+                "cwd": "/tmp/alice", "tab_id": "tab-1", "terminal_id": "term-p1", "state_change_seq": 1,
+                "agent_session": { "agent": "claude", "source": "herdr:claude", "kind": "id", "value": "sess-p1" },
+                "tokens": { "name": "alice", "role": "Alice" }
+            },
+            {
+                "pane_id": "w1:p2", "name": "bob", "agent": "claude", "agent_status": "idle",
+                "cwd": "/tmp/bob", "tab_id": "tab-2", "terminal_id": "term-p2", "state_change_seq": 1,
+                "agent_session": { "agent": "claude", "source": "herdr:claude", "kind": "id", "value": "sess-p2" },
+                "tokens": { "name": "bob", "role": "Bob" }
+            },
+            {
+                "pane_id": "w1:p3", "name": "worker", "agent": "codex", "agent_status": "working",
+                "cwd": "/tmp/worker", "tab_id": "tab-3", "terminal_id": "term-p3", "state_change_seq": 1,
+                "agent_session": { "agent": "codex", "source": "herdr:codex", "kind": "id", "value": "sess-p3" },
+                "tokens": { "name": "worker", "role": "Worker" }
+            }
+        ]));
+        let alice_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+        let bob_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")];
+
+        // Register `worker` in SQLite first via `who`, then pause `worker`'s queue BEFORE Alice
+        // enqueues `tell` so NO background worker ever runs for `worker` (0 race!).
+        assert_eq!(
+            sb.run_no_stdin(&["who", "--json"], &bob_env).status.code(),
+            Some(0)
+        );
+        {
+            let store = Store::open(&sb.state_dir, 1_799_000_000_000).unwrap();
+            let (worker_id, sess_id): (String, String) = store
+                .connection()
+                .query_row(
+                    "SELECT instance_id, session_id FROM instances WHERE pane_id = 'w1:p3' AND ended_at IS NULL",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            store
+                .connection()
+                .execute(
+                    "INSERT OR REPLACE INTO target_queue_states(target_instance_id, target_host, target_session_id, paused_reason, paused_item_id, paused_at, updated_at)
+                     VALUES(?1, 'herdr', ?2, 'delivery_unknown', NULL, 1799000000000, 1799000000000)",
+                    [worker_id.as_str(), sess_id.as_str()],
+                )
+                .unwrap();
+        }
+        let tell_out =
+            sb.run_with_stdin(&["tell", "worker", "--json"], &alice_env, "who-wake-tell");
+        assert_eq!(tell_out.status.code(), Some(0));
+        let tell_id = serde_json::from_slice::<Value>(&tell_out.stdout).unwrap()["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Remove `worker` from roster; verify background loop does NOT wake Alice while paused.
+        sb.seed_herdr_agents(json!([
+            {
+                "pane_id": "w1:p1", "name": "alice", "agent": "claude", "agent_status": "idle",
+                "cwd": "/tmp/alice", "tab_id": "tab-1", "terminal_id": "term-p1", "state_change_seq": 1,
+                "agent_session": { "agent": "claude", "source": "herdr:claude", "kind": "id", "value": "sess-p1" },
+                "tokens": { "name": "alice", "role": "Alice" }
+            },
+            {
+                "pane_id": "w1:p2", "name": "bob", "agent": "claude", "agent_status": "idle",
+                "cwd": "/tmp/bob", "tab_id": "tab-2", "terminal_id": "term-p2", "state_change_seq": 1,
+                "agent_session": { "agent": "claude", "source": "herdr:claude", "kind": "id", "value": "sess-p2" },
+                "tokens": { "name": "bob", "role": "Bob" }
+            }
+        ]));
+        thread::sleep(Duration::from_millis(200));
+        assert!(
+            sb.herdr_deliveries()
+                .iter()
+                .all(|d| !d["text"].as_str().unwrap_or("").contains(&tell_id)),
+            "paused target worker must not have terminated tell before `who`"
+        );
+
+        // `bob` calls `patmat who` -> reconciles missing `worker`, terminates Alice's tell, drops
+        // store, and nudges Alice post-commit!
+        let who_out = sb.run_no_stdin(&["who", "--json"], &bob_env);
+        assert_eq!(who_out.status.code(), Some(0));
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                sb.herdr_deliveries().iter().any(|d| {
+                    d["pane"].as_str() == Some("w1:p1")
+                        && d["text"].as_str().unwrap_or("").contains(&tell_id)
+                })
+            }),
+            "Batch 1: `who` must wake Alice after terminating queued tell; deliveries={:?}",
+            sb.herdr_deliveries()
+        );
+        sb.stop_daemon();
+    }
+
+    // Part B: `dismiss --force` ends a working child that has parent's queued `tell` and wakes
+    // the async agent initiator post-commit.
+    {
+        let sb = QueueSandbox::new();
+        sb.install_mock_herdr();
+        sb.seed_herdr_agents(json!([
+            {
+                "pane_id": "w1:p1", "name": "parent", "agent": "claude", "agent_status": "idle",
+                "cwd": "/tmp/parent", "tab_id": "tab-1", "terminal_id": "term-p1", "state_change_seq": 1,
+                "agent_session": { "agent": "claude", "source": "herdr:claude", "kind": "id", "value": "sess-p1" },
+                "tokens": { "name": "parent", "role": "Parent" }
+            }
+        ]));
+        let parent_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+        let sp = sb.run_no_stdin(
+            &["spawn", "codex", "--name", "child", "--no-prompt", "--json"],
+            &parent_env,
+        );
+        assert_eq!(sp.status.code(), Some(0));
+        let child_pane = serde_json::from_slice::<Value>(&sp.stdout).unwrap()["data"]["pane_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Keep `child` `working` so `parent`'s tell queues cleanly and background worker only defers.
+        {
+            let mut agents: Value = serde_json::from_str(
+                &fs::read_to_string(sb.mock_state.join("agents.json")).unwrap(),
+            )
+            .unwrap();
+            for a in agents["result"]["agents"].as_array_mut().unwrap() {
+                if a["pane_id"].as_str() == Some(child_pane.as_str()) {
+                    a["agent_status"] = json!("working");
+                }
+            }
+            fs::write(
+                sb.mock_state.join("agents.json"),
+                serde_json::to_string(&agents).unwrap(),
+            )
+            .unwrap();
+        }
+        let tell_out = sb.run_with_stdin(
+            &["tell", "child", "--json"],
+            &parent_env,
+            "dismiss-wake-tell",
+        );
+        assert_eq!(
+            tell_out.status.code(),
+            Some(0),
+            "tell child failed: {}",
+            String::from_utf8_lossy(&tell_out.stderr)
+        );
+        let tell_id = serde_json::from_slice::<Value>(&tell_out.stdout).unwrap()["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let dis = sb.run_no_stdin(&["dismiss", "child", "--force", "--json"], &parent_env);
+        assert_eq!(
+            dis.status.code(),
+            Some(0),
+            "dismiss failed: {}",
+            String::from_utf8_lossy(&dis.stderr)
+        );
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                sb.herdr_deliveries().iter().any(|d| {
+                    d["pane"].as_str() == Some("w1:p1")
+                        && d["text"].as_str().unwrap_or("").contains(&tell_id)
+                })
+            }),
+            "Batch 1: `dismiss` must wake parent after terminating queued tell; deliveries={:?}",
+            sb.herdr_deliveries()
+        );
+        sb.stop_daemon();
+    }
+}
+
+#[test]
+fn batch1_tx_c_rollback_does_not_falsely_wake_waiter_or_notify() {
+    let sb = QueueSandbox::new();
+    sb.install_mock_herdr();
+    sb.seed_herdr_agents(json!([
+        {
+            "pane_id": "w1:p1", "name": "alice", "agent": "claude", "agent_status": "idle",
+            "cwd": "/tmp/alice", "tab_id": "tab-1", "terminal_id": "term-p1", "state_change_seq": 1,
+            "agent_session": { "agent": "claude", "source": "herdr:claude", "kind": "id", "value": "sess-p1" },
+            "tokens": { "name": "alice", "role": "Alice" }
+        },
+        {
+            "pane_id": "w1:p2", "name": "worker", "agent": "codex", "agent_status": "working",
+            "cwd": "/tmp/worker", "tab_id": "tab-2", "terminal_id": "term-p2", "state_change_seq": 1,
+            "agent_session": { "agent": "codex", "source": "herdr:codex", "kind": "id", "value": "sess-p2" },
+            "tokens": { "name": "worker", "role": "Worker" }
+        }
+    ]));
+    fs::write(sb.mock_state.join("prompt_mode_w1:p2"), "failed_non_gone").unwrap();
+    let alice_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+
+    // Enqueue `ask` while `worker` is `working`.
+    let ask_out = sb.run_with_stdin(
+        &["ask", "worker", "-s", "TxCRollback", "--json"],
+        &alice_env,
+        "will fail in Tx C",
+    );
+    assert_eq!(ask_out.status.code(), Some(0));
+    let ask_id = serde_json::from_slice::<Value>(&ask_out.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Install a SQLite trigger that forces Tx C (`finish_queue_batch_failed`) to roll back when
+    // transitioning `delivery_queue.state` to `'failed'`.
+    {
+        let status = Command::new("sqlite3")
+            .arg(sb.state_dir.join("state.sqlite3"))
+            .arg(format!(
+                "CREATE TRIGGER test_abort_tx_c BEFORE UPDATE ON delivery_queue \
+                 WHEN NEW.message_id = '{ask_id}' AND NEW.state = 'failed' \
+                 BEGIN SELECT RAISE(ABORT, 'simulated_tx_c_rollback'); END;"
+            ))
+            .status()
+            .expect("invoke sqlite3");
+        assert!(status.success(), "create trigger failed");
+    }
+
+    // Flip `worker` idle so background dispatcher claims (`sending`), calls mock host (`failed_non_gone`),
+    // and hits Tx C rollback! Simultaneously wait on `result --wait 1` to confirm waiter is NOT
+    // prematurely woken with a failed state.
+    sb.seed_herdr_agents(json!([
+        {
+            "pane_id": "w1:p1", "name": "alice", "agent": "claude", "agent_status": "idle",
+            "cwd": "/tmp/alice", "tab_id": "tab-1", "terminal_id": "term-p1", "state_change_seq": 1,
+            "agent_session": { "agent": "claude", "source": "herdr:claude", "kind": "id", "value": "sess-p1" },
+            "tokens": { "name": "alice", "role": "Alice" }
+        },
+        {
+            "pane_id": "w1:p2", "name": "worker", "agent": "codex", "agent_status": "idle",
+            "cwd": "/tmp/worker", "tab_id": "tab-2", "terminal_id": "term-p2", "state_change_seq": 2,
+            "agent_session": { "agent": "codex", "source": "herdr:codex", "kind": "id", "value": "sess-p2" },
+            "tokens": { "name": "worker", "role": "Worker" }
+        }
+    ]));
+
+    let t_start = Instant::now();
+    let res_out = sb.run_no_stdin(&["result", &ask_id, "--wait", "1", "--json"], &alice_env);
+    let elapsed = t_start.elapsed();
+    // Waiter must wait out the timeout (not wake early on rolled-back failure) and report `sending`.
+    assert!(
+        elapsed >= Duration::from_millis(800),
+        "Tx C rollback must not prematurely wake waiter; elapsed={elapsed:?}"
+    );
+    let res_j: Value = serde_json::from_slice(&res_out.stdout).unwrap();
+    assert_ne!(
+        res_j["data"]["delivery_state"].as_str(),
+        Some("failed"),
+        "rolled-back Tx C must not observe failed delivery_state: {res_j}"
+    );
+
+    // Zero notification_jobs persisted and zero deliveries to Alice!
+    assert!(
+        sb.herdr_deliveries()
+            .iter()
+            .all(|d| d["pane"].as_str() != Some("w1:p1")),
+        "Tx C rollback must not notify Alice; deliveries={:?}",
+        sb.herdr_deliveries()
+    );
+    sb.stop_daemon();
+    let store = Store::open(&sb.state_dir, 1_799_000_000_000).unwrap();
+    let nj_count: i64 = store
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM notification_jobs WHERE task_id = ?1",
+            [ask_id.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        nj_count, 0,
+        "rolled-back Tx C must leave 0 notification_jobs"
+    );
 }

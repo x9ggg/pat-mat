@@ -914,6 +914,7 @@ fn mf1_prompt_registry_invalidates_on_turn_transitions_and_gates_turn_state() {
 
     // --- Case 2: `stop(stopping) -> peek(no prompt_id)` + old prompt_id rejected ---
     sb.set_herdr_status(&pane, "idle", true);
+    fs::write(sb.mock_state.join(format!("screen_{pane}")), "› \n").unwrap();
     let ask2 = sb.run_with_stdin(&["ask", "mf1-child", "--json"], &lead, "Turn 2 task.\n");
     assert_eq!(ask2.status.code(), Some(0));
 
@@ -979,6 +980,7 @@ fn mf1_prompt_registry_invalidates_on_turn_transitions_and_gates_turn_state() {
     assert_eq!(st2_done.status.code(), Some(0));
 
     // --- Case 3: `peek -> reply (closes turn) -> answer(old prompt_id)` rejected with ZERO keys ---
+    fs::write(sb.mock_state.join(format!("screen_{pane}")), "› \n").unwrap();
     let ask3 = sb.run_with_stdin(&["ask", "mf1-child", "--json"], &lead, "Turn 3 task.\n");
     assert_eq!(ask3.status.code(), Some(0));
     let ask3_id = parse_stdout_json(&ask3)["data"]["id"]
@@ -1020,6 +1022,7 @@ fn mf1_prompt_registry_invalidates_on_turn_transitions_and_gates_turn_state() {
 
     // --- Case 4: `peek -> steer -> answer(old prompt_id)` invalidated EVEN IF host_seq & screen match ---
     sb.set_herdr_status(&pane, "idle", true);
+    fs::write(sb.mock_state.join(format!("screen_{pane}")), "› \n").unwrap();
     let ask4 = sb.run_with_stdin(&["ask", "mf1-child", "--json"], &lead, "Turn 4 task.\n");
     assert_eq!(ask4.status.code(), Some(0));
 

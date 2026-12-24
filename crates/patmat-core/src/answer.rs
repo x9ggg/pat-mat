@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{ErrorCode, PatmatError};
 use crate::screen::{
     DIRECTORY_TRUST_STRONG_PHRASES, DIRECTORY_TRUST_WEAK_PHRASES, HOOK_PROMPT_PHRASES,
-    ScreenAssessment, ScreenPromptKind, strip_ansi_to_indented_lines,
+    ScreenAssessment, ScreenPromptKind, has_sensitive_text_prompt, strip_ansi_to_indented_lines,
 };
 
 /// Strict allowlist of host key names that daemon-synthesized structured dialog actions may emit
@@ -24,6 +24,25 @@ use crate::screen::{
 pub const ALLOWED_DIALOG_KEY_NAMES: &[&str] = &[
     "up", "down", "enter", "esc", "y", "n", "a", "1", "2", "3", "4", "5", "6", "7", "8", "9",
 ];
+
+/// Hard default maximum UTF-8 byte length for prompt-bounded restricted text dialog answers
+/// (Phase 3 Spec #78).
+pub const RESTRICTED_TEXT_MAX_BYTES_DEFAULT: usize = 200;
+
+/// Bounded single-line text capability issued ONLY for recognized non-security text-input dialogs.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PromptTextConstraint {
+    pub max_bytes: usize,
+    pub policy_id: String,
+}
+
+/// Structured description of actions permitted for a recognized blocking prompt.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PromptAction {
+    Choice { allowed: Vec<String> },
+    RestrictedText { max_bytes: usize, policy_id: String },
+}
 
 /// Post-answer read-back status returned by `patmat answer <child>` / MCP `answer` (Issue #30 AC2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -108,6 +127,34 @@ pub fn normalize_structured_choice(raw: &str) -> Result<String, PatmatError> {
     Ok(canonical)
 }
 
+/// Validate a prompt-bounded single-line text answer against the prompt's byte cap and strict
+/// no-control / single-line charset rules (Phase 3 Spec #78).
+///
+/// Deliberately NEVER echoes the rejected raw input string into `PatmatError.message` so
+/// sensitive or canary inputs can never leak into errors, logs, or SQLite.
+pub fn normalize_restricted_prompt_text(
+    raw: &str,
+    max_bytes: usize,
+) -> Result<String, PatmatError> {
+    let limit = max_bytes.clamp(1, RESTRICTED_TEXT_MAX_BYTES_DEFAULT);
+    if raw.is_empty()
+        || raw.trim().is_empty()
+        || raw.len() > limit
+        || raw.chars().any(char::is_control)
+        || raw.contains('\u{2028}')
+        || raw.contains('\u{2029}')
+    {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "invalid prompt_text; must be non-empty single-line text without control/escape characters and at most {limit} UTF-8 bytes."
+            ),
+        )
+        .with_stage("input"));
+    }
+    Ok(raw.to_string())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ActionKeyPlan {
     action: String,
@@ -122,6 +169,8 @@ struct ActionKeyPlan {
 pub struct ParsedAnswerableDialog {
     pub prompt_kind: ScreenPromptKind,
     pub allowed_actions: Vec<String>,
+    /// Present ONLY when the recognized prompt explicitly accepts prompt-bounded single-line text.
+    pub text_constraint: Option<PromptTextConstraint>,
     /// Canonical unredacted modal bytes hashed in Daemon RAM (SHA-256) to prevent redacted-summary
     /// collisions or prompt drift between `peek` and `answer`.
     pub canonical_material: Vec<u8>,
@@ -129,6 +178,23 @@ pub struct ParsedAnswerableDialog {
 }
 
 impl ParsedAnswerableDialog {
+    /// Structured list of allowed prompt actions (choices and optional bounded text constraint).
+    pub fn prompt_actions(&self) -> Vec<PromptAction> {
+        let mut actions = Vec::new();
+        if !self.allowed_actions.is_empty() {
+            actions.push(PromptAction::Choice {
+                allowed: self.allowed_actions.clone(),
+            });
+        }
+        if let Some(ref tc) = self.text_constraint {
+            actions.push(PromptAction::RestrictedText {
+                max_bytes: tc.max_bytes,
+                policy_id: tc.policy_id.clone(),
+            });
+        }
+        actions
+    }
+
     /// Resolve a normalized structured choice (must be in `allowed_actions`) into the exact
     /// allowlisted host key sequence (`herdr agent send-keys` / `hc keys`).
     pub fn plan_keys_for_choice(&self, canonical_choice: &str) -> Result<Vec<String>, PatmatError> {
@@ -220,18 +286,40 @@ pub fn analyze_blocking_dialog(
         return DialogAnalysis::RequiresHuman { kind, reason };
     }
 
-    let action_plans = match parse_structured_action_plans(&relevant, &combined_lower) {
-        Ok(plans) => plans,
-        Err(reason) => {
-            return DialogAnalysis::RequiresHuman { kind, reason };
-        }
-    };
+    let (action_plans, text_constraint) =
+        match parse_structured_action_plans(&relevant, &combined_lower) {
+            Ok(plans) => (plans, None),
+            Err("unstructured_prompt_layout") => {
+                if let Some(reason) = detect_sensitive_text_prompt_phrase(&combined_lower) {
+                    return DialogAnalysis::RequiresHuman { kind, reason };
+                }
+                match parse_restricted_text_prompt(&relevant, &combined_lower) {
+                    Some((plans, constraint)) => (plans, Some(constraint)),
+                    None => {
+                        return DialogAnalysis::RequiresHuman {
+                            kind,
+                            reason: "unstructured_prompt_layout",
+                        };
+                    }
+                }
+            }
+            Err(reason) => {
+                return DialogAnalysis::RequiresHuman { kind, reason };
+            }
+        };
 
     let allowed_actions: Vec<String> = action_plans.iter().map(|p| p.action.clone()).collect();
-    let mut canonical_material = Vec::with_capacity(combined_lower.len() + 64);
+    let mut canonical_material = Vec::with_capacity(combined_lower.len() + 96);
     canonical_material.extend_from_slice(kind.as_str().as_bytes());
     canonical_material.push(0x1f);
     canonical_material.extend_from_slice(allowed_actions.join(",").as_bytes());
+    canonical_material.push(0x1f);
+    if let Some(ref tc) = text_constraint {
+        canonical_material
+            .extend_from_slice(format!("text:{}:{}", tc.max_bytes, tc.policy_id).as_bytes());
+    } else {
+        canonical_material.extend_from_slice(b"choice_only");
+    }
     canonical_material.push(0x1f);
     for (idx, line) in relevant.iter().enumerate() {
         if idx > 0 {
@@ -243,9 +331,69 @@ pub fn analyze_blocking_dialog(
     DialogAnalysis::ParentAnswerable(ParsedAnswerableDialog {
         prompt_kind: kind,
         allowed_actions,
+        text_constraint,
         canonical_material,
         action_plans,
     })
+}
+
+fn detect_sensitive_text_prompt_phrase(combined: &str) -> Option<&'static str> {
+    if has_sensitive_text_prompt(combined) {
+        return Some("auth_or_credential_requires_human");
+    }
+    None
+}
+
+fn parse_restricted_text_prompt(
+    relevant: &[ModalLine],
+    combined_lower: &str,
+) -> Option<(Vec<ActionKeyPlan>, PromptTextConstraint)> {
+    // Never classify a broken cursor-numbered menu as a text prompt.
+    if relevant
+        .iter()
+        .any(|l| parse_numbered_option_line(&l.text).is_some_and(|o| o.has_cursor))
+    {
+        return None;
+    }
+    let normalized = combined_lower
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let has_submit_hint = [
+        "enter to submit",
+        "press enter to submit",
+        "enter to confirm",
+        "esc to cancel",
+        "esc back",
+    ]
+    .iter()
+    .any(|p| normalized.contains(p));
+    let has_text_cue = [
+        "type your response",
+        "type your answer",
+        "enter your answer",
+        "enter response",
+        "provide feedback",
+        "tell claude what to do instead",
+        "enter value",
+        "[text input]",
+        "(single-line text)",
+    ]
+    .iter()
+    .any(|p| normalized.contains(p));
+    if !(has_submit_hint && has_text_cue) {
+        return None;
+    }
+    Some((
+        vec![ActionKeyPlan {
+            action: "cancel".to_string(),
+            keys: vec!["esc".to_string()],
+        }],
+        PromptTextConstraint {
+            max_bytes: RESTRICTED_TEXT_MAX_BYTES_DEFAULT,
+            policy_id: "single_line_no_control".to_string(),
+        },
+    ))
 }
 
 #[derive(Clone, Debug)]
@@ -1005,5 +1153,143 @@ mod tests {
                 reason: "directory_trust_requires_human",
             }
         );
+    }
+
+    #[test]
+    fn m4_restricted_text_normalization_and_dialog_classification_are_strict() {
+        assert_eq!(
+            normalize_restricted_prompt_text("staging-env-01", 64).unwrap(),
+            "staging-env-01"
+        );
+        let canary = "SECRET_BAD_TEXT_CANARY_M4";
+        for bad in [
+            "",
+            "   ",
+            &format!("{canary}\nrm -rf /"),
+            &format!("{canary}\x1b[31m"),
+            &format!("{canary}\tbad"),
+            &"x".repeat(65),
+        ] {
+            let err = normalize_restricted_prompt_text(bad, 64).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidArgument);
+            assert!(
+                !err.message.contains(canary),
+                "rejected prompt_text MUST NEVER echo canary"
+            );
+        }
+
+        // Recognized non-security text-input modal advertises text_constraint + cancel.
+        let text_modal =
+            "Provide feedback for the next step:\n> \nEnter to submit · Esc to cancel\n";
+        let assess_txt = assess_screen(text_modal);
+        assert_eq!(assess_txt.prompt_kind, ScreenPromptKind::Choice);
+        let DialogAnalysis::ParentAnswerable(parsed_txt) =
+            analyze_blocking_dialog(text_modal, &assess_txt, "blocked")
+        else {
+            panic!("expected ParentAnswerable for non-security text modal");
+        };
+        assert_eq!(parsed_txt.allowed_actions, vec!["cancel"]);
+        let tc = parsed_txt
+            .text_constraint
+            .as_ref()
+            .expect("text modal must carry text_constraint");
+        assert_eq!(tc.max_bytes, RESTRICTED_TEXT_MAX_BYTES_DEFAULT);
+        assert_eq!(tc.policy_id, "single_line_no_control");
+
+        // Choice-only prompt MUST have text_constraint == None!
+        let choice_modal = "Do you want to run `cargo test`?\n› 1. Allow once\n  2. Deny\n";
+        let DialogAnalysis::ParentAnswerable(parsed_choice) =
+            analyze_blocking_dialog(choice_modal, &assess_screen(choice_modal), "blocked")
+        else {
+            panic!("expected ParentAnswerable");
+        };
+        assert!(parsed_choice.text_constraint.is_none());
+
+        // Security / secret / password text prompts MUST stay RequiresHuman!
+        for sec in [
+            "Enter password to continue:\n> \nEnter to submit · Esc to cancel\n",
+            "Enter your API key:\n> \nEnter to submit · Esc to cancel\n",
+            "Provide feedback secret token:\n> \nEnter to submit · Esc to cancel\n",
+        ] {
+            let res = analyze_blocking_dialog(sec, &assess_screen(sec), "blocked");
+            assert!(
+                matches!(res, DialogAnalysis::RequiresHuman { .. }),
+                "sensitive text prompt must remain RequiresHuman: {sec:?} -> {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn s_sm1_unified_sensitive_text_phrases_block_text_modals_without_breaking_approvals() {
+        let forced_choice = ScreenAssessment {
+            input_state: crate::screen::InputState::Unknown,
+            prompt_kind: ScreenPromptKind::Choice,
+            has_placeholder: false,
+            multiline_draft: false,
+            recognizable: true,
+            active_work: false,
+        };
+
+        // Every sensitive text cue (including `sudo`, `API KEY`, wrapped `api\nkey`,
+        // `private key`, `password`, `OTP`) MUST stay RequiresHuman both via normal `assess_screen`
+        // AND via defense-in-depth when upstream forces `ScreenPromptKind::Choice`.
+        for sec in [
+            "Provide feedback for sudo escalation:\n> \nEnter to submit · Esc to cancel\n",
+            "Provide feedback with API KEY:\n> \nEnter to submit · Esc to cancel\n",
+            "Provide feedback with api\nkey:\n> \nEnter to submit · Esc to cancel\n",
+            "Provide feedback with private key:\n> \nEnter to submit · Esc to cancel\n",
+            "Provide feedback password:\n> \nEnter to submit · Esc to cancel\n",
+            "Provide feedback OTP:\n> \nEnter to submit · Esc to cancel\n",
+            "Provide feedback with API_KEY:\n> \nEnter to submit · Esc to cancel\n",
+            "Provide feedback with aws_access_key_id:\n> \nEnter to submit · Esc to cancel\n",
+            "Provide feedback with client-secret:\n> \nEnter to submit · Esc to cancel\n",
+            "Provide feedback with secret:key:\n> \nEnter to submit · Esc to cancel\n",
+            "请输入密码：\n> \nEnter to submit · Esc to cancel\n",
+            "请输入访问密钥：\n> \nEnter to submit · Esc to cancel\n",
+            "请输入口令：\n> \nEnter to submit · Esc to cancel\n",
+            "请输入验证码：\n> \nEnter to submit · Esc to cancel\n",
+        ] {
+            let res_normal = analyze_blocking_dialog(sec, &assess_screen(sec), "blocked");
+            assert!(
+                matches!(res_normal, DialogAnalysis::RequiresHuman { .. }),
+                "normal assess must require human for {sec:?}, got {res_normal:?}"
+            );
+            let res_forced = analyze_blocking_dialog(sec, &forced_choice, "blocked");
+            assert_eq!(
+                res_forced,
+                DialogAnalysis::RequiresHuman {
+                    kind: ScreenPromptKind::Choice,
+                    reason: "auth_or_credential_requires_human",
+                },
+                "defense-in-depth must require human for {sec:?}"
+            );
+        }
+
+        // Normal non-security feedback text modal stays ParentAnswerable with text_constraint.
+        let normal_feedback =
+            "Provide feedback for the next step:\n> \nEnter to submit · Esc to cancel\n";
+        let DialogAnalysis::ParentAnswerable(parsed_fb) =
+            analyze_blocking_dialog(normal_feedback, &assess_screen(normal_feedback), "blocked")
+        else {
+            panic!("normal feedback modal should be ParentAnswerable");
+        };
+        assert!(parsed_fb.text_constraint.is_some());
+
+        // Ordinary structured command approval boxes containing `sudo`, `api key`, or `token`
+        // remain ParentAnswerable choice-only (text_constraint == None), never false-positived!
+        for approval in [
+            "Do you want to run `sudo cargo test`?\n› 1. Allow once\n  2. Deny\n",
+            "Do you want to run `deploy --env=staging --token=ALPHA`?\n› 1. Allow once\n  2. Deny\n",
+            "Do you want to run `curl -H 'api key header'`?\n› 1. Allow once\n  2. Deny\n",
+        ] {
+            let DialogAnalysis::ParentAnswerable(parsed_app) =
+                analyze_blocking_dialog(approval, &assess_screen(approval), "blocked")
+            else {
+                panic!("structured approval must stay ParentAnswerable: {approval:?}");
+            };
+            assert_eq!(parsed_app.prompt_kind, ScreenPromptKind::Approval);
+            assert!(parsed_app.text_constraint.is_none());
+            assert_eq!(parsed_app.allowed_actions, vec!["1", "2", "cancel"]);
+        }
     }
 }

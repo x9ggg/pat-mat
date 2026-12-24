@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 
 use patmat_core::envelope::{
     RenderedEnvelope, format_sender_desc, render_auto_result_notification_envelope,
-    render_reply_correction_envelope, render_reply_envelope,
-    render_target_closed_notification_envelope,
+    render_delivery_failure_notification_envelope, render_reply_correction_envelope,
+    render_reply_envelope, render_target_closed_notification_envelope,
 };
 use patmat_core::error::ErrorCode;
 use patmat_core::evidence::{DeliveryState, NotificationState};
@@ -964,10 +964,104 @@ fn reconstruct_notification_envelope(
     match job.notification_kind {
         NotificationKind::TargetClosed => reconstruct_target_closed_envelope(state, job),
         NotificationKind::Correction => reconstruct_ask_reply_envelope(state, job, true),
-        NotificationKind::Success | NotificationKind::Refusal | NotificationKind::Failure => {
+        NotificationKind::Failure => {
+            let is_delivery_failure = job.task_kind == NotificationTaskKind::Tell
+                || job
+                    .payload_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    .and_then(|v| {
+                        v.get("actual_outcome")
+                            .and_then(Value::as_str)
+                            .map(|s| s == "delivery_failed")
+                    })
+                    .unwrap_or(false);
+            if is_delivery_failure {
+                reconstruct_delivery_failure_envelope(state, job)
+            } else {
+                reconstruct_ask_result_or_reply_envelope(state, job)
+            }
+        }
+        NotificationKind::Success | NotificationKind::Refusal => {
             reconstruct_ask_result_or_reply_envelope(state, job)
         }
     }
+}
+
+fn reconstruct_delivery_failure_envelope(
+    state: &DaemonState,
+    job: &NotificationJobRecord,
+) -> Result<RenderedEnvelope, (String, String)> {
+    let payload_val: Option<Value> = job
+        .payload_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+    let get_str = |key: &str| -> Option<String> {
+        payload_val
+            .as_ref()
+            .and_then(|v| v.get(key))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+
+    let (ask_opt, target_inst_opt) = {
+        let store = state.store();
+        let ask = if job.task_kind == NotificationTaskKind::Ask {
+            store.get_ask_record(&job.task_id).ok().flatten()
+        } else {
+            None
+        };
+        let target_inst = get_str("closed_target_instance_id")
+            .as_deref()
+            .and_then(|id| store.get_instance(id).ok().flatten())
+            .or_else(|| {
+                ask.as_ref()
+                    .and_then(|a| store.get_instance(&a.to_instance_id).ok().flatten())
+            });
+        (ask, target_inst)
+    };
+
+    let target_address = get_str("target_address")
+        .or_else(|| ask_opt.as_ref().map(|a| a.to_address.clone()))
+        .unwrap_or_else(|| "target".to_string());
+    let target_kind = get_str("target_kind")
+        .or_else(|| target_inst_opt.as_ref().map(|i| i.kind.clone()))
+        .unwrap_or_else(|| "agent".to_string());
+    let target_pane_id = get_str("target_pane_id")
+        .or_else(|| target_inst_opt.as_ref().map(|i| i.pane_id.clone()))
+        .or_else(|| ask_opt.as_ref().map(|a| a.to_pane_id.clone()))
+        .unwrap_or_else(|| "unknown".to_string());
+    let subject = get_str("subject")
+        .or_else(|| ask_opt.as_ref().map(|a| a.subject.clone()))
+        .unwrap_or_default();
+    let error_code = get_str("error_code")
+        .or_else(|| job.error_code.clone())
+        .or_else(|| ask_opt.as_ref().and_then(|a| a.delivery_host_code.clone()))
+        .unwrap_or_else(|| "delivery_failed".to_string());
+    let detail = format!(
+        "Background delivery of {} {} to {target_address} failed ({error_code}); confirmed not delivered.",
+        job.task_kind.as_str(),
+        job.task_id,
+    );
+    let target_desc = format_sender_desc(
+        &target_kind,
+        None,
+        state.exec_env.home.as_deref(),
+        &target_pane_id,
+    )
+    .map_err(|e| ("invalid_sender_desc".to_string(), e.message))?;
+
+    render_delivery_failure_notification_envelope(
+        &job.task_id,
+        job.task_kind.as_str(),
+        &target_address,
+        &target_desc,
+        &subject,
+        &error_code,
+        &detail,
+    )
+    .map_err(|e| (e.code.as_str().to_string(), e.message))
 }
 
 fn reconstruct_target_closed_envelope(
@@ -1160,6 +1254,7 @@ fn reconstruct_ask_result_or_reply_envelope(
             AutoResultKind::Clarification => "clarification",
             AutoResultKind::NoOutput => "no_output",
             AutoResultKind::Failed => "failed",
+            AutoResultKind::Refused => "refused",
             AutoResultKind::Interrupted => "interrupted",
         };
         let body = matching_rev
@@ -1167,6 +1262,7 @@ fn reconstruct_ask_result_or_reply_envelope(
             .or_else(|| meta.and_then(|m| m.auto_result_body.as_deref()))
             .unwrap_or(match kind {
                 AutoResultKind::Failed => "Task failed without final answer text.",
+                AutoResultKind::Refused => "Agent refused the task.",
                 AutoResultKind::Interrupted => "Task turn was interrupted.",
                 AutoResultKind::Clarification => {
                     "Agent requested clarification before completing the task."

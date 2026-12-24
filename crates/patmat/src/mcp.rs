@@ -275,7 +275,7 @@ impl<W: Write> StdoutSink<W> {
         self.closed.load(Ordering::SeqCst)
     }
 
-    fn log_in(&self, method: &str, byte_count: usize) {
+    fn log_in(&self, method: &str, byte_count: Option<usize>) {
         self.log(&RedactedLogEntry {
             direction: "in",
             method,
@@ -285,7 +285,7 @@ impl<W: Write> StdoutSink<W> {
             stage: Some("mcp"),
             error_code: None,
             duration_ms: None,
-            byte_count: Some(byte_count),
+            byte_count,
         });
     }
 
@@ -313,7 +313,11 @@ impl<W: Write> StdoutSink<W> {
             stage: Some("mcp"),
             error_code,
             duration_ms,
-            byte_count: Some(bytes.len()),
+            byte_count: if crate::daemon::handlers::should_redact_logged_byte_count(method) {
+                None
+            } else {
+                Some(bytes.len())
+            },
         });
         let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let ok = w.write_all(&bytes).is_ok() && w.write_all(b"\n").is_ok() && w.flush().is_ok();
@@ -464,7 +468,7 @@ pub fn run_stdio(mode: McpMode) -> i32 {
         match read_bounded_line(&mut reader, &mut line_buf, MAX_MCP_LINE_BYTES) {
             Ok(LineRead::Eof) => break,
             Ok(LineRead::TooLong(n)) => {
-                sink.log_in("oversized", n);
+                sink.log_in("oversized", Some(n));
                 continue;
             }
             Ok(LineRead::Line) => {}
@@ -484,16 +488,31 @@ pub fn run_stdio(mode: McpMode) -> i32 {
 
         let byte_count = line_buf.len();
         let Ok(val) = serde_json::from_slice::<Value>(&line_buf) else {
-            sink.log_in("malformed", byte_count);
+            sink.log_in("malformed", Some(byte_count));
             continue;
         };
         let Some(obj) = val.as_object() else {
-            sink.log_in("malformed", byte_count);
+            sink.log_in("malformed", Some(byte_count));
             continue;
         };
 
         let method = obj.get("method").and_then(Value::as_str);
-        sink.log_in(method.unwrap_or("malformed"), byte_count);
+        let tool_name = if method == Some("tools/call") {
+            obj.get("params")
+                .and_then(Value::as_object)
+                .and_then(|p| p.get("name"))
+                .and_then(Value::as_str)
+        } else {
+            None
+        };
+        let logged_byte_count = if matches!(tool_name, Some("answer" | "answer_dialog"))
+            || matches!(method, Some("answer" | "answer_dialog"))
+        {
+            None
+        } else {
+            Some(byte_count)
+        };
+        sink.log_in(method.unwrap_or("malformed"), logged_byte_count);
 
         let id = obj.get("id").cloned();
         let Some(id) = id else {
@@ -2467,8 +2486,16 @@ fn parse_tool_arguments(
             Ok(ParsedTool::Peek(PeekArgs { child, lines }))
         }
         "answer" => {
-            const ALLOWED: &[&str] = &["child", "prompt_id", "choice"];
+            const ALLOWED: &[&str] = &["child", "prompt_id", "choice", "prompt_text"];
             for k in map.keys() {
+                if matches!(k.as_str(), "keys" | "raw_keys" | "text" | "input") {
+                    // Static error: NEVER echo rejected arbitrary keys/text input values.
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "answer: raw keys/text input is not supported; pass a structured \"choice\" from peek allowed_actions (or \"prompt_text\" only when peek advertised text_input).",
+                    )
+                    .with_stage("mcp"));
+                }
                 if !ALLOWED.contains(&k.as_str()) {
                     return Err(PatmatError::new(
                         ErrorCode::InvalidArgument,
@@ -2497,21 +2524,53 @@ fn parse_tool_arguments(
                     .with_stage("mcp"));
                 }
             };
-            let raw_choice = match map.get("choice").and_then(Value::as_str) {
-                Some(s) => s,
-                None => {
+            let choice_val = map.get("choice").filter(|v| !v.is_null());
+            let text_val = map.get("prompt_text").filter(|v| !v.is_null());
+            if choice_val.is_some() && text_val.is_some() {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "answer accepts either \"choice\" or \"prompt_text\", not both.",
+                )
+                .with_stage("mcp"));
+            }
+            let (choice, prompt_text) = match (choice_val, text_val) {
+                (Some(v), None) => {
+                    let Some(raw_choice) = v.as_str() else {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            "answer requires a non-empty string \"choice\" from peek allowed_actions",
+                        )
+                        .with_stage("mcp"));
+                    };
+                    (normalize_structured_choice(raw_choice)?, None)
+                }
+                (None, Some(v)) => {
+                    let Some(raw_text) = v.as_str() else {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            "answer \"prompt_text\" must be a non-empty single-line string without control characters.",
+                        )
+                        .with_stage("mcp"));
+                    };
+                    let validated = patmat_core::answer::normalize_restricted_prompt_text(
+                        raw_text,
+                        patmat_core::answer::RESTRICTED_TEXT_MAX_BYTES_DEFAULT,
+                    )?;
+                    (String::new(), Some(validated))
+                }
+                _ => {
                     return Err(PatmatError::new(
                         ErrorCode::InvalidArgument,
-                        "answer requires a non-empty string \"choice\" from peek allowed_actions",
+                        "answer requires either a structured \"choice\" or a prompt-bounded \"prompt_text\".",
                     )
                     .with_stage("mcp"));
                 }
             };
-            let choice = normalize_structured_choice(raw_choice)?;
             Ok(ParsedTool::Answer(AnswerArgs {
                 child,
                 prompt_id,
                 choice,
+                prompt_text,
             }))
         }
         "doctor" => {
@@ -2792,13 +2851,13 @@ fn parse_management_tool_arguments(
             }))
         }
         "answer_dialog" => {
-            const ALLOWED: &[&str] = &["to", "prompt_id", "choice"];
+            const ALLOWED: &[&str] = &["to", "prompt_id", "choice", "prompt_text"];
             for k in map.keys() {
                 if matches!(k.as_str(), "keys" | "raw_keys" | "text" | "input") {
                     // Static error: NEVER echo rejected arbitrary keys/text input values.
                     return Err(PatmatError::new(
                         ErrorCode::InvalidArgument,
-                        "answer_dialog: raw keys/text input is not supported; pass a structured \"choice\" from peek_agent allowed_actions.",
+                        "answer_dialog: raw keys/text input is not supported; pass a structured \"choice\" from peek_agent allowed_actions (or \"prompt_text\" only when peek_agent advertised text_input).",
                     )
                     .with_stage("mcp"));
                 }
@@ -2830,21 +2889,53 @@ fn parse_management_tool_arguments(
                     .with_stage("mcp"));
                 }
             };
-            let raw_choice = match map.get("choice").and_then(Value::as_str) {
-                Some(s) => s,
-                None => {
+            let choice_val = map.get("choice").filter(|v| !v.is_null());
+            let text_val = map.get("prompt_text").filter(|v| !v.is_null());
+            if choice_val.is_some() && text_val.is_some() {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "answer_dialog accepts either \"choice\" or \"prompt_text\", not both.",
+                )
+                .with_stage("mcp"));
+            }
+            let (choice, prompt_text) = match (choice_val, text_val) {
+                (Some(v), None) => {
+                    let Some(raw_choice) = v.as_str() else {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            "answer_dialog requires a non-empty string \"choice\" from peek_agent allowed_actions",
+                        )
+                        .with_stage("mcp"));
+                    };
+                    (normalize_structured_choice(raw_choice)?, None)
+                }
+                (None, Some(v)) => {
+                    let Some(raw_text) = v.as_str() else {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            "answer_dialog \"prompt_text\" must be a non-empty single-line string without control characters.",
+                        )
+                        .with_stage("mcp"));
+                    };
+                    let validated = patmat_core::answer::normalize_restricted_prompt_text(
+                        raw_text,
+                        patmat_core::answer::RESTRICTED_TEXT_MAX_BYTES_DEFAULT,
+                    )?;
+                    (String::new(), Some(validated))
+                }
+                _ => {
                     return Err(PatmatError::new(
                         ErrorCode::InvalidArgument,
-                        "answer_dialog requires a non-empty string \"choice\" from peek_agent allowed_actions",
+                        "answer_dialog requires either a structured \"choice\" or a prompt-bounded \"prompt_text\".",
                     )
                     .with_stage("mcp"));
                 }
             };
-            let choice = normalize_structured_choice(raw_choice)?;
             Ok(ParsedManagementTool::AnswerDialog(AnswerDialogArgs {
                 to,
                 prompt_id,
                 choice,
+                prompt_text,
             }))
         }
         "ask_agent" => {
@@ -4630,6 +4721,78 @@ mod tests {
             panic!("expected ParsedManagementTool::AnswerDialog");
         };
         assert_eq!(ad.choice, "yes");
+
+        // Ordinary `answer`: supports choice OR prompt_text (mutually exclusive), rejects raw keys/text
+        // and malformed prompt_text without echoing canary values.
+        let pid = "prm_0123456789abcdef0123456789abcdef";
+        let mut ord_choice = Map::new();
+        ord_choice.insert("child".into(), json!("worker"));
+        ord_choice.insert("prompt_id".into(), json!(pid));
+        ord_choice.insert("choice".into(), json!("Y"));
+        let Ok(ParsedTool::Answer(oa)) = parse_tool_arguments("answer", ord_choice) else {
+            panic!("expected ParsedTool::Answer for choice");
+        };
+        assert_eq!(oa.choice, "yes");
+        assert_eq!(oa.prompt_text, None);
+
+        let mut ord_text = Map::new();
+        ord_text.insert("child".into(), json!("worker"));
+        ord_text.insert("prompt_id".into(), json!(pid));
+        ord_text.insert("prompt_text".into(), json!("focus on auth.rs"));
+        let Ok(ParsedTool::Answer(oat)) = parse_tool_arguments("answer", ord_text) else {
+            panic!("expected ParsedTool::Answer for prompt_text");
+        };
+        assert_eq!(oat.choice, "");
+        assert_eq!(oat.prompt_text.as_deref(), Some("focus on auth.rs"));
+
+        let mut ord_both = Map::new();
+        ord_both.insert("child".into(), json!("worker"));
+        ord_both.insert("prompt_id".into(), json!(pid));
+        ord_both.insert("choice".into(), json!("cancel"));
+        ord_both.insert("prompt_text".into(), json!("ok"));
+        let Err(err_both) = parse_tool_arguments("answer", ord_both) else {
+            panic!("expected error when both choice and prompt_text are supplied");
+        };
+        assert_eq!(err_both.code, ErrorCode::InvalidArgument);
+
+        let mut ord_neither = Map::new();
+        ord_neither.insert("child".into(), json!("worker"));
+        ord_neither.insert("prompt_id".into(), json!(pid));
+        let Err(err_neither) = parse_tool_arguments("answer", ord_neither) else {
+            panic!("expected error when neither choice nor prompt_text is supplied");
+        };
+        assert_eq!(err_neither.code, ErrorCode::InvalidArgument);
+
+        let canary = "CANARY_ORDINARY_ANSWER_MCP_78";
+        for bad_key in ["keys", "raw_keys", "text", "input"] {
+            let mut m = Map::new();
+            m.insert("child".into(), json!("worker"));
+            m.insert("prompt_id".into(), json!(pid));
+            m.insert(bad_key.into(), json!(canary));
+            let Err(err) = parse_tool_arguments("answer", m) else {
+                panic!("expected error for forbidden key {bad_key}");
+            };
+            assert_eq!(err.code, ErrorCode::InvalidArgument);
+            assert!(!err.message.contains(canary));
+        }
+        for bad_text in [
+            format!("{canary}\nsecond-line"),
+            format!("{canary}\x1b[31m"),
+            format!("{canary}\u{2028}sep"),
+            format!("{canary}\u{2029}sep"),
+            "x".repeat(201),
+            "   ".to_string(),
+        ] {
+            let mut m = Map::new();
+            m.insert("child".into(), json!("worker"));
+            m.insert("prompt_id".into(), json!(pid));
+            m.insert("prompt_text".into(), json!(bad_text));
+            let Err(err) = parse_tool_arguments("answer", m) else {
+                panic!("expected error for malformed prompt_text");
+            };
+            assert_eq!(err.code, ErrorCode::InvalidArgument);
+            assert!(!err.message.contains(canary));
+        }
     }
 
     #[test]

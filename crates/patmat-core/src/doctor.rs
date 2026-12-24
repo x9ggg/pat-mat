@@ -234,23 +234,23 @@ pub const TESTED_VERSION_BASELINES: &[TestedVersionEntry] = &[
     },
     TestedVersionEntry {
         component: "dsh",
-        display_name: "dsh (ordinary spawn / pane-input)",
-        capability: "ordinary_spawn_and_pane_input",
+        display_name: "dsh (pane-input delivery)",
+        capability: "pane_input_delivery",
         tested_version: None,
         observed_version: Some("0.2.2-rc.5"),
         evidence: BaselineEvidence::Forbidden,
-        evidence_ref: "docs/verification/issue-15-dsh-cli.md, issue-20-phase1-acceptance.md",
-        evidence_note: "pane-input delivery permanently forbidden; ordinary spawn dsh disabled in Phase 1 (Q25)",
+        evidence_ref: "docs/verification/issue-15-dsh-cli.md, issue-53-phase3-acceptance.md",
+        evidence_note: "direct pane-input delivery permanently forbidden; formal Main/Sub dsh uses daemon-managed ACP transport (see dsh_acp)",
     },
     TestedVersionEntry {
         component: "dsh_acp",
-        display_name: "dsh (ACP selftest adapter)",
-        capability: "acp_selftest_adapter",
+        display_name: "dsh (managed ACP transport)",
+        capability: "acp_managed_transport",
         tested_version: Some("0.2.2-rc.5"),
         observed_version: None,
         evidence: BaselineEvidence::HistoricalLivePass,
-        evidence_ref: "docs/verification/issue-15-dsh-cli.md, issue-20-phase1-acceptance.md",
-        evidence_note: "verified in live isolated ACP selftest (S1-S4 on herdr 0.9.5 and hc 0.1.23, zero pane-input)",
+        evidence_ref: "docs/verification/issue-15-dsh-cli.md, issue-53-phase3-acceptance.md",
+        evidence_note: "formal Main/Sub dsh and isolated ACP selftest run strictly over daemon-managed ACP (zero pane-input)",
     },
     TestedVersionEntry {
         component: "agy",
@@ -553,9 +553,9 @@ pub fn evaluate_component_version(
             .map(|e| e.evidence_note)
             .unwrap_or("capability is explicitly unsupported");
         let next = if component == "dsh" {
-            "Ordinary `spawn dsh` remains disabled in Phase 1 (exit 12); see `dsh_acp` for the daemon-held ACP selftest adapter."
+            "Direct pane-input delivery to `dsh` is permanently disabled (exit 12); formal Main/Sub `dsh` runs over the daemon-managed ACP transport (see `dsh_acp`)."
         } else {
-            "This capability is unsupported in Phase 1."
+            "This capability is unsupported."
         };
         return attach_path(
             DoctorCheck::new(

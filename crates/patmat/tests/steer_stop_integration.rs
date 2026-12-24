@@ -2520,10 +2520,20 @@ fn spec_w3_roster_miss_verifies_via_inspect_before_ending_or_releasing_quota() {
     );
     assert_eq!(rep2.status.code(), Some(0));
 
-    // 4. Open Turn 3, then replace incarnation on SAME pane (`sess-replaced-pane`) while omitting
-    //    old name from roster: `steer` sees replacement via `inspect`, ends ONLY old instance,
-    //    archives Turn 3 as `closed(exited)`, releases reservation ONCE, and sends ZERO deliveries
-    //    to the replacement instance!
+    // 4. Open Turn 3 (after child finished Turn 2 and became idle), then replace incarnation on
+    //    SAME pane (`sess-replaced-pane`) while omitting old name from roster: `steer` sees
+    //    replacement via `inspect`, ends ONLY old instance, archives Turn 3 as `closed(exited)`,
+    //    releases reservation ONCE, and sends ZERO deliveries to the replacement instance!
+    {
+        let p = sb.mock_state.join("agents.json");
+        let mut doc: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        for a in doc["result"]["agents"].as_array_mut().unwrap() {
+            if a["pane_id"].as_str() == Some(child_pane.as_str()) {
+                a["agent_status"] = json!("idle");
+            }
+        }
+        fs::write(&p, doc.to_string()).unwrap();
+    }
     let ask3 = sb.run_as(
         "w1:p1",
         &["ask", &child_full_name, "--json"],

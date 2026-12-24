@@ -1119,8 +1119,8 @@ pub fn apply_execution_plan(
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned());
             m.git_commit = exec_plan.plan.git_commit.clone();
-            if env.pinned_ref.is_some() {
-                m.pinned_ref = env.pinned_ref.clone();
+            if is_install {
+                m.pinned_ref = exec_plan.plan.pinned_ref.clone();
             }
             m
         }
@@ -1132,7 +1132,7 @@ pub fn apply_execution_plan(
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned()),
             exec_plan.plan.git_commit.clone(),
-            env.pinned_ref.clone(),
+            exec_plan.plan.pinned_ref.clone(),
         ),
     };
     let manifest_existed_before = InstallManifest::manifest_path(&env.install_state_dir).is_file();
@@ -3826,7 +3826,49 @@ pub fn apply_execution_plan(
 
     if is_install {
         output_lines.push(String::new());
-        if !env.has_herdr && !env.has_hc {
+        let is_desktop_status_pending =
+            |status: patmat_core::service::DesktopSetupStatus| match status {
+                patmat_core::service::DesktopSetupStatus::PendingSelection
+                | patmat_core::service::DesktopSetupStatus::PendingAuth
+                | patmat_core::service::DesktopSetupStatus::PendingVerification
+                | patmat_core::service::DesktopSetupStatus::GuidedInApp
+                | patmat_core::service::DesktopSetupStatus::BlockedNeedsIsolationProof
+                | patmat_core::service::DesktopSetupStatus::SkippedNotDetected => true,
+            };
+        let mut pending_desktop_clients: Vec<String> = Vec::new();
+        for d in &exec_plan.plan.desktop_clients {
+            if d.selected
+                && is_desktop_status_pending(d.status)
+                && !pending_desktop_clients.contains(&d.client_id)
+            {
+                pending_desktop_clients.push(d.client_id.clone());
+            }
+        }
+        for c in &exec_plan.plan.conflicts {
+            if c.kind == "desktop_setup_pending" {
+                let id = c
+                    .component
+                    .strip_prefix("desktop:")
+                    .unwrap_or(&c.component)
+                    .to_string();
+                if !pending_desktop_clients.contains(&id) {
+                    pending_desktop_clients.push(id);
+                }
+            }
+        }
+        let host_missing = !env.has_herdr && !env.has_hc;
+        if !pending_desktop_clients.is_empty() {
+            let clients_list = pending_desktop_clients.join(", ");
+            output_lines.push(format!(
+                "Base installation completed. Desktop setup pending: {clients_list}. Connectivity is not verified yet; follow the next steps above (or run `patmat manage desktop-plan`) before treating desktop management as ready."
+            ));
+            if host_missing {
+                output_lines.push(
+                    "Note: Neither herdr nor the Herdr app (hc) was found on PATH, so agent collaboration is not ready yet; install a host from https://herdr.dev, then rerun patmat install and patmat doctor."
+                        .to_string(),
+                );
+            }
+        } else if host_missing {
             output_lines.push(
                 "Done (base installation only). Neither herdr nor the Herdr app (hc) was found on PATH, so agent collaboration is not ready yet; install a host from https://herdr.dev, then rerun patmat install and patmat doctor."
                     .to_string(),
@@ -5119,6 +5161,139 @@ mod tests {
     }
 
     #[test]
+    fn p_c6_pinned_ref_updates_clears_preserves_dry_run_uninstall_and_rolls_back_on_failure() {
+        let dir = TempDir::new().unwrap();
+        let (mut env, home) = make_test_env(dir.path());
+        let manifest_path = InstallManifest::manifest_path(&env.install_state_dir);
+
+        // 1. Initial install pins v0.1.0.
+        env.pinned_ref = Some("v0.1.0".to_string());
+        let p1 = plan_install(&env, false);
+        assert_eq!(p1.plan.pinned_ref.as_deref(), Some("v0.1.0"));
+        apply_execution_plan(&env, p1, None).unwrap();
+        let m1 = InstallManifest::load_readonly(&env.install_state_dir)
+            .unwrap()
+            .unwrap();
+        assert_eq!(m1.pinned_ref.as_deref(), Some("v0.1.0"));
+
+        // 2. Dry-run with different/cleared ref leaves manifest bytes completely untouched.
+        let bytes_before_dry_run = fs::read(&manifest_path).unwrap();
+        env.pinned_ref = None;
+        let p_dry = plan_install(&env, true);
+        assert_eq!(p_dry.plan.pinned_ref, None);
+        assert_eq!(
+            fs::read(&manifest_path).unwrap(),
+            bytes_before_dry_run,
+            "dry-run must not mutate install-manifest.json"
+        );
+
+        // 3. Re-install pinned to v0.2.0 updates manifest pinned_ref to v0.2.0.
+        env.pinned_ref = Some("v0.2.0".to_string());
+        let p2 = plan_install(&env, false);
+        assert_eq!(p2.plan.pinned_ref.as_deref(), Some("v0.2.0"));
+        apply_execution_plan(&env, p2, None).unwrap();
+        let m2 = InstallManifest::load_readonly(&env.install_state_dir)
+            .unwrap()
+            .unwrap();
+        assert_eq!(m2.pinned_ref.as_deref(), Some("v0.2.0"));
+
+        // 4. Uninstall with residual ownership and pinned_ref = None MUST preserve existing pinned_ref!
+        let claude_md = home.join(".claude/CLAUDE.md");
+        fs::write(
+            &claude_md,
+            format!("{}# user edit\n", fs::read_to_string(&claude_md).unwrap()),
+        )
+        .unwrap();
+        env.pinned_ref = None;
+        let pu = plan_uninstall(&env, false);
+        apply_execution_plan(&env, pu, None).unwrap();
+        let m_after_un = InstallManifest::load_readonly(&env.install_state_dir)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            m_after_un.pinned_ref.as_deref(),
+            Some("v0.2.0"),
+            "uninstall preserving residual ownership must not wipe historical pinned_ref"
+        );
+
+        // 5. Re-install with pinned_ref = None (missing PATMAT_REF) MUST clear sticky pinned_ref!
+        env.pinned_ref = None;
+        let p_clear = plan_install(&env, false);
+        assert_eq!(p_clear.plan.pinned_ref, None);
+        apply_execution_plan(&env, p_clear, None).unwrap();
+        let m_cleared = InstallManifest::load_readonly(&env.install_state_dir)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            m_cleared.pinned_ref, None,
+            "unpinned install must clear stale pinned_ref even when PATMAT_REF env var is absent"
+        );
+        let raw_cleared = fs::read_to_string(&manifest_path).unwrap();
+        assert!(
+            !raw_cleared.contains("v0.2.0"),
+            "cleared manifest must not retain stale ref: {raw_cleared}"
+        );
+
+        // 6. Pin again, then clear via empty string and whitespace-only string.
+        env.pinned_ref = Some("v0.1.0".to_string());
+        apply_execution_plan(&env, plan_install(&env, false), None).unwrap();
+        assert_eq!(
+            InstallManifest::load_readonly(&env.install_state_dir)
+                .unwrap()
+                .unwrap()
+                .pinned_ref
+                .as_deref(),
+            Some("v0.1.0")
+        );
+
+        for blank in ["", "   \t\n "] {
+            env.pinned_ref = Some(blank.to_string());
+            let p_blank = plan_install(&env, false);
+            assert_eq!(
+                p_blank.plan.pinned_ref, None,
+                "blank pinned_ref {blank:?} must normalize to None in plan"
+            );
+            apply_execution_plan(&env, p_blank, None).unwrap();
+            assert_eq!(
+                InstallManifest::load_readonly(&env.install_state_dir)
+                    .unwrap()
+                    .unwrap()
+                    .pinned_ref,
+                None,
+                "blank pinned_ref {blank:?} must clear manifest pinned_ref"
+            );
+            // Re-pin before next iteration.
+            env.pinned_ref = Some("v0.1.0".to_string());
+            apply_execution_plan(&env, plan_install(&env, false), None).unwrap();
+        }
+
+        // 7. Apply failure mid-flight must leave existing manifest pinned_ref intact (not overwritten).
+        env.pinned_ref = Some("v0.1.0".to_string());
+        apply_execution_plan(&env, plan_install(&env, false), None).unwrap();
+
+        let codex_cfg = home.join(".codex/config.toml");
+        fs::create_dir_all(codex_cfg.parent().unwrap()).unwrap();
+        fs::write(&codex_cfg, "model = \"o3\"\n").unwrap();
+        env.pinned_ref = None;
+        let p_fail = plan_install(&env, false);
+        let codex_target = codex_cfg.clone();
+        let mut hook = |path: &Path| {
+            if path == codex_target {
+                fs::write(&codex_target, "model = \"o4\"\n# concurrent\n").unwrap();
+            }
+        };
+        assert!(apply_execution_plan(&env, p_fail, Some(&mut hook)).is_err());
+        let m_after_fail = InstallManifest::load_readonly(&env.install_state_dir)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            m_after_fail.pinned_ref.as_deref(),
+            Some("v0.1.0"),
+            "failed apply must not overwrite prior manifest pinned_ref"
+        );
+    }
+
+    #[test]
     fn remove_cards_mod_detects_toctou_and_records_per_file_recovery_backups() {
         let dir = TempDir::new().unwrap();
         let (env, home) = make_test_env(dir.path());
@@ -6204,6 +6379,140 @@ mod tests {
             );
             let _ = fs::remove_file(lock_path.with_extension("old"));
             let _ = fs::remove_file(&lock_path);
+        }
+    }
+
+    #[test]
+    fn batch5_p_w5_desktop_pending_and_hostless_never_emit_done_or_swallow_host_notice() {
+        use crate::install::manifest::InstallManifest;
+        use crate::install::plan::OperationPlan;
+        use patmat_core::service::{
+            DesktopClientInstallPlan, DesktopConfigStrategy, DesktopPairingState,
+            DesktopSetupStatus,
+        };
+
+        let make_plan = |env: &InstallEnv, clients: Vec<DesktopClientInstallPlan>| {
+            let plan = OperationPlan {
+                mode: "install".to_string(),
+                dry_run: false,
+                purge_data: false,
+                preview_level: "full".to_string(),
+                patmat_version: VERSION.to_string(),
+                repo_root: env.repo_root.to_string_lossy().into_owned(),
+                shim_path: env.shim_path.to_string_lossy().into_owned(),
+                git_commit: None,
+                git_ref: None,
+                pinned_ref: None,
+                manifest_path: InstallManifest::manifest_path(&env.install_state_dir)
+                    .to_string_lossy()
+                    .into_owned(),
+                backup_root: env
+                    .install_state_dir
+                    .join("backups/install")
+                    .to_string_lossy()
+                    .into_owned(),
+                items: Vec::new(),
+                restarts: Vec::new(),
+                conflicts: Vec::new(),
+                parse_errors: Vec::new(),
+                incomplete_checks: Vec::new(),
+                left_in_place: Vec::new(),
+                service_plan: None,
+                desktop_clients: clients,
+                uninstall_impact: None,
+                queue_resume_gate: None,
+            };
+            ExecutionPlan {
+                plan,
+                existing_manifest: None,
+                ops: Vec::new(),
+                found_any_cli: true,
+                sidebar_changed: false,
+            }
+        };
+
+        let make_client =
+            |id: &str, strategy: DesktopConfigStrategy, status: DesktopSetupStatus| {
+                DesktopClientInstallPlan {
+                    client_id: id.to_string(),
+                    display_name: id.to_string(),
+                    detected: true,
+                    detected_app_path: None,
+                    selected: true,
+                    config_strategy: strategy,
+                    config_path: None,
+                    shared_cli_isolation_proven: None,
+                    credentials_written_to_config: false,
+                    pairing_state: DesktopPairingState::Paired,
+                    status,
+                    steps: Vec::new(),
+                }
+            };
+
+        // 1. `--desktop claude-desktop` (PendingVerification) with host present -> MUST NOT say "Done."
+        //    and MUST NOT inject synthetic warnings into `plan.conflicts`!
+        {
+            let dir = TempDir::new().unwrap();
+            let (mut env, _) = make_test_env(dir.path());
+            env.has_herdr = true;
+            env.has_hc = false;
+            let ep = make_plan(
+                &env,
+                vec![make_client(
+                    "claude-desktop",
+                    DesktopConfigStrategy::BackupAndMergeIndependent,
+                    DesktopSetupStatus::PendingVerification,
+                )],
+            );
+            let res = apply_execution_plan(&env, ep, None).unwrap();
+            let joined = res.output_lines.join("\n");
+            assert!(
+                !joined.contains("Done."),
+                "PendingVerification desktop install must never print Done.: {joined}"
+            );
+            assert!(
+                joined.contains("Desktop setup pending: claude-desktop"),
+                "expected pending desktop summary for claude-desktop: {joined}"
+            );
+            assert!(
+                res.plan.conflicts.is_empty(),
+                "must not inject synthetic warnings into plan.conflicts"
+            );
+        }
+
+        // 2. `--desktop deepseek-desktop` (GuidedInApp) WITHOUT any host (`!has_herdr && !has_hc`) ->
+        //    MUST NOT say "Done.", MUST surface `deepseek-desktop`, AND MUST ALSO append the missing-host note!
+        {
+            let dir = TempDir::new().unwrap();
+            let (mut env, _) = make_test_env(dir.path());
+            env.has_herdr = false;
+            env.has_hc = false;
+            let ep = make_plan(
+                &env,
+                vec![make_client(
+                    "deepseek-desktop",
+                    DesktopConfigStrategy::InAppSettingsGuidanceOnly,
+                    DesktopSetupStatus::GuidedInApp,
+                )],
+            );
+            let res = apply_execution_plan(&env, ep, None).unwrap();
+            let joined = res.output_lines.join("\n");
+            assert!(
+                !joined.contains("Done."),
+                "GuidedInApp desktop install must never print Done.: {joined}"
+            );
+            assert!(
+                joined.contains("Desktop setup pending: deepseek-desktop"),
+                "expected pending desktop summary for deepseek-desktop: {joined}"
+            );
+            assert!(
+                joined.contains("Neither herdr nor the Herdr app (hc) was found on PATH"),
+                "missing-host guidance must not be swallowed when desktop setup is pending: {joined}"
+            );
+            assert!(
+                res.plan.conflicts.is_empty(),
+                "must not inject synthetic warnings into plan.conflicts"
+            );
         }
     }
 }

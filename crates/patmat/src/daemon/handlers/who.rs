@@ -19,7 +19,9 @@ use patmat_proto::{
     SpawnCapacitySummary, SpawnReservationSummary, WhoArgs, WhoCandidateSummary, WhoMatch,
     WhoNoMatchInfo, WhoResult, rpc_code,
 };
-use patmat_store::{InstanceReconcileStatus, InstanceRecord, LongTermCardKey, Store};
+use patmat_store::{
+    InstanceReconcileStatus, InstanceRecord, LongTermCardKey, Store, TerminatedQueueOutcome,
+};
 use serde_json::Value;
 
 use crate::daemon::dsh;
@@ -260,257 +262,273 @@ pub fn handle_who(
         let mut parent_pane_by_inst: HashMap<String, String> = HashMap::new();
         let mut restore_candidates: Vec<RosterRestoreCandidate> = Vec::new();
         let mut sess_id_opt: Option<String> = None;
+        let mut terminated_outcome = TerminatedQueueOutcome::default();
+        let mut unblocked_inst_ids: Vec<String> = Vec::new();
 
-        let mut store = state.store();
-        let sess_rec_opt = match store.upsert_workspace_session(
-            caller.session.host,
-            &caller.session.session_name,
-            &caller.session.endpoint,
-            &caller.session.host_generation,
-            now,
-            random_16,
-        ) {
-            Ok(rec) => Some(rec),
-            Err(e) if has_filters => return Err(RpcError::application(&e)),
-            Err(_) => None,
-        };
-        if let Some(sess_rec) = sess_rec_opt {
-            sess_id_opt = Some(sess_rec.session_id.clone());
-            let preserved_panes = collect_preserved_live_panes(
-                &store,
+        let store_res: Result<(), RpcError> = (|| {
+            let mut store = state.store();
+            let sess_rec_opt = match store.upsert_workspace_session(
                 caller.session.host,
-                &sess_rec.session_id,
-                &agents,
-                &snapshot.transient_live,
-            )
-            .map_err(|e| RpcError::application(&e))?;
-            let mut live_panes: Vec<&str> = agents
-                .iter()
-                .filter(|a| a.incarnation.is_some())
-                .map(|a| a.pane_id.as_str())
-                .collect();
-            for p in &preserved_panes {
-                if !live_panes.contains(&p.as_str()) {
-                    live_panes.push(p.as_str());
-                }
-            }
-            if let Some((caller_pane, _, _)) = transient_shell_caller {
-                if !live_panes.contains(&caller_pane) {
-                    live_panes.push(caller_pane);
-                }
-            }
-            let mut archived_asks = Vec::new();
-            match store.mark_missing_instances_ended_and_archive_turns(
-                &sess_rec.session_id,
-                &live_panes,
+                &caller.session.session_name,
+                &caller.session.endpoint,
+                &caller.session.host_generation,
                 now,
+                random_16,
             ) {
-                Ok((_, mut ended_asks)) => archived_asks.append(&mut ended_asks),
-                Err(e) => {
-                    if has_filters {
-                        return Err(RpcError::application(&e));
+                Ok(rec) => Some(rec),
+                Err(e) if has_filters => return Err(RpcError::application(&e)),
+                Err(_) => None,
+            };
+            if let Some(sess_rec) = sess_rec_opt {
+                sess_id_opt = Some(sess_rec.session_id.clone());
+                let preserved_panes = collect_preserved_live_panes(
+                    &store,
+                    caller.session.host,
+                    &sess_rec.session_id,
+                    &agents,
+                    &snapshot.transient_live,
+                )
+                .map_err(|e| RpcError::application(&e))?;
+                let mut live_panes: Vec<&str> = agents
+                    .iter()
+                    .filter(|a| a.incarnation.is_some())
+                    .map(|a| a.pane_id.as_str())
+                    .collect();
+                for p in &preserved_panes {
+                    if !live_panes.contains(&p.as_str()) {
+                        live_panes.push(p.as_str());
                     }
                 }
-            }
-            // Phase 2 #31: transition active reservations whose child disappeared from roster to
-            // `orphan` (keeping quota occupied without auto-killing or prematurely releasing).
-            let _ = store.mark_missing_active_reservations_orphan(
-                &sess_rec.session_id,
-                &live_panes,
-                now,
-            );
-            for a in &agents {
-                if let Some(inc) = &a.incarnation {
-                    match store.reconcile_instance_full(
-                        &sess_rec.session_id,
-                        &a.pane_id,
-                        &a.kind,
-                        inc,
-                        a.name.as_deref(),
-                        now,
-                        random_16,
-                    ) {
-                        Ok((rec, status, mut rep_archived)) => {
-                            archived_asks.append(&mut rep_archived);
-                            inst_by_pane.insert(a.pane_id.clone(), rec);
-                            status_by_pane.insert(a.pane_id.clone(), status);
-                        }
-                        Err(e) if has_filters => return Err(RpcError::application(&e)),
-                        Err(_) => {}
+                if let Some((caller_pane, _, _)) = transient_shell_caller {
+                    if !live_panes.contains(&caller_pane) {
+                        live_panes.push(caller_pane);
                     }
-                } else if caller.session.host == HostKind::Herdr {
-                    // Pre-turn-1 spawned `codex` child (`host_terminal` / `agent_session: null`):
-                    // bind it to its existing authoritative SQLite instance so `--mine`, `--peers`,
-                    // and sub-agent isolation stay accurate before turn 1 completes. If the same
-                    // pane now reports a different `terminal_id` or reverted from an upgraded
-                    // session, end the replaced instance and release its reservation immediately.
-                    if let Some(placeholder) = herdr_codex_spawn_terminal_incarnation(a) {
-                        match store.get_live_instance_on_pane(&sess_rec.session_id, &a.pane_id) {
-                            Ok(Some(existing)) => {
-                                if existing.kind == "codex"
-                                    && existing.incarnation_kind == placeholder.kind
-                                    && existing.incarnation_value == placeholder.value
-                                {
-                                    inst_by_pane.insert(a.pane_id.clone(), existing);
-                                } else if let Ok(mut rep_archived) = store
-                                    .end_instance_archive_turns_and_release_reservation(
-                                        &existing.instance_id,
-                                        now,
-                                    )
-                                {
-                                    state.prompts.observe_unblocked(&existing.instance_id, now);
-                                    archived_asks.append(&mut rep_archived);
-                                }
+                }
+                match store.mark_missing_instances_ended_and_archive_turns_detailed(
+                    &sess_rec.session_id,
+                    &live_panes,
+                    now,
+                ) {
+                    Ok((_, outcome)) => terminated_outcome.merge(outcome),
+                    Err(e) => {
+                        if has_filters {
+                            return Err(RpcError::application(&e));
+                        }
+                    }
+                }
+                // Phase 2 #31: transition active reservations whose child disappeared from roster to
+                // `orphan` (keeping quota occupied without auto-killing or prematurely releasing).
+                let _ = store.mark_missing_active_reservations_orphan(
+                    &sess_rec.session_id,
+                    &live_panes,
+                    now,
+                );
+                for a in &agents {
+                    if let Some(inc) = &a.incarnation {
+                        match store.reconcile_instance_full_detailed(
+                            &sess_rec.session_id,
+                            &a.pane_id,
+                            &a.kind,
+                            inc,
+                            a.name.as_deref(),
+                            now,
+                            random_16,
+                        ) {
+                            Ok((rec, status, rep_outcome)) => {
+                                terminated_outcome.merge(rep_outcome);
+                                inst_by_pane.insert(a.pane_id.clone(), rec);
+                                status_by_pane.insert(a.pane_id.clone(), status);
                             }
-                            Ok(None) => {}
+                            Err(e) if has_filters => return Err(RpcError::application(&e)),
+                            Err(_) => {}
+                        }
+                    } else if caller.session.host == HostKind::Herdr {
+                        // Pre-turn-1 spawned `codex` child (`host_terminal` / `agent_session: null`):
+                        // bind it to its existing authoritative SQLite instance so `--mine`, `--peers`,
+                        // and sub-agent isolation stay accurate before turn 1 completes. If the same
+                        // pane now reports a different `terminal_id` or reverted from an upgraded
+                        // session, end the replaced instance and release its reservation immediately.
+                        if let Some(placeholder) = herdr_codex_spawn_terminal_incarnation(a) {
+                            match store.get_live_instance_on_pane(&sess_rec.session_id, &a.pane_id)
+                            {
+                                Ok(Some(existing)) => {
+                                    if existing.kind == "codex"
+                                        && existing.incarnation_kind == placeholder.kind
+                                        && existing.incarnation_value == placeholder.value
+                                    {
+                                        inst_by_pane.insert(a.pane_id.clone(), existing);
+                                    } else if let Ok(rep_outcome) = store
+                                        .end_instance_archive_turns_and_release_reservation_detailed(
+                                            &existing.instance_id,
+                                            now,
+                                        )
+                                    {
+                                        unblocked_inst_ids.push(existing.instance_id);
+                                        terminated_outcome.merge(rep_outcome);
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(e) if has_filters => return Err(RpcError::application(&e)),
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                }
+                if let Some((caller_pane, caller_agent, caller_inc)) = transient_shell_caller {
+                    if !agents.iter().any(|a| a.pane_id == caller_pane) {
+                        match store.reconcile_instance_full_detailed(
+                            &sess_rec.session_id,
+                            caller_pane,
+                            &caller_agent.kind,
+                            caller_inc,
+                            caller_agent.name.as_deref(),
+                            now,
+                            random_16,
+                        ) {
+                            Ok((rec, status, rep_outcome)) => {
+                                terminated_outcome.merge(rep_outcome);
+                                inst_by_pane.insert(caller_pane.to_string(), rec);
+                                status_by_pane.insert(caller_pane.to_string(), status);
+                            }
                             Err(e) if has_filters => return Err(RpcError::application(&e)),
                             Err(_) => {}
                         }
                     }
                 }
-            }
-            for ask_id in archived_asks {
-                state.waiters.notify_ask(&ask_id);
-            }
-            if let Some((caller_pane, caller_agent, caller_inc)) = transient_shell_caller {
-                if !agents.iter().any(|a| a.pane_id == caller_pane) {
-                    match store.reconcile_instance_with_status(
-                        &sess_rec.session_id,
-                        caller_pane,
-                        &caller_agent.kind,
-                        caller_inc,
-                        caller_agent.name.as_deref(),
-                        now,
-                        random_16,
-                    ) {
-                        Ok((rec, status)) => {
-                            inst_by_pane.insert(caller_pane.to_string(), rec);
-                            status_by_pane.insert(caller_pane.to_string(), status);
-                        }
-                        Err(e) if has_filters => return Err(RpcError::application(&e)),
-                        Err(_) => {}
-                    }
-                }
-            }
-            let live_inst_ids: Vec<&str> = inst_by_pane
-                .values()
-                .map(|r| r.instance_id.as_str())
-                .collect();
-            let _ = store.restore_live_orphan_reservations_active(
-                &sess_rec.session_id,
-                &live_inst_ids,
-                now,
-            );
+                let live_inst_ids: Vec<&str> = inst_by_pane
+                    .values()
+                    .map(|r| r.instance_id.as_str())
+                    .collect();
+                let _ = store.restore_live_orphan_reservations_active(
+                    &sess_rec.session_id,
+                    &live_inst_ids,
+                    now,
+                );
 
-            // Collect eligible Main Agent long-term card restore candidates (Issue #22).
-            // Sub-agents (authoritatively verified via `spawn_relations` / `spawn_reservations`)
-            // NEVER read or restore `long_term_cards`.
-            for (idx, a) in agents.iter().enumerate() {
-                let Some(inc) = a.incarnation.as_ref() else {
-                    continue;
-                };
-                if !a.listed || !a.identity_verified || inc.kind == "dsh_acp" {
-                    continue;
-                }
-                let Some(inst) = inst_by_pane.get(&a.pane_id) else {
-                    continue;
-                };
-                let Some(status) = status_by_pane.get(&a.pane_id) else {
-                    continue;
-                };
-                let is_sub = store
-                    .is_sub_agent_instance(&inst.instance_id, &sess_rec.session_id, &a.pane_id)
-                    .unwrap_or(true);
-                if is_sub {
-                    continue;
-                }
-                let is_replaced = status.is_replaced();
-                let eligible_blank = !has_patmat_card(caller.session.host, a)
-                    && !store
-                        .has_completed_card_operation(&inst.instance_id, None)
+                // Collect eligible Main Agent long-term card restore candidates (Issue #22).
+                // Sub-agents (authoritatively verified via `spawn_relations` / `spawn_reservations`)
+                // NEVER read or restore `long_term_cards`.
+                for (idx, a) in agents.iter().enumerate() {
+                    let Some(inc) = a.incarnation.as_ref() else {
+                        continue;
+                    };
+                    if !a.listed || !a.identity_verified || inc.kind == "dsh_acp" {
+                        continue;
+                    }
+                    let Some(inst) = inst_by_pane.get(&a.pane_id) else {
+                        continue;
+                    };
+                    let Some(status) = status_by_pane.get(&a.pane_id) else {
+                        continue;
+                    };
+                    let is_sub = store
+                        .is_sub_agent_instance(&inst.instance_id, &sess_rec.session_id, &a.pane_id)
                         .unwrap_or(true);
-                if !is_replaced && !eligible_blank {
-                    continue;
+                    if is_sub {
+                        continue;
+                    }
+                    let is_replaced = status.is_replaced();
+                    let eligible_blank = !has_patmat_card(caller.session.host, a)
+                        && !store
+                            .has_completed_card_operation(&inst.instance_id, None)
+                            .unwrap_or(true);
+                    if !is_replaced && !eligible_blank {
+                        continue;
+                    }
+                    let cwd = a
+                        .raw
+                        .get("cwd")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            if caller.pane_id.as_deref() == Some(a.pane_id.as_str()) {
+                                parsed
+                                    .caller
+                                    .cwd
+                                    .as_deref()
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                            } else {
+                                None
+                            }
+                        });
+                    let ltc = cwd
+                        .as_deref()
+                        .and_then(|c| LongTermCardKey::resolve_from_cwd(c, &a.kind).ok())
+                        .and_then(|k| store.get_long_term_card(&k).ok().flatten())
+                        .filter(|rec| status.is_new() || inst.first_seen_at >= rec.created_at);
+                    if ltc.is_some()
+                        || (is_replaced
+                            && (has_stale_ephemeral_card_fields(a)
+                                || effective_current_name(caller.session.host, a).is_some()))
+                    {
+                        restore_candidates.push(RosterRestoreCandidate {
+                            index: idx,
+                            instance: inst.clone(),
+                            status: status.clone(),
+                            cwd,
+                            long_term_card: ltc,
+                        });
+                    }
                 }
-                let cwd = a
-                    .raw
-                    .get("cwd")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .or_else(|| {
-                        if caller.pane_id.as_deref() == Some(a.pane_id.as_str()) {
-                            parsed
-                                .caller
-                                .cwd
-                                .as_deref()
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_string)
-                        } else {
-                            None
+
+                let rels_res = store.list_active_spawn_relations_in_session(&sess_rec.session_id);
+                match rels_res {
+                    Ok(rels) => {
+                        for (rel, _) in &rels {
+                            if let Some(pane) = inst_by_pane.values().find_map(|rec| {
+                                (rec.instance_id == rel.parent_instance_id)
+                                    .then(|| rec.pane_id.clone())
+                            }) {
+                                parent_pane_by_inst.insert(rel.parent_instance_id.clone(), pane);
+                            } else if let Ok(Some(parent_rec)) =
+                                store.get_instance(&rel.parent_instance_id)
+                            {
+                                parent_pane_by_inst
+                                    .insert(rel.parent_instance_id.clone(), parent_rec.pane_id);
+                            }
                         }
-                    });
-                let ltc = cwd
-                    .as_deref()
-                    .and_then(|c| LongTermCardKey::resolve_from_cwd(c, &a.kind).ok())
-                    .and_then(|k| store.get_long_term_card(&k).ok().flatten())
-                    .filter(|rec| status.is_new() || inst.first_seen_at >= rec.created_at);
-                if ltc.is_some()
-                    || (is_replaced
-                        && (has_stale_ephemeral_card_fields(a)
-                            || effective_current_name(caller.session.host, a).is_some()))
+                        active_relations = rels;
+                    }
+                    Err(e) if has_filters => return Err(RpcError::application(&e)),
+                    Err(_) => {}
+                }
+
+                if let Ok(unrel) =
+                    store.list_unreleased_reservations(Some(&sess_rec.session_id), false)
                 {
-                    restore_candidates.push(RosterRestoreCandidate {
-                        index: idx,
-                        instance: inst.clone(),
-                        status: status.clone(),
-                        cwd,
-                        long_term_card: ltc,
-                    });
-                }
-            }
-
-            let rels_res = store.list_active_spawn_relations_in_session(&sess_rec.session_id);
-            match rels_res {
-                Ok(rels) => {
-                    for (rel, _) in &rels {
-                        if let Some(pane) = inst_by_pane.values().find_map(|rec| {
-                            (rec.instance_id == rel.parent_instance_id).then(|| rec.pane_id.clone())
-                        }) {
-                            parent_pane_by_inst.insert(rel.parent_instance_id.clone(), pane);
-                        } else if let Ok(Some(parent_rec)) =
-                            store.get_instance(&rel.parent_instance_id)
-                        {
-                            parent_pane_by_inst
-                                .insert(rel.parent_instance_id.clone(), parent_rec.pane_id);
+                    for (res, _) in &unrel {
+                        if !parent_pane_by_inst.contains_key(&res.parent_instance_id) {
+                            if let Some(pane) = inst_by_pane.values().find_map(|rec| {
+                                (rec.instance_id == res.parent_instance_id)
+                                    .then(|| rec.pane_id.clone())
+                            }) {
+                                parent_pane_by_inst.insert(res.parent_instance_id.clone(), pane);
+                            } else if let Ok(Some(parent_rec)) =
+                                store.get_instance(&res.parent_instance_id)
+                            {
+                                parent_pane_by_inst
+                                    .insert(res.parent_instance_id.clone(), parent_rec.pane_id);
+                            }
                         }
                     }
-                    active_relations = rels;
+                    unreleased_reservations = unrel;
                 }
-                Err(e) if has_filters => return Err(RpcError::application(&e)),
-                Err(_) => {}
             }
-
-            if let Ok(unrel) = store.list_unreleased_reservations(Some(&sess_rec.session_id), false)
-            {
-                for (res, _) in &unrel {
-                    if !parent_pane_by_inst.contains_key(&res.parent_instance_id) {
-                        if let Some(pane) = inst_by_pane.values().find_map(|rec| {
-                            (rec.instance_id == res.parent_instance_id).then(|| rec.pane_id.clone())
-                        }) {
-                            parent_pane_by_inst.insert(res.parent_instance_id.clone(), pane);
-                        } else if let Ok(Some(parent_rec)) =
-                            store.get_instance(&res.parent_instance_id)
-                        {
-                            parent_pane_by_inst
-                                .insert(res.parent_instance_id.clone(), parent_rec.pane_id);
-                        }
-                    }
-                }
-                unreleased_reservations = unrel;
-            }
+            drop(store);
+            Ok(())
+        })();
+        for inst_id in unblocked_inst_ids {
+            state.prompts.observe_unblocked(&inst_id, now);
         }
-        drop(store);
+        for ask_id in terminated_outcome.ended_ask_ids {
+            state.waiters.notify_ask(&ask_id);
+        }
+        for target_id in terminated_outcome.notification_target_ids {
+            state.queue.nudge_target(&target_id);
+        }
+        store_res?;
 
         // Apply long-term card restores & stale-card cleanup AFTER releasing SQLite lock (still
         // serialized under `session_reconcile_lock` so concurrent renames never collide).

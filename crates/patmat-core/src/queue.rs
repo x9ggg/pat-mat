@@ -13,7 +13,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::envelope::{PeerBatchItem, render_peer_batch_envelope};
+use crate::envelope::{
+    PeerBatchItem, inject_single_envelope_wait_metadata, render_peer_batch_envelope,
+};
 use crate::error::{DeliveryCertainty, ErrorCode, ErrorRecovery, PatmatError};
 use crate::evidence::ManagedTurnState;
 use crate::host::normalize_host_agent_status;
@@ -484,6 +486,15 @@ pub enum SubagentBusyReason {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         defer_reason: Option<DeliveryDeferReason>,
     },
+    /// Sub-agent has a pending (`queued` or `sending`) parent ask waiting in `delivery_queue`.
+    PendingParentQueue {
+        head_message_id: String,
+        head_operation_id: String,
+        initiator_id: String,
+        queue_state: QueueItemState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        defer_reason: Option<DeliveryDeferReason>,
+    },
     /// Sub-agent's target queue is paused pending resolution of an uncertain delivery (`delivery_unknown`).
     TargetQueuePaused {
         paused_reason: String,
@@ -537,6 +548,30 @@ impl SubagentBusyReason {
                 .with_operation_id(head_operation_id.as_str())
                 .with_next_step(format!(
                     "Wait for queued management task {head_message_id} on {target_label} to complete before starting a new parent turn."
+                ))
+            }
+            SubagentBusyReason::PendingParentQueue {
+                head_message_id,
+                head_operation_id,
+                initiator_id,
+                queue_state,
+                defer_reason,
+            } => {
+                let defer_part = match defer_reason {
+                    Some(reason) => format!(", defer_reason {}", reason.as_str()),
+                    None => String::new(),
+                };
+                PatmatError::new(
+                    ErrorCode::ChildWorking,
+                    format!(
+                        "sub-agent {target_label} already has a pending parent ask queued ({head_message_id}, state {}{defer_part}, initiator {initiator_id}); wait for or replace it before starting another turn.",
+                        queue_state.as_str()
+                    ),
+                )
+                .with_request_id(head_message_id.as_str())
+                .with_operation_id(head_operation_id.as_str())
+                .with_next_step(format!(
+                    "Wait for {head_message_id} on {target_label} (`patmat result {head_message_id}`) or replace/cancel it while still queued."
                 ))
             }
             SubagentBusyReason::TargetQueuePaused {
@@ -911,6 +946,7 @@ pub fn plan_compatible_delivery_batch(
         return Ok(None);
     }
 
+    let head_wait_ms = claim_now_ms.saturating_sub(head.created_at).max(0);
     if !is_peer_batch_merge_eligible(
         head.origin_class,
         head.message_kind,
@@ -920,7 +956,11 @@ pub fn plan_compatible_delivery_batch(
         return Ok(Some(PlannedDeliveryBatch {
             member_count: 1,
             marker: head.input_marker.to_string(),
-            rendered_text: head.rendered_envelope.to_string(),
+            rendered_text: inject_single_envelope_wait_metadata(
+                head.rendered_envelope,
+                head_wait_ms,
+                head.created_at,
+            ),
             merged: false,
         }));
     }
@@ -928,7 +968,8 @@ pub fn plan_compatible_delivery_batch(
     let mut selected: Vec<PeerBatchItem<'_>> = vec![PeerBatchItem {
         message_id: head.message_id,
         kind: head.message_kind,
-        wait_ms: claim_now_ms.saturating_sub(head.created_at).max(0),
+        wait_ms: head_wait_ms,
+        created_at_ms: head.created_at,
         rendered_envelope: head.rendered_envelope,
     }];
     let mut best_merged: Option<(String, String)> = None;
@@ -949,6 +990,7 @@ pub fn plan_compatible_delivery_batch(
             message_id: cand.message_id,
             kind: cand.message_kind,
             wait_ms: claim_now_ms.saturating_sub(cand.created_at).max(0),
+            created_at_ms: cand.created_at,
             rendered_envelope: cand.rendered_envelope,
         });
         match render_peer_batch_envelope(&selected) {
@@ -975,7 +1017,11 @@ pub fn plan_compatible_delivery_batch(
         Ok(Some(PlannedDeliveryBatch {
             member_count: 1,
             marker: head.input_marker.to_string(),
-            rendered_text: head.rendered_envelope.to_string(),
+            rendered_text: inject_single_envelope_wait_metadata(
+                head.rendered_envelope,
+                head_wait_ms,
+                head.created_at,
+            ),
             merged: false,
         }))
     }
@@ -1866,13 +1912,25 @@ mod tests {
         assert!(b1.rendered_text.contains("waited=5s"));
         assert!(!b1.rendered_text.contains("management task 1"));
 
-        // Wave 2: m1 is delivered strictly individually (never merged with p3/p4).
+        // Wave 2: m1 is delivered strictly individually (never merged with p3/p4), preserving its
+        // original marker while annotating delayed wait duration & queued_at (Spec #60/#61 M5).
         let b2 = plan_compatible_delivery_batch(&items[2..], false, false, 21_000)
             .unwrap()
             .unwrap();
         assert_eq!(b2.member_count, 1);
         assert!(!b2.merged);
-        assert_eq!(b2.rendered_text, m1_env.text);
+        assert!(b2.rendered_text.starts_with(&m1_env.marker));
+        assert!(b2.rendered_text.contains("waited=5s"));
+        assert!(b2.rendered_text.contains("queued_at=1970-01-01T00:00:16Z"));
+        assert!(b2.rendered_text.contains("management task 1"));
+
+        // Immediate (0ms wait) single delivery keeps the exact rendered envelope unchanged.
+        let b2_now = plan_compatible_delivery_batch(&items[2..], false, false, 16_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(b2_now.member_count, 1);
+        assert!(!b2_now.merged);
+        assert_eq!(b2_now.rendered_text, m1_env.text);
 
         // Wave 3: merges [p3, p4] after management instruction.
         let b3 = plan_compatible_delivery_batch(&items[3..], false, false, 22_000)

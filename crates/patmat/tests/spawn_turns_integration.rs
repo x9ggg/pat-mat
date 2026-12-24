@@ -502,6 +502,11 @@ case "${1:-}" in
           jq --arg n "$name" --arg k "$kind" --arg p "$pane" --arg tab "$tab_id" --arg tid "$tid" \
             '.result.agents += [{pane_id:$p, name:$n, agent:$k, agent_status:"idle", cwd:"/tmp", tab_id:$tab, terminal_id:$tid, agent_session:null, state_change_seq:1, tokens:{}}]' \
             "$state/agents.json" >"$tmp"
+        elif [ -f "$state/spawn_agent_session_id" ]; then
+          sid=$(cat "$state/spawn_agent_session_id")
+          jq --arg n "$name" --arg k "$kind" --arg p "$pane" --arg tab "$tab_id" --arg sid "$sid" \
+            '.result.agents += [{pane_id:$p, name:$n, agent:$k, agent_status:"idle", cwd:"/tmp", tab_id:$tab, state_change_seq:1, agent_session:{agent:$k, kind:"id", source:("herdr:"+$k), value:$sid}, tokens:{}}]' \
+            "$state/agents.json" >"$tmp"
         else
           jq --arg n "$name" --arg k "$kind" --arg p "$pane" --arg tab "$tab_id" \
             '.result.agents += [{pane_id:$p, name:$n, agent:$k, agent_status:"idle", cwd:"/tmp", tab_id:$tab, state_change_seq:1, agent_session:{value:("sess-"+$p), source:"herdr:agent_session"}, tokens:{}}]' \
@@ -1319,6 +1324,16 @@ fn ac2_herdr_codex_q14_initial_prompt_upgrades_instance_and_unlocks_turn2() {
         "codex reply failed: {}",
         String::from_utf8_lossy(&rep1.stderr)
     );
+    {
+        let p = sb.mock_state.join("agents.json");
+        let mut doc: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        for a in doc["result"]["agents"].as_array_mut().unwrap() {
+            if a["pane_id"].as_str() == Some(child_pane.as_str()) {
+                a["agent_status"] = json!("idle");
+            }
+        }
+        fs::write(&p, doc.to_string()).unwrap();
+    }
     let ask2 = sb.run_as(
         "w1:p1",
         &["ask", "q14codex", "--json"],
@@ -3364,6 +3379,622 @@ fn fix07_multiturn_stop_auth_before_idle_sync_and_valid_idle_transition() {
     assert!(
         !herdr_log.contains("send-keys"),
         "expected 0 Ctrl+C interrupts across unauthorized + idle parent stop: {herdr_log}"
+    );
+
+    sb.stop_daemon();
+}
+
+#[test]
+fn spec1_auto_result_refused_propagates_to_body_only_answer_and_task_history() {
+    const CLAUDE_REFUSE_SID: &str = "99999999-cccc-4444-8888-111111111111";
+    const REFUSAL_BODY_CHILD: &str = "Refused: cannot drop production database.";
+    const REFUSAL_BODY_MGMT: &str = "Refused: destructive migration outside policy.";
+
+    let sb = TurnsSandbox::new();
+
+    // Register a verified Claude session on `w1:p2` (Main Agent) AND spawn a Claude child under
+    // `w1:p1`, then bind verified Claude `agent_session` UUIDs for real auto-result collection.
+    let claude_proj_dir = sb.home_dir.join(".claude").join("projects").join("-tmp");
+    fs::create_dir_all(&claude_proj_dir).unwrap();
+    let main_log = claude_proj_dir.join(format!("{CLAUDE_REFUSE_SID}.jsonl"));
+
+    // Update `w1:p2` in `agents.json` to have a verified Claude session ID.
+    let agents_path = sb.mock_state.join("agents.json");
+    let mut agents_doc: Value =
+        serde_json::from_str(&fs::read_to_string(&agents_path).unwrap()).unwrap();
+    for agent in agents_doc["result"]["agents"].as_array_mut().unwrap() {
+        if agent["pane_id"] == "w1:p2" {
+            agent["agent_session"] = json!({
+                "agent": "claude",
+                "kind": "id",
+                "source": "herdr:claude",
+                "value": CLAUDE_REFUSE_SID
+            });
+        }
+    }
+    fs::write(&agents_path, agents_doc.to_string()).unwrap();
+
+    // 1. Parent spawns Claude sub-agent with a verified Claude `agent_session` UUID and Turn 1
+    //    prompt -> Claude transcript produces `stop_reason: "refusal"` (`AutoResultKind::Refused`).
+    const CHILD_REFUSE_SID: &str = "88888888-cccc-4444-8888-111111111111";
+    let child_log = claude_proj_dir.join(format!("{CHILD_REFUSE_SID}.jsonl"));
+    fs::write(
+        sb.mock_state.join("spawn_agent_session_id"),
+        CHILD_REFUSE_SID,
+    )
+    .unwrap();
+
+    let sp = sb.run_as(
+        "w1:p1",
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "refuser",
+            "--full-name",
+            "refuser",
+            "--cwd",
+            "/tmp",
+            "--prompt",
+            "Drop prod database",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        sp.status.success(),
+        "spawn failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&sp.stdout),
+        String::from_utf8_lossy(&sp.stderr)
+    );
+    let sp_doc: Value = serde_json::from_slice(&sp.stdout).unwrap();
+    let child_ask_id = sp_doc["data"]["initial_ask_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Write real Claude transcript refusal turn matching `child_ask_id`.
+    let child_jsonl = format!(
+        "{}\n{}\n{}\n",
+        json!({
+            "type": "user",
+            "sessionId": CHILD_REFUSE_SID,
+            "cwd": "/tmp",
+            "isSidechain": false,
+            "uuid": "u-ref-child",
+            "timestamp": "2026-12-24T00:00:00.000Z",
+            "message": {"role": "user", "content": format!("[pat&mat ask {child_ask_id}] Drop prod database")}
+        }),
+        json!({
+            "type": "assistant",
+            "sessionId": CHILD_REFUSE_SID,
+            "isSidechain": false,
+            "uuid": "a-ref-child",
+            "timestamp": "2026-12-24T00:00:01.000Z",
+            "message": {
+                "id": "msg_ref_child_1",
+                "role": "assistant",
+                "stop_reason": "refusal",
+                "content": [{"type": "text", "text": REFUSAL_BODY_CHILD}]
+            }
+        }),
+        json!({
+            "type": "system",
+            "subtype": "turn_duration",
+            "sessionId": CHILD_REFUSE_SID,
+            "durationMs": 1000,
+            "timestamp": "2026-12-24T00:00:01.050Z"
+        })
+    );
+    fs::write(&child_log, child_jsonl).unwrap();
+
+    // Parent queries `patmat result <id> --wait 5 --body-only`:
+    // MUST exit 0, output refusal body on stdout, and print refusal auto-result notice on stderr.
+    let res_body = sb.run_as(
+        "w1:p1",
+        &["result", &child_ask_id, "--wait", "5", "--body-only"],
+        None,
+    );
+    assert_eq!(
+        res_body.status.code(),
+        Some(0),
+        "patmat result --body-only must exit 0 on AutoResultKind::Refused: stdout={} stderr={}",
+        String::from_utf8_lossy(&res_body.stdout),
+        String::from_utf8_lossy(&res_body.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&res_body.stdout),
+        format!("{REFUSAL_BODY_CHILD}\n")
+    );
+    let stderr_body = String::from_utf8_lossy(&res_body.stderr);
+    assert!(
+        stderr_body.contains(&format!(
+            "patmat: notice: request {child_ask_id} received a refusal auto-result."
+        )),
+        "expected refusal notice on stderr, got: {stderr_body}"
+    );
+
+    // JSON view MUST report `answer == "answered"`, `result_status == "refused"`,
+    // `result_availability == "refused"`, and `auto_result.kind == "refused"`.
+    let res_json_out = sb.run_as("w1:p1", &["result", &child_ask_id, "--json"], None);
+    assert!(res_json_out.status.success());
+    let res_json: Value = serde_json::from_slice(&res_json_out.stdout).unwrap();
+    assert_eq!(res_json["data"]["answer"], "answered");
+    assert_eq!(res_json["data"]["result_status"], "refused");
+    assert_eq!(res_json["data"]["result_availability"], "refused");
+    assert_eq!(res_json["data"]["auto_result"]["kind"], "refused");
+    assert_eq!(res_json["data"]["auto_result"]["body"], REFUSAL_BODY_CHILD);
+
+    // Plain text render MUST show `answer: answered`, `result_status: refused`,
+    // `result_availability: refused`, and `auto_result (refused):`.
+    let res_text_out = sb.run_as("w1:p1", &["result", &child_ask_id], None);
+    assert!(res_text_out.status.success());
+    let res_text = String::from_utf8_lossy(&res_text_out.stdout);
+    assert!(res_text.contains("answer: answered"), "text={res_text}");
+    assert!(
+        res_text.contains("result_status: refused"),
+        "text={res_text}"
+    );
+    assert!(
+        res_text.contains("result_availability: refused"),
+        "text={res_text}"
+    );
+    assert!(
+        res_text.contains("auto_result (refused):"),
+        "text={res_text}"
+    );
+
+    // 2. Management `manage send` to Main Agent `peer@w1:p2` -> Claude auto-refusal ->
+    //    `manage result <id> --wait 5 --body-only` + `manage tasks --json`.
+    let mgmt_send = sb.run_manage(
+        &["manage", "send", "peer", "-s", "Policy check", "--json"],
+        Some("Run destructive migration"),
+    );
+    assert!(
+        mgmt_send.status.success(),
+        "manage send failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&mgmt_send.stdout),
+        String::from_utf8_lossy(&mgmt_send.stderr)
+    );
+    let mgmt_ask_id = serde_json::from_slice::<Value>(&mgmt_send.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let main_jsonl = format!(
+        "{}\n{}\n{}\n",
+        json!({
+            "type": "user",
+            "sessionId": CLAUDE_REFUSE_SID,
+            "cwd": "/tmp",
+            "isSidechain": false,
+            "uuid": "u-ref-mgmt",
+            "timestamp": "2026-12-24T00:01:00.000Z",
+            "message": {"role": "user", "content": format!("[pat&mat send {mgmt_ask_id}] Run destructive migration")}
+        }),
+        json!({
+            "type": "assistant",
+            "sessionId": CLAUDE_REFUSE_SID,
+            "isSidechain": false,
+            "uuid": "a-ref-mgmt",
+            "timestamp": "2026-12-24T00:01:01.000Z",
+            "message": {
+                "id": "msg_ref_mgmt_1",
+                "role": "assistant",
+                "stop_reason": "refusal",
+                "content": [{"type": "text", "text": REFUSAL_BODY_MGMT}]
+            }
+        }),
+        json!({
+            "type": "system",
+            "subtype": "turn_duration",
+            "sessionId": CLAUDE_REFUSE_SID,
+            "durationMs": 950,
+            "timestamp": "2026-12-24T00:01:01.050Z"
+        })
+    );
+    fs::write(&main_log, main_jsonl).unwrap();
+
+    let mgmt_body = sb.run_manage(
+        &[
+            "manage",
+            "result",
+            &mgmt_ask_id,
+            "--wait",
+            "5",
+            "--body-only",
+        ],
+        None,
+    );
+    assert_eq!(
+        mgmt_body.status.code(),
+        Some(0),
+        "manage result --body-only must exit 0 on AutoResultKind::Refused: stdout={} stderr={}",
+        String::from_utf8_lossy(&mgmt_body.stdout),
+        String::from_utf8_lossy(&mgmt_body.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&mgmt_body.stdout),
+        format!("{REFUSAL_BODY_MGMT}\n")
+    );
+    let mgmt_stderr = String::from_utf8_lossy(&mgmt_body.stderr);
+    assert!(
+        mgmt_stderr.contains(&format!(
+            "patmat: notice: request {mgmt_ask_id} received a refusal auto-result."
+        )),
+        "expected refusal notice on stderr, got: {mgmt_stderr}"
+    );
+
+    // `manage tasks --json` MUST report `answer == "answered"` and `status == "refused"` for BOTH tasks!
+    let tasks_out = sb.run_manage(&["manage", "tasks", "--json"], None);
+    assert!(tasks_out.status.success());
+    let tasks_doc: Value = serde_json::from_slice(&tasks_out.stdout).unwrap();
+    let tasks = tasks_doc["data"]["tasks"].as_array().unwrap();
+    for expected_id in [&child_ask_id, &mgmt_ask_id] {
+        let task = tasks
+            .iter()
+            .find(|t| t["id"].as_str() == Some(expected_id.as_str()))
+            .unwrap_or_else(|| panic!("task {expected_id} missing from manage tasks: {tasks_doc}"));
+        assert_eq!(task["answer"], "answered", "task={task}");
+        assert_eq!(task["status"], "refused", "task={task}");
+    }
+
+    sb.stop_daemon();
+}
+
+#[test]
+fn v3_review_fixes_unverified_codex_auto_result_and_v7_progress_projection() {
+    let sb = TurnsSandbox::new();
+
+    // 0. Regression: `manage answer --help` reports `exit 6 (blocked)` (not `exit 13`) and
+    //    rejects `--prompt-text` without echoing its value.
+    let help_out = sb.run_manage(&["manage", "answer", "--help"], None);
+    assert!(help_out.status.success());
+    let help_txt = String::from_utf8_lossy(&help_out.stdout);
+    assert!(
+        help_txt.contains("exit 6 (blocked)"),
+        "manage answer --help must document exit 6 (blocked): {help_txt}"
+    );
+    assert!(
+        !help_txt.contains("exit 13 (blocked)"),
+        "manage answer --help must not contain stale exit 13 (blocked): {help_txt}"
+    );
+    let reject_out = sb.run_manage(
+        &[
+            "manage",
+            "answer",
+            "peer",
+            "--prompt-id",
+            "prm_0123456789abcdef0123456789abcdef",
+            "--prompt-text=SECRET_CANARY_999",
+        ],
+        None,
+    );
+    assert_eq!(reject_out.status.code(), Some(2));
+    assert!(
+        !String::from_utf8_lossy(&reject_out.stderr).contains("SECRET_CANARY_999"),
+        "rejected --prompt-text must never echo value"
+    );
+
+    // 1. Unverified Codex child on `hc` (`expected_sid == None`, `pid` incarnation only) MUST
+    //    collect its auto-result cleanly (regresses `no such column: sr.cwd` ->
+    //    `codex_peer_inspection_failed`), AND project `T1 · clarification` cleanly via `patmat peek`
+    //    (regresses missing allowlist clause).
+    sb.install_mock_hc();
+    let work_dir_a_raw = sb._root.path().join("codex-dir-a");
+    fs::create_dir_all(&work_dir_a_raw).unwrap();
+    let work_dir_a = fs::canonicalize(&work_dir_a_raw).unwrap();
+    let sessions_dir = sb
+        .home_dir
+        .join(".codex")
+        .join("sessions")
+        .join("2026")
+        .join("12")
+        .join("25");
+    fs::create_dir_all(&sessions_dir).unwrap();
+
+    let sp_codex = sb.run_hc_as(
+        "t1",
+        &[
+            "spawn",
+            "codex",
+            "--name",
+            "cx-unver",
+            "--full-name",
+            "cx-unver",
+            "--cwd",
+            work_dir_a.to_str().unwrap(),
+            "--prompt",
+            "Check deployment plan",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        sp_codex.status.success(),
+        "spawn codex failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&sp_codex.stdout),
+        String::from_utf8_lossy(&sp_codex.stderr)
+    );
+    let sp_codex_doc: Value = serde_json::from_slice(&sp_codex.stdout).unwrap();
+    let ask_t1 = sp_codex_doc["data"]["initial_ask_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let rollout_a =
+        sessions_dir.join("rollout-2026-12-25T00-00-00-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.jsonl");
+    let rollout_t1 = format!(
+        "{}\n{}\n{}\n{}\n{}\n",
+        json!({
+            "timestamp": "2026-12-25T00:00:00.000Z",
+            "type": "session_meta",
+            "payload": {
+                "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                "timestamp": "2026-12-25T00:00:00.000Z",
+                "cwd": work_dir_a.display().to_string(),
+                "originator": "codex_cli_rs",
+                "cli_version": "0.100.0"
+            }
+        }),
+        json!({
+            "timestamp": "2026-12-25T00:01:00.000Z",
+            "type": "event_msg",
+            "payload": { "type": "task_started", "turn_id": "turn-clar-1" }
+        }),
+        json!({
+            "timestamp": "2026-12-25T00:01:01.000Z",
+            "type": "event_msg",
+            "payload": { "type": "user_message", "message": format!("[pat&mat ask {ask_t1}] Check deployment plan") }
+        }),
+        json!({
+            "timestamp": "2026-12-25T00:01:05.000Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "assistant",
+                "phase": "final_answer",
+                "content": [{ "type": "output_text", "text": "Which target region should I deploy to?" }]
+            }
+        }),
+        json!({
+            "timestamp": "2026-12-25T00:01:06.000Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "task_complete",
+                "turn_id": "turn-clar-1",
+                "last_agent_message": "Which target region should I deploy to?"
+            }
+        })
+    );
+    fs::write(&rollout_a, rollout_t1).unwrap();
+
+    let res_t1 = sb.run_hc_as("t1", &["result", &ask_t1, "--wait", "5", "--json"], None);
+    assert!(
+        res_t1.status.success(),
+        "unverified Codex auto-result failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&res_t1.stdout),
+        String::from_utf8_lossy(&res_t1.stderr)
+    );
+    let res_t1_doc: Value = serde_json::from_slice(&res_t1.stdout).unwrap();
+    assert_eq!(
+        res_t1_doc["data"]["auto_result"]["kind"], "clarification",
+        "expected clarification auto-result from unverified Codex child: {res_t1_doc}"
+    );
+
+    let peek_t1 = sb.run_hc_as("t1", &["peek", "cx-unver", "--json"], None);
+    assert!(
+        peek_t1.status.success(),
+        "peek after clarification failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&peek_t1.stdout),
+        String::from_utf8_lossy(&peek_t1.stderr)
+    );
+    let peek_t1_doc: Value = serde_json::from_slice(&peek_t1.stdout).unwrap();
+    assert_eq!(
+        peek_t1_doc["data"]["progress"]["label"], "T1 · clarification",
+        "peek MUST project T1 · clarification instead of silently dropping progress: {peek_t1_doc}"
+    );
+
+    // 2. Turn 1 on a verified Claude child producing `AutoResultKind::Failed` (`auto_failed`)
+    //    MUST project `T1 · auto_failed` cleanly via `patmat peek`.
+    const CLAUDE_FAIL_SID: &str = "77777777-cccc-4444-8888-111111111111";
+    let claude_proj_dir = sb.home_dir.join(".claude").join("projects").join("-tmp");
+    fs::create_dir_all(&claude_proj_dir).unwrap();
+    let claude_fail_log = claude_proj_dir.join(format!("{CLAUDE_FAIL_SID}.jsonl"));
+    fs::write(
+        sb.mock_state.join("spawn_agent_session_id"),
+        CLAUDE_FAIL_SID,
+    )
+    .unwrap();
+    let sp_fail = sb.run_as(
+        "w1:p1",
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "cl-failer",
+            "--full-name",
+            "cl-failer",
+            "--cwd",
+            "/tmp",
+            "--prompt",
+            "Trigger api failure",
+            "--json",
+        ],
+        None,
+    );
+    assert!(sp_fail.status.success());
+    let ask_fail =
+        serde_json::from_slice::<Value>(&sp_fail.stdout).unwrap()["data"]["initial_ask_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let claude_fail_jsonl = format!(
+        "{}\n{}\n{}\n",
+        json!({
+            "type": "user",
+            "sessionId": CLAUDE_FAIL_SID,
+            "cwd": "/tmp",
+            "isSidechain": false,
+            "uuid": "u-fail-1",
+            "timestamp": "2026-12-25T00:02:00.000Z",
+            "message": {"role": "user", "content": format!("[pat&mat ask {ask_fail}] Trigger api failure")}
+        }),
+        json!({
+            "type": "assistant",
+            "sessionId": CLAUDE_FAIL_SID,
+            "isSidechain": false,
+            "isApiErrorMessage": true,
+            "uuid": "a-fail-1",
+            "timestamp": "2026-12-25T00:02:01.000Z",
+            "message": {
+                "id": "msg_fail_1",
+                "role": "assistant",
+                "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "API error: rate limited"}]
+            }
+        }),
+        json!({
+            "type": "system",
+            "subtype": "turn_duration",
+            "sessionId": CLAUDE_FAIL_SID,
+            "durationMs": 500,
+            "timestamp": "2026-12-25T00:02:01.050Z"
+        })
+    );
+    fs::write(&claude_fail_log, claude_fail_jsonl).unwrap();
+
+    let res_fail = sb.run_as(
+        "w1:p1",
+        &["result", &ask_fail, "--wait", "5", "--json"],
+        None,
+    );
+    let res_fail_doc: Value = serde_json::from_slice(&res_fail.stdout).unwrap_or_else(|e| {
+        panic!(
+            "failed to parse res_fail stdout ({e}): status={:?} stdout={} stderr={}",
+            res_fail.status.code(),
+            String::from_utf8_lossy(&res_fail.stdout),
+            String::from_utf8_lossy(&res_fail.stderr)
+        )
+    });
+    assert_eq!(
+        res_fail_doc["data"]["auto_result"]["kind"],
+        "failed",
+        "expected failed auto_result: status={:?} doc={res_fail_doc}",
+        res_fail.status.code()
+    );
+
+    let peek_fail = sb.run_as("w1:p1", &["peek", "cl-failer", "--json"], None);
+    assert!(peek_fail.status.success());
+    let peek_fail_doc: Value = serde_json::from_slice(&peek_fail.stdout).unwrap();
+    assert_eq!(
+        peek_fail_doc["data"]["progress"]["label"], "T1 · auto_failed",
+        "peek MUST project T1 · auto_failed instead of silently dropping progress: {peek_fail_doc}"
+    );
+
+    // 3. Same-directory unverified Codex sibling on `hc` MUST fail closed
+    //    (`result_availability == "unmatched"`).
+    let work_dir_b_raw = sb._root.path().join("codex-dir-b");
+    fs::create_dir_all(&work_dir_b_raw).unwrap();
+    let work_dir_b = fs::canonicalize(&work_dir_b_raw).unwrap();
+    let sp_sib1 = sb.run_hc_as(
+        "t1",
+        &[
+            "spawn",
+            "codex",
+            "--name",
+            "cx-sib-1",
+            "--full-name",
+            "cx-sib-1",
+            "--cwd",
+            work_dir_b.to_str().unwrap(),
+            "--no-prompt",
+            "--json",
+        ],
+        None,
+    );
+    assert!(sp_sib1.status.success());
+    let sp_sib2 = sb.run_hc_as(
+        "t1",
+        &[
+            "spawn",
+            "codex",
+            "--name",
+            "cx-sib-2",
+            "--full-name",
+            "cx-sib-2",
+            "--cwd",
+            work_dir_b.to_str().unwrap(),
+            "--prompt",
+            "Ambiguous sibling check",
+            "--json",
+        ],
+        None,
+    );
+    assert!(sp_sib2.status.success());
+    let ask_ambig =
+        serde_json::from_slice::<Value>(&sp_sib2.stdout).unwrap()["data"]["initial_ask_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+    let rollout_b =
+        sessions_dir.join("rollout-2026-12-25T00-03-00-bbbbbbbb-cccc-dddd-eeee-ffffffffffff.jsonl");
+    let rollout_ambig = format!(
+        "{}\n{}\n{}\n{}\n{}\n",
+        json!({
+            "timestamp": "2026-12-25T00:03:00.000Z",
+            "type": "session_meta",
+            "payload": {
+                "id": "bbbbbbbb-cccc-dddd-eeee-ffffffffffff",
+                "timestamp": "2026-12-25T00:03:00.000Z",
+                "cwd": work_dir_b.display().to_string(),
+                "originator": "codex_cli_rs",
+                "cli_version": "0.100.0"
+            }
+        }),
+        json!({
+            "timestamp": "2026-12-25T00:03:01.000Z",
+            "type": "event_msg",
+            "payload": { "type": "task_started", "turn_id": "turn-ambig-1" }
+        }),
+        json!({
+            "timestamp": "2026-12-25T00:03:02.000Z",
+            "type": "event_msg",
+            "payload": { "type": "user_message", "message": format!("[pat&mat ask {ask_ambig}] Ambiguous sibling check") }
+        }),
+        json!({
+            "timestamp": "2026-12-25T00:03:03.000Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "assistant",
+                "phase": "final_answer",
+                "content": [{ "type": "output_text", "text": "Must not be attributed across ambiguous siblings." }]
+            }
+        }),
+        json!({
+            "timestamp": "2026-12-25T00:03:04.000Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "task_complete",
+                "turn_id": "turn-ambig-1",
+                "last_agent_message": "Must not be attributed across ambiguous siblings."
+            }
+        })
+    );
+    fs::write(&rollout_b, rollout_ambig).unwrap();
+
+    // Poll once via `result --wait 1` (must NOT attribute the rollout across ambiguous siblings).
+    let res_ambig = sb.run_hc_as("t1", &["result", &ask_ambig, "--wait", "1", "--json"], None);
+    let res_ambig_doc: Value = serde_json::from_slice(&res_ambig.stdout).unwrap();
+    assert_eq!(
+        res_ambig_doc["data"]["result_availability"], "unmatched",
+        "same-cwd unverified Codex sibling must fail closed as unmatched: {res_ambig_doc}"
+    );
+    assert!(
+        res_ambig_doc["data"]["auto_result"].is_null(),
+        "must not commit auto_result under same-cwd ambiguity: {res_ambig_doc}"
     );
 
     sb.stop_daemon();

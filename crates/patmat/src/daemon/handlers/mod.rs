@@ -71,24 +71,9 @@ fn is_allowed_for_management_client(method: Method) -> bool {
     )
 }
 
-/// Strict positive allowlist for restricted clients using private file-relay (Issue #48, ADR 0005):
-/// - ONLY ordinary `ClientKind::Cli` or `ClientKind::Mcp` (NEVER `ManageCli`, `ManageMcp`, `Selftest`).
-/// - ONLY ordinary collaboration & already-permitted parent/child operations.
-/// - NEVER management RPCs, NEVER `get_result` carrying management `auth`, NEVER `daemon_stop` or `selftest`.
-pub fn is_allowed_on_private_relay(
-    method: Method,
-    params: &Value,
-    client_kind: ClientKind,
-) -> bool {
-    if !matches!(
-        client_kind,
-        ClientKind::Cli | ClientKind::Mcp | ClientKind::Doctor
-    ) {
-        return false;
-    }
-    if params.get("auth").is_some() {
-        return false;
-    }
+/// Shared method allowlist for ordinary non-direct transports (`PrivateFileRelay` and
+/// `LoopbackHttp`). Management RPCs, `daemon_stop`, and `selftest` are NEVER permitted.
+fn is_ordinary_collab_method(method: Method) -> bool {
     matches!(
         method,
         Method::Me
@@ -111,26 +96,109 @@ pub fn is_allowed_on_private_relay(
     )
 }
 
-/// Strict positive allowlist for the optional loopback-only network entry (Issue #48, ADR 0005):
-/// - NEVER allows management clients, management operations, management sessions, `daemon_stop`,
-///   or `selftest` (global management strictly requires direct kernel-verifiable local IPC).
-/// - Shares the exact same daemon ordinary caller verification & authorization judgment as IPC/MCP.
-pub fn is_allowed_on_loopback_http(
+/// True when `Method::Answer` parameters carry a `prompt_text` key (including explicit `null`,
+/// fail-closed; valid choice-only `AnswerArgs` omits `prompt_text` via `skip_serializing_if`)
+/// or malformed non-object `args`, which MUST strictly traverse direct local IPC (never private
+/// file-relay or loopback HTTP).
+pub(crate) fn answer_params_contain_prompt_text(params: &Value) -> bool {
+    if params.get("prompt_text").is_some() {
+        return true;
+    }
+    match params.get("args") {
+        Some(Value::Object(map)) => map.contains_key("prompt_text"),
+        // Fail closed for malformed non-object `args` on `Method::Answer` over non-direct transports.
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// Shared redacted denial text for non-direct transports (`PrivateFileRelay` / `LoopbackHttp`),
+/// returning a dedicated zero-persistence `NotAuthorized` message whenever `Method::Answer`
+/// carries `prompt_text`.
+pub(crate) fn non_direct_transport_denial_message(
+    transport: TransportChannel,
+    method: Option<Method>,
+    method_name: &str,
+    params: &Value,
+) -> String {
+    if method == Some(Method::Answer) && answer_params_contain_prompt_text(params) {
+        format!(
+            "prompt-bounded text answers are forbidden over {} to guarantee zero persistence; direct verifiable IPC is required.",
+            transport.as_str()
+        )
+    } else {
+        match transport {
+            TransportChannel::PrivateFileRelay => format!(
+                "method '{method_name}' is not permitted over private file-relay; global management, management sessions, and daemon control strictly require direct verifiable IPC."
+            ),
+            TransportChannel::LoopbackHttp => format!(
+                "method '{method_name}' is not permitted over loopback network entry; global management, management sessions, and daemon control strictly require direct verifiable IPC."
+            ),
+            TransportChannel::DirectIpc => format!("method '{method_name}' is not permitted."),
+        }
+    }
+}
+
+/// True when operational logs MUST omit `byte_count` (`None`) so prompt-bounded `answer` /
+/// `answer_dialog` payload byte lengths can never act as a persistence side channel.
+pub(crate) fn should_redact_logged_byte_count(method: &str) -> bool {
+    matches!(
+        method,
+        "answer" | "answer_dialog" | "tools/call:answer" | "tools/call:answer_dialog"
+    )
+}
+
+/// Strict positive allowlist for restricted clients using private file-relay (Issue #48, ADR 0005):
+/// - ONLY ordinary `ClientKind::Cli`, `ClientKind::Mcp`, or `ClientKind::Doctor` (NEVER
+///   `ManageCli`, `ManageMcp`, `Selftest`).
+/// - ONLY ordinary collaboration & already-permitted parent/child operations.
+/// - NEVER management RPCs, NEVER `get_result` carrying management `auth`, NEVER `daemon_stop` or
+///   `selftest`.
+/// - NEVER `Method::Answer` carrying `prompt_text` (zero-persistence privacy boundary: restricted
+///   dialog text MUST strictly traverse direct IPC in memory and never land in relay files).
+pub fn is_allowed_on_private_relay(
     method: Method,
     params: &Value,
     client_kind: ClientKind,
 ) -> bool {
-    if matches!(
+    if !matches!(
         client_kind,
-        ClientKind::ManageCli | ClientKind::ManageMcp | ClientKind::Selftest
+        ClientKind::Cli | ClientKind::Mcp | ClientKind::Doctor
     ) {
         return false;
     }
     if params.get("auth").is_some() {
         return false;
     }
-    matches!(method, Method::Ping | Method::DaemonStatus)
-        || is_allowed_on_private_relay(method, params, client_kind)
+    if method == Method::Answer && answer_params_contain_prompt_text(params) {
+        return false;
+    }
+    is_ordinary_collab_method(method)
+}
+
+/// Strict positive allowlist for the optional loopback-only network entry (Issue #48, ADR 0005):
+/// - NEVER allows management clients, management operations, management sessions, `daemon_stop`,
+///   or `selftest` (global management strictly requires direct kernel-verifiable local IPC).
+/// - NEVER allows `Method::Answer` carrying `prompt_text` (zero-persistence privacy boundary:
+///   prompt-bounded dialog text strictly requires direct verifiable local IPC).
+pub fn is_allowed_on_loopback_http(
+    method: Method,
+    params: &Value,
+    client_kind: ClientKind,
+) -> bool {
+    if !matches!(
+        client_kind,
+        ClientKind::Cli | ClientKind::Mcp | ClientKind::Doctor
+    ) {
+        return false;
+    }
+    if params.get("auth").is_some() {
+        return false;
+    }
+    if method == Method::Answer && answer_params_contain_prompt_text(params) {
+        return false;
+    }
+    matches!(method, Method::Ping | Method::DaemonStatus) || is_ordinary_collab_method(method)
 }
 
 /// Dispatch a post-`hello` RPC request arriving over direct local IPC.
@@ -200,34 +268,32 @@ pub fn dispatch_on_transport(
         TransportChannel::DirectIpc => {}
         TransportChannel::PrivateFileRelay => {
             if !is_allowed_on_private_relay(method, &req.params, client_kind) {
+                let msg = non_direct_transport_denial_message(
+                    TransportChannel::PrivateFileRelay,
+                    Some(method),
+                    method.as_str(),
+                    &req.params,
+                );
                 return RpcResponse::err(
                     req.id,
                     RpcError::application(
-                        &PatmatError::new(
-                            ErrorCode::NotAuthorized,
-                            format!(
-                                "method '{}' is not permitted over private file-relay; global management, management sessions, and daemon control strictly require direct verifiable IPC.",
-                                method.as_str()
-                            ),
-                        )
-                        .with_stage("auth"),
+                        &PatmatError::new(ErrorCode::NotAuthorized, msg).with_stage("auth"),
                     ),
                 );
             }
         }
         TransportChannel::LoopbackHttp => {
             if !is_allowed_on_loopback_http(method, &req.params, client_kind) {
+                let msg = non_direct_transport_denial_message(
+                    TransportChannel::LoopbackHttp,
+                    Some(method),
+                    method.as_str(),
+                    &req.params,
+                );
                 return RpcResponse::err(
                     req.id,
                     RpcError::application(
-                        &PatmatError::new(
-                            ErrorCode::NotAuthorized,
-                            format!(
-                                "method '{}' is not permitted over loopback network entry; global management, management sessions, and daemon control strictly require direct verifiable IPC.",
-                                method.as_str()
-                            ),
-                        )
-                        .with_stage("auth"),
+                        &PatmatError::new(ErrorCode::NotAuthorized, msg).with_stage("auth"),
                     ),
                 );
             }

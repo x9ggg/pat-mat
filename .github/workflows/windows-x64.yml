@@ -100,6 +100,12 @@ jobs:
           }
           Get-Content -Raw mods/patmat/mod.json | ConvertFrom-Json | Out-Null
 
+      - name: Verify static version consistency across Cargo.toml, installers, launchers, and packager
+        shell: bash
+        run: |
+          bash -n scripts/check-version-consistency.sh
+          bash scripts/check-version-consistency.sh
+
       - name: Rust format and Windows clippy checks
         run: |
           $ErrorActionPreference = "Stop"
@@ -235,6 +241,11 @@ jobs:
 
           "PATMAT_RELEASE_VERSION=$wsVersion" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Write-Host "Derived workspace/binary release version: $wsVersion"
+
+      - name: Verify built Windows release binary version consistency
+        shell: bash
+        run: |
+          PATMAT_BIN="target/x86_64-pc-windows-msvc/release/patmat-rs.exe" bash scripts/check-version-consistency.sh
 
       - name: Package and 6-point verify standalone Windows x64 release bundle
         run: |

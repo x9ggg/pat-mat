@@ -184,6 +184,7 @@ pub enum AutoResultKind {
     Clarification,
     NoOutput,
     Failed,
+    Refused,
     Interrupted,
 }
 
@@ -194,6 +195,7 @@ impl AutoResultKind {
             AutoResultKind::Clarification => "clarification",
             AutoResultKind::NoOutput => "no_output",
             AutoResultKind::Failed => "failed",
+            AutoResultKind::Refused => "refused",
             AutoResultKind::Interrupted => "interrupted",
         }
     }
@@ -204,6 +206,7 @@ impl AutoResultKind {
             "clarification" => Some(AutoResultKind::Clarification),
             "no_output" => Some(AutoResultKind::NoOutput),
             "failed" => Some(AutoResultKind::Failed),
+            "refused" => Some(AutoResultKind::Refused),
             "interrupted" => Some(AutoResultKind::Interrupted),
             _ => None,
         }
@@ -215,6 +218,7 @@ impl AutoResultKind {
             AutoResultKind::Clarification => ResultAvailability::Clarification,
             AutoResultKind::NoOutput => ResultAvailability::NoOutput,
             AutoResultKind::Failed => ResultAvailability::Failed,
+            AutoResultKind::Refused => ResultAvailability::Refused,
             AutoResultKind::Interrupted => ResultAvailability::Interrupted,
         }
     }
@@ -282,7 +286,8 @@ pub fn reconcile_explicit_after_auto(
     };
 
     let same_content = match (existing_auto_kind, existing_auto_body, reply_kind) {
-        (Some(AutoResultKind::FinalAnswer), Some(auto_body), ReplyKind::Answer) => {
+        (Some(AutoResultKind::FinalAnswer), Some(auto_body), ReplyKind::Answer)
+        | (Some(AutoResultKind::Refused), Some(auto_body), ReplyKind::Refusal) => {
             normalize_for_discrepancy(auto_body) == normalize_for_discrepancy(reply_body)
         }
         _ => false,
@@ -321,6 +326,7 @@ pub fn reconcile_auto_after_explicit(
 ) -> AutoAfterExplicitDecision {
     match (explicit_kind, auto_kind, auto_body) {
         (ReplyKind::Answer, AutoResultKind::FinalAnswer, Some(ab))
+        | (ReplyKind::Refusal, AutoResultKind::Refused, Some(ab))
             if normalize_for_discrepancy(explicit_body) == normalize_for_discrepancy(ab) =>
         {
             AutoAfterExplicitDecision::RecordDeduplicated
@@ -396,6 +402,7 @@ pub fn derive_task_summary_status(
             AutoResultKind::Clarification => return "clarification",
             AutoResultKind::NoOutput => return "no_output",
             AutoResultKind::Failed => return "failed",
+            AutoResultKind::Refused => return "refused",
             AutoResultKind::Interrupted => return "interrupted",
         }
     }
@@ -411,6 +418,8 @@ pub fn derive_task_summary_status(
         return match terminal_outcome {
             Some(ManagedTurnOutcome::Answered) => "completed",
             Some(ManagedTurnOutcome::Refused) => "refused",
+            Some(ManagedTurnOutcome::Clarification) => "clarification",
+            Some(ManagedTurnOutcome::AutoFailed) => "failed",
             Some(ManagedTurnOutcome::Interrupted) => "interrupted",
             Some(ManagedTurnOutcome::Exited) => "exited",
             Some(ManagedTurnOutcome::Abandoned) => "abandoned",

@@ -31,14 +31,17 @@ jobs:
 
       - name: Lint packaging and installer shell scripts
         run: |
-          for script in scripts/package-macos-arm64.sh scripts/patmat install.sh tests/test_macos_arm64_release.sh
+          for script in scripts/package-macos-arm64.sh scripts/patmat scripts/check-version-consistency.sh install.sh tests/test_macos_arm64_release.sh
           do
             /bin/bash -n "$script"
           done
-          shellcheck -x -S warning scripts/package-macos-arm64.sh scripts/patmat install.sh tests/test_macos_arm64_release.sh
+          shellcheck -x -S warning scripts/package-macos-arm64.sh scripts/patmat scripts/check-version-consistency.sh install.sh tests/test_macos_arm64_release.sh
+          /bin/bash scripts/check-version-consistency.sh
 
       - name: Build release patmat-rs (macos-arm64)
-        run: cargo build --locked --release --package patmat --bin patmat-rs
+        run: |
+          cargo build --locked --release --package patmat --bin patmat-rs
+          PATMAT_BIN=target/release/patmat-rs /bin/bash scripts/check-version-consistency.sh
 
       - name: Package macOS arm64 standalone release bundle
         run: |

@@ -395,6 +395,16 @@ case "${1:-}" in
       get)
         printf '{"result":{"pane":{"pane_id":"%s","workspace_id":"ws1"}}}\n' "$1"
         ;;
+      process-info)
+        pane=""
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --pane) pane=$2; shift 2 ;;
+            *) pane=$1; shift ;;
+          esac
+        done
+        printf '{"result":{"process_info":{"pane_id":"%s","shell_pid":99993}}}\n' "$pane"
+        ;;
       report-metadata)
         pane=$1; shift
         alock="$state/agents.lock"

@@ -27,9 +27,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[path = "common/relay_http.rs"]
+mod relay_http;
+
+use patmat_core::identity::HostKind;
 use patmat_proto::{
-    DAEMON_CAPABILITIES, HelloResult, MAX_FRAME_BYTES, PROTO_VERSION, RpcError, RpcResponse,
-    capability, management_mcp_tools, parse_request, read_frame, rpc_code, write_frame,
+    AnswerArgs, DAEMON_CAPABILITIES, HelloResult, MAX_FRAME_BYTES, PROTO_VERSION, RpcError,
+    RpcResponse, capability, management_mcp_tools, parse_request, read_frame, rpc_code,
+    write_frame,
 };
 use patmat_store::Store;
 use serde_json::{Value, json};
@@ -103,10 +108,26 @@ impl AnswerSandbox {
                     .map(|p| p.display().to_string())
             })
             .unwrap_or_else(|| "/opt/homebrew/bin".into());
-        format!(
-            "{}:{jq_dir}:/usr/bin:/bin:/usr/sbin:/sbin",
-            self.bin_dir.display()
-        )
+        let node_dir = Command::new("which")
+            .arg("node")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| {
+                Path::new(s.trim())
+                    .parent()
+                    .map(|p| p.display().to_string())
+            });
+        match node_dir {
+            Some(nd) if nd != jq_dir => format!(
+                "{}:{jq_dir}:{nd}:/usr/bin:/bin:/usr/sbin:/sbin",
+                self.bin_dir.display()
+            ),
+            _ => format!(
+                "{}:{jq_dir}:/usr/bin:/bin:/usr/sbin:/sbin",
+                self.bin_dir.display()
+            ),
+        }
     }
 
     fn cmd(&self, args: &[&str]) -> Command {
@@ -350,6 +371,62 @@ case "${1:-}" in
       get)
         printf '{"result":{"pane":{"pane_id":"%s","workspace_id":"ws1"}}}\n' "$1"
         ;;
+      run)
+        pane=$1; shift
+        cmd_str="$*"
+        /bin/sh -c "exec $cmd_str" </dev/null >/dev/null 2>&1 &
+        fg_pid=$!
+        printf '%s\n' "$fg_pid" >"$state/pane_fg_pid_${pane}"
+        printf '{"ok":true,"pid":%s}\n' "$fg_pid"
+        ;;
+      process-info)
+        pane=""
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --pane) pane=$2; shift 2 ;;
+            *) shift ;;
+          esac
+        done
+        fg_pid=$(cat "$state/pane_fg_pid_${pane}" 2>/dev/null || echo "")
+        if [ -n "$fg_pid" ] && kill -0 "$fg_pid" 2>/dev/null; then
+          printf '{"id":"cli:pane:process_info","result":{"process_info":{"pane_id":"%s","foreground_processes":[{"name":"patmat-rs","pid":%s}],"shell_pid":%s},"type":"pane_process_info"}}\n' "$pane" "$fg_pid" "$$"
+        else
+          printf '{"id":"cli:pane:process_info","result":{"process_info":{"pane_id":"%s","foreground_processes":[{"name":"zsh","pid":%s}],"shell_pid":%s},"type":"pane_process_info"}}\n' "$pane" "$$" "$$"
+        fi
+        ;;
+      close)
+        pane=$1
+        fg_pid=$(cat "$state/pane_fg_pid_${pane}" 2>/dev/null || echo "")
+        if [ -n "$fg_pid" ]; then
+          kill "$fg_pid" 2>/dev/null || true
+          rm -f "$state/pane_fg_pid_${pane}"
+        fi
+        printf '{"result":{"ok":true}}\n'
+        ;;
+      send-text)
+        if [ "${1:-}" = "--" ]; then shift; fi
+        pane=$1; text=$2
+        jq -cn --arg p "$pane" --arg t "$text" '{pane: $p, text: $t}' >>"$state/herdr_dialog_text.jsonl"
+        tmode=$(cat "$state/send_text_mode_${pane}" 2>/dev/null || echo ok)
+        if [ -f "$state/send_text_mode_${pane}" ]; then
+          rm -f "$state/send_text_mode_${pane}"
+        fi
+        case "$tmode" in
+          malformed)
+            printf 'truncated-non-json\n'
+            exit 0
+            ;;
+          transport)
+            printf 'broken socket\n' >&2
+            exit 1
+            ;;
+          reject_canary)
+            printf '{"error":{"code":"pane_closed","message":"pane closed HOST_TEXT_ERR_CANARY_777"}}\n' >&2
+            exit 1
+            ;;
+        esac
+        printf '{"result":{"ok":true}}\n'
+        ;;
       report-metadata)
         pane=$1; shift
         tmp=$(mktemp)
@@ -523,7 +600,39 @@ case "${1:-}" in
     printf '{"ok":true}\n'
     ;;
   send)
-    addr=$2 text=$3
+    shift
+    force_send=0
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --force) force_send=1; shift ;;
+        --json) shift ;;
+        --) shift; break ;;
+        *) break ;;
+      esac
+    done
+    addr=$1; text=$2
+    if [ "$force_send" -eq 1 ]; then
+      jq -cn --arg a "$addr" --arg t "$text" '{addr:$a, text:$t}' >>"$state/hc_dialog_text.jsonl"
+      if [ -f "$state/hc_read_fail_after_keys_${addr}" ]; then
+        : >"$state/hc_read_fail_${addr}"
+        rm -f "$state/hc_read_fail_after_keys_${addr}"
+      fi
+      if [ -f "$state/hc_screen_after_keys_${addr}" ]; then
+        cp "$state/hc_screen_after_keys_${addr}" "$state/hc_screen_${addr}"
+        rm -f "$state/hc_screen_after_keys_${addr}"
+      fi
+      if [ -f "$state/hc_status_after_keys_${addr}" ]; then
+        st=$(cat "$state/hc_status_after_keys_${addr}")
+        tmp=$(mktemp)
+        jq --arg a "$addr" --arg st "$st" \
+          '.result.terminals |= map(if .address == $a then .status.state = $st | .turn = ((.turn // 0) + 1) else . end)' \
+          "$state/terminals.json" >"$tmp"
+        mv "$tmp" "$state/terminals.json"
+        rm -f "$state/hc_status_after_keys_${addr}"
+      fi
+      printf '{"ok":true,"started":true}\n'
+      exit 0
+    fi
     tmp=$(mktemp)
     jq --arg a "$addr" '.result.terminals |= map(if .address == $a then .status.state = "working" | .turn = ((.turn // 0) + 1) else . end)' "$state/terminals.json" >"$tmp"
     mv "$tmp" "$state/terminals.json"
@@ -1443,6 +1552,7 @@ fn ac1_ac2_ac3_consecutive_identical_dialogs_still_blocked_drift_escalation_and_
         Some(0)
     );
     sb.set_herdr_status(&pane, "idle", false);
+    fs::write(sb.mock_state.join(format!("screen_{pane}")), "› \n").unwrap();
     assert_eq!(
         sb.run_with_stdin(&["ask", "child-seq"], &lead, "Start turn 2.\n")
             .status
@@ -1450,6 +1560,11 @@ fn ac1_ac2_ac3_consecutive_identical_dialogs_still_blocked_drift_escalation_and_
         Some(0)
     );
     sb.set_herdr_status(&pane, "blocked", false);
+    fs::write(
+        sb.mock_state.join(format!("screen_{pane}")),
+        identical_dialog,
+    )
+    .unwrap();
     let turn_res = sb.run_no_stdin(
         &[
             "answer",
@@ -3452,4 +3567,2170 @@ fn spec_w5b_all_three_unknown_answer_paths_sync_progress_and_protect_replaced_or
             file.display()
         );
     }
+}
+
+const M4_TEXT_MODAL_SCREEN: &str =
+    "Provide feedback for the next step:\n> \nEnter to submit · Esc to cancel\n";
+const M4_TEXT_MODAL_SCREEN_2: &str =
+    "Enter value for deployment target:\n> \nEnter to submit · Esc to cancel\n";
+const M4_APPROVAL_MODAL_SCREEN: &str =
+    "Do you want to run `cargo test`?\n› 1. Allow once\n  2. Deny\n";
+
+fn read_nonempty_lines(path: &Path) -> Vec<String> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn m4_fixture_acp_peer_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("dsh")
+        .join("fake_acp_peer.mjs")
+}
+
+fn m4_sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+#[test]
+fn m4_parent_cli_text_stdin_succeeds_once() {
+    let sb = AnswerSandbox::new();
+    sb.install_dummy_cli("claude");
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    sb.seed_herdr_peers();
+    sb.seed_hc_peers();
+
+    let lead_h = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+    let lead_hc = [("HC_TERMINAL_ID", "t1")];
+
+    // --- 1. herdr parent CLI `--text-stdin` ---
+    let sp_h = parse_stdout_json(&sb.run_no_stdin(
+        &[
+            "spawn",
+            "claude",
+            "--full-name",
+            "m4-cli-herdr",
+            "--cwd",
+            "/tmp",
+            "--prompt",
+            "Run M4 CLI herdr check",
+            "--json",
+        ],
+        &lead_h,
+    ));
+    let pane_h = sp_h["data"]["pane_id"].as_str().unwrap().to_string();
+    sb.set_herdr_status(&pane_h, "blocked", true);
+    fs::write(
+        sb.mock_state.join(format!("screen_{pane_h}")),
+        M4_TEXT_MODAL_SCREEN,
+    )
+    .unwrap();
+
+    let pk_h = parse_stdout_json(&sb.run_no_stdin(&["peek", "m4-cli-herdr", "--json"], &lead_h));
+    let blk_h = &pk_h["data"]["blocking"];
+    assert_eq!(blk_h["parent_answerable"], true);
+    assert_eq!(blk_h["text_input"]["max_bytes"], 200);
+    assert_eq!(blk_h["text_input"]["policy_id"], "single_line_no_control");
+    let pid_h = blk_h["prompt_id"].as_str().unwrap().to_string();
+
+    // Forbidden CLI forms (`--text`, `--choice` + `--text-stdin`, empty, multiline, ANSI,
+    // U+2028/U+2029, oversized) MUST fail cleanly without echoing canary or consuming `pid_h`.
+    let bad_canary = "CANARY_CLI_REJECTED_M4_TEXT";
+    let rej_flag = sb.run_no_stdin(
+        &[
+            "answer",
+            "m4-cli-herdr",
+            "--prompt-id",
+            &pid_h,
+            "--text",
+            bad_canary,
+            "--json",
+        ],
+        &lead_h,
+    );
+    assert_eq!(rej_flag.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&rej_flag.stdout).contains(bad_canary));
+    assert!(!String::from_utf8_lossy(&rej_flag.stderr).contains(bad_canary));
+
+    let rej_both = sb.run_with_stdin(
+        &[
+            "answer",
+            "m4-cli-herdr",
+            "--prompt-id",
+            &pid_h,
+            "--choice",
+            "cancel",
+            "--text-stdin",
+            "--json",
+        ],
+        &lead_h,
+        "ok\n",
+    );
+    assert_eq!(rej_both.status.code(), Some(2));
+
+    for bad_stdin in [
+        "".to_string(),
+        "   \n".to_string(),
+        format!("{bad_canary}\nsecond line\n"),
+        format!("{bad_canary}\x1b[31m\n"),
+        format!("{bad_canary}\u{2028}sep\n"),
+        format!("{bad_canary}\u{2029}sep\n"),
+        format!("{bad_canary}{}\n", "x".repeat(200)),
+    ] {
+        let out = sb.run_with_stdin(
+            &[
+                "answer",
+                "m4-cli-herdr",
+                "--prompt-id",
+                &pid_h,
+                "--text-stdin",
+                "--json",
+            ],
+            &lead_h,
+            &bad_stdin,
+        );
+        assert_eq!(out.status.code(), Some(2));
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(bad_canary));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(bad_canary));
+    }
+    assert_eq!(
+        read_nonempty_lines(&sb.mock_state.join("herdr_dialog_text.jsonl")).len(),
+        0
+    );
+
+    // Valid `--text-stdin` succeeds ONCE via `pane send-text` (NOT `agent prompt`/deliver/steer).
+    let deliveries_before = read_nonempty_lines(&sb.mock_state.join("deliveries")).len();
+    let ok_h_text = "CANARY_PARENT_CLI_HERDR_OK_78";
+    fs::write(
+        sb.mock_state.join(format!("screen_after_keys_{pane_h}")),
+        "Feedback applied.\n› \n",
+    )
+    .unwrap();
+    fs::write(
+        sb.mock_state.join(format!("status_after_keys_{pane_h}")),
+        "working",
+    )
+    .unwrap();
+    let ans_h = sb.run_with_stdin(
+        &[
+            "answer",
+            "m4-cli-herdr",
+            "--prompt-id",
+            &pid_h,
+            "--text-stdin",
+            "--json",
+        ],
+        &lead_h,
+        &format!("{ok_h_text}\n"),
+    );
+    assert_eq!(
+        ans_h.status.code(),
+        Some(0),
+        "CLI herdr --text-stdin failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&ans_h.stdout),
+        String::from_utf8_lossy(&ans_h.stderr)
+    );
+    let ans_h_json = parse_stdout_json(&ans_h);
+    assert_eq!(ans_h_json["data"]["status"], "unblocked");
+    assert!(!ans_h_json.to_string().contains(ok_h_text));
+    assert!(!String::from_utf8_lossy(&ans_h.stderr).contains(ok_h_text));
+
+    let h_texts = read_nonempty_lines(&sb.mock_state.join("herdr_dialog_text.jsonl"));
+    assert_eq!(h_texts.len(), 1);
+    let h_rec: Value = serde_json::from_str(&h_texts[0]).unwrap();
+    assert_eq!(h_rec["pane"], pane_h);
+    assert_eq!(h_rec["text"], ok_h_text);
+    assert_eq!(
+        read_nonempty_lines(&sb.mock_state.join("deliveries")).len(),
+        deliveries_before,
+        "restricted text answer MUST NOT route through deliver/prompt"
+    );
+
+    // Second call with consumed `pid_h` fails (`operation_conflict`) with zero extra sends.
+    let replay_h = sb.run_with_stdin(
+        &[
+            "answer",
+            "m4-cli-herdr",
+            "--prompt-id",
+            &pid_h,
+            "--text-stdin",
+            "--json",
+        ],
+        &lead_h,
+        "second attempt\n",
+    );
+    assert_eq!(replay_h.status.code(), Some(11));
+    assert_eq!(
+        parse_stdout_json(&replay_h)["error"]["code"],
+        "operation_conflict"
+    );
+    assert_eq!(
+        read_nonempty_lines(&sb.mock_state.join("herdr_dialog_text.jsonl")).len(),
+        1
+    );
+
+    // --- 2. hc parent CLI `--text-stdin` ---
+    let sp_hc = parse_stdout_json(&sb.run_no_stdin(
+        &[
+            "spawn",
+            "claude",
+            "--full-name",
+            "m4-cli-hc",
+            "--cwd",
+            "/tmp",
+            "--prompt",
+            "Run M4 CLI hc check",
+            "--json",
+        ],
+        &lead_hc,
+    ));
+    let pane_hc = sp_hc["data"]["pane_id"].as_str().unwrap().to_string();
+    sb.set_hc_status(&pane_hc, "blocked", true);
+    fs::write(
+        sb.mock_state.join(format!("hc_screen_{pane_hc}")),
+        M4_TEXT_MODAL_SCREEN,
+    )
+    .unwrap();
+    let pk_hc = parse_stdout_json(&sb.run_no_stdin(&["peek", "m4-cli-hc", "--json"], &lead_hc));
+    let pid_hc = pk_hc["data"]["blocking"]["prompt_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(pk_hc["data"]["blocking"]["text_input"]["max_bytes"], 200);
+
+    let ok_hc_text = "CANARY_PARENT_CLI_HC_OK_78";
+    fs::write(
+        sb.mock_state
+            .join(format!("hc_screen_after_keys_{pane_hc}")),
+        "Applied.\n› \n",
+    )
+    .unwrap();
+    fs::write(
+        sb.mock_state
+            .join(format!("hc_status_after_keys_{pane_hc}")),
+        "working",
+    )
+    .unwrap();
+    let ans_hc = sb.run_with_stdin(
+        &[
+            "answer",
+            "m4-cli-hc",
+            "--prompt-id",
+            &pid_hc,
+            "--text-stdin",
+            "--json",
+        ],
+        &lead_hc,
+        &format!("{ok_hc_text}\r\n"),
+    );
+    assert_eq!(
+        ans_hc.status.code(),
+        Some(0),
+        "CLI hc --text-stdin failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&ans_hc.stdout),
+        String::from_utf8_lossy(&ans_hc.stderr)
+    );
+    let ans_hc_json = parse_stdout_json(&ans_hc);
+    assert_eq!(ans_hc_json["data"]["status"], "unblocked");
+    assert!(!ans_hc_json.to_string().contains(ok_hc_text));
+
+    let hc_texts = read_nonempty_lines(&sb.mock_state.join("hc_dialog_text.jsonl"));
+    assert_eq!(hc_texts.len(), 1);
+    let hc_rec: Value = serde_json::from_str(&hc_texts[0]).unwrap();
+    assert_eq!(hc_rec["addr"], pane_hc);
+    assert_eq!(hc_rec["text"], ok_hc_text);
+    assert_eq!(
+        read_nonempty_lines(&sb.mock_state.join("hc_keys.log")).len(),
+        0,
+        "hc restricted text answer MUST use `hc send --force`, never raw `hc keys`"
+    );
+
+    let _ = sb.run_no_stdin(&["daemon", "stop"], &lead_h);
+}
+
+#[test]
+fn m4_parent_mcp_prompt_text_succeeds_once() {
+    let sb = AnswerSandbox::new();
+    sb.install_dummy_cli("claude");
+    sb.install_mock_herdr();
+    sb.seed_herdr_peers();
+    let lead = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+
+    // 1. Ordinary MCP `tools/list` still exposes exactly 16 tools and advertises `prompt_text`
+    //    on `answer` with `required = ["child", "prompt_id"]` and zero raw keys/text fields.
+    let list_req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+    let list_out = sb.run_with_stdin(&["mcp"], &lead, &format!("{list_req}\n"));
+    assert!(list_out.status.success());
+    let list_resp: Value = serde_json::from_str(
+        String::from_utf8_lossy(&list_out.stdout)
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    let tools = list_resp["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 16);
+    let ans_tool = tools.iter().find(|t| t["name"] == "answer").unwrap();
+    assert_eq!(
+        ans_tool["inputSchema"]["required"],
+        json!(["child", "prompt_id"])
+    );
+    assert_eq!(
+        ans_tool["inputSchema"]["properties"]["prompt_text"]["type"],
+        "string"
+    );
+    assert!(ans_tool["inputSchema"]["properties"].get("keys").is_none());
+    assert!(
+        ans_tool["inputSchema"]["properties"]
+            .get("raw_keys")
+            .is_none()
+    );
+    assert!(ans_tool["inputSchema"]["properties"].get("text").is_none());
+
+    // 2. Spawn sub-agent & trigger non-security text modal.
+    let sp = parse_stdout_json(&sb.run_no_stdin(
+        &[
+            "spawn",
+            "claude",
+            "--full-name",
+            "m4-mcp-child",
+            "--cwd",
+            "/tmp",
+            "--prompt",
+            "Run M4 MCP check",
+            "--json",
+        ],
+        &lead,
+    ));
+    let pane = sp["data"]["pane_id"].as_str().unwrap().to_string();
+    sb.set_herdr_status(&pane, "blocked", true);
+    fs::write(
+        sb.mock_state.join(format!("screen_{pane}")),
+        M4_TEXT_MODAL_SCREEN,
+    )
+    .unwrap();
+
+    let pk = sb.mcp_call(&lead, "peek", json!({"child": "m4-mcp-child"}));
+    assert_ne!(pk["result"]["isError"], true);
+    let blk = &pk["result"]["structuredContent"]["data"]["blocking"];
+    let pid = blk["prompt_id"].as_str().unwrap().to_string();
+    assert_eq!(blk["text_input"]["max_bytes"], 200);
+
+    // 3. Reject mutual-exclusion, missing choice/prompt_text, forbidden keys/text, control chars,
+    //    U+2028/U+2029, and oversized text without echoing canary or consuming `pid`.
+    let bad_canary = "CANARY_MCP_BAD_M4_TEXT";
+    for bad_args in [
+        json!({"child": "m4-mcp-child", "prompt_id": pid, "choice": "cancel", "prompt_text": bad_canary}),
+        json!({"child": "m4-mcp-child", "prompt_id": pid}),
+        json!({"child": "m4-mcp-child", "prompt_id": pid, "keys": [bad_canary]}),
+        json!({"child": "m4-mcp-child", "prompt_id": pid, "raw_keys": bad_canary}),
+        json!({"child": "m4-mcp-child", "prompt_id": pid, "text": bad_canary}),
+        json!({"child": "m4-mcp-child", "prompt_id": pid, "prompt_text": format!("{bad_canary}\nline2")}),
+        json!({"child": "m4-mcp-child", "prompt_id": pid, "prompt_text": format!("{bad_canary}\x1b[31m")}),
+        json!({"child": "m4-mcp-child", "prompt_id": pid, "prompt_text": format!("{bad_canary}\u{2028}x")}),
+        json!({"child": "m4-mcp-child", "prompt_id": pid, "prompt_text": format!("{bad_canary}\u{2029}x")}),
+        json!({"child": "m4-mcp-child", "prompt_id": pid, "prompt_text": format!("{bad_canary}{}", "a".repeat(200))}),
+    ] {
+        let rej = sb.mcp_call(&lead, "answer", bad_args);
+        assert_eq!(rej["result"]["isError"], true, "expected error: {rej}");
+        assert!(!rej.to_string().contains(bad_canary));
+    }
+    assert_eq!(
+        read_nonempty_lines(&sb.mock_state.join("herdr_dialog_text.jsonl")).len(),
+        0
+    );
+
+    // 4. Valid MCP `prompt_text` succeeds ONCE and unblocks; replay fails with operation_conflict.
+    let ok_text = "CANARY_PARENT_MCP_TEXT_OK_78";
+    fs::write(
+        sb.mock_state.join(format!("screen_after_keys_{pane}")),
+        "Continuing.\n› \n",
+    )
+    .unwrap();
+    fs::write(
+        sb.mock_state.join(format!("status_after_keys_{pane}")),
+        "working",
+    )
+    .unwrap();
+    let ok = sb.mcp_call(
+        &lead,
+        "answer",
+        json!({"child": "m4-mcp-child", "prompt_id": pid, "prompt_text": ok_text}),
+    );
+    assert_ne!(
+        ok["result"]["isError"], true,
+        "MCP prompt_text failed: {ok}"
+    );
+    assert_eq!(
+        ok["result"]["structuredContent"]["data"]["status"],
+        "unblocked"
+    );
+    assert!(!ok.to_string().contains(ok_text));
+
+    let texts = read_nonempty_lines(&sb.mock_state.join("herdr_dialog_text.jsonl"));
+    assert_eq!(texts.len(), 1);
+    let rec: Value = serde_json::from_str(&texts[0]).unwrap();
+    assert_eq!(rec["pane"], pane);
+    assert_eq!(rec["text"], ok_text);
+
+    let replay = sb.mcp_call(
+        &lead,
+        "answer",
+        json!({"child": "m4-mcp-child", "prompt_id": pid, "prompt_text": "replay text"}),
+    );
+    assert_eq!(replay["result"]["isError"], true);
+    assert_eq!(
+        replay["result"]["structuredContent"]["error"]["code"],
+        "operation_conflict"
+    );
+    assert_eq!(
+        read_nonempty_lines(&sb.mock_state.join("herdr_dialog_text.jsonl")).len(),
+        1
+    );
+
+    let _ = sb.run_no_stdin(&["daemon", "stop"], &lead);
+}
+
+#[test]
+fn m4_parent_text_rejects_choice_only_and_sensitive_prompts() {
+    let sb = AnswerSandbox::new();
+    sb.install_dummy_cli("claude");
+    sb.install_mock_herdr();
+    sb.seed_herdr_peers();
+    let lead = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+
+    let sp = parse_stdout_json(&sb.run_no_stdin(
+        &[
+            "spawn",
+            "claude",
+            "--full-name",
+            "m4-choice-sens",
+            "--cwd",
+            "/tmp",
+            "--prompt",
+            "Check choice-only and sensitive rejection",
+            "--json",
+        ],
+        &lead,
+    ));
+    let pane = sp["data"]["pane_id"].as_str().unwrap().to_string();
+
+    // 1. Choice-only approval prompt (including `sudo cargo test` structured command approval):
+    //    advertises `prompt_id`, NO `text_input`, rejects `prompt_text` WITHOUT consuming `prompt_id`,
+    //    then succeeds via structured `--choice 1`!
+    let sudo_approval = "Do you want to run `sudo cargo test`?\n› 1. Allow once\n  2. Deny\n";
+    sb.set_herdr_status(&pane, "blocked", true);
+    fs::write(sb.mock_state.join(format!("screen_{pane}")), sudo_approval).unwrap();
+    let pk_choice =
+        parse_stdout_json(&sb.run_no_stdin(&["peek", "m4-choice-sens", "--json"], &lead));
+    let blk_choice = &pk_choice["data"]["blocking"];
+    assert_eq!(blk_choice["parent_answerable"], true);
+    assert!(blk_choice.get("text_input").is_none() || blk_choice["text_input"].is_null());
+    let pid_choice = blk_choice["prompt_id"].as_str().unwrap().to_string();
+
+    let canary = "CANARY_CHOICE_ONLY_REJECTED_78";
+    let rej_text = sb.run_with_stdin(
+        &[
+            "answer",
+            "m4-choice-sens",
+            "--prompt-id",
+            &pid_choice,
+            "--text-stdin",
+            "--json",
+        ],
+        &lead,
+        &format!("{canary}\n"),
+    );
+    assert_eq!(rej_text.status.code(), Some(2));
+    assert_eq!(
+        parse_stdout_json(&rej_text)["error"]["code"],
+        "invalid_argument"
+    );
+    assert!(!String::from_utf8_lossy(&rej_text.stdout).contains(canary));
+    assert!(!String::from_utf8_lossy(&rej_text.stderr).contains(canary));
+    assert_eq!(
+        read_nonempty_lines(&sb.mock_state.join("herdr_dialog_text.jsonl")).len(),
+        0
+    );
+
+    // Same `pid_choice` MUST still work for structured `--choice 1`!
+    fs::write(
+        sb.mock_state.join(format!("screen_after_keys_{pane}")),
+        "Running sudo cargo test...\n› \n",
+    )
+    .unwrap();
+    fs::write(
+        sb.mock_state.join(format!("status_after_keys_{pane}")),
+        "working",
+    )
+    .unwrap();
+    let ok_choice = sb.run_no_stdin(
+        &[
+            "answer",
+            "m4-choice-sens",
+            "--prompt-id",
+            &pid_choice,
+            "--choice",
+            "1",
+            "--json",
+        ],
+        &lead,
+    );
+    assert_eq!(ok_choice.status.code(), Some(0));
+    assert_eq!(parse_stdout_json(&ok_choice)["data"]["status"], "unblocked");
+
+    // 2. Every sensitive text modal (`sudo`, `API KEY`, wrapped `api\nkey`, `private key`,
+    //    `password`, `OTP`) stays `requires_human = true`, zero `prompt_id`, zero `text_input`.
+    let sensitive_cases = [
+        "Provide feedback for sudo escalation:\n> \nEnter to submit · Esc to cancel\n",
+        "Provide feedback with API KEY:\n> \nEnter to submit · Esc to cancel\n",
+        "Provide feedback with api\nkey:\n> \nEnter to submit · Esc to cancel\n",
+        "Provide feedback with private key:\n> \nEnter to submit · Esc to cancel\n",
+        "Provide feedback password:\n> \nEnter to submit · Esc to cancel\n",
+        "Provide feedback OTP:\n> \nEnter to submit · Esc to cancel\n",
+    ];
+    for sec in sensitive_cases {
+        sb.set_herdr_status(&pane, "blocked", true);
+        fs::write(sb.mock_state.join(format!("screen_{pane}")), sec).unwrap();
+        let pk_sec =
+            parse_stdout_json(&sb.run_no_stdin(&["peek", "m4-choice-sens", "--json"], &lead));
+        let blk_sec = &pk_sec["data"]["blocking"];
+        assert_eq!(blk_sec["requires_human"], true, "sec={sec:?} -> {blk_sec}");
+        assert_eq!(blk_sec["parent_answerable"], false);
+        assert!(blk_sec["prompt_id"].is_null());
+        assert!(blk_sec.get("text_input").is_none() || blk_sec["text_input"].is_null());
+    }
+
+    // 3. Prompt drift from normal text modal -> sensitive `api\nkey` modal between `peek` and
+    //    `answer`: MUST fail closed with `blocked` (exit 6) and ZERO text writes!
+    sb.set_herdr_status(&pane, "blocked", true);
+    fs::write(
+        sb.mock_state.join(format!("screen_{pane}")),
+        M4_TEXT_MODAL_SCREEN,
+    )
+    .unwrap();
+    let pk_drift =
+        parse_stdout_json(&sb.run_no_stdin(&["peek", "m4-choice-sens", "--json"], &lead));
+    let pid_drift = pk_drift["data"]["blocking"]["prompt_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    fs::write(
+        sb.mock_state.join(format!("screen_{pane}")),
+        "Provide feedback with api\nkey:\n> \nEnter to submit · Esc to cancel\n",
+    )
+    .unwrap();
+    let drift_ans = sb.run_with_stdin(
+        &[
+            "answer",
+            "m4-choice-sens",
+            "--prompt-id",
+            &pid_drift,
+            "--text-stdin",
+            "--json",
+        ],
+        &lead,
+        &format!("{canary}\n"),
+    );
+    assert_eq!(drift_ans.status.code(), Some(6));
+    assert_eq!(parse_stdout_json(&drift_ans)["error"]["code"], "blocked");
+    assert!(!String::from_utf8_lossy(&drift_ans.stdout).contains(canary));
+    assert_eq!(
+        read_nonempty_lines(&sb.mock_state.join("herdr_dialog_text.jsonl")).len(),
+        0
+    );
+
+    let _ = sb.run_no_stdin(&["daemon", "stop"], &lead);
+}
+
+#[test]
+fn m4_parent_text_rejects_dsh_without_pane_write() {
+    let sb = AnswerSandbox::new();
+    sb.install_dummy_cli("claude");
+    sb.install_mock_herdr();
+    sb.seed_herdr_peers();
+
+    // Install fake `dsh` running real `tests/fixtures/dsh/fake_acp_peer.mjs` ACP protocol.
+    let acp_log = sb.mock_state.join("fake_acp.log");
+    let peer = m4_fixture_acp_peer_path();
+    write_exec(
+        &sb.bin_dir.join("dsh"),
+        &format!(
+            "#!/bin/sh\nexport FAKE_ACP_LOG={}\nexec node {} \"$@\"\n",
+            m4_sh_quote(&acp_log.to_string_lossy()),
+            m4_sh_quote(&peer.to_string_lossy()),
+        ),
+    );
+
+    let lead = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p1"),
+        ("DEEPSEEK_API_KEY", "sk-patmat-m4-dsh-test-key"),
+    ];
+
+    // 1. Parent formally spawns a `dsh` sub-agent over ACP with a permission-triggering prompt.
+    let sp = sb.run_no_stdin(
+        &[
+            "spawn",
+            "dsh",
+            "--full-name",
+            "m4-dsh-sub",
+            "--cwd",
+            "/tmp",
+            "--prompt",
+            "DIRECTIVE:PERMISSION ANSWER=DSH_M4_PERM_OK",
+            "--json",
+        ],
+        &lead,
+    );
+    assert_eq!(
+        sp.status.code(),
+        Some(0),
+        "spawn dsh failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&sp.stdout),
+        String::from_utf8_lossy(&sp.stderr)
+    );
+
+    // 2. Poll parent `peek` until ACP `session/request_permission` blocks the `dsh` sub-agent.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut dsh_pid = String::new();
+    let mut last_pk = Value::Null;
+    while Instant::now() < deadline {
+        let out = sb.run_no_stdin(&["peek", "m4-dsh-sub", "--json"], &lead);
+        if out.status.code() == Some(0) {
+            let doc = parse_stdout_json(&out);
+            let blk = &doc["data"]["blocking"];
+            if let Some(pid) = blk["prompt_id"].as_str() {
+                assert_eq!(blk["parent_answerable"], true);
+                assert!(
+                    blk.get("text_input").is_none() || blk["text_input"].is_null(),
+                    "dsh ACP permission prompt MUST NOT advertise text_input: {blk}"
+                );
+                dsh_pid = pid.to_string();
+                break;
+            }
+            last_pk = doc;
+        }
+        thread::sleep(Duration::from_millis(80));
+    }
+    assert!(
+        !dsh_pid.is_empty(),
+        "timed out waiting for dsh ACP permission prompt_id; last_pk={last_pk}"
+    );
+
+    // 3. Parent text answer on `dsh` MUST return `client_unsupported` (exit 12) BEFORE consuming
+    //    `dsh_pid`, with ZERO pane text writes and ZERO pane key writes!
+    let text_canary = "CANARY_DSH_TEXT_FORBIDDEN_78";
+    let rej_cli = sb.run_with_stdin(
+        &[
+            "answer",
+            "m4-dsh-sub",
+            "--prompt-id",
+            &dsh_pid,
+            "--text-stdin",
+            "--json",
+        ],
+        &lead,
+        &format!("{text_canary}\n"),
+    );
+    assert_eq!(
+        rej_cli.status.code(),
+        Some(12),
+        "dsh text answer must exit 12 (client_unsupported): stdout={} stderr={}",
+        String::from_utf8_lossy(&rej_cli.stdout),
+        String::from_utf8_lossy(&rej_cli.stderr)
+    );
+    assert_eq!(
+        parse_stdout_json(&rej_cli)["error"]["code"],
+        "client_unsupported"
+    );
+    assert!(!String::from_utf8_lossy(&rej_cli.stdout).contains(text_canary));
+    assert!(!String::from_utf8_lossy(&rej_cli.stderr).contains(text_canary));
+
+    let rej_mcp = sb.mcp_call(
+        &lead,
+        "answer",
+        json!({"child": "m4-dsh-sub", "prompt_id": dsh_pid, "prompt_text": text_canary}),
+    );
+    assert_eq!(rej_mcp["result"]["isError"], true);
+    assert_eq!(
+        rej_mcp["result"]["structuredContent"]["error"]["code"],
+        "client_unsupported"
+    );
+    assert!(!rej_mcp.to_string().contains(text_canary));
+
+    assert_eq!(
+        read_nonempty_lines(&sb.mock_state.join("herdr_dialog_text.jsonl")).len(),
+        0,
+        "dsh text rejection MUST execute ZERO pane send-text writes"
+    );
+    assert_eq!(
+        read_nonempty_lines(&sb.mock_state.join("herdr_send_keys.log")).len(),
+        0,
+        "dsh text rejection MUST execute ZERO pane send-keys writes"
+    );
+
+    // 4. Existing structured ACP choice path STILL works with the unconsumed `dsh_pid` (still 0 pane writes)!
+    let ok_acp = sb.run_no_stdin(
+        &[
+            "answer",
+            "m4-dsh-sub",
+            "--prompt-id",
+            &dsh_pid,
+            "--choice",
+            "yes",
+            "--json",
+        ],
+        &lead,
+    );
+    assert_eq!(
+        ok_acp.status.code(),
+        Some(0),
+        "dsh structured ACP choice after rejected text must succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&ok_acp.stdout),
+        String::from_utf8_lossy(&ok_acp.stderr)
+    );
+    assert_eq!(parse_stdout_json(&ok_acp)["data"]["status"], "unblocked");
+    assert_eq!(
+        read_nonempty_lines(&sb.mock_state.join("herdr_dialog_text.jsonl")).len(),
+        0
+    );
+    assert_eq!(
+        read_nonempty_lines(&sb.mock_state.join("herdr_send_keys.log")).len(),
+        0
+    );
+
+    let _ = sb.run_no_stdin(&["daemon", "stop"], &lead);
+}
+
+#[test]
+fn m4_parent_text_replay_and_generation_rotation() {
+    let sb = AnswerSandbox::new();
+    sb.install_dummy_cli("claude");
+    sb.install_mock_herdr();
+    sb.seed_herdr_peers();
+    let lead = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+
+    let sp = parse_stdout_json(&sb.run_no_stdin(
+        &[
+            "spawn",
+            "claude",
+            "--full-name",
+            "m4-gen-child",
+            "--cwd",
+            "/tmp",
+            "--prompt",
+            "Check replay and generation rotation",
+            "--json",
+        ],
+        &lead,
+    ));
+    let pane = sp["data"]["pane_id"].as_str().unwrap().to_string();
+
+    // Generation 1: issue `pid_gen1` on text modal 1.
+    sb.set_herdr_status(&pane, "blocked", true);
+    fs::write(
+        sb.mock_state.join(format!("screen_{pane}")),
+        M4_TEXT_MODAL_SCREEN,
+    )
+    .unwrap();
+    let pk1 = parse_stdout_json(&sb.run_no_stdin(&["peek", "m4-gen-child", "--json"], &lead));
+    let pid_gen1 = pk1["data"]["blocking"]["prompt_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let gen1 = pk1["data"]["blocking"]["prompt_generation"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(gen1, 1);
+
+    // Screen rotates to a different text modal -> `peek` bumps generation to 2 and supersedes `pid_gen1`.
+    sb.set_herdr_status(&pane, "blocked", true);
+    fs::write(
+        sb.mock_state.join(format!("screen_{pane}")),
+        M4_TEXT_MODAL_SCREEN_2,
+    )
+    .unwrap();
+    let pk2 = parse_stdout_json(&sb.run_no_stdin(&["peek", "m4-gen-child", "--json"], &lead));
+    let pid_gen2 = pk2["data"]["blocking"]["prompt_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let gen2 = pk2["data"]["blocking"]["prompt_generation"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(gen2, 2);
+    assert_ne!(pid_gen1, pid_gen2);
+
+    // Stale `pid_gen1` MUST be rejected (`operation_conflict`, exit 11) with zero text writes!
+    let stale = sb.run_with_stdin(
+        &[
+            "answer",
+            "m4-gen-child",
+            "--prompt-id",
+            &pid_gen1,
+            "--text-stdin",
+            "--json",
+        ],
+        &lead,
+        "stale gen1 text\n",
+    );
+    assert_eq!(stale.status.code(), Some(11));
+    assert_eq!(
+        parse_stdout_json(&stale)["error"]["code"],
+        "operation_conflict"
+    );
+    assert_eq!(
+        read_nonempty_lines(&sb.mock_state.join("herdr_dialog_text.jsonl")).len(),
+        0
+    );
+
+    // Valid `pid_gen2` sent with explicit `operation_id` over direct IPC succeeds ONCE, then
+    // replaying the same `operation_id` returns idempotent replay with zero extra sends, and
+    // reusing `pid_gen2` with a fresh `operation_id` fails with `operation_conflict`!
+    fs::write(
+        sb.mock_state.join(format!("screen_after_keys_{pane}")),
+        "Done gen2.\n› \n",
+    )
+    .unwrap();
+    fs::write(
+        sb.mock_state.join(format!("status_after_keys_{pane}")),
+        "working",
+    )
+    .unwrap();
+
+    let fixed_op_id = "op_44444444444444444444444444444444";
+    let direct_answer_ipc = |op_id: &str, pid: &str, text: &str| -> Value {
+        let stream = UnixStream::connect(&sb.socket_path).expect("connect daemon socket");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = BufWriter::new(stream);
+        let hello = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "hello",
+            "params": {
+                "proto": PROTO_VERSION,
+                "client_version": env!("CARGO_PKG_VERSION"),
+                "client_kind": "cli"
+            }
+        });
+        write_frame(&mut writer, &serde_json::to_vec(&hello).unwrap()).unwrap();
+        let _ = read_frame(&mut reader, MAX_FRAME_BYTES).unwrap().unwrap();
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "answer",
+            "params": {
+                "operation_id": op_id,
+                "caller": {
+                    "host": "herdr",
+                    "pane_id": "w1:p1"
+                },
+                "args": {
+                    "child": "m4-gen-child",
+                    "prompt_id": pid,
+                    "prompt_text": text
+                }
+            }
+        });
+        write_frame(&mut writer, &serde_json::to_vec(&req).unwrap()).unwrap();
+        let resp_frame = read_frame(&mut reader, MAX_FRAME_BYTES).unwrap().unwrap();
+        serde_json::from_slice(&resp_frame).unwrap()
+    };
+
+    let text_g2 = "CANARY_GEN2_ONCE_TEXT";
+    let first = direct_answer_ipc(fixed_op_id, &pid_gen2, text_g2);
+    assert!(first.get("error").is_none(), "first gen2 failed: {first}");
+    assert_eq!(first["result"]["status"], "unblocked");
+    assert_eq!(first["result"]["prompt_generation"], 2);
+    assert_eq!(
+        read_nonempty_lines(&sb.mock_state.join("herdr_dialog_text.jsonl")).len(),
+        1
+    );
+
+    let op_replay = direct_answer_ipc(fixed_op_id, &pid_gen2, text_g2);
+    assert!(
+        op_replay.get("error").is_none(),
+        "idempotent op replay failed: {op_replay}"
+    );
+    assert_eq!(op_replay["result"]["status"], "unblocked");
+    assert!(!op_replay.to_string().contains(text_g2));
+    assert_eq!(
+        read_nonempty_lines(&sb.mock_state.join("herdr_dialog_text.jsonl")).len(),
+        1,
+        "idempotent operation replay MUST NOT re-send dialog text"
+    );
+
+    let pid_replay = direct_answer_ipc("op_55555555555555555555555555555555", &pid_gen2, "again");
+    assert_eq!(pid_replay["error"]["data"]["code"], "operation_conflict");
+    assert_eq!(
+        read_nonempty_lines(&sb.mock_state.join("herdr_dialog_text.jsonl")).len(),
+        1
+    );
+
+    // Same dialog reappearing later gets a strictly higher generation (gen >= 3).
+    sb.set_herdr_status(&pane, "blocked", true);
+    fs::write(
+        sb.mock_state.join(format!("screen_{pane}")),
+        M4_TEXT_MODAL_SCREEN_2,
+    )
+    .unwrap();
+    let pk3 = parse_stdout_json(&sb.run_no_stdin(&["peek", "m4-gen-child", "--json"], &lead));
+    let gen3 = pk3["data"]["blocking"]["prompt_generation"]
+        .as_u64()
+        .unwrap();
+    assert!(gen3 > gen2, "expected generation rotation: {gen3} > {gen2}");
+
+    let _ = sb.run_no_stdin(&["daemon", "stop"], &lead);
+}
+
+#[test]
+fn m4_parent_still_blocked_reissues_text_constraint() {
+    let sb = AnswerSandbox::new();
+    sb.install_dummy_cli("claude");
+    sb.install_mock_herdr();
+    sb.seed_herdr_peers();
+    let lead = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+
+    let sp = parse_stdout_json(&sb.run_no_stdin(
+        &[
+            "spawn",
+            "claude",
+            "--full-name",
+            "m4-chain-child",
+            "--cwd",
+            "/tmp",
+            "--prompt",
+            "Run chained text modals",
+            "--json",
+        ],
+        &lead,
+    ));
+    let pane = sp["data"]["pane_id"].as_str().unwrap().to_string();
+
+    sb.set_herdr_status(&pane, "blocked", true);
+    fs::write(
+        sb.mock_state.join(format!("screen_{pane}")),
+        M4_TEXT_MODAL_SCREEN,
+    )
+    .unwrap();
+    let pk1 = parse_stdout_json(&sb.run_no_stdin(&["peek", "m4-chain-child", "--json"], &lead));
+    let pid1 = pk1["data"]["blocking"]["prompt_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(pk1["data"]["blocking"]["prompt_generation"], 1);
+    assert_eq!(pk1["data"]["blocking"]["text_input"]["max_bytes"], 200);
+
+    // 1. Answering text modal 1 leads to chained text modal 2 -> `still_blocked` MUST reissue a
+    //    fresh `prompt_id` at generation 2 AND preserve `text_input`!
+    fs::write(
+        sb.mock_state.join(format!("screen_after_keys_{pane}")),
+        M4_TEXT_MODAL_SCREEN_2,
+    )
+    .unwrap();
+    fs::write(
+        sb.mock_state.join(format!("status_after_keys_{pane}")),
+        "blocked",
+    )
+    .unwrap();
+    let ans1 = parse_stdout_json(&sb.run_with_stdin(
+        &[
+            "answer",
+            "m4-chain-child",
+            "--prompt-id",
+            &pid1,
+            "--text-stdin",
+            "--json",
+        ],
+        &lead,
+        "step-1-feedback\n",
+    ));
+    assert_eq!(ans1["data"]["status"], "still_blocked");
+    let blk2 = &ans1["data"]["blocking"];
+    assert_eq!(blk2["parent_answerable"], true);
+    assert_eq!(blk2["requires_human"], false);
+    let gen2 = blk2["prompt_generation"].as_u64().unwrap();
+    assert!(gen2 > 1, "expected rotated generation > 1, got {gen2}");
+    assert_eq!(blk2["text_input"]["max_bytes"], 200);
+    assert_eq!(blk2["text_input"]["policy_id"], "single_line_no_control");
+    let pid2 = blk2["prompt_id"].as_str().unwrap().to_string();
+    assert_ne!(pid1, pid2);
+
+    // 2. Answering text modal 2 using the reissued `pid2` transitions to a choice-only modal ->
+    //    `still_blocked` reissues `pid3` at a strictly higher generation with `text_input == null`!
+    fs::write(
+        sb.mock_state.join(format!("screen_after_keys_{pane}")),
+        M4_APPROVAL_MODAL_SCREEN,
+    )
+    .unwrap();
+    fs::write(
+        sb.mock_state.join(format!("status_after_keys_{pane}")),
+        "blocked",
+    )
+    .unwrap();
+    let ans2 = parse_stdout_json(&sb.run_with_stdin(
+        &[
+            "answer",
+            "m4-chain-child",
+            "--prompt-id",
+            &pid2,
+            "--text-stdin",
+            "--json",
+        ],
+        &lead,
+        "staging-env\n",
+    ));
+    assert_eq!(ans2["data"]["status"], "still_blocked");
+    let blk3 = &ans2["data"]["blocking"];
+    assert_eq!(blk3["parent_answerable"], true);
+    let gen3 = blk3["prompt_generation"].as_u64().unwrap();
+    assert!(
+        gen3 > gen2,
+        "expected rotated generation > {gen2}, got {gen3}"
+    );
+    assert!(
+        blk3.get("text_input").is_none() || blk3["text_input"].is_null(),
+        "reissued choice-only modal MUST NOT carry text_input: {blk3}"
+    );
+    let pid3 = blk3["prompt_id"].as_str().unwrap().to_string();
+
+    // 3. Answering choice-only modal 3 escalates to a sensitive `api\nkey` text prompt ->
+    //    `still_blocked` with `requires_human = true`, `prompt_id = null`, `text_input = null`.
+    fs::write(
+        sb.mock_state.join(format!("screen_after_keys_{pane}")),
+        "Provide feedback with api\nkey:\n> \nEnter to submit · Esc to cancel\n",
+    )
+    .unwrap();
+    fs::write(
+        sb.mock_state.join(format!("status_after_keys_{pane}")),
+        "blocked",
+    )
+    .unwrap();
+    let ans3 = parse_stdout_json(&sb.run_no_stdin(
+        &[
+            "answer",
+            "m4-chain-child",
+            "--prompt-id",
+            &pid3,
+            "--choice",
+            "1",
+            "--json",
+        ],
+        &lead,
+    ));
+    assert_eq!(ans3["data"]["status"], "still_blocked");
+    let blk4 = &ans3["data"]["blocking"];
+    assert_eq!(blk4["requires_human"], true);
+    assert_eq!(blk4["parent_answerable"], false);
+    assert!(blk4["prompt_id"].is_null());
+    assert!(blk4.get("text_input").is_none() || blk4["text_input"].is_null());
+
+    let texts = read_nonempty_lines(&sb.mock_state.join("herdr_dialog_text.jsonl"));
+    assert_eq!(texts.len(), 2);
+    assert_eq!(
+        serde_json::from_str::<Value>(&texts[0]).unwrap()["text"],
+        "step-1-feedback"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&texts[1]).unwrap()["text"],
+        "staging-env"
+    );
+
+    let _ = sb.run_no_stdin(&["daemon", "stop"], &lead);
+}
+
+#[test]
+fn m4_parent_text_rejects_legacy_daemon() {
+    let legacy_sb = AnswerSandbox::new();
+    let listener = UnixListener::bind(&legacy_sb.socket_path).unwrap();
+    // Advertise `MANAGED_ANSWER_V1` (and every other capability) EXCEPT `MANAGED_ANSWER_TEXT_V1`!
+    let legacy_caps: Vec<String> = DAEMON_CAPABILITIES
+        .iter()
+        .copied()
+        .filter(|&c| c != capability::MANAGED_ANSWER_TEXT_V1)
+        .map(str::to_string)
+        .collect();
+    assert!(
+        legacy_caps
+            .iter()
+            .any(|c| c == capability::MANAGED_ANSWER_V1)
+    );
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let saw_text_rpc = Arc::new(AtomicBool::new(false));
+    let saw_choice_rpc = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let saw_text_bg = Arc::clone(&saw_text_rpc);
+    let saw_choice_bg = Arc::clone(&saw_choice_rpc);
+    let srv = thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !stop_bg.load(Ordering::SeqCst) && Instant::now() < deadline {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut writer = BufWriter::new(stream);
+                    while let Ok(Some(frame)) = read_frame(&mut reader, MAX_FRAME_BYTES) {
+                        let req = parse_request(&frame).unwrap();
+                        if req.method == "hello" {
+                            let hello = HelloResult {
+                                proto: PROTO_VERSION,
+                                daemon_version: "0.2.0-pre-text".into(),
+                                schema_version: 5,
+                                daemon_id: "d_legacy_no_text".into(),
+                                pid: std::process::id(),
+                                max_frame_bytes: MAX_FRAME_BYTES,
+                                build_revision: None,
+                                daemon_executable: None,
+                                daemon_binary_sha256: None,
+                                capabilities: legacy_caps.clone(),
+                            };
+                            let resp =
+                                RpcResponse::ok(req.id, serde_json::to_value(hello).unwrap());
+                            let _ = write_frame(&mut writer, &serde_json::to_vec(&resp).unwrap());
+                        } else if req.method == "answer" {
+                            if req
+                                .params
+                                .get("args")
+                                .and_then(|a| a.get("prompt_text"))
+                                .is_some()
+                            {
+                                saw_text_bg.store(true, Ordering::SeqCst);
+                            } else {
+                                saw_choice_bg.store(true, Ordering::SeqCst);
+                            }
+                            let resp = RpcResponse::err(
+                                req.id,
+                                RpcError::new(rpc_code::UNKNOWN_METHOD, "legacy mock stop"),
+                            );
+                            let _ = write_frame(&mut writer, &serde_json::to_vec(&resp).unwrap());
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let lead = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+    let fake_pid = "prm_0123456789abcdef0123456789abcdef";
+    let canary = "CANARY_LEGACY_DAEMON_TEXT_NEVER_SENT";
+
+    // 1. CLI `--text-stdin` fails closed (exit 12) BEFORE sending `answer` RPC.
+    let cli_legacy = legacy_sb.run_with_stdin(
+        &[
+            "answer",
+            "worker",
+            "--prompt-id",
+            fake_pid,
+            "--text-stdin",
+            "--json",
+        ],
+        &lead,
+        &format!("{canary}\n"),
+    );
+    assert_eq!(cli_legacy.status.code(), Some(12));
+    assert_eq!(
+        parse_stdout_json(&cli_legacy)["error"]["code"],
+        "daemon_capability_unsupported"
+    );
+    assert!(!String::from_utf8_lossy(&cli_legacy.stdout).contains(canary));
+    assert!(!String::from_utf8_lossy(&cli_legacy.stderr).contains(canary));
+
+    // 2. MCP `prompt_text` fails closed (exit 12) BEFORE sending `answer` RPC.
+    let mcp_legacy = legacy_sb.mcp_call(
+        &lead,
+        "answer",
+        json!({"child": "worker", "prompt_id": fake_pid, "prompt_text": canary}),
+    );
+    assert_eq!(mcp_legacy["result"]["isError"], true);
+    assert_eq!(
+        mcp_legacy["result"]["structuredContent"]["error"]["code"],
+        "daemon_capability_unsupported"
+    );
+    assert_eq!(
+        mcp_legacy["result"]["structuredContent"]["error"]["exit_code"],
+        12
+    );
+    assert!(!mcp_legacy.to_string().contains(canary));
+    assert!(
+        !saw_text_rpc.load(Ordering::SeqCst),
+        "client MUST NOT send answer prompt_text RPC to daemon missing managed.answer.text.v1"
+    );
+
+    // 3. Structured `--choice 1` STILL passes capability check on a daemon that has `MANAGED_ANSWER_V1`.
+    let _ = legacy_sb.run_no_stdin(
+        &[
+            "answer",
+            "worker",
+            "--prompt-id",
+            fake_pid,
+            "--choice",
+            "1",
+            "--json",
+        ],
+        &lead,
+    );
+    assert!(
+        saw_choice_rpc.load(Ordering::SeqCst),
+        "structured choice path must remain compatible with daemons advertising only managed.answer.v1"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = srv.join();
+}
+
+#[test]
+fn m4_parent_text_never_enters_private_file_relay() {
+    let sb = AnswerSandbox::new();
+    sb.install_dummy_cli("claude");
+    sb.install_mock_herdr();
+    sb.seed_herdr_peers();
+
+    // Enable host-permitted private file-relay for `herdr`.
+    let cfg_path = sb.config_dir.join("config.toml");
+    fs::write(
+        &cfg_path,
+        "[relay]\nenabled = true\nallowed_hosts = [\"herdr\"]\n",
+    )
+    .unwrap();
+    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let lead_direct = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+    let lead_restricted = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p1"),
+        ("PATMAT_TEST_RESTRICT_DIRECT_IPC", "1"),
+    ];
+
+    let start = sb.run_no_stdin(&["daemon", "start", "--json"], &lead_direct);
+    assert_eq!(
+        start.status.code(),
+        Some(0),
+        "daemon start failed: {}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+    let runtime_dir = sb.socket_path.parent().unwrap().to_path_buf();
+    assert!(
+        sb.state_dir.join("relay").join("relay.json").is_file(),
+        "relay.json must exist when [relay] enabled = true"
+    );
+
+    // Spawn sub-agent via direct IPC.
+    let sp = parse_stdout_json(&sb.run_no_stdin(
+        &[
+            "spawn",
+            "claude",
+            "--full-name",
+            "m4-relay-child",
+            "--cwd",
+            "/tmp",
+            "--prompt",
+            "Check relay privacy boundary",
+            "--json",
+        ],
+        &lead_direct,
+    ));
+    let pane = sp["data"]["pane_id"].as_str().unwrap().to_string();
+
+    // 1. Structured choice-only `answer` STILL works over private file-relay!
+    sb.set_herdr_status(&pane, "blocked", true);
+    fs::write(
+        sb.mock_state.join(format!("screen_{pane}")),
+        M4_APPROVAL_MODAL_SCREEN,
+    )
+    .unwrap();
+    let pk_choice = parse_stdout_json(
+        &sb.run_no_stdin(&["peek", "m4-relay-child", "--json"], &lead_restricted),
+    );
+    let pid_choice = pk_choice["data"]["blocking"]["prompt_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fs::write(
+        sb.mock_state.join(format!("screen_after_keys_{pane}")),
+        "Approved via relay.\n› \n",
+    )
+    .unwrap();
+    fs::write(
+        sb.mock_state.join(format!("status_after_keys_{pane}")),
+        "working",
+    )
+    .unwrap();
+    let ans_choice_relay = sb.run_no_stdin(
+        &[
+            "answer",
+            "m4-relay-child",
+            "--prompt-id",
+            &pid_choice,
+            "--choice",
+            "1",
+            "--json",
+        ],
+        &lead_restricted,
+    );
+    assert_eq!(
+        ans_choice_relay.status.code(),
+        Some(0),
+        "structured choice over relay must still succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&ans_choice_relay.stdout),
+        String::from_utf8_lossy(&ans_choice_relay.stderr)
+    );
+    assert_eq!(
+        parse_stdout_json(&ans_choice_relay)["data"]["status"],
+        "unblocked"
+    );
+
+    // 2. Restricted text modal: CLI `--text-stdin` and MCP `prompt_text` MUST refuse relay
+    //    fallback when direct IPC is restricted (zero relay files created, zero canary on disk!).
+    sb.set_herdr_status(&pane, "blocked", true);
+    fs::write(
+        sb.mock_state.join(format!("screen_{pane}")),
+        M4_TEXT_MODAL_SCREEN,
+    )
+    .unwrap();
+    let pk_txt =
+        parse_stdout_json(&sb.run_no_stdin(&["peek", "m4-relay-child", "--json"], &lead_direct));
+    let pid_txt = pk_txt["data"]["blocking"]["prompt_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let relay_canary_cli = "CANARY_RELAY_CLI_NEVER_ON_DISK_78";
+    let cli_rej = sb.run_with_stdin(
+        &[
+            "answer",
+            "m4-relay-child",
+            "--prompt-id",
+            &pid_txt,
+            "--text-stdin",
+            "--json",
+        ],
+        &lead_restricted,
+        &format!("{relay_canary_cli}\n"),
+    );
+    assert_eq!(
+        cli_rej.status.code(),
+        Some(9),
+        "restricted direct IPC for text answer must exit 9 (not_authorized), got stdout={} stderr={}",
+        String::from_utf8_lossy(&cli_rej.stdout),
+        String::from_utf8_lossy(&cli_rej.stderr)
+    );
+    let cli_rej_json = parse_stdout_json(&cli_rej);
+    assert_eq!(cli_rej_json["error"]["code"], "not_authorized");
+    assert_eq!(cli_rej_json["error"]["stage"], "auth");
+    assert_eq!(cli_rej_json["error"]["retry_safe"], false);
+    assert!(!String::from_utf8_lossy(&cli_rej.stdout).contains(relay_canary_cli));
+    assert!(!String::from_utf8_lossy(&cli_rej.stderr).contains(relay_canary_cli));
+
+    let relay_canary_mcp = "CANARY_RELAY_MCP_NEVER_ON_DISK_78";
+    let mcp_rej = sb.mcp_call(
+        &lead_restricted,
+        "answer",
+        json!({"child": "m4-relay-child", "prompt_id": pid_txt, "prompt_text": relay_canary_mcp}),
+    );
+    assert_eq!(mcp_rej["result"]["isError"], true);
+    assert_eq!(
+        mcp_rej["result"]["structuredContent"]["error"]["code"],
+        "not_authorized"
+    );
+    assert_eq!(
+        mcp_rej["result"]["structuredContent"]["error"]["stage"],
+        "auth"
+    );
+    assert_eq!(
+        mcp_rej["result"]["structuredContent"]["error"]["retry_safe"],
+        false
+    );
+    assert!(!mcp_rej.to_string().contains(relay_canary_mcp));
+
+    // 3. Hand-crafted signed relay request carrying `Method::Answer` + `prompt_text`:
+    //    daemon-side `is_allowed_on_private_relay` MUST reject (`not_authorized`), execute ZERO
+    //    dialog text sends, NOT consume `pid_txt`, and clean up the relay request file!
+    let desc = relay_http::read_relay_descriptor(&sb.state_dir);
+    let now_ms = relay_http::now_utc_ms();
+    let hand_crafted_canary = "CANARY_HANDCRAFTED_RELAY_TEXT_78";
+    let env = relay_http::build_signed_relay_envelope(
+        &desc,
+        relay_http::new_relay_id(),
+        relay_http::new_nonce(),
+        "cli",
+        "answer",
+        HostKind::Herdr,
+        Some("w1:p1".into()),
+        None,
+        now_ms,
+        now_ms + 30_000,
+        json!({
+            "caller": {
+                "host": "herdr",
+                "pane_id": "w1:p1"
+            },
+            "args": {
+                "child": "m4-relay-child",
+                "prompt_id": pid_txt,
+                "prompt_text": hand_crafted_canary
+            }
+        }),
+    );
+    let resp = relay_http::send_relay_envelope(&sb.state_dir, &env, true, Duration::from_secs(5));
+    assert!(
+        resp.response.get("error").is_some(),
+        "daemon MUST reject hand-crafted answer prompt_text relay envelope: {resp:?}"
+    );
+    assert_eq!(
+        resp.response["error"]["data"]["code"].as_str(),
+        Some("not_authorized")
+    );
+    assert!(
+        resp.response["error"]["data"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("zero persistence"),
+        "relay prompt_text denial must use shared zero-persistence NotAuthorized message: {resp:?}"
+    );
+    assert!(!resp.response.to_string().contains(hand_crafted_canary));
+    assert!(
+        relay_http::wait_relay_dirs_empty(&sb.state_dir, Duration::from_secs(3)),
+        "relay directories must be cleaned up after rejected hand-crafted request"
+    );
+    assert_eq!(
+        read_nonempty_lines(&sb.mock_state.join("herdr_dialog_text.jsonl")).len(),
+        0,
+        "rejected relay prompt_text MUST execute ZERO host text sends"
+    );
+
+    // Original `pid_txt` was NOT consumed and still succeeds over direct IPC!
+    fs::write(
+        sb.mock_state.join(format!("screen_after_keys_{pane}")),
+        "Direct IPC ok.\n› \n",
+    )
+    .unwrap();
+    fs::write(
+        sb.mock_state.join(format!("status_after_keys_{pane}")),
+        "working",
+    )
+    .unwrap();
+    let direct_ok = sb.run_with_stdin(
+        &[
+            "answer",
+            "m4-relay-child",
+            "--prompt-id",
+            &pid_txt,
+            "--text-stdin",
+            "--json",
+        ],
+        &lead_direct,
+        "direct-ipc-ok\n",
+    );
+    assert_eq!(direct_ok.status.code(), Some(0));
+    assert_eq!(parse_stdout_json(&direct_ok)["data"]["status"], "unblocked");
+
+    let _ = sb.run_no_stdin(&["daemon", "stop"], &lead_direct);
+
+    // Scan BOTH runtime_dir (including relay/) and state_dir for zero canary leakage!
+    let mut scan_files = Vec::new();
+    collect_all_files(&sb.state_dir, &mut scan_files);
+    collect_all_files(&runtime_dir, &mut scan_files);
+    for file in &scan_files {
+        let raw = fs::read(file).unwrap_or_default();
+        for c in [relay_canary_cli, relay_canary_mcp, hand_crafted_canary] {
+            assert!(
+                !bytes_contain(&raw, c.as_bytes()),
+                "ZERO-PERSISTENCE VIOLATION: found {c} in {}",
+                file.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn m4_parent_text_zero_persistence_across_all_outcomes() {
+    let sb = AnswerSandbox::new();
+    sb.install_dummy_cli("claude");
+    sb.install_mock_herdr();
+    sb.seed_herdr_peers();
+
+    let mcp_log = sb.state_dir.join("mcp.log");
+    let mcp_log_str = mcp_log.to_string_lossy().into_owned();
+    let lead = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p1"),
+        ("PATMAT_MCP_LOG", mcp_log_str.as_str()),
+    ];
+
+    // 0. Prove `AnswerArgs::canonical_args_redacted_for_persistence()` encodes ZERO plaintext and
+    //    ZERO byte length: two different-length texts for the same (child, prompt_id) yield
+    //    byte-for-byte identical canonical persistence bytes!
+    let same_pid = "prm_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let args_short = AnswerArgs {
+        child: "m4-zero-child".into(),
+        prompt_id: same_pid.into(),
+        choice: String::new(),
+        prompt_text: Some("ok".into()),
+    };
+    let args_long = AnswerArgs {
+        child: "m4-zero-child".into(),
+        prompt_id: same_pid.into(),
+        choice: String::new(),
+        prompt_text: Some("CANARY_LONG_ZERO_PERSIST_LENGTH_PROOF_0123456789ABCDEF".into()),
+    };
+    let canon_short = args_short
+        .canonical_args_redacted_for_persistence()
+        .unwrap();
+    let canon_long = args_long.canonical_args_redacted_for_persistence().unwrap();
+    assert_eq!(
+        canon_short, canon_long,
+        "redacted canonical bytes MUST be identical regardless of prompt_text length"
+    );
+
+    let sp = parse_stdout_json(&sb.run_no_stdin(
+        &[
+            "spawn",
+            "claude",
+            "--full-name",
+            "m4-zero-child",
+            "--cwd",
+            "/tmp",
+            "--prompt",
+            "Exercise every answer text outcome",
+            "--json",
+        ],
+        &lead,
+    ));
+    let pane = sp["data"]["pane_id"].as_str().unwrap().to_string();
+
+    let c_unblocked = "CANARY_M4_ZP_UNBLOCKED_01";
+    let c_still_blocked = "CANARY_M4_ZP_STILL_BLOCKED_02";
+    let c_rejected_choice = "CANARY_M4_ZP_REJ_CHOICE_03";
+    let c_rejected_ctrl = "CANARY_M4_ZP_REJ_CTRL_04";
+    let c_rejected_sens = "CANARY_M4_ZP_REJ_SENS_05";
+    let c_unknown_send = "CANARY_M4_ZP_UNK_SEND_06";
+    let c_unknown_readback = "CANARY_M4_ZP_UNK_READBACK_07";
+    let c_replay = "CANARY_M4_ZP_REPLAY_08";
+    let c_screen_line = "CANARY_M4_ZP_SCREEN_LINE_09";
+    let all_canaries = [
+        c_unblocked,
+        c_still_blocked,
+        c_rejected_choice,
+        c_rejected_ctrl,
+        c_rejected_sens,
+        c_unknown_send,
+        c_unknown_readback,
+        c_replay,
+        c_screen_line,
+        "HOST_TEXT_ERR_CANARY_777",
+    ];
+
+    // Outcome A: `still_blocked` via MCP + replay (`operation_conflict`).
+    sb.set_herdr_status(&pane, "blocked", true);
+    fs::write(
+        sb.mock_state.join(format!("screen_{pane}")),
+        format!("Context {c_screen_line}\n{M4_TEXT_MODAL_SCREEN}"),
+    )
+    .unwrap();
+    let pk_a = sb.mcp_call(&lead, "peek", json!({"child": "m4-zero-child"}));
+    let pid_a = pk_a["result"]["structuredContent"]["data"]["blocking"]["prompt_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fs::write(
+        sb.mock_state.join(format!("screen_after_keys_{pane}")),
+        format!("Context2 {c_screen_line}\n{M4_TEXT_MODAL_SCREEN_2}"),
+    )
+    .unwrap();
+    fs::write(
+        sb.mock_state.join(format!("status_after_keys_{pane}")),
+        "blocked",
+    )
+    .unwrap();
+    let res_a = sb.mcp_call(
+        &lead,
+        "answer",
+        json!({"child": "m4-zero-child", "prompt_id": pid_a, "prompt_text": c_still_blocked}),
+    );
+    assert_eq!(
+        res_a["result"]["structuredContent"]["data"]["status"],
+        "still_blocked"
+    );
+    assert!(!res_a.to_string().contains(c_still_blocked));
+    let pid_b = res_a["result"]["structuredContent"]["data"]["blocking"]["prompt_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Replay consumed `pid_a` -> `operation_conflict`
+    let res_replay = sb.mcp_call(
+        &lead,
+        "answer",
+        json!({"child": "m4-zero-child", "prompt_id": pid_a, "prompt_text": c_replay}),
+    );
+    assert_eq!(res_replay["result"]["isError"], true);
+    assert!(!res_replay.to_string().contains(c_replay));
+
+    // Outcome B: `unblocked` via CLI `--text-stdin` using `pid_b`.
+    fs::write(
+        sb.mock_state.join(format!("screen_after_keys_{pane}")),
+        "Unblocked cleanly.\n› \n",
+    )
+    .unwrap();
+    fs::write(
+        sb.mock_state.join(format!("status_after_keys_{pane}")),
+        "working",
+    )
+    .unwrap();
+    let res_b = sb.run_with_stdin(
+        &[
+            "answer",
+            "m4-zero-child",
+            "--prompt-id",
+            &pid_b,
+            "--text-stdin",
+            "--json",
+        ],
+        &lead,
+        &format!("{c_unblocked}\n"),
+    );
+    assert_eq!(res_b.status.code(), Some(0));
+    assert!(!String::from_utf8_lossy(&res_b.stdout).contains(c_unblocked));
+
+    // Outcome C: Rejected (control char, choice-only prompt, host error with canary, sensitive drift).
+    sb.set_herdr_status(&pane, "blocked", true);
+    fs::write(
+        sb.mock_state.join(format!("screen_{pane}")),
+        M4_APPROVAL_MODAL_SCREEN,
+    )
+    .unwrap();
+    let pk_c = parse_stdout_json(&sb.run_no_stdin(&["peek", "m4-zero-child", "--json"], &lead));
+    let pid_c = pk_c["data"]["blocking"]["prompt_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let rej_c = sb.run_with_stdin(
+        &[
+            "answer",
+            "m4-zero-child",
+            "--prompt-id",
+            &pid_c,
+            "--text-stdin",
+            "--json",
+        ],
+        &lead,
+        &format!("{c_rejected_choice}\n"),
+    );
+    assert_eq!(rej_c.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&rej_c.stdout).contains(c_rejected_choice));
+
+    let rej_ctrl = sb.mcp_call(
+        &lead,
+        "answer",
+        json!({"child": "m4-zero-child", "prompt_id": pid_c, "prompt_text": format!("{c_rejected_ctrl}\nline2")}),
+    );
+    assert_eq!(rej_ctrl["result"]["isError"], true);
+    assert!(!rej_ctrl.to_string().contains(c_rejected_ctrl));
+
+    // Rejected by host (`reject_canary`) -> host error canary MUST NOT reach SQLite/logs!
+    sb.set_herdr_status(&pane, "blocked", true);
+    fs::write(
+        sb.mock_state.join(format!("screen_{pane}")),
+        M4_TEXT_MODAL_SCREEN,
+    )
+    .unwrap();
+    let pk_rej_host =
+        parse_stdout_json(&sb.run_no_stdin(&["peek", "m4-zero-child", "--json"], &lead));
+    let pid_rej_host = pk_rej_host["data"]["blocking"]["prompt_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fs::write(
+        sb.mock_state.join(format!("send_text_mode_{pane}")),
+        "reject_canary",
+    )
+    .unwrap();
+    let rej_host = sb.run_with_stdin(
+        &[
+            "answer",
+            "m4-zero-child",
+            "--prompt-id",
+            &pid_rej_host,
+            "--text-stdin",
+            "--json",
+        ],
+        &lead,
+        &format!("{c_rejected_sens}\n"),
+    );
+    assert_ne!(rej_host.status.code(), Some(0));
+    assert!(!String::from_utf8_lossy(&rej_host.stdout).contains(c_rejected_sens));
+    assert!(!String::from_utf8_lossy(&rej_host.stdout).contains("HOST_TEXT_ERR_CANARY_777"));
+
+    // Outcome D: `unknown` on `send-text` transport failure.
+    sb.set_herdr_status(&pane, "blocked", true);
+    fs::write(
+        sb.mock_state.join(format!("screen_{pane}")),
+        M4_TEXT_MODAL_SCREEN,
+    )
+    .unwrap();
+    let pk_d = parse_stdout_json(&sb.run_no_stdin(&["peek", "m4-zero-child", "--json"], &lead));
+    let pid_d = pk_d["data"]["blocking"]["prompt_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fs::write(
+        sb.mock_state.join(format!("send_text_mode_{pane}")),
+        "transport",
+    )
+    .unwrap();
+    let unk_send = sb.run_with_stdin(
+        &[
+            "answer",
+            "m4-zero-child",
+            "--prompt-id",
+            &pid_d,
+            "--text-stdin",
+            "--json",
+        ],
+        &lead,
+        &format!("{c_unknown_send}\n"),
+    );
+    let unk_send_json = parse_stdout_json(&unk_send);
+    assert_eq!(unk_send_json["data"]["status"], "unknown");
+    assert_eq!(unk_send_json["data"]["retry_safe"], false);
+    assert!(!unk_send_json.to_string().contains(c_unknown_send));
+
+    // Outcome E: `unknown` on post-send readback failure (`read_fail_after_keys`).
+    sb.set_herdr_status(&pane, "blocked", true);
+    fs::write(
+        sb.mock_state.join(format!("screen_{pane}")),
+        M4_TEXT_MODAL_SCREEN_2,
+    )
+    .unwrap();
+    let pk_e = parse_stdout_json(&sb.run_no_stdin(&["peek", "m4-zero-child", "--json"], &lead));
+    let pid_e = pk_e["data"]["blocking"]["prompt_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fs::write(
+        sb.mock_state.join(format!("read_fail_after_keys_{pane}")),
+        "1",
+    )
+    .unwrap();
+    let unk_rb = sb.run_with_stdin(
+        &[
+            "answer",
+            "m4-zero-child",
+            "--prompt-id",
+            &pid_e,
+            "--text-stdin",
+            "--json",
+        ],
+        &lead,
+        &format!("{c_unknown_readback}\n"),
+    );
+    let unk_rb_json = parse_stdout_json(&unk_rb);
+    assert_eq!(unk_rb_json["data"]["status"], "unknown");
+    assert_eq!(unk_rb_json["data"]["retry_safe"], false);
+    assert!(!unk_rb_json.to_string().contains(c_unknown_readback));
+
+    // Scan live WAL/SHM/SQLite/logs BEFORE stopping daemon!
+    let mut live_files = Vec::new();
+    collect_all_files(&sb.state_dir, &mut live_files);
+    for file in &live_files {
+        let raw = fs::read(file).unwrap_or_default();
+        for canary in all_canaries {
+            assert!(
+                !bytes_contain(&raw, canary.as_bytes()),
+                "LIVE ZERO-PERSISTENCE VIOLATION: found {canary} in {}",
+                file.display()
+            );
+        }
+    }
+
+    let _ = sb.run_no_stdin(&["daemon", "stop"], &lead);
+
+    // Inspect SQLite `operations.args_sha256` & `outcome_json`, create a VACUUM INTO backup,
+    // and verify EVERY persisted file is free of all canaries and raw-text digests!
+    {
+        let store = Store::open(&sb.state_dir, 1_750_000_000_000).unwrap();
+        let backup_dir = sb.state_dir.join("backups");
+        fs::create_dir_all(&backup_dir).unwrap();
+        let backup_path = backup_dir.join("verify-m4-zero-persist.sqlite3");
+        store
+            .connection()
+            .execute("VACUUM INTO ?1", [backup_path.to_str().unwrap()])
+            .unwrap();
+
+        let mut stmt = store
+            .connection()
+            .prepare("SELECT args_sha256, outcome_json FROM operations WHERE method = 'answer'")
+            .unwrap();
+        let rows: Vec<(String, Option<String>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(
+            rows.len() >= 5,
+            "expected >=5 answer operation rows, got {}",
+            rows.len()
+        );
+
+        let expected_sha_b = patmat_store::sha256_hex(
+            &AnswerArgs {
+                child: "m4-zero-child".into(),
+                prompt_id: pid_b.clone(),
+                choice: String::new(),
+                prompt_text: Some("any-different-length".into()),
+            }
+            .canonical_args_redacted_for_persistence()
+            .unwrap(),
+        );
+        let raw_bad_sha_b = patmat_store::sha256_hex(
+            &serde_json::to_vec(&json!({
+                "child": "m4-zero-child",
+                "prompt_id": pid_b,
+                "prompt_text": c_unblocked
+            }))
+            .unwrap(),
+        );
+        let raw_bad_sha_a = patmat_store::sha256_hex(
+            &serde_json::to_vec(&json!({
+                "child": "m4-zero-child",
+                "prompt_id": pid_a,
+                "prompt_text": c_still_blocked
+            }))
+            .unwrap(),
+        );
+
+        let shas: Vec<&str> = rows.iter().map(|(s, _)| s.as_str()).collect();
+        assert!(
+            shas.contains(&expected_sha_b.as_str()),
+            "operations.args_sha256 must store redacted canonical digest (length/text-free)"
+        );
+        assert!(
+            !shas.contains(&raw_bad_sha_b.as_str()) && !shas.contains(&raw_bad_sha_a.as_str()),
+            "operations.args_sha256 MUST NOT store offline-guessable raw prompt_text hash"
+        );
+        for (_, outcome) in &rows {
+            if let Some(json_str) = outcome {
+                for canary in all_canaries {
+                    assert!(
+                        !json_str.contains(canary),
+                        "operations.outcome_json leaked {canary}: {json_str}"
+                    );
+                }
+            }
+        }
+    }
+
+    let mut post_files = Vec::new();
+    collect_all_files(&sb.state_dir, &mut post_files);
+    if let Some(rt_dir) = sb.socket_path.parent() {
+        collect_all_files(rt_dir, &mut post_files);
+    }
+    assert!(
+        mcp_log.is_file(),
+        "PATMAT_MCP_LOG should exist to confirm MCP logging redaction was verified"
+    );
+    for file in &post_files {
+        let raw = fs::read(file).unwrap_or_default();
+        for canary in all_canaries {
+            assert!(
+                !bytes_contain(&raw, canary.as_bytes()),
+                "POST-STOP ZERO-PERSISTENCE VIOLATION: found {canary} in {}",
+                file.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn batch4_loopback_rejects_prompt_text_logs_omit_byte_count_and_mcp_accepts_null() {
+    let sb = AnswerSandbox::new();
+    sb.install_dummy_cli("claude");
+    sb.install_mock_herdr();
+    sb.seed_herdr_peers();
+
+    // Enable BOTH private file-relay and loopback HTTP in isolated test config.
+    let cfg_path = sb.config_dir.join("config.toml");
+    fs::write(
+        &cfg_path,
+        "[relay]\nenabled = true\nallowed_hosts = [\"herdr\"]\n\n[network]\nenabled = true\nlisten = \"127.0.0.1:0\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mcp_log = sb.state_dir.join("batch4_mcp.log");
+    let mcp_log_str = mcp_log.to_string_lossy().into_owned();
+    let lead = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p1"),
+        ("PATMAT_MCP_LOG", mcp_log_str.as_str()),
+    ];
+
+    let start = sb.run_no_stdin(&["daemon", "start", "--json"], &lead);
+    assert_eq!(start.status.code(), Some(0));
+
+    let runtime_dir = sb.socket_path.parent().unwrap().to_path_buf();
+    let http_addr = fs::read_to_string(runtime_dir.join("loopback.addr"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let http_token = fs::read_to_string(runtime_dir.join("loopback.token"))
+        .unwrap()
+        .trim()
+        .to_string();
+
+    let sp = parse_stdout_json(&sb.run_no_stdin(
+        &[
+            "spawn",
+            "claude",
+            "--full-name",
+            "b4-child",
+            "--cwd",
+            "/tmp",
+            "--prompt",
+            "Batch 4 test",
+            "--json",
+        ],
+        &lead,
+    ));
+    let pane = sp["data"]["pane_id"].as_str().unwrap().to_string();
+
+    // 1. Loopback HTTP MUST reject Method::Answer with prompt_text with 403 + NotAuthorized +
+    //    shared zero-persistence message, without consuming prompt_id!
+    sb.set_herdr_status(&pane, "blocked", true);
+    fs::write(
+        sb.mock_state.join(format!("screen_{pane}")),
+        M4_TEXT_MODAL_SCREEN,
+    )
+    .unwrap();
+    let pk_txt = parse_stdout_json(&sb.run_no_stdin(&["peek", "b4-child", "--json"], &lead));
+    let pid_txt = pk_txt["data"]["blocking"]["prompt_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let loopback_canary = "CANARY_LOOPBACK_TEXT_44444444444444";
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "answer",
+        "params": {
+            "caller": { "host": "herdr", "pane_id": "w1:p1" },
+            "args": {
+                "child": "b4-child",
+                "prompt_id": pid_txt,
+                "prompt_text": loopback_canary
+            }
+        }
+    })
+    .to_string();
+    let origin_hdr = format!("http://{http_addr}");
+    let auth_hdr = format!("Bearer {http_token}");
+    let (status, resp_json) = relay_http::http_rpc_call(
+        &http_addr,
+        "POST",
+        "/rpc",
+        Some(&http_addr),
+        Some(&origin_hdr),
+        Some(&auth_hdr),
+        Some("application/json"),
+        &body,
+        None,
+    );
+    assert_eq!(
+        status, 403,
+        "loopback HTTP must reject prompt_text with 403: {resp_json}"
+    );
+    assert_eq!(resp_json["error"]["data"]["code"], "not_authorized");
+    assert!(
+        resp_json["error"]["data"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("zero persistence"),
+        "expected shared zero-persistence denial on loopback HTTP: {resp_json}"
+    );
+
+    // 2. Hand-crafted relay request carrying prompt_text -> also rejected and logged with byte_count: null.
+    let desc = relay_http::read_relay_descriptor(&sb.state_dir);
+    let now_ms = relay_http::now_utc_ms();
+    let env = relay_http::build_signed_relay_envelope(
+        &desc,
+        relay_http::new_relay_id(),
+        relay_http::new_nonce(),
+        "cli",
+        "answer",
+        HostKind::Herdr,
+        Some("w1:p1".into()),
+        None,
+        now_ms,
+        now_ms + 30_000,
+        json!({
+            "caller": { "host": "herdr", "pane_id": "w1:p1" },
+            "args": {
+                "child": "b4-child",
+                "prompt_id": pid_txt,
+                "prompt_text": "CANARY_RELAY_LOG_LEN_CHECK"
+            }
+        }),
+    );
+    let relay_resp =
+        relay_http::send_relay_envelope(&sb.state_dir, &env, true, Duration::from_secs(5));
+    assert_eq!(
+        relay_resp.response["error"]["data"]["code"],
+        "not_authorized"
+    );
+
+    // 3. MCP `answer` with `choice: null` + `prompt_text: "..."` MUST succeed!
+    fs::write(
+        sb.mock_state.join(format!("screen_after_keys_{pane}")),
+        "Done.\n› \n",
+    )
+    .unwrap();
+    fs::write(
+        sb.mock_state.join(format!("status_after_keys_{pane}")),
+        "working",
+    )
+    .unwrap();
+    let mcp_null_choice = sb.mcp_call(
+        &lead,
+        "answer",
+        json!({
+            "child": "b4-child",
+            "prompt_id": pid_txt,
+            "choice": null,
+            "prompt_text": "null-choice-compat"
+        }),
+    );
+    assert_ne!(
+        mcp_null_choice["result"]["isError"], true,
+        "MCP answer must ignore choice: null when prompt_text is set: {mcp_null_choice}"
+    );
+    assert_eq!(
+        mcp_null_choice["result"]["structuredContent"]["data"]["status"],
+        "unblocked"
+    );
+
+    // 4. MCP `answer` with `choice: "1"` + `prompt_text: null` MUST succeed!
+    sb.set_herdr_status(&pane, "blocked", true);
+    fs::write(
+        sb.mock_state.join(format!("screen_{pane}")),
+        M4_APPROVAL_MODAL_SCREEN,
+    )
+    .unwrap();
+    let pk_ch = parse_stdout_json(&sb.run_no_stdin(&["peek", "b4-child", "--json"], &lead));
+    let pid_ch = pk_ch["data"]["blocking"]["prompt_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fs::write(
+        sb.mock_state.join(format!("screen_after_keys_{pane}")),
+        "Approved.\n› \n",
+    )
+    .unwrap();
+    fs::write(
+        sb.mock_state.join(format!("status_after_keys_{pane}")),
+        "working",
+    )
+    .unwrap();
+    let mcp_null_text = sb.mcp_call(
+        &lead,
+        "answer",
+        json!({
+            "child": "b4-child",
+            "prompt_id": pid_ch,
+            "choice": "1",
+            "prompt_text": null
+        }),
+    );
+    assert_ne!(
+        mcp_null_text["result"]["isError"], true,
+        "MCP answer must ignore prompt_text: null when choice is set: {mcp_null_text}"
+    );
+
+    // 5. Trigger a direct IPC error on `answer` (replaying consumed `pid_ch`) so daemon.log writes
+    //    an IPC error entry for `"answer"` and verify EVERY `"answer"` line in daemon.log and
+    //    PATMAT_MCP_LOG omits `byte_count` (`null`)!
+    let _ = sb.run_with_stdin(
+        &[
+            "answer",
+            "b4-child",
+            "--prompt-id",
+            &pid_ch,
+            "--text-stdin",
+            "--json",
+        ],
+        &lead,
+        "replay-for-daemon-log-check\n",
+    );
+
+    let _ = sb.run_no_stdin(&["daemon", "stop"], &lead);
+
+    let daemon_log_raw = fs::read_to_string(sb.state_dir.join("logs").join("daemon.log")).unwrap();
+    let mut saw_http_answer_log = false;
+    let mut saw_relay_answer_log = false;
+    let mut saw_ipc_answer_log = false;
+    for line in daemon_log_raw.lines().filter(|l| !l.trim().is_empty()) {
+        let entry: Value = serde_json::from_str(line).unwrap();
+        if entry["method"].as_str() == Some("answer") {
+            assert!(
+                entry["byte_count"].is_null(),
+                "daemon.log MUST omit byte_count for answer to eliminate length side channel: {entry}"
+            );
+            match entry["stage"].as_str() {
+                Some("loopback_http") => saw_http_answer_log = true,
+                Some("relay") => saw_relay_answer_log = true,
+                Some("ipc") => saw_ipc_answer_log = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        saw_http_answer_log,
+        "expected loopback_http answer log entry"
+    );
+    assert!(saw_relay_answer_log, "expected relay answer log entry");
+    assert!(saw_ipc_answer_log, "expected ipc answer log entry");
+
+    let mcp_log_raw = fs::read_to_string(&mcp_log).unwrap();
+    let mut saw_mcp_in = false;
+    let mut saw_mcp_out = false;
+    for line in mcp_log_raw.lines().filter(|l| !l.trim().is_empty()) {
+        let entry: Value = serde_json::from_str(line).unwrap();
+        if entry["direction"].as_str() == Some("in")
+            && entry["method"].as_str() == Some("tools/call")
+        {
+            assert!(
+                entry["byte_count"].is_null(),
+                "PATMAT_MCP_LOG inbound tools/call for answer MUST omit byte_count: {entry}"
+            );
+            saw_mcp_in = true;
+        }
+        if entry["method"].as_str() == Some("tools/call:answer") {
+            assert!(
+                entry["byte_count"].is_null(),
+                "PATMAT_MCP_LOG outbound tools/call:answer MUST omit byte_count: {entry}"
+            );
+            saw_mcp_out = true;
+        }
+    }
+    assert!(
+        saw_mcp_in && saw_mcp_out,
+        "expected both inbound and outbound MCP answer log entries"
+    );
 }

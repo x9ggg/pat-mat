@@ -456,11 +456,11 @@ pub fn ordinary_mcp_tools() -> Value {
         },
         {
             "name": "answer",
-            "description": "Answer a parent-answerable blocking dialog on a sub-agent you started using the one-time prompt_id and structured choice from peek (never exposes raw keys; login, directory trust, and hooks stay human-handled).",
+            "description": "Answer a parent-answerable blocking dialog on a sub-agent you started using the one-time prompt_id from peek and either a structured choice from allowed_actions OR prompt-bounded single-line prompt_text (only when peek advertised text_input on that prompt_id). Raw keys and free-form terminal injection are forbidden; login, directory trust, and hooks stay human-handled; screen text and answer inputs are never persisted.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["child", "prompt_id", "choice"],
+                "required": ["child", "prompt_id"],
                 "properties": {
                     "child": {
                         "type": "string",
@@ -477,7 +477,13 @@ pub fn ordinary_mcp_tools() -> Value {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": 32,
-                        "description": "Structured action from the prompt's allowed_actions (e.g. \"1\", \"2\", \"yes\", \"no\", \"always\", \"cancel\"). Raw key sequences are forbidden."
+                        "description": "Structured action from the prompt's allowed_actions (e.g. \"1\", \"2\", \"yes\", \"no\", \"always\", \"cancel\"). Mutually exclusive with prompt_text; raw key sequences are forbidden."
+                    },
+                    "prompt_text": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200,
+                        "description": "Prompt-bounded single-line text without control characters, permitted ONLY when peek advertised text_input for this prompt_id. Mutually exclusive with choice; never persisted."
                     }
                 }
             }
@@ -919,11 +925,11 @@ fn phase3_management_mcp_tools() -> Vec<Value> {
         }),
         json!({
             "name": "answer_dialog",
-            "description": "Answer a recognized blocking dialog on a live Main Agent or bound Sub-Agent using a short-lived one-time prompt_id from peek_agent and a structured choice from allowed_actions. Reads back real state (unblocked, still_blocked, or unknown). Arbitrary keys or free-form text are forbidden; login, directory trust, and hooks stay human-handled; screen text and answer inputs are never persisted.",
+            "description": "Answer a recognized blocking dialog on a live Main Agent or bound Sub-Agent using a short-lived one-time prompt_id from peek_agent and either a structured choice from allowed_actions OR prompt-bounded single-line prompt_text (only when peek_agent advertised text_input on that prompt_id). Reads back real state (unblocked, still_blocked, or unknown). Arbitrary keys and free-form terminal injection are forbidden; login, directory trust, and hooks stay human-handled; screen text and answer inputs are never persisted.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["to", "prompt_id", "choice"],
+                "required": ["to", "prompt_id"],
                 "properties": {
                     "to": {
                         "type": "string",
@@ -940,7 +946,13 @@ fn phase3_management_mcp_tools() -> Vec<Value> {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": 32,
-                        "description": "Structured action from the prompt's allowed_actions (e.g. \"1\", \"2\", \"yes\", \"no\", \"always\", \"cancel\"). Arbitrary keys and free-form text are forbidden."
+                        "description": "Structured action from the prompt's allowed_actions (e.g. \"1\", \"2\", \"yes\", \"no\", \"always\", \"cancel\"). Mutually exclusive with prompt_text."
+                    },
+                    "prompt_text": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200,
+                        "description": "Prompt-bounded single-line text without control characters, permitted ONLY when peek_agent advertised text_input for this prompt_id. Mutually exclusive with choice; never persisted."
                     }
                 }
             }
@@ -1342,7 +1354,7 @@ mod tests {
         assert_eq!(answer["inputSchema"]["additionalProperties"], false);
         assert_eq!(
             answer["inputSchema"]["required"],
-            json!(["child", "prompt_id", "choice"])
+            json!(["child", "prompt_id"])
         );
         assert_eq!(
             answer["inputSchema"]["properties"]["child"]["type"],
@@ -1356,6 +1368,14 @@ mod tests {
             answer["inputSchema"]["properties"]["choice"]["type"],
             "string"
         );
+        assert_eq!(
+            answer["inputSchema"]["properties"]["prompt_text"]["type"],
+            "string"
+        );
+        assert_eq!(
+            answer["inputSchema"]["properties"]["prompt_text"]["maxLength"],
+            200
+        );
         assert!(
             answer["inputSchema"]["properties"].get("keys").is_none(),
             "MCP answer tool MUST NOT expose unrestricted raw keys"
@@ -1365,6 +1385,10 @@ mod tests {
                 .get("raw_keys")
                 .is_none(),
             "MCP answer tool MUST NOT expose raw_keys"
+        );
+        assert!(
+            answer["inputSchema"]["properties"].get("text").is_none(),
+            "MCP answer tool MUST NOT expose raw text"
         );
     }
 
@@ -1457,7 +1481,11 @@ mod tests {
             .unwrap();
         assert_eq!(
             answer_dialog["inputSchema"]["required"],
-            json!(["to", "prompt_id", "choice"])
+            json!(["to", "prompt_id"])
+        );
+        assert_eq!(
+            answer_dialog["inputSchema"]["properties"]["prompt_text"]["type"],
+            "string"
         );
         assert!(
             answer_dialog["inputSchema"]["properties"]

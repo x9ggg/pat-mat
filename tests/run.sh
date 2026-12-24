@@ -9,6 +9,7 @@ failed=0
 printf 'Using bash: %s\n' "$("$bash_bin" --version | head -1)"
 "$bash_bin" -n "$repo_root/scripts/patmat"
 "$bash_bin" -n "$repo_root/install.sh"
+"$bash_bin" -n "$repo_root/scripts/check-version-consistency.sh"
 "$bash_bin" -n "$dir/helpers.sh"
 jq empty "$repo_root/mods/patmat/mod.json"
 if command -v node >/dev/null 2>&1; then
@@ -29,6 +30,7 @@ cargo test --workspace --locked --all-features --manifest-path "$repo_root/Cargo
 cargo build --locked --manifest-path "$repo_root/Cargo.toml" \
   --package patmat --bin patmat-rs --features test-support
 export PATMAT_BIN="$repo_root/target/debug/patmat-rs"
+"$bash_bin" "$repo_root/scripts/check-version-consistency.sh"
 
 for t in "$dir"/test_*.sh; do
   "$bash_bin" -n "$t"

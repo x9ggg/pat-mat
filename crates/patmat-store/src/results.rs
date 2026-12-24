@@ -845,6 +845,7 @@ impl Store {
             AutoResultKind::FinalAnswer
             | AutoResultKind::Clarification
             | AutoResultKind::Failed
+            | AutoResultKind::Refused
             | AutoResultKind::Interrupted => Some(now_ms),
         };
         tx.execute(
@@ -911,6 +912,7 @@ impl Store {
             AutoResultKind::Clarification => "clarification",
             AutoResultKind::NoOutput => "no_output",
             AutoResultKind::Interrupted => "interrupted",
+            AutoResultKind::Refused => "refused",
             AutoResultKind::Failed => "failed",
         };
         let _ = crate::queue::reconcile_late_evidence_in_tx(
@@ -927,7 +929,7 @@ impl Store {
         let mut closed_turn: Option<ManagedTurnRecord> = None;
         if ask.turn.is_some() {
             match kind {
-                AutoResultKind::FinalAnswer | AutoResultKind::Clarification => {
+                AutoResultKind::FinalAnswer => {
                     let changed = tx
                         .execute(
                             "UPDATE managed_turns
@@ -939,6 +941,47 @@ impl Store {
                             store_err(
                                 ErrorCode::StoreFailure,
                                 format!("close managed_turn on auto_result {ask_id}: {e}"),
+                            )
+                        })?;
+                    if changed == 1 {
+                        closed_turn = turns::load_managed_turn_record_in_conn(&tx, ask_id)?;
+                    }
+                }
+                AutoResultKind::Clarification => {
+                    let outcome = if self.schema_version >= 7 {
+                        "clarification"
+                    } else {
+                        "answered"
+                    };
+                    let changed = tx
+                        .execute(
+                            "UPDATE managed_turns
+                             SET state = 'closed', terminal_outcome = ?1, updated_at = ?2, closed_at = ?2
+                             WHERE ask_id = ?3 AND state != 'closed'",
+                            params![outcome, now_ms, ask_id],
+                        )
+                        .map_err(|e| {
+                            store_err(
+                                ErrorCode::StoreFailure,
+                                format!("close managed_turn clarification on auto_result {ask_id}: {e}"),
+                            )
+                        })?;
+                    if changed == 1 {
+                        closed_turn = turns::load_managed_turn_record_in_conn(&tx, ask_id)?;
+                    }
+                }
+                AutoResultKind::Refused => {
+                    let changed = tx
+                        .execute(
+                            "UPDATE managed_turns
+                             SET state = 'closed', terminal_outcome = 'refused', updated_at = ?1, closed_at = ?1
+                             WHERE ask_id = ?2 AND state != 'closed'",
+                            params![now_ms, ask_id],
+                        )
+                        .map_err(|e| {
+                            store_err(
+                                ErrorCode::StoreFailure,
+                                format!("close managed_turn refused on auto_result {ask_id}: {e}"),
                             )
                         })?;
                     if changed == 1 {
@@ -964,21 +1007,33 @@ impl Store {
                     }
                 }
                 AutoResultKind::Failed => {
-                    let changed = tx
-                        .execute(
-                            "UPDATE managed_turns
-                             SET state = 'closed', terminal_outcome = 'abandoned', updated_at = ?1, closed_at = ?1
-                             WHERE ask_id = ?2 AND state != 'closed'",
-                            params![now_ms, ask_id],
-                        )
-                        .map_err(|e| {
-                            store_err(
-                                ErrorCode::StoreFailure,
-                                format!("close managed_turn failed on auto_result {ask_id}: {e}"),
+                    // P6: NEVER record auto-transcript `Failed` as manual `abandoned`, because
+                    // manual `abandoned` must keep blocking late replies while auto-transcript
+                    // failures MUST remain overrideable by a legitimate explicit `reply`.
+                    if self.schema_version >= 7 {
+                        let changed = tx
+                            .execute(
+                                "UPDATE managed_turns
+                                 SET state = 'closed', terminal_outcome = 'auto_failed', updated_at = ?1, closed_at = ?1
+                                 WHERE ask_id = ?2 AND state != 'closed'",
+                                params![now_ms, ask_id],
                             )
-                        })?;
-                    if changed == 1 {
-                        closed_turn = turns::load_managed_turn_record_in_conn(&tx, ask_id)?;
+                            .map_err(|e| {
+                                store_err(
+                                    ErrorCode::StoreFailure,
+                                    format!("close managed_turn auto_failed on auto_result {ask_id}: {e}"),
+                                )
+                            })?;
+                        if changed == 1 {
+                            closed_turn = turns::load_managed_turn_record_in_conn(&tx, ask_id)?;
+                        }
+                    } else {
+                        let _ = turns::mark_turn_awaiting_reply_in_tx(
+                            &tx,
+                            self.schema_version,
+                            ask_id,
+                            now_ms,
+                        )?;
                     }
                 }
                 AutoResultKind::NoOutput => {
@@ -997,10 +1052,12 @@ impl Store {
         let notify_agent = if ask.from_type == "agent" && kind != AutoResultKind::NoOutput {
             if self.schema_version >= NOTIFICATION_JOBS_SCHEMA_VERSION {
                 // Only positive `FinalAnswer` maps to `Success` (eligible for original-initiator
-                // pull suppression). `Clarification`, `Failed`, and `Interrupted` map to
-                // non-suppressible `Failure` with exact structured metadata in `payload_json`.
+                // pull suppression). `Refused` maps to non-suppressible `Refusal`; `Clarification`,
+                // `Failed`, and `Interrupted` map to non-suppressible `Failure` with exact
+                // structured metadata in `payload_json`.
                 let notif_kind = match kind {
                     AutoResultKind::FinalAnswer => NotificationKind::Success,
+                    AutoResultKind::Refused => NotificationKind::Refusal,
                     AutoResultKind::Clarification
                     | AutoResultKind::Failed
                     | AutoResultKind::Interrupted => NotificationKind::Failure,
@@ -1593,21 +1650,19 @@ impl Store {
                   WHERE a.to_instance_id = i.instance_id
                     AND m.codex_session_id IS NOT NULL
                   ORDER BY m.updated_at DESC LIMIT 1) AS bound_sid,
-                COALESCE(
-                    (SELECT m.target_cwd FROM task_results_meta m
-                       JOIN asks a ON a.id = m.ask_id
-                      WHERE a.to_instance_id = i.instance_id
-                        AND m.target_cwd IS NOT NULL
-                      ORDER BY m.updated_at DESC LIMIT 1),
-                    (SELECT sr.cwd FROM spawn_reservations sr
-                      WHERE sr.child_instance_id = i.instance_id
-                        AND sr.cwd IS NOT NULL
-                      ORDER BY sr.updated_at DESC LIMIT 1)
-                ) AS known_cwd
+                (SELECT m.target_cwd FROM task_results_meta m
+                   JOIN asks a ON a.id = m.ask_id
+                  WHERE a.to_instance_id = i.instance_id
+                    AND m.target_cwd IS NOT NULL
+                  ORDER BY m.updated_at DESC LIMIT 1) AS known_cwd,
+                (SELECT sr.worktree_root FROM spawn_reservations sr
+                  WHERE sr.child_instance_id = i.instance_id
+                    AND sr.worktree_root IS NOT NULL
+                  ORDER BY sr.updated_at DESC LIMIT 1) AS reservation_worktree_root
              FROM instances i
              WHERE i.kind = ?1 AND i.ended_at IS NULL AND i.instance_id != ?2"
         } else {
-            "SELECT i.instance_id, i.incarnation_kind, i.incarnation_value, NULL, NULL
+            "SELECT i.instance_id, i.incarnation_kind, i.incarnation_value, NULL, NULL, NULL
              FROM instances i
              WHERE i.kind = ?1 AND i.ended_at IS NULL AND i.instance_id != ?2"
         };
@@ -1624,6 +1679,7 @@ impl Store {
                     row.get::<_, String>(2)?,
                     row.get::<_, Option<String>>(3)?,
                     row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
                 ))
             })
             .map_err(|e| {
@@ -1635,7 +1691,7 @@ impl Store {
 
         let mut info = LiveTranscriptPeerInfo::default();
         for r in rows {
-            let (ik, iv, bound_sid, known_cwd) = r.map_err(|e| {
+            let (ik, iv, bound_sid, known_cwd, reservation_worktree_root) = r.map_err(|e| {
                 store_err(
                     ErrorCode::StoreFailure,
                     format!("decode inspect_other_live_transcript_peers: {e}"),
@@ -1655,8 +1711,16 @@ impl Store {
                     .as_deref()
                     .map(normalize_cwd_for_match)
                     .filter(|s| !s.is_empty());
+                let peer_wt = reservation_worktree_root
+                    .as_deref()
+                    .map(normalize_cwd_for_match)
+                    .filter(|s| !s.is_empty());
                 let same_or_unknown_cwd = match (want_cwd.as_deref(), peer_cwd.as_deref()) {
                     (Some(w), Some(p)) => w == p,
+                    (Some(w), None) => match peer_wt.as_deref() {
+                        Some(wr) => cwd_overlaps_worktree_root(w, wr),
+                        None => true,
+                    },
                     _ => true,
                 };
                 if same_or_unknown_cwd {
@@ -1818,7 +1882,11 @@ impl Store {
                 let answer = if has_reply
                     || matches!(
                         auto_result_kind,
-                        Some(AutoResultKind::FinalAnswer | AutoResultKind::Clarification)
+                        Some(
+                            AutoResultKind::FinalAnswer
+                                | AutoResultKind::Clarification
+                                | AutoResultKind::Refused
+                        )
                     ) {
                     "answered".to_string()
                 } else {
@@ -1978,6 +2046,24 @@ fn task_row_matches_filter(row: &TaskHistoryRow, f: &TaskHistoryFilter<'_>) -> b
         }
     }
     true
+}
+
+/// Returns `true` when normalized `cwd` equals `worktree_root` or either path is nested inside the
+/// other on a path separator boundary (`/` or `\`), conservatively preventing false-negative
+/// same-cwd checks when a sibling reservation only recorded its `worktree_root`.
+fn cwd_overlaps_worktree_root(cwd: &str, worktree_root: &str) -> bool {
+    if cwd == worktree_root {
+        return true;
+    }
+    let is_parent = |parent: &str, child: &str| -> bool {
+        if parent == "/" {
+            return child.starts_with('/');
+        }
+        child
+            .strip_prefix(parent)
+            .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('\\'))
+    };
+    is_parent(worktree_root, cwd) || is_parent(cwd, worktree_root)
 }
 
 #[cfg(test)]
@@ -2752,5 +2838,264 @@ mod tests {
                 "v3 active check mismatch for dq.state={dq_state}, d.state={deliv_state}"
             );
         }
+    }
+
+    #[test]
+    fn list_task_history_marks_auto_result_refused_as_answered_and_refused_status() {
+        let (_dir, mut store, sess, _parent, t0) = setup_results_test_store();
+        let claude_inst = seed_target_instance(
+            &mut store,
+            &sess.session_id,
+            "w1:p9",
+            "claude",
+            "claude-ref",
+            0x91,
+            t0,
+        );
+
+        let refused_ask = seed_delivered_ask(
+            &mut store,
+            &sess.session_id,
+            "management",
+            "mgmt_cli",
+            &claude_inst,
+            "op_spec1_refused",
+            TaskKind::ManagementSend,
+            ResultMode::AutoResult,
+            Some("claude"),
+            false,
+            0x92,
+            t0 + 10,
+        );
+        let refused_ts = t0 + 50;
+        let out = store
+            .commit_auto_result(
+                &refused_ask,
+                AutoResultKind::Refused,
+                Some("Refused: cannot run prod delete."),
+                r#"{"source":"claude_project_jsonl","match_kind":"model_refusal"}"#,
+                refused_ts,
+            )
+            .unwrap();
+        assert!(matches!(out, AutoResultCommitOutcome::CommittedNew { .. }));
+
+        let failed_ask = seed_delivered_ask(
+            &mut store,
+            &sess.session_id,
+            "management",
+            "mgmt_cli",
+            &claude_inst,
+            "op_spec1_failed",
+            TaskKind::ManagementSend,
+            ResultMode::AutoResult,
+            Some("claude"),
+            false,
+            0x93,
+            t0 + 20,
+        );
+        let out_failed = store
+            .commit_auto_result(
+                &failed_ask,
+                AutoResultKind::Failed,
+                Some("API error"),
+                r#"{"source":"claude_project_jsonl","match_kind":"api_error"}"#,
+                t0 + 60,
+            )
+            .unwrap();
+        assert!(matches!(
+            out_failed,
+            AutoResultCommitOutcome::CommittedNew { .. }
+        ));
+
+        let (rows, _) = store
+            .list_task_history(
+                &TaskHistoryFilter {
+                    limit: 20,
+                    ..Default::default()
+                },
+                t0 + 100,
+            )
+            .unwrap();
+
+        let ref_row = rows.iter().find(|r| r.id == refused_ask).unwrap();
+        assert_eq!(ref_row.answer, "answered");
+        assert_eq!(ref_row.status, "refused");
+        assert_eq!(ref_row.result_availability.as_deref(), Some("refused"));
+        assert_eq!(ref_row.completed_at, Some(refused_ts));
+
+        let fail_row = rows.iter().find(|r| r.id == failed_ask).unwrap();
+        assert_eq!(fail_row.answer, "pending");
+        assert_eq!(fail_row.status, "failed");
+    }
+
+    #[test]
+    fn inspect_other_live_transcript_peers_uses_worktree_root_and_enforces_ambiguity_and_duplicates()
+     {
+        use patmat_core::identity::Incarnation;
+
+        let (_dir, mut store, sess, parent, t0) = setup_results_test_store();
+        let make_inst = |store: &mut Store,
+                         pane_id: &str,
+                         inc_kind: &str,
+                         inc_val: &str,
+                         name: &str,
+                         rb: u8| {
+            store
+                .reconcile_instance(
+                    &sess.session_id,
+                    pane_id,
+                    "codex",
+                    &Incarnation {
+                        kind: inc_kind.into(),
+                        value: inc_val.into(),
+                        source: "herdr:codex".into(),
+                    },
+                    Some(name),
+                    t0,
+                    || [rb; 16],
+                )
+                .unwrap()
+        };
+        let target = make_inst(&mut store, "w1:p2", "pid", "1002", "target-codex", 0x21);
+        let sibling_verified = make_inst(
+            &mut store,
+            "w1:p3",
+            "host_session",
+            "11111111-2222-3333-4444-555555555555",
+            "verified-codex",
+            0x22,
+        );
+        let sibling_reserved_same_wt = make_inst(
+            &mut store,
+            "w1:p4",
+            "pid",
+            "1004",
+            "unverified-same-wt",
+            0x23,
+        );
+        let sibling_reserved_other_wt = make_inst(
+            &mut store,
+            "w1:p5",
+            "pid",
+            "1005",
+            "unverified-other-wt",
+            0x24,
+        );
+
+        // Bind `spawn_reservations.worktree_root` for the two unverified siblings (no `sr.cwd`
+        // column exists in schema v2..v7 — this directly regresses `no such column: sr.cwd`).
+        for (res_id, op_id, child_id, pane_id, wt) in [
+            (
+                "res_same_wt",
+                "op_res_same_wt",
+                sibling_reserved_same_wt.instance_id.as_str(),
+                "w1:p4",
+                "/repo",
+            ),
+            (
+                "res_other_wt",
+                "op_res_other_wt",
+                sibling_reserved_other_wt.instance_id.as_str(),
+                "w1:p5",
+                "/other-repo",
+            ),
+        ] {
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO operations (operation_id, principal_id, method, args_sha256, state, created_at, updated_at)
+                     VALUES (?1, ?2, 'spawn', 'hash', 'completed', ?3, ?3)",
+                    params![op_id, parent.instance_id, t0],
+                )
+                .unwrap();
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO spawn_reservations (
+                        reservation_id, operation_id, parent_instance_id, session_id,
+                        child_instance_id, pane_id, kind, worktree_root, is_write_task,
+                        state, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'codex', ?7, 0, 'active', ?8, ?8)",
+                    params![
+                        res_id,
+                        op_id,
+                        parent.instance_id,
+                        sess.session_id,
+                        child_id,
+                        pane_id,
+                        wt,
+                        t0
+                    ],
+                )
+                .unwrap();
+        }
+
+        // 1. `list_other_live_codex_session_ids` MUST succeed and return verified sibling SID.
+        let sids = store
+            .list_other_live_codex_session_ids(&target.instance_id)
+            .expect("list_other_live_codex_session_ids must not fail with SQL error");
+        assert_eq!(sids, vec!["11111111-2222-3333-4444-555555555555"]);
+
+        // 2. Target inside `/repo/sub` overlaps `/repo` worktree_root (1 ambiguous sibling),
+        //    while `/other-repo` is cleanly excluded (not counted as ambiguous).
+        let peers_sub = store
+            .inspect_other_live_transcript_peers(
+                "codex",
+                &target.instance_id,
+                None,
+                Some("/repo/sub"),
+            )
+            .unwrap();
+        assert_eq!(
+            peers_sub.verified_session_ids,
+            vec!["11111111-2222-3333-4444-555555555555"]
+        );
+        assert_eq!(peers_sub.unverified_ambiguous_count, 1);
+        assert!(!peers_sub.duplicate_session_id_conflict);
+
+        // 3. Target in `/completely-separate` has 0 overlapping unverified siblings.
+        let peers_sep = store
+            .inspect_other_live_transcript_peers(
+                "codex",
+                &target.instance_id,
+                None,
+                Some("/completely-separate"),
+            )
+            .unwrap();
+        assert_eq!(peers_sep.unverified_ambiguous_count, 0);
+
+        // 4. Duplicate verified session ID conflict is detected when `expected_sid` collides.
+        let peers_dup = store
+            .inspect_other_live_transcript_peers(
+                "codex",
+                &target.instance_id,
+                Some("11111111-2222-3333-4444-555555555555"),
+                Some("/completely-separate"),
+            )
+            .unwrap();
+        assert!(peers_dup.duplicate_session_id_conflict);
+
+        // 5. Card projections accept schema v7 `Clarification` and `AutoFailed` labels.
+        let _ = sibling_verified;
+        let p_clar = store
+            .advance_card_projection_with_refresh(
+                &target.instance_id,
+                1,
+                Some("T1 · clarification"),
+                t0 + 10,
+                None,
+            )
+            .expect("T1 · clarification projection must pass validate_projection_label");
+        assert_eq!(p_clar.record().label.as_deref(), Some("T1 · clarification"));
+        let p_fail = store
+            .advance_card_projection_with_refresh(
+                &target.instance_id,
+                2,
+                Some("T2 · auto_failed"),
+                t0 + 20,
+                None,
+            )
+            .expect("T2 · auto_failed projection must pass validate_projection_label");
+        assert_eq!(p_fail.record().label.as_deref(), Some("T2 · auto_failed"));
     }
 }

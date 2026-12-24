@@ -431,8 +431,32 @@ pub fn handle_answer(
             .with_stage("input"),
         ));
     }
-    let canonical_choice =
-        normalize_structured_choice(&parsed.args.choice).map_err(|e| RpcError::application(&e))?;
+    let has_choice = !parsed.args.choice.trim().is_empty();
+    let has_text = parsed.args.prompt_text.is_some();
+    if has_choice == has_text {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::InvalidArgument,
+                "answer requires either a structured \"choice\" OR a prompt-bounded \"prompt_text\" (mutually exclusive).",
+            )
+            .with_stage("input"),
+        ));
+    }
+    let (canonical_choice, validated_prompt_text) =
+        if let Some(ref raw_text) = parsed.args.prompt_text {
+            let validated = patmat_core::answer::normalize_restricted_prompt_text(
+                raw_text,
+                patmat_core::answer::RESTRICTED_TEXT_MAX_BYTES_DEFAULT,
+            )
+            .map_err(|e| RpcError::application(&e))?;
+            (String::new(), Some(validated))
+        } else {
+            (
+                normalize_structured_choice(&parsed.args.choice)
+                    .map_err(|e| RpcError::application(&e))?,
+                None,
+            )
+        };
 
     let op_id = match parsed.operation_id.as_deref() {
         Some(raw) => {
@@ -751,6 +775,17 @@ pub fn handle_answer(
         Some(n) => format!("{n}@{}", live_child.pane_id),
         None => live_child.pane_id.clone(),
     };
+    if is_dsh_child && validated_prompt_text.is_some() {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::ClientUnsupported,
+                "prompt-bounded text answering is not supported for ACP-managed dsh sub-agents.",
+            )
+            .with_stage("answer")
+            .with_host(host_kind.as_str())
+            .with_target(&address),
+        ));
+    }
     let handoff = build_human_handoff_path(&caller.session, &live_child.pane_id, &address);
     let session_summary = SessionSummary {
         host: caller.session.host,
@@ -766,8 +801,11 @@ pub fn handle_answer(
     let child_lock = state.instance_locks.lock_for(&child_inst.instance_id);
     let _child_guard = child_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-    // 8. Reserve idempotent `operation_id` (stores ONLY `args_sha256`, NEVER raw choice/screen!).
-    let canonical_args = serde_json::to_vec(&parsed.args)
+    // 8. Reserve idempotent `operation_id` (stores ONLY redacted `args_sha256`, NEVER raw
+    //    `prompt_text`, text length, choice, or screen!).
+    let canonical_args = parsed
+        .args
+        .canonical_args_redacted_for_persistence()
         .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
     let reservation = {
         let mut store = state.store();
@@ -1044,13 +1082,15 @@ pub fn handle_answer(
     let live_host_seq = extract_host_seq(&fresh_child.raw);
 
     // 10. Atomically validate EVERY binding field and consume the one-time `prompt_id` BEFORE
-    //     sending any keys to the host!
+    //     sending any keys or restricted text to the host!
     let consume_now = daemon_now_ms(&state.paths);
     let consumed = match state.prompts.validate_and_consume(ConsumePromptCheck {
         prompt_id,
         owner: &parent_owner,
         target_instance_id: &child_inst.instance_id,
         canonical_choice: &canonical_choice,
+        is_restricted_text: validated_prompt_text.is_some(),
+        text_len: validated_prompt_text.as_deref().map_or(0, str::len),
         live_turn,
         live_turn_state,
         live_ask_id: live_ask_id.as_deref(),
@@ -1071,8 +1111,9 @@ pub fn handle_answer(
         }
     };
 
-    // 11. Dispatch the authorized answer (strictly via ACP for `dsh` with ZERO pane keys, or
-    //     structured key sequence for terminal CLIs; zero `store()` lock held).
+    // 11. Dispatch the authorized answer (strictly via ACP for `dsh` with ZERO pane writes,
+    //     prompt-bounded `send_dialog_text` for restricted text dialogs, or structured key
+    //     sequence for choice dialogs; zero `store()` lock held).
     let verified_child = VerifiedInstance {
         instance_id: child_inst.instance_id.clone(),
         session: caller.session.clone(),
@@ -1089,6 +1130,53 @@ pub fn handle_answer(
         ) {
             Ok(()) => DialogKeySendOutcome::Sent,
             Err(err) => DialogKeySendOutcome::Rejected(err),
+        }
+    } else if let Some(ref text_val) = validated_prompt_text {
+        let parsed_dialog =
+            parsed_dialog_opt.expect("validate_and_consume guarantees parsed dialog");
+        let (Some(live_tc), Some(bound_tc)) =
+            (&parsed_dialog.text_constraint, &consumed.text_constraint)
+        else {
+            let err = PatmatError::new(
+                ErrorCode::InvalidArgument,
+                "this prompt does not permit text input.",
+            )
+            .with_stage("answer")
+            .with_host(host_kind.as_str())
+            .with_target(&address)
+            .with_operation_id(&op_id)
+            .with_retry_safe(false);
+            finish_answer_error(state, &op_id, &err, now_utc_ms());
+            return Err(RpcError::application(&err));
+        };
+        let effective_max_bytes = live_tc.max_bytes.min(bound_tc.max_bytes);
+        if live_tc.policy_id != bound_tc.policy_id || text_val.len() > effective_max_bytes {
+            let err = PatmatError::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "prompt_text violates the prompt's allowed text constraint (max_bytes={effective_max_bytes})."
+                ),
+            )
+            .with_stage("answer")
+            .with_host(host_kind.as_str())
+            .with_target(&address)
+            .with_operation_id(&op_id)
+            .with_retry_safe(false);
+            finish_answer_error(state, &op_id, &err, now_utc_ms());
+            return Err(RpcError::application(&err));
+        }
+        match adapter.send_dialog_text(&verified_child, text_val, effective_max_bytes) {
+            Ok(o) => o,
+            Err(err) => {
+                let err = err
+                    .with_stage("answer")
+                    .with_host(host_kind.as_str())
+                    .with_target(&address)
+                    .with_operation_id(&op_id)
+                    .with_retry_safe(false);
+                finish_answer_error(state, &op_id, &err, now_utc_ms());
+                return Err(RpcError::application(&err));
+            }
         }
     } else {
         let parsed_dialog =
@@ -1272,7 +1360,9 @@ pub fn handle_answer(
             agent_after,
             obs_after.screen,
             extracted_after,
-            obs_after.answerable_meta,
+            obs_after
+                .answerable_meta
+                .map(|(pk, actions, fp)| (pk, actions, None, fp)),
             None::<String>,
         )
     } else {
@@ -1382,6 +1472,7 @@ pub fn handle_answer(
                 Some((
                     p.prompt_kind,
                     p.allowed_actions,
+                    p.text_constraint,
                     sha256_hex_bytes(&p.canonical_material),
                 )),
                 None,
@@ -1424,13 +1515,19 @@ pub fn handle_answer(
                     ))));
 
     let (status, blocking_after, lines_after, summary, result_err) = if is_still_blocked {
-        let turn_allows_next_prompt = !matches!(
-            latest_turn_state,
-            Some(ManagedTurnState::Stopping | ManagedTurnState::Closed)
-        );
+        let latest_turn_is_mgmt = latest_turn_state.is_some_and(ManagedTurnState::is_open)
+            && latest_ask_id.as_deref().is_some_and(|aid| {
+                let store = state.store();
+                store.is_ask_management_initiated(aid).unwrap_or(false)
+            });
+        let turn_allows_next_prompt = !latest_turn_is_mgmt
+            && !matches!(
+                latest_turn_state,
+                Some(ManagedTurnState::Stopping | ManagedTurnState::Closed)
+            );
         let prompt_now = daemon_now_ms(&state.paths);
         let (issued_next, reason_after) = match (next_answerable_opt, next_requires_human_reason) {
-            (Some((pk, actions, fp_next)), _) if turn_allows_next_prompt => {
+            (Some((pk, actions, text_constraint_next, fp_next)), _) if turn_allows_next_prompt => {
                 let ttl_ms = effective_prompt_ttl_ms(&state.paths);
                 let reason = pk.as_str().to_string();
                 (
@@ -1443,6 +1540,7 @@ pub fn handle_answer(
                             ask_id: latest_ask_id.clone(),
                             prompt_kind: pk,
                             allowed_actions: actions,
+                            text_constraint: text_constraint_next,
                             screen_fingerprint: fp_next,
                             host_seq: extract_host_seq(&agent_after.raw),
                             read_lines,
@@ -1455,13 +1553,15 @@ pub fn handle_answer(
                     Some(reason),
                 )
             }
-            (Some((pk, _, _)), _) => {
+            (Some((pk, _, _, _)), _) => {
                 if let Some(ref mut blk) = extracted_after.blocking {
                     blk.parent_answerable = false;
                 }
-                state
-                    .prompts
-                    .observe_unblocked(&child_inst.instance_id, prompt_now);
+                if !latest_turn_is_mgmt {
+                    state
+                        .prompts
+                        .observe_unblocked(&child_inst.instance_id, prompt_now);
+                }
                 (None, Some(pk.as_str().to_string()))
             }
             (None, Some(reason)) => {
@@ -1490,23 +1590,25 @@ pub fn handle_answer(
         };
 
         let blk = extracted_after.blocking.map(|b| {
-            let (pid, pgen, actions, exp) = if b.parent_answerable && !b.requires_human {
+            let can_answer = b.parent_answerable && !b.requires_human && issued_next.is_some();
+            let (pid, pgen, actions, text_input, exp) = if can_answer {
                 match issued_next {
                     Some(binding) => (
                         Some(binding.prompt_id),
                         Some(binding.prompt_generation),
                         binding.allowed_actions,
+                        binding.text_constraint,
                         Some(binding.expires_at),
                     ),
-                    None => (None, None, Vec::new(), None),
+                    None => (None, None, Vec::new(), None, None),
                 }
             } else {
-                (None, None, Vec::new(), None)
+                (None, None, Vec::new(), None, None)
             };
             PeekBlockingPrompt {
                 kind: b.kind,
                 requires_human: b.requires_human,
-                parent_answerable: b.parent_answerable,
+                parent_answerable: can_answer,
                 management_answerable: None,
                 reason: reason_after,
                 line_start: b.line_start,
@@ -1515,6 +1617,7 @@ pub fn handle_answer(
                 prompt_id: pid,
                 prompt_generation: pgen,
                 allowed_actions: actions,
+                text_input,
                 expires_at: exp,
                 human_handoff: Some(handoff.clone()),
             }

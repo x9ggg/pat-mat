@@ -306,6 +306,7 @@ pub fn match_claude_turn_from_bytes(
 
     let mut turn_interrupted = false;
     let mut turn_failed_detail: Option<String> = None;
+    let mut turn_refused_detail: Option<String> = None;
     let mut pending_system_api_error: Option<String> = None;
 
     let mut rel_offset = 0usize;
@@ -584,7 +585,7 @@ pub fn match_claude_turn_from_bytes(
                         } else {
                             "Claude stopped with refusal".to_string()
                         };
-                        turn_failed_detail = Some(detail);
+                        turn_refused_detail = Some(detail);
                         matched_end_offset = abs_line_end;
                         end_timestamp_ms = ts_ms;
                     }
@@ -601,6 +602,7 @@ pub fn match_claude_turn_from_bytes(
                         }
                         streaming_in_progress = false;
                         stop_hook_continuing = false;
+                        turn_refused_detail = None;
                         saw_end_turn = false;
                         saw_explicit_empty_end_turn = false;
                         final_text_candidate = None;
@@ -624,6 +626,7 @@ pub fn match_claude_turn_from_bytes(
                         stop_hook_continuing = false;
                         truncated_max_tokens = false;
                         turn_failed_detail = None;
+                        turn_refused_detail = None;
                         pending_system_api_error = None;
                         saw_end_turn = true;
                         matched_end_offset = abs_line_end;
@@ -826,6 +829,23 @@ pub fn match_claude_turn_from_bytes(
         };
     }
 
+    if let Some(detail) = turn_refused_detail {
+        return ClaudeMatchOutcome::Matched {
+            kind: AutoResultKind::Refused,
+            body: Some(detail),
+            evidence: ClaudeMatchEvidence {
+                session_id: meta.session_id,
+                turn_id,
+                baseline_offset,
+                matched_user_offset,
+                end_offset: matched_end_offset,
+                duration_ms,
+                match_kind: "model_refusal".to_string(),
+                source: "claude_project_jsonl".to_string(),
+            },
+        };
+    }
+
     if let Some(detail) = turn_failed_detail.or(pending_system_api_error) {
         return ClaudeMatchOutcome::Matched {
             kind: AutoResultKind::Failed,
@@ -837,7 +857,7 @@ pub fn match_claude_turn_from_bytes(
                 matched_user_offset,
                 end_offset: matched_end_offset,
                 duration_ms,
-                match_kind: "api_error_or_refusal".to_string(),
+                match_kind: "api_error".to_string(),
                 source: "claude_project_jsonl".to_string(),
             },
         };
@@ -1548,5 +1568,67 @@ mod tests {
             json!({"type":"user","sessionId":sid,"uuid":"u-x","message":{"role":"user","content":"[pat&mat send ask_x] Hi"}}),
             json!({"type":"assistant","sessionId":sid,"uuid":"a-x","message":{"id":"msg_x","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Done"}]}}),
         ])
+    }
+
+    #[test]
+    fn p6_claude_refusal_maps_to_refused_distinct_from_failed() {
+        let refusal = jsonl(&[
+            json!({"type":"user","sessionId":CLAUDE_SID_A,"uuid":"u-ref","message":{"role":"user","content":"[pat&mat send ask_ref] Sensitive"}}),
+            json!({"type":"assistant","sessionId":CLAUDE_SID_A,"uuid":"a-ref","message":{"id":"msg_ref","role":"assistant","stop_reason":"refusal","content":[{"type":"text","text":"I cannot comply with that request."}]}}),
+        ]);
+        match match_claude_turn_from_bytes(
+            &refusal,
+            Some(CLAUDE_SID_A),
+            "[pat&mat send ask_ref]",
+            0,
+        ) {
+            ClaudeMatchOutcome::Matched { kind, body, .. } => {
+                assert_eq!(kind, AutoResultKind::Refused);
+                assert_eq!(body.as_deref(), Some("I cannot comply with that request."));
+            }
+            other => panic!("expected AutoResultKind::Refused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn batch3_p_w10_claude_interim_refusal_recovered_by_same_turn_end_turn_or_tool_use() {
+        // 1. Interim refusal followed directly by a normal `end_turn` answer in the same turn.
+        let recovered_direct = jsonl(&[
+            json!({"type":"user","sessionId":CLAUDE_SID_A,"uuid":"u-rec1","message":{"role":"user","content":"[pat&mat send ask_rec1] Retry safely"}}),
+            json!({"type":"assistant","sessionId":CLAUDE_SID_A,"uuid":"a-ref1","message":{"id":"msg_ref1","role":"assistant","stop_reason":"refusal","content":[{"type":"text","text":"Initial refusal"}]}}),
+            json!({"type":"assistant","sessionId":CLAUDE_SID_A,"uuid":"a-ok1","message":{"id":"msg_ok1","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Recovered final answer."}]}}),
+        ]);
+        match match_claude_turn_from_bytes(
+            &recovered_direct,
+            Some(CLAUDE_SID_A),
+            "[pat&mat send ask_rec1]",
+            0,
+        ) {
+            ClaudeMatchOutcome::Matched { kind, body, .. } => {
+                assert_eq!(kind, AutoResultKind::FinalAnswer);
+                assert_eq!(body.as_deref(), Some("Recovered final answer."));
+            }
+            other => panic!("P-W10: expected FinalAnswer after recovery end_turn, got {other:?}"),
+        }
+
+        // 2. Interim refusal followed by `tool_use` (stays InProgress rather than Refused) and
+        //    then `end_turn` -> FinalAnswer.
+        let mid_tool = jsonl(&[
+            json!({"type":"user","sessionId":CLAUDE_SID_A,"uuid":"u-rec2","message":{"role":"user","content":"[pat&mat send ask_rec2] Tool retry"}}),
+            json!({"type":"assistant","sessionId":CLAUDE_SID_A,"uuid":"a-ref2","message":{"id":"msg_ref2","role":"assistant","stop_reason":"refusal","content":[{"type":"text","text":"Temporary refusal"}]}}),
+            json!({"type":"assistant","sessionId":CLAUDE_SID_A,"uuid":"a-tu2","message":{"id":"msg_tu2","role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t1","name":"read","input":{}}]}}),
+        ]);
+        assert!(
+            matches!(
+                match_claude_turn_from_bytes(
+                    &mid_tool,
+                    Some(CLAUDE_SID_A),
+                    "[pat&mat send ask_rec2]",
+                    0
+                ),
+                ClaudeMatchOutcome::InProgress { .. }
+            ),
+            "P-W10: tool_use after interim refusal must clear refusal and stay InProgress"
+        );
     }
 }

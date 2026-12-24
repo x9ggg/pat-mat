@@ -163,13 +163,85 @@ case "$method" in
     ;;
 esac
 
-# Resolve effective install method:
+# Reject embedded CR/LF in PATMAT_REF and PATMAT_RELEASE_VERSION before trimming horizontal
+# whitespace (pure Bash 3.2 parameter expansion; S-8 / P-W11).
+case "$ref" in
+  *$'\n'* | *$'\r'*)
+    printf 'pat&mat: invalid PATMAT_REF (must be a single line without CR/LF)\n' >&2
+    exit 2
+    ;;
+esac
+case "$release_ver_env" in
+  *$'\n'* | *$'\r'*)
+    printf 'pat&mat: invalid PATMAT_RELEASE_VERSION (must be a single line without CR/LF)\n' >&2
+    exit 2
+    ;;
+esac
+while [ -n "$ref" ] && [ "${ref#[[:blank:]]}" != "$ref" ]; do
+  ref="${ref#[[:blank:]]}"
+done
+while [ -n "$ref" ] && [ "${ref%[[:blank:]]}" != "$ref" ]; do
+  ref="${ref%[[:blank:]]}"
+done
+while [ -n "$release_ver_env" ] && [ "${release_ver_env#[[:blank:]]}" != "$release_ver_env" ]; do
+  release_ver_env="${release_ver_env#[[:blank:]]}"
+done
+while [ -n "$release_ver_env" ] && [ "${release_ver_env%[[:blank:]]}" != "$release_ver_env" ]; do
+  release_ver_env="${release_ver_env%[[:blank:]]}"
+done
+
+# Strict anchored release version tag check (Bash 3.2 compatible; P8 / FIX-13).
+# Accepts `0.2.0`, `v0.2.0`, `v0.2.0-rc.1`; rejects multiline strings, `main`, branches, commit SHAs, `vv0.2.0`, etc.
+is_release_version_ref() {
+  local raw=$1
+  [ -n "$raw" ] || return 1
+  case "$raw" in
+    *$'\n'* | *$'\r'*) return 1 ;;
+  esac
+  grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z._-]+)?$' <<<"$raw"
+}
+
+strip_single_leading_v() {
+  local raw=$1
+  case "$raw" in
+    v*) printf '%s' "${raw#v}" ;;
+    *) printf '%s' "$raw" ;;
+  esac
+}
+
+if [ -n "$release_ver_env" ] && ! is_release_version_ref "$release_ver_env"; then
+  printf 'pat&mat: invalid PATMAT_RELEASE_VERSION=%s (expected semver version like 0.2.0)\n' "$release_ver_env" >&2
+  exit 2
+fi
+
+if [ -n "$release_ver_env" ] && [ -n "$ref" ]; then
+  if ! is_release_version_ref "$ref" || [ "$(strip_single_leading_v "$release_ver_env")" != "$(strip_single_leading_v "$ref")" ]; then
+    printf 'pat&mat: conflicting PATMAT_RELEASE_VERSION=%s and PATMAT_REF=%s (pass a matching release version, or unset PATMAT_RELEASE_VERSION before using --from-source)\n' "$release_ver_env" "$ref" >&2
+    exit 2
+  fi
+fi
+
+# Resolve effective install method (P8 / FIX-13):
+# - Explicit `release` with a non-release `PATMAT_REF` (branch/commit) fails fast with exit 2.
+# - `auto` with a non-release `PATMAT_REF` (branch/commit) routes to `source` (unless conflicting
+#   with an explicit `PATMAT_RELEASE_BASE_URL`, which fails fast with exit 2).
 # - Default one-command install uses matching-platform prebuilt release bundle (`release`).
 # - Explicit `--from-source`, `PATMAT_INSTALL_METHOD=source`, custom `PATMAT_REPO`, or an existing
 #   git checkout at `$dir/.git` uses `source` (retaining `PATMAT_REF` and build preflight).
 effective_method="$method"
-if [ "$effective_method" = "auto" ]; then
-  if [ -n "$release_base_env" ]; then
+if [ "$effective_method" = "release" ]; then
+  if [ -n "$ref" ] && ! is_release_version_ref "$ref"; then
+    printf 'pat&mat: PATMAT_REF=%s is a branch or commit, not a release version; rerun with --from-source (PATMAT_INSTALL_METHOD=source)\n' "$ref" >&2
+    exit 2
+  fi
+elif [ "$effective_method" = "auto" ]; then
+  if [ -n "$ref" ] && ! is_release_version_ref "$ref"; then
+    if [ -n "$release_base_env" ]; then
+      printf 'pat&mat: conflicting PATMAT_RELEASE_BASE_URL with non-release PATMAT_REF=%s; unset PATMAT_RELEASE_BASE_URL or use --from-source\n' "$ref" >&2
+      exit 2
+    fi
+    effective_method="source"
+  elif [ -n "$release_base_env" ]; then
     effective_method="release"
   elif [ "$repo" != "$DEFAULT_REPO" ] || [ -d "$dir/.git" ]; then
     effective_method="source"
@@ -204,17 +276,12 @@ detect_target_platform() {
 
 resolve_release_version() {
   if [ -n "$release_ver_env" ]; then
-    printf '%s' "${release_ver_env#v}"
+    strip_single_leading_v "$release_ver_env"
     return 0
   fi
-  if [ -n "$ref" ]; then
-    local stripped="${ref#v}"
-    case "$stripped" in
-      [0-9]*.[0-9]*.[0-9]*)
-        printf '%s' "$stripped"
-        return 0
-        ;;
-    esac
+  if [ -n "$ref" ] && is_release_version_ref "$ref"; then
+    strip_single_leading_v "$ref"
+    return 0
   fi
   printf '%s' "$DEFAULT_RELEASE_VERSION"
 }

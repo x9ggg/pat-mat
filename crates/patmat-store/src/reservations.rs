@@ -1197,11 +1197,25 @@ impl Store {
     /// Atomically end an instance, archive any open `managed_turns` as `closed(exited)`, and
     /// release any unreleased `spawn_reservations` row bound to `instance_id` in one
     /// `BEGIN IMMEDIATE` transaction (used when `dismiss` confirms same-pane replacement).
+    ///
+    /// Thin wrapper over [`Store::end_instance_archive_turns_and_release_reservation_detailed`].
     pub fn end_instance_archive_turns_and_release_reservation(
         &mut self,
         instance_id: &str,
         now_ms: i64,
     ) -> Result<Vec<String>, PatmatError> {
+        Ok(self
+            .end_instance_archive_turns_and_release_reservation_detailed(instance_id, now_ms)?
+            .ended_ask_ids)
+    }
+
+    /// Detailed variant returning [`crate::TerminatedQueueOutcome`] (including deduplicated
+    /// `notification_target_ids` to nudge post-commit).
+    pub fn end_instance_archive_turns_and_release_reservation_detailed(
+        &mut self,
+        instance_id: &str,
+        now_ms: i64,
+    ) -> Result<crate::TerminatedQueueOutcome, PatmatError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1216,10 +1230,12 @@ impl Store {
             params![now_ms, instance_id],
         )
         .map_err(|e| store_err(ErrorCode::StoreFailure, format!("end_instance: {e}")))?;
-        let mut archived =
+        let mut outcome = crate::TerminatedQueueOutcome::default();
+        let archived =
             turns::close_open_turns_for_child_in_tx(&tx, self.schema_version, instance_id, now_ms)?;
+        outcome.push_ended_ask_ids(archived);
         let answered_ms = crate::retention_days_to_ms(self.retention.answered_ask_days);
-        let mut ended_queued = crate::queue::terminate_queued_items_for_ended_target_in_tx(
+        let ended_queued = crate::queue::terminate_queued_items_for_ended_target_detailed_in_tx(
             &tx,
             self.schema_version,
             instance_id,
@@ -1227,11 +1243,7 @@ impl Store {
             answered_ms,
             now_ms,
         )?;
-        for id in ended_queued.drain(..) {
-            if !archived.contains(&id) {
-                archived.push(id);
-            }
-        }
+        outcome.merge(ended_queued);
         let _ = release_reservation_for_child_in_tx(&tx, self.schema_version, instance_id, now_ms)?;
         tx.commit().map_err(|e| {
             store_err(
@@ -1239,12 +1251,15 @@ impl Store {
                 format!("end_instance_archive_turns_and_release_reservation commit: {e}"),
             )
         })?;
-        Ok(archived)
+        Ok(outcome)
     }
 
     /// Atomically end a spawn relation + child instance + dismiss operation, archive all open
     /// `managed_turns` as `closed(exited)`, AND release the child's `spawn_reservations` row in
     /// one `BEGIN IMMEDIATE` transaction (never splitting across transactions or swallowing errors).
+    ///
+    /// Thin wrapper over
+    /// [`Store::end_spawn_relation_archive_turns_and_release_reservation_detailed`].
     pub fn end_spawn_relation_archive_turns_and_release_reservation(
         &mut self,
         child_instance_id: &str,
@@ -1252,6 +1267,25 @@ impl Store {
         outcome_json: &str,
         now_ms: i64,
     ) -> Result<Vec<String>, PatmatError> {
+        Ok(self
+            .end_spawn_relation_archive_turns_and_release_reservation_detailed(
+                child_instance_id,
+                dismiss_operation_id,
+                outcome_json,
+                now_ms,
+            )?
+            .ended_ask_ids)
+    }
+
+    /// Detailed variant returning [`crate::TerminatedQueueOutcome`] (including deduplicated
+    /// `notification_target_ids` to nudge post-commit).
+    pub fn end_spawn_relation_archive_turns_and_release_reservation_detailed(
+        &mut self,
+        child_instance_id: &str,
+        dismiss_operation_id: &str,
+        outcome_json: &str,
+        now_ms: i64,
+    ) -> Result<crate::TerminatedQueueOutcome, PatmatError> {
         validate_persisted_outcome_json(outcome_json)?;
         let tx = self
             .conn
@@ -1275,14 +1309,16 @@ impl Store {
         )
         .map_err(|e| store_err(ErrorCode::StoreFailure, format!("end child instance: {e}")))?;
 
-        let mut archived = turns::close_open_turns_for_child_in_tx(
+        let mut outcome = crate::TerminatedQueueOutcome::default();
+        let archived = turns::close_open_turns_for_child_in_tx(
             &tx,
             self.schema_version,
             child_instance_id,
             now_ms,
         )?;
+        outcome.push_ended_ask_ids(archived);
         let answered_ms = crate::retention_days_to_ms(self.retention.answered_ask_days);
-        let mut ended_queued = crate::queue::terminate_queued_items_for_ended_target_in_tx(
+        let ended_queued = crate::queue::terminate_queued_items_for_ended_target_detailed_in_tx(
             &tx,
             self.schema_version,
             child_instance_id,
@@ -1290,11 +1326,7 @@ impl Store {
             answered_ms,
             now_ms,
         )?;
-        for id in ended_queued.drain(..) {
-            if !archived.contains(&id) {
-                archived.push(id);
-            }
-        }
+        outcome.merge(ended_queued);
         let _ = release_reservation_for_child_in_tx(
             &tx,
             self.schema_version,
@@ -1319,7 +1351,7 @@ impl Store {
                 format!("end_spawn_relation_archive_turns_and_release_reservation commit: {e}"),
             )
         })?;
-        Ok(archived)
+        Ok(outcome)
     }
 }
 

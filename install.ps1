@@ -82,13 +82,18 @@ $RepoUrl = if (-not [string]::IsNullOrWhiteSpace($Repo)) {
 } else {
     $DefaultRepo
 }
-$PinnedRef = if (-not [string]::IsNullOrWhiteSpace($Ref)) {
+$RawPinnedRef = if (-not [string]::IsNullOrEmpty($Ref)) {
     $Ref
-} elseif (-not [string]::IsNullOrWhiteSpace($env:PATMAT_REF)) {
+} elseif ($null -ne $env:PATMAT_REF) {
     $env:PATMAT_REF
 } else {
     ""
 }
+if ($RawPinnedRef -match '[\r\n]') {
+    [Console]::Error.WriteLine("pat&mat: invalid PATMAT_REF (must be a single line without CR/LF)")
+    exit 2
+}
+$PinnedRef = $RawPinnedRef.Trim()
 $RelBaseEnv = if (-not [string]::IsNullOrWhiteSpace($ReleaseBaseUrl)) {
     $ReleaseBaseUrl
 } elseif (-not [string]::IsNullOrWhiteSpace($env:PATMAT_RELEASE_BASE_URL)) {
@@ -96,13 +101,18 @@ $RelBaseEnv = if (-not [string]::IsNullOrWhiteSpace($ReleaseBaseUrl)) {
 } else {
     ""
 }
-$RelVerEnv = if (-not [string]::IsNullOrWhiteSpace($ReleaseVersion)) {
+$RawRelVerEnv = if (-not [string]::IsNullOrEmpty($ReleaseVersion)) {
     $ReleaseVersion
-} elseif (-not [string]::IsNullOrWhiteSpace($env:PATMAT_RELEASE_VERSION)) {
+} elseif ($null -ne $env:PATMAT_RELEASE_VERSION) {
     $env:PATMAT_RELEASE_VERSION
 } else {
     ""
 }
+if ($RawRelVerEnv -match '[\r\n]') {
+    [Console]::Error.WriteLine("pat&mat: invalid PATMAT_RELEASE_VERSION (must be a single line without CR/LF)")
+    exit 2
+}
+$RelVerEnv = $RawRelVerEnv.Trim()
 $TargetOverride = if (-not [string]::IsNullOrWhiteSpace($Target)) {
     $Target
 } elseif (-not [string]::IsNullOrWhiteSpace($env:PATMAT_TARGET)) {
@@ -126,9 +136,48 @@ if ($Method -notin @("auto", "release", "source")) {
     exit 2
 }
 
+function Test-ReleaseVersionRef {
+    param([string]$Raw)
+    if ([string]::IsNullOrWhiteSpace($Raw)) { return $false }
+    if ($Raw -match '[\r\n]') { return $false }
+    return ($Raw.Trim() -cmatch '\Av?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z._-]+)?\z')
+}
+
+function Remove-SingleLeadingV {
+    param([string]$Raw)
+    $t = $Raw.Trim()
+    if ($t.StartsWith("v", [System.StringComparison]::Ordinal)) {
+        return $t.Substring(1)
+    }
+    return $t
+}
+
+if (-not [string]::IsNullOrWhiteSpace($RelVerEnv) -and -not (Test-ReleaseVersionRef -Raw $RelVerEnv)) {
+    [Console]::Error.WriteLine("pat&mat: invalid PATMAT_RELEASE_VERSION=$RelVerEnv (expected semver version like 0.2.0)")
+    exit 2
+}
+
+if (-not [string]::IsNullOrWhiteSpace($RelVerEnv) -and -not [string]::IsNullOrWhiteSpace($PinnedRef)) {
+    if (-not (Test-ReleaseVersionRef -Raw $PinnedRef) -or (Remove-SingleLeadingV -Raw $RelVerEnv) -ne (Remove-SingleLeadingV -Raw $PinnedRef)) {
+        [Console]::Error.WriteLine("pat&mat: conflicting PATMAT_RELEASE_VERSION=$RelVerEnv and PATMAT_REF=$PinnedRef (pass a matching release version, or clear PATMAT_RELEASE_VERSION before using -FromSource)")
+        exit 2
+    }
+}
+
 $EffectiveMethod = $Method
-if ($EffectiveMethod -eq "auto") {
-    if (-not [string]::IsNullOrWhiteSpace($RelBaseEnv)) {
+if ($EffectiveMethod -eq "release") {
+    if (-not [string]::IsNullOrWhiteSpace($PinnedRef) -and -not (Test-ReleaseVersionRef -Raw $PinnedRef)) {
+        [Console]::Error.WriteLine("pat&mat: PATMAT_REF=$PinnedRef is a branch or commit, not a release version; rerun with -FromSource (PATMAT_INSTALL_METHOD=source)")
+        exit 2
+    }
+} elseif ($EffectiveMethod -eq "auto") {
+    if (-not [string]::IsNullOrWhiteSpace($PinnedRef) -and -not (Test-ReleaseVersionRef -Raw $PinnedRef)) {
+        if (-not [string]::IsNullOrWhiteSpace($RelBaseEnv)) {
+            [Console]::Error.WriteLine("pat&mat: conflicting PATMAT_RELEASE_BASE_URL with non-release PATMAT_REF=$PinnedRef; unset PATMAT_RELEASE_BASE_URL or use -FromSource")
+            exit 2
+        }
+        $EffectiveMethod = "source"
+    } elseif (-not [string]::IsNullOrWhiteSpace($RelBaseEnv)) {
         $EffectiveMethod = "release"
     } elseif ($RepoUrl -ne $DefaultRepo -or (Test-Path -LiteralPath (Join-Path $Dir ".git") -PathType Container)) {
         $EffectiveMethod = "source"
@@ -154,13 +203,10 @@ function Resolve-TargetPlatform {
 
 function Resolve-ReleaseVersion {
     if (-not [string]::IsNullOrWhiteSpace($RelVerEnv)) {
-        return $RelVerEnv.Trim().TrimStart("v")
+        return Remove-SingleLeadingV -Raw $RelVerEnv
     }
-    if (-not [string]::IsNullOrWhiteSpace($PinnedRef)) {
-        $stripped = $PinnedRef.Trim().TrimStart("v")
-        if ($stripped -match '^[0-9]+\.[0-9]+\.[0-9]+') {
-            return $stripped
-        }
+    if (-not [string]::IsNullOrWhiteSpace($PinnedRef) -and (Test-ReleaseVersionRef -Raw $PinnedRef)) {
+        return Remove-SingleLeadingV -Raw $PinnedRef
     }
     return $DefaultReleaseVersion
 }
@@ -634,8 +680,23 @@ if ($EffectiveMethod -eq "release") {
         Write-InstallError -Message "installed binary not found at $InstalledBin"
         exit 1
     }
-    & $InstalledBin @ForwardArgs
-    $InstallRc = $LASTEXITCODE
+    $HadPrevPatmatRef = Test-Path -LiteralPath "Env:PATMAT_REF"
+    $PrevPatmatRef = if ($HadPrevPatmatRef) { $env:PATMAT_REF } else { $null }
+    try {
+        if (-not [string]::IsNullOrWhiteSpace($PinnedRef)) {
+            $env:PATMAT_REF = $PinnedRef.Trim()
+        } else {
+            Remove-Item -LiteralPath "Env:PATMAT_REF" -ErrorAction SilentlyContinue
+        }
+        & $InstalledBin @ForwardArgs
+        $InstallRc = $LASTEXITCODE
+    } finally {
+        if ($HadPrevPatmatRef) {
+            $env:PATMAT_REF = $PrevPatmatRef
+        } else {
+            Remove-Item -LiteralPath "Env:PATMAT_REF" -ErrorAction SilentlyContinue
+        }
+    }
     if ($InstallRc -eq 0 -and $UpgradeDaemonWasRunning -and -not $PauseOldQueue -and (Test-Path -LiteralPath $InstalledBin -PathType Leaf)) {
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
@@ -763,5 +824,21 @@ Copy-Item -LiteralPath (Join-Path $Dir "scripts\patmat.cmd") -Destination (Join-
 
 Ensure-UserPathContains -BinDir (Join-Path $Dir "bin")
 $BuiltBin = Join-Path $Dir "bin\patmat-rs.exe"
-& $BuiltBin @ForwardArgs
-exit $LASTEXITCODE
+$HadPrevPatmatRef = Test-Path -LiteralPath "Env:PATMAT_REF"
+$PrevPatmatRef = if ($HadPrevPatmatRef) { $env:PATMAT_REF } else { $null }
+try {
+    if (-not [string]::IsNullOrWhiteSpace($PinnedRef)) {
+        $env:PATMAT_REF = $PinnedRef.Trim()
+    } else {
+        Remove-Item -LiteralPath "Env:PATMAT_REF" -ErrorAction SilentlyContinue
+    }
+    & $BuiltBin @ForwardArgs
+    $SourceInstallRc = $LASTEXITCODE
+} finally {
+    if ($HadPrevPatmatRef) {
+        $env:PATMAT_REF = $PrevPatmatRef
+    } else {
+        Remove-Item -LiteralPath "Env:PATMAT_REF" -ErrorAction SilentlyContinue
+    }
+}
+exit $SourceInstallRc

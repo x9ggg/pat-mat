@@ -1447,7 +1447,25 @@ fn ac3_blocked_child_does_not_block_sibling_and_closed_session_turns_never_cross
         Some(0)
     );
 
-    // Send Turn 2 to `child-ok` and reply.
+    // Helper to mark `child-ok` idle before starting Turn 2 / before dismissing cleanly.
+    let set_ok_old_idle = || {
+        let mut agents_doc: Value =
+            serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
+                .unwrap();
+        for a in agents_doc["result"]["agents"].as_array_mut().unwrap() {
+            if a["pane_id"] == ok_old_pane {
+                a["agent_status"] = json!("idle");
+            }
+        }
+        fs::write(
+            sb.mock_state.join("agents.json"),
+            serde_json::to_string(&agents_doc).unwrap(),
+        )
+        .unwrap();
+    };
+
+    // Send Turn 2 to `child-ok` (now idle after replying to Turn 1) and reply.
+    set_ok_old_idle();
     let ask_t2 = sb.run_with_stdin(&["ask", "child-ok", "--json"], &lead, "Sibling turn 2");
     assert_eq!(ask_t2.status.code(), Some(0));
     let ok_t2_ask = parse_stdout_json(&ask_t2)["data"]["id"]
@@ -1462,19 +1480,7 @@ fn ac3_blocked_child_does_not_block_sibling_and_closed_session_turns_never_cross
     );
 
     // Set `child-ok` idle so `dismiss` succeeds cleanly without `--force`.
-    let mut agents_doc: Value =
-        serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
-            .unwrap();
-    for a in agents_doc["result"]["agents"].as_array_mut().unwrap() {
-        if a["pane_id"] == ok_old_pane {
-            a["agent_status"] = json!("idle");
-        }
-    }
-    fs::write(
-        sb.mock_state.join("agents.json"),
-        serde_json::to_string(&agents_doc).unwrap(),
-    )
-    .unwrap();
+    set_ok_old_idle();
 
     // 3. Dismiss `child-ok` (`ok_old_id`), then spawn a brand-new `child-ok` (`ok_new_id`) with the
     //    EXACT SAME NAME and complete its own Turn 1!
@@ -2536,6 +2542,158 @@ fn spec_w8_hc_read_coverage_warnings_and_no_false_truncation() {
         hits.is_empty(),
         "SPEC-W8 screen canary leaked to disk: {hits:?}"
     );
+}
+
+#[test]
+fn m4_parent_peek_advertises_bounded_text_only_for_owned_turn() {
+    let sb = PeekSandbox::new();
+    sb.install_dummy_cli("claude");
+    sb.install_mock_herdr();
+    sb.seed_herdr_two_peers();
+    let lead = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+
+    let sp = sb.run_no_stdin(
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "文本子",
+            "--full-name",
+            "m4-peek-child",
+            "--role",
+            "text peek test",
+            "--prompt",
+            "Run M4 peek checks",
+            "--json",
+        ],
+        &lead,
+    );
+    assert_eq!(
+        sp.status.code(),
+        Some(0),
+        "spawn failed: {}",
+        String::from_utf8_lossy(&sp.stderr)
+    );
+    let sp_data = parse_stdout_json(&sp)["data"].clone();
+    let child_pane = sp_data["pane_id"].as_str().unwrap().to_string();
+    let ask_id = sp_data["initial_ask_id"].as_str().unwrap().to_string();
+
+    let set_status = |status: &str| {
+        let mut doc: Value =
+            serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
+                .unwrap();
+        for a in doc["result"]["agents"].as_array_mut().unwrap() {
+            if a["pane_id"] == child_pane {
+                a["agent_status"] = json!(status);
+                a["state_change_seq"] = json!(a["state_change_seq"].as_i64().unwrap_or(0) + 1);
+            }
+        }
+        fs::write(
+            sb.mock_state.join("agents.json"),
+            serde_json::to_string_pretty(&doc).unwrap(),
+        )
+        .unwrap();
+    };
+
+    let text_modal = "Provide feedback for the next step:\n> \nEnter to submit · Esc to cancel\n";
+    let approval_modal = "Do you want to run `cargo test`?\n› 1. Allow once\n  2. Deny\n";
+
+    // 1. Parent-owned open turn with recognized non-security text modal -> advertises bounded
+    //    `text_input` + one-time `prompt_id` in BOTH CLI and MCP `peek`.
+    set_status("blocked");
+    fs::write(
+        sb.mock_state.join(format!("screen_{child_pane}")),
+        text_modal,
+    )
+    .unwrap();
+    let pk_cli = parse_stdout_json(&sb.run_no_stdin(&["peek", "m4-peek-child", "--json"], &lead));
+    let blk_cli = &pk_cli["data"]["blocking"];
+    assert_eq!(blk_cli["requires_human"], false);
+    assert_eq!(blk_cli["parent_answerable"], true);
+    assert!(blk_cli["prompt_id"].as_str().is_some());
+    assert_eq!(blk_cli["allowed_actions"], json!(["cancel"]));
+    assert_eq!(blk_cli["text_input"]["max_bytes"], 200);
+    assert_eq!(blk_cli["text_input"]["policy_id"], "single_line_no_control");
+
+    let pk_mcp = sb.mcp_call(&lead, "peek", json!({"child": "m4-peek-child"}));
+    assert_ne!(pk_mcp["result"]["isError"], true);
+    let blk_mcp = &pk_mcp["result"]["structuredContent"]["data"]["blocking"];
+    assert_eq!(blk_mcp["parent_answerable"], true);
+    assert!(blk_mcp["prompt_id"].as_str().is_some());
+    assert_eq!(blk_mcp["text_input"]["max_bytes"], 200);
+    assert_eq!(blk_mcp["text_input"]["policy_id"], "single_line_no_control");
+
+    // 2. Choice-only approval prompt -> advertises `prompt_id` with NO `text_input`.
+    fs::write(
+        sb.mock_state.join(format!("screen_{child_pane}")),
+        approval_modal,
+    )
+    .unwrap();
+    let pk_choice =
+        parse_stdout_json(&sb.run_no_stdin(&["peek", "m4-peek-child", "--json"], &lead));
+    let blk_choice = &pk_choice["data"]["blocking"];
+    assert_eq!(blk_choice["parent_answerable"], true);
+    assert!(blk_choice["prompt_id"].as_str().is_some());
+    assert!(
+        blk_choice.get("text_input").is_none() || blk_choice["text_input"].is_null(),
+        "choice-only prompt MUST NOT advertise text_input: {blk_choice}"
+    );
+
+    // 3. Sensitive text prompts (sudo / API KEY / wrapped api\nkey / private key / password / OTP)
+    //    MUST stay human-only with ZERO `prompt_id` and ZERO `text_input`.
+    for sensitive in [
+        "Provide feedback for sudo escalation:\n> \nEnter to submit · Esc to cancel\n",
+        "Provide feedback with API KEY:\n> \nEnter to submit · Esc to cancel\n",
+        "Provide feedback with api\nkey:\n> \nEnter to submit · Esc to cancel\n",
+        "Provide feedback with private key:\n> \nEnter to submit · Esc to cancel\n",
+        "Provide feedback password:\n> \nEnter to submit · Esc to cancel\n",
+        "Provide feedback OTP:\n> \nEnter to submit · Esc to cancel\n",
+    ] {
+        fs::write(
+            sb.mock_state.join(format!("screen_{child_pane}")),
+            sensitive,
+        )
+        .unwrap();
+        let pk_sec =
+            parse_stdout_json(&sb.run_no_stdin(&["peek", "m4-peek-child", "--json"], &lead));
+        let blk_sec = &pk_sec["data"]["blocking"];
+        assert_eq!(
+            blk_sec["requires_human"], true,
+            "sensitive prompt must require human: {sensitive:?} -> {blk_sec}"
+        );
+        assert_eq!(blk_sec["parent_answerable"], false);
+        assert!(blk_sec["prompt_id"].is_null());
+        assert!(blk_sec.get("text_input").is_none() || blk_sec["text_input"].is_null());
+    }
+
+    // 4. Closed turn -> even if a non-security text modal sits on screen, parent `peek` MUST NOT
+    //    issue `prompt_id` or advertise `text_input` (`parent_answerable = false`).
+    set_status("idle");
+    let child_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", child_pane.as_str())];
+    let rep = sb.run_with_stdin(
+        &["reply", &ask_id, "--json"],
+        &child_env,
+        "Turn 1 complete.",
+    );
+    assert_eq!(rep.status.code(), Some(0));
+
+    set_status("blocked");
+    fs::write(
+        sb.mock_state.join(format!("screen_{child_pane}")),
+        text_modal,
+    )
+    .unwrap();
+    let pk_closed =
+        parse_stdout_json(&sb.run_no_stdin(&["peek", "m4-peek-child", "--json"], &lead));
+    let blk_closed = &pk_closed["data"]["blocking"];
+    assert_eq!(blk_closed["parent_answerable"], false);
+    assert!(blk_closed["prompt_id"].is_null());
+    assert!(
+        blk_closed.get("text_input").is_none() || blk_closed["text_input"].is_null(),
+        "closed turn MUST NOT advertise text_input: {blk_closed}"
+    );
+
+    sb.stop_daemon();
 }
 
 fn rusqlite_params_i64_str(n: i64, s: &str) -> (i64, &str) {

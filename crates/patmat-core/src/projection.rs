@@ -131,10 +131,12 @@ const ALLOWED_PROJECTION_STATUS_CLAUSES: &[&str] = &[
     "stopping",
     "closed",
     "answered",
+    "clarification",
     "refused",
     "interrupted",
     "exited",
     "abandoned",
+    "auto_failed",
     "ready",
     "idle",
     "done",
@@ -746,6 +748,31 @@ mod tests {
             let lbl = format_compact_progress_label(turn, ts, out, status, pk);
             assert_eq!(lbl, expected);
             validate_projection_label(&lbl).expect("generated label must pass strict allowlist");
+        }
+
+        // Every ManagedTurnOutcome variant MUST round-trip through format_compact_progress_label
+        // and pass validate_projection_label (prevents schema v7 outcomes like Clarification /
+        // AutoFailed from silently failing projection writes).
+        for outcome in [
+            ManagedTurnOutcome::Answered,
+            ManagedTurnOutcome::Clarification,
+            ManagedTurnOutcome::Refused,
+            ManagedTurnOutcome::Interrupted,
+            ManagedTurnOutcome::Exited,
+            ManagedTurnOutcome::Abandoned,
+            ManagedTurnOutcome::AutoFailed,
+        ] {
+            let lbl = format_compact_progress_label(
+                1,
+                Some(ManagedTurnState::Closed),
+                Some(outcome),
+                "idle",
+                None,
+            );
+            assert_eq!(lbl, format!("T1 · {}", outcome.as_str()));
+            validate_projection_label(&lbl).unwrap_or_else(|e| {
+                panic!("projection label for {outcome:?} ({lbl:?}) must pass allowlist: {e}")
+            });
         }
 
         // Arbitrary screen excerpts, multiline text, ANSI escapes, or injected freeform text fail closed!

@@ -24,6 +24,7 @@ jobs:
       - name: Lint shell scripts, JS mod, and JSON
         run: |
           for script in scripts/patmat install.sh \
+            scripts/check-version-consistency.sh \
             scripts/package-macos-arm64.sh \
             scripts/package-linux-release.sh \
             scripts/ci-linux-release-smoke.sh \
@@ -35,6 +36,7 @@ jobs:
           command -v node >/dev/null && node --check mods/patmat/main.js
           shellcheck -x -S warning \
             scripts/patmat install.sh \
+            scripts/check-version-consistency.sh \
             scripts/package-macos-arm64.sh \
             scripts/package-linux-release.sh \
             scripts/ci-linux-release-smoke.sh \

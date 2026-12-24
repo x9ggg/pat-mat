@@ -1127,10 +1127,14 @@ fn handle_reattach_socket_connection(
 pub fn verify_bridge_socket_safe(path: &Path, expected_uid: u32) -> bool {
     #[cfg(unix)]
     {
+        use std::os::unix::fs::FileTypeExt;
         let Ok(meta) = fs::symlink_metadata(path) else {
             return false;
         };
-        if meta.file_type().is_symlink() || meta.uid() != expected_uid {
+        if meta.file_type().is_symlink()
+            || !meta.file_type().is_socket()
+            || meta.uid() != expected_uid
+        {
             return false;
         }
         let mode = meta.permissions().mode() & 0o777;

@@ -40,6 +40,340 @@ use crate::{
     controlled_host_error_summary, sanitize_host_error_code,
 };
 
+/// Read-only metadata/lifecycle event types subscribed on verified `herdr` sessions (P-A2.1).
+///
+/// STRICTLY excludes `pane.output_matched`, `pane.scroll_changed`, and any pane output body.
+pub const HERDR_DISCOVERY_SUBSCRIPTION_TYPES: &[&str] = &[
+    "pane.agent_detected",
+    "pane.agent_status_changed",
+    "pane.created",
+    "pane.updated",
+    "pane.exited",
+    "pane.closed",
+    "workspace.metadata_updated",
+];
+
+/// Session-wide metadata/lifecycle event subset compatible with `herdr 0.9.5`, where
+/// `Subscription::PaneAgentStatusChanged` requires a per-pane `pane_id`.
+pub const HERDR_SESSION_WIDE_SUBSCRIPTION_TYPES: &[&str] = &[
+    "pane.agent_detected",
+    "pane.created",
+    "pane.updated",
+    "pane.exited",
+    "pane.closed",
+    "workspace.metadata_updated",
+];
+
+/// Build one NDJSON `events.subscribe` request line for the `herdr` socket API.
+pub fn build_herdr_events_subscribe_request(
+    request_id: &str,
+    subscription_types: &[&str],
+) -> String {
+    let subs: Vec<Value> = subscription_types
+        .iter()
+        .map(|ty| serde_json::json!({ "type": ty }))
+        .collect();
+    let mut line = serde_json::json!({
+        "id": request_id,
+        "method": "events.subscribe",
+        "params": {
+            "subscriptions": subs,
+        },
+    })
+    .to_string();
+    line.push('\n');
+    line
+}
+
+/// Classification of the initial NDJSON response line returned by `herdr` `events.subscribe`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HerdrSubscribeAck {
+    /// Server confirmed subscription started (e.g. `{"id":"...","result":{"type":"subscription_started"}}`).
+    Started,
+    /// Server immediately streamed an event envelope without a separate ack line.
+    Event,
+    /// Server rejected the request shape with `invalid_request` (e.g. `herdr 0.9.5` requiring
+    /// `pane_id` for `pane.agent_status_changed`), eligible for the 6-type session-wide fallback.
+    ErrorInvalidRequest,
+    /// Server rejected or returned an unrecognized response.
+    ErrorOther,
+}
+
+pub fn classify_herdr_subscribe_ack(line: &[u8]) -> HerdrSubscribeAck {
+    let Ok(val) = serde_json::from_slice::<Value>(line) else {
+        return HerdrSubscribeAck::ErrorOther;
+    };
+    let Some(obj) = val.as_object() else {
+        return HerdrSubscribeAck::ErrorOther;
+    };
+    if let Some(err) = obj.get("error").filter(|v| !v.is_null()) {
+        let code = err.get("code").and_then(Value::as_str).unwrap_or("");
+        if code == "invalid_request" {
+            return HerdrSubscribeAck::ErrorInvalidRequest;
+        }
+        return HerdrSubscribeAck::ErrorOther;
+    }
+    if obj.get("result").is_some() {
+        return HerdrSubscribeAck::Started;
+    }
+    if obj.get("event").and_then(Value::as_str).is_some() {
+        return HerdrSubscribeAck::Event;
+    }
+    HerdrSubscribeAck::ErrorOther
+}
+
+/// Validate that a bounded NDJSON line from a `herdr` subscription is a structured event envelope
+/// without retaining or logging any event body.
+pub fn is_valid_herdr_event_line(line: &[u8]) -> bool {
+    let Ok(val) = serde_json::from_slice::<Value>(line) else {
+        return false;
+    };
+    val.as_object()
+        .and_then(|obj| obj.get("event"))
+        .and_then(Value::as_str)
+        .is_some()
+}
+
+/// Result of polling an active read-only `herdr` `events.subscribe` stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HerdrEventPoll {
+    /// One metadata/lifecycle event arrived (body discarded; wake discovery).
+    Event,
+    /// Poll timeout elapsed or malformed/oversized line safely ignored.
+    Idle,
+    /// Socket closed or errored; trigger one resync scan and reconnect/degrade.
+    Disconnected,
+}
+
+/// Read-only `herdr` `events.subscribe` Unix socket subscription stream (P-A2.1).
+///
+/// Uses non-blocking bounded line reads (`<= 64 KiB`), never subscribes to pane output content,
+/// never caches or logs event bodies, and degrades cleanly on non-Unix platforms or unsupported
+/// servers.
+pub struct HerdrEventSubscription {
+    #[cfg(unix)]
+    reader: crate::process::NonblockingLineReader<std::os::unix::net::UnixStream>,
+    #[cfg(unix)]
+    pending_initial_event: bool,
+}
+
+impl HerdrEventSubscription {
+    #[cfg(unix)]
+    fn try_handshake(
+        endpoint: &str,
+        request_id: &str,
+        subscription_types: &[&str],
+        handshake_timeout: Duration,
+        should_stop: &impl Fn() -> bool,
+    ) -> Result<Self, (HerdrSubscribeAck, PatmatError)> {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        use std::time::Instant;
+
+        use crate::process::{BoundedLineRead, NonblockingLineReader};
+
+        let mut stream = UnixStream::connect(endpoint).map_err(|e| {
+            (
+                HerdrSubscribeAck::ErrorOther,
+                PatmatError::new(
+                    ErrorCode::HostUnavailable,
+                    format!("failed to connect to herdr event socket: {e}"),
+                )
+                .with_stage("host")
+                .with_host("herdr"),
+            )
+        })?;
+        let write_timeout = handshake_timeout.min(Duration::from_secs(2));
+        let _ = stream.set_write_timeout(Some(write_timeout));
+        let payload = build_herdr_events_subscribe_request(request_id, subscription_types);
+        stream
+            .write_all(payload.as_bytes())
+            .and_then(|()| stream.flush())
+            .map_err(|e| {
+                (
+                    HerdrSubscribeAck::ErrorOther,
+                    PatmatError::new(
+                        ErrorCode::HostUnavailable,
+                        format!("failed to send herdr events.subscribe request: {e}"),
+                    )
+                    .with_stage("host")
+                    .with_host("herdr"),
+                )
+            })?;
+
+        let mut reader = NonblockingLineReader::new(stream).map_err(|e| {
+            (
+                HerdrSubscribeAck::ErrorOther,
+                PatmatError::new(
+                    ErrorCode::HostUnavailable,
+                    format!("failed to configure nonblocking herdr event stream: {e}"),
+                )
+                .with_stage("host")
+                .with_host("herdr"),
+            )
+        })?;
+
+        let deadline = Instant::now() + handshake_timeout;
+        loop {
+            if should_stop() {
+                return Err((
+                    HerdrSubscribeAck::ErrorOther,
+                    PatmatError::new(
+                        ErrorCode::DaemonStopping,
+                        "herdr event subscription handshake interrupted by shutdown",
+                    )
+                    .with_stage("host")
+                    .with_host("herdr"),
+                ));
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err((
+                    HerdrSubscribeAck::ErrorOther,
+                    PatmatError::new(
+                        ErrorCode::HostUnavailable,
+                        "herdr events.subscribe handshake timed out",
+                    )
+                    .with_stage("host")
+                    .with_host("herdr"),
+                ));
+            }
+            let slice = rem.min(Duration::from_millis(50));
+            match reader.read_line_interruptible(slice, should_stop) {
+                Ok(BoundedLineRead::Timeout) => continue,
+                Ok(BoundedLineRead::Line(bytes)) => match classify_herdr_subscribe_ack(&bytes) {
+                    HerdrSubscribeAck::Started => {
+                        return Ok(Self {
+                            reader,
+                            pending_initial_event: false,
+                        });
+                    }
+                    HerdrSubscribeAck::Event => {
+                        return Ok(Self {
+                            reader,
+                            pending_initial_event: true,
+                        });
+                    }
+                    ack @ (HerdrSubscribeAck::ErrorInvalidRequest
+                    | HerdrSubscribeAck::ErrorOther) => {
+                        return Err((
+                            ack,
+                            PatmatError::new(
+                                ErrorCode::HostUnsupported,
+                                "herdr server rejected events.subscribe request",
+                            )
+                            .with_stage("host")
+                            .with_host("herdr"),
+                        ));
+                    }
+                },
+                Ok(BoundedLineRead::OversizedDiscarded) | Ok(BoundedLineRead::Eof) | Err(_) => {
+                    return Err((
+                        HerdrSubscribeAck::ErrorOther,
+                        PatmatError::new(
+                            ErrorCode::HostUnsupported,
+                            "herdr events.subscribe stream closed during handshake",
+                        )
+                        .with_stage("host")
+                        .with_host("herdr"),
+                    ));
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn connect(
+        endpoint: &str,
+        handshake_timeout: Duration,
+        should_stop: impl Fn() -> bool,
+    ) -> HostResult<Self> {
+        if endpoint.is_empty() || endpoint == "default" {
+            return Err(PatmatError::new(
+                ErrorCode::HostUnavailable,
+                "herdr event subscription requires a verified session socket path",
+            )
+            .with_stage("host")
+            .with_host("herdr"));
+        }
+        match Self::try_handshake(
+            endpoint,
+            "patmat-discovery-1",
+            HERDR_DISCOVERY_SUBSCRIPTION_TYPES,
+            handshake_timeout,
+            &should_stop,
+        ) {
+            Ok(sub) => Ok(sub),
+            Err((HerdrSubscribeAck::ErrorInvalidRequest, _)) if !should_stop() => {
+                // `herdr 0.9.5` requires `pane_id` for `pane.agent_status_changed`; fall back
+                // cleanly to the 6 session-wide metadata/lifecycle event types.
+                Self::try_handshake(
+                    endpoint,
+                    "patmat-discovery-2",
+                    HERDR_SESSION_WIDE_SUBSCRIPTION_TYPES,
+                    handshake_timeout,
+                    &should_stop,
+                )
+                .map_err(|(_, err)| err)
+            }
+            Err((_, err)) => Err(err),
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub fn connect(
+        _endpoint: &str,
+        _handshake_timeout: Duration,
+        _should_stop: impl Fn() -> bool,
+    ) -> HostResult<Self> {
+        Err(PatmatError::new(
+            ErrorCode::HostUnsupported,
+            "herdr event subscriptions are only supported over Unix domain sockets",
+        )
+        .with_stage("host")
+        .with_host("herdr"))
+    }
+
+    #[cfg(unix)]
+    pub fn poll_next(
+        &mut self,
+        poll_timeout: Duration,
+        should_stop: impl Fn() -> bool,
+    ) -> HerdrEventPoll {
+        use crate::process::BoundedLineRead;
+
+        if self.pending_initial_event {
+            self.pending_initial_event = false;
+            return HerdrEventPoll::Event;
+        }
+        match self
+            .reader
+            .read_line_interruptible(poll_timeout, should_stop)
+        {
+            Ok(BoundedLineRead::Line(bytes)) => {
+                if is_valid_herdr_event_line(&bytes) {
+                    HerdrEventPoll::Event
+                } else {
+                    HerdrEventPoll::Idle
+                }
+            }
+            Ok(BoundedLineRead::OversizedDiscarded) | Ok(BoundedLineRead::Timeout) => {
+                HerdrEventPoll::Idle
+            }
+            Ok(BoundedLineRead::Eof) | Err(_) => HerdrEventPoll::Disconnected,
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub fn poll_next(
+        &mut self,
+        _poll_timeout: Duration,
+        _should_stop: impl Fn() -> bool,
+    ) -> HerdrEventPoll {
+        HerdrEventPoll::Disconnected
+    }
+}
+
 pub struct HerdrAdapter {
     exec_env: HostExecEnv,
     limiter: Arc<SubprocessLimiter>,
@@ -485,6 +819,32 @@ impl HostAdapter for HerdrAdapter {
             .with_stage("host")
             .with_host("herdr")
         })
+    }
+
+    fn pane_live_pids(&self, target: &HostAddress) -> HostResult<Option<Vec<i32>>> {
+        let val = self.call(
+            Some(&target.session),
+            &["pane", "process-info", "--pane", &target.pane_id],
+        )?;
+        let Some(info) = val.get("result").and_then(|r| r.get("process_info")) else {
+            return Ok(None);
+        };
+        let mut pids = Vec::new();
+        let mut push_pid = |cand: Option<i64>| {
+            if let Some(p) = cand.filter(|&v| v > 1 && v <= i64::from(i32::MAX)) {
+                let pid = p as i32;
+                if !pids.contains(&pid) {
+                    pids.push(pid);
+                }
+            }
+        };
+        push_pid(info.get("shell_pid").and_then(Value::as_i64));
+        if let Some(arr) = info.get("foreground_processes").and_then(Value::as_array) {
+            for proc_val in arr {
+                push_pid(proc_val.get("pid").and_then(Value::as_i64));
+            }
+        }
+        Ok((!pids.is_empty()).then_some(pids))
     }
 
     fn identify_caller(
@@ -1225,6 +1585,152 @@ impl HostAdapter for HerdrAdapter {
             .with_retry_safe(false)
             .normalized(),
         ))
+    }
+
+    fn send_dialog_text(
+        &self,
+        target: &VerifiedInstance,
+        text: &str,
+        max_bytes: usize,
+    ) -> HostResult<DialogKeySendOutcome> {
+        let validated = patmat_core::answer::normalize_restricted_prompt_text(text, max_bytes)?;
+        let bin = match self.bin() {
+            Ok(b) => b,
+            Err(e) => {
+                return Ok(DialogKeySendOutcome::Rejected(
+                    PatmatError::new(
+                        e.code,
+                        format!(
+                            "herdr rejected prompt-bounded dialog text delivery ({})",
+                            e.code.as_str()
+                        ),
+                    )
+                    .with_stage("answer_dialog")
+                    .with_host("herdr")
+                    .with_target(&target.pane_id)
+                    .with_retry_safe(false)
+                    .normalized(),
+                ));
+            }
+        };
+        let mut extra: Vec<(&str, &str)> = Vec::new();
+        if !target.session.endpoint.is_empty() {
+            extra.push(("HERDR_SOCKET_PATH", &target.session.endpoint));
+        }
+        let argv = ["pane", "send-text", "--", &target.pane_id, &validated];
+        let out = match run_host_command_checked(
+            bin,
+            &argv,
+            &self.exec_env,
+            &extra,
+            None,
+            INSPECT_TIMEOUT,
+            &self.limiter,
+        ) {
+            Ok(o) => o,
+            Err(cmd_err) if !cmd_err.dispatched => {
+                return Ok(DialogKeySendOutcome::Rejected(
+                    PatmatError::new(
+                        cmd_err.err.code,
+                        format!(
+                            "herdr rejected prompt-bounded dialog text delivery ({})",
+                            cmd_err.err.code.as_str()
+                        ),
+                    )
+                    .with_stage("answer_dialog")
+                    .with_host("herdr")
+                    .with_target(&target.pane_id)
+                    .with_retry_safe(false)
+                    .normalized(),
+                ));
+            }
+            Err(_) => {
+                return Ok(DialogKeySendOutcome::Unknown(
+                    PatmatError::new(
+                        ErrorCode::OperationUnknown,
+                        "herdr prompt-bounded dialog text delivery timed out or lost transport; inspect target before retrying.",
+                    )
+                    .with_stage("answer_dialog")
+                    .with_host("herdr")
+                    .with_target(&target.pane_id)
+                    .with_retry_safe(false)
+                    .normalized(),
+                ));
+            }
+        };
+
+        if out.status != Some(0) {
+            let (host_code, err) = classify_herdr_error_with_code(&out.stderr);
+            if let Some(ref code) = host_code {
+                let lc = code.to_ascii_lowercase();
+                if !matches!(lc.as_str(), "timeout" | "unavailable" | "host_unavailable") {
+                    return Ok(DialogKeySendOutcome::Rejected(
+                        PatmatError::new(
+                            err.code,
+                            format!(
+                                "herdr rejected prompt-bounded dialog text delivery ({})",
+                                err.code.as_str()
+                            ),
+                        )
+                        .with_stage("answer_dialog")
+                        .with_host("herdr")
+                        .with_target(&target.pane_id)
+                        .with_retry_safe(false)
+                        .normalized(),
+                    ));
+                }
+            }
+            return Ok(DialogKeySendOutcome::Unknown(
+                PatmatError::new(
+                    ErrorCode::OperationUnknown,
+                    "herdr prompt-bounded dialog text delivery returned an uncertain error; inspect target before retrying.",
+                )
+                .with_stage("answer_dialog")
+                .with_host("herdr")
+                .with_target(&target.pane_id)
+                .with_retry_safe(false)
+                .normalized(),
+            ));
+        }
+
+        let trimmed = out.stdout.trim();
+        if !trimmed.is_empty() {
+            match serde_json::from_str::<Value>(trimmed) {
+                Ok(v) if v.get("error").is_none() => {}
+                _ => {
+                    return Ok(DialogKeySendOutcome::Unknown(
+                        PatmatError::new(
+                            ErrorCode::OperationUnknown,
+                            "herdr pane send-text exited 0 without a valid receipt; inspect target before retrying.",
+                        )
+                        .with_stage("answer_dialog")
+                        .with_host("herdr")
+                        .with_target(&target.pane_id)
+                        .with_retry_safe(false)
+                        .normalized(),
+                    ));
+                }
+            }
+        }
+
+        // Text has been dispatched into the pane; submit with Enter. Because text is already in
+        // flight, ANY failure on Enter MUST degrade to `Unknown` (retry_safe=false), never `Rejected`.
+        match self.send_dialog_keys(target, &["enter".to_string()])? {
+            DialogKeySendOutcome::Sent => Ok(DialogKeySendOutcome::Sent),
+            DialogKeySendOutcome::Rejected(_) | DialogKeySendOutcome::Unknown(_) => {
+                Ok(DialogKeySendOutcome::Unknown(
+                    PatmatError::new(
+                        ErrorCode::OperationUnknown,
+                        "herdr dialog text was sent, but Enter submission could not be confirmed; inspect target before retrying.",
+                    )
+                    .with_stage("answer_dialog")
+                    .with_host("herdr")
+                    .with_target(&target.pane_id)
+                    .with_retry_safe(false)
+                    .normalized(),
+                ))
+            }
+        }
     }
 
     fn interrupt_turn(&self, target: &VerifiedInstance) -> HostResult<InterruptEvidence> {
@@ -4446,5 +4952,246 @@ esac
             adapter.private_relay_policy(&allow_sock),
             HostRelayPolicy::ExplicitlyPermitted
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p_c3_herdr_pane_live_pids_returns_none_on_empty_or_invalid_pids() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock_herdr = dir.path().join("herdr");
+        let resp_file = dir.path().join("resp.json");
+        let script = format!("#!/bin/sh\ncat '{}'\n", resp_file.display());
+        std::fs::write(&mock_herdr, script).unwrap();
+        std::fs::set_permissions(&mock_herdr, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HostExecEnv {
+            path: format!("{}:/usr/bin:/bin", dir.path().display()),
+            home: Some(dir.path().to_string_lossy().into_owned()),
+            mock_state: None,
+            herdr_bin: Some(mock_herdr),
+            hc_bin: None,
+        };
+        let adapter = HerdrAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), false);
+        let target = HostAddress {
+            session: WorkspaceSession {
+                host: HostKind::Herdr,
+                session_name: "alpha".into(),
+                endpoint: "/tmp/herdr-alpha.sock".into(),
+                host_generation: "gen1".into(),
+            },
+            pane_id: "w1:p2".into(),
+        };
+
+        for (label, payload) in [
+            ("empty process_info", r#"{"result":{"process_info":{}}}"#),
+            (
+                "empty foreground_processes",
+                r#"{"result":{"process_info":{"pane_id":"w1:p2","foreground_processes":[]}}}"#,
+            ),
+            (
+                "invalid pids only (0, 1, negative, > i32::MAX)",
+                r#"{"result":{"process_info":{"shell_pid":0,"foreground_process_group_id":1,"foreground_processes":[{"pid":-5},{"pid":2147483648}]}}}"#,
+            ),
+            (
+                "pgid only (foreground_process_group_id must not be treated as live pid)",
+                r#"{"result":{"process_info":{"pane_id":"w1:p2","foreground_process_group_id":5555}}}"#,
+            ),
+        ] {
+            std::fs::write(&resp_file, payload).unwrap();
+            let got = adapter.pane_live_pids(&target).unwrap();
+            assert_eq!(
+                got, None,
+                "herdr pane_live_pids must return Ok(None) for {label}, got {got:?}"
+            );
+        }
+
+        std::fs::write(
+            &resp_file,
+            r#"{"result":{"process_info":{"shell_pid":4242,"foreground_process_group_id":1,"foreground_processes":[{"pid":4242},{"pid":4243},{"pid":-1}]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            adapter.pane_live_pids(&target).unwrap(),
+            Some(vec![4242, 4243])
+        );
+    }
+
+    #[test]
+    fn p_a2_herdr_subscribe_request_excludes_output_and_classifies_acks() {
+        for types in [
+            HERDR_DISCOVERY_SUBSCRIPTION_TYPES,
+            HERDR_SESSION_WIDE_SUBSCRIPTION_TYPES,
+        ] {
+            for &ty in types {
+                assert!(
+                    !ty.contains("output") && !ty.contains("scroll"),
+                    "herdr subscription must never include pane output or scroll events: {ty}"
+                );
+            }
+            let raw = build_herdr_events_subscribe_request("req-1", types);
+            assert!(raw.ends_with('\n'));
+            let v: Value = serde_json::from_str(raw.trim()).unwrap();
+            assert_eq!(v["id"], "req-1");
+            assert_eq!(v["method"], "events.subscribe");
+            let subs = v["params"]["subscriptions"].as_array().unwrap();
+            assert_eq!(subs.len(), types.len());
+        }
+
+        assert_eq!(
+            classify_herdr_subscribe_ack(
+                br#"{"id":"req-1","result":{"type":"subscription_started"}}"#
+            ),
+            HerdrSubscribeAck::Started
+        );
+        assert_eq!(
+            classify_herdr_subscribe_ack(
+                br#"{"id":"req-1","result":{"type":"subscription_started"},"error":null}"#
+            ),
+            HerdrSubscribeAck::Started
+        );
+        assert_eq!(
+            classify_herdr_subscribe_ack(
+                br#"{"id":"req-1","error":{"code":"invalid_request","message":"missing pane_id"}}"#
+            ),
+            HerdrSubscribeAck::ErrorInvalidRequest
+        );
+        assert_eq!(
+            classify_herdr_subscribe_ack(
+                br#"{"id":"req-1","error":{"code":"unsupported_method","message":"nope"}}"#
+            ),
+            HerdrSubscribeAck::ErrorOther
+        );
+        assert_eq!(
+            classify_herdr_subscribe_ack(br#"{"event":"pane_created","data":{}}"#),
+            HerdrSubscribeAck::Event
+        );
+        assert!(is_valid_herdr_event_line(
+            br#"{"event":"pane_agent_detected","data":{"pane_id":"w1:p1"}}"#
+        ));
+        assert!(!is_valid_herdr_event_line(b"not-json"));
+        assert!(!is_valid_herdr_event_line(br#"{"ok":true}"#));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p_a2_herdr_event_subscription_connects_falls_back_handles_oversized_and_stops() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let sock_dir = tempfile::Builder::new()
+            .prefix("pmherdrsub-")
+            .tempdir_in(if cfg!(target_os = "macos") {
+                std::path::PathBuf::from("/private/tmp")
+            } else {
+                std::path::PathBuf::from("/tmp")
+            })
+            .unwrap();
+        let sock_path = sock_dir.path().join("herdr.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        // Mock server: rejects first 7-type subscribe with `invalid_request` (simulating herdr 0.9.5),
+        // accepts 6-type fallback with `subscription_started`, sends bad JSON + >64KiB line + valid event,
+        // then holds socket open silently until client drops.
+        let server_done = Arc::new(AtomicBool::new(false));
+        let server_done_bg = Arc::clone(&server_done);
+        let server = thread::spawn(move || {
+            // Connection 1: 7-type request -> reject with invalid_request.
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut r1 = BufReader::new(s1.try_clone().unwrap());
+            let mut line1 = String::new();
+            r1.read_line(&mut line1).unwrap();
+            let v1: Value = serde_json::from_str(&line1).unwrap();
+            assert_eq!(v1["method"], "events.subscribe");
+            let subs1 = v1["params"]["subscriptions"].as_array().unwrap();
+            assert_eq!(subs1.len(), HERDR_DISCOVERY_SUBSCRIPTION_TYPES.len());
+            s1.write_all(
+                br#"{"id":"patmat-discovery-1","error":{"code":"invalid_request","message":"missing pane_id"}}"#,
+            )
+            .unwrap();
+            s1.write_all(b"\n").unwrap();
+            drop(s1);
+
+            // Connection 2: 6-type fallback -> accept and stream test frames.
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut r2 = BufReader::new(s2.try_clone().unwrap());
+            let mut line2 = String::new();
+            r2.read_line(&mut line2).unwrap();
+            let v2: Value = serde_json::from_str(&line2).unwrap();
+            assert_eq!(v2["method"], "events.subscribe");
+            let subs2 = v2["params"]["subscriptions"].as_array().unwrap();
+            assert_eq!(subs2.len(), HERDR_SESSION_WIDE_SUBSCRIPTION_TYPES.len());
+            s2.write_all(
+                br#"{"id":"patmat-discovery-2","result":{"type":"subscription_started"}}"#,
+            )
+            .unwrap();
+            s2.write_all(b"\n").unwrap();
+            // Bad JSON line + oversized >64KiB line + valid event line.
+            s2.write_all(b"not-valid-json\n").unwrap();
+            let big = format!(
+                "{{\"event\":\"pane_updated\",\"pad\":\"{}\"}}\n",
+                "x".repeat(crate::process::MAX_HOST_EVENT_LINE_BYTES + 4096)
+            );
+            s2.write_all(big.as_bytes()).unwrap();
+            s2.write_all(br#"{"event":"pane_agent_detected","data":{"pane_id":"w1:p2"}}"#)
+                .unwrap();
+            s2.write_all(b"\n").unwrap();
+            s2.flush().unwrap();
+
+            // Keep open briefly until client checks silent interruption, then close for disconnect test.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !server_done_bg.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            drop(s2);
+        });
+
+        let mut sub = HerdrEventSubscription::connect(
+            sock_path.to_str().unwrap(),
+            Duration::from_secs(2),
+            || false,
+        )
+        .expect("connect must fall back cleanly to 6 session-wide types");
+
+        // Poll until the valid event arrives after skipping bad JSON and oversized line.
+        let mut got_event = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            match sub.poll_next(Duration::from_millis(50), || false) {
+                HerdrEventPoll::Event => {
+                    got_event = true;
+                    break;
+                }
+                HerdrEventPoll::Idle => continue,
+                HerdrEventPoll::Disconnected => panic!("unexpected early disconnect"),
+            }
+        }
+        assert!(
+            got_event,
+            "must deliver valid event after bad JSON and >64KiB line"
+        );
+
+        // Silent socket must interrupt immediately when stop flips true.
+        let t0 = std::time::Instant::now();
+        assert_eq!(
+            sub.poll_next(Duration::from_secs(10), || true),
+            HerdrEventPoll::Idle
+        );
+        assert!(t0.elapsed() < Duration::from_millis(200));
+
+        // Closing server socket reports Disconnected cleanly.
+        server_done.store(true, Ordering::SeqCst);
+        let mut saw_disconnect = false;
+        let disc_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < disc_deadline {
+            if sub.poll_next(Duration::from_millis(50), || false) == HerdrEventPoll::Disconnected {
+                saw_disconnect = true;
+                break;
+            }
+        }
+        assert!(saw_disconnect);
+        server.join().unwrap();
     }
 }

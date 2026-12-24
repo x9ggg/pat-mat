@@ -709,7 +709,7 @@ pub fn handle_tell(
                     render_env,
                 )
             } else {
-                store.admit_notice_with_slot(
+                store.admit_notice_with_slot_and_raw_body(
                     op_id,
                     &caller_inst.instance_id,
                     &canonical_args,
@@ -719,6 +719,7 @@ pub fn handle_tell(
                     admit_now,
                     &queue_meta,
                     slot_policy,
+                    Some(&normalized_body),
                     || Ok(random_16()),
                     render_env,
                 )
@@ -726,7 +727,7 @@ pub fn handle_tell(
         }
         #[cfg(not(feature = "test-support"))]
         {
-            store.admit_notice_with_slot(
+            store.admit_notice_with_slot_and_raw_body(
                 op_id,
                 &caller_inst.instance_id,
                 &canonical_args,
@@ -736,6 +737,7 @@ pub fn handle_tell(
                 admit_now,
                 &queue_meta,
                 slot_policy,
+                Some(&normalized_body),
                 || Ok(random_16()),
                 render_env,
             )

@@ -688,7 +688,11 @@ pub fn persisted_to_request_record(p: &PersistedAskRecord) -> RequestRecord {
     let answer = if p.reply.is_some()
         || matches!(
             auto_kind,
-            Some(AutoResultKind::FinalAnswer | AutoResultKind::Clarification)
+            Some(
+                AutoResultKind::FinalAnswer
+                    | AutoResultKind::Clarification
+                    | AutoResultKind::Refused
+            )
         ) {
         AnswerState::Answered.as_str().to_string()
     } else {
@@ -934,5 +938,126 @@ pub fn queue_item_to_request_record(
         delivery_resolution: None,
         batch,
         retry_of_id: item.retry_of_message_id.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use patmat_core::envelope::SubjectSource;
+    use patmat_core::evidence::ManagedTurnState;
+    use patmat_core::identity::HostKind;
+    use patmat_core::results::{ResultMode, ResultSource, TaskKind};
+    use patmat_store::TaskResultMetaRecord;
+
+    fn sample_persisted_auto_result(
+        kind: AutoResultKind,
+        body: Option<&str>,
+    ) -> PersistedAskRecord {
+        PersistedAskRecord {
+            id: "web-0123456789abcdef0123456789abcdef".into(),
+            operation_id: "op_0123456789abcdef0123456789abcdef".into(),
+            from_type: "agent".into(),
+            from_id: "i_parent".into(),
+            from_connection_id: None,
+            from_conversation_id: None,
+            from_address: "web@w1:p1".into(),
+            from_session_id: Some("ws_1".into()),
+            from_pane_id: Some("w1:p1".into()),
+            to_instance_id: "i_child".into(),
+            to_host: HostKind::Herdr,
+            to_session_id: "ws_1".into(),
+            to_pane_id: "w1:p2".into(),
+            to_address: "refuser@w1:p2".into(),
+            subject: "Deploy prod".into(),
+            subject_source: SubjectSource::Explicit,
+            body: "Deploy prod".into(),
+            created_at: 1000,
+            expires_at: 2000,
+            delivery: "delivered".into(),
+            delivery_host_code: None,
+            execution: "turn_ended".into(),
+            acceptance: "unverified".into(),
+            reply: None,
+            notification_state: Some("pending".into()),
+            notification_error: None,
+            turn: Some(1),
+            turn_state: Some(ManagedTurnState::Closed),
+            terminal_outcome: None,
+            queue_state: None,
+            defer_reason: None,
+            last_attempt_at: None,
+            target_paused_reason: None,
+            replaced_by: None,
+            cancel_reason: None,
+            task_meta: Some(TaskResultMetaRecord {
+                ask_id: "web-0123456789abcdef0123456789abcdef".into(),
+                task_kind: TaskKind::ParentChildAsk,
+                result_mode: ResultMode::AutoResult,
+                parent_instance_id: Some("i_parent".into()),
+                target_cwd: Some("/tmp".into()),
+                target_kind: Some("claude".into()),
+                target_name: Some("refuser".into()),
+                codex_session_id: Some("sess-ref".into()),
+                input_marker: Some("[pat&mat ask web-0123456789abcdef0123456789abcdef]".into()),
+                transcript_path: None,
+                transcript_baseline_offset: Some(0),
+                result_source: ResultSource::AutoTranscript,
+                result_availability: kind.availability(),
+                auto_result_kind: Some(kind),
+                auto_result_body: body.map(str::to_string),
+                auto_result_evidence_json: Some(r#"{"source":"claude_project_jsonl"}"#.into()),
+                auto_result_saved_at: Some(1500),
+                discrepancy_detected: false,
+                discrepancy_notified_at: None,
+                completed_at: Some(1500),
+                initiator_pulled_at: None,
+                notification_suppressed_at: None,
+                updated_at: 1500,
+            }),
+            result_revisions: Vec::new(),
+            last_reply_reconcile: None,
+            delivery_resolution: None,
+            batch: None,
+            retry_of_id: None,
+        }
+    }
+
+    #[test]
+    fn persisted_to_request_record_marks_auto_result_refused_as_answered() {
+        let refused = sample_persisted_auto_result(
+            AutoResultKind::Refused,
+            Some("Cannot comply with destructive request."),
+        );
+        let rec = persisted_to_request_record(&refused);
+        assert_eq!(rec.answer, "answered");
+        assert_eq!(rec.result_status.as_deref(), Some("refused"));
+        assert_eq!(rec.result_availability.as_deref(), Some("refused"));
+        assert_eq!(
+            rec.auto_result.as_ref().map(|a| a.kind.as_str()),
+            Some("refused")
+        );
+        assert_eq!(
+            rec.auto_result.as_ref().and_then(|a| a.body.as_deref()),
+            Some("Cannot comply with destructive request.")
+        );
+
+        // Non-answer auto-result kinds remain `answer = "pending"`.
+        for non_answer in [
+            AutoResultKind::NoOutput,
+            AutoResultKind::Failed,
+            AutoResultKind::Interrupted,
+        ] {
+            let p = sample_persisted_auto_result(non_answer, Some("diag"));
+            let r = persisted_to_request_record(&p);
+            assert_eq!(
+                r.answer, "pending",
+                "{non_answer:?} must keep answer=pending"
+            );
+            assert_eq!(
+                r.result_availability.as_deref(),
+                Some(non_answer.availability().as_str())
+            );
+        }
     }
 }

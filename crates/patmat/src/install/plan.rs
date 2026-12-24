@@ -265,6 +265,12 @@ pub struct InstallEnv {
     pub herdr_app_cli: bool,
 }
 
+pub(crate) fn normalize_pinned_ref(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 /// Resolve the effective user home directory from process environment variables.
 /// On Windows, `USERPROFILE` takes precedence over `HOME` so isolated profiles and CI runs never
 /// inherit an unrelated Git Bash/MSYS `HOME`.
@@ -406,7 +412,7 @@ impl InstallEnv {
 
         let resolved_paths = resolve_install_paths_from_process(&home)?;
 
-        let pinned_ref = std::env::var("PATMAT_REF").ok().filter(|s| !s.is_empty());
+        let pinned_ref = normalize_pinned_ref(std::env::var("PATMAT_REF").ok().as_deref());
 
         let has_herdr = find_on_path(&path_env, "herdr").is_some();
         let has_hc = find_on_path(&path_env, "hc").is_some();
@@ -1490,7 +1496,7 @@ pub fn plan_install_with_options(
         shim_path: env.shim_path.to_string_lossy().into_owned(),
         git_commit: git.commit.clone(),
         git_ref: git.branch_or_ref.clone(),
-        pinned_ref: env.pinned_ref.clone(),
+        pinned_ref: normalize_pinned_ref(env.pinned_ref.as_deref()),
         manifest_path: manifest_path.to_string_lossy().into_owned(),
         backup_root: backup_root.to_string_lossy().into_owned(),
         items: Vec::new(),
@@ -3214,7 +3220,7 @@ pub fn plan_install_with_options(
             check: "live_daemon_status".to_string(),
             reason: "skipped live daemon IPC version check in --dry-run to avoid waking or contacting the daemon".to_string(),
         });
-        if let Some(ref pref) = env.pinned_ref {
+        if let Some(ref pref) = plan.pinned_ref {
             if resolve_git_ref_readonly(&env.repo_root, pref).is_none() {
                 plan.incomplete_checks.push(IncompleteCheck {
                     check: "patmat_ref_remote_resolution".to_string(),
@@ -3278,7 +3284,7 @@ fn new_uninstall_operation_plan(
         shim_path: env.shim_path.to_string_lossy().into_owned(),
         git_commit: git.commit.clone(),
         git_ref: git.branch_or_ref.clone(),
-        pinned_ref: env.pinned_ref.clone(),
+        pinned_ref: normalize_pinned_ref(env.pinned_ref.as_deref()),
         manifest_path: manifest_path.to_string_lossy().into_owned(),
         backup_root: backup_root.to_string_lossy().into_owned(),
         items: Vec::new(),
@@ -3404,18 +3410,41 @@ where
             Err(reason) => (None, Some(reason)),
         };
 
-    let (work, inventory_incomplete_reason) =
+    let state_dir_meta = fs::symlink_metadata(&env.patmat_state_dir).ok();
+    let state_dir_unsafe_reparse = state_dir_meta.as_ref().is_some_and(is_reparse_point_meta);
+    let state_dir_regular = state_dir_meta
+        .as_ref()
+        .is_some_and(|m| !is_reparse_point_meta(m) && m.file_type().is_dir());
+    let db_path = env.patmat_state_dir.join("state.sqlite3");
+    let db_meta = if state_dir_regular {
+        fs::symlink_metadata(&db_path).ok()
+    } else {
+        None
+    };
+    let db_unsafe_reparse = db_meta.as_ref().is_some_and(is_reparse_point_meta);
+    let db_regular = state_dir_regular
+        && db_meta
+            .as_ref()
+            .is_some_and(|m| !is_reparse_point_meta(m) && m.file_type().is_file());
+
+    let (work, mut inventory_incomplete_reason) =
         work_provider.inspect_active_work_with_completeness(env);
+    if inventory_incomplete_reason.is_none() {
+        if cfg!(windows) && state_dir_unsafe_reparse {
+            inventory_incomplete_reason = Some(format!(
+                "state directory {} is a symlink or Windows reparse point/junction; active work inventory cannot be verified",
+                env.patmat_state_dir.display()
+            ));
+        } else if db_unsafe_reparse {
+            inventory_incomplete_reason = Some(format!(
+                "state database {} is a symlink or Windows reparse point; active work inventory cannot be verified",
+                db_path.display()
+            ));
+        }
+    }
     let pause_by_default = (work.has_blocking_work() || inventory_incomplete_reason.is_some())
         && !opts.continue_with_active_work;
     let pause_enforced = opts.enforce_active_work_pause && pause_by_default;
-    let state_dir_regular = fs::symlink_metadata(&env.patmat_state_dir)
-        .map(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
-        .unwrap_or(false);
-    let db_regular = state_dir_regular
-        && fs::symlink_metadata(env.patmat_state_dir.join("state.sqlite3"))
-            .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
-            .unwrap_or(false);
     let platform = TargetPlatform::current().unwrap_or(TargetPlatform::MacosArm64);
     let svc_mgr = GenericServiceManager::current();
     let unit_path = svc_mgr.unit_path(&env.home, isolated_service_dir_override(env).as_deref());
@@ -6991,7 +7020,7 @@ fn detect_global_conflicts(
     }
 
     // 3. PATMAT_REF vs checkout HEAD mismatch (read-only)
-    if let Some(ref pref) = env.pinned_ref {
+    if let Some(ref pref) = plan.pinned_ref {
         if let Some(resolved) = resolve_git_ref_readonly(&env.repo_root, pref) {
             if git.commit.as_deref() != Some(resolved.as_str()) {
                 plan.conflicts.push(ConflictItem {

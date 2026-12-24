@@ -4,8 +4,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use patmat::desktop::{
@@ -72,7 +71,7 @@ use crate::daemon::handlers::who::collect_preserved_live_panes;
 use crate::daemon::queue::{
     DispatchOutcome, defer_unreachable_after_enqueue, try_dispatch_item_now,
 };
-use crate::daemon::state::{DaemonState, PromptOwner};
+use crate::daemon::state::{DaemonState, DiscoveryWake, PromptOwner};
 use crate::manage::{
     AUTH_TIMEOUT_SECS, CliProcessBinding, PreparedCredentialFile, PreparedCredentialRemoval,
     VerifiedDesktopOrigin, build_registration_guidance, generate_desktop_credential,
@@ -93,30 +92,6 @@ pub const CLI_SESSION_IDLE_TIMEOUT_MS: i64 = 15 * 60 * 1000;
 /// Maximum exited instances included per session in `list_agents.sessions[*].exited_agents`.
 const MAX_EXITED_AGENTS_PER_SESSION: usize = 50;
 
-pub(super) struct MutationGuard<'a>(&'a DaemonState);
-impl<'a> MutationGuard<'a> {
-    /// Race-free Dekker/SeqCst admission guard (MF-16, Q7): increment `active_mutations` BEFORE
-    /// reading `state.is_stopping()` so shutdown drain (`stopping.store(true, SeqCst)` then
-    /// `active_mutations.load(SeqCst)`) can never miss an in-flight mutation.
-    pub(super) fn enter(state: &'a DaemonState) -> Result<Self, PatmatError> {
-        state.active_mutations.fetch_add(1, Ordering::SeqCst);
-        if state.is_stopping() {
-            state.active_mutations.fetch_sub(1, Ordering::SeqCst);
-            return Err(PatmatError::new(
-                ErrorCode::DaemonStopping,
-                "patmat daemon is shutting down; retry after restart",
-            )
-            .with_stage("daemon"));
-        }
-        Ok(MutationGuard(state))
-    }
-}
-impl Drop for MutationGuard<'_> {
-    fn drop(&mut self) {
-        self.0.active_mutations.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
 struct CliGrant {
     ipc_conn_id: u64,
     principal_id: String,
@@ -133,14 +108,11 @@ struct CliGrant {
     wait_consumed: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct BoundHostMainAgent {
-    #[allow(dead_code)]
     host: HostKind,
-    #[allow(dead_code)]
     session_id: String,
     instance_id: String,
-    #[allow(dead_code)]
     pane_id: String,
     incarnation_kind: String,
     incarnation_value: String,
@@ -196,6 +168,15 @@ pub struct ManagementRuntime {
     desktop_ipc_conns: Mutex<HashMap<u64, String>>,
     /// Per-`client_id` locks serializing `manage pair`, `manage upgrade`, and `manage revoke` (F7).
     client_mutation_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+}
+
+struct CliSessionValidation<'a> {
+    session_id: &'a str,
+    caller_binding: &'a CliProcessBinding,
+    current_bound_host: Option<&'a BoundHostMainAgent>,
+    expected_uid: u32,
+    now_ms: i64,
+    passive: bool,
 }
 
 impl ManagementRuntime {
@@ -274,6 +255,7 @@ impl ManagementRuntime {
     fn inspect_cli_session(
         &self,
         binding: &CliProcessBinding,
+        current_bound_host: Option<&BoundHostMainAgent>,
         expected_uid: u32,
         now_ms: i64,
         verify_host_live: impl Fn(&BoundHostMainAgent) -> bool,
@@ -290,18 +272,26 @@ impl ManagementRuntime {
             .find(|(_, s)| Self::bindings_match_kernel(&s.binding, binding))
             .map(|(id, _)| id.clone());
         if let Some(sid) = matching_id {
-            let host_still_ok = sessions
-                .get(&sid)
-                .and_then(|s| s.bound_host.as_ref())
-                .is_none_or(&verify_host_live);
-            if !host_still_ok {
+            let (host_matches, host_still_ok) = match sessions.get(&sid) {
+                Some(s) => (
+                    s.bound_host.as_ref() == current_bound_host,
+                    s.bound_host.as_ref().is_none_or(&verify_host_live),
+                ),
+                None => (false, false),
+            };
+            if !host_matches || !host_still_ok {
                 if let Some(removed) = sessions.remove(&sid) {
+                    let reason = if !host_still_ok {
+                        "instance_exited"
+                    } else {
+                        "binding_mismatch"
+                    };
                     reasons.insert(
                         (
                             removed.binding.bound_pid,
                             removed.binding.bound_start_time_us,
                         ),
-                        "instance_exited".to_string(),
+                        reason.to_string(),
                     );
                 }
             } else if let Some(sess) = sessions.get(&sid) {
@@ -374,13 +364,17 @@ impl ManagementRuntime {
     /// `passive == false` (background polling NEVER renews idle expiration).
     fn validate_cli_session(
         &self,
-        session_id: &str,
-        caller_binding: &CliProcessBinding,
-        expected_uid: u32,
-        now_ms: i64,
-        passive: bool,
+        req: CliSessionValidation<'_>,
         verify_host_live: impl Fn(&BoundHostMainAgent) -> bool,
     ) -> Result<(String, String, String), PatmatError> {
+        let CliSessionValidation {
+            session_id,
+            caller_binding,
+            current_bound_host,
+            expected_uid,
+            now_ms,
+            passive,
+        } = req;
         let mut sessions = self.cli_sessions.lock().unwrap_or_else(|e| e.into_inner());
         let mut reasons = self
             .cli_session_reasons
@@ -406,6 +400,17 @@ impl ManagementRuntime {
             return Err(PatmatError::new(
                 ErrorCode::AuthDenied,
                 "CLI management session is bound to a different CLI instance and cannot be inherited by child processes, copied environments, or reopened terminals",
+            )
+            .with_stage("auth"));
+        }
+
+        if sess.bound_host.as_ref() != current_bound_host {
+            let key = (sess.binding.bound_pid, sess.binding.bound_start_time_us);
+            sessions.remove(session_id);
+            reasons.insert(key, "binding_mismatch".to_string());
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                "CLI management session host instance binding no longer matches current verified host binding; authenticate again",
             )
             .with_stage("auth"));
         }
@@ -749,71 +754,251 @@ fn extract_hc_terminal_live_pids(raw: &Value) -> Vec<i32> {
     pids
 }
 
-fn pane_is_active_subagent_in_store(
-    store: &patmat_store::Store,
-    host: HostKind,
-    session_id_hint: Option<&str>,
-    pane_id: &str,
-) -> bool {
-    if store
-        .find_unreleased_subagent_reservation_for_caller(None, session_id_hint, pane_id)
-        .ok()
-        .flatten()
-        .is_some()
-    {
-        return true;
+#[derive(Default, Debug)]
+struct SubagentProbeEvidence {
+    herdr_unverified: bool,
+    hc_unverified: bool,
+    unresolved_reservation: bool,
+}
+
+impl SubagentProbeEvidence {
+    fn any_unverified(&self) -> bool {
+        self.herdr_unverified || self.hc_unverified || self.unresolved_reservation
     }
-    if let Some(sid) = session_id_hint {
-        if let Ok(Some(inst)) = store.get_live_instance_on_pane(sid, pane_id) {
-            if store
-                .get_spawn_relation_any(&inst.instance_id)
-                .ok()
-                .flatten()
-                .is_some()
-                || store
-                    .has_unreleased_subagent_reservation_for_instance(&inst.instance_id)
-                    .unwrap_or(false)
-            {
-                return true;
+}
+
+#[derive(Default)]
+struct SubagentStoreSnapshot {
+    herdr_subagent_addrs: Vec<HostAddress>,
+    hc_subagent_addrs: Vec<HostAddress>,
+    child_instance_ids: HashSet<String>,
+    reservation_ids: HashSet<String>,
+    evidence: SubagentProbeEvidence,
+}
+
+fn push_unique_host_addr(list: &mut Vec<HostAddress>, addr: HostAddress) {
+    if !list.iter().any(|a| {
+        a.pane_id == addr.pane_id
+            && a.session.host == addr.session.host
+            && a.session.endpoint == addr.session.endpoint
+            && a.session.host_generation == addr.session.host_generation
+    }) {
+        list.push(addr);
+    }
+}
+
+fn collect_subagent_store_snapshot(
+    store: &patmat_store::Store,
+    peer: PeerCreds,
+    binding: &CliProcessBinding,
+) -> Result<SubagentStoreSnapshot, PatmatError> {
+    let mut snap = SubagentStoreSnapshot::default();
+    let sessions = store
+        .list_workspace_sessions()
+        .map_err(|e| e.with_stage("auth"))?;
+    for sess in sessions {
+        let ws = WorkspaceSession {
+            host: sess.host,
+            session_name: sess.session_name.clone(),
+            endpoint: sess.endpoint.clone(),
+            host_generation: sess.host_generation.clone(),
+        };
+        let rels = store
+            .list_active_spawn_relations_in_session(&sess.session_id)
+            .map_err(|e| e.with_stage("auth"))?;
+        for (_rel, child_inst) in rels {
+            snap.child_instance_ids
+                .insert(child_inst.instance_id.clone());
+            let reliable_pid = extract_pid_from_incarnation(
+                &child_inst.incarnation_kind,
+                &child_inst.incarnation_value,
+            );
+            if let Some(sub_pid) = reliable_pid {
+                if matches_caller_ancestry(peer, binding, sub_pid) {
+                    return Err(subagent_cli_session_err(Some(sess.host)));
+                }
+            }
+            if child_inst.pane_id.trim().is_empty() {
+                if reliable_pid.is_none() {
+                    snap.evidence.unresolved_reservation = true;
+                    match sess.host {
+                        HostKind::Herdr => snap.evidence.herdr_unverified = true,
+                        HostKind::Hc => snap.evidence.hc_unverified = true,
+                    }
+                }
+                continue;
+            }
+            let addr = HostAddress {
+                session: ws.clone(),
+                pane_id: child_inst.pane_id,
+            };
+            match sess.host {
+                HostKind::Herdr => push_unique_host_addr(&mut snap.herdr_subagent_addrs, addr),
+                HostKind::Hc => push_unique_host_addr(&mut snap.hc_subagent_addrs, addr),
             }
         }
-        return false;
     }
-    if let Ok(sessions) = store.list_workspace_sessions() {
-        for sess in sessions.into_iter().filter(|s| s.host == host) {
-            if store
-                .find_unreleased_subagent_reservation_for_caller(
-                    None,
-                    Some(&sess.session_id),
-                    pane_id,
-                )
-                .ok()
-                .flatten()
-                .is_some()
-            {
-                return true;
+
+    let mut stmt = store
+        .connection()
+        .prepare(
+            "SELECT sr.reservation_id, sr.session_id, ws.host, ws.session_name, ws.endpoint,
+                    ws.host_generation, sr.pane_id, sr.child_instance_id,
+                    i.incarnation_kind, i.incarnation_value
+             FROM spawn_reservations sr
+             LEFT JOIN workspace_sessions ws
+               ON ws.session_id = sr.session_id
+             LEFT JOIN instances i
+               ON i.instance_id = sr.child_instance_id AND i.ended_at IS NULL
+             WHERE sr.released_at IS NULL",
+        )
+        .map_err(|e| {
+            PatmatError::new(
+                ErrorCode::InternalError,
+                format!("failed to prepare spawn_reservations query: {e}"),
+            )
+            .with_stage("auth")
+        })?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<String>>(9)?,
+            ))
+        })
+        .map_err(|e| {
+            PatmatError::new(
+                ErrorCode::InternalError,
+                format!("failed to query spawn_reservations: {e}"),
+            )
+            .with_stage("auth")
+        })?;
+
+    for row_res in rows {
+        let (
+            reservation_id,
+            _session_id,
+            host_str_opt,
+            session_name_opt,
+            endpoint_opt,
+            host_gen_opt,
+            pane_opt,
+            child_inst_opt,
+            inc_kind_opt,
+            inc_val_opt,
+        ) = row_res.map_err(|e| {
+            PatmatError::new(
+                ErrorCode::InternalError,
+                format!("failed to decode spawn_reservations row: {e}"),
+            )
+            .with_stage("auth")
+        })?;
+        snap.reservation_ids.insert(reservation_id);
+        if let Some(cid) = child_inst_opt.filter(|s| !s.is_empty()) {
+            snap.child_instance_ids.insert(cid);
+        }
+        let host_opt = host_str_opt.as_deref().and_then(|s| match s {
+            "herdr" => Some(HostKind::Herdr),
+            "hc" => Some(HostKind::Hc),
+            _ => None,
+        });
+        let reliable_pid = match (inc_kind_opt.as_deref(), inc_val_opt.as_deref()) {
+            (Some(k), Some(v)) => extract_pid_from_incarnation(k, v),
+            _ => None,
+        };
+        if let Some(sub_pid) = reliable_pid {
+            if matches_caller_ancestry(peer, binding, sub_pid) {
+                return Err(subagent_cli_session_err(host_opt));
             }
-            if let Ok(Some(inst)) = store.get_live_instance_on_pane(&sess.session_id, pane_id) {
-                if store
-                    .get_spawn_relation_any(&inst.instance_id)
-                    .ok()
-                    .flatten()
-                    .is_some()
-                    || store
-                        .has_unreleased_subagent_reservation_for_instance(&inst.instance_id)
-                        .unwrap_or(false)
-                {
-                    return true;
+        }
+        let pane_id_opt = pane_opt.filter(|s| !s.trim().is_empty());
+        match (
+            host_opt,
+            session_name_opt,
+            endpoint_opt,
+            host_gen_opt,
+            pane_id_opt,
+        ) {
+            (
+                Some(host),
+                Some(session_name),
+                Some(endpoint),
+                Some(host_generation),
+                Some(pane_id),
+            ) => {
+                let addr = HostAddress {
+                    session: WorkspaceSession {
+                        host,
+                        session_name,
+                        endpoint,
+                        host_generation,
+                    },
+                    pane_id,
+                };
+                match host {
+                    HostKind::Herdr => push_unique_host_addr(&mut snap.herdr_subagent_addrs, addr),
+                    HostKind::Hc => push_unique_host_addr(&mut snap.hc_subagent_addrs, addr),
+                }
+            }
+            _ => {
+                if reliable_pid.is_none() {
+                    snap.evidence.unresolved_reservation = true;
+                    if let Some(host) = host_opt {
+                        match host {
+                            HostKind::Herdr => snap.evidence.herdr_unverified = true,
+                            HostKind::Hc => snap.evidence.hc_unverified = true,
+                        }
+                    }
                 }
             }
         }
     }
-    false
+    Ok(snap)
+}
+
+fn pane_is_active_subagent_in_store(
+    store: &patmat_store::Store,
+    session_id: &str,
+    pane_id: &str,
+) -> Result<bool, PatmatError> {
+    if store
+        .find_unreleased_subagent_reservation_for_caller(None, Some(session_id), pane_id)
+        .map_err(|e| e.with_stage("auth"))?
+        .is_some()
+    {
+        return Ok(true);
+    }
+    if let Some(inst) = store
+        .get_live_instance_on_pane(session_id, pane_id)
+        .map_err(|e| e.with_stage("auth"))?
+    {
+        if store
+            .get_spawn_relation_any(&inst.instance_id)
+            .map_err(|e| e.with_stage("auth"))?
+            .is_some()
+            || store
+                .has_unreleased_subagent_reservation_for_instance(&inst.instance_id)
+                .map_err(|e| e.with_stage("auth"))?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Inspect active sub-agent instances in SQLite plus optional host caller claims to guarantee a
-/// sub-agent can NEVER start or inherit a continuous CLI management session (Issue #35 AC3), and
-/// return the verified live Main Agent instance when running inside `herdr` or `hc`.
+/// sub-agent can NEVER start or inherit a continuous CLI management session (Issue #35 AC3, P2,
+/// P-C3), and return the verified live Main Agent instance when running inside `herdr` or `hc`
+/// (P9). Never holds the SQLite lock across host probes; fails closed on any SQLite error,
+/// empty/failed PID probe, unbound reservation, or post-probe reservation race.
 fn verify_cli_not_subagent_and_bind_host(
     state: &DaemonState,
     peer: PeerCreds,
@@ -821,90 +1006,60 @@ fn verify_cli_not_subagent_and_bind_host(
     binding: &CliProcessBinding,
     now_ms: i64,
 ) -> Result<Option<BoundHostMainAgent>, PatmatError> {
-    // 1. Even if a sub-agent strips ALL HERDR_*/HC_* env vars, check if peer or bound parent
-    //    descends from any live sub-agent PID recorded in SQLite (active `spawn_relations` +
-    //    unreleased `spawn_reservations`) or live `hc` sub-agent terminal PIDs (`program.pid`,
-    //    `foreground.pid`, `pid`).
-    let mut hc_subagent_addrs: Vec<HostAddress> = Vec::new();
-    {
+    if peer.pid.is_none() {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            "IPC peer PID evidence is unavailable; cannot issue a continuous CLI management session — fall back to per-operation authentication",
+        )
+        .with_stage("auth"));
+    }
+
+    // 1. Snapshot active sub-agents and unreleased reservations under the store lock (fail-closed
+    //    on any SQLite error), then release the lock before executing any host commands.
+    let initial = {
         let store = state.store();
-        if let Ok(sessions) = store.list_workspace_sessions() {
-            for sess in sessions {
-                let ws = WorkspaceSession {
-                    host: sess.host,
-                    session_name: sess.session_name.clone(),
-                    endpoint: sess.endpoint.clone(),
-                    host_generation: sess.host_generation.clone(),
-                };
-                if let Ok(rels) = store.list_active_spawn_relations_in_session(&sess.session_id) {
-                    for (_rel, child_inst) in rels {
-                        if let Some(sub_pid) = extract_pid_from_incarnation(
-                            &child_inst.incarnation_kind,
-                            &child_inst.incarnation_value,
-                        ) {
-                            if matches_caller_ancestry(peer, binding, sub_pid) {
-                                return Err(subagent_cli_session_err(Some(sess.host)));
+        collect_subagent_store_snapshot(&store, peer, binding)?
+    };
+    let mut evidence = initial.evidence;
+
+    if !initial.herdr_subagent_addrs.is_empty() {
+        let herdr_adapter = state.adapter(HostKind::Herdr);
+        for addr in &initial.herdr_subagent_addrs {
+            match herdr_adapter.pane_live_pids(addr) {
+                Ok(Some(live_pids)) => {
+                    let valid_pids: Vec<i32> = live_pids.into_iter().filter(|&p| p > 1).collect();
+                    if valid_pids.is_empty() {
+                        evidence.herdr_unverified = true;
+                    } else {
+                        for live_pid in valid_pids {
+                            if matches_caller_ancestry(peer, binding, live_pid) {
+                                return Err(subagent_cli_session_err(Some(HostKind::Herdr)));
                             }
-                        }
-                        if sess.host == HostKind::Hc {
-                            hc_subagent_addrs.push(HostAddress {
-                                session: ws.clone(),
-                                pane_id: child_inst.pane_id,
-                            });
                         }
                     }
                 }
-                if let Ok(mut stmt) = store.connection().prepare(
-                    "SELECT sr.pane_id, i.incarnation_kind, i.incarnation_value
-                     FROM spawn_reservations sr
-                     LEFT JOIN instances i
-                       ON i.instance_id = sr.child_instance_id AND i.ended_at IS NULL
-                     WHERE sr.session_id = ?1
-                       AND sr.released_at IS NULL",
-                ) {
-                    if let Ok(rows) = stmt.query_map([&sess.session_id], |row| {
-                        Ok((
-                            row.get::<_, Option<String>>(0)?,
-                            row.get::<_, Option<String>>(1)?,
-                            row.get::<_, Option<String>>(2)?,
-                        ))
-                    }) {
-                        for row in rows.flatten() {
-                            let (pane_opt, inc_kind_opt, inc_val_opt) = row;
-                            if let (Some(k), Some(v)) =
-                                (inc_kind_opt.as_deref(), inc_val_opt.as_deref())
-                            {
-                                if let Some(sub_pid) = extract_pid_from_incarnation(k, v) {
-                                    if matches_caller_ancestry(peer, binding, sub_pid) {
-                                        return Err(subagent_cli_session_err(Some(sess.host)));
-                                    }
-                                }
-                            }
-                            if sess.host == HostKind::Hc {
-                                if let Some(pane_id) = pane_opt.filter(|s| !s.is_empty()) {
-                                    if !hc_subagent_addrs.iter().any(|a| {
-                                        a.pane_id == pane_id
-                                            && a.session.endpoint == ws.endpoint
-                                            && a.session.host_generation == ws.host_generation
-                                    }) {
-                                        hc_subagent_addrs.push(HostAddress {
-                                            session: ws.clone(),
-                                            pane_id,
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
+                Ok(None) | Err(_) => {
+                    evidence.herdr_unverified = true;
                 }
             }
         }
     }
-    if !hc_subagent_addrs.is_empty() {
+    if !initial.hc_subagent_addrs.is_empty() {
         let hc_adapter = state.adapter(HostKind::Hc);
-        for addr in hc_subagent_addrs {
-            if let Ok(live_term) = hc_adapter.inspect(&addr, now_ms) {
-                for live_pid in extract_hc_terminal_live_pids(&live_term.raw) {
+        for addr in &initial.hc_subagent_addrs {
+            let mut verified_pids: Vec<i32> = Vec::new();
+            if let Ok(Some(live_pids)) = hc_adapter.pane_live_pids(addr) {
+                verified_pids = live_pids.into_iter().filter(|&p| p > 1).collect();
+            }
+            if verified_pids.is_empty() {
+                if let Ok(live_term) = hc_adapter.inspect(addr, now_ms) {
+                    verified_pids = extract_hc_terminal_live_pids(&live_term.raw);
+                }
+            }
+            if verified_pids.is_empty() {
+                evidence.hc_unverified = true;
+            } else {
+                for live_pid in verified_pids {
                     if matches_caller_ancestry(peer, binding, live_pid) {
                         return Err(subagent_cli_session_err(Some(HostKind::Hc)));
                     }
@@ -913,21 +1068,41 @@ fn verify_cli_not_subagent_and_bind_host(
         }
     }
 
-    // 2. When host caller env hints are present (herdr or hc), verify the live instance against
-    //    the host adapter and SQLite: reject sub-agents, bind live Main Agents, and FAIL CLOSED
-    //    (NEVER `Ok(None)`) when host env claims are stripped, tampered, or unverifiable!
-    let Some(claims) = caller_opt.filter(|c| c.host.is_some()) else {
-        return Ok(None);
-    };
-    let Some(host_kind) = claims.host else {
-        return Ok(None);
-    };
-    if let Some(claimed_pane) = claims.pane_id.as_deref().filter(|s| !s.is_empty()) {
-        let store = state.store();
-        if pane_is_active_subagent_in_store(&store, host_kind, None, claimed_pane) {
-            return Err(subagent_cli_session_err(Some(host_kind)));
+    // Re-check SQLite after host probing to close any TOCTOU window where a reservation or
+    // sub-agent was created while host commands were running.
+    if !initial.herdr_subagent_addrs.is_empty() || !initial.hc_subagent_addrs.is_empty() {
+        let post = {
+            let store = state.store();
+            collect_subagent_store_snapshot(&store, peer, binding)?
+        };
+        if post.evidence.unresolved_reservation
+            || post
+                .reservation_ids
+                .iter()
+                .any(|id| !initial.reservation_ids.contains(id))
+            || post
+                .child_instance_ids
+                .iter()
+                .any(|id| !initial.child_instance_ids.contains(id))
+        {
+            evidence.unresolved_reservation = true;
         }
-    } else {
+    }
+
+    // 2. When host caller env hints are absent (standalone terminal or env-stripped sub-agent),
+    //    we MUST fail closed whenever any active sub-agent or reservation remains unverified
+    //    rather than relying on executable basename heuristics.
+    let Some((claims, host_kind)) = caller_opt.and_then(|c| c.host.map(|h| (c, h))) else {
+        if evidence.any_unverified() {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                "cannot exclude active or reserving sub-agent ancestry while live host PID evidence is unverified; fall back to per-operation authentication",
+            )
+            .with_stage("auth"));
+        }
+        return Ok(None);
+    };
+    let Some(claimed_pane) = claims.pane_id.as_deref().filter(|s| !s.is_empty()) else {
         return Err(PatmatError::new(
             ErrorCode::AuthDenied,
             format!(
@@ -937,21 +1112,52 @@ fn verify_cli_not_subagent_and_bind_host(
         )
         .with_stage("auth")
         .with_host(host_kind.as_str()));
-    }
+    };
 
     let adapter = state.adapter(host_kind);
-    let caller_ev = adapter.identify_caller(claims, peer.pid, now_ms).map_err(|e| {
-        PatmatError::new(
-            ErrorCode::AuthDenied,
-            format!(
-                "cannot verify {} host caller identity for CLI management session ({}); fall back to per-operation authentication",
-                host_kind.as_str(),
-                e.message
-            ),
-        )
-        .with_stage("auth")
-        .with_host(host_kind.as_str())
-    })?;
+    let caller_ev = match adapter.identify_caller(claims, peer.pid, now_ms) {
+        Ok(ev) => ev,
+        Err(e) => {
+            let explicit_endpoint = match host_kind {
+                HostKind::Herdr => claims.socket_path.as_deref().filter(|s| !s.is_empty()),
+                HostKind::Hc => claims
+                    .hc_terminal_socket
+                    .as_deref()
+                    .filter(|s| !s.is_empty()),
+            };
+            if let Some(ep) = explicit_endpoint {
+                let store = state.store();
+                if let Ok(sessions) = store.list_workspace_sessions() {
+                    let matching: Vec<_> = sessions
+                        .into_iter()
+                        .filter(|s| s.host == host_kind && s.endpoint == ep)
+                        .collect();
+                    if matching.len() == 1
+                        && matches!(
+                            pane_is_active_subagent_in_store(
+                                &store,
+                                &matching[0].session_id,
+                                claimed_pane
+                            ),
+                            Ok(true)
+                        )
+                    {
+                        return Err(subagent_cli_session_err(Some(host_kind)));
+                    }
+                }
+            }
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!(
+                    "cannot verify {} host caller identity for CLI management session ({}); fall back to per-operation authentication",
+                    host_kind.as_str(),
+                    e.message
+                ),
+            )
+            .with_stage("auth")
+            .with_host(host_kind.as_str()));
+        }
+    };
     let Some(pane_id) = caller_ev.pane_id.as_deref() else {
         return Err(PatmatError::new(
             ErrorCode::AuthDenied,
@@ -963,21 +1169,7 @@ fn verify_cli_not_subagent_and_bind_host(
         .with_stage("auth")
         .with_host(host_kind.as_str()));
     };
-
-    let store = state.store();
-    let sess_id_opt = store
-        .find_workspace_session_id_readonly(
-            caller_ev.session.host,
-            &caller_ev.session.endpoint,
-            &caller_ev.session.host_generation,
-        )
-        .ok()
-        .flatten();
-    if pane_is_active_subagent_in_store(&store, host_kind, sess_id_opt.as_deref(), pane_id) {
-        return Err(subagent_cli_session_err(Some(host_kind)));
-    }
-
-    let (Some(agent), Some(session_id)) = (caller_ev.agent.as_ref(), sess_id_opt) else {
+    let Some(agent) = caller_ev.agent.as_ref() else {
         return Err(PatmatError::new(
             ErrorCode::AuthDenied,
             format!(
@@ -999,52 +1191,171 @@ fn verify_cli_not_subagent_and_bind_host(
         .with_stage("auth")
         .with_host(host_kind.as_str()));
     };
-    let Some(inst) = store
-        .get_live_instance_on_pane(&session_id, pane_id)
-        .ok()
-        .flatten()
-    else {
-        return Err(PatmatError::new(
-            ErrorCode::AuthDenied,
-            format!(
-                "host {} caller pane {pane_id} is not a verified live instance in store; fall back to per-operation authentication",
-                host_kind.as_str()
-            ),
-        )
-        .with_stage("auth")
-        .with_host(host_kind.as_str()));
+
+    // P9: If a freshly started Main Agent invokes `manage session start` before any prior `who` or
+    // `card`, SQLite may not yet have its workspace session or live instance row. Once live host
+    // identity is verified above, reconcile this session via the standard `collect_session_agents`
+    // path so legitimate Main Agents are registered cleanly while keeping sub-agent rejection intact.
+    let needs_reconcile = {
+        let store = state.store();
+        let sess_id_opt = store
+            .find_workspace_session_id_readonly(
+                caller_ev.session.host,
+                &caller_ev.session.endpoint,
+                &caller_ev.session.host_generation,
+            )
+            .map_err(|e| e.with_stage("auth"))?;
+        if let Some(ref sid) = sess_id_opt {
+            if pane_is_active_subagent_in_store(&store, sid, pane_id)? {
+                return Err(subagent_cli_session_err(Some(host_kind)));
+            }
+            store
+                .get_live_instance_on_pane(sid, pane_id)
+                .map_err(|e| e.with_stage("auth"))?
+                .is_none()
+        } else {
+            true
+        }
     };
-    if store
-        .get_spawn_relation_any(&inst.instance_id)
-        .ok()
-        .flatten()
-        .is_some()
-        || store
-            .has_unreleased_subagent_reservation_for_instance(&inst.instance_id)
-            .unwrap_or(false)
-    {
-        return Err(subagent_cli_session_err(Some(host_kind)));
-    }
-    if inst.incarnation_kind != inc.kind || inst.incarnation_value != inc.value {
-        return Err(PatmatError::new(
-            ErrorCode::AuthDenied,
-            format!(
-                "host {} caller incarnation mismatch on pane {pane_id}; fall back to per-operation authentication",
-                host_kind.as_str()
-            ),
-        )
-        .with_stage("auth")
-        .with_host(host_kind.as_str()));
+    if needs_reconcile {
+        let _mut_guard = state.try_enter_mutation()?;
+        let known_sessions = {
+            let store = state.store();
+            store
+                .list_workspace_sessions()
+                .map_err(|e| e.with_stage("auth"))?
+        };
+        let mut discovered_tmp = Vec::new();
+        let mut unavailable_tmp = Vec::new();
+        let _ = collect_session_agents(
+            state,
+            adapter,
+            caller_ev.session.clone(),
+            &known_sessions,
+            now_ms,
+            &mut discovered_tmp,
+            &mut unavailable_tmp,
+        );
     }
 
-    Ok(Some(BoundHostMainAgent {
-        host: host_kind,
-        session_id,
-        instance_id: inst.instance_id,
-        pane_id: pane_id.to_string(),
-        incarnation_kind: inc.kind.clone(),
-        incarnation_value: inc.value.clone(),
-    }))
+    let bound = {
+        let store = state.store();
+        let sess_id_opt = store
+            .find_workspace_session_id_readonly(
+                caller_ev.session.host,
+                &caller_ev.session.endpoint,
+                &caller_ev.session.host_generation,
+            )
+            .map_err(|e| e.with_stage("auth"))?;
+        let Some(session_id) = sess_id_opt else {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!(
+                    "cannot bind continuous CLI management session to an unverified {} host instance; fall back to per-operation authentication",
+                    host_kind.as_str()
+                ),
+            )
+            .with_stage("auth")
+            .with_host(host_kind.as_str()));
+        };
+        if pane_is_active_subagent_in_store(&store, &session_id, pane_id)? {
+            return Err(subagent_cli_session_err(Some(host_kind)));
+        }
+        let Some(inst) = store
+            .get_live_instance_on_pane(&session_id, pane_id)
+            .map_err(|e| e.with_stage("auth"))?
+        else {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!(
+                    "host {} caller pane {pane_id} is not a verified live instance in store; fall back to per-operation authentication",
+                    host_kind.as_str()
+                ),
+            )
+            .with_stage("auth")
+            .with_host(host_kind.as_str()));
+        };
+        if store
+            .get_spawn_relation_any(&inst.instance_id)
+            .map_err(|e| e.with_stage("auth"))?
+            .is_some()
+            || store
+                .has_unreleased_subagent_reservation_for_instance(&inst.instance_id)
+                .map_err(|e| e.with_stage("auth"))?
+        {
+            return Err(subagent_cli_session_err(Some(host_kind)));
+        }
+        if inst.incarnation_kind != inc.kind || inst.incarnation_value != inc.value {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!(
+                    "host {} caller incarnation mismatch on pane {pane_id}; fall back to per-operation authentication",
+                    host_kind.as_str()
+                ),
+            )
+            .with_stage("auth")
+            .with_host(host_kind.as_str()));
+        }
+
+        // Re-check reservation/sub-agent snapshot after `identify_caller` and any on-demand
+        // reconciliation so a sub-agent created during host calls with a matching reliable PID
+        // cannot slip past.
+        let _ = collect_subagent_store_snapshot(&store, peer, binding)?;
+
+        BoundHostMainAgent {
+            host: host_kind,
+            session_id,
+            instance_id: inst.instance_id,
+            pane_id: pane_id.to_string(),
+            incarnation_kind: inc.kind.clone(),
+            incarnation_value: inc.value.clone(),
+        }
+    };
+
+    // P-W2 / P-C3: Unconditionally verify kernel process ancestry against the freshly verified
+    // Main Agent pane live PIDs for EVERY bound host Main Agent CLI session — never trust
+    // self-reported `HERDR_ENV`/`HERDR_PANE_ID`/`HC_TERMINAL_ID` alone, even when zero sub-agents
+    // exist.
+    {
+        let mut main_live_pids: Vec<i32> = Vec::new();
+        if let Some(pid) = extract_pid_from_incarnation(&inc.kind, &inc.value) {
+            main_live_pids.push(pid);
+        }
+        let main_addr = HostAddress {
+            session: caller_ev.session.clone(),
+            pane_id: pane_id.to_string(),
+        };
+        if let Ok(Some(live_pids)) = adapter.pane_live_pids(&main_addr) {
+            for pid in live_pids.into_iter().filter(|&p| p > 1) {
+                if !main_live_pids.contains(&pid) {
+                    main_live_pids.push(pid);
+                }
+            }
+        }
+        if main_live_pids.is_empty() && host_kind == HostKind::Hc {
+            for pid in extract_hc_terminal_live_pids(&agent.raw) {
+                if !main_live_pids.contains(&pid) {
+                    main_live_pids.push(pid);
+                }
+            }
+        }
+        let caller_proven_in_main_pane = main_live_pids
+            .into_iter()
+            .any(|main_pid| matches_caller_ancestry(peer, binding, main_pid));
+        if !caller_proven_in_main_pane {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!(
+                    "cannot prove caller process ancestry belongs to verified {} Main Agent pane {pane_id}; fall back to per-operation authentication",
+                    host_kind.as_str()
+                ),
+            )
+            .with_stage("auth")
+            .with_host(host_kind.as_str()));
+        }
+    }
+
+    Ok(Some(bound))
 }
 
 fn extract_pid_from_incarnation(kind: &str, value: &str) -> Option<i32> {
@@ -1087,7 +1398,7 @@ fn verify_bound_host_main_agent_live(state: &DaemonState, bh: &BoundHostMainAgen
     let Ok(Some(inst)) = store.get_instance(&bh.instance_id) else {
         return false;
     };
-    if inst.ended_at.is_some() {
+    if inst.ended_at.is_some() || inst.session_id != bh.session_id || inst.pane_id != bh.pane_id {
         return false;
     }
     if inst.incarnation_kind != bh.incarnation_kind
@@ -1095,15 +1406,18 @@ fn verify_bound_host_main_agent_live(state: &DaemonState, bh: &BoundHostMainAgen
     {
         return false;
     }
-    if store
-        .get_spawn_relation_any(&bh.instance_id)
-        .ok()
-        .flatten()
-        .is_some()
-    {
-        return false;
+    match store.get_spawn_relation_any(&bh.instance_id) {
+        Ok(None) => {}
+        _ => return false,
     }
-    true
+    match store.has_unreleased_subagent_reservation_for_instance(&bh.instance_id) {
+        Ok(false) => {}
+        _ => return false,
+    }
+    matches!(
+        pane_is_active_subagent_in_store(&store, &bh.session_id, &bh.pane_id),
+        Ok(false)
+    )
 }
 
 /// Derive the canonical `(verb, args_sha256, target_summary)` tuple directly daemon-side from
@@ -1185,12 +1499,15 @@ fn derive_cli_auth_binding(
             Ok(("interrupt", sha256_hex(&canonical), Some(summary)))
         }
         ManageCliOperation::AnswerDialog { args } => {
-            // Zero-persistence invariant (#37): target_summary carries ONLY sanitized target
-            // address — NEVER choice input or prompt_id.
+            // Zero-persistence invariant (#37 / Spec #78): target_summary carries ONLY sanitized
+            // target address — NEVER choice/prompt_text input or prompt_id, and canonical_args
+            // excludes raw prompt_text so low-entropy text cannot be offline-guessed.
             let summary = sanitize_non_empty(&args.to, "target")?;
-            let canonical = serde_json::to_vec(args).map_err(|e| {
-                PatmatError::new(ErrorCode::InternalError, e.to_string()).with_stage("auth")
-            })?;
+            let canonical = args
+                .canonical_args_redacted_for_persistence()
+                .map_err(|e| {
+                    PatmatError::new(ErrorCode::InternalError, e.to_string()).with_stage("auth")
+                })?;
             Ok(("answer", sha256_hex(&canonical), Some(summary)))
         }
         ManageCliOperation::Result { args } => {
@@ -1415,7 +1732,7 @@ pub fn handle_manage_authorize(
                     },
                 )?;
             let now = daemon_now_ms(&state.paths);
-            let bound_host =
+            let initial_bound_host =
                 verify_cli_not_subagent_and_bind_host(state, peer, caller.as_ref(), &binding, now)
                     .map_err(|e| RpcError::application(&e))?;
 
@@ -1429,6 +1746,27 @@ pub fn handle_manage_authorize(
             )
             .map_err(|e| RpcError::application(&e))?;
 
+            // Re-verify sub-agent / host binding immediately after interactive local auth so a
+            // reservation or identity change during the prompt cannot slip into the session table.
+            let now_after_auth = daemon_now_ms(&state.paths);
+            let bound_host = verify_cli_not_subagent_and_bind_host(
+                state,
+                peer,
+                caller.as_ref(),
+                &binding,
+                now_after_auth,
+            )
+            .map_err(|e| RpcError::application(&e))?;
+            if bound_host != initial_bound_host {
+                return Err(RpcError::application(
+                    &PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        "caller host binding changed during CLI session authentication; retry or authenticate per operation",
+                    )
+                    .with_stage("auth"),
+                ));
+            }
+
             let session_id = format!("ms_{}", hex(&random_16()));
             let principal_id = format!("mgr:cli:{}", peer.uid);
             let connection_id = format_id(IdKind::Connection, random_16());
@@ -1436,7 +1774,7 @@ pub fn handle_manage_authorize(
 
             let info = state.management.start_cli_session(
                 peer.uid,
-                now,
+                now_after_auth,
                 CliManagementSession {
                     session_id,
                     principal_id: principal_id.clone(),
@@ -1444,8 +1782,8 @@ pub fn handle_manage_authorize(
                     conversation_id: conversation_id.clone(),
                     binding,
                     bound_host,
-                    created_at_ms: now,
-                    last_activity_ms: now,
+                    created_at_ms: now_after_auth,
+                    last_activity_ms: now_after_auth,
                 },
             );
 
@@ -1509,13 +1847,15 @@ pub fn handle_manage_authorize(
                                 ..CliManagementSessionInfo::default()
                             }
                         }
-                        Ok(_) => {
+                        Ok(current_bound_host) => {
                             // Strictly passive read: NEVER modifies `last_activity_ms`.
-                            state
-                                .management
-                                .inspect_cli_session(&binding, peer.uid, now, |bh| {
-                                    verify_bound_host_main_agent_live(state, bh)
-                                })
+                            state.management.inspect_cli_session(
+                                &binding,
+                                current_bound_host.as_ref(),
+                                peer.uid,
+                                now,
+                                |bh| verify_bound_host_main_agent_live(state, bh),
+                            )
                         }
                     }
                 }
@@ -1918,7 +2258,7 @@ pub(crate) fn authorize_management_operation(
                     .with_stage("auth")
                 })?;
             let now = daemon_now_ms(&state.paths);
-            let _ = verify_cli_not_subagent_and_bind_host(
+            let current_bound_host = verify_cli_not_subagent_and_bind_host(
                 state,
                 peer,
                 caller.as_ref(),
@@ -1927,11 +2267,14 @@ pub(crate) fn authorize_management_operation(
             )?;
             let (principal_id, connection_id, conversation_id) =
                 state.management.validate_cli_session(
-                    session_id,
-                    &kernel_binding,
-                    peer.uid,
-                    now,
-                    *passive,
+                    CliSessionValidation {
+                        session_id,
+                        caller_binding: &kernel_binding,
+                        current_bound_host: current_bound_host.as_ref(),
+                        expected_uid: peer.uid,
+                        now_ms: now,
+                        passive: *passive,
+                    },
                     |bh| verify_bound_host_main_agent_live(state, bh),
                 )?;
             let address = format!("{principal_id}#{connection_id}");
@@ -2145,7 +2488,9 @@ pub fn handle_manage_pair(
                 .with_stage("admission"),
         ));
     }
-    let _mut_guard = MutationGuard::enter(state).map_err(|e| RpcError::application(&e))?;
+    let _mut_guard = state
+        .try_enter_mutation()
+        .map_err(|e| RpcError::application(&e))?;
 
     let canonical_args = serde_json::to_vec(&parsed.args)
         .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
@@ -2315,7 +2660,9 @@ pub fn handle_manage_upgrade(
                 .with_stage("admission"),
         ));
     }
-    let _mut_guard = MutationGuard::enter(state).map_err(|e| RpcError::application(&e))?;
+    let _mut_guard = state
+        .try_enter_mutation()
+        .map_err(|e| RpcError::application(&e))?;
 
     let canonical_args = serde_json::to_vec(&parsed.args)
         .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
@@ -2518,7 +2865,9 @@ pub fn handle_manage_revoke(
                 .with_stage("admission"),
         ));
     }
-    let _mut_guard = MutationGuard::enter(state).map_err(|e| RpcError::application(&e))?;
+    let _mut_guard = state
+        .try_enter_mutation()
+        .map_err(|e| RpcError::application(&e))?;
 
     let canonical_args = serde_json::to_vec(&parsed.args)
         .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
@@ -2624,6 +2973,13 @@ pub fn handle_manage_revoke(
     for target_id in &outcome.affected_target_instance_ids {
         state.queue.nudge_target(target_id);
     }
+    // M1 / FIX-04: Trigger post-commit real-state verification for any in-flight `delivery_unknown`
+    // items owned by the revoked client (never holding SQLite locks across host/transcript probes).
+    if !outcome.inflight_task_ids.is_empty() {
+        state
+            .queue
+            .verify_unknown_items_async(outcome.inflight_task_ids.clone());
+    }
 
     let res = ManageRevokeResult {
         operation_id: parsed.operation_id,
@@ -2654,6 +3010,8 @@ pub(crate) struct DiscoverySnapshot {
     pub agents: Vec<DiscoveredAgent>,
     pub unavailable_sessions: Vec<UnavailableSessionInfo>,
     pub sessions: Vec<ManagementSessionEntry>,
+    pub active_herdr_sessions: Vec<WorkspaceSession>,
+    pub herdr_listing_succeeded: bool,
 }
 
 struct ParentRef {
@@ -2893,10 +3251,648 @@ fn build_stored_session_entry(
     }
 }
 
+/// Strictly validated test-only discovery configuration (`<state_dir>/test_discovery_config.json`,
+/// S-H4.1). Unknown keys fail deserialization rather than silently falling back to defaults.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TestDiscoveryConfig {
+    #[serde(default = "default_true")]
+    pub initial_scan: bool,
+    #[serde(default)]
+    pub poll_ms: Option<u64>,
+    #[serde(default)]
+    pub hc_events: bool,
+    #[serde(default)]
+    pub herdr_events: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+pub(crate) fn parse_test_discovery_config(
+    raw: &str,
+) -> Result<TestDiscoveryConfig, serde_json::Error> {
+    serde_json::from_str(raw)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct EffectiveDiscoveryConfig {
+    initial_scan: bool,
+    poll_ms: u64,
+    hc_events: bool,
+    herdr_events: bool,
+}
+
+/// Owned handle to the background discovery observer thread and all child host watchers
+/// (S-H2 / P-A2.2). Must be shut down explicitly via [`Self::shutdown`] on every daemon exit path
+/// (including listener bind failure) without holding `store`, `queue_gate`, `instance_locks`, or
+/// a `MutationGuard`.
+pub(crate) struct DiscoveryObserver {
+    wake: Arc<DiscoveryWake>,
+    finished: Arc<(Mutex<bool>, Condvar)>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DiscoveryObserver {
+    pub(crate) fn shutdown(mut self, deadline: Instant) -> Result<(), PatmatError> {
+        self.wake.request_stop();
+        let Some(handle) = self.worker.take() else {
+            return Ok(());
+        };
+        let mut done = self.finished.0.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(PatmatError::new(
+                    ErrorCode::DaemonStopping,
+                    "discovery observer did not exit before shutdown deadline",
+                )
+                .with_stage("daemon"));
+            }
+            let (guard, _) = self
+                .finished
+                .1
+                .wait_timeout(done, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            done = guard;
+        }
+        drop(done);
+        let _ = handle.join();
+        Ok(())
+    }
+}
+
+impl Drop for DiscoveryObserver {
+    fn drop(&mut self) {
+        self.wake.request_stop();
+    }
+}
+
+#[derive(Default)]
+struct WatcherStop {
+    stopped: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl WatcherStop {
+    fn request(&self) {
+        let mut g = self.stopped.lock().unwrap_or_else(|e| e.into_inner());
+        *g = true;
+        self.cv.notify_all();
+    }
+
+    fn is_stopped(&self, state: &DaemonState, wake: &DiscoveryWake) -> bool {
+        *self.stopped.lock().unwrap_or_else(|e| e.into_inner())
+            || wake.is_stopped()
+            || state.is_stopping()
+    }
+
+    fn wait_timeout(&self, state: &DaemonState, wake: &DiscoveryWake, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.is_stopped(state, wake) {
+                return true;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            let slice = rem.min(Duration::from_millis(50));
+            let g = self.stopped.lock().unwrap_or_else(|e| e.into_inner());
+            if *g || wake.is_stopped() || state.is_stopping() {
+                return true;
+            }
+            let (g, _) = self
+                .cv
+                .wait_timeout(g, slice)
+                .unwrap_or_else(|e| e.into_inner());
+            if *g || wake.is_stopped() || state.is_stopping() {
+                return true;
+            }
+        }
+    }
+}
+
+struct ManagedWatcher {
+    stop: Arc<WatcherStop>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ManagedWatcher {
+    fn request_stop(&self) {
+        self.stop.request();
+    }
+
+    fn join(mut self) {
+        self.stop.request();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[derive(Default)]
+struct ActiveWatchers {
+    hc: Option<ManagedWatcher>,
+    herdr: HashMap<(String, String), ManagedWatcher>,
+}
+
+impl ActiveWatchers {
+    fn ensure_hc_watcher(&mut self, state: &Arc<DaemonState>, wake: &Arc<DiscoveryWake>) {
+        if self.hc.is_some() || state.exec_env.hc_bin.is_none() {
+            return;
+        }
+        if let Some(handle) = spawn_hc_events_watcher(Arc::clone(state), Arc::clone(wake)) {
+            self.hc = Some(handle);
+        }
+    }
+
+    fn stop_hc_watcher(&mut self) {
+        if let Some(w) = self.hc.take() {
+            w.join();
+        }
+    }
+
+    fn stop_herdr_watchers(&mut self) {
+        let old: Vec<ManagedWatcher> = self.herdr.drain().map(|(_, w)| w).collect();
+        for w in &old {
+            w.request_stop();
+        }
+        for w in old {
+            w.join();
+        }
+    }
+
+    fn sync_herdr_sessions(
+        &mut self,
+        state: &Arc<DaemonState>,
+        wake: &Arc<DiscoveryWake>,
+        running_sessions: &[WorkspaceSession],
+    ) {
+        let mut desired: HashMap<(String, String), String> = HashMap::new();
+        for sess in running_sessions {
+            if sess.endpoint.is_empty() || sess.endpoint == "default" {
+                continue;
+            }
+            let norm_ep = patmat_host::process::normalize_socket_path(&sess.endpoint);
+            let key = (norm_ep, sess.host_generation.clone());
+            desired.entry(key).or_insert_with(|| sess.endpoint.clone());
+        }
+
+        let obsolete_keys: Vec<(String, String)> = self
+            .herdr
+            .keys()
+            .filter(|k| !desired.contains_key(*k))
+            .cloned()
+            .collect();
+        let mut removed = Vec::with_capacity(obsolete_keys.len());
+        for k in obsolete_keys {
+            if let Some(w) = self.herdr.remove(&k) {
+                w.request_stop();
+                removed.push(w);
+            }
+        }
+        for w in removed {
+            w.join();
+        }
+
+        for (key, endpoint) in desired {
+            if self.herdr.contains_key(&key) {
+                continue;
+            }
+            if let Some(w) =
+                spawn_herdr_events_watcher(Arc::clone(state), Arc::clone(wake), endpoint)
+            {
+                self.herdr.insert(key, w);
+            }
+        }
+    }
+
+    fn stop_all(&mut self) {
+        if let Some(ref w) = self.hc {
+            w.request_stop();
+        }
+        for w in self.herdr.values() {
+            w.request_stop();
+        }
+        if let Some(w) = self.hc.take() {
+            w.join();
+        }
+        let herdr_list: Vec<ManagedWatcher> = self.herdr.drain().map(|(_, w)| w).collect();
+        for w in herdr_list {
+            w.join();
+        }
+    }
+}
+
+impl Drop for ActiveWatchers {
+    fn drop(&mut self) {
+        self.stop_all();
+    }
+}
+
+struct FinishSignalGuard(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for FinishSignalGuard {
+    fn drop(&mut self) {
+        let mut done = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        self.0.1.notify_all();
+    }
+}
+
+fn wake_sleep_interruptible(state: &DaemonState, wake: &DiscoveryWake, duration: Duration) -> bool {
+    let deadline = Instant::now() + duration;
+    while !wake.is_stopped() && !state.is_stopping() {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return false;
+        }
+        if state.wait_stop_timeout(rem.min(Duration::from_millis(25))) {
+            return true;
+        }
+    }
+    true
+}
+
+/// Background startup initial scan + continuous discovery observer (Issue #3 #69 / M3 / FIX-02 /
+/// S-H2 / P-A2 / P-C4).
+///
+/// - In production (`!test_mode`): performs an immediate startup workspace scan (registering
+///   already-running Main Agents and sessions without waiting for the first `who`/`card`), manages
+///   an optional `hc events --json` stream supervisor and per-`(endpoint, generation)` read-only
+///   `herdr` `events.subscribe` watchers, and runs 5s compensation discovery while shutting down
+///   cleanly and deterministically via [`DiscoveryObserver::shutdown`].
+/// - In `test_mode`: stays quiet unless `<state_dir>/test_discovery_config.json` parses strictly
+///   as [`TestDiscoveryConfig`] (`#[serde(deny_unknown_fields)]`).
+pub(crate) fn start_discovery_observer(
+    state: Arc<DaemonState>,
+) -> Result<DiscoveryObserver, PatmatError> {
+    const PROD_DISCOVERY_INTERVAL_MS: u64 = 5_000;
+    const TEST_IDLE_MS: u64 = 250;
+
+    let load_cfg = |st: &DaemonState| -> Option<EffectiveDiscoveryConfig> {
+        if !st.paths.test_mode {
+            return Some(EffectiveDiscoveryConfig {
+                initial_scan: true,
+                poll_ms: PROD_DISCOVERY_INTERVAL_MS,
+                hc_events: st.exec_env.hc_bin.is_some(),
+                herdr_events: st.exec_env.herdr_bin.is_some(),
+            });
+        }
+        let cfg_path = st.paths.state_dir.join("test_discovery_config.json");
+        let raw = std::fs::read_to_string(&cfg_path).ok()?;
+        let parsed = parse_test_discovery_config(&raw).ok()?;
+        Some(EffectiveDiscoveryConfig {
+            initial_scan: parsed.initial_scan,
+            poll_ms: parsed.poll_ms.unwrap_or(500).clamp(25, 10_000),
+            hc_events: parsed.hc_events && st.exec_env.hc_bin.is_some(),
+            herdr_events: parsed.herdr_events && st.exec_env.herdr_bin.is_some(),
+        })
+    };
+
+    let wake = Arc::clone(&state.discovery_wake);
+    let finished = Arc::new((Mutex::new(false), Condvar::new()));
+
+    let state_main = Arc::clone(&state);
+    let wake_main = Arc::clone(&wake);
+    let finished_main = Arc::clone(&finished);
+
+    let worker = std::thread::Builder::new()
+        .name("host-discovery".into())
+        .spawn(move || {
+            // Drop order: `_finish_guard` is declared BEFORE `watchers`, so `watchers` drops
+            // FIRST (stopping and joining ALL child watchers + reaping child processes) and ONLY
+            // THEN `_finish_guard` marks `finished = true` and notifies `DiscoveryObserver::shutdown`.
+            let _finish_guard = FinishSignalGuard(finished_main);
+            let mut watchers = ActiveWatchers::default();
+            let mut ran_initial = false;
+            let mut synced_initial_herdr = false;
+            let mut last_wake_gen = wake_main.generation();
+
+            let is_stopped = || wake_main.is_stopped() || state_main.is_stopping();
+
+            while !is_stopped() {
+                let Some(cfg) = load_cfg(&state_main) else {
+                    watchers.stop_all();
+                    let (gen_now, stopped) =
+                        wake_main.wait_timeout(last_wake_gen, Duration::from_millis(TEST_IDLE_MS));
+                    last_wake_gen = gen_now;
+                    if stopped || state_main.is_stopping() {
+                        break;
+                    }
+                    continue;
+                };
+
+                if cfg.hc_events {
+                    watchers.ensure_hc_watcher(&state_main, &wake_main);
+                } else {
+                    watchers.stop_hc_watcher();
+                }
+
+                if !cfg.herdr_events {
+                    watchers.stop_herdr_watchers();
+                }
+
+                let should_scan = (!ran_initial && cfg.initial_scan) || ran_initial;
+                if should_scan {
+                    ran_initial = true;
+                    synced_initial_herdr = true;
+                    // Refresh `last_wake_gen` immediately BEFORE scanning so bursts coalesced
+                    // during debounce run as one scan while events arriving DURING this scan
+                    // trigger a follow-up pass.
+                    last_wake_gen = wake_main.generation();
+                    let snapshot = {
+                        let Ok(_mut_guard) = state_main.try_enter_mutation() else {
+                            break;
+                        };
+                        discover_all_workspace_agents(&state_main, now_utc_ms())
+                    };
+                    if cfg.herdr_events && snapshot.herdr_listing_succeeded && !is_stopped() {
+                        watchers.sync_herdr_sessions(
+                            &state_main,
+                            &wake_main,
+                            &snapshot.active_herdr_sessions,
+                        );
+                    }
+                } else {
+                    ran_initial = true;
+                    if cfg.herdr_events && !synced_initial_herdr && !is_stopped() {
+                        synced_initial_herdr = true;
+                        if let Ok(listing) = state_main.herdr.list_all_sessions() {
+                            watchers.sync_herdr_sessions(&state_main, &wake_main, &listing.running);
+                        }
+                    }
+                }
+
+                // Wait until `poll_ms` elapses, a host/card wake trigger arrives, or stop fires.
+                let deadline = Instant::now() + Duration::from_millis(cfg.poll_ms);
+                while !is_stopped() {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let slice = rem.min(Duration::from_millis(100));
+                    let (gen_now, stopped) = wake_main.wait_timeout(last_wake_gen, slice);
+                    if stopped || state_main.is_stopping() {
+                        break;
+                    }
+                    if gen_now != last_wake_gen {
+                        // Brief debounce so bursty host events / card commits coalesce into one scan.
+                        let _ = wake_sleep_interruptible(
+                            &state_main,
+                            &wake_main,
+                            Duration::from_millis(25),
+                        );
+                        break;
+                    }
+                }
+            }
+
+            drop(watchers);
+        })
+        .map_err(|e| {
+            PatmatError::new(
+                ErrorCode::DaemonUnavailable,
+                format!("failed to start discovery observer: {e}"),
+            )
+            .with_stage("daemon")
+        })?;
+
+    Ok(DiscoveryObserver {
+        wake,
+        finished,
+        worker: Some(worker),
+    })
+}
+
+fn is_valid_hc_event_json(line: &[u8]) -> bool {
+    let trimmed = line
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map(|start| &line[start..])
+        .unwrap_or(&[]);
+    if trimmed.is_empty() {
+        return false;
+    }
+    matches!(
+        serde_json::from_slice::<Value>(trimmed),
+        Ok(Value::Object(_))
+    )
+}
+
+#[cfg(unix)]
+fn new_hc_stdout_reader(
+    stdout: std::process::ChildStdout,
+) -> std::io::Result<patmat_host::process::NonblockingLineReader<std::process::ChildStdout>> {
+    patmat_host::process::NonblockingLineReader::new(stdout)
+}
+
+#[cfg(windows)]
+fn new_hc_stdout_reader(
+    stdout: std::process::ChildStdout,
+) -> std::io::Result<patmat_host::process::WindowsPipeLineReader> {
+    Ok(patmat_host::process::WindowsPipeLineReader::new(stdout))
+}
+
+fn spawn_hc_events_watcher(
+    state: Arc<DaemonState>,
+    wake: Arc<DiscoveryWake>,
+) -> Option<ManagedWatcher> {
+    state.exec_env.hc_bin.as_ref()?;
+    let stop = Arc::new(WatcherStop::default());
+    let stop_bg = Arc::clone(&stop);
+
+    let worker = std::thread::Builder::new()
+        .name("hc-events-watch".into())
+        .spawn(move || {
+            use patmat_host::process::BoundedLineRead;
+
+            let is_stopped = || stop_bg.is_stopped(&state, &wake);
+            let mut backoff_ms = 500u64;
+
+            while !is_stopped() {
+                let Ok(mut cmd) = state.hc.build_events_command() else {
+                    if stop_bg.wait_timeout(&state, &wake, Duration::from_millis(backoff_ms)) {
+                        break;
+                    }
+                    backoff_ms = (backoff_ms * 2).min(15_000);
+                    continue;
+                };
+
+                // Single supervisor exclusively owns `child`: sole caller of `try_wait()`,
+                // `kill()`, and `wait()` — completely eliminating PID reuse races and Unix-only
+                // `libc::kill` stopper threads (S-H2 / S-H1.5).
+                let Ok(mut child) = cmd.spawn() else {
+                    if stop_bg.wait_timeout(&state, &wake, Duration::from_millis(backoff_ms)) {
+                        break;
+                    }
+                    backoff_ms = (backoff_ms * 2).min(15_000);
+                    continue;
+                };
+
+                let stream_started = Instant::now();
+                let mut saw_event = false;
+                let mut observed_exit: Option<std::process::ExitStatus> = None;
+
+                if let Some(stdout) = child.stdout.take() {
+                    if let Ok(mut reader) = new_hc_stdout_reader(stdout) {
+                        while !is_stopped() {
+                            match reader
+                                .read_line_interruptible(Duration::from_millis(50), is_stopped)
+                            {
+                                Ok(BoundedLineRead::Line(bytes)) => {
+                                    if is_valid_hc_event_json(&bytes) {
+                                        saw_event = true;
+                                        backoff_ms = 500;
+                                        wake.notify();
+                                    }
+                                }
+                                Ok(BoundedLineRead::OversizedDiscarded) => {
+                                    // Safely discarded >64 KiB line without OOM or logging payload.
+                                }
+                                Ok(BoundedLineRead::Timeout) => {
+                                    if let Ok(Some(st)) = child.try_wait() {
+                                        observed_exit = Some(st);
+                                        break;
+                                    }
+                                }
+                                Ok(BoundedLineRead::Eof) | Err(_) => break,
+                            }
+                        }
+                    }
+                }
+
+                // Unified single-owner cleanup: only kill if the child has NOT already exited,
+                // then reap unconditionally so no zombie or PID reuse race can occur.
+                if observed_exit.is_none() {
+                    match child.try_wait() {
+                        Ok(Some(st)) => observed_exit = Some(st),
+                        _ => {
+                            let _ = child.kill();
+                            observed_exit = child.wait().ok();
+                        }
+                    }
+                }
+
+                if is_stopped() {
+                    break;
+                }
+
+                // Trigger a resync scan after a real stream disconnect so events missed during
+                // disconnect are reconciled immediately without waiting for the 5s/10s poll.
+                let exited_cleanly = observed_exit.is_some_and(|st| st.success());
+                if saw_event
+                    || exited_cleanly
+                    || stream_started.elapsed() >= Duration::from_millis(150)
+                {
+                    wake.notify();
+                }
+
+                if stop_bg.wait_timeout(&state, &wake, Duration::from_millis(backoff_ms)) {
+                    break;
+                }
+                backoff_ms = (backoff_ms * 2).min(15_000);
+            }
+        })
+        .ok()?;
+
+    Some(ManagedWatcher {
+        stop,
+        worker: Some(worker),
+    })
+}
+
+fn spawn_herdr_events_watcher(
+    state: Arc<DaemonState>,
+    wake: Arc<DiscoveryWake>,
+    endpoint: String,
+) -> Option<ManagedWatcher> {
+    let stop = Arc::new(WatcherStop::default());
+    let stop_bg = Arc::clone(&stop);
+
+    let worker = std::thread::Builder::new()
+        .name("herdr-events-watch".into())
+        .spawn(move || {
+            use patmat_host::herdr::{HerdrEventPoll, HerdrEventSubscription};
+
+            let is_stopped = || stop_bg.is_stopped(&state, &wake);
+            let mut backoff_ms = 500u64;
+
+            while !is_stopped() {
+                let mut sub = match HerdrEventSubscription::connect(
+                    &endpoint,
+                    Duration::from_secs(2),
+                    is_stopped,
+                ) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        // Unsupported / unreachable / non-Unix endpoint degrades safely to the 5s
+                        // compensation scan while backing off up to 15s.
+                        if stop_bg.wait_timeout(&state, &wake, Duration::from_millis(backoff_ms)) {
+                            break;
+                        }
+                        backoff_ms = (backoff_ms * 2).min(15_000);
+                        continue;
+                    }
+                };
+
+                let stream_started = Instant::now();
+                let mut saw_event = false;
+                while !is_stopped() {
+                    match sub.poll_next(Duration::from_millis(50), is_stopped) {
+                        HerdrEventPoll::Event => {
+                            saw_event = true;
+                            backoff_ms = 500;
+                            wake.notify();
+                        }
+                        HerdrEventPoll::Idle => continue,
+                        HerdrEventPoll::Disconnected => break,
+                    }
+                }
+                drop(sub);
+
+                if is_stopped() {
+                    break;
+                }
+
+                // Trigger a resync scan after disconnect so missed events are reconciled.
+                if saw_event || stream_started.elapsed() >= Duration::from_millis(150) {
+                    backoff_ms = 500;
+                }
+                wake.notify();
+
+                if stop_bg.wait_timeout(&state, &wake, Duration::from_millis(backoff_ms)) {
+                    break;
+                }
+                backoff_ms = (backoff_ms * 2).min(15_000);
+            }
+        })
+        .ok()?;
+
+    Some(ManagedWatcher {
+        stop,
+        worker: Some(worker),
+    })
+}
+
 pub(crate) fn discover_all_workspace_agents(state: &DaemonState, now_ms: i64) -> DiscoverySnapshot {
     let mut discovered_agents = Vec::new();
     let mut unavailable = Vec::new();
     let mut session_entries = Vec::new();
+    let mut active_herdr_sessions = Vec::new();
+    let mut herdr_listing_succeeded = false;
+
+    if state.is_stopping() {
+        return DiscoverySnapshot {
+            agents: discovered_agents,
+            unavailable_sessions: unavailable,
+            sessions: session_entries,
+            active_herdr_sessions,
+            herdr_listing_succeeded,
+        };
+    }
 
     // Load previously known workspace sessions so we can distinguish `unreachable` (preserved
     // without ending instances) vs confirmed `exited` vs `undiscovered` (Issue #35 AC1).
@@ -2907,15 +3903,17 @@ pub(crate) fn discover_all_workspace_agents(state: &DaemonState, now_ms: i64) ->
     let mut seen_session_ids: HashSet<String> = HashSet::new();
 
     // 1. Discover `herdr` sessions (running and explicitly stopped) when `herdr` is installed.
-    if state.exec_env.herdr_bin.is_some() {
+    if state.exec_env.herdr_bin.is_some() && !state.is_stopping() {
         match state.herdr.list_all_sessions() {
             Ok(mut listing) => {
+                herdr_listing_succeeded = true;
                 // In isolated test mode, single-session mock `herdr` without `sessions.json`
                 // falls back to a logical default session if `herdr agent list` responds.
                 if !listing.authoritative
                     && listing.running.is_empty()
                     && listing.stopped.is_empty()
                     && state.paths.test_mode
+                    && !state.is_stopping()
                 {
                     let default_sock = state
                         .exec_env
@@ -2933,9 +3931,13 @@ pub(crate) fn discover_all_workspace_agents(state: &DaemonState, now_ms: i64) ->
                         listing.running.push(probe_session);
                     }
                 }
+                active_herdr_sessions = listing.running.clone();
                 let running_endpoints: HashSet<String> =
                     listing.running.iter().map(|s| s.endpoint.clone()).collect();
                 for session in listing.running {
+                    if state.is_stopping() {
+                        break;
+                    }
                     let sess_entry = collect_session_agents(
                         state,
                         &state.herdr,
@@ -2955,10 +3957,13 @@ pub(crate) fn discover_all_workspace_agents(state: &DaemonState, now_ms: i64) ->
                 // explicitly stopped (`running: false`) or previously known absent `herdr`
                 // session is confirmed exited (NOT unreachable): mark its remaining live
                 // instances ended and surface it with `status = exited`.
-                if listing.authoritative {
+                if listing.authoritative && !state.is_stopping() {
                     let mut stopped_endpoints: HashSet<String> =
                         listing.stopped.iter().map(|s| s.endpoint.clone()).collect();
                     for prev in &known_sessions {
+                        if state.is_stopping() {
+                            break;
+                        }
                         if prev.host != HostKind::Herdr
                             || seen_session_ids.contains(&prev.session_id)
                             || running_endpoints.contains(&prev.endpoint)
@@ -2973,15 +3978,15 @@ pub(crate) fn discover_all_workspace_agents(state: &DaemonState, now_ms: i64) ->
                         };
                         let sess_lock = state.session_reconcile_lock(&ws);
                         let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
-                        let archived = {
+                        let terminated = {
                             let mut store = state.store();
                             let ended = store
-                                .mark_missing_instances_ended_and_archive_turns(
+                                .mark_missing_instances_ended_and_archive_turns_detailed(
                                     &prev.session_id,
                                     &[],
                                     now_ms,
                                 )
-                                .map(|(_, asks)| asks)
+                                .map(|(_, outcome)| outcome)
                                 .unwrap_or_default();
                             let _ = store.mark_missing_active_reservations_orphan(
                                 &prev.session_id,
@@ -2990,8 +3995,11 @@ pub(crate) fn discover_all_workspace_agents(state: &DaemonState, now_ms: i64) ->
                             );
                             ended
                         };
-                        for ask_id in archived {
+                        for ask_id in terminated.ended_ask_ids {
                             state.waiters.notify_ask(&ask_id);
+                        }
+                        for target_id in terminated.notification_target_ids {
+                            state.queue.nudge_target(&target_id);
                         }
                         let entry = {
                             let store = state.store();
@@ -3033,7 +4041,7 @@ pub(crate) fn discover_all_workspace_agents(state: &DaemonState, now_ms: i64) ->
                             });
                         }
                     }
-                } else {
+                } else if !state.is_stopping() {
                     // Non-authoritative herdr session listing: never falsely mark previously known
                     // sessions as exited; surface them as `undiscovered` while keeping instances live.
                     let store = state.store();
@@ -3089,10 +4097,13 @@ pub(crate) fn discover_all_workspace_agents(state: &DaemonState, now_ms: i64) ->
     }
 
     // 2. Discover `hc` (Herdr app) workspace session when `hc` is installed.
-    if state.exec_env.hc_bin.is_some() {
+    if state.exec_env.hc_bin.is_some() && !state.is_stopping() {
         match state.hc.discover_sessions() {
             Ok(sessions) => {
                 for session in sessions {
+                    if state.is_stopping() {
+                        break;
+                    }
                     let sess_entry = collect_session_agents(
                         state,
                         &state.hc,
@@ -3154,6 +4165,8 @@ pub(crate) fn discover_all_workspace_agents(state: &DaemonState, now_ms: i64) ->
         agents: discovered_agents,
         unavailable_sessions: unavailable,
         sessions: session_entries,
+        active_herdr_sessions,
+        herdr_listing_succeeded,
     }
 }
 
@@ -3283,13 +4296,14 @@ fn collect_session_agents(
                 live_panes.push(p.as_str());
             }
         }
-        let mut archived = Vec::new();
-        if let Ok((_, mut ended_asks)) = store.mark_missing_instances_ended_and_archive_turns(
+        let mut terminated = patmat_store::TerminatedQueueOutcome::default();
+        let mut unblocked_inst_ids: Vec<String> = Vec::new();
+        if let Ok((_, outcome)) = store.mark_missing_instances_ended_and_archive_turns_detailed(
             &sess_rec.session_id,
             &live_panes,
             now_ms,
         ) {
-            archived.append(&mut ended_asks);
+            terminated.merge(outcome);
         }
         let _ = store.mark_missing_active_reservations_orphan(
             &sess_rec.session_id,
@@ -3299,16 +4313,18 @@ fn collect_session_agents(
         let mut map = HashMap::new();
         for a in &roster {
             if let Some(inc) = &a.incarnation {
-                if let Ok((rec, mut rep_archived)) = store.reconcile_instance_with_archived_turns(
-                    &sess_rec.session_id,
-                    &a.pane_id,
-                    &a.kind,
-                    inc,
-                    a.name.as_deref(),
-                    now_ms,
-                    random_16,
-                ) {
-                    archived.append(&mut rep_archived);
+                if let Ok((rec, rep_outcome)) = store
+                    .reconcile_instance_with_archived_turns_detailed(
+                        &sess_rec.session_id,
+                        &a.pane_id,
+                        &a.kind,
+                        inc,
+                        a.name.as_deref(),
+                        now_ms,
+                        random_16,
+                    )
+                {
+                    terminated.merge(rep_outcome);
                     map.insert(a.pane_id.clone(), rec);
                 }
             } else if session.host == HostKind::Herdr {
@@ -3323,16 +4339,14 @@ fn collect_session_agents(
                             && existing.incarnation_value == placeholder.value
                         {
                             map.insert(a.pane_id.clone(), existing);
-                        } else if let Ok(mut rep_archived) = store
-                            .end_instance_archive_turns_and_release_reservation(
+                        } else if let Ok(rep_outcome) = store
+                            .end_instance_archive_turns_and_release_reservation_detailed(
                                 &existing.instance_id,
                                 now_ms,
                             )
                         {
-                            state
-                                .prompts
-                                .observe_unblocked(&existing.instance_id, now_ms);
-                            archived.append(&mut rep_archived);
+                            unblocked_inst_ids.push(existing.instance_id);
+                            terminated.merge(rep_outcome);
                         }
                     }
                 }
@@ -3365,8 +4379,14 @@ fn collect_session_agents(
             .collect();
 
         drop(store);
-        for ask_id in archived {
+        for inst_id in unblocked_inst_ids {
+            state.prompts.observe_unblocked(&inst_id, now_ms);
+        }
+        for ask_id in terminated.ended_ask_ids {
             state.waiters.notify_ask(&ask_id);
+        }
+        for target_id in terminated.notification_target_ids {
+            state.queue.nudge_target(&target_id);
         }
         (sess_rec, map, rels, exited)
     };
@@ -3802,7 +4822,9 @@ fn handle_management_dispatch(
     raw_body: &str,
     canonical_args: &[u8],
 ) -> Result<Value, RpcError> {
-    let _mut_guard = MutationGuard::enter(state).map_err(|e| RpcError::application(&e))?;
+    let _mut_guard = state
+        .try_enter_mutation()
+        .map_err(|e| RpcError::application(&e))?;
 
     if !is_id(IdKind::Operation, op_id) {
         return Err(RpcError::application(
@@ -5460,10 +6482,67 @@ pub fn handle_manage_get_result(
 
     let is_full_scope = caller.management_scope.allows(ManagementScope::Full);
 
-    // 1. Initial lookup (Q16 L1501-1505 + #43 AC5: authorized management principal may read by
-    //    exact ID across sessions without rewriting original principal/conversation; `Full` scope
-    //    entries can also track tasks cross-entry by `operation_id`, while `LegacyBasic` pairings
-    //    remain restricted on `operation_id` to their own `principal_id`).
+    // P1 / FIX-01: Unified resource-level authorization for `legacy_basic` pairings.
+    // `legacy_basic` may ONLY read its own ordinary Main-Agent `management_ask` records (NEVER
+    // peer asks, parent/child tasks, other management clients' tasks, Phase 3 `send_message`,
+    // sub-agent tasks, queued `tell`, or `start_agent` operation details).
+    let authorize_manage_result_record = |store: &patmat_store::Store,
+                                          rec: &PersistedAskRecord|
+     -> Result<(), RpcError> {
+        if is_full_scope {
+            return Ok(());
+        }
+        let deny = || {
+            RpcError::application(
+                    &PatmatError::new(
+                        ErrorCode::NotAuthorized,
+                        format!(
+                            "legacy pairing is not authorized to read work item {}; upgrade pairing permissions to full management scope.",
+                            rec.id
+                        ),
+                    )
+                    .with_stage("auth")
+                    .with_request_id(&rec.id),
+                )
+        };
+        if rec.from_type != "management" || rec.from_id != caller.principal_id {
+            return Err(deny());
+        }
+        if rec.turn.is_some() {
+            return Err(deny());
+        }
+        if store
+            .get_spawn_relation_any(&rec.to_instance_id)
+            .map_err(|e| RpcError::application(&e))?
+            .is_some()
+            || store
+                .has_unreleased_subagent_reservation_for_instance(&rec.to_instance_id)
+                .map_err(|e| RpcError::application(&e))?
+        {
+            return Err(deny());
+        }
+        if let Some(ref meta) = rec.task_meta {
+            if meta.task_kind != patmat_core::results::TaskKind::ManagementAsk {
+                return Err(deny());
+            }
+        } else {
+            // Historical pre-v4 ask without `task_results_meta`: prove via `operations` that
+            // it was an ordinary legacy `ask` created by this exact principal.
+            let op = store
+                .get_operation(&rec.operation_id)
+                .map_err(|e| RpcError::application(&e))?
+                .ok_or_else(deny)?;
+            if op.principal_id != caller.principal_id || op.method != "ask" {
+                return Err(deny());
+            }
+        }
+        Ok(())
+    };
+
+    // 1. Initial lookup (Q16 L1501-1505 + #43 AC5 + P1/FIX-01): authorized `Full` management
+    //    principals may read by exact ID or `operation_id` across sessions without rewriting
+    //    original principal/conversation; `LegacyBasic` pairings are strictly scoped on BOTH
+    //    `id` and `operation_id` to their own legacy Main-Agent `management_ask` records.
     enum InitialManageLookup {
         Ask(PersistedAskRecord),
         PendingStartOp,
@@ -5477,12 +6556,30 @@ pub fn handle_manage_get_result(
                     .get_ask_record(id)
                     .map_err(|e| RpcError::application(&e))?
                 {
-                    Some(rec) => Ok(InitialManageLookup::Ask(rec)),
+                    Some(rec) => {
+                        authorize_manage_result_record(store, &rec)?;
+                        Ok(InitialManageLookup::Ask(rec))
+                    }
                     None => {
-                        if let Ok(Some(item)) = store.get_queue_item(id) {
+                        if let Some(item) = store
+                            .get_queue_item(id)
+                            .map_err(|e| RpcError::application(&e))?
+                        {
                             if item.message_kind == QueueMessageKind::Tell
                                 && item.state != QueueItemState::Delivered
                             {
+                                if !is_full_scope {
+                                    return Err(RpcError::application(
+                                        &PatmatError::new(
+                                            ErrorCode::NotAuthorized,
+                                            format!(
+                                                "legacy pairing is not authorized to query queued tell {id}; upgrade pairing permissions to full management scope."
+                                            ),
+                                        )
+                                        .with_stage("auth")
+                                        .with_request_id(id),
+                                    ));
+                                }
                                 return Ok(InitialManageLookup::DirectResult(
                                     build_queue_tell_result(store, &item),
                                 ));
@@ -5493,34 +6590,12 @@ pub fn handle_manage_get_result(
                         )))
                     }
                 },
-                (None, Some(op_id)) => match store
-                    .get_ask_by_operation(op_id)
-                    .map_err(|e| RpcError::application(&e))?
-                {
-                    Some(rec) => {
-                        if !is_full_scope {
-                            if let Ok(Some(op)) = store.get_operation(op_id) {
-                                if op.principal_id != caller.principal_id {
-                                    return Err(RpcError::application(
-                                    &PatmatError::new(
-                                        ErrorCode::NotAuthorized,
-                                        format!(
-                                            "caller is not authorized to query operation {op_id}."
-                                        ),
-                                    )
-                                    .with_stage("auth")
-                                    .with_operation_id(op_id),
-                                ));
-                                }
-                            }
-                        }
-                        Ok(InitialManageLookup::Ask(rec))
-                    }
-                    None => {
-                        let op_opt = store
-                            .get_operation(op_id)
-                            .map_err(|e| RpcError::application(&e))?;
-                        let Some(op) = op_opt else {
+                (None, Some(op_id)) => {
+                    let op_opt = store
+                        .get_operation(op_id)
+                        .map_err(|e| RpcError::application(&e))?;
+                    if !is_full_scope {
+                        let Some(ref op) = op_opt else {
                             return Err(RpcError::application(
                                 &PatmatError::new(
                                     ErrorCode::OperationUnknown,
@@ -5531,7 +6606,7 @@ pub fn handle_manage_get_result(
                                 .with_delivery(DeliveryCertainty::Unknown),
                             ));
                         };
-                        if !is_full_scope && op.principal_id != caller.principal_id {
+                        if op.principal_id != caller.principal_id || op.method != "ask" {
                             return Err(RpcError::application(
                                 &PatmatError::new(
                                     ErrorCode::NotAuthorized,
@@ -5541,85 +6616,115 @@ pub fn handle_manage_get_result(
                                 .with_operation_id(op_id),
                             ));
                         }
-                        if matches!(
-                            op.method.as_str(),
-                            "ask" | "send_message" | "spawn" | "start_agent"
-                        ) {
-                            if let Some(rid) = op.request_id.as_deref() {
-                                if let Some(rec) = store
-                                    .get_ask_record(rid)
-                                    .map_err(|e| RpcError::application(&e))?
-                                {
-                                    return Ok(InitialManageLookup::Ask(rec));
-                                } else if store.has_expired_tombstone(rid).unwrap_or(false) {
-                                    return Err(RpcError::application(
-                                        &PatmatError::new(
-                                            ErrorCode::RequestExpired,
-                                            format!("ask {rid} (operation {op_id}) has expired."),
-                                        )
-                                        .with_stage("request")
-                                        .with_request_id(rid)
-                                        .with_operation_id(op_id),
-                                    ));
-                                }
-                            }
-                            if op.method == "start_agent" {
-                                if op.state == "pending" && args.wait_seconds > 0 {
-                                    return Ok(InitialManageLookup::PendingStartOp);
-                                }
-                                if op.state == "failed" {
-                                    if let Some(raw) = op.outcome_json.as_deref() {
-                                        if let Ok(err) = serde_json::from_str::<PatmatError>(raw) {
-                                            return Err(RpcError::application(&err));
-                                        }
-                                    }
-                                }
-                                if op.state == "completed" {
-                                    if let Some(raw) = op.outcome_json.as_deref() {
-                                        if let Ok(st) =
-                                            serde_json::from_str::<patmat_proto::StartAgentResult>(
-                                                raw,
-                                            )
-                                        {
-                                            if let Some(err) = st.initial_prompt_error {
-                                                return Err(RpcError::application(&err));
-                                            }
-                                            return Err(RpcError::application(
+                    }
+
+                    match store
+                        .get_ask_by_operation(op_id)
+                        .map_err(|e| RpcError::application(&e))?
+                    {
+                        Some(rec) => {
+                            authorize_manage_result_record(store, &rec)?;
+                            Ok(InitialManageLookup::Ask(rec))
+                        }
+                        None => {
+                            let Some(op) = op_opt else {
+                                return Err(RpcError::application(
+                                    &PatmatError::new(
+                                        ErrorCode::OperationUnknown,
+                                        format!(
+                                            "no durable ask record found for operation {op_id}."
+                                        ),
+                                    )
+                                    .with_stage("request")
+                                    .with_operation_id(op_id)
+                                    .with_delivery(DeliveryCertainty::Unknown),
+                                ));
+                            };
+                            if matches!(
+                                op.method.as_str(),
+                                "ask" | "send_message" | "spawn" | "start_agent"
+                            ) {
+                                if let Some(rid) = op.request_id.as_deref() {
+                                    if let Some(rec) = store
+                                        .get_ask_record(rid)
+                                        .map_err(|e| RpcError::application(&e))?
+                                    {
+                                        authorize_manage_result_record(store, &rec)?;
+                                        return Ok(InitialManageLookup::Ask(rec));
+                                    } else if store.has_expired_tombstone(rid).unwrap_or(false) {
+                                        return Err(RpcError::application(
                                             &PatmatError::new(
-                                                ErrorCode::UnknownId,
+                                                ErrorCode::RequestExpired,
                                                 format!(
-                                                    "start_agent operation {op_id} launched Main Agent {} ({}, {}) without a first prompt.",
-                                                    st.full_name, st.pane_id, st.instance_id
+                                                    "ask {rid} (operation {op_id}) has expired."
                                                 ),
                                             )
                                             .with_stage("request")
-                                            .with_host(st.host.as_str())
-                                            .with_target(&st.address)
-                                            .with_operation_id(op_id)
-                                            .with_next_step(format!(
-                                                "Send a task to {} with `send_message` or `patmat manage send {}`.",
-                                                st.address, st.address
-                                            )),
+                                            .with_request_id(rid)
+                                            .with_operation_id(op_id),
                                         ));
+                                    }
+                                }
+                                if op.method == "start_agent" {
+                                    if op.state == "pending" && args.wait_seconds > 0 {
+                                        return Ok(InitialManageLookup::PendingStartOp);
+                                    }
+                                    if op.state == "failed" {
+                                        if let Some(raw) = op.outcome_json.as_deref() {
+                                            if let Ok(err) =
+                                                serde_json::from_str::<PatmatError>(raw)
+                                            {
+                                                return Err(RpcError::application(&err));
+                                            }
+                                        }
+                                    }
+                                    if op.state == "completed" {
+                                        if let Some(raw) = op.outcome_json.as_deref() {
+                                            if let Ok(st) = serde_json::from_str::<
+                                                patmat_proto::StartAgentResult,
+                                            >(
+                                                raw
+                                            ) {
+                                                if let Some(err) = st.initial_prompt_error {
+                                                    return Err(RpcError::application(&err));
+                                                }
+                                                return Err(RpcError::application(
+                                                    &PatmatError::new(
+                                                        ErrorCode::UnknownId,
+                                                        format!(
+                                                            "start_agent operation {op_id} launched Main Agent {} ({}, {}) without a first prompt.",
+                                                            st.full_name, st.pane_id, st.instance_id
+                                                        ),
+                                                    )
+                                                    .with_stage("request")
+                                                    .with_host(st.host.as_str())
+                                                    .with_target(&st.address)
+                                                    .with_operation_id(op_id)
+                                                    .with_next_step(format!(
+                                                        "Send a task to {} with `send_message` or `patmat manage send {}`.",
+                                                        st.address, st.address
+                                                    )),
+                                                ));
+                                            }
                                         }
                                     }
                                 }
                             }
+                            Err(RpcError::application(
+                                &PatmatError::new(
+                                    ErrorCode::OperationUnknown,
+                                    format!(
+                                        "operation {op_id} has no durable ask record (method={}, state={}).",
+                                        op.method, op.state
+                                    ),
+                                )
+                                .with_stage("request")
+                                .with_operation_id(op_id)
+                                .with_delivery(DeliveryCertainty::Unknown),
+                            ))
                         }
-                        Err(RpcError::application(
-                        &PatmatError::new(
-                            ErrorCode::OperationUnknown,
-                            format!(
-                                "operation {op_id} has no durable ask record (method={}, state={}).",
-                                op.method, op.state
-                            ),
-                        )
-                        .with_stage("request")
-                        .with_operation_id(op_id)
-                        .with_delivery(DeliveryCertainty::Unknown),
-                    ))
                     }
-                },
+                }
                 _ => unreachable!(),
             }
         };
@@ -6088,7 +7193,9 @@ fn evaluate_manage_terminal(
     }
     if let Some(auto_kind) = ask.task_meta.as_ref().and_then(|m| m.auto_result_kind) {
         return match auto_kind {
-            AutoResultKind::FinalAnswer | AutoResultKind::Clarification => Some(GetResultResult {
+            AutoResultKind::FinalAnswer
+            | AutoResultKind::Clarification
+            | AutoResultKind::Refused => Some(GetResultResult {
                 record: persisted_to_request_record(ask),
                 error: None,
             }),
@@ -6585,6 +7692,7 @@ mod tests {
 
     #[test]
     fn mutation_guard_enter_enforces_dekker_seqcst_protocol() {
+        use std::sync::atomic::Ordering;
         let tmp = tempfile::TempDir::new().unwrap();
         let state_dir = tmp.path().join("state");
         std::fs::create_dir_all(&state_dir).unwrap();
@@ -6606,16 +7714,39 @@ mod tests {
         let state = DaemonState::new("d_test".into(), 1_000, paths, store, exec_env);
 
         {
-            let _g = MutationGuard::enter(&state).unwrap();
+            let _g = state.try_enter_mutation().unwrap();
             assert_eq!(state.active_mutations.load(Ordering::SeqCst), 1);
         }
         assert_eq!(state.active_mutations.load(Ordering::SeqCst), 0);
 
+        // Verify releasing the last management mutation notifies drain waiters immediately via
+        // the unified `DaemonState::try_enter_mutation` path (FIX-20 / Smell-1).
+        let state = std::sync::Arc::new(state);
+        let entered = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let release = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let w_state = std::sync::Arc::clone(&state);
+        let w_entered = std::sync::Arc::clone(&entered);
+        let w_release = std::sync::Arc::clone(&release);
+        let holder = std::thread::spawn(move || {
+            let guard = w_state.try_enter_mutation().unwrap();
+            w_entered.wait();
+            w_release.wait();
+            drop(guard);
+        });
+        entered.wait();
         state.request_stop();
-        let Err(err) = MutationGuard::enter(&state) else {
+        let Err(err) = state.try_enter_mutation() else {
             panic!("expected DaemonStopping after request_stop");
         };
         assert_eq!(err.code, ErrorCode::DaemonStopping);
+        assert_eq!(state.active_mutations.load(Ordering::SeqCst), 1);
+        let d_state = std::sync::Arc::clone(&state);
+        let drainer = std::thread::spawn(move || {
+            d_state.wait_for_active_mutations_drain(Duration::from_secs(2))
+        });
+        release.wait();
+        holder.join().unwrap();
+        assert_eq!(drainer.join().unwrap(), 0);
         assert_eq!(state.active_mutations.load(Ordering::SeqCst), 0);
     }
 
@@ -6929,5 +8060,183 @@ mod tests {
                 err.message
             );
         }
+    }
+
+    #[test]
+    fn m3_invalid_discovery_config_rejects_unknown_fields() {
+        for bad in [
+            r#"{"enable_startup_scan":true,"poll_interval_ms":60000,"enable_hc_events":false}"#,
+            r#"{"initial_scan":true,"unknown_key":1}"#,
+            r#"{"poll_interval_ms":500}"#,
+            r#"{"enable_hc_events":true}"#,
+        ] {
+            assert!(
+                parse_test_discovery_config(bad).is_err(),
+                "TestDiscoveryConfig must reject unknown fields: {bad}"
+            );
+        }
+
+        let valid = parse_test_discovery_config(
+            r#"{"initial_scan":true,"poll_ms":10000,"hc_events":false}"#,
+        )
+        .expect("canonical TestDiscoveryConfig must parse");
+        assert_eq!(
+            valid,
+            TestDiscoveryConfig {
+                initial_scan: true,
+                poll_ms: Some(10_000),
+                hc_events: false,
+                herdr_events: false,
+            }
+        );
+
+        let with_herdr = parse_test_discovery_config(
+            r#"{"initial_scan":false,"poll_ms":10000,"hc_events":true,"herdr_events":true}"#,
+        )
+        .expect("optional herdr_events field must parse");
+        assert_eq!(
+            with_herdr,
+            TestDiscoveryConfig {
+                initial_scan: false,
+                poll_ms: Some(10_000),
+                hc_events: true,
+                herdr_events: true,
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    fn make_m3_unit_state(
+        tmp: &std::path::Path,
+        hc_script: &str,
+        cfg_json: &str,
+    ) -> Arc<DaemonState> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let bin_dir = tmp.join("bin");
+        let state_dir = tmp.join("state");
+        let home_dir = tmp.join("home");
+        let mock_state = tmp.join("mock");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&home_dir).unwrap();
+        std::fs::create_dir_all(&mock_state).unwrap();
+
+        let hc_bin = bin_dir.join("hc");
+        std::fs::write(&hc_bin, hc_script).unwrap();
+        std::fs::set_permissions(&hc_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(state_dir.join("test_discovery_config.json"), cfg_json).unwrap();
+
+        let now = now_utc_ms();
+        let store = patmat_store::Store::open(&state_dir, now).unwrap();
+        let paths = crate::paths::RuntimePaths {
+            daemon_lock: state_dir.join("daemon.lock"),
+            spawn_lock: state_dir.join("spawn.lock"),
+            log_dir: state_dir.join("logs"),
+            backups_dir: state_dir.join("backups"),
+            credentials_dir: state_dir.join("credentials"),
+            config_dir: state_dir.join("config"),
+            socket_path: state_dir.join("d.sock"),
+            runtime_dir: state_dir.clone(),
+            state_dir,
+            test_mode: true,
+            uid: crate::paths::effective_uid(),
+        };
+        let exec_env = patmat_host::process::HostExecEnv {
+            path: format!("{}:/usr/bin:/bin", bin_dir.display()),
+            home: Some(home_dir.to_string_lossy().into_owned()),
+            mock_state: Some(mock_state.to_string_lossy().into_owned()),
+            herdr_bin: None,
+            hc_bin: Some(hc_bin),
+        };
+        Arc::new(DaemonState::new(
+            "d_m3_unit".into(),
+            now,
+            paths,
+            store,
+            exec_env,
+        ))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn m3_stop_joins_silent_watcher_and_reaps_child_unit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hc_script = r#"#!/bin/sh
+if [ "$1" = "events" ]; then
+  printf '%s\n' "$$" >"$MOCK_STATE/watcher.pid"
+  exec /bin/sleep 60
+fi
+exit 1
+"#;
+        let state = make_m3_unit_state(
+            tmp.path(),
+            hc_script,
+            r#"{"initial_scan":false,"poll_ms":10000,"hc_events":true}"#,
+        );
+        let observer = start_discovery_observer(Arc::clone(&state)).unwrap();
+
+        let pid_path = tmp.path().join("mock/watcher.pid");
+        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        while !pid_path.exists() && Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(pid_path.exists(), "silent watcher did not spawn");
+        let pid: i32 = std::fs::read_to_string(&pid_path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, 0);
+
+        let t0 = Instant::now();
+        state.request_stop();
+        observer
+            .shutdown(Instant::now() + Duration::from_secs(3))
+            .expect("shutdown must join silent watcher promptly");
+        assert!(t0.elapsed() < Duration::from_secs(2));
+
+        // Child MUST already be killed and reaped the instant shutdown returns!
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        assert_ne!(rc, 0);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn m3_immediate_child_exit_cannot_signal_reused_pid_unit() {
+        let mut bystander = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+
+        for round in 0..10 {
+            let tmp = tempfile::tempdir().unwrap();
+            let hc_script = "#!/bin/sh\nif [ \"$1\" = \"events\" ]; then exit 0; fi\nexit 1\n";
+            let state = make_m3_unit_state(
+                tmp.path(),
+                hc_script,
+                r#"{"initial_scan":false,"poll_ms":10000,"hc_events":true}"#,
+            );
+            let observer = start_discovery_observer(Arc::clone(&state)).unwrap();
+            std::thread::sleep(Duration::from_millis(20 + (round % 3) * 15));
+            state.request_stop();
+            observer
+                .shutdown(Instant::now() + Duration::from_secs(3))
+                .expect("immediate-exit watcher shutdown must succeed cleanly");
+            assert!(
+                matches!(bystander.try_wait(), Ok(None)),
+                "unrelated bystander must remain alive during round {round}"
+            );
+        }
+
+        let _ = bystander.kill();
+        let _ = bystander.wait();
     }
 }

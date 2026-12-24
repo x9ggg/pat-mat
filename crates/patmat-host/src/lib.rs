@@ -416,6 +416,18 @@ pub trait HostAdapter: Send + Sync {
 
     fn inspect(&self, target: &HostAddress, now_ms: i64) -> HostResult<HostAgent>;
 
+    /// Query live OS PIDs running inside a host pane/terminal (`shell_pid`, foreground PIDs,
+    /// program PID, etc.) for tamper-resistant sub-agent ancestry verification (P2 / P-C3).
+    ///
+    /// Contract:
+    /// - `Ok(Some(pids))` MUST contain at least one valid OS PID (`> 1`).
+    /// - `Ok(None)` means no reliable live PID evidence is available (unsupported or empty).
+    /// - `Err(_)` means probing failed.
+    /// - Callers MUST still defend against third-party implementations returning `Ok(Some(vec![]))`.
+    fn pane_live_pids(&self, _target: &HostAddress) -> HostResult<Option<Vec<i32>>> {
+        Ok(None)
+    }
+
     /// Verify caller claims against live host state on every call (rulings Q12).
     /// `peer_pid` is the kernel-reported IPC peer PID when available.
     fn identify_caller(
@@ -532,6 +544,23 @@ pub trait HostAdapter: Send + Sync {
             "structured dialog key delivery not enabled on this adapter",
         )
         .with_stage("host")
+        .with_host(self.host_kind().as_str()))
+    }
+
+    /// Send prompt-bounded single-line text followed by Enter to a verified target instance
+    /// ONLY when the daemon verified and consumed an active `RestrictedText` prompt_id
+    /// (Phase 3 Spec #78). Default fails closed with `ClientUnsupported`. NEVER echoes text.
+    fn send_dialog_text(
+        &self,
+        _target: &VerifiedInstance,
+        _text: &str,
+        _max_bytes: usize,
+    ) -> HostResult<DialogKeySendOutcome> {
+        Err(PatmatError::new(
+            ErrorCode::ClientUnsupported,
+            "prompt-bounded dialog text delivery is not supported on this host adapter",
+        )
+        .with_stage("answer_dialog")
         .with_host(self.host_kind().as_str()))
     }
 

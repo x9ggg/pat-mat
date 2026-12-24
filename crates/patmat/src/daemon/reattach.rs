@@ -11,7 +11,7 @@
 
 use std::fs;
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use patmat_core::error::{ErrorCode, PatmatError};
@@ -67,14 +67,51 @@ impl ExecutionReattachVerifier for DefaultLocalReattachVerifier {
             None => (None, None),
         };
 
+        let mut observed_acp_session_id = desc.acp_session_id.clone();
+        let mut observed_turn = desc.active_turn;
+        let mut observed_request_id = desc.active_request_id.clone();
+        let mut latest_event_seq = desc.last_event_seq;
+        let mut task_status = if exec_alive {
+            if desc.active_turn.is_some() {
+                DetachedTaskStatus::StillRunning
+            } else {
+                DetachedTaskStatus::Idle
+            }
+        } else {
+            DetachedTaskStatus::Idle
+        };
+
         let (bridge_socket_safe, bridge_reachable) =
             if desc.transport == ExecutionTransportKind::DetachedAcpBridge {
                 match desc.reattach_socket.as_deref() {
                     Some(sock) => {
-                        let safe = verify_reattach_socket_safe(Path::new(sock), self.expected_uid);
-                        let reachable =
-                            safe && crate::sys::LocalIpcStream::connect(Path::new(sock)).is_ok();
-                        (safe, reachable)
+                        let sock_path = Path::new(sock);
+                        let safe = crate::daemon::dsh::bridge::verify_bridge_socket_safe(
+                            sock_path,
+                            self.expected_uid,
+                        );
+                        if !safe {
+                            (false, false)
+                        } else {
+                            match crate::daemon::dsh::bridge::probe_detached_bridge(
+                                sock_path,
+                                self.expected_uid,
+                            ) {
+                                Ok(probe) if probe.ok => {
+                                    observed_acp_session_id = if probe.acp_session_id.is_empty() {
+                                        None
+                                    } else {
+                                        Some(probe.acp_session_id)
+                                    };
+                                    observed_turn = probe.active_turn;
+                                    observed_request_id = probe.active_request_id;
+                                    latest_event_seq = probe.latest_event_seq;
+                                    task_status = probe.task_status;
+                                    (true, true)
+                                }
+                                Ok(_) | Err(_) => (true, false),
+                            }
+                        }
                     }
                     None => (false, false),
                 }
@@ -91,41 +128,14 @@ impl ExecutionReattachVerifier for DefaultLocalReattachVerifier {
             observed_exec_start_time_us: observed_exec_start,
             observed_wrapper_alive,
             observed_wrapper_start_time_us: observed_wrapper_start,
-            observed_acp_session_id: desc.acp_session_id.clone(),
-            observed_turn: desc.active_turn,
-            observed_request_id: desc.active_request_id.clone(),
+            observed_acp_session_id,
+            observed_turn,
+            observed_request_id,
             bridge_socket_safe,
             bridge_reachable,
-            latest_event_seq: desc.last_event_seq,
-            task_status: if exec_alive {
-                if desc.active_turn.is_some() {
-                    DetachedTaskStatus::StillRunning
-                } else {
-                    DetachedTaskStatus::Idle
-                }
-            } else {
-                DetachedTaskStatus::Idle
-            },
+            latest_event_seq,
+            task_status,
         }
-    }
-}
-
-fn verify_reattach_socket_safe(path: &Path, expected_uid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        let Ok(meta) = fs::symlink_metadata(path) else {
-            return false;
-        };
-        if meta.file_type().is_symlink() || meta.uid() != expected_uid {
-            return false;
-        }
-        let mode = meta.permissions().mode() & 0o777;
-        (mode & 0o077) == 0
-    }
-    #[cfg(windows)]
-    {
-        let _ = expected_uid;
-        patmat::sys_windows::verify_owner_only_path(path, "daemon").is_ok()
     }
 }
 
@@ -401,5 +411,54 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s5_default_reattach_verifier_rejects_regular_file_masquerading_as_detached_bridge_socket() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let sock_dir = tmp.path().join("sockdir");
+        fs::create_dir_all(&sock_dir).unwrap();
+        fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let fake_sock = sock_dir.join("bridge.sock");
+        fs::write(&fake_sock, "not a unix socket").unwrap();
+        fs::set_permissions(&fake_sock, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let desc = ExecutionReattachDescriptor {
+            schema_version: REATTACH_DESCRIPTOR_SCHEMA_VERSION,
+            handle_id: "exec_fake_sock".into(),
+            instance_id: "i_dsh_fake".into(),
+            owner_kind: ExecutionOwnerKind::IndependentMainAgent,
+            transport: ExecutionTransportKind::DetachedAcpBridge,
+            host: HostKind::Herdr,
+            session_name: "s1".into(),
+            endpoint: "/tmp/herdr.sock".into(),
+            host_generation: "g1".into(),
+            pane_id: "w1:p9".into(),
+            agent_kind: "dsh".into(),
+            wrapper_pid: Some(std::process::id()),
+            wrapper_start_time_us: None,
+            exec_pid: std::process::id(),
+            exec_start_time_us: 1_000,
+            acp_session_id: Some("acp-1".into()),
+            active_turn: None,
+            active_request_id: None,
+            reattach_socket: Some(fake_sock.to_string_lossy().into_owned()),
+            last_event_seq: 1,
+            last_daemon_generation: 1,
+            detached_at_ms: Some(1_000),
+            updated_at_ms: 1_000,
+            invariants: ExecutionSideInvariants::REQUIRED,
+        };
+        let obs = DefaultLocalReattachVerifier {
+            expected_uid: crate::paths::effective_uid(),
+        }
+        .observe_handle(&desc);
+        assert!(
+            !obs.bridge_reachable && !obs.bridge_socket_safe,
+            "regular file masquerading as detached bridge socket must fail closed: {obs:?}"
+        );
     }
 }

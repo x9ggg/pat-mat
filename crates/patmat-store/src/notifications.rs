@@ -59,6 +59,7 @@ pub const NOTIFICATION_JOB_PAYLOAD_ALLOWED_KEYS: &[&str] = &[
     "outcome_label",
     "auto_result_kind",
     "origin_address",
+    "error_code",
 ];
 
 const NOTIFICATION_JOB_SELECT_COLS: &str = "seq, task_id, task_kind, notification_kind, \
@@ -3931,10 +3932,10 @@ mod tests {
             (asker.instance_id, worker.instance_id, a1, a2)
         };
 
-        // 2. Upgrade via production `Store::open` -> SCHEMA_VERSION == 6, clean FK & integrity check.
+        // 2. Upgrade via production `Store::open` -> current SCHEMA_VERSION (>= 6), clean FK & integrity check.
         let mut store = Store::open(dir.path(), t0 + 100).unwrap();
         assert_eq!(store.schema_version(), crate::SCHEMA_VERSION);
-        assert_eq!(crate::SCHEMA_VERSION, 6);
+        const { assert!(crate::SCHEMA_VERSION >= NOTIFICATION_JOBS_SCHEMA_VERSION) };
         assert_eq!(store.max_notification_job_seq().unwrap(), 0);
         let snap_empty = store.inspect_active_work().unwrap();
         assert_eq!(snap_empty.max_notification_seq, Some(0));

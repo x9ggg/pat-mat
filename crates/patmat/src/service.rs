@@ -520,6 +520,36 @@ pub fn current_login_session_id(#[allow(unused_variables)] test_mode: bool) -> O
 
     #[cfg(target_os = "macos")]
     {
+        // P7 / FIX-12: Combine `kern.bootsessionuuid` with macOS BSM audit session ID (`ai_asid`
+        // via `getaudit_addr`) so logout + re-login WITHOUT reboot produces a fresh login session
+        // ID (allowing `--login-autostart` to wake a manually stopped daemon), while CLI and
+        // launchd Aqua LaunchAgent within the same GUI login session observe the exact same ID.
+        #[repr(C)]
+        struct AuMask {
+            am_success: u32,
+            am_failure: u32,
+        }
+        #[repr(C)]
+        struct AuTidAddr {
+            at_port: u32,
+            at_type: u32,
+            at_addr: [u32; 4],
+        }
+        #[repr(C)]
+        struct AuditInfoAddr {
+            ai_auid: u32,
+            ai_mask: AuMask,
+            ai_termid: AuTidAddr,
+            ai_asid: i32,
+            ai_flags: u64,
+        }
+        unsafe extern "C" {
+            fn getaudit_addr(
+                auditinfo_addr: *mut AuditInfoAddr,
+                length: libc::c_int,
+            ) -> libc::c_int;
+        }
+
         let mut buf = [0u8; 128];
         let mut len = buf.len();
         let name = c"kern.bootsessionuuid";
@@ -532,15 +562,45 @@ pub fn current_login_session_id(#[allow(unused_variables)] test_mode: bool) -> O
                 0,
             )
         };
-        if rc == 0 && len > 0 {
+        let boot_uuid = if rc == 0 && len > 0 {
             let slice = &buf[..len];
             let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-            if let Ok(s) = std::str::from_utf8(&slice[..end]) {
-                let trimmed = s.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
-                }
-            }
+            std::str::from_utf8(&slice[..end])
+                .ok()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        };
+
+        let mut audit = AuditInfoAddr {
+            ai_auid: 0,
+            ai_mask: AuMask {
+                am_success: 0,
+                am_failure: 0,
+            },
+            ai_termid: AuTidAddr {
+                at_port: 0,
+                at_type: 0,
+                at_addr: [0; 4],
+            },
+            ai_asid: 0,
+            ai_flags: 0,
+        };
+        let audit_rc = unsafe {
+            getaudit_addr(
+                &mut audit as *mut AuditInfoAddr,
+                std::mem::size_of::<AuditInfoAddr>() as libc::c_int,
+            )
+        };
+        let asid = (audit_rc == 0 && audit.ai_asid > 0).then_some(audit.ai_asid);
+
+        match (boot_uuid, asid) {
+            (Some(boot), Some(sid)) => return Some(format!("macos:{boot}:{sid}")),
+            (Some(boot), None) => return Some(format!("macos:{boot}")),
+            (None, Some(sid)) => return Some(format!("macos:asid:{sid}")),
+            (None, None) => {}
         }
     }
 
@@ -850,13 +910,21 @@ pub fn probe_login_autostart_for_platform(
 }
 
 /// Passively read the most recent strictly redacted daemon error from `service-state.json` or
-/// the bounded tail of `logs/daemon.log` (zero writes, refuses symlinks).
+/// the bounded tail of `logs/daemon.log` (zero writes, `O_NOFOLLOW | O_NONBLOCK`, bounded tail,
+/// byte-safe UTF-8 slicing; S4 / FIX-11).
 pub fn read_last_daemon_error_readonly(
     paths: &RuntimePaths,
     state_rec: Option<&ServiceLifecycleRecord>,
 ) -> Option<LastDaemonError> {
     if let Some(err) = state_rec.and_then(|r| r.last_error.clone()) {
-        return Some(err);
+        return Some(LastDaemonError::redacted(
+            err.timestamp_ms,
+            err.code,
+            err.stage,
+            err.method,
+            &err.summary,
+            err.next_step,
+        ));
     }
 
     let log_path = paths.log_dir.join("daemon.log");
@@ -867,23 +935,45 @@ pub fn read_last_daemon_error_readonly(
             .flatten()?;
         (verified.file, verified.inspected.file_size)
     };
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    let (mut file, len) = {
+        let f = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&log_path)
+            .ok()?;
+        let meta = f.metadata().ok()?;
+        if !meta.file_type().is_file() || meta.uid() != paths.uid {
+            return None;
+        }
+        (f, meta.len())
+    };
+    #[cfg(not(any(unix, windows)))]
     let (mut file, len) = {
         let meta = fs::symlink_metadata(&log_path).ok()?;
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
             return None;
         }
-        #[cfg(unix)]
-        if meta.uid() != paths.uid {
-            return None;
-        }
         (fs::File::open(&log_path).ok()?, meta.len())
     };
-    if len > MAX_DAEMON_LOG_TAIL_BYTES {
-        let _ = file.seek(SeekFrom::Start(len - MAX_DAEMON_LOG_TAIL_BYTES));
+
+    let sought_into_middle = len > MAX_DAEMON_LOG_TAIL_BYTES;
+    if sought_into_middle {
+        file.seek(SeekFrom::Start(len - MAX_DAEMON_LOG_TAIL_BYTES))
+            .ok()?;
     }
-    let mut buf = String::new();
-    file.read_to_string(&mut buf).ok()?;
+    let mut raw_bytes = Vec::new();
+    file.take(MAX_DAEMON_LOG_TAIL_BYTES)
+        .read_to_end(&mut raw_bytes)
+        .ok()?;
+    let slice: &[u8] = if sought_into_middle {
+        // Drop any partial UTF-8 sequence or half JSON line at the seek boundary.
+        let pos = raw_bytes.iter().position(|&b| b == b'\n')?;
+        &raw_bytes[pos + 1..]
+    } else {
+        &raw_bytes
+    };
+    let buf = String::from_utf8_lossy(slice);
 
     for line in buf.lines().rev() {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -1788,5 +1878,64 @@ mod atomic_replace_tests {
                 );
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s4_read_last_daemon_error_readonly_rejects_symlink_and_bounds_tail_utf8_safely() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let rt_dir = tmp.path().join("rt");
+        let log_dir = state_dir.join("logs");
+        fs::create_dir_all(&log_dir).unwrap();
+        fs::create_dir_all(&rt_dir).unwrap();
+        let uid = crate::paths::effective_uid();
+        let paths = RuntimePaths {
+            daemon_lock: state_dir.join("daemon.lock"),
+            spawn_lock: state_dir.join("spawn.lock"),
+            log_dir: log_dir.clone(),
+            backups_dir: state_dir.join("backups"),
+            credentials_dir: state_dir.join("credentials"),
+            config_dir: state_dir.join("config"),
+            socket_path: rt_dir.join("d.sock"),
+            state_dir,
+            runtime_dir: rt_dir,
+            test_mode: true,
+            uid,
+        };
+        let log_path = log_dir.join("daemon.log");
+
+        // 1. Symlinked daemon.log MUST fail closed (returns None, never follows symlink!).
+        let outside = tmp.path().join("outside-secret.log");
+        fs::write(
+            &outside,
+            r#"{"timestamp":1700000000000,"error_code":"secret_leaked","method":"ask","stage":"daemon"}"#,
+        )
+        .unwrap();
+        symlink(&outside, &log_path).unwrap();
+        assert!(
+            read_last_daemon_error_readonly(&paths, None).is_none(),
+            "symlinked daemon.log must never be read"
+        );
+        fs::remove_file(&log_path).unwrap();
+
+        // 2. Oversized daemon.log with multi-byte UTF-8 characters near tail boundary reads safely
+        //    within MAX_DAEMON_LOG_TAIL_BYTES and extracts the sanitized final JSON error entry!
+        let mut big = String::new();
+        for _ in 0..3_000 {
+            big.push_str("{\"msg\":\"日志信息测试填充行 multi-byte-utf8-padding-0123456789\"}\n");
+        }
+        big.push_str(
+            "{\"timestamp\":1700000000123,\"error_code\":\"\\u001b[31mfinal_bounded_failure\\u001b[0m\",\"method\":\"ask\",\"stage\":\"daemon\"}\n",
+        );
+        fs::write(&log_path, &big).unwrap();
+        let found = read_last_daemon_error_readonly(&paths, None)
+            .expect("must extract bounded tail error from large UTF-8 daemon.log");
+        assert!(found.summary.contains("final_bounded_failure"));
+        assert!(!found.summary.contains("[31m"));
+        assert!(!found.summary.contains('\x1b'));
+        assert!(!found.code.contains("[31m"));
     }
 }

@@ -51,7 +51,7 @@ use serde_json::Value;
 use crate::daemon::auto_result;
 use crate::daemon::dsh;
 use crate::daemon::handlers::manage::{
-    ManagementAuthRequest, MutationGuard, VerifiedManagementCaller, authorize_management_operation,
+    ManagementAuthRequest, VerifiedManagementCaller, authorize_management_operation,
     classify_missing_management_target, discover_all_workspace_agents,
 };
 use crate::daemon::queue::{DispatchOutcome, try_dispatch_item_now};
@@ -437,7 +437,9 @@ pub fn handle_start_agent(
                 .with_stage("admission"),
         ));
     }
-    let _mut_guard = MutationGuard::enter(state).map_err(|e| RpcError::application(&e))?;
+    let _mut_guard = state
+        .try_enter_mutation()
+        .map_err(|e| RpcError::application(&e))?;
 
     // 1. Validate basic prompt/host invariants BEFORE authorizing so obvious input errors fail
     //    fast without unnecessary prompts (while keeping `dsh` -> `ClientUnsupported` exit 12).
@@ -2696,7 +2698,9 @@ pub fn handle_rename_agent(
                 .with_stage("admission"),
         ));
     }
-    let _mut_guard = MutationGuard::enter(state).map_err(|e| RpcError::application(&e))?;
+    let _mut_guard = state
+        .try_enter_mutation()
+        .map_err(|e| RpcError::application(&e))?;
 
     // 1. Validate target selector, new `full_name` syntax, and optional short `name` upfront.
     let target_query =

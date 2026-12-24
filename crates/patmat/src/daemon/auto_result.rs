@@ -515,6 +515,7 @@ fn observe_auto_result_for_ask_opts_guarded(
             state,
             &ask,
             &meta,
+            target_sess.as_ref(),
             expected_sid.as_deref(),
             &input_marker,
             baseline_offset,
@@ -687,6 +688,7 @@ fn observe_auto_result_for_ask_opts_guarded(
                         }
                         let notif_kind = match kind {
                             AutoResultKind::FinalAnswer => NotificationKind::Success,
+                            AutoResultKind::Refused => NotificationKind::Refusal,
                             AutoResultKind::Clarification
                             | AutoResultKind::Failed
                             | AutoResultKind::Interrupted => NotificationKind::Failure,
@@ -709,10 +711,12 @@ fn observe_auto_result_for_ask_opts_guarded(
                             AutoResultKind::Clarification => "clarification",
                             AutoResultKind::NoOutput => "no_output",
                             AutoResultKind::Failed => "failed",
+                            AutoResultKind::Refused => "refused",
                             AutoResultKind::Interrupted => "interrupted",
                         };
                         let notif_body = body.as_deref().unwrap_or(match kind {
                             AutoResultKind::Failed => "Task failed without final answer text.",
+                            AutoResultKind::Refused => "Agent refused the task.",
                             AutoResultKind::Interrupted => "Task turn was interrupted.",
                             AutoResultKind::Clarification => {
                                 "Agent requested clarification before completing the task."
@@ -771,6 +775,7 @@ fn observe_codex_transcript(
     state: &DaemonState,
     ask: &PersistedAskRecord,
     meta: &patmat_store::TaskResultMetaRecord,
+    target_sess: Option<&patmat_store::SessionRecord>,
     expected_sid: Option<&str>,
     input_marker: &str,
     baseline_offset: u64,
@@ -782,6 +787,27 @@ fn observe_codex_transcript(
     let (match_outcome, matched_path): (CodexMatchOutcome, Option<String>) = if let Some(sid) =
         expected_sid
     {
+        let peers = {
+            let store = state.store();
+            match store.inspect_other_live_transcript_peers(
+                "codex",
+                &ask.to_instance_id,
+                Some(sid),
+                meta.target_cwd.as_deref(),
+            ) {
+                Ok(p) => p,
+                Err(_) => {
+                    return UnifiedOutcome::Unmatched {
+                        reason: "codex_peer_inspection_failed",
+                    };
+                }
+            }
+        };
+        if peers.duplicate_session_id_conflict {
+            return UnifiedOutcome::Unmatched {
+                reason: "duplicate_session_id",
+            };
+        }
         let bound_file = meta
             .transcript_path
             .as_deref()
@@ -809,20 +835,72 @@ fn observe_codex_transcript(
             }
         }
     } else if sessions_dir.is_dir() {
-        let excluded_sids = {
+        let mut peers = {
             let store = state.store();
-            store
-                .list_other_live_codex_session_ids(&ask.to_instance_id)
-                .unwrap_or_default()
+            match store.inspect_other_live_transcript_peers(
+                "codex",
+                &ask.to_instance_id,
+                None,
+                meta.target_cwd.as_deref(),
+            ) {
+                Ok(p) => p,
+                Err(_) => {
+                    return UnifiedOutcome::Unmatched {
+                        reason: "codex_peer_inspection_failed",
+                    };
+                }
+            }
         };
-        let excluded_refs: Vec<&str> = excluded_sids.iter().map(String::as_str).collect();
+        if peers.unverified_ambiguous_count > 0 {
+            return UnifiedOutcome::Unmatched {
+                reason: "ambiguous_same_cwd_unverified_codex_instances",
+            };
+        }
+        let excluded_refs: Vec<&str> = peers
+            .verified_session_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
         let candidates = scan_codex_rollout_files(&sessions_dir);
-        let filtered = filter_unverified_codex_candidates(
+        let mut filtered = filter_unverified_codex_candidates(
             &candidates,
             meta.target_cwd.as_deref(),
             &excluded_refs,
             ask.created_at,
         );
+        if !filtered.is_empty() {
+            // Only consult the live host roster once an actual candidate transcript exists on disk
+            // (detects unpersisted same-directory Codex peers without spawning host subprocesses on
+            // idle observer sweeps).
+            let prev_verified_len = peers.verified_session_ids.len();
+            augment_peers_from_live_host(
+                state,
+                target_sess,
+                &ask.to_pane_id,
+                "codex",
+                None,
+                meta.target_cwd.as_deref(),
+                &mut peers,
+            );
+            if peers.unverified_ambiguous_count > 0 {
+                return UnifiedOutcome::Unmatched {
+                    reason: "ambiguous_same_cwd_unverified_codex_instances",
+                };
+            }
+            if peers.verified_session_ids.len() != prev_verified_len {
+                let updated_excluded: Vec<&str> = peers
+                    .verified_session_ids
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                filtered = filter_unverified_codex_candidates(
+                    &candidates,
+                    meta.target_cwd.as_deref(),
+                    &updated_excluded,
+                    ask.created_at,
+                );
+            }
+        }
         let mut matched_entries = Vec::new();
         let mut any_in_progress = false;
         for cand in filtered {
@@ -839,7 +917,7 @@ fn observe_codex_transcript(
                 CodexMatchOutcome::NotFoundYet | CodexMatchOutcome::Unmatched { .. } => {}
             }
         }
-        if matched_entries.len() == 1 {
+        if matched_entries.len() == 1 && !any_in_progress {
             let (kind, body, evidence, path) = matched_entries.remove(0);
             (
                 CodexMatchOutcome::Matched {
@@ -849,7 +927,7 @@ fn observe_codex_transcript(
                 },
                 Some(path),
             )
-        } else if matched_entries.len() > 1 {
+        } else if matched_entries.len() > 1 || (matched_entries.len() == 1 && any_in_progress) {
             (
                 CodexMatchOutcome::Unmatched {
                     reason: "ambiguous_unverified_codex_candidates",
@@ -970,14 +1048,19 @@ fn observe_agy_transcript(
     };
     let mut peers = {
         let store = state.store();
-        store
-            .inspect_other_live_transcript_peers(
-                "agy",
-                &ask.to_instance_id,
-                expected_sid,
-                meta.target_cwd.as_deref(),
-            )
-            .unwrap_or_default()
+        match store.inspect_other_live_transcript_peers(
+            "agy",
+            &ask.to_instance_id,
+            expected_sid,
+            meta.target_cwd.as_deref(),
+        ) {
+            Ok(p) => p,
+            Err(_) => {
+                return UnifiedOutcome::Unmatched {
+                    reason: "agy_peer_inspection_failed",
+                };
+            }
+        }
     };
 
     let summaries = read_agy_conversation_summaries_ro(&data_dir.join("conversation_summaries.db"));
@@ -1154,14 +1237,19 @@ fn observe_claude_transcript(
     };
     let mut peers = {
         let store = state.store();
-        store
-            .inspect_other_live_transcript_peers(
-                "claude",
-                &ask.to_instance_id,
-                expected_sid,
-                meta.target_cwd.as_deref(),
-            )
-            .unwrap_or_default()
+        match store.inspect_other_live_transcript_peers(
+            "claude",
+            &ask.to_instance_id,
+            expected_sid,
+            meta.target_cwd.as_deref(),
+        ) {
+            Ok(p) => p,
+            Err(_) => {
+                return UnifiedOutcome::Unmatched {
+                    reason: "claude_peer_inspection_failed",
+                };
+            }
+        }
     };
 
     let (match_outcome, matched_path): (ClaudeMatchOutcome, Option<String>) = if let Some(sid) =
@@ -1305,14 +1393,19 @@ fn observe_grok_transcript(
     };
     let mut peers = {
         let store = state.store();
-        store
-            .inspect_other_live_transcript_peers(
-                "grok",
-                &ask.to_instance_id,
-                expected_sid,
-                meta.target_cwd.as_deref(),
-            )
-            .unwrap_or_default()
+        match store.inspect_other_live_transcript_peers(
+            "grok",
+            &ask.to_instance_id,
+            expected_sid,
+            meta.target_cwd.as_deref(),
+        ) {
+            Ok(p) => p,
+            Err(_) => {
+                return UnifiedOutcome::Unmatched {
+                    reason: "grok_peer_inspection_failed",
+                };
+            }
+        }
     };
 
     let (match_outcome, matched_path): (GrokMatchOutcome, Option<String>) = if let Some(sid) =
@@ -1498,14 +1591,19 @@ fn observe_dsh_transcript(
 ) -> UnifiedOutcome {
     let peers = {
         let store = state.store();
-        store
-            .inspect_other_live_transcript_peers(
-                "dsh",
-                &ask.to_instance_id,
-                expected_sid,
-                meta.target_cwd.as_deref(),
-            )
-            .unwrap_or_default()
+        match store.inspect_other_live_transcript_peers(
+            "dsh",
+            &ask.to_instance_id,
+            expected_sid,
+            meta.target_cwd.as_deref(),
+        ) {
+            Ok(p) => p,
+            Err(_) => {
+                return UnifiedOutcome::Unmatched {
+                    reason: "dsh_peer_inspection_failed",
+                };
+            }
+        }
     };
     if peers.duplicate_session_id_conflict {
         return UnifiedOutcome::Unmatched {
