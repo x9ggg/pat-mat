@@ -15,7 +15,7 @@ test_bash32_and_set_u_static_lint() {
       /(^|[[:space:];|&])(mapfile|readarray|coproc)([[:space:];]|$)/ { print FILENAME ":" NR ": Bash 4+ builtin: " $0 }
       /\|&|&>>/ { print FILENAME ":" NR ": Bash 4+ redirection: " $0 }
       /\$\{[A-Za-z_][A-Za-z0-9_]*(\^\^?|,,?|~~?)\}/ { print FILENAME ":" NR ": Bash 4+ case expansion: " $0 }
-    ' "$f")
+    ' "$f") || { fail "Bash 3.2 portability lint awk failed on $f"; return 1; }
     [ -z "$hit" ] || violations="${violations}${hit}"$'\n'
   done
   [ -z "$violations" ] || fail "Bash 3.2 portability lint failed: $violations"
@@ -30,14 +30,14 @@ test_bash32_and_set_u_static_lint() {
         print FILENAME ":" NR ": standalone (( ... )) forbidden under set -e; use [ ... ] after digit check: " $0
       }
     }
-  ' "$REPO_ROOT/scripts/patmat")
+  ' "$REPO_ROOT/scripts/patmat") || { fail "standalone (( )) static lint awk failed"; return 1; }
   [ -z "$arith_cmd_hits" ] || fail "Unsafe standalone (( )) lint failed: $arith_cmd_hits"
 
   # Detect unguarded "${arr[@]}" expansions on arrays initialized empty as arr=() within the same function.
   local set_u_hits
   set_u_hits=$(awk '
     /^[[:space:]]*#/ { next }
-    /^[a-zA-Z_][a-zA-Z0-9_]*\(\)[[:space:]]*\{/ { delete empty_arr }
+    /^[a-zA-Z_][a-zA-Z0-9_]*\(\)[[:space:]]*\{/ { for (k in empty_arr) delete empty_arr[k] }
     {
       line = $0
       while (match(line, /[A-Za-z_][A-Za-z0-9_]*=\(\)/)) {
@@ -54,7 +54,7 @@ test_bash32_and_set_u_static_lint() {
         }
       }
     }
-  ' "$REPO_ROOT/scripts/patmat")
+  ' "$REPO_ROOT/scripts/patmat") || { fail "Bash 3.2 set -u empty-array lint awk failed"; return 1; }
   [ -z "$set_u_hits" ] || fail "Bash 3.2 set -u empty-array lint failed: $set_u_hits"
 }
 
@@ -287,15 +287,1674 @@ test_pointer_skill_and_markdown_links() {
   [ -z "$missing" ] || fail "Broken relative Markdown links: $missing"
 }
 
-test_host_calls_stay_in_the_host_adapter() {
-  # Q3: All collaboration commands (who, card, ask, reply, tell, spawn, dismiss) are migrated to
-  # the resident Rust daemon; scripts/patmat must contain ZERO direct host collaboration paths.
-  local f="$REPO_ROOT/scripts/patmat" leaks
-  leaks=$(awk '
-    /^[[:space:]]*#/ { next }
-    /herdr_call|hc_call|hc_get_agent|host_roster|host_agent|host_deliver|host_self|find_codex_pane|HC_AGENT|new_id\(|herdr agent |hc send |hc connect|hc run / { print FILENAME ":" NR ": " $0 }
-  ' "$f")
-  [ -z "$leaks" ] || fail "direct host collaboration calls remain in scripts/patmat: $leaks"
+scan_direct_host_calls() {
+  awk '
+    BEGIN {
+      sq = "'\''"
+      dq = "\""
+      bs = "\\"
+      err_cmd = "cat >&2"
+      legacy_fn_names = "herdr_call|hc_call|hc_get_agent|host_roster|host_agent|host_deliver|host_self|find_codex_pane"
+      legacy_sym_re = "(^|[^A-Za-z0-9_])(" legacy_fn_names "|HC_AGENT)([^A-Za-z0-9_]|$)"
+      legacy_fn_re = "^(" legacy_fn_names ")$"
+      legacy_newid_re = "(^|[^A-Za-z0-9_])new_id$"
+      # Command-position states shared by find_closing_cmd_paren and scan_line/scan_command:
+      #   CMD_ARGS       (0): inside simple-command arguments
+      #   CMD_EXEC       (1): target command after wrapper (command/builtin/exec/env/external time)
+      #   CMD_SIMPLE     (2): simple-command prefix after leading redirect or VAR=val assignment
+      #   CMD_KW         (3): full pipeline-start reserved-word position (accepts `time` and `!`)
+      #   CMD_TIME_OPT   (4): immediately after reserved-word `time` (accepts single bare `-p` or `!`)
+      #   CMD_AFTER_TIME (5): immediately after `time -p` (accepts `!`, forbids `time` and `-p`)
+      #   CMD_PIPE_CMD   (6): immediately after `|`/`|&`, `!`, or function header (forbids `time`, `-p`, and `!`)
+      CMD_ARGS = 0
+      CMD_EXEC = 1
+      CMD_SIMPLE = 2
+      CMD_KW = 3
+      CMD_TIME_OPT = 4
+      CMD_AFTER_TIME = 5
+      CMD_PIPE_CMD = 6
+      # Shared sub-state constants for case/for-select/boundary tracking:
+      CASE_NONE = 0
+      CASE_WORD = 1
+      CASE_IN = 2
+      CASE_PAT = 3
+      FOR_NONE = 0
+      FOR_VAR = 1
+      FOR_IN_OR_DO = 2
+      BOUNDARY_NONE = 0
+      BOUNDARY_AFTER_COMPOUND = -1
+      DQ_MODE_ADAPTIVE = -1
+      MEMO_S = ""
+    }
+    function check_unclosed() {
+      if (in_sq_heredoc) {
+        printf "scan_direct_host_calls: unclosed single-quoted heredoc (%s) in %s\n", heredoc_delim, prev_file | err_cmd
+        unclosed_err = 1
+        in_sq_heredoc = 0
+        heredoc_delim = ""
+        heredoc_strip_tabs = 0
+      }
+    }
+    function is_ws(ch) { return (ch == " " || ch == "\t" || ch == "\r") }
+    function skip_ws(s, pos, n) {
+      while (pos <= n && is_ws(substr(s, pos, 1))) pos++
+      return pos
+    }
+    function is_meta(ch) {
+      return (ch == ";" || ch == "&" || ch == "|" || ch == "(" || ch == ")" || ch == "<" || ch == ">")
+    }
+    function is_procsub_at(s, pos, n,    ch) {
+      ch = substr(s, pos, 1)
+      return ((ch == "<" || ch == ">") && pos + 1 <= n && substr(s, pos + 1, 1) == "(")
+    }
+    function is_valid_assign_lhs(lhs) {
+      return (lhs ~ /^[A-Za-z_][A-Za-z0-9_]*(\[[^]]+\])?(\+)?$/)
+    }
+    function is_assign_raw(word,    eq_pos, pre) {
+      eq_pos = index(word, "=")
+      if (eq_pos <= 1) return 0
+      pre = substr(word, 1, eq_pos - 1)
+      return is_valid_assign_lhs(pre)
+    }
+    function fn_parens_end(s, pos, n,    p) {
+      p = skip_ws(s, pos, n)
+      if (p + 1 <= n && substr(s, p, 2) == "()") return p + 2
+      return 0
+    }
+    function cmd_sep_len(s, pos, n,    ch, nxt) {
+      ch = substr(s, pos, 1)
+      if (ch == ";") {
+        nxt = (pos + 1 <= n ? substr(s, pos + 1, 1) : "")
+        if (nxt == ";") return (pos + 2 <= n && substr(s, pos + 2, 1) == "&" ? 3 : 2)
+        if (nxt == "&") return 2
+        return 1
+      }
+      if (ch == "&") return (pos + 1 <= n && substr(s, pos + 1, 1) == "&" ? 2 : 1)
+      if (ch == "|") return (pos + 1 <= n && (substr(s, pos + 1, 1) == "|" || substr(s, pos + 1, 1) == "&") ? 2 : 1)
+      return 0
+    }
+    function cmd_sep_next_pos(s, pos, slen) {
+      if (substr(s, pos, 1) == "|" && (slen == 1 || substr(s, pos, 2) == "|&")) return CMD_PIPE_CMD
+      return CMD_KW
+    }
+    function classify_reserved_word(cmd_pos, w_raw, w_q) {
+      # Single source of truth for shell reserved words and Bash 3.2 `time`/`!` prefix rules,
+      # shared by find_closing_cmd_paren and scan_command.
+      # Bash 3.2 (SPEC-02/SPEC-05): reserved-word `time` is recognized only bare/unquoted
+      # in CMD_KW (never re-entered after `time`, `!`, `|`, redirect, or assignment) and
+      # accepts at most one immediately following bare unquoted `-p`. Linux Bash 5
+      # `time -p --` is an intentional cross-version boundary (SPEC-05).
+      # Pipeline negation `!` is accepted in CMD_KW/CMD_TIME_OPT/CMD_AFTER_TIME, never after `|` or `!`.
+      if (w_q || cmd_pos < CMD_KW) return ""
+      if (cmd_pos == CMD_TIME_OPT && w_raw == "-p") return "after_time"
+      if (cmd_pos == CMD_KW && w_raw == "time") return "time_opt"
+      if (cmd_pos != CMD_PIPE_CMD && w_raw == "!") return "pipe_cmd"
+      if (w_raw == "case") return "case"
+      if (w_raw == "for" || w_raw == "select") return "for"
+      if (w_raw == "function") return "function"
+      if (w_raw == "if" || w_raw == "while" || w_raw == "until" || w_raw == "{") return "kw"
+      if (cmd_pos == CMD_KW && (w_raw == "then" || w_raw == "elif" || w_raw == "else" || w_raw == "do")) return "kw"
+      if (cmd_pos == CMD_KW && (w_raw == "esac" || w_raw == "}" || w_raw == "fi" || w_raw == "done")) {
+        return (w_raw == "esac" ? "esac" : "compound_end")
+      }
+      return ""
+    }
+    function classify_after_compound(w_raw, w_q, case_d) {
+      if (w_q) return ""
+      if (w_raw == "then" || w_raw == "else" || w_raw == "elif" || w_raw == "do" || w_raw == "{") return "kw"
+      if (w_raw == "esac" && case_d > 0) return "esac"
+      if (w_raw == "fi" || w_raw == "done" || w_raw == "}") return "compound_end"
+      return ""
+    }
+    function basename_of(path,    tmp) {
+      tmp = path
+      sub(/^.*\//, "", tmp)
+      return tmp
+    }
+    function skip_sq(s, pos, n,    i) {
+      for (i = pos; i <= n; i++) if (substr(s, i, 1) == sq) return i + 1
+      return n + 1
+    }
+    function skip_ansic_sq(s, pos, n,    i, ch) {
+      i = pos
+      while (i <= n) {
+        ch = substr(s, i, 1)
+        if (ch == bs) { i += (i + 1 <= n ? 2 : 1); continue }
+        if (ch == sq) return i + 1
+        i++
+      }
+      return n + 1
+    }
+    function scan_backtick(s, pos, n, in_dq,    i, ch, nxt, inner) {
+      i = pos
+      inner = ""
+      while (i <= n) {
+        ch = substr(s, i, 1)
+        if (ch == bs && i + 1 <= n) {
+          nxt = substr(s, i + 1, 1)
+          inner = inner ((nxt == "$" || nxt == "`" || nxt == bs || (in_dq && nxt == dq)) ? nxt : ch nxt)
+          i += 2
+          continue
+        }
+        if (ch == "`") { BT_NEXT = i + 1; BT_INNER = inner; return 1 }
+        inner = inner ch
+        i++
+      }
+      BT_NEXT = n + 1
+      BT_INNER = inner
+      return 0
+    }
+    function memo_reset(s,    k) {
+      if (s != MEMO_S) {
+        for (k in MEMO) delete MEMO[k]
+        MEMO_S = s
+      }
+    }
+    function skip_dollar_paren(s, pos, n, dq_mode,    a_end, p_end, key, res) {
+      memo_reset(s)
+      key = "dp" SUBSEP pos SUBSEP dq_mode
+      if (key in MEMO) return MEMO[key]
+      if (pos + 2 <= n && substr(s, pos, 3) == "$((") {
+        if (dq_mode == DQ_MODE_ADAPTIVE) a_end = find_closing_arith_paren(s, pos + 3, n)
+        else a_end = find_closing_arith_paren_raw(s, pos + 3, n, dq_mode)
+        if (a_end < n && substr(s, a_end + 1, 1) == ")") {
+          res = a_end + 2
+          MEMO[key] = res
+          return res
+        }
+      }
+      p_end = find_closing_cmd_paren(s, pos + 2, n, dq_mode)
+      res = (p_end <= n ? p_end + 1 : n + 1)
+      MEMO[key] = res
+      return res
+    }
+    function skip_subst_or_quote(s, pos, n, in_dq, dq_mode,    ch, nxt, b_end) {
+      ch = substr(s, pos, 1)
+      if (!in_dq && ch == sq) return skip_sq(s, pos + 1, n)
+      if (ch == dq) return skip_dq_pos(s, pos + 1, n, dq_mode)
+      if (ch == bs) return (pos + 1 <= n ? pos + 2 : n + 1)
+      if (ch == "`") { scan_backtick(s, pos + 1, n, in_dq); return BT_NEXT }
+      if (ch == "$" && pos + 1 <= n) {
+        nxt = substr(s, pos + 1, 1)
+        if (!in_dq && nxt == sq) return skip_ansic_sq(s, pos + 2, n)
+        if (nxt == "(") return skip_dollar_paren(s, pos, n, dq_mode)
+        if (nxt == "{") {
+          if (dq_mode == DQ_MODE_ADAPTIVE) b_end = find_closing_brace(s, pos + 2, n)
+          else b_end = find_closing_brace_raw(s, pos + 2, n, dq_mode)
+          return (b_end <= n ? b_end + 1 : n + 1)
+        }
+      }
+      return 0
+    }
+    function skip_dq_pos(s, pos, n, dq_mode,    i, ch, nxt) {
+      i = pos
+      while (i <= n) {
+        ch = substr(s, i, 1)
+        if (ch == dq) return i + 1
+        nxt = skip_subst_or_quote(s, i, n, 1, dq_mode)
+        if (nxt > 0) { i = nxt; continue }
+        i++
+      }
+      return n + 1
+    }
+    function find_closing_brace_raw(s, pos, n, delim_in_dq,    i, ch, nxt, depth, key) {
+      memo_reset(s)
+      key = "br" SUBSEP pos SUBSEP delim_in_dq
+      if (key in MEMO) return MEMO[key]
+      depth = 1
+      i = pos
+      while (i <= n) {
+        nxt = skip_subst_or_quote(s, i, n, delim_in_dq, delim_in_dq)
+        if (nxt > 0) { i = nxt; continue }
+        ch = substr(s, i, 1)
+        if (ch == "{") { depth++; i++; continue }
+        if (ch == "}") { depth--; if (depth == 0) { MEMO[key] = i; return i }; i++; continue }
+        i++
+      }
+      MEMO[key] = n + 1
+      return n + 1
+    }
+    function find_closing_brace(s, pos, n,    b0) {
+      # Bash 3.2 pairs single quotes around `"`/`}` even inside "${...}" (delim_in_dq=0).
+      # Only if that fails to close (e.g. Bash 5 unpaired literal single quote, or nested $((...))),
+      # fall back to delim_in_dq=1. Combined with MEMO and dq_mode propagation, this avoids exponential re-scans.
+      b0 = find_closing_brace_raw(s, pos, n, 0)
+      if (b0 <= n) return b0
+      return find_closing_brace_raw(s, pos, n, 1)
+    }
+    function find_closing_arith_paren_raw(s, pos, n, delim_in_dq,    i, ch, nxt, depth, key) {
+      memo_reset(s)
+      key = "ap" SUBSEP pos SUBSEP delim_in_dq
+      if (key in MEMO) return MEMO[key]
+      depth = 1
+      i = pos
+      while (i <= n) {
+        nxt = skip_subst_or_quote(s, i, n, delim_in_dq, delim_in_dq)
+        if (nxt > 0) { i = nxt; continue }
+        ch = substr(s, i, 1)
+        if (ch == "(") { depth++; i++; continue }
+        if (ch == ")") {
+          depth--
+          if (depth == 0) { MEMO[key] = i; return i }
+          i++; continue
+        }
+        i++
+      }
+      MEMO[key] = n + 1
+      return n + 1
+    }
+    function find_closing_arith_paren(s, pos, n,    a0) {
+      # Delimiter matching tries Bash 3.2 single-quote pairing first (delim_in_dq=0) and falls back
+      # to Bash 5 literal single-quote mode (delim_in_dq=1) whenever pass 1 cannot close.
+      # scan_dollar always scans the extracted arithmetic body with in_dq=1 per POSIX §2.6.4 (SPEC-01).
+      a0 = find_closing_arith_paren_raw(s, pos, n, 0)
+      if (a0 < n && substr(s, a0 + 1, 1) == ")") return a0
+      return find_closing_arith_paren_raw(s, pos, n, 1)
+    }
+    function find_closing_cmd_paren(s, pos, n, dq_mode,    i, ch, depth, case_d, case_st, pat_open, pat_start, pat_need_word, cmd_pos, after_compound, for_st, boundary, wend, word, kw, slen, rlen, nxt, fn_end, a_end) {
+      depth = 1; i = pos
+      case_d = 0; case_st = CASE_NONE; pat_open = 0; pat_start = 0; pat_need_word = 0
+      cmd_pos = CMD_KW; after_compound = 0; for_st = FOR_NONE
+      while (i <= n) {
+        i = skip_ws(s, i, n)
+        if (i > n) break
+        ch = substr(s, i, 1)
+        if (ch == "#") return n + 1
+
+        boundary = BOUNDARY_NONE
+        if (case_st == CASE_NONE) {
+          rlen = redirect_op_len(s, i, n)
+          if (rlen > 0) {
+            if (cmd_pos >= CMD_KW) cmd_pos = CMD_SIMPLE
+            i = skip_ws(s, i + rlen, n)
+            if (i <= n && substr(s, i, 1) != "#" && (!is_meta(substr(s, i, 1)) || is_procsub_at(s, i, n))) {
+              wend = skip_word_pos(s, i, n, dq_mode)
+              if (wend > i) i = wend
+            }
+            continue
+          }
+        }
+
+        if (ch == "(") {
+          if (case_st == CASE_PAT && !pat_open && pat_start) {
+            pat_open = 1; pat_start = 0; pat_need_word = 1; i++; continue
+          }
+          if (case_st == CASE_NONE && (cmd_pos >= CMD_KW || for_st == FOR_VAR) && i + 1 <= n && substr(s, i + 1, 1) == "(") {
+            a_end = find_closing_arith_paren_raw(s, i + 2, n, 0)
+            if (a_end < n && substr(s, a_end + 1, 1) == ")") {
+              i = a_end + 2; boundary = BOUNDARY_AFTER_COMPOUND
+            } else {
+              depth++; boundary = CMD_KW; i++
+            }
+          } else {
+            depth++; boundary = CMD_KW; i++
+          }
+        } else if (ch == ")") {
+          if (case_st == CASE_PAT && !pat_need_word) {
+            case_st = CASE_NONE; pat_open = 0; pat_start = 0; pat_need_word = 0
+            boundary = CMD_KW; i++
+          } else {
+            depth--
+            if (depth == 0) return i
+            boundary = BOUNDARY_AFTER_COMPOUND; i++
+          }
+        } else if (case_st == CASE_PAT && ch == "|") {
+          pat_start = 0; pat_need_word = 1; i++; continue
+        } else {
+          slen = cmd_sep_len(s, i, n)
+          if (slen > 0) {
+            if (ch == ";" && slen >= 2 && case_d > 0) {
+              case_st = CASE_PAT; pat_open = 0; pat_start = 1; pat_need_word = 1
+            } else if (case_st == CASE_PAT) {
+              case_st = CASE_NONE; pat_open = 0; pat_start = 0; pat_need_word = 0
+            }
+            boundary = cmd_sep_next_pos(s, i, slen)
+            i += slen
+          }
+        }
+
+        if (boundary != BOUNDARY_NONE) {
+          # Single-point command-boundary state reset (STD-OPT-03).
+          cmd_pos = (boundary > 0 ? boundary : CMD_ARGS)
+          after_compound = (boundary == BOUNDARY_AFTER_COMPOUND ? 1 : 0)
+          for_st = FOR_NONE
+          continue
+        }
+
+        if (is_meta(ch) && !is_procsub_at(s, i, n)) {
+          if (case_st == CASE_PAT) pat_start = 0
+          if (cmd_pos == CMD_TIME_OPT) cmd_pos = CMD_AFTER_TIME
+          i++; continue
+        }
+
+        wend = skip_word_pos(s, i, n, dq_mode)
+        if (wend <= i) { i++; continue }
+        word = substr(s, i, wend - i)
+
+        if (case_st == CASE_WORD) {
+          case_st = CASE_IN; after_compound = 0; i = wend; continue
+        }
+        if (case_st == CASE_IN) {
+          if (word == "in") { case_st = CASE_PAT; pat_open = 0; pat_start = 1; pat_need_word = 1 }
+          after_compound = 0; i = wend; continue
+        }
+        if (case_st == CASE_PAT) {
+          if (pat_start && !pat_open && word == "esac") {
+            if (case_d > 0) case_d--
+            case_st = CASE_NONE; pat_open = 0; pat_start = 0; pat_need_word = 0; cmd_pos = CMD_ARGS; after_compound = 1
+          } else {
+            pat_start = 0; pat_need_word = 0
+          }
+          i = wend; continue
+        }
+
+        if (after_compound) {
+          kw = classify_after_compound(word, 0, case_d)
+          after_compound = 0
+          if (kw == "kw") { cmd_pos = CMD_KW; i = wend; continue }
+          if (kw == "esac") { case_d--; after_compound = 1; i = wend; continue }
+          if (kw == "compound_end") { after_compound = 1; i = wend; continue }
+        }
+        if (for_st == FOR_VAR) {
+          for_st = FOR_IN_OR_DO; cmd_pos = CMD_ARGS; i = wend; continue
+        }
+        if (for_st == FOR_IN_OR_DO) {
+          for_st = FOR_NONE
+          cmd_pos = (word == "do" ? CMD_KW : CMD_ARGS)
+          i = wend; continue
+        }
+        if (cmd_pos != CMD_ARGS) {
+          kw = classify_reserved_word(cmd_pos, word, 0)
+          if (kw == "case") {
+            case_d++; case_st = CASE_WORD; pat_open = 0; pat_start = 0; pat_need_word = 0; cmd_pos = CMD_ARGS
+          } else if (kw == "esac") {
+            if (case_d > 0) case_d--
+            case_st = CASE_NONE; pat_open = 0; pat_start = 0; pat_need_word = 0; cmd_pos = CMD_ARGS; after_compound = 1
+          } else if (kw == "for") {
+            for_st = FOR_VAR; cmd_pos = CMD_ARGS
+          } else if (kw == "time_opt") {
+            cmd_pos = CMD_TIME_OPT
+          } else if (kw == "after_time") {
+            cmd_pos = CMD_AFTER_TIME
+          } else if (kw == "pipe_cmd") {
+            cmd_pos = CMD_PIPE_CMD
+          } else if (kw == "kw") {
+            cmd_pos = CMD_KW
+          } else if (kw == "compound_end") {
+            cmd_pos = CMD_ARGS; after_compound = 1
+          } else if (kw == "function") {
+            fn_end = 0
+            nxt = skip_ws(s, wend, n)
+            if (nxt <= n && !is_meta(substr(s, nxt, 1)) && substr(s, nxt, 1) != "#") {
+              wend = skip_word_pos(s, nxt, n, dq_mode)
+              fn_end = fn_parens_end(s, wend, n)
+              if (fn_end > 0) wend = fn_end
+            }
+            nxt = skip_ws(s, wend, n)
+            cmd_pos = ((fn_end > 0 || (nxt <= n && substr(s, nxt, 1) == "{")) ? CMD_PIPE_CMD : CMD_ARGS)
+          } else if (cmd_pos >= CMD_SIMPLE && is_assign_raw(word)) {
+            cmd_pos = CMD_SIMPLE
+          } else if (cmd_pos >= CMD_KW && index(word, sq) == 0 && index(word, dq) == 0 && index(word, bs) == 0) {
+            fn_end = fn_parens_end(s, wend, n)
+            if (fn_end > 0) { wend = fn_end; cmd_pos = CMD_PIPE_CMD }
+            else cmd_pos = CMD_ARGS
+          } else {
+            cmd_pos = CMD_ARGS
+          }
+        }
+        i = wend
+      }
+      return n + 1
+    }
+    function scan_param_expansion(inner, in_dq, check_legacy,    rest, prefix_ch, var_len, sub_end, sub_expr, nxt_ch, depth, i, n, ch) {
+      if (inner ~ /^[#!]?HC_AGENT([^A-Za-z0-9_]|$)/) return 1
+      # Partition inner into non-overlapping spans (name, optional [subscript], operator/tail)
+      # so each span is scanned at most once (eliminating overlapping O(2^k) re-scans).
+      prefix_ch = substr(inner, 1, 1)
+      rest = inner
+      if (prefix_ch == "#" || prefix_ch == "!") rest = substr(rest, 2)
+      var_len = 0
+      if (match(rest, /^[A-Za-z_][A-Za-z0-9_]*/)) var_len = RLENGTH
+      else if (match(rest, /^[0-9]+/)) var_len = RLENGTH
+      else if (length(rest) >= 1 && index("@*#?-$!", substr(rest, 1, 1)) > 0) var_len = 1
+      if (var_len == 0) return scan_embedded_subst(inner, in_dq, check_legacy)
+      rest = substr(rest, var_len + 1)
+      if (substr(rest, 1, 1) == "[") {
+        n = length(rest); depth = 1; sub_end = 0
+        for (i = 2; i <= n; i++) {
+          ch = substr(rest, i, 1)
+          if (ch == "[") depth++
+          else if (ch == "]") { depth--; if (depth == 0) { sub_end = i; break } }
+        }
+        if (sub_end <= 1) return scan_embedded_subst(rest, in_dq, check_legacy)
+        sub_expr = substr(rest, 2, sub_end - 2)
+        if (sub_expr != "" && scan_embedded_subst(sub_expr, in_dq, 1)) return 1
+        rest = substr(rest, sub_end + 1)
+      }
+      if (rest == "") return 0
+      if (prefix_ch != "#" && prefix_ch != "!" && substr(rest, 1, 1) == ":" && length(rest) >= 2) {
+        nxt_ch = substr(rest, 2, 1)
+        if (nxt_ch != "-" && nxt_ch != "=" && nxt_ch != "?" && nxt_ch != "+") {
+          # Substring offset/length is evaluated in arithmetic context (single quotes do not suppress $(...)).
+          return scan_embedded_subst(substr(rest, 2), 1, 1)
+        }
+      }
+      return scan_embedded_subst(rest, in_dq, check_legacy)
+    }
+    function scan_dollar(s, pos, n, in_dq, check_legacy,    a_end, p_end, b_end, inner, var_rest) {
+      if (pos + 2 <= n && substr(s, pos, 3) == "$((") {
+        a_end = find_closing_arith_paren(s, pos + 3, n)
+        if (a_end < n && substr(s, a_end + 1, 1) == ")") {
+          inner = substr(s, pos + 3, a_end - pos - 3)
+          if (inner != "" && scan_embedded_subst(inner, 1, 1)) { SD_NEXT = n + 1; return 1 }
+          SD_NEXT = a_end + 2
+          return 0
+        }
+      }
+      if (pos + 1 <= n && substr(s, pos + 1, 1) == "(") {
+        p_end = find_closing_cmd_paren(s, pos + 2, n, DQ_MODE_ADAPTIVE)
+        inner = (p_end <= n ? substr(s, pos + 2, p_end - pos - 2) : substr(s, pos + 2))
+        if (scan_line(inner)) { SD_NEXT = n + 1; return 1 }
+        SD_NEXT = (p_end <= n ? p_end + 1 : n + 1)
+        return 0
+      }
+      if (pos + 1 <= n && substr(s, pos + 1, 1) == "{") {
+        b_end = find_closing_brace(s, pos + 2, n)
+        inner = (b_end <= n ? substr(s, pos + 2, b_end - pos - 2) : substr(s, pos + 2))
+        if (scan_param_expansion(inner, in_dq, check_legacy)) { SD_NEXT = n + 1; return 1 }
+        SD_NEXT = (b_end <= n ? b_end + 1 : n + 1)
+        return 0
+      }
+      var_rest = substr(s, pos + 1)
+      if (var_rest ~ /^HC_AGENT([^A-Za-z0-9_]|$)/) { SD_NEXT = n + 1; return 1 }
+      SD_NEXT = pos + 1
+      return 0
+    }
+    function read_dq_segment(s, pos, n,    i, ch, nxt, val, sd_next, bt_next, bt_inner) {
+      i = pos
+      val = ""
+      while (i <= n) {
+        ch = substr(s, i, 1)
+        if (ch == dq) { DQ_NEXT = i + 1; DQ_VAL = val; return 0 }
+        if (ch == bs) {
+          if (i + 1 <= n) {
+            nxt = substr(s, i + 1, 1)
+            val = val ((nxt == "$" || nxt == "`" || nxt == dq || nxt == bs) ? nxt : ch nxt)
+            i += 2
+          } else {
+            val = val ch; i++
+          }
+          continue
+        }
+        if (ch == "$") {
+          if (scan_dollar(s, i, n, 1, 0)) { DQ_NEXT = n + 1; DQ_VAL = ""; return 1 }
+          sd_next = SD_NEXT
+          val = val substr(s, i, sd_next - i)
+          i = sd_next
+          continue
+        }
+        if (ch == "`") {
+          scan_backtick(s, i + 1, n, 1)
+          bt_next = BT_NEXT; bt_inner = BT_INNER
+          if (scan_line(bt_inner)) { DQ_NEXT = n + 1; DQ_VAL = ""; return 1 }
+          val = val substr(s, i, bt_next - i)
+          i = bt_next
+          continue
+        }
+        val = val ch
+        i++
+      }
+      DQ_NEXT = n + 1; DQ_VAL = val
+      return 0
+    }
+    function scan_embedded_subst(s, in_dq, check_legacy,    n, i, ch, nxt, sq_end, sq_len, p_end, inner, sd_next, bt_next, bt_inner, unq_code) {
+      n = length(s)
+      i = 1
+      unq_code = ""
+      while (i <= n) {
+        ch = substr(s, i, 1)
+        if (!in_dq && ch == sq) {
+          sq_end = skip_sq(s, i + 1, n)
+          if (check_legacy) {
+            sq_len = (sq_end > i + 1 && substr(s, sq_end - 1, 1) == sq ? sq_end - i - 2 : sq_end - i - 1)
+            unq_code = unq_code " " substr(s, i + 1, sq_len) " "
+          }
+          i = sq_end
+          continue
+        }
+        if (!in_dq && ch == "$" && i + 1 <= n && substr(s, i + 1, 1) == sq) {
+          sq_end = skip_ansic_sq(s, i + 2, n)
+          if (check_legacy) {
+            sq_len = (sq_end > i + 2 && substr(s, sq_end - 1, 1) == sq ? sq_end - i - 3 : sq_end - i - 2)
+            unq_code = unq_code " " substr(s, i + 2, sq_len) " "
+          }
+          i = sq_end
+          continue
+        }
+        if (ch == bs) {
+          if (i + 1 <= n) {
+            nxt = substr(s, i + 1, 1)
+            if (check_legacy) unq_code = unq_code nxt
+            i += 2
+          } else {
+            if (check_legacy) unq_code = unq_code ch
+            i++
+          }
+          continue
+        }
+        if (ch == dq) {
+          if (read_dq_segment(s, i + 1, n)) return 1
+          i = DQ_NEXT
+          if (check_legacy) unq_code = unq_code " " DQ_VAL " "
+          continue
+        }
+        if (ch == "$") {
+          if (scan_dollar(s, i, n, in_dq, check_legacy)) return 1
+          sd_next = SD_NEXT
+          if (check_legacy) {
+            if (sd_next == i + 1) unq_code = unq_code ch
+            else unq_code = unq_code " "
+          }
+          i = sd_next; continue
+        }
+        if (ch == "`") {
+          scan_backtick(s, i + 1, n, in_dq)
+          bt_next = BT_NEXT; bt_inner = BT_INNER
+          if (scan_line(bt_inner)) return 1
+          if (check_legacy) unq_code = unq_code " "
+          i = bt_next; continue
+        }
+        if (!in_dq && is_procsub_at(s, i, n)) {
+          p_end = find_closing_cmd_paren(s, i + 2, n, DQ_MODE_ADAPTIVE)
+          inner = (p_end <= n ? substr(s, i + 2, p_end - i - 2) : substr(s, i + 2))
+          if (scan_line(inner)) return 1
+          if (check_legacy) unq_code = unq_code " "
+          i = (p_end <= n ? p_end + 1 : n + 1)
+          continue
+        }
+        if (check_legacy) unq_code = unq_code ch
+        i++
+      }
+      if (check_legacy && unq_code != "" && unq_code ~ legacy_sym_re) return 1
+      return 0
+    }
+    function redirect_op_len(s, pos, n,    rest, ch) {
+      ch = substr(s, pos, 1)
+      if (ch == "&") {
+        if (pos + 2 <= n && substr(s, pos, 3) == "&>>") return 3
+        if (pos + 1 <= n && substr(s, pos, 2) == "&>") return 2
+        return 0
+      }
+      rest = substr(s, pos)
+      if (match(rest, /^[0-9]*(<<<|<<-|<<|>>|<>|>&|<&|>\|)/)) return RLENGTH
+      if (match(rest, /^[0-9]*[<>]/)) {
+        if (RLENGTH == 1 && pos + 1 <= n && substr(s, pos + 1, 1) == "(") return 0
+        return RLENGTH
+      }
+      return 0
+    }
+    function read_redirect(s, pos, n,    op_len, i, ch) {
+      op_len = redirect_op_len(s, pos, n)
+      if (op_len <= 0) { RR_NEXT = pos; RR_HIT = 0; return 0 }
+      i = skip_ws(s, pos + op_len, n)
+      if (i <= n) {
+        ch = substr(s, i, 1)
+        if (ch != "#" && (!is_meta(ch) || is_procsub_at(s, i, n))) {
+          read_word(s, i, n)
+          if (RW_HIT) { RR_NEXT = n + 1; RR_HIT = 1; return 1 }
+          i = RW_NEXT
+        }
+      }
+      RR_NEXT = i; RR_HIT = 0
+      return 1
+    }
+    function read_array_literal(s, pos, n,    j, prev_j, ch) {
+      j = pos
+      while (j <= n) {
+        j = skip_ws(s, j, n)
+        if (j > n) break
+        prev_j = j
+        ch = substr(s, j, 1)
+        if (ch == ")") { AR_NEXT = j + 1; return 0 }
+        if (ch == "#") { AR_NEXT = n + 1; return 0 }
+        if (is_meta(ch) && !is_procsub_at(s, j, n)) { AR_NEXT = j; return 0 }
+        read_word(s, j, n)
+        if (RW_HIT) { AR_NEXT = n + 1; return 1 }
+        j = RW_NEXT
+        if (j <= prev_j) j = prev_j + 1
+      }
+      AR_NEXT = n + 1
+      return 0
+    }
+    function read_word(s, pos, n,    i, start, ch, nxt, val, unq_code, quoted, eq_pos, pre_eq_quoted, pre_eq, is_assign, p_end, inner, sd_next, bt_next, bt_inner, ar_next, sub_hit) {
+      i = pos; start = pos; val = ""; unq_code = ""; quoted = 0; eq_pos = 0; pre_eq_quoted = 0; sub_hit = 0
+      while (i <= n) {
+        ch = substr(s, i, 1)
+        if (ch == "(" && eq_pos > start && i == eq_pos + 1 && !pre_eq_quoted) {
+          pre_eq = substr(s, start, eq_pos - start)
+          if (is_valid_assign_lhs(pre_eq)) {
+            if (read_array_literal(s, i + 1, n)) { sub_hit = 1; break }
+            ar_next = AR_NEXT
+            val = val substr(s, i, ar_next - i)
+            unq_code = unq_code " "
+            i = ar_next
+            break
+          }
+        }
+        if (is_ws(ch) || (is_meta(ch) && !is_procsub_at(s, i, n))) break
+        if (is_procsub_at(s, i, n)) {
+          p_end = find_closing_cmd_paren(s, i + 2, n, DQ_MODE_ADAPTIVE)
+          inner = (p_end <= n ? substr(s, i + 2, p_end - i - 2) : substr(s, i + 2))
+          if (scan_line(inner)) { sub_hit = 1; break }
+          val = val substr(s, i, (p_end <= n ? p_end - i + 1 : n - i + 1))
+          unq_code = unq_code " "
+          i = (p_end <= n ? p_end + 1 : n + 1)
+          continue
+        }
+        if (ch == sq) {
+          quoted = 1
+          if (eq_pos == 0) pre_eq_quoted = 1
+          for (i++; i <= n; i++) {
+            nxt = substr(s, i, 1)
+            if (nxt == sq) { i++; break }
+            val = val nxt
+          }
+          unq_code = unq_code " "
+          continue
+        }
+        if (ch == "$" && i + 1 <= n && substr(s, i + 1, 1) == sq) {
+          quoted = 1
+          if (eq_pos == 0) pre_eq_quoted = 1
+          i += 2
+          while (i <= n) {
+            nxt = substr(s, i, 1)
+            if (nxt == bs && i + 1 <= n) { val = val nxt substr(s, i + 1, 1); i += 2; continue }
+            if (nxt == sq) { i++; break }
+            val = val nxt; i++
+          }
+          unq_code = unq_code " "
+          continue
+        }
+        if (ch == dq) {
+          quoted = 1
+          if (eq_pos == 0) pre_eq_quoted = 1
+          if (read_dq_segment(s, i + 1, n)) { sub_hit = 1; break }
+          val = val DQ_VAL
+          unq_code = unq_code " "
+          i = DQ_NEXT
+          continue
+        }
+        if (ch == bs) {
+          quoted = 1
+          if (eq_pos == 0) pre_eq_quoted = 1
+          if (i + 1 <= n) {
+            nxt = substr(s, i + 1, 1)
+            val = val nxt; unq_code = unq_code nxt; i += 2
+          } else {
+            val = val ch; i++
+          }
+          continue
+        }
+        if (ch == "$") {
+          if (scan_dollar(s, i, n, 0, 0)) { sub_hit = 1; break }
+          sd_next = SD_NEXT
+          val = val substr(s, i, sd_next - i)
+          if (sd_next == i + 1) unq_code = unq_code ch
+          else unq_code = unq_code " "
+          i = sd_next
+          continue
+        }
+        if (ch == "`") {
+          scan_backtick(s, i + 1, n, 0)
+          bt_next = BT_NEXT; bt_inner = BT_INNER
+          if (scan_line(bt_inner)) { sub_hit = 1; break }
+          val = val substr(s, i, bt_next - i)
+          unq_code = unq_code " "
+          i = bt_next
+          continue
+        }
+        if (ch == "=" && eq_pos == 0) eq_pos = i
+        val = val ch; unq_code = unq_code ch
+        i++
+      }
+      if (i == start && start <= n) i = start + 1
+      if (!sub_hit && unq_code != "") {
+        if (unq_code ~ legacy_sym_re) sub_hit = 1
+        else if (unq_code ~ legacy_newid_re && fn_parens_end(s, i, n) > 0) sub_hit = 1
+      }
+      is_assign = 0
+      if (eq_pos > start && !pre_eq_quoted) {
+        pre_eq = substr(s, start, eq_pos - start)
+        if (is_valid_assign_lhs(pre_eq)) is_assign = 1
+      }
+      RW_NEXT = i; RW_RAW = substr(s, start, i - start); RW_VAL = val
+      RW_QUOTED = quoted; RW_IS_ASSIGN = is_assign; RW_HIT = sub_hit
+      return sub_hit
+    }
+    function skip_array_literal(s, pos, n, dq_mode,    j, prev_j, ch) {
+      j = pos
+      while (j <= n) {
+        j = skip_ws(s, j, n)
+        if (j > n) break
+        prev_j = j
+        ch = substr(s, j, 1)
+        if (ch == ")") return j + 1
+        if (ch == "#") return n + 1
+        if (is_meta(ch) && !is_procsub_at(s, j, n)) return j
+        j = skip_word_pos(s, j, n, dq_mode)
+        if (j <= prev_j) j = prev_j + 1
+      }
+      return n + 1
+    }
+    function skip_word_pos(s, pos, n, dq_mode,    i, ch, nxt, p_end) {
+      i = pos
+      while (i <= n) {
+        ch = substr(s, i, 1)
+        if (ch == "(" && i > pos + 1 && substr(s, i - 1, 1) == "=" && is_valid_assign_lhs(substr(s, pos, i - 1 - pos))) {
+          return skip_array_literal(s, i + 1, n, dq_mode)
+        }
+        if (is_ws(ch) || (is_meta(ch) && !is_procsub_at(s, i, n))) break
+        if (is_procsub_at(s, i, n)) {
+          p_end = find_closing_cmd_paren(s, i + 2, n, dq_mode)
+          i = (p_end <= n ? p_end + 1 : n + 1); continue
+        }
+        nxt = skip_subst_or_quote(s, i, n, 0, dq_mode)
+        if (nxt > 0) { i = nxt; continue }
+        i++
+      }
+      return i
+    }
+    function match_case_pattern_prefix(s, pos, n,    i, wend, ch) {
+      i = pos
+      if (i > n) return 0
+      ch = substr(s, i, 1)
+      if (is_meta(ch) || ch == "#") return 0
+      while (i <= n) {
+        wend = skip_word_pos(s, i, n, DQ_MODE_ADAPTIVE)
+        if (wend <= i) return 0
+        i = skip_ws(s, wend, n)
+        if (i > n) return 0
+        ch = substr(s, i, 1)
+        if (ch == ")") return i + 1
+        if (ch == "|" && !(i + 1 <= n && (substr(s, i + 1, 1) == "|" || substr(s, i + 1, 1) == "&"))) {
+          i = skip_ws(s, i + 1, n)
+          if (i > n || is_meta(substr(s, i, 1)) || substr(s, i, 1) == "#") return 0
+          continue
+        }
+        return 0
+      }
+      return 0
+    }
+    function next_opt_word(s, pos, n,    i, ch) {
+      i = skip_ws(s, pos, n)
+      while (i <= n && redirect_op_len(s, i, n) > 0) {
+        read_redirect(s, i, n)
+        if (RR_HIT) { OPT_START = n + 1; OPT_NEXT = n + 1; OPT_VAL = ""; return -1 }
+        i = skip_ws(s, RR_NEXT, n)
+      }
+      if (i > n) { OPT_START = i; OPT_NEXT = i; OPT_VAL = ""; return 0 }
+      ch = substr(s, i, 1)
+      if (ch == "#" || (is_meta(ch) && !is_procsub_at(s, i, n))) {
+        OPT_START = i; OPT_NEXT = i; OPT_VAL = ""; return 0
+      }
+      read_word(s, i, n)
+      if (RW_HIT) { OPT_START = n + 1; OPT_NEXT = n + 1; OPT_VAL = ""; return -1 }
+      OPT_START = i; OPT_NEXT = RW_NEXT; OPT_VAL = RW_VAL
+      return 1
+    }
+    function skip_external_time_options(s, pos, n,    i, st, w_val, w_next, optstr, k, oc, valid, need_arg) {
+      i = pos
+      while ((st = next_opt_word(s, i, n)) != 0) {
+        if (st < 0) { SO_NEXT = n + 1; return 1 }
+        i = OPT_START; w_val = OPT_VAL; w_next = OPT_NEXT
+        if (w_val == "--") { i = w_next; break }
+        if (substr(w_val, 1, 2) == "--") {
+          if (w_val == "--append" || w_val == "--portability" || w_val == "--quiet" || w_val == "--verbose" || w_val ~ /^--(format|output)=/) {
+            i = w_next; continue
+          }
+          if (w_val == "--format" || w_val == "--output") {
+            i = w_next
+            st = next_opt_word(s, i, n)
+            if (st < 0) { SO_NEXT = n + 1; return 1 }
+            i = (st > 0 ? OPT_NEXT : OPT_START)
+            continue
+          }
+          break
+        }
+        if (substr(w_val, 1, 1) != "-" || length(w_val) < 2) break
+        optstr = substr(w_val, 2); valid = 1; need_arg = 0
+        for (k = 1; k <= length(optstr); k++) {
+          oc = substr(optstr, k, 1)
+          if (oc == "a" || oc == "h" || oc == "l" || oc == "p" || oc == "q" || oc == "v") continue
+          if (oc == "f" || oc == "o") { if (k == length(optstr)) need_arg = 1; break }
+          valid = 0; break
+        }
+        if (!valid) break
+        i = w_next
+        if (need_arg) {
+          st = next_opt_word(s, i, n)
+          if (st < 0) { SO_NEXT = n + 1; return 1 }
+          i = (st > 0 ? OPT_NEXT : OPT_START)
+        }
+      }
+      if (st == 0) i = OPT_START
+      SO_NEXT = i
+      return 0
+    }
+    function skip_builtin_options(s, pos, n,    i, st) {
+      i = pos
+      st = next_opt_word(s, i, n)
+      if (st < 0) { SO_NEXT = n + 1; return 1 }
+      i = (st > 0 && OPT_VAL == "--" ? OPT_NEXT : OPT_START)
+      SO_NEXT = i
+      return 0
+    }
+    function skip_command_options(s, pos, n,    i, st, w_val, w_next, is_probe) {
+      i = pos; is_probe = 0
+      while ((st = next_opt_word(s, i, n)) != 0) {
+        if (st < 0) { SO_NEXT = n + 1; SO_IS_PROBE = 0; return 1 }
+        i = OPT_START; w_val = OPT_VAL; w_next = OPT_NEXT
+        if (w_val == "--") { i = w_next; break }
+        if (w_val ~ /^-[pvV]+$/) { if (w_val ~ /[vV]/) is_probe = 1; i = w_next; continue }
+        break
+      }
+      if (st == 0) i = OPT_START
+      SO_NEXT = i; SO_IS_PROBE = is_probe
+      return 0
+    }
+    function skip_exec_options(s, pos, n,    i, st, w_val, w_next, optstr, k, oc, valid, need_arg) {
+      i = pos
+      while ((st = next_opt_word(s, i, n)) != 0) {
+        if (st < 0) { SO_NEXT = n + 1; return 1 }
+        i = OPT_START; w_val = OPT_VAL; w_next = OPT_NEXT
+        if (w_val == "--") { i = w_next; break }
+        if (substr(w_val, 1, 1) != "-" || length(w_val) < 2) break
+        optstr = substr(w_val, 2); valid = 1; need_arg = 0
+        for (k = 1; k <= length(optstr); k++) {
+          oc = substr(optstr, k, 1)
+          if (oc == "c" || oc == "l") continue
+          if (oc == "a") { if (k == length(optstr)) need_arg = 1; break }
+          valid = 0; break
+        }
+        if (!valid) break
+        i = w_next
+        if (need_arg) {
+          st = next_opt_word(s, i, n)
+          if (st < 0) { SO_NEXT = n + 1; return 1 }
+          i = (st > 0 ? OPT_NEXT : OPT_START)
+        }
+      }
+      if (st == 0) i = OPT_START
+      SO_NEXT = i
+      return 0
+    }
+    function skip_env_options(s, pos, n,    i, st, w_val, w_next, optstr, k, oc, need_arg, options_done) {
+      i = pos; options_done = 0
+      while ((st = next_opt_word(s, i, n)) != 0) {
+        if (st < 0) { SO_NEXT = n + 1; return 1 }
+        i = OPT_START; w_val = OPT_VAL; w_next = OPT_NEXT
+        if (!options_done) {
+          if (w_val == "--") { i = w_next; options_done = 1; continue }
+          if (w_val == "-") { i = w_next; continue }
+          if (substr(w_val, 1, 2) == "--") {
+            i = w_next
+            if (index(w_val, "=") > 0) continue
+            if (w_val == "--unset" || w_val == "--chdir" || w_val == "--split-string") {
+              st = next_opt_word(s, i, n)
+              if (st < 0) { SO_NEXT = n + 1; return 1 }
+              i = (st > 0 ? OPT_NEXT : OPT_START)
+            }
+            continue
+          }
+          if (substr(w_val, 1, 1) == "-" && length(w_val) >= 2) {
+            optstr = substr(w_val, 2); need_arg = 0
+            for (k = 1; k <= length(optstr); k++) {
+              oc = substr(optstr, k, 1)
+              if (oc == "u" || oc == "C" || oc == "P" || oc == "S") {
+                if (k == length(optstr)) need_arg = 1
+                break
+              }
+            }
+            i = w_next
+            if (need_arg) {
+              st = next_opt_word(s, i, n)
+              if (st < 0) { SO_NEXT = n + 1; return 1 }
+              i = (st > 0 ? OPT_NEXT : OPT_START)
+            }
+            continue
+          }
+          options_done = 1
+        }
+        if (w_val ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { i = w_next; continue }
+        break
+      }
+      if (st == 0) i = OPT_START
+      SO_NEXT = i
+      return 0
+    }
+    function scan_command(s, pos, n, cmd_pos,    w_raw, w_val, w_q, w_assign, kw, base, nxt_pos, fn_end) {
+      read_word(s, pos, n)
+      if (RW_HIT) { SC_NEXT = n + 1; SC_STATE = "hit"; return 1 }
+      w_raw = RW_RAW; w_val = RW_VAL; w_q = RW_QUOTED; w_assign = RW_IS_ASSIGN; nxt_pos = RW_NEXT
+
+      kw = classify_reserved_word(cmd_pos, w_raw, w_q)
+      if (kw == "function") {
+        fn_end = 0
+        nxt_pos = skip_ws(s, nxt_pos, n)
+        if (nxt_pos <= n && !is_meta(substr(s, nxt_pos, 1)) && substr(s, nxt_pos, 1) != "#") {
+          read_word(s, nxt_pos, n)
+          if (RW_HIT) { SC_NEXT = n + 1; SC_STATE = "hit"; return 1 }
+          fn_end = fn_parens_end(s, RW_NEXT, n)
+          nxt_pos = (fn_end > 0 ? fn_end : RW_NEXT)
+        }
+        nxt_pos = skip_ws(s, nxt_pos, n)
+        SC_NEXT = nxt_pos
+        SC_STATE = ((fn_end > 0 || (nxt_pos <= n && substr(s, nxt_pos, 1) == "{")) ? "pipe_cmd" : "args")
+        return 0
+      }
+      if (kw != "") {
+        SC_NEXT = nxt_pos; SC_STATE = kw; return 0
+      }
+      if (cmd_pos >= CMD_SIMPLE && w_assign) {
+        SC_NEXT = nxt_pos; SC_STATE = "simple"; return 0
+      }
+      if (cmd_pos >= CMD_KW && !w_q) {
+        fn_end = fn_parens_end(s, nxt_pos, n)
+        if (fn_end > 0) { SC_NEXT = fn_end; SC_STATE = "pipe_cmd"; return 0 }
+      }
+      if (w_val ~ legacy_fn_re) {
+        SC_NEXT = n + 1; SC_STATE = "hit"; return 1
+      }
+
+      base = basename_of(w_val)
+      if (base == "herdr" || base == "herdr-app" || base == "hc") {
+        SC_NEXT = n + 1; SC_STATE = "hit"; return 1
+      }
+      if (base == "time") {
+        # External `time` (e.g. /usr/bin/time, "time", re-entered `time time`, or after redirect/assign/!).
+        # Executes its target utility (CMD_EXEC) without turning subsequent case/for/if into keywords.
+        if (skip_external_time_options(s, nxt_pos, n)) { SC_NEXT = n + 1; SC_STATE = "hit"; return 1 }
+        SC_NEXT = SO_NEXT; SC_STATE = "exec"; return 0
+      }
+      if (w_val == "builtin") {
+        if (skip_builtin_options(s, nxt_pos, n)) { SC_NEXT = n + 1; SC_STATE = "hit"; return 1 }
+        SC_NEXT = SO_NEXT; SC_STATE = "exec"; return 0
+      }
+      if (w_val == "command") {
+        if (skip_command_options(s, nxt_pos, n)) { SC_NEXT = n + 1; SC_STATE = "hit"; return 1 }
+        SC_NEXT = SO_NEXT; SC_STATE = (SO_IS_PROBE ? "args" : "exec"); return 0
+      }
+      if (w_val == "exec") {
+        if (skip_exec_options(s, nxt_pos, n)) { SC_NEXT = n + 1; SC_STATE = "hit"; return 1 }
+        SC_NEXT = SO_NEXT; SC_STATE = "exec"; return 0
+      }
+      if (base == "env") {
+        if (skip_env_options(s, nxt_pos, n)) { SC_NEXT = n + 1; SC_STATE = "hit"; return 1 }
+        SC_NEXT = SO_NEXT; SC_STATE = "exec"; return 0
+      }
+      SC_NEXT = nxt_pos; SC_STATE = "args"
+      return 0
+    }
+    function scan_line(s,    n, pos, prev_pos, ch, cmd_pos, allow_bare_pat, after_compound, for_st, subshell_d, case_d, case_st, pat_open, pat_start, boundary, w_raw, w_q, kw, pat_after, inner, st, slen, a_end) {
+      n = length(s); pos = 1; cmd_pos = CMD_KW; allow_bare_pat = 1
+      after_compound = 0; for_st = FOR_NONE
+      subshell_d = 0; case_d = 0; case_st = CASE_NONE; pat_open = 0; pat_start = 0
+
+      while (pos <= n) {
+        pos = skip_ws(s, pos, n)
+        if (pos > n) break
+        prev_pos = pos
+        ch = substr(s, pos, 1)
+        if (ch == "#") break
+
+        if (case_st == CASE_WORD || case_st == CASE_IN) {
+          allow_bare_pat = 0
+          if (redirect_op_len(s, pos, n) > 0) {
+            read_redirect(s, pos, n)
+            if (RR_HIT) return 1
+            pos = RR_NEXT; continue
+          }
+          if (is_meta(ch) && !is_procsub_at(s, pos, n)) { pos++; continue }
+          read_word(s, pos, n)
+          if (RW_HIT) return 1
+          w_raw = RW_RAW; w_q = RW_QUOTED; pos = RW_NEXT
+          if (case_st == CASE_WORD) case_st = CASE_IN
+          else if (!w_q && w_raw == "in") { case_st = CASE_PAT; pat_open = 0; pat_start = 1 }
+          continue
+        }
+
+        if (case_st == CASE_PAT) {
+          allow_bare_pat = 0
+          if (ch == ")") { pos++; case_st = CASE_NONE; pat_open = 0; pat_start = 0; cmd_pos = CMD_KW; after_compound = 0; for_st = FOR_NONE; continue }
+          if (ch == "(" && !pat_open && pat_start) { pat_open = 1; pat_start = 0; pos++; continue }
+          if (redirect_op_len(s, pos, n) > 0) {
+            read_redirect(s, pos, n)
+            if (RR_HIT) return 1
+            pos = RR_NEXT; continue
+          }
+          if (is_meta(ch) && !is_procsub_at(s, pos, n)) { pat_start = 0; pos++; continue }
+          read_word(s, pos, n)
+          if (RW_HIT) return 1
+          w_raw = RW_RAW; w_q = RW_QUOTED; pos = RW_NEXT
+          if (!w_q && !pat_open && pat_start && w_raw == "esac") {
+            if (case_d > 0) case_d--
+            case_st = CASE_NONE; pat_open = 0; pat_start = 0; cmd_pos = CMD_ARGS; after_compound = 1
+          } else {
+            pat_start = 0
+          }
+          continue
+        }
+
+        if (redirect_op_len(s, pos, n) > 0) {
+          allow_bare_pat = 0
+          if (cmd_pos >= CMD_KW) cmd_pos = CMD_SIMPLE
+          read_redirect(s, pos, n)
+          if (RR_HIT) return 1
+          pos = RR_NEXT; continue
+        }
+
+        boundary = BOUNDARY_NONE
+        slen = cmd_sep_len(s, pos, n)
+        if (slen > 0) {
+          if (ch == ";" && slen >= 2) {
+            if (case_d > 0) { case_st = CASE_PAT; pat_open = 0; pat_start = 1 }
+            allow_bare_pat = 1
+          } else {
+            allow_bare_pat = 0
+          }
+          boundary = cmd_sep_next_pos(s, pos, slen)
+          pos += slen
+        } else if (ch == "(") {
+          if ((cmd_pos >= CMD_KW || for_st == FOR_VAR) && pos + 1 <= n && substr(s, pos + 1, 1) == "(") {
+            a_end = find_closing_arith_paren_raw(s, pos + 2, n, 0)
+            if (a_end < n && substr(s, a_end + 1, 1) == ")") {
+              inner = substr(s, pos + 2, a_end - pos - 2)
+              if (inner != "" && scan_embedded_subst(inner, 0, 1)) return 1
+              pos = a_end + 2; allow_bare_pat = 0; boundary = BOUNDARY_AFTER_COMPOUND
+            } else {
+              subshell_d++; pos++; allow_bare_pat = 0; boundary = CMD_KW
+            }
+          } else {
+            subshell_d++; pos++; allow_bare_pat = 0; boundary = CMD_KW
+          }
+        } else if (ch == ")") {
+          if (subshell_d > 0) subshell_d--
+          pos++; allow_bare_pat = 0; boundary = BOUNDARY_AFTER_COMPOUND
+        }
+        if (boundary != BOUNDARY_NONE) {
+          cmd_pos = (boundary > 0 ? boundary : CMD_ARGS)
+          after_compound = (boundary == BOUNDARY_AFTER_COMPOUND ? 1 : 0)
+          for_st = FOR_NONE
+          continue
+        }
+
+        if (cmd_pos == CMD_KW && allow_bare_pat && subshell_d == 0) {
+          pat_after = match_case_pattern_prefix(s, pos, n)
+          if (pat_after > 0) {
+            inner = substr(s, pos, pat_after - pos - 1)
+            if (scan_embedded_subst(inner, 0, 0)) return 1
+            pos = pat_after; cmd_pos = CMD_KW; allow_bare_pat = 0; after_compound = 0; for_st = FOR_NONE; continue
+          }
+        }
+
+        allow_bare_pat = 0
+        if (cmd_pos != CMD_ARGS) {
+          if (scan_command(s, pos, n, cmd_pos)) return 1
+          st = SC_STATE; pos = SC_NEXT
+          after_compound = 0; for_st = FOR_NONE
+          if (st == "case") { case_d++; case_st = CASE_WORD; cmd_pos = CMD_ARGS }
+          else if (st == "esac") { if (case_d > 0) case_d--; cmd_pos = CMD_ARGS; after_compound = 1 }
+          else if (st == "compound_end") { cmd_pos = CMD_ARGS; after_compound = 1 }
+          else if (st == "for") { for_st = FOR_VAR; cmd_pos = CMD_ARGS }
+          else if (st == "kw") cmd_pos = CMD_KW
+          else if (st == "time_opt") cmd_pos = CMD_TIME_OPT
+          else if (st == "after_time") cmd_pos = CMD_AFTER_TIME
+          else if (st == "pipe_cmd") cmd_pos = CMD_PIPE_CMD
+          else if (st == "simple") cmd_pos = CMD_SIMPLE
+          else if (st == "exec") cmd_pos = CMD_EXEC
+          else cmd_pos = CMD_ARGS
+        } else {
+          read_word(s, pos, n)
+          if (RW_HIT) return 1
+          w_raw = RW_RAW; w_q = RW_QUOTED; pos = RW_NEXT
+          if (after_compound) {
+            kw = classify_after_compound(w_raw, w_q, case_d)
+            after_compound = 0
+            if (kw == "kw") cmd_pos = CMD_KW
+            else if (kw == "esac") { case_d--; after_compound = 1 }
+            else if (kw == "compound_end") after_compound = 1
+          } else if (for_st == FOR_VAR) {
+            for_st = FOR_IN_OR_DO
+          } else if (for_st == FOR_IN_OR_DO) {
+            for_st = FOR_NONE
+            if (!w_q && w_raw == "do") cmd_pos = CMD_KW
+          }
+        }
+        if (pos <= prev_pos) pos = prev_pos + 1
+      }
+      return 0
+    }
+    FNR == 1 {
+      if (NR > 1) check_unclosed()
+      prev_file = FILENAME
+    }
+    in_sq_heredoc {
+      t = $0
+      if (heredoc_strip_tabs) sub(/^\t+/, "", t)
+      if (t == heredoc_delim) {
+        in_sq_heredoc = 0
+        heredoc_delim = ""
+        heredoc_strip_tabs = 0
+      }
+      next
+    }
+    /^[ \t]*#/ { next }
+    /^[ \t]*cat([ \t]+[0-9]*>&[0-9]+)?[ \t]+<<-?[ \t]*'\''[A-Za-z_][A-Za-z0-9_]*'\''([ \t]+[0-9]*>&[0-9]+)?([ \t]+#.*)?[ \t]*$/ {
+      line = $0
+      sub(/[ \t]+#.*$/, "", line)
+      heredoc_strip_tabs = (line ~ /<<-[ \t]*'\''[A-Za-z_][A-Za-z0-9_]*'\''/)
+      sub(/^.*<<-?[ \t]*'\''/, "", line)
+      sub(/'\''.*$/, "", line)
+      heredoc_delim = line
+      in_sq_heredoc = 1
+      next
+    }
+    {
+      if (scan_line($0)) {
+        print FILENAME ":" FNR ": " $0
+      }
+    }
+    END {
+      check_unclosed()
+      if (unclosed_err) {
+        close(err_cmd)
+        exit 2
+      }
+    }
+  ' "$@"
+}
+
+test_shim_has_no_direct_host_calls() {
+  # Q3: The Bash shim must not execute host commands directly.
+  # Collaboration and host operations are delegated to Rust.
+  # PATH discovery via `command -v` and user-facing preview/help text are allowed.
+  local leaks
+  leaks=$(scan_direct_host_calls "$REPO_ROOT/scripts/patmat") || {
+    fail "host-call scanner failed"
+    return 1
+  }
+  [ -z "$leaks" ] || fail "direct host calls remain in scripts/patmat: $leaks"
+}
+
+test_direct_host_call_scanner_fixtures() {
+  local bad_lines="$TEST_SANDBOX/bad_host_calls_single_line.sh"
+  local bad_multi="$TEST_SANDBOX/bad_host_calls_multiline.sh"
+  local good="$TEST_SANDBOX/good_host_calls.sh"
+  local unclosed="$TEST_SANDBOX/unclosed_heredoc.sh"
+  local hits rc=0
+
+  cat >"$bad_lines" <<'EOF_BAD_LINES' || return 1
+herdr agent list
+herdr pane report-metadata w1:p1
+hc  send t2 hello
+hc	send t2 hello
+hc close t2
+herdr-app version
+exec hc run codex
+command herdr agent list
+command -- herdr agent list
+if hc connect; then
+if (hc connect); then
+! (herdr agent list)
+if ! (hc send t2 hi); then
+out=$(herdr agent list)
+true && hc send t2 hello
+(hc send t2 hi)
+(herdr)
+HC_AGENT=1
+HERDR_ENV=1 herdr agent list
+FOO=1 BAR=2 hc send t2 hi
+FOO="a b" herdr agent list
+FOO="a \"b\" c" herdr agent list
+FOO='a b' hc send t2 hi
+PATMAT_SHIM_PATH="$self" exec herdr agent list
+{ herdr agent list; }
+if { hc connect; }; then
+env hc send t2 hi
+env -i -u FOO BAR=1 herdr agent list
+/usr/bin/env hc send t2 hi
+command -p herdr agent list
+command -p -- hc send t2 hi
+/usr/local/bin/herdr agent list
+./hc send t2 hi
+"$HERDR_DIR/herdr" agent list
+\herdr agent list
+</dev/null herdr agent list
+2>/dev/null hc send t2 hi
+<<<hi hc connect
+exec 2>/dev/null herdr agent list
+2>&1 hc connect
+2> "$log file" herdr agent list
+env - herdr agent list
+env -iu FOO herdr agent list
+exec -afake herdr agent list
+"/usr/bin/env" hc send t2 hi
+case "$cmd" in who) hc connect ;; esac
+cat <(hc connect)
+echo x | tee >(herdr agent list)
+time herdr agent list
+builtin command hc connect
+"/Applications/My Tools/hc" send t2 hi
+printf '%s' "$(hc connect)"
+command -v hc && hc connect
+echo hi > "$(hc connect)"
+out=`herdr agent list`
+who) hc connect ;;
+echo "$(echo case in)" && hc connect
+echo "$(case "$a" in (esac) hc connect ;; esac)"
+echo "$(case a in ($(case a in (a) echo a ;; esac)) hc connect ;; esac)"
+x=$((hc connect); true)
+x=$((hc connect); (true))
+env "FOO=1" hc send t2 hi
+env "PATH=$MOCK_BIN:$PATH" herdr agent list
+env -- "FOO=1" hc connect
+env --default-signal hc connect
+env --ignore-signal hc connect
+env --block-signal hc connect
+env --default-signal=INT hc connect
+env -u hc "FOO=1" 2>/dev/null herdr agent list
+if (true) then hc connect; fi
+if { true; } then hc connect; fi
+if false; then (echo ok) else hc connect; fi
+for x do hc connect; done
+f () { hc connect; }
+hosts=(herdr "$(hc connect)")
+local hosts=(<(hc connect))
+hosts=(herdr hc); hc connect
+a[0]=/usr/bin/hc hc connect
+echo "${UNSET:-'$(hc connect)'}"
+echo $(( HC_AGENT + 1 ))
+echo "${#HC_AGENT}"
+"herdr_call" arg
+new_id () { echo 1; }
+echo "${UNSET:-'${X:-$(hc connect)}'}"
+hc connect && herdr agent list
+echo "$(a=(case x in); echo ok)" && hc connect
+echo "$(local a=(case x in); echo ok)" && hc connect
+echo "$(a+=(case x in); a[0]=(case x in); echo ok)" && hc connect
+echo "$(( ${Y:-'} ))" && hc connect
+echo "$(( 0 + ${UNSET:-'$(hc connect)} ))"
+echo "$(echo "$(( ${Y:-'} ))")" && hc connect
+echo "${X:-$(( ${Y:-'} ))}" && hc connect
+echo "$(( $(echo ')') + 1 ))" && hc connect
+echo "$(( ")" ))" && hc connect
+echo "$(time -p case "$a" in a) hc connect;; esac)"
+echo "$(time -p case "$a" in (a) hc connect;; esac)"
+echo "$(time -- case x in)" && hc connect
+echo "$(time -p -p case x in)" && hc connect
+X=1; echo $(( ${X/a/'$(hc connect)'} ))
+echo $(( 0 + '$(hc connect)' ))
+echo $(( 0 + $'$(hc connect)' ))
+echo $(( 0 + ${X:-'$(hc connect)'} ))
+echo $(( '$HC_AGENT' + 1 ))
+echo $(( '${HC_AGENT}' + 1 ))
+time -- case x in; hc connect
+time -p -p case x in; hc connect
+time "-p" case x in; hc connect
+echo "$(time -- case x in; hc connect)"
+echo "$(time -p -p case x in; hc connect)"
+echo "$(time "-p" case x in)" && hc connect
+echo "$(time -p -- case x in)" && hc connect
+"time" -p case x in; hc connect
+/usr/bin/time -p case x in; hc connect
+echo "$("time" -p case x in)" && hc connect
+echo "$(/usr/bin/time -p case x in)" && hc connect
+time -p hc connect
+/usr/bin/time hc connect
+"/usr/bin/time" -p hc connect
+echo "$(time 2>/dev/null case x in)" && hc connect
+echo "$(time -p 2>/dev/null case x in)" && hc connect
+echo "$(2>/dev/null case x in)" && hc connect
+time 2>/dev/null case x in; hc connect
+time -p 2>/dev/null case x in; hc connect
+2>/dev/null case x in; hc connect
+time 2>/dev/null hc connect
+time -p 2>/dev/null hc connect
+FOO=1 case x in; hc connect
+echo "$(FOO=1 case x in)" && hc connect
+FOO=1 hc connect
+echo "$(time time case x in)" && hc connect
+echo "$(time -p time case x in)" && hc connect
+time time case x in; hc connect
+time -p time case x in; hc connect
+time time hc connect
+time -p time hc connect
+echo "$(! time case x in)" && hc connect
+! time case x in; hc connect
+! time hc connect
+echo $(( '"' + '$(hc connect)' ))
+X=0; echo $(( ${X:-'"'} + '$(hc connect)' ))
+echo "$(( '"' + '$(hc connect)' ))"
+(echo $(( '))' ))); hc connect
+echo "$(echo $(( '))' )))" && hc connect
+X=0; echo "${X:-'"'}"; hc connect
+X=0; echo "${X:-'"'}"; echo } && hc connect
+X=0; Y=0; echo "${X:-"${Y:-'"'}"}"; hc connect
+echo "$(echo "${X:-'"'}")" && hc connect
+unset X; echo $(( ${X:-HC_AGENT} + 1 ))
+unset X; echo $(( ${X:-"HC_AGENT"} + 1 ))
+unset X; echo "$(( ${X:-HC_AGENT} + 1 ))"
+X=1; echo $(( ${X/1/HC_AGENT} + 1 ))
+echo "$(true | ! case x in)" && hc connect
+echo "$(! ! case x in)" && hc connect
+echo "$(time ! ! case x in)" && hc connect
+echo "$(time ! case "$a" in a) hc connect;; esac)"
+echo "$(time -p ! case "$a" in a) hc connect;; esac)"
+echo "$( (( case + in )) )" && hc connect
+(( case + in )); hc connect
+(( HC_AGENT + 1 ))
+(( 'HC_AGENT' ))
+(( $(hc connect) ))
+for (( case = 0; case < 1; case++ )) do hc connect; done
+echo "$(for (( case = 0; case < 1; case++ )) do echo ok; done)" && hc connect
+select x do hc connect; break; done
+echo "${X:-'a}"'}" && hc connect
+unset X; echo "${X:-'a}"'$(hc connect)}"
+echo "$(( '))"' + $(hc connect) ))"
+(echo "$(( '))."' ))"); hc connect
+echo "$(echo "$(( '))"' ))")" && hc connect
+echo "$(time then case x in)" && hc connect
+echo "$(time -p then case x in)" && hc connect
+echo "$(! then case x in)" && hc connect
+echo "$(true | then case x in)" && hc connect
+echo "$(time then time case x in)" && hc connect
+echo "$(time function f case x in)" && hc connect
+echo "$(time f() case x in)" && hc connect
+echo "$(time f() time case x in x) echo ok;; esac)" && hc connect
+echo "$("f"() case x in)" && hc connect
+echo "$(case x in)" && hc connect
+a[i]=1 hc connect
+a[0+1]=1 hc connect
+echo "$(a[i]=(case x in); echo ok)" && hc connect
+echo "${!HC_AGENT}"
+echo "${a[HC_AGENT]}"
+echo "${X:HC_AGENT:1}"
+echo "${X:0:HC_AGENT}"
+echo "${X: -HC_AGENT:1}"
+time function f { hc connect; }
+echo $(( ${Y:-'} )) && hc connect
+echo $(( ' + $(hc connect) ))
+X=abcd; echo ${X:'$(hc connect)':1}
+X=abcd; echo ${X:$'$(hc connect)':1}
+echo "${@:HC_AGENT:1}"
+echo "${1:HC_AGENT:1}"
+echo "$(case x in a|)" && hc connect
+echo "$(case x in a;)" && hc connect
+for (( i=0; i<1; i++ )) { hc connect; }
+echo "${X:-$(echo $(( ${Y:-'} )))}" && hc connect
+echo ${X:-$(( ${Y:-'} ))} && hc connect
+EOF_BAD_LINES
+
+  local bad_line line_hits line_count=0
+  while IFS= read -r bad_line; do
+    [ -n "$bad_line" ] || continue
+    line_count=$((line_count + 1))
+    line_hits=$(printf '%s\n' "$bad_line" | scan_direct_host_calls -) || {
+      fail "scanner unexpectedly failed on single-line bad fixture #$line_count: $bad_line"
+      return 1
+    }
+    [ -n "$line_hits" ] || {
+      fail "scanner missed forbidden host-call line #$line_count: $bad_line"
+      return 1
+    }
+    assert_eq "-:1: $bad_line" "$line_hits" \
+      "scanner must emit exact single match line for fixture #$line_count: $bad_line" || return 1
+  done <"$bad_lines"
+  assert_eq "199" "$line_count" "expected 199 single-line forbidden host-call fixtures" || return 1
+
+  cat >"$bad_multi" <<'EOF_BAD_MULTI' || return 1
+herdr agent prompt w1:p1 <<'EOF_INNER'
+body text
+EOF_INNER
+bash <<'EOF'
+herdr agent list
+HC_AGENT=1
+EOF
+sh <<'EOF_SH'
+hc send t2 hi
+EOF_SH
+echo ok # <<'EOF'
+herdr agent list
+EOF_BAD_MULTI
+
+  hits=$(scan_direct_host_calls "$bad_multi") || {
+    fail "scanner unexpectedly failed on multi-line bad fixture"
+    return 1
+  }
+  local expected_multi
+  expected_multi=$(printf '%s\n' \
+    "$bad_multi:1: herdr agent prompt w1:p1 <<'EOF_INNER'" \
+    "$bad_multi:5: herdr agent list" \
+    "$bad_multi:6: HC_AGENT=1" \
+    "$bad_multi:9: hc send t2 hi" \
+    "$bad_multi:12: herdr agent list")
+  assert_eq "$expected_multi" "$hits" "multi-line/heredoc bad fixture must match exact forbidden lines" || return 1
+
+  cat >"$good" <<'EOF_GOOD' || return 1
+command -v herdr >/dev/null
+command -v hc >/dev/null
+command -V herdr >/dev/null
+command -p -v hc >/dev/null
+command -pv herdr >/dev/null
+command -vp hc >/dev/null
+if ! command -v hc; then
+  printf 'Run herdr agent list to inspect agents\n'
+  printf 'herdr server reload-config\n'
+  printf 'neither herdr nor the Herdr app (hc) found on PATH\n'
+fi
+# hc send is forbidden here
+has_herdr=1
+HERDR_BIN=/usr/local/bin/herdr
+app="$HOME/.config/herdr-app"
+msg="{\"message\":\"neither herdr nor the Herdr app (hc) found on PATH\"}"
+local cfg=${HERDR_CONFIG_PATH:-$HOME/.config/herdr/config.toml}
+env -u hc true
+env -iu hc /bin/true
+exec -a hc true
+printf 'example; hc connect\n'
+printf '$(hc connect)'
+printf '%s' "example && herdr agent list"
+echo ok # example && hc connect
+echo foo \; hc connect
+printf foo >&hc
+2>/dev/null command -v hc
+printf '%s' "$(command -v herdr)"
+case "$cmd" in hc) printf 'help\n' ;; esac
+case "$cmd" in (hc) printf 'help\n' ;; esac
+printf 'legacy HC_AGENT note\n'
+echo ok # HC_AGENT=1
+x=$(( hc + 1 ))
+cat <<'EOF_HELP'
+  patmat selftest --host <herdr|hc|all>
+  herdr agent list
+EOF_HELP
+cat <<-'EOF_TAB'
+  herdr agent list
+	EOF_TAB
+cat >&2 <<'EOF_FD_BEFORE'
+  herdr agent list
+EOF_FD_BEFORE
+cat <<'EOF_FD_AFTER' >&2
+  hc send t2 hi
+EOF_FD_AFTER
+cat <<'EOF_COMMENT' # help text
+  herdr agent list
+EOF_COMMENT
+echo "$(echo case in)" && echo hc
+echo "$(case "$a" in (esac) echo hc ;; esac)"
+echo "$(case a in ($(case a in (a) echo a ;; esac)) echo hc ;; esac)"
+x=$(( (hc + 1) * 2 ))
+x=$((echo hc); (true))
+env "FOO=/usr/bin/hc" true
+env -- "FOO=1" echo hc
+"FOO=1" hc connect
+env --default-signal echo hc
+env --ignore-signal=INT true hc
+env --block-signal hc-tool hc
+if (true) then echo hc; fi
+if { true; } then echo hc; fi
+if false; then (echo ok) else echo hc; fi
+for x do echo hc; done
+for x in do hc; do echo "$x"; done
+f () { echo hc; }
+hosts=(herdr hc)
+local hosts=(herdr hc)
+a[0]=/usr/bin/hc
+echo HC"${sep}"_AGENT
+echo host"xyz"_agent
+echo "${UNSET:-<(hc connect)}"
+echo ${UNSET:-'$(hc connect)'}
+hosts=(herdr hc) echo hc
+echo "${UNSET:-'\$(hc connect)'}"
+echo $(( HC_AGENT_X + 1 ))
+echo "${#HC_AGENT_X}"
+printf "%s" "herdr_call"
+new_id_extra () { echo 1; }
+echo "new_id ()"
+hosts=('$(hc connect)' hc)
+echo "$(a=(case x in); echo ok)" && echo hc
+echo "$(local a=(case x in); echo ok)" && echo hc
+echo "$(a+=(case x in); a[0]=(case x in); echo ok)" && echo hc
+echo "$(( ${Y:-'} ))" && echo hc
+echo "$(( 0 + ${UNSET:-'\$(hc connect)} ))"
+echo "$(echo "$(( ${Y:-'} ))")" && echo hc
+echo "${X:-$(( ${Y:-'} ))}" && echo hc
+echo "$(( $(echo '$(hc connect)') + 1 ))" && echo hc
+echo "$(( ")" ))" && echo hc
+echo "$(time -p case "$a" in a) echo hc;; esac)"
+echo "$(time -p case "$a" in (a) echo hc;; esac)"
+echo "$(time -- case x in)" && echo hc
+echo "$(time -p -p case x in)" && echo hc
+echo $(( 0 + ${X:-'\$(hc connect)'} ))
+echo $(( '$HC_AGENT_X' + 1 ))
+X=1; echo $(( ${X/a/'$(echo hc)'} ))
+echo $(( 0 + '$(echo hc)' ))
+echo $(( 0 + $'$(echo hc)' ))
+time -- case x in; echo hc
+time -p -p case x in; echo hc
+time "-p" case x in; echo hc
+echo "$(time "-p" case x in)" && echo hc
+echo "$(time -p -- case x in)" && echo hc
+"time" -p case x in; echo hc
+/usr/bin/time -p case x in; echo hc
+time -p echo hc
+/usr/bin/time -p echo hc
+/usr/bin/time -o hc true
+echo "$(time 2>/dev/null case x in)" && echo hc
+echo "$(time -p 2>/dev/null case x in)" && echo hc
+echo "$(2>/dev/null case x in)" && echo hc
+time 2>/dev/null case x in; echo hc
+2>/dev/null case x in; echo hc
+time 2>/dev/null echo hc
+time -p 2>/dev/null command -v hc
+FOO=1 case x in; echo hc
+echo "$(FOO=1 case x in)" && echo hc
+echo "$(time time case x in)" && echo hc
+echo "$(time -p time case x in)" && echo hc
+time time case x in; echo hc
+time -p time case x in; echo hc
+time time echo hc
+echo "$(! time case x in)" && echo hc
+! time case x in; echo hc
+echo $(( '"' + '$(echo hc)' ))
+X=0; echo $(( ${X:-'"'} + '$(echo hc)' ))
+echo "$(( '"' + '$(echo hc)' ))"
+(echo $(( '))' ))); echo hc
+echo "$(echo $(( '))' )))" && echo hc
+X=0; echo "${X:-'"'}"; echo hc
+X=0; echo "${X:-'"'}"; echo } && echo hc
+X=0; Y=0; echo "${X:-"${Y:-'"'}"}"; echo hc
+echo "$(echo "${X:-'"'}")" && echo hc
+unset X; echo $(( ${X:-HC_AGENT_X} + 1 ))
+unset X; echo $(( ${X:-"HC_AGENT_X"} + 1 ))
+echo "${X:-HC_AGENT}"
+echo ${X:-HC_AGENT}
+echo "$(true | ! case x in)" && echo hc
+echo "$(! ! case x in)" && echo hc
+echo "$(time ! ! case x in)" && echo hc
+echo "$(time ! case "$a" in a) echo hc;; esac)"
+echo "$(time -p ! case "$a" in a) echo hc;; esac)"
+echo "$( (( case + in )) )" && echo hc
+(( case + in )); echo hc
+(( HC_AGENT_X + 1 ))
+(( 'HC_AGENT_X' ))
+(( '$(hc connect)' ))
+for (( case = 0; case < 1; case++ )) do echo hc; done
+echo "$(for (( case = 0; case < 1; case++ )) do echo ok; done)" && echo hc
+select x do echo hc; break; done
+select x in do hc; do echo "$x"; break; done
+echo "${X:-'a}"'}" && echo hc
+echo "$(( '))"' + $(echo hc) ))"
+(echo "$(( '))."' ))"); echo hc
+echo "$(echo "$(( '))"' ))")" && echo hc
+echo "$(time then case x in)" && echo hc
+echo "$(time -p then case x in)" && echo hc
+echo "$(! then case x in)" && echo hc
+echo "$(true | then case x in)" && echo hc
+echo "$(time function f case x in)" && echo hc
+echo "$(time f() case x in x) echo ok;; esac)" && echo hc
+echo "$("f"() case x in)" && echo hc
+echo "$(case x in)" && echo hc
+a[i]=/usr/bin/hc
+echo "$(a[i]=(case x in); echo ok)" && echo hc
+echo "${!HC_AGENT_X}"
+echo "${a[HC_AGENT_X]}"
+echo "${X:HC_AGENT_X:1}"
+echo "${X:0:HC_AGENT_X}"
+echo "${X:+HC_AGENT}"
+time function f { echo hc; }
+echo $(( ${Y:-'} )) && echo hc
+X=abcd; echo ${X:'$(echo hc)':1}
+echo "${@:HC_AGENT_X:1}"
+echo "${1:HC_AGENT_X:1}"
+echo "$(case x in a|)" && echo hc
+echo "$(case x in a;)" && echo hc
+for (( i=0; i<1; i++ )) { echo hc; }
+echo "${X:-$(echo $(( ${Y:-'} )))}" && echo hc
+echo ${X:-$(( ${Y:-'} ))} && echo hc
+EOF_GOOD
+
+  hits=$(scan_direct_host_calls "$good") || {
+    fail "scanner unexpectedly failed on good fixture"
+    return 1
+  }
+  [ -z "$hits" ] || {
+    fail "scanner false-positived on allowed patterns: $hits"
+    return 1
+  }
+
+  hits=$(scan_direct_host_calls "$good" "$bad_lines") || {
+    fail "scanner unexpectedly failed on multi-file fixture"
+    return 1
+  }
+  assert_eq "$bad_lines:1: herdr agent list" "$(head -1 <<<"$hits")" "multi-file scan must report per-file FNR line numbers" || return 1
+
+  cat >"$unclosed" <<'EOF_UNCLOSED' || return 1
+cat <<'EOF_NEVER'
+herdr agent list
+EOF_UNCLOSED
+
+  rc=0
+  scan_direct_host_calls "$unclosed" >/dev/null 2>&1 || rc=$?
+  assert_eq "2" "$rc" "unclosed single-quoted heredoc must fail closed instead of skipping to EOF" || return 1
+
+  local cross_hits="" cross_err=""
+  rc=0
+  cross_hits=$(scan_direct_host_calls "$unclosed" "$bad_multi" 2>"$TEST_SANDBOX/scanner.err") || rc=$?
+  assert_eq "2" "$rc" "cross-file scan with unclosed heredoc must exit 2" || return 1
+  assert_eq "$expected_multi" "$cross_hits" "cross-file scan after unclosed heredoc must still report subsequent file hits" || return 1
+  cross_err=$(cat "$TEST_SANDBOX/scanner.err") || return 1
+  assert_contains "$cross_err" "$unclosed" "cross-file unclosed heredoc diagnostic must name the offending file" || return 1
 }
 
 test_bilingual_readme_mcp_and_ledger_contracts() {
@@ -578,7 +2237,8 @@ run_test "bash32_and_set_u_static_lint" test_bash32_and_set_u_static_lint
 run_test "cli_usage_and_main_dispatch_sync" test_cli_usage_and_main_dispatch_sync
 run_test "mcp_schema_and_runtime_contract_sync" test_mcp_schema_and_runtime_contract_sync
 run_test "cross_file_hc_and_mod_js_parity" test_cross_file_hc_and_mod_js_parity
-run_test "host_calls_stay_in_the_host_adapter" test_host_calls_stay_in_the_host_adapter
+run_test "shim_has_no_direct_host_calls" test_shim_has_no_direct_host_calls
+run_test "direct_host_call_scanner_fixtures" test_direct_host_call_scanner_fixtures
 run_test "pointer_skill_and_markdown_links" test_pointer_skill_and_markdown_links
 run_test "bilingual_readme_mcp_and_ledger_contracts" test_bilingual_readme_mcp_and_ledger_contracts
 run_test "docs_log_socket_cli_and_ledger_contracts" test_docs_log_socket_cli_and_ledger_contracts
